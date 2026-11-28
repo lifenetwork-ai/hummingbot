@@ -6,12 +6,14 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from hummingbot.cli.admin_database import AdminDatabaseExecutor, retryable_statement_timeout
 from hummingbot.core.admin_identity import AccessDenied
+from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.recovery import RECOVERY_TIMEOUT_SECONDS, RecoveryBlocked, recovery_blockers, replay_positions
 from hummingbot.core.recovery_exchange import verify_exchange
 from hummingbot.core.recovery_pending_fills import fill_ids, verify_pending_fills
 from hummingbot.core.recovery_terminal import verify_terminal_orders
-from hummingbot.core.segmented_recovery import verify_segment
+from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES, verify_segment
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.recovery_store import RecoveryStore
 
@@ -22,14 +24,23 @@ class RecoveryReader:
     PATHS = frozenset({'/api/v5/account/config', '/api/v5/public/instruments', '/api/v5/trade/order',
                        '/api/v5/trade/orders-history', '/api/v5/trade/orders-pending', '/api/v5/trade/fills',
                        '/api/v5/trade/fills-history', '/api/v5/account/positions'})
+    # The venue budgets these reads separately, per user ID. Leave spare
+    # capacity and share the same counters between Spot and Perpetual.
+    FILL_LIMITS = (RateLimit('/api/v5/trade/fills', 40, 2), RateLimit('/api/v5/trade/fills-history', 8, 2))
+    FILL_PATHS = frozenset(limit.limit_id for limit in FILL_LIMITS)
 
-    def __init__(self, connector):
+    def __init__(self, connector, *, fill_throttle=None):
         self.connector = connector
         self.name = connector.name
+        self.fill_throttle = fill_throttle if fill_throttle is not None else AsyncThrottler(self.FILL_LIMITS)
 
     async def _api_get(self, *, path_url, **kwargs):
         if path_url not in self.PATHS:
             raise RecoveryBlocked('recovery_read_scope_invalid')
+        if path_url in self.FILL_PATHS:
+            kwargs['limit_id'] = path_url
+            async with self.fill_throttle.execute_task(path_url):
+                return await self.connector._api_get(path_url=path_url, **kwargs)
         if self.name == 'okx' and path_url == '/api/v5/account/positions':
             # Spot has no positions bucket; reuse the existing conservative
             # account-config bucket, as the credential cleanup adapter does.
@@ -52,6 +63,7 @@ class RecoveryCoordinator:
         self.store = RecoveryStore(host.store)
         self.work = AdminDatabaseExecutor()
         self.readers = {}
+        self.fill_throttle = AsyncThrottler(RecoveryReader.FILL_LIMITS)
         self.active_row = None
         self.segmented = False
         self.finalizing = False
@@ -159,7 +171,7 @@ class RecoveryCoordinator:
         for name, config in host.managed_credentials.configs.items():
             if name not in ('okx', 'okx_perpetual'):
                 raise RecoveryBlocked('unsupported_connector')
-            self.readers[name] = RecoveryReader(read_only_connector(name, config))
+            self.readers[name] = RecoveryReader(read_only_connector(name, config), fill_throttle=self.fill_throttle)
         self.stage = 'exchange_proof'
         if checkpoint:
             self.segmented = True
@@ -171,7 +183,7 @@ class RecoveryCoordinator:
 
             async def save(before, after, entries):
                 return await self.finish(self.store.save_proof_progress, row, snapshot, before, after, entries)
-            proof = await verify_segment(snapshot, self.readers, lookup, progress, save)
+            proof = await verify_segment(snapshot, self.readers, lookup, progress, save, write_pages=PROOF_WRITE_PAGES)
             if proof is None:
                 return  # Same durable operation resumes on the next observer tick.
             if snapshot.get('terminal_orders') or uncertain or pending:
@@ -186,7 +198,7 @@ class RecoveryCoordinator:
                 # open orders and exposure after those reads before finalizing.
                 completed = await self.call(self.store.get, row['id'])
                 progress = completed['result']['_private']['proof']
-                proof = await verify_segment(snapshot, self.readers, lookup, progress, save)
+                proof = await verify_segment(snapshot, self.readers, lookup, progress, save, write_pages=PROOF_WRITE_PAGES)
                 if proof is None:
                     raise RecoveryBlocked('recovery_check_unavailable')
                 if uncertain:

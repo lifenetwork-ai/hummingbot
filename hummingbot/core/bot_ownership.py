@@ -55,6 +55,7 @@ MAX_ORDER_RECEIPT_BATCH = 10
 POSITION_CHECKPOINT_ORDER_WAIT_SECONDS = 1.0
 POSITION_CHECKPOINT_ORDER_RECHECK_SECONDS = .1
 SHUTDOWN_ORDER_PROOF_CONCURRENCY = 6
+PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY = 10
 OWNER_SESSION_REFRESH_SECONDS = IDLE_SESSION_TIMEOUT_SECONDS / 3
 
 
@@ -1028,16 +1029,22 @@ class BotOwnership:
         statement = update(SubmissionAttempt).where(
             SubmissionAttempt.order_id == received.c.identity, self._physical_owner_exists()
         ).values(receipt=received.c.receipt)
-        with connection.begin() as transaction:
-            try:
+        if len(receipts) > 1:
+            # Lock the entire set before the update. A missing or concurrently
+            # deleted attempt must leave every receipt unchanged.
+            matched = (select(SubmissionAttempt.order_id).where(SubmissionAttempt.order_id.in_(receipts))
+                       .with_for_update(key_share=True).subquery('receipt_attempts'))
+            statement = statement.where(select(func.count()).select_from(matched).scalar_subquery() == len(receipts))
+        try:
+            with _ownership_autocommit(connection):
                 written = connection.execute(statement).rowcount
-            except DBAPIError as error:
-                if error.connection_invalidated or connection.invalidated:
-                    raise self._owner_error(error) from None
-                raise
-            if written == len(receipts):
-                return
-            transaction.rollback()  # A partial batch must never publish an ACK.
+                if written == len(receipts):
+                    connection.commit()
+                    return
+        except DBAPIError as error:
+            if error.connection_invalidated or connection.invalidated:
+                raise self._owner_error(error) from None
+            raise
         self._read_owner(identity_only=True)
         raise SubmissionBlocked('A transport receipt has no durable submission attempt.')
 
@@ -1943,10 +1950,13 @@ class BotOwnership:
                 await asyncio.wait({task})
             return local_rejection(order)
 
+        proof_workers = (PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY if keep_market_data
+                         else SHUTDOWN_ORDER_PROOF_CONCURRENCY)
+
         async def read_terminal_orders(cancellation=None):
             # Share the shutdown budget across connectors. Both checkpoint
             # phases read every tracked order afresh; venue throttling is unchanged.
-            limiter = asyncio.Semaphore(SHUTDOWN_ORDER_PROOF_CONCURRENCY)
+            limiter = asyncio.Semaphore(proof_workers)
 
             async def refresh_connector(connector, orders):
                 remote_orders = []
@@ -1967,7 +1977,7 @@ class BotOwnership:
                     await self._refresh_orders(connector, remote_orders, limiter=limiter,
                                                terminal_guard=self.spot_outflow, local_rejection=local_rejection,
                                                wait_for_local_rejection=wait_for_local_rejection, cancellation=cancellation,
-                                               worker_limit=SHUTDOWN_ORDER_PROOF_CONCURRENCY, retry_deadline=deadline)
+                                               worker_limit=proof_workers, retry_deadline=deadline)
                 if cancellation is not None:
                     await asyncio.shield(cancellation)
                 while any(not order.is_done and order.client_order_id not in deferred for order in orders):
@@ -1977,7 +1987,7 @@ class BotOwnership:
                                                            if not order.is_done and order.client_order_id not in deferred],
                                                limiter=limiter, local_rejection=local_rejection,
                                                wait_for_local_rejection=wait_for_local_rejection,
-                                               worker_limit=SHUTDOWN_ORDER_PROOF_CONCURRENCY, retry_deadline=deadline)
+                                               worker_limit=proof_workers, retry_deadline=deadline)
 
             refreshes = [asyncio.create_task(refresh_connector(connector, orders)) for connector, orders in tracked]
             if cancellation is not None:

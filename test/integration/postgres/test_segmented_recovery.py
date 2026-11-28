@@ -36,7 +36,7 @@ def begin(store, owner, size=101, *, principal=ADMIN):
     return row, data, venue
 
 
-async def segment(store, owner, row, data, venue, *, budget=100, interrupt=None):
+async def segment(store, owner, row, data, venue, *, budget=100, interrupt=None, write_pages=1):
     progress = store.get(row['id'])['result']['_private'].get('proof')
 
     async def lookup(keys, watermark):
@@ -47,7 +47,7 @@ async def segment(store, owner, row, data, venue, *, budget=100, interrupt=None)
         if interrupt:
             interrupt(before, after, entries)
 
-    return await verify_segment(data, {'okx': venue}, lookup, progress, save, page_budget=budget)
+    return await verify_segment(data, {'okx': venue}, lookup, progress, save, page_budget=budget, write_pages=write_pages)
 
 
 async def complete_proof(store, owner, row, data, venue):
@@ -76,8 +76,10 @@ async def test_10001_native_fills_review_and_fresh_reset_across_jobs(recovering,
     before = data['ledger_hash'], data['positions']
     for action in ('recovery_check', 'recovery_reset'):
         jobs, proof = 0, None
+        writes = []
         while proof is None:
-            proof = await segment(store, owner, row, store.snapshot(), venue)
+            proof = await segment(store, owner, row, store.snapshot(), venue, write_pages=4,
+                                  interrupt=lambda before, after, entries: writes.append(len(entries)))
             jobs += 1
             if proof is None:
                 receipt = store.get(row['id'])
@@ -87,6 +89,7 @@ async def test_10001_native_fills_review_and_fresh_reset_across_jobs(recovering,
                 row = store.claim(owner)  # Recreated coordinator, same durable operation.
                 assert jobs < 5
         assert jobs >= 3 and evidence_count(store) == 20002
+        assert max(writes) == 400 and len(writes) <= 57  # 202 pages, two pass transitions, one initialization.
         if action == 'recovery_check':
             store.finish_check(owner, row, store.snapshot(), [], proof, blockers=[])
             check = store.get(row['id'])

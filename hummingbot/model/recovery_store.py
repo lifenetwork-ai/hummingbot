@@ -291,9 +291,13 @@ class RecoveryStore:
                 status='applying', result=result, updated_at=state['database_now']).returning(*AdminCommand.__table__.c)).mappings().one())
 
     def save_proof_progress(self, owner, row, snapshot, before, after, entries):
-        """One atomic page: dedup identities and advance its private cursor."""
-        from hummingbot.core.segmented_recovery import public_progress, validate_progress
-        if (len(entries) > 100 or len(json.dumps(after, allow_nan=False).encode()) > 16384
+        """Deduplicate a bounded batch and advance its private cursor atomically."""
+        from hummingbot.core.segmented_recovery import PAGE_SIZE, PROOF_WRITE_PAGES, public_progress, validate_progress
+
+        pages = after['pages'] - before['pages'] if before else 0
+        if (not 0 <= pages <= PROOF_WRITE_PAGES or len(entries) > pages * PAGE_SIZE
+                or (pages and (after['scan'] != before['scan'] or after['count'] - before['count'] != len(entries)))
+                or len(json.dumps(after, allow_nan=False).encode()) > 16384
                 or after.get('verified') is not False or after['fingerprint'] != fingerprint(snapshot)
                 or after['seq'] != (before['seq'] + 1 if before else 0)):
             _conflict('recovery_state_changed')

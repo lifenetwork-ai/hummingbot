@@ -176,6 +176,20 @@ async def test_spot_account_position_read_uses_registered_conservative_bucket():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/api/v5/trade/fills', '/api/v5/trade/fills-history'])
+async def test_both_recovery_readers_use_shared_fill_budget_instead_of_account_config(path):
+    throttle = MagicMock()
+    for name in ('okx', 'okx_perpetual'):
+        connector = MagicMock()
+        connector.name = name
+        connector._api_get = AsyncMock(return_value={'code': '0', 'data': []})
+        await RecoveryReader(connector, fill_throttle=throttle)._api_get(
+            path_url=path, limit_id='/api/v5/account/config')
+        assert connector._api_get.call_args.kwargs['limit_id'] == path
+    assert [call.args for call in throttle.execute_task.call_args_list] == [(path,), (path,)]
+
+
+@pytest.mark.asyncio
 async def test_canceled_exchange_proof_closes_readers_without_db_repair(monkeypatch):
     instance, store = coordinator(monkeypatch)
     reader = SimpleNamespace(close=AsyncMock())

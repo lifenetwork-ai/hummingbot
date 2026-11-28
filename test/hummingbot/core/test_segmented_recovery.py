@@ -81,6 +81,56 @@ def snapshot(size):
 
 
 @pytest.mark.asyncio
+async def test_next_venue_page_overlaps_local_verification_without_advancing_progress(monkeypatch):
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    venue, evidence = Venue(101), Evidence()
+    original = venue._api_get
+    next_page = asyncio.Event()
+
+    async def get(**kwargs):
+        if kwargs.get('params', {}).get('after') == '2':
+            next_page.set()
+        return await original(**kwargs)
+
+    async def lookup(keys, watermark):
+        if len(keys) == 100 and evidence.progress['scan'] == 0:
+            await asyncio.wait_for(next_page.wait(), 1)
+            assert evidence.progress['pages'] == 0
+        return await venue.lookup(keys, watermark)
+
+    monkeypatch.setattr(venue, '_api_get', get)
+    result = await verify_segment(snapshot(101), {'okx': venue}, lookup, None, evidence.save)
+    assert result['verified'] and result['fills_checked'] == 101
+    assert len(evidence.identities) == 202
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_recovery_pages_replay_after_interruption(monkeypatch):
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    venue, evidence, data = Venue(201), Evidence(), snapshot(201)
+    original = venue._api_get
+
+    async def interrupt(**kwargs):
+        if kwargs.get('params', {}).get('after') == '102':
+            raise TimeoutError('second page reply lost')
+        return await original(**kwargs)
+
+    monkeypatch.setattr(venue, '_api_get', interrupt)
+    with pytest.raises(TimeoutError):
+        await verify_segment(data, {'okx': venue}, venue.lookup, None, evidence.save, write_pages=4)
+    assert evidence.progress['pages'] == 0 and not evidence.identities
+    monkeypatch.setattr(venue, '_api_get', original)
+    result = await verify_segment(data, {'okx': venue}, venue.lookup, evidence.progress, evidence.save, write_pages=4)
+    assert result['verified'] and len(evidence.identities) == 402
+
+
+@pytest.mark.asyncio
 async def test_10001_fills_resume_across_jobs_and_two_scans_without_partial_permission(monkeypatch):
     from hummingbot.core.segmented_recovery import verify_segment
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')

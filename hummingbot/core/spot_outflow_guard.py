@@ -433,11 +433,11 @@ class SpotOutflowGuard:
         connector, order = self.orders[client_id]
         read = partial(shutdown_order_read, deadline=retry_deadline)
         self.terminal_stages[client_id] = 'order_read'
-        # Shutdown already has a bound venue identity for the order. Fetch
-        # the first page alongside status, use it only if it covers the final
-        # cumulative amount, and still re-read status after checking fills.
+        # A known terminal order can fetch the first fill page alongside status.
+        # Accept the page only against the final cumulative amount and re-read
+        # status after checking fills.
         fetch = (asyncio.create_task(connector._request_order_fills(order, after=None, limit=100))
-                 if apply_terminal else None)
+                 if order.exchange_order_id and (apply_terminal or order.is_done) else None)
         prefetched = None
         try:
             response = await read(connector._request_order_update, order)
@@ -466,33 +466,14 @@ class SpotOutflowGuard:
             if fetch is not None:
                 fetch.cancel()
                 await asyncio.gather(fetch, return_exceptions=True)
-        fills, after, cursors = {}, None, set()
-        seen_amount = ZERO
-        for page_index in range(100):
-            self.terminal_stages[client_id] = 'fills_read'
-            response = (prefetched if page_index == 0 and prefetched is not None
-                        else await read(connector._request_order_fills, order, after=after, limit=100))
-            if str(response.get("code")) != "0" or not isinstance(response.get("data"), list):
-                raise ValueError("Incomplete terminal fills")
-            page = response["data"]
-            self.terminal_stages[client_id] = 'fill_identity'
-            for fill in page:
-                identity = str(fill["tradeId"])
-                if identity in fills or str(fill["ordId"]) != order.exchange_order_id:
-                    raise ValueError("Overlapping fill identities")
-                size = Decimal(fill["fillSz"])
-                if not size.is_finite() or size <= 0:
-                    raise ValueError("Invalid fill quantity")
-                seen_amount += size
-                fills[identity] = fill
-            if len(page) < 100 or seen_amount == expected_amount:
-                break
-            after = str(page[-1].get("billId") or "")
-            if not after or after in cursors or page_index == 99:
-                raise ValueError("Incomplete fill pagination")
-            cursors.add(after)
+        fills, total = await self._terminal_fills(connector, order, read, expected_amount, prefetched)
+        # Status can expose a terminal match before the fills endpoint does.
+        # Give a short page one fresh read before the service starts backoff.
+        if not apply_terminal and len(fills) < 100 and expected_amount.is_finite() and total < expected_amount:
+            self.terminal_stages[client_id] = 'fill_coverage'
+            await asyncio.sleep(.15)
+            fills, total = await self._terminal_fills(connector, order, read, expected_amount)
         self.terminal_stages[client_id] = 'fill_coverage'
-        total = sum((Decimal(fill["fillSz"]) for fill in fills.values()), ZERO)
         if total != expected_amount or (first["state"] == "filled" and total != order.amount):
             raise ValueError("Terminal cumulative fills are incomplete")
         self.terminal_stages[client_id] = 'order_recheck'
@@ -531,6 +512,34 @@ class SpotOutflowGuard:
                 raise ValueError('Native terminal fill quantity does not match the proof')
         self.projection.confirm_terminal(client_id, total)
         return True
+
+    async def _terminal_fills(self, connector, order, read, expected_amount, prefetched=None):
+        fills, after, cursors = {}, None, set()
+        seen_amount = ZERO
+        for page_index in range(100):
+            self.terminal_stages[order.client_order_id] = 'fills_read'
+            response = (prefetched if page_index == 0 and prefetched is not None
+                        else await read(connector._request_order_fills, order, after=after, limit=100))
+            if str(response.get("code")) != "0" or not isinstance(response.get("data"), list):
+                raise ValueError("Incomplete terminal fills")
+            page = response["data"]
+            self.terminal_stages[order.client_order_id] = 'fill_identity'
+            for fill in page:
+                identity = str(fill["tradeId"])
+                if identity in fills or str(fill["ordId"]) != order.exchange_order_id:
+                    raise ValueError("Overlapping fill identities")
+                size = Decimal(fill["fillSz"])
+                if not size.is_finite() or size <= 0:
+                    raise ValueError("Invalid fill quantity")
+                seen_amount += size
+                fills[identity] = fill
+            if len(page) < 100 or seen_amount == expected_amount:
+                break
+            after = str(page[-1].get("billId") or "")
+            if not after or after in cursors or page_index == 99:
+                raise ValueError("Incomplete fill pagination")
+            cursors.add(after)
+        return fills, seen_amount
 
     def status(self):
         self._mark_terminal_orders()

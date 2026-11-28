@@ -165,8 +165,11 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids):
         if unjournaled != anchor['prefix_unjournaled_fills']:
             return None
         work = and_(RuntimeJournal.kind == 'fill', RuntimeJournal.id > anchor['journal_watermark'])
-        expected = connection.scalar(select(func.count()).select_from(RuntimeJournal).where(work))
-        covered = connection.scalar(select(func.count()).select_from(RuntimeJournal).join(TradeFill, fill_identity()).where(work))
+        # The match uses the full TradeFill primary key, so unmatched journal
+        # entries can be detected while counting the suffix in one pass.
+        expected, covered = connection.execute(select(func.count(), func.count(TradeFill.order_id))
+                                               .select_from(RuntimeJournal).outerjoin(TradeFill, fill_identity())
+                                               .where(work)).one()
         if expected != covered:
             return None
         value = dict(financial_hash=checkpoint.financial_hash, bindings_hash=checkpoint.bindings_hash,

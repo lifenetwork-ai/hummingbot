@@ -516,6 +516,7 @@ def test_native_execution_without_commit_receipt_keeps_terminal_and_buy_fence(ow
     finally:
         event.remove(owned.engine, 'commit', fail_commit)
     owned.market._request_order_update = AsyncMock(side_effect=OSError('SECRET-CANARY'))
+    owned.market._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
     with pytest.raises(SubmissionBlocked, match='terminal fill reconciliation is incomplete'):
         asyncio.run(owned.owner.spot_outflow.reconcile_terminal(all_orders=True))
     assert set(owned.owner.spot_outflow.terminal_pending) == {'a'}

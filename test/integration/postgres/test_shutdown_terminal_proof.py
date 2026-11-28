@@ -66,7 +66,8 @@ def test_prepared_cutover_retries_only_transient_venue_reads(owned, failure):
     assert not owned.owner.allow_new_orders
 
 
-def test_sideways_rollover_proves_twenty_orders_with_six_shared_read_slots(owned):
+@pytest.mark.parametrize('prepared_handoff, read_slots', [(False, 6), (True, 10)])
+def test_sideways_rollover_proves_twenty_orders_with_bounded_shared_reads(owned, prepared_handoff, read_slots):
     core = reconciliation_core(owned)
     core.strategy.executor_orchestrator = object()
     core.cancel_outstanding_orders = AsyncMock(return_value=True)
@@ -97,8 +98,8 @@ def test_sideways_rollover_proves_twenty_orders_with_six_shared_read_slots(owned
         return True
 
     core.shutdown = shutdown
-    assert owned.loop.run_until_complete(owned.owner.shutdown_core(core))
-    assert peak == 6
+    assert owned.loop.run_until_complete(owned.owner.shutdown_core(core, keep_market_data=prepared_handoff))
+    assert peak == read_slots
     assert [call.args[0] for call in owned.market._request_order_status.await_args_list].count(orders[0]) == 2
     assert owned.market._all_trade_updates_for_order.await_count == 40
     assert owned.market._order_tracker.process_order_update.await_count == 40
@@ -232,7 +233,8 @@ def test_fresh_post_checkpoint_proof_still_detects_a_late_fill(owned, monkeypatc
 
 
 @pytest.mark.parametrize('fills_changed', [False, True])
-def test_shutdown_prefetches_fills_and_reloads_a_page_behind_terminal_status(owned, monkeypatch, fills_changed):
+@pytest.mark.parametrize('shutdown', [False, True])
+def test_terminal_proof_prefetches_fills_and_reloads_a_page_behind_status(owned, monkeypatch, fills_changed, shutdown):
     _, order, state, fills, requests = canceled_buy(owned, monkeypatch)
     guard = owned.owner.spot_outflow
     read_status = owned.market._request_order_update.side_effect
@@ -257,11 +259,33 @@ def test_shutdown_prefetches_fills_and_reloads_a_page_behind_terminal_status(own
 
     owned.market._request_order_update.side_effect = status
     owned.market._request_order_fills.side_effect = trades
-    assert owned.loop.run_until_complete(
-        asyncio.wait_for(guard.refresh_canceled_order(owned.market, order), timeout=1))
+    proof = (guard.refresh_canceled_order(owned.market, order) if shutdown else guard.reconcile_terminal())
+    assert owned.loop.run_until_complete(asyncio.wait_for(proof, timeout=1))
     assert requests.count('status') == 2
     assert requests.count('fills') == 1 + int(fills_changed)
     assert order.executed_amount_base == (3 if fills_changed else 2)
+
+
+@pytest.mark.parametrize('visible_on_retry', [False, True])
+def test_runtime_fill_coverage_rechecks_once_before_backing_off(owned, monkeypatch, visible_on_retry):
+    _, order, _, fills, _ = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    attempts = 0
+
+    async def trades(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        visible = fills if visible_on_retry and attempts >= 3 else []
+        if not visible:
+            assert order.client_order_id in guard.projection.reservations
+        return dict(code='0', data=visible)
+
+    owned.market._request_order_fills.side_effect = trades
+    assert owned.loop.run_until_complete(guard.reconcile_terminal()) is visible_on_retry
+    assert attempts == 3  # Speculative page, fresh page, one visibility retry.
+    assert (order.client_order_id not in guard.projection.reservations) is visible_on_retry
+    if not visible_on_retry:
+        assert guard.terminal_reason_code() == 'spot_outflow_terminal_fill_coverage'
 
 
 def test_changed_terminal_terms_keep_reservation_and_checkpoint_fence(owned, monkeypatch):

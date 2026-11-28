@@ -484,6 +484,31 @@ def test_received_transport_evidence_passes_queued_recorder_work(owned):
     assert observed == [{'http_status': 200, 'code': '0'}]
 
 
+def test_transport_receipt_batch_commits_in_one_statement_or_leaves_every_receipt_unchanged(owned):
+    for identity in ('first', 'second'):
+        intent(owned, identity)
+        owned.owner._record_send_attempt(identity, {'clOrdId': identity}, 123456, {})
+    receipt = {'http_status': 200, 'code': '0'}
+    statements = []
+
+    def capture(connection, _cursor, sql, _parameters, _context, _executemany):
+        if 'UPDATE submission_attempts' in sql:
+            statements.append(connection.connection.driver_connection.autocommit)
+
+    event.listen(owned.engine, 'before_cursor_execute', capture)
+    try:
+        with pytest.raises(SubmissionBlocked, match='no durable submission attempt'):
+            owned.owner._write_order_receipts({'first': receipt, 'missing': receipt})
+        with owned.manager.get_new_session() as db:
+            assert all(row.receipt is None for row in db.query(SubmissionAttempt))
+        owned.owner._write_order_receipts({'first': receipt, 'second': receipt})
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', capture)
+    assert statements == [True, True]
+    with owned.manager.get_new_session() as db:
+        assert {row.order_id: row.receipt for row in db.query(SubmissionAttempt)} == {'first': receipt, 'second': receipt}
+
+
 def test_later_receipt_does_not_pass_an_already_waiting_send(owned, monkeypatch):
     intent(owned, 'ready')
     intent(owned, 'in-flight')
@@ -607,35 +632,29 @@ def test_receipt_batch_rejects_partial_writes_and_lost_ownership(owned, failure)
         assert all(row.state == 'possibly_sent' and row.receipt is None for row in db.query(SubmissionAttempt))
 
 
-@pytest.mark.parametrize('committed', [False, True], ids=['receipt-rolled-back', 'receipt-commit-reply-lost'])
-def test_receipt_commit_failure_never_returns_an_ack_or_repeats_transport(owned, monkeypatch, committed):
+@pytest.mark.parametrize('committed', [False, True], ids=['receipt-not-delivered', 'receipt-reply-lost'])
+def test_receipt_commit_failure_never_returns_an_ack_or_repeats_transport(owned, committed):
     intent(owned)
     raw = owned.owner.connection.connection.driver_connection
-    commit = type(raw).commit
-    wrote_receipt = False
+    attempted = []
 
-    def observe(connection, cursor, statement, *_):
-        nonlocal wrote_receipt
-        if connection is owned.owner.connection and statement.startswith('UPDATE submission_attempts SET receipt='):
-            wrote_receipt = True
-
-    def disconnect(connection):
-        if connection is raw and wrote_receipt:
+    def disconnect(cursor, statement, parameters, context):
+        if cursor.connection is raw and statement.startswith('UPDATE submission_attempts SET receipt='):
+            attempted.append(statement)
+            assert raw.autocommit
             if committed:
-                commit(connection)
-            connection.close()
-            raise OperationalError('test lost receipt COMMIT response')
-        return commit(connection)
+                cursor.execute(statement, parameters)
+            raw.close()
+            raise OperationalError('test lost implicit receipt response')
 
-    monkeypatch.setattr(type(raw), 'commit', disconnect)
-    event.listen(owned.engine, 'after_cursor_execute', observe)
+    event.listen(owned.engine, 'do_execute', disconnect)
     rest, transport = assistant()
     try:
-        with pytest.raises(DBAPIError):
+        with pytest.raises(OwnershipLost):
             owned.loop.run_until_complete(send(rest, 'order-1'))
     finally:
-        event.remove(owned.engine, 'after_cursor_execute', observe)
-    assert wrote_receipt and owned.owner.lost and not owned.owner.transport_tasks
+        event.remove(owned.engine, 'do_execute', disconnect)
+    assert len(attempted) == 1 and owned.owner.lost and not owned.owner.transport_tasks
     transport.call.assert_awaited_once()
     with owned.manager.get_new_session() as db:
         row = db.get(SubmissionAttempt, 'order-1')
