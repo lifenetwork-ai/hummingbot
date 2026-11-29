@@ -23,6 +23,7 @@ from hummingbot.core.spot_outflow import (
     SpotOutflowPolicy,
     SpotOutflowProjection,
 )
+from hummingbot.core.spot_terminal_proof import committed_fill_receipt, committed_full_fill
 from hummingbot.core.utils.read_retry import shutdown_order_read
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
@@ -37,6 +38,7 @@ class SpotOutflowGuard:
         self.pending = []
         self.pending_overflow = False
         self.orders = {}
+        self._recorded_creations = {}
         # Insertion order is retry order. Failed proofs rotate behind orders
         # that have not had a turn; repeated observations do not reset it.
         self.terminal_pending = {}
@@ -300,10 +302,16 @@ class SpotOutflowGuard:
     def release_unsent(self, client_id):
         if self.projection is not None:
             self.projection.release_unsent(client_id)
-        self.orders.pop(client_id, None)
-        self.terminal_pending.pop(client_id, None)
-        self.terminal_stages.pop(client_id, None)
-        self.terminal_failures.pop(client_id, None)
+        self._forget_terminal_order(client_id)
+
+    def creation_committed(self, connector, event):
+        retained = self.orders.get(event.order_id)
+        if retained is not None and retained[0] is connector:
+            # Publish an immutable snapshot of the committed terms. The
+            # event itself is also forwarded to connector listeners.
+            terms = (event.exchange_order_id, event.trading_pair, event.type,
+                     event.amount, event.price, event.creation_timestamp)
+            self._recorded_creations[event.order_id] = (retained[1], terms)
 
     def mark_terminal_pending(self, client_id):
         first = not self.terminal_pending
@@ -351,7 +359,6 @@ class SpotOutflowGuard:
 
     def _confirm_committed_fill(self, client_id):
         from hummingbot.connector.markets_recorder import MarketsRecorder
-        from hummingbot.core.spot_terminal_proof import committed_full_fill
         connector, order = self.orders[client_id]
         if not committed_full_fill(self.projection, connector, order):
             return False
@@ -395,6 +402,7 @@ class SpotOutflowGuard:
         # including committed fills whose exchange timestamp is still future.
         self.terminal_pending.pop(client_id, None)
         self.orders.pop(client_id, None)
+        self._recorded_creations.pop(client_id, None)
         self.terminal_stages.pop(client_id, None)
         self.terminal_failures.pop(client_id, None)
 
@@ -485,22 +493,32 @@ class SpotOutflowGuard:
         self.terminal_stages[client_id] = 'recording'
         recorder = MarketsRecorder._shared_instance
         async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
-            if apply_terminal:
-                self._check_terminal_identity(connector, order)
-            created = BuyOrderCreatedEvent(
-                timestamp=int(first["uTime"]) / 1000, type=order.order_type, trading_pair=order.trading_pair,
-                amount=order.amount, price=order.price, order_id=client_id, creation_timestamp=order.creation_timestamp,
-                exchange_order_id=order.exchange_order_id,
-            )
-            cancelled = await recorder.persist_order_update(
-                connector, [(MarketEvent.BuyOrderCreated, created)], dict(connector.tracking_states),
-            )
-            recorder.finish_recorded_order_creation(connector, created)
-            if cancelled is not None:
-                raise cancelled
+            self._check_terminal_identity(connector, order)
+            recorded_order, recorded_terms = self._recorded_creations.get(client_id, (None, None))
+            terms = (order.exchange_order_id, order.trading_pair, order.order_type,
+                     order.amount, order.price, order.creation_timestamp)
+            if recorded_order is not order or recorded_terms != terms:
+                created = BuyOrderCreatedEvent(
+                    timestamp=int(first["uTime"]) / 1000, type=order.order_type, trading_pair=order.trading_pair,
+                    amount=order.amount, price=order.price, order_id=client_id, creation_timestamp=order.creation_timestamp,
+                    exchange_order_id=order.exchange_order_id,
+                )
+                cancelled = await recorder.persist_order_update(
+                    connector, [(MarketEvent.BuyOrderCreated, created)], dict(connector.tracking_states),
+                )
+                recorder.finish_recorded_order_creation(connector, created)
+                if cancelled is not None:
+                    raise cancelled
             for raw in fills.values():
                 fill = connector._trade_update_from_fill(order, raw)
-                await connector._order_tracker.persist_proved_trade(recorder, order, fill)
+                native = order.order_fills.get(fill.trade_id)
+                # Websocket order updates may carry a different timestamp
+                # from REST fills. The recorder deduplicates the execution
+                # identity and economics while preserving the committed time.
+                if not (native is not None
+                        and native._replace(fill_timestamp=fill.fill_timestamp, is_taker=fill.is_taker) == fill
+                        and committed_fill_receipt(self.projection, connector, order, fill.trade_id, fill) is not None):
+                    await connector._order_tracker.persist_proved_trade(recorder, order, fill)
             recorder.sql_manager.assert_persistence_healthy()
         if apply_terminal:
             # Keep native fill-before-terminal ordering. The converter is the

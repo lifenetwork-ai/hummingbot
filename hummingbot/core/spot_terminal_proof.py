@@ -11,8 +11,25 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.spot_outflow import MAX_ORDER_FILLS
 
 
-def committed_full_fill(projection, connector, order):
+def committed_fill_receipt(projection, connector, order, identity, native):
     from hummingbot.connector.markets_recorder import MarketsRecorder
+
+    key = connector.name, order.client_order_id, identity
+    saved = projection.entries.get(key)
+    if (not isinstance(identity, str) or not isinstance(native.trade_id, str)
+            or not native.trade_id.isascii() or not native.trade_id.isdigit()
+            or saved is None or saved[2] is None
+            or native.trade_id != identity or native.client_order_id != order.client_order_id
+            or native.exchange_order_id != order.exchange_order_id or native.trading_pair != order.trading_pair
+            or native.fill_base_amount <= 0 or native.fill_price <= 0
+            or native.fill_base_amount != Decimal(saved[1]) or native.fill_price != Decimal(saved[4][0])
+            or saved[4][1] != 'BUY' or native.fill_quote_amount != native.fill_base_amount * native.fill_price
+            or not MarketsRecorder._same_trade_fee(json.loads(saved[4][2]), native.fee.to_json())):
+        return None
+    return saved
+
+
+def committed_full_fill(projection, connector, order):
     if (projection is None or projection.reason() is not None or connector.name != 'okx'
             or order.trade_type != TradeType.BUY or order.current_state != OrderState.FILLED
             or not order.exchange_order_id or order.trading_pair != projection.pair):
@@ -28,16 +45,8 @@ def committed_full_fill(projection, connector, order):
     applied_count = 0
     for identity, native in order.order_fills.items():
         key = connector.name, order.client_order_id, identity
-        saved = projection.entries.get(key)
-        if (not isinstance(identity, str) or not isinstance(native.trade_id, str)
-                or not native.trade_id.isascii() or not native.trade_id.isdigit()
-                or saved is None or saved[2] is None
-                or native.trade_id != identity or native.client_order_id != order.client_order_id
-                or native.exchange_order_id != order.exchange_order_id or native.trading_pair != order.trading_pair
-                or native.fill_base_amount <= 0 or native.fill_price <= 0
-                or native.fill_base_amount != Decimal(saved[1]) or native.fill_price != Decimal(saved[4][0])
-                or saved[4][1] != 'BUY' or native.fill_quote_amount != native.fill_base_amount * native.fill_price
-                or not MarketsRecorder._same_trade_fee(json.loads(saved[4][2]), native.fee.to_json())):
+        saved = committed_fill_receipt(projection, connector, order, identity, native)
+        if saved is None:
             return False
         # A future fill is already durable and charged as reserved risk. Its
         # quantity enters the rolling window only once the clock passes it.

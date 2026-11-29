@@ -14,8 +14,10 @@ from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import TradeFeeSchema
+from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
 owned = _owned
@@ -286,6 +288,52 @@ def test_runtime_fill_coverage_rechecks_once_before_backing_off(owned, monkeypat
     assert (order.client_order_id not in guard.projection.reservations) is visible_on_retry
     if not visible_on_retry:
         assert guard.terminal_reason_code() == 'spot_outflow_terminal_fill_coverage'
+
+
+@pytest.mark.parametrize('proof', ['committed', 'zero', 'missing_creation', 'missing_fill', 'mixed_fills', 'conflicting_fee'])
+def test_terminal_proof_reuses_exact_commits_and_records_only_missing_evidence(owned, monkeypatch, proof):
+    _, order, state, fills, requests = canceled_buy(owned, monkeypatch)
+    recorder, market = owned.recorder, owned.market
+    guard = owned.owner.spot_outflow
+    if proof == 'zero':
+        state['accFillSz'] = '0'
+        fills.clear()
+    if proof == 'mixed_fills':
+        state['accFillSz'] = '3'
+        fills.append(dict(fills[0], tradeId='2', billId='2', fillSz='1', fee='-.1'))
+    if proof != 'missing_creation':
+        recorder._did_create_order(MarketEvent.BuyOrderCreated.value, market, BuyOrderCreatedEvent(
+            timestamp=order.creation_timestamp, type=order.order_type, trading_pair=order.trading_pair,
+            amount=order.amount, price=order.price, order_id=order.client_order_id,
+            creation_timestamp=order.creation_timestamp, exchange_order_id=order.exchange_order_id))
+    if fills and proof != 'missing_fill':
+        update = market._trade_update_from_fill(order, fills[0])
+        # The private order feed reports the order update time, while the
+        # fills endpoint uses the timestamp of the execution.
+        update = update._replace(fill_timestamp=update.fill_timestamp - .05)
+        owned.loop.run_until_complete(market._order_tracker._apply_recorded_trade_update(recorder, update))
+    if proof == 'conflicting_fee':
+        fills[0]['fee'] = '-.3'
+    creation = AsyncMock(wraps=recorder.persist_order_update)
+    fill = AsyncMock(wraps=recorder.persist_fill)
+    monkeypatch.setattr(recorder, 'persist_order_update', creation)
+    monkeypatch.setattr(recorder, 'persist_fill', fill)
+
+    assert owned.loop.run_until_complete(guard.reconcile_terminal()) is (proof != 'conflicting_fee')
+    assert requests == ['status', 'fills', 'status']
+    assert creation.await_count == int(proof == 'missing_creation')
+    assert fill.await_count == int(proof in ('missing_fill', 'mixed_fills', 'conflicting_fee'))
+    with owned.manager.get_new_session() as db:
+        assert not db.get(Order, order.client_order_id).creation_pending
+        assert db.query(TradeFill).count() == len(fills)
+    if proof == 'conflicting_fee':
+        assert order.client_order_id in guard.terminal_pending
+        assert guard.projection.reserved() == Decimal('30.3')
+    else:
+        assert order.client_order_id not in guard.terminal_pending
+        assert guard.projection.reserved() == 0
+        assert guard.projection.net == sum((-Decimal(raw['fee']) + Decimal(raw['fillSz']) * Decimal(raw['fillPx'])
+                                           for raw in fills), Decimal(0))
 
 
 def test_changed_terminal_terms_keep_reservation_and_checkpoint_fence(owned, monkeypatch):

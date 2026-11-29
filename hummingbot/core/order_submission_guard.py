@@ -226,6 +226,12 @@ def fill_committed(row) -> None:
         _guard.fill_committed(row)
 
 
+def spot_outflow_creation_committed(engine, connector, event):
+    outflow = getattr(_guard, 'spot_outflow', None)
+    if outflow is not None and _guard.engine is engine and postgres_requested():
+        outflow.creation_committed(connector, event)
+
+
 def spot_outflow_terminal_committed(connector, order):
     outflow = getattr(_guard, 'spot_outflow', None)
     if outflow is not None and postgres_requested():

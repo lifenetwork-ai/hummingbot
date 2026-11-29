@@ -1569,6 +1569,10 @@ class MarketsRecorder:
     def finish_recorded_order_creation(self, market, evt):
         if evt.exchange_order_id and self._uses_reconstruction_history(market):
             market.add_exchange_order_ids_from_market_recorder({evt.exchange_order_id: evt.order_id})
+        if self.durable_position_checkpoints and market.name == 'okx' and isinstance(evt, BuyOrderCreatedEvent):
+            from hummingbot.core.order_submission_guard import spot_outflow_creation_committed
+
+            spot_outflow_creation_committed(self._sql_manager.engine, market, evt)
 
     @staticmethod
     def _add_order_status(session: Session, order: Order, timestamp: int, status: str) -> None:
