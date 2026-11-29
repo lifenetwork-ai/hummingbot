@@ -1070,7 +1070,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 pending_levels.add(executor.config.level_id)
             if executor.is_active or retiring:
                 level = executor.config.level_id if retiring else executor.custom_info.get('level_id')
-                self._quote_reason('active_executor', executor.config.side, level_id=level)
+                self._quote_reason('active_executor', executor.config.side, level_id=level,
+                                   trace_reason='executor_retiring' if retiring else None)
             elif (executor.close_type == CloseType.STOP_LOSS
                   and self.market_data_provider.time() - executor.close_timestamp < self.config.cooldown_time):
                 self._quote_reason('cooldown', executor.config.side, level_id=executor.custom_info.get('level_id'))

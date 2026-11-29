@@ -147,6 +147,84 @@ def test_quote_milestones_bound_pending_state_and_do_not_link_stale_fills():
     assert tracer.record_quote_marker('quote.sell_open', 'order-79')['replaces'] == 'fill-79'
 
 
+def test_quote_trace_resumes_controller_observations_after_a_rejection():
+    now, records = [10_000_000_000], []
+    tracer = EngineDiagnostics(clock=lambda: now[0], emit=records.append)
+    tracer._started = True
+    tracer.record_quote_marker('quote.buy_fill', 'filled', lane='level', controller='controller')
+    tracer.record_quote_handoff('level', 'release_report_at_ns', 'filled')
+    tracer.record_quote_controller('controller', 'wait', lane='level', reason='session_not_admitted')
+    now[0] += 1_000_000_000
+    tracer.record_quote_handoff('level', 'first_proposal_at_ns', None, executor='first')
+    first_proposal = now[0]
+    tracer.record_quote_attempt('first', 'submitted', 'rejected')
+    tracer.record_quote_controller('controller', 'wait', lane='level', reason='before_rejection')
+    tracer.record_quote_attempt('first', 'rejected', 'rejected', reason='QuoteRefreshRequired')
+    rejected_at = now[0]
+
+    now[0] += 1_000_000_000
+    tracer.record_quote_controller('controller', 'wait', lane='level', reason='executor_retiring')
+    now[0] += 1_000_000_000
+    tracer.record_quote_controller('controller', 'wait', lane='level', reason='allocation_budget_exhausted')
+    now[0] += 3_000_000_000
+    tracer.record_quote_controller('controller', 'cycle')
+    tracer.record_quote_controller('controller', 'evaluate')
+    tracer.record_quote_controller('controller', 'wait', lane='level', reason='allocation_budget_exhausted')
+    tracer._beat_ns = now[0]
+    tracer.watch_once()
+    pending, = [row['pending'][0] for row in records if row['event'] == 'spot_buy_replacement_slow']
+    assert pending['waiting_for'] == 'reproposal'
+    assert pending['retry_pending_at_ns'] == rejected_at
+    assert pending['retry_last_cycle_at_ns'] == pending['retry_last_evaluation_at_ns'] == now[0]
+    assert [row['reason_code'] for row in pending['retry_waits']] == ['rejected', 'executor_retiring', 'allocation_budget_exhausted']
+    assert pending['retry_waits'][-1]['last_observed_at_ns'] == now[0]
+
+    now[0] += 1_000_000_000
+    tracer.record_quote_handoff('level', 'first_proposal_at_ns', None, executor='second')
+    tracer.record_quote_attempt('second', 'submitted', 'replacement')
+    tracer.record_quote_controller('controller', 'wait', lane='level', reason='after_reproposal')
+    tracer.record_quote_marker('quote.buy_send', 'replacement', lane='level', executor='second')
+    now[0] += 100_000_000
+    opened = tracer.record_quote_marker('quote.buy_open', 'replacement')
+    assert opened['first_proposal_at_ns'] == first_proposal
+    assert [row['reason_code'] for row in opened['proposal_waits']] == ['session_not_admitted', 'proposed']
+    assert [row['reason_code'] for row in opened['retry_waits']] == [
+        'rejected', 'executor_retiring', 'allocation_budget_exhausted', 'proposed',
+    ]
+    assert opened['retry_waits'][-1]['at_ns'] == opened['replacement_proposal_at_ns']
+    assert 'retry_pending_at_ns' not in opened
+    assert len(pending['retry_waits']) == 3
+
+
+@pytest.mark.parametrize('next_attempt', ['reproposal', 'resubmission', 'overlapping_proposal'])
+def test_quote_trace_reports_dispatch_for_the_new_attempt_after_a_prior_send(next_attempt):
+    now, records = [10_000_000_000], []
+    tracer = EngineDiagnostics(clock=lambda: now[0], emit=records.append)
+    tracer._started = True
+    tracer.record_quote_marker('quote.sell_fill', 'filled', lane='level', controller='controller')
+    tracer.record_quote_handoff('level', 'first_proposal_at_ns', None, executor='first')
+    tracer.record_quote_attempt('first', 'submitted', 'old-order')
+    tracer.record_quote_marker('quote.sell_send', 'old-order', lane='level', executor='first')
+    now[0] += 1_000_000_000
+    if next_attempt == 'overlapping_proposal':
+        tracer.record_quote_handoff('level', 'first_proposal_at_ns', None, executor='second')
+    tracer.record_quote_attempt('first', 'rejected', 'old-order')
+    now[0] += 1_000_000_000
+    if next_attempt == 'reproposal':
+        tracer.record_quote_handoff('level', 'first_proposal_at_ns', None, executor='second')
+    elif next_attempt == 'resubmission':
+        tracer.record_quote_attempt('first', 'submitted', 'new-order')
+    tracer.record_quote_attempt('first', 'rejected', 'old-order')  # A duplicate for the old attempt.
+    now[0] += 5_000_000_000
+    tracer._beat_ns = now[0]
+    tracer.watch_once()
+    pending, = [row['pending'][0] for row in records if row['event'] == 'spot_sell_replacement_slow']
+    assert pending['waiting_for'] == 'dispatch'
+    assert 'retry_pending_at_ns' not in pending
+    expected = {'reproposal': ['rejected', 'proposed'], 'resubmission': ['rejected', 'resubmitted'], 'overlapping_proposal': []}
+    assert [row['reason_code'] for row in pending.get('retry_waits', ())] == expected[next_attempt]
+
+
 @pytest.mark.parametrize('reprice', [False, True])
 @pytest.mark.parametrize('slow', [False, True])
 def test_spot_sell_warning_joins_executor_stages_and_keeps_only_slow_replacements(monkeypatch, reprice, slow):
@@ -259,7 +337,10 @@ def test_large_replacement_and_pending_traces_are_both_delivered_within_log_limi
     samples = [dict(order=f'order-{i}', fill_at_ns=10**15, release_report_at_ns=10**15 + 1,
                     first_controller_cycle_at_ns=10**15 + 2, last_controller_cycle_at_ns=10**15 + 3,
                     first_proposal_evaluation_at_ns=10**15 + 4, last_proposal_evaluation_at_ns=10**15 + 5,
-                    max_controller_cycle_gap_ms=2000, proposal_waits=waits, outflow_preview=outflow) for i in range(8)]
+                    max_controller_cycle_gap_ms=2000, proposal_waits=waits, outflow_preview=outflow,
+                    last_proposal_at_ns=10**15 + 6, last_proposal_executor='a' * 16, last_submit_at_ns=10**15 + 7,
+                    retry_last_cycle_at_ns=10**15 + 8, retry_last_evaluation_at_ns=10**15 + 9, retry_waits=waits)
+               for i in range(8)]
     payload = dict(event='spot_buy_replacement_slow', replacements=samples, pending=samples, pending_count=24, dropped=3)
     assert len(json.dumps(payload).encode()) > 24000
     assert tracer._deliver(payload)

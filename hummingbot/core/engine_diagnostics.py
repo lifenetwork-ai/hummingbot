@@ -623,15 +623,16 @@ class EngineDiagnostics:
         self._submission_recent.append(row)
 
     @staticmethod
-    def _record_proposal_wait(timings, now, reason):
-        history = timings.get('proposal_waits', ())
+    def _record_proposal_wait(timings, now, reason, *, field='proposal_waits'):
+        history = timings.get(field, ())
         if history and history[-1]['reason_code'] == reason:
-            timings['proposal_waits'] = (*history[:-1], dict(history[-1], last_observed_at_ns=now))
+            timings[field] = (*history[:-1], dict(history[-1], last_observed_at_ns=now))
             return
         if len(history) == 4:
             history = (*history[:1], *history[-2:])
-            timings['proposal_waits_dropped'] = timings.get('proposal_waits_dropped', 0) + 1
-        timings['proposal_waits'] = (*history, dict(at_ns=now, reason_code=reason))
+            dropped = field + '_dropped'
+            timings[dropped] = timings.get(dropped, 0) + 1
+        timings[field] = (*history, dict(at_ns=now, reason_code=reason))
 
     def record_quote_controller(self, controller, stage, *, lane=None, reason=None):
         if reason is not None and not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', reason):
@@ -646,6 +647,14 @@ class EngineDiagnostics:
                     continue
                 timings = fill[2]
                 released = timings.get('release_report_at_ns')
+                if 'retry_pending_at_ns' in timings:
+                    if stage == 'cycle':
+                        timings['retry_last_cycle_at_ns'] = now
+                    elif stage == 'evaluate':
+                        timings['retry_last_evaluation_at_ns'] = now
+                    elif reason is not None:
+                        self._record_proposal_wait(timings, now, reason, field='retry_waits')
+                    continue
                 if released is None or 'first_proposal_at_ns' in timings:
                     continue
                 if stage == 'cycle':
@@ -676,6 +685,9 @@ class EngineDiagnostics:
             if field == 'first_proposal_at_ns' and executor and executor not in self._quote_attempts:
                 timings.setdefault('first_proposal_executor', executor)
                 timings['proposal_count'] = timings.get('proposal_count', 0) + 1
+                timings.update(last_proposal_at_ns=now, last_proposal_executor=executor)
+                if timings.pop('retry_pending_at_ns', None) is not None:
+                    self._record_proposal_wait(timings, now, 'proposed', field='retry_waits')
                 if len(self._quote_attempts) >= _QUOTE_LIMIT:
                     del self._quote_attempts[next(iter(self._quote_attempts))]
                 self._quote_attempts[executor] = dict(lane=lane, replaces=fill[0], replacement_proposal_at_ns=now)
@@ -695,9 +707,19 @@ class EngineDiagnostics:
             elif stage == 'submitted' and order and order != attempt.get('order'):
                 attempt.update(order=order, replacement_submit_at_ns=now)
                 timings['submit_count'] = timings.get('submit_count', 0) + 1
-            elif stage == 'rejected' and order and order == attempt.get('order'):
-                timings['last_rejection'] = dict(executor=executor, order=order, at_ns=now,
-                                                 reason_code=_QUOTE_REJECTION_CODES.get(reason, 'order_failure'))
+                if timings.get('last_proposal_executor') == executor:
+                    timings['last_submit_at_ns'] = now
+                    if timings.pop('retry_pending_at_ns', None) is not None:
+                        self._record_proposal_wait(timings, now, 'resubmitted', field='retry_waits')
+            elif stage == 'rejected' and order and order == attempt.get('order') and order != attempt.get('rejected_order'):
+                attempt['rejected_order'] = order
+                if timings.get('last_proposal_executor') == executor:
+                    timings['last_rejection'] = dict(executor=executor, order=order, at_ns=now,
+                                                     reason_code=_QUOTE_REJECTION_CODES.get(reason, 'order_failure'))
+                    timings['retry_pending_at_ns'] = now
+                    timings.pop('retry_last_cycle_at_ns', None)
+                    timings.pop('retry_last_evaluation_at_ns', None)
+                    self._record_proposal_wait(timings, now, 'rejected', field='retry_waits')
 
     def record_spot_buy_outflow(self, lane, reason, *, used=None, cap=None, required=None):
         if reason is not None and not re.fullmatch(r'spot_outflow_[a-z0-9_]{1,51}', reason):
@@ -925,8 +947,13 @@ class EngineDiagnostics:
                     del self._quote_fills[lane]
                     self._quote_counts[side]['expired'] += 1
                 if age >= _QUOTE_PENDING_WARNING_NS:
-                    waiting_for = ('open' if 'last_sent_at_ns' in timings else
-                                   'dispatch' if 'first_proposal_at_ns' in timings else 'proposal')
+                    if 'retry_pending_at_ns' in timings:
+                        waiting_for = 'reproposal'
+                    elif timings.get('last_sent_at_ns', -1) >= max(
+                            timings.get('last_proposal_at_ns', filled_at), timings.get('last_submit_at_ns', filled_at)):
+                        waiting_for = 'open'
+                    else:
+                        waiting_for = 'dispatch' if 'first_proposal_at_ns' in timings else 'proposal'
                     if waiting_for == 'proposal' and self._waiting_on_spot_outflow(timings, filled_at, now):
                         destination = blocked if report_blocked else None
                     else:
