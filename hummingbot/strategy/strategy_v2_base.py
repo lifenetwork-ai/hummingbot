@@ -991,6 +991,10 @@ class StrategyV2Base(StrategyPyBase):
         """
         Create a list of actions to store the executors that have been stopped.
         """
+        # A failed refresh leaves the last report visible, even after its
+        # executors have been durably archived and retired.
+        if self.controller_reports_error is not None:
+            return []
         potential_executors_to_store = self.filter_executors(
             executors=self.get_all_executors(),
             filter_func=lambda x: x.is_done)

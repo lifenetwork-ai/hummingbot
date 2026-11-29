@@ -6,11 +6,13 @@ from test.hummingbot.strategy_v2.executors.test_managed_terminal_publication imp
 )
 from test.hummingbot.strategy_v2.executors.test_terminal_position_checkpoint import fill
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.operational_warnings import DrawdownValuationUnavailable
+from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
 from hummingbot.strategy_v2.models.executors_info import PerformanceReport
 
@@ -81,3 +83,41 @@ async def test_failed_report_revokes_previously_published_readiness_until_succes
     monkeypatch.setattr(orchestrator, 'get_all_reports', original)
     strategy.update_executors_info()
     assert strategy.controller_reports_error is None and controller.executors_update_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_stale_report_does_not_requeue_archived_executors_on_the_clock(native_publication, monkeypatch):
+    strategy, orchestrator, executor, _, recorder, controller = native_publication(entry=True)
+    strategy.closed_executors_buffer = 0
+    executor._status = RunnableStatus.TERMINATED
+    recorder.archive_executors = AsyncMock(return_value=None)
+    orchestrator.cached_performance['maker'] = PerformanceReport()
+    monkeypatch.setattr(strategy, 'update_controllers_configs', lambda: None)
+    monkeypatch.setattr(strategy, 'create_actions_proposal', lambda: [])
+    monkeypatch.setattr(strategy, 'stop_actions_proposal', lambda: [])
+    strategy.market_data_provider.ready = True
+    strategy.on_tick()
+    await asyncio.wait_for(orchestrator._executor_archive_task, 1)
+    recorder.archive_executors.assert_awaited_once()
+    assert not orchestrator.active_executors['maker']
+    previous = controller.executors_info
+    assert [item.id for item in previous] == [executor.config.id]
+
+    original = orchestrator.get_all_reports
+
+    def failed():
+        raise DrawdownValuationUnavailable('okx_perpetual', 'LIFE-USDT', 'book_not_fresh', 11)
+
+    monkeypatch.setattr(orchestrator, 'get_all_reports', failed)
+    actions = []
+    monkeypatch.setattr(orchestrator, 'execute_action', actions.append)
+    for _ in range(24):
+        strategy.on_tick()
+    assert controller.executors_info is previous
+    assert not actions
+
+    monkeypatch.setattr(orchestrator, 'get_all_reports', original)
+    strategy.on_tick()
+    assert controller.executors_info == []
+    assert controller.executors_update_event.is_set()
+    assert not actions

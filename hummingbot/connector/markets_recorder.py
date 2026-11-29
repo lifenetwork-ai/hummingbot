@@ -280,11 +280,11 @@ class MarketsRecorder:
             if (active_guard() is not work.owner or work.owner.engine is not self._sql_manager.engine
                     or self.service_recorder_for(work.market) is not self):
                 raise SubmissionBlocked('The queued recorder event no longer belongs to the active owner.')
-            # Cancellations take only consecutive ordinary waiters. OPENs may
-            # also collect across one HTTP receipt on their separate queue.
+            # OPENs can collect across one HTTP receipt or final authority
+            # check, which keeps its turn ahead of the rest of the send queue.
             peers = slot.take_work(MAX_ORDER_ACK_BATCH - 1, lambda peer: (
                 isinstance(peer, _QueuedAcknowledgement) and peer.market is work.market and peer.owner is work.owner),
-                final=not cancellation, across_receipt=not cancellation)
+                final=not cancellation, across_send_write=not cancellation)
             results.extend([None] * len(peers))
             prepared = []
             now = asyncio.get_running_loop().time()

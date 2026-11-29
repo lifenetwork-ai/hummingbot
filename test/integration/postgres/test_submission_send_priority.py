@@ -30,7 +30,7 @@ class FIFOAdmission(asyncio.Lock):
     async def acquire(self, *, final=False, work=None, operation=None):
         return await super().acquire()
 
-    def take_work(self, maximum, compatible=None, *, final=False, across_receipt=False):
+    def take_work(self, maximum, compatible=None, *, final=False, across_send_write=False):
         return []
 
     def final_send(self, *, operation=None):
@@ -106,16 +106,16 @@ def test_ready_send_passes_admission_waiting_on_recorder(native, monkeypatch):
     assert not native.store.read()['recovery_state'].get('halt')
 
 
-@pytest.mark.parametrize('interleave_receipt', [False, True])
+@pytest.mark.parametrize('interleave', ['none', 'receipt', 'authority'])
 @pytest.mark.parametrize('size', [2, 10])
-def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native, monkeypatch, interleave_receipt, size):
+def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native, monkeypatch, interleave, size):
     ids = tuple(f'private-open-{index}' for index in range(size))
     receipt_id = 'http-response'
-    submitted_ids = (*ids, receipt_id) if interleave_receipt else ids
+    submitted_ids = (*ids, receipt_id) if interleave == 'receipt' else ids
     dispatched, all_dispatched = set(), asyncio.Event()
-    release_rest, release_receipt, receipt_queued = (asyncio.Event() for _ in range(3))
+    release_rest, release_receipt, interleaved_queued = (asyncio.Event() for _ in range(3))
     ack_queued = asyncio.Queue()
-    ordinary_observations, writes = [], []
+    ordinary_observations, authority_observations, writes = [], [], []
     reply = native.transport.call.side_effect
     slot = native.recorder.order_writes
     acquire = slot.acquire
@@ -132,8 +132,9 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
     async def observe_queue(**kwargs):
         if kwargs.get('operation') == 'open_ack':
             ack_queued.put_nowait(None)
-        if kwargs.get('operation') == 'transport_receipt':
-            receipt_queued.set()
+        if (kwargs.get('operation') == 'transport_receipt'
+                or asyncio.current_task().get_name() == 'interleaved-final-authority'):
+            interleaved_queued.set()
         return await acquire(**kwargs)
 
     async def persist_acks(market, prepared):
@@ -145,6 +146,11 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
             with native.manager.get_new_session() as db:
                 ordinary_observations.append([db.get(Order, identity).creation_pending for identity in ids])
 
+    async def final_authority():
+        async with slot.write('final_authority', final=True, respect_queued_writes=True):
+            with native.manager.get_new_session() as db:
+                authority_observations.append([db.get(Order, identity).creation_pending for identity in ids])
+
     async def exercise():
         with session_order_scope(native.session.id, native.session.generation):
             submissions = [asyncio.create_task(native.market._create_order(
@@ -152,20 +158,27 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
                 OrderType.LIMIT_MAKER, Decimal('10'))) for identity in submitted_ids]
         try:
             await asyncio.wait_for(all_dispatched.wait(), 3)
+            queued_writes = []
             async with slot:
-                prior = asyncio.create_task(ordinary_write())
-                await asyncio.sleep(0)
-                # Queue a response from a third order between the two private OPEN events.
+                if interleave != 'authority':
+                    queued_writes.append(asyncio.create_task(ordinary_write()))
+                    await asyncio.sleep(0)
+                # Queue a response or a final send check between the first two private OPEN events.
                 acks = []
                 for index, identity in enumerate(ids):
-                    if index == 1 and interleave_receipt:
-                        release_receipt.set()
-                        await asyncio.wait_for(receipt_queued.wait(), 3)
+                    if index == 1:
+                        if interleave == 'receipt':
+                            release_receipt.set()
+                            await asyncio.wait_for(interleaved_queued.wait(), 3)
+                        elif interleave == 'authority':
+                            queued_writes.append(asyncio.create_task(final_authority(), name='interleaved-final-authority'))
+                            await asyncio.wait_for(interleaved_queued.wait(), 3)
+                            queued_writes.append(asyncio.create_task(ordinary_write()))
                     acks.append(native.market._order_tracker.process_order_update(OrderUpdate(
                         trading_pair='LIFE-USDT', update_timestamp=time.time(), new_state=OrderState.OPEN,
                         client_order_id=identity, exchange_order_id='venue-' + identity)))
                     await asyncio.wait_for(ack_queued.get(), 3)
-            await asyncio.gather(prior, *acks)
+            await asyncio.gather(*queued_writes, *acks)
         finally:
             release_receipt.set()
             release_rest.set()
@@ -176,7 +189,8 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
     monkeypatch.setattr(native.recorder, '_persist_order_acknowledgements', persist_acks)
     native.loop.run_until_complete(asyncio.wait_for(exercise(), 10))
     assert ordinary_observations == [[False] * size]
-    assert writes == ([ids, (receipt_id,)] if interleave_receipt else [ids])
+    assert authority_observations == ([[False] * size] if interleave == 'authority' else [])
+    assert writes == ([ids, (receipt_id,)] if interleave == 'receipt' else [ids])
     assert native.transport.call.await_count == len(submitted_ids)
     assert not slot.locked()
     with native.manager.get_new_session() as db:
