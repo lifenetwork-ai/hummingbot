@@ -526,7 +526,8 @@ class BotStateStore:
             connection.execute(update(BotState).where(*condition).values(**values))
             return not error
 
-    def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change, risk_change=None):
+    def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change,
+                          risk_change=None, advisory_lock=None):
         from hummingbot.core.mm_session import MMSession
         with self.engine.begin() as connection:
             locked = select(BotState.mm_session, BotState.recovery_state).where(
@@ -534,11 +535,14 @@ class BotStateStore:
                 BotState.owner_generation == owner_generation, BotState.control_version == version,
             ).with_for_update().cte("locked_session").prefix_with("MATERIALIZED", dialect="postgresql")
             # Evaluate the clock only after the CTE produces the locked row.
-            statement = select(locked, func.extract("epoch", func.clock_timestamp()).label("database_now")).execution_options(
-                ownership_row_writer='session_update')
-            row = connection.execute(statement).mappings().first()
+            statement = select(locked, func.extract("epoch", func.clock_timestamp()).label("database_now"))
+            if advisory_lock is not None:
+                statement = statement.add_columns(case((advisory_lock, True), else_=False).label("owns_lock"))
+            row = connection.execute(statement.execution_options(ownership_row_writer="session_update")).mappings().first()
             if row is None or not owner_uuid or not row["mm_session"]:
                 raise ControlConflict("MM session owner/control version changed")
+            if advisory_lock is not None and not row["owns_lock"]:
+                raise ControlConflict("MM session advisory lock was lost")
             session = MMSession.model_validate(row["mm_session"])
             if session.id != session_id or session.generation != generation:
                 raise ControlConflict("MM session or random step changed")
@@ -556,5 +560,9 @@ class BotStateStore:
                 values["desired_state"] = "stopped"
             from hummingbot.model.mm_event import record_transition
             record_transition(connection, self.bot_id, row["mm_session"], values["mm_session"], version)
-            connection.execute(update(BotState).where(BotState.bot_id == self.bot_id).values(**values))
+            write = update(BotState).where(BotState.bot_id == self.bot_id).values(**values)
+            if advisory_lock is not None:
+                write = write.where(advisory_lock)
+            if connection.execute(write).rowcount != 1:
+                raise ControlConflict("MM session advisory lock was lost")
             return session

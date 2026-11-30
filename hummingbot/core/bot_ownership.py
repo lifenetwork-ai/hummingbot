@@ -1050,6 +1050,8 @@ class BotOwnership:
             raise cancelled
 
     async def _flush_order_receipts(self):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
         active = []
         try:
             while self._order_receipts:
@@ -1066,10 +1068,17 @@ class BotOwnership:
                         self._order_receipts.popleft()
                         receipts[identity] = receipt
                         active.append(stored)
-                    self._write_order_receipts(receipts)
+                    self.require_owner_connection()
+                    written, cancelled = await MarketsRecorder._drain_order_write(
+                        partial(self._write_order_receipts, receipts))
+                    if written != len(receipts):
+                        await self.observe_state(identity_only=True)
+                        raise SubmissionBlocked('A transport receipt has no durable submission attempt.')
                 for stored in active:
                     stored.set_result(None)
                 active.clear()
+                if cancelled is not None:
+                    raise cancelled
                 if self._order_receipts:
                     await asyncio.sleep(0)
         except BaseException as error:
@@ -1096,11 +1105,16 @@ class BotOwnership:
     def _write_order_receipts(self, receipts):
         from hummingbot.model.runtime_journal import SubmissionAttempt
 
-        connection = self.require_owner_connection()
+        # Serialize with a takeover, then check the dedicated backend's lock.
+        owner = (select(BotState.bot_id).where(
+            BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
+            BotState.owner_generation == self.generation).with_for_update(read=True)
+            .cte('receipt_owner').prefix_with('MATERIALIZED', dialect='postgresql'))
+        authority = select(case((self._advisory_lock_exists(), True), else_=False)).select_from(owner).scalar_subquery()
         received = values(column('identity', Text), column('receipt', JSONB),
                           name='received_orders').data(list(receipts.items()))
         statement = update(SubmissionAttempt).where(
-            SubmissionAttempt.order_id == received.c.identity, self._physical_owner_exists()
+            SubmissionAttempt.order_id == received.c.identity, authority,
         ).values(receipt=received.c.receipt)
         if len(receipts) > 1:
             # Lock the entire set before the update. A missing or concurrently
@@ -1108,18 +1122,10 @@ class BotOwnership:
             matched = (select(SubmissionAttempt.order_id).where(SubmissionAttempt.order_id.in_(receipts))
                        .with_for_update(key_share=True).subquery('receipt_attempts'))
             statement = statement.where(select(func.count()).select_from(matched).scalar_subquery() == len(receipts))
-        try:
-            with _ownership_autocommit(connection):
-                written = connection.execute(statement).rowcount
-                if written == len(receipts):
-                    connection.commit()
-                    return
-        except DBAPIError as error:
-            if error.connection_invalidated or connection.invalidated:
-                raise self._owner_error(error) from None
-            raise
-        self._read_owner(identity_only=True)
-        raise SubmissionBlocked('A transport receipt has no durable submission attempt.')
+        with self.engine.connect() as connection, _ownership_autocommit(connection):
+            written = connection.execute(statement).rowcount
+            connection.commit()
+            return written
 
     def _physical_owner_exists(self):
         return select(BotState.bot_id).where(

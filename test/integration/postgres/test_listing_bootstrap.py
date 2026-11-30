@@ -72,7 +72,7 @@ def admit(context, session, controller, guard, risk_change=None):
         owner_uuid=context.owner.owner_uuid, owner_generation=context.owner.generation, version=1,
         session_id=session.id, generation=session.generation,
         change=lambda current, now: current.ready(now=now, anchors={controller.config.id: controller.reference_state()}),
-        risk_change=risk_change or guard.start_admission)
+        risk_change=risk_change or guard.prepare_start_admission())
     guard.refresh()
     controller.update_reference()
     return result
@@ -113,8 +113,10 @@ def test_atomic_start_rollback_and_restart_cannot_renew_original_episode(owned):
     _, session, controller, guard, _ = setup(owned)
     before = owned.store.read()['recovery_state']['listing_bootstrap']
 
+    start_admission = guard.prepare_start_admission()
+
     def rollback(state, current, now):
-        guard.start_admission(state, current, now)
+        start_admission(state, current, now)
         raise ValueError('rollback')
     with pytest.raises(ValueError, match='rollback'):
         admit(owned, session, controller, guard, rollback)
@@ -128,7 +130,8 @@ def test_atomic_start_rollback_and_restart_cannot_renew_original_episode(owned):
     replacement = ListingBootstrapGuard(owned.owner, guard.policies, guard.controllers)
     assert replacement.bind_if_ready()
     # A new startup admission never starts an already armed instrument again.
-    owned.owner._mutate_recovery(lambda state: replacement.start_admission(state, session, time.time() + 20))
+    start_admission = replacement.prepare_start_admission()
+    owned.owner._mutate_recovery(lambda state: start_admission(state, session, time.time() + 20))
     assert owned.store.read()['recovery_state']['listing_bootstrap'] == frame
 
 
@@ -245,7 +248,8 @@ def test_random_rotation_and_inactive_market_cannot_rearm_episode(owned):
     random_session.ready(now=session.started_at, anchors=session.anchors)
     assert random_session.advance(now=session.started_at + 61, rng=random.Random(3))
     random_session.ready(now=session.started_at + 61, anchors=session.anchors)
-    owned.owner._mutate_recovery(lambda state: guard.start_admission(state, random_session, session.started_at + 61))
+    start_admission = guard.prepare_start_admission()
+    owned.owner._mutate_recovery(lambda state: start_admission(state, random_session, session.started_at + 61))
     assert owned.store.read()['recovery_state']['listing_bootstrap'] == before
     inactive = ListingBootstrapGuard(owned.owner, guard.policies, {})
     assert inactive.bind_if_ready() and not inactive.needs_start()

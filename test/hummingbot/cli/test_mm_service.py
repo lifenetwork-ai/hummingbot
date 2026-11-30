@@ -328,7 +328,7 @@ async def test_random_preparation_is_local_until_the_db_step_deadline():
     assert session.profile_id == 'follow_market' and session.generation == 0 and session.step_expires_at == 1015
     assert target.profile_id == 'sideways' and target.generation == 1 and target.step_expires_at == 1030
     assert not target.permits(session_id=target.id, generation=target.generation, now=1015)
-    prepared = SimpleNamespace(automatic=True, ready=True, identity=(target.id, target.generation), session=target)
+    prepared = (target.id, target.generation, target.step_index, target.profile_id)
     reroll = SimpleNamespace(choice=lambda pool: 'follow_market')
     at_cutover = session.model_copy(deep=True)
     host.advance_profile(at_cutover, 1015, reroll, prepared)

@@ -110,7 +110,7 @@ def test_until_stopped_never_removes_or_renews_bootstrap_deadline(selection):
     from test.hummingbot.client.config.test_bootstrap_profiles import catalogue as bootstrap_catalogue
     from types import SimpleNamespace
 
-    from hummingbot.core.listing_bootstrap import ListingBootstrapGuard
+    from hummingbot.core.listing_bootstrap import BootstrapEpisode, ListingBootstrapGuard
     raw = bootstrap_catalogue()
     raw['allow_until_stopped'] = True
     cfg = MMProfilesConfig.model_validate(raw)
@@ -118,12 +118,13 @@ def test_until_stopped_never_removes_or_renews_bootstrap_deadline(selection):
                                 **({'profile_id': 'sideways'} if selection == 'fixed' else {'profile_ids': ['sideways']}))
     session = MMSession.create(cfg, selected, rng=Random(1))
     session.ready(now=1000, anchors=anchors(session))
-    policies = cfg.bootstrap_policies()
-    initial = {'episodes': {name: dict(started_at=None, expires_at=None, market_qualified=False) for name in policies}}
-    guard = SimpleNamespace(policies=policies, controllers={'life_spot': SimpleNamespace(processed_data={'quote_guard': {'can_admit': True}})},
-                            _validated=lambda state: deepcopy(state.get('listing_bootstrap', initial)))
-    recovery = {}
-    ListingBootstrapGuard.start_admission(guard, recovery, session, 1000)
+    binding = {'account_uid': 'fixture'}
+    owner = SimpleNamespace(spot_outflow=SimpleNamespace(identity=lambda: binding))
+    controllers = {'life_spot': SimpleNamespace(processed_data={'quote_guard': {'can_admit': True}})}
+    guard = ListingBootstrapGuard(owner, cfg.bootstrap_policies(), controllers)
+    recovery = {'listing_bootstrap': dict(binding=binding, policies=guard.policies,
+                                          episodes={name: BootstrapEpisode().model_dump() for name in guard.policies})}
+    guard.prepare_start_admission()(recovery, session, 1000)
     assert recovery['listing_bootstrap']['episodes']['life_spot']['expires_at'] == 1030
-    ListingBootstrapGuard.start_admission(guard, recovery, session, 1010)
+    guard.prepare_start_admission()(recovery, session, 1010)
     assert recovery['listing_bootstrap']['episodes']['life_spot']['expires_at'] == 1030

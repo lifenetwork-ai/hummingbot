@@ -481,23 +481,35 @@ class ServiceHost:
                 owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=self.applied_version,
                 session_id=self.mm_session.id, generation=self.mm_session.generation,
                 change=lambda session, now: session.ready(now=now, anchors=anchors) if anchors is not None else None,
-                **({"risk_change": bootstrap.start_admission} if bootstrap is not None else {}))
+                bootstrap=bootstrap)
             if bootstrap is not None:
-                bootstrap.refresh()
+                bootstrap.refresh((await self.owner.observe_state())["recovery_state"] or {})
         if not self.mm_runtime_ready():
             return False
         for controller in controllers:
             controller.admit_session(self.mm_session.id, self.mm_session.generation)
         return True
 
-    async def _update_mm_session(self, **fields):
+    async def _update_mm_session(self, *, bootstrap=None, **fields):
         from contextlib import nullcontext
 
         from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.core.control_errors import ControlConflict
+
         recorder = MarketsRecorder._shared_instance
         matches = recorder is not None and recorder.sql_manager.engine is self.engine
         async with recorder.order_writes.write('session_update') if matches else nullcontext():
-            return self.store.update_mm_session(**fields)
+            self.owner.require_owner_connection()
+            write = partial(self.store.update_mm_session, **fields, advisory_lock=self.owner._advisory_lock_exists(),
+                            risk_change=bootstrap.prepare_start_admission() if bootstrap is not None else None)
+            try:
+                session, cancelled = await MarketsRecorder._drain_order_write(write)
+            except ControlConflict:
+                await self.owner.observe_state(identity_only=True)
+                raise
+            if cancelled is not None:
+                raise cancelled
+            return session
 
     def configure_logging(self):
         from hummingbot.logger.service_logging import configure_service_logging
@@ -847,12 +859,11 @@ class ServiceHost:
                     self.prepare_profile_switch(target, automatic=True)
 
     @staticmethod
-    def advance_profile(session, now, rng, preparation, *, repeat=None):
+    def advance_profile(session, now, rng, prepared, *, repeat=None):
         session.advance(now=now, rng=rng, repeat=repeat == (session.id, session.generation, session.step_index))
-        if (preparation is not None and preparation.automatic
-                and (session.id, session.generation, session.step_index, session.status) == (
-                    *preparation.identity, preparation.session.step_index, 'preparing')):
-            session.profile_id = preparation.session.profile_id
+        if prepared is not None and (session.id, session.generation, session.step_index, session.status) == (
+                *prepared[:3], 'preparing'):
+            session.profile_id = prepared[3]
 
     def snapshot(self):
         from hummingbot.cli.admin_operations import process_identity
@@ -986,21 +997,21 @@ class ServiceHost:
                                        and not any(recovery.get(key) for key in ('halt', 'pending_mutations', 'mm_profile_switch'))
                                        and (self.automatic_order_recovery is None or not self.automatic_order_recovery.active))
                 preparation = self.profile_switch if can_prepare_handoff else None
+                prepared = ((*preparation.identity, preparation.session.step_index, preparation.session.profile_id)
+                            if preparation is not None and preparation.automatic else None)
                 repeat = (self.random_repeat if can_prepare_handoff and self.phase == 'running'
                           and self.owner.allow_new_orders else None)
+                advance = self.advance_profile
                 try:
                     self.mm_session = await self._update_mm_session(
                         owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=row["control_version"],
                         session_id=self.mm_session.id, generation=self.mm_session.generation,
-                        change=lambda session, now: self.advance_profile(session, now, rng, preparation, repeat=repeat))
+                        change=lambda session, now: advance(session, now, rng, prepared, repeat=repeat))
                 except ControlConflict:
                     return
                 self.random_repeat = None
-                if (preparation is not None and preparation.automatic
-                        and preparation.identity == (self.mm_session.id, self.mm_session.generation)
-                        and self.mm_session.status == 'preparing'
-                        and self.mm_session.step_index == preparation.session.step_index
-                        and self.mm_session.profile_id == preparation.session.profile_id):
+                if prepared == (self.mm_session.id, self.mm_session.generation, self.mm_session.step_index,
+                                self.mm_session.profile_id) and self.mm_session.status == 'preparing':
                     preparation.promoted = True
                 row = await self.owner.observe_state()
         else:

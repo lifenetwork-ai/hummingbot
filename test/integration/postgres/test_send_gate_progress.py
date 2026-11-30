@@ -637,7 +637,7 @@ def test_pending_transport_receipts_share_a_write_and_preserve_native_evidence(o
 
     with queries(owned.engine) as statements:
         owned.loop.run_until_complete(receive())
-    writes = [sql for sql in statements if sql.startswith('UPDATE submission_attempts')]
+    writes = [sql for sql in statements if 'UPDATE submission_attempts SET receipt=' in sql]
     assert len(writes) == expected_writes
     assert [sql for sql in statements if 'pg_locks' in sql] == writes
     with owned.manager.get_new_session() as db:
@@ -686,11 +686,10 @@ def test_transport_receipt_batch_commits_in_one_statement_or_leaves_every_receip
 
     event.listen(owned.engine, 'before_cursor_execute', capture)
     try:
-        with pytest.raises(SubmissionBlocked, match='no durable submission attempt'):
-            owned.owner._write_order_receipts({'first': receipt, 'missing': receipt})
+        assert owned.owner._write_order_receipts({'first': receipt, 'missing': receipt}) == 0
         with owned.manager.get_new_session() as db:
             assert all(row.receipt is None for row in db.query(SubmissionAttempt))
-        owned.owner._write_order_receipts({'first': receipt, 'second': receipt})
+        assert owned.owner._write_order_receipts({'first': receipt, 'second': receipt}) == 2
     finally:
         event.remove(owned.engine, 'before_cursor_execute', capture)
     assert statements == [True, True]
@@ -724,8 +723,9 @@ def test_later_receipt_does_not_pass_an_already_waiting_send(owned, monkeypatch)
         observed.append(identity)
 
     def receipts(batch):
-        write_receipts(batch)
+        written = write_receipts(batch)
         observed.extend(batch)
+        return written
 
     async def exercise():
         async with owned.recorder.order_writes:
@@ -764,6 +764,69 @@ def test_cancelled_transport_waits_until_its_received_evidence_is_durable(owned)
     owned.loop.run_until_complete(receive())
     with owned.manager.get_new_session() as db:
         assert db.get(SubmissionAttempt, 'order-1').receipt == {'http_status': 200, 'code': '0'}
+
+
+@pytest.mark.parametrize('lose_owner', [False, True])
+def test_receipt_worker_leaves_event_loop_free_and_drains_before_releasing_writer(owned, lose_owner):
+    intent(owned)
+    owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {})
+    request = SimpleNamespace(url='https://offline.invalid' + ORDER_PATH, data='{"clOrdId":"order-1"}')
+    response = SimpleNamespace(status=200, json=AsyncMock(return_value={'code': '0'}))
+    loop_thread = threading.get_ident()
+    workers = []
+    later_writer = asyncio.Event()
+
+    def capture_receipt(connection, cursor, sql, parameters, context, executemany):
+        if 'UPDATE submission_attempts SET receipt=' in sql:
+            assert threading.get_ident() != loop_thread, 'Transport receipt blocked the event loop'
+            workers.append(connection.connection.driver_connection.get_backend_pid())
+
+    async def maintenance():
+        async with owned.recorder.order_writes:
+            later_writer.set()
+
+    async def exercise():
+        with owned.engine.begin() as locker:
+            locker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            pending = asyncio.create_task(owned.owner.record_transport_receipt(request, response))
+            queued = None
+            try:
+                async with asyncio.timeout(3):
+                    while not pending.done() and not (workers and locker.scalar(
+                            text('SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))'), {'pid': workers[0]})):
+                        await asyncio.sleep(.01)
+                if not pending.done():
+                    writer = owned.owner._order_receipt_writer
+                    if lose_owner:
+                        owned.owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
+                        owned.owner.connection.commit()
+                    else:
+                        writer.cancel()
+                    queued = asyncio.create_task(maintenance())
+                    await asyncio.sleep(0)
+                    assert not writer.done() and not pending.done() and not later_writer.is_set()
+            finally:
+                locker.commit()
+                try:
+                    if lose_owner:
+                        with pytest.raises(OwnershipLost):
+                            await pending
+                    else:
+                        await pending
+                finally:
+                    if queued is not None:
+                        await queued
+
+    event.listen(owned.engine, 'before_cursor_execute', capture_receipt)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', capture_receipt)
+    assert later_writer.is_set()
+    assert owned.owner.lost is lose_owner
+    with owned.manager.get_new_session() as db:
+        expected = None if lose_owner else {'http_status': 200, 'code': '0'}
+        assert db.get(SubmissionAttempt, 'order-1').receipt == expected
 
 
 def test_receipt_writer_cancelled_before_first_turn_releases_transport(owned):
@@ -828,23 +891,25 @@ def test_receipt_commit_failure_never_returns_an_ack_or_repeats_transport(owned,
     attempted = []
 
     def disconnect(cursor, statement, parameters, context):
-        if cursor.connection is raw and statement.startswith('UPDATE submission_attempts SET receipt='):
+        if 'UPDATE submission_attempts SET receipt=' in statement:
             attempted.append(statement)
-            assert raw.autocommit
+            receipt_session = cursor.connection
+            assert receipt_session is not raw and receipt_session.autocommit
             if committed:
                 cursor.execute(statement, parameters)
-            raw.close()
+            receipt_session.close()
             raise OperationalError('test lost implicit receipt response')
 
     event.listen(owned.engine, 'do_execute', disconnect)
     rest, transport = assistant()
     try:
-        with pytest.raises(OwnershipLost):
+        with pytest.raises(DBAPIError):
             owned.loop.run_until_complete(send(rest, 'order-1'))
     finally:
         event.remove(owned.engine, 'do_execute', disconnect)
-    assert len(attempted) == 1 and owned.owner.lost and not owned.owner.transport_tasks
+    assert len(attempted) == 1 and not owned.owner.transport_tasks
     transport.call.assert_awaited_once()
+    assert owned.owner.check_owner()['recovery_state']['halt']
     with owned.manager.get_new_session() as db:
         row = db.get(SubmissionAttempt, 'order-1')
         assert row.state == 'possibly_sent'

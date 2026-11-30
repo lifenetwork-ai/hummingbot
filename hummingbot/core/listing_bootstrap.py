@@ -1,6 +1,8 @@
 """Owner checkpoint and final-send adapter for the existing MM listing guard."""
 import math
+from copy import deepcopy
 from decimal import Decimal
+from functools import partial
 from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -65,16 +67,18 @@ class ListingBootstrapGuard:
         self.deadlines = {}
 
     def _validated(self, state):
-        from copy import deepcopy
+        outflow = self.owner.spot_outflow
+        return self._validate_frame(state, self.policies, outflow.identity if outflow is not None else None)
+
+    @staticmethod
+    def _validate_frame(state, policies, read_binding):
         frame = deepcopy(state.get("listing_bootstrap"))
-        if (not frame or frame.get("policies") != self.policies
-                or set(frame.get("episodes", {})) != set(self.policies)
-                or self.owner.spot_outflow is None
-                or frame.get("binding") != self.owner.spot_outflow.identity()):
+        if (not frame or frame.get("policies") != policies or set(frame.get("episodes", {})) != set(policies)
+                or read_binding is None or frame.get("binding") != read_binding()):
             raise SubmissionBlocked("bootstrap_binding_mismatch")
         for key, value in frame["episodes"].items():
             episode = BootstrapEpisode.model_validate(value)
-            duration = self.policies[key]["quote_guards"]["bootstrap"]["duration_seconds"]
+            duration = policies[key]["quote_guards"]["bootstrap"]["duration_seconds"]
             if episode.started_at is not None and episode.expires_at - episode.started_at > duration + .000001:
                 raise SubmissionBlocked("bootstrap_checkpoint_invalid")
         return frame
@@ -94,7 +98,6 @@ class ListingBootstrapGuard:
         row = self.owner.check_owner()
         state = row["recovery_state"] or {}
         if state.get("listing_bootstrap") is None:
-            from copy import deepcopy
             frame = dict(binding=dict(outflow.binding), policies=self.policies,
                          episodes={key: BootstrapEpisode().model_dump(mode="json") for key in self.policies})
 
@@ -138,8 +141,10 @@ class ListingBootstrapGuard:
             self.refresh()
         return True
 
-    def refresh(self):
-        self.frame = self._validated(self.owner.check_owner()["recovery_state"] or {})
+    def refresh(self, recovery=None):
+        if recovery is None:
+            recovery = self.owner.check_owner()["recovery_state"] or {}
+        self.frame = self._validated(recovery)
         self.attach()
 
     def needs_start(self):
@@ -147,18 +152,24 @@ class ListingBootstrapGuard:
             key in self.controllers and value["started_at"] is None and not value["market_qualified"]
             for key, value in self.frame["episodes"].items())
 
-    def start_admission(self, recovery, session, now):
-        frame = self._validated(recovery)
+    def prepare_start_admission(self):
+        outflow = self.owner.spot_outflow
+        binding = outflow.identity() if outflow is not None else None
+        ready = {key: bool(controller.processed_data.get("quote_guard", {}).get("can_admit"))
+                 for key, controller in self.controllers.items() if key in self.policies}
+        return partial(self._start_admission, policies=self.policies, read_binding=lambda: binding, ready=ready)
+
+    @staticmethod
+    def _start_admission(recovery, session, now, *, policies, read_binding, ready):
+        frame = ListingBootstrapGuard._validate_frame(recovery, policies, read_binding)
         if recovery.get("halt") or session.status != "running":
             raise SubmissionBlocked("bootstrap session admission is not running")
-        for key, controller in self.controllers.items():
-            if key not in self.policies:
-                continue
+        for key, can_admit in ready.items():
             episode = frame["episodes"][key]
             if episode["started_at"] is None and not episode["market_qualified"]:
-                if not controller.processed_data.get("quote_guard", {}).get("can_admit"):
+                if not can_admit:
                     raise SubmissionBlocked("bootstrap market is not jointly ready")
-                duration = self.policies[key]["quote_guards"]["bootstrap"]["duration_seconds"]
+                duration = policies[key]["quote_guards"]["bootstrap"]["duration_seconds"]
                 expiry = min([now + duration] + [deadline for deadline in (session.expires_at, session.step_expires_at)
                                                  if deadline is not None])
                 if not math.isfinite(expiry) or expiry <= now:

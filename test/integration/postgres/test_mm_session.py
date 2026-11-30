@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import event, text
 
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
-from hummingbot.core.bot_ownership import BotOwnership
+from hummingbot.core.bot_ownership import BotOwnership, OwnershipLost
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
 from hummingbot.core.order_submission_guard import SessionSubmissionBlocked
 from hummingbot.model.admin_store import AdminStore
@@ -82,6 +82,73 @@ def test_continued_random_steps_preserve_anchors_and_record_each_boundary(sessio
         assert [event["payload"]["step_index"] for event in history] == [2, 1]
         assert all(event["payload"]["status"] == "running" for event in history)
         assert len({event["event_key"] for event in history}) == 2
+    finally:
+        owner.release()
+
+
+@pytest.mark.parametrize("fault", ["cancel", "unlock_while_waiting", "disconnect_before_update"])
+def test_random_rollover_drains_worker_and_checks_advisory_lock_after_wait(sessions, fault):
+    from hummingbot.cli.service import ServiceHost
+
+    store, catalogue = sessions
+    receipt = store.request_mm_session(
+        action="start", expected_version=0, catalogue=catalogue,
+        request=MMSessionRequest(market_mode="spot", selection="random", duration_seconds=3600,
+                                 profile_ids=["follow_market", "sideways"]),
+        rng=SimpleNamespace(choice=lambda _: "sideways"))
+    owner = BotOwnership(store.engine, "hummingbot")
+    assert owner.try_acquire()
+    scope = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=1,
+                 session_id=receipt["session_id"], generation=0)
+    host = SimpleNamespace(engine=store.engine, store=store, owner=owner)
+    workers = []
+    loop_thread = threading.get_ident()
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if context.execution_options.get("ownership_row_writer") == "session_update":
+            assert threading.get_ident() != loop_thread, "Rollover queried PostgreSQL on the event loop"
+            workers.append(connection.connection.driver_connection.get_backend_pid())
+        elif fault == "disconnect_before_update" and statement.startswith("UPDATE bot_state SET mm_session="):
+            with store.engine.begin() as observer:
+                assert observer.scalar(text("SELECT pg_terminate_backend(:pid, 1000)"), {"pid": owner.backend_pid})
+
+    async def rollover(current):
+        with store.engine.begin() as locker:
+            locker.execute(text("SELECT bot_id FROM bot_state FOR UPDATE"))
+            task = asyncio.create_task(ServiceHost._update_mm_session(
+                host, **scope, change=lambda session, _: session.advance(now=current.step_expires_at + .001,
+                                                                         rng=None, repeat=True)))
+            try:
+                async with asyncio.timeout(3):
+                    while not task.done() and not (workers and locker.scalar(
+                            text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), {"pid": workers[0]})):
+                        await asyncio.sleep(.01)
+                if not task.done():
+                    if fault == "unlock_while_waiting":
+                        owner.connection.exec_driver_sql("SELECT pg_advisory_unlock_all()")
+                        owner.connection.commit()
+                    elif fault == "cancel":
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        assert not task.done()
+            finally:
+                locker.commit()
+                with pytest.raises(asyncio.CancelledError if fault == "cancel" else OwnershipLost):
+                    await task
+
+    try:
+        current = store.update_mm_session(**scope, change=lambda session, now: session.ready(
+            now=now, anchors={"life_spot": {"life": "0.1", "sources": {}}}))
+        event.listen(store.engine, "before_cursor_execute", capture)
+        try:
+            asyncio.run(rollover(current))
+        finally:
+            event.remove(store.engine, "before_cursor_execute", capture)
+        assert len(workers) == 1
+        saved = store.read()
+        assert (saved["owner_uuid"], saved["owner_generation"]) == (owner.owner_uuid, owner.generation)
+        assert saved["mm_session"]["step_index"] == int(fault == "cancel")
+        assert len(session_events(store, current.id, event_type="step_changed")["items"]) == int(fault == "cancel")
     finally:
         owner.release()
 
