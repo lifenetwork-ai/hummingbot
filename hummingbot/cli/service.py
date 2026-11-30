@@ -16,6 +16,7 @@ from contextvars import Context
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -92,7 +93,7 @@ class ServiceHost:
         self.halt_requested = False
         self.mm_session = None
         self._mm_session_snapshot = None
-        self._mm_guard_recovered = asyncio.Event()
+        self._observer_wakeup = asyncio.Event()
         self.mm_liquidity_state = None
         self.mm_overview_state = None
         self.overview_recovery_observer = None
@@ -686,7 +687,7 @@ class ServiceHost:
             await self.owner.reconcile(core)
             await asyncio.gather(*tasks)
             for controller in controllers:
-                controller.quote_guard_recovered = self._mm_guard_recovered
+                controller.quote_guard_recovered = self._observer_wakeup
             preparation = self.profile_switch
             if (preparation is not None and preparation.promoted and self.mm_session is not None
                     and preparation.identity == (self.mm_session.id, self.mm_session.generation)):
@@ -742,10 +743,12 @@ class ServiceHost:
         provider = self.hb.trading_core.strategy.market_data_provider
         self.profile_switch = ProfileSwitchPreparation(
             target, provider, config['controller_config_overrides'], automatic=automatic,
-            history_scope=config.get('mm_drawdown_scope') or ())
+            history_scope=config.get('mm_drawdown_scope') or (),
+            wake_observer=None if automatic else self._observer_wakeup.set)
 
     async def observe_profile_switch(self, row):
         from hummingbot.cli.profile_switch import PREPARE_SECONDS
+        from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.mm_session import MMSession
 
         recovery = row['recovery_state'] or {}
@@ -800,15 +803,20 @@ class ServiceHost:
             if float(row['database_now']) < deadline - 1:
                 return row
         async with self.owner.order_write_scope():
-            self.owner.check_owner()
-            promoted = self.store.finish_profile_switch(
-                owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, target_id=target_id, error=error)
+            if self.stop.is_set():
+                return row
+            self.owner.require_owner_connection()
+            promoted, cancelled = await MarketsRecorder._drain_order_write(partial(
+                self.store.finish_profile_switch, owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
+                target_id=target_id, error=error, advisory_lock=self.owner._advisory_lock_exists()))
         if promoted and preparation is not None:
             preparation.promoted = True
-        elif preparation is not None:
+        if cancelled is not None:
+            raise cancelled
+        if not promoted and preparation is not None:
             self.profile_switch = None
             await preparation.close()
-        return self.owner.check_owner()
+        return await self.owner.observe_state()
 
     def prepare_next_random_profile(self, row, session, rng):
         from math import inf, nextafter
@@ -1545,27 +1553,27 @@ class ServiceHost:
                 self.log.warning('Engine diagnostics could not start',
                                  extra={'event': 'engine_diagnostics_unavailable', 'scope': 'runtime'})
         stopping = asyncio.create_task(self.stop.wait())
-        guard_recovered = asyncio.create_task(self._mm_guard_recovered.wait())
+        woken = asyncio.create_task(self._observer_wakeup.wait())
         noticed_startup = None
         try:
             while not self.stop.is_set():
                 self.observer_progress_at = time.monotonic()
                 await self.observe_once()
                 self.observer_progress_at = time.monotonic()
-                triggers = {stopping, guard_recovered}
+                triggers = {stopping, woken}
                 startup = self.start_task
                 if startup is not None and startup is not noticed_startup:
                     triggers.add(startup)
                 done, _ = await asyncio.wait(triggers, timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
                 if startup in done:
                     noticed_startup = startup  # A recovery branch may defer consuming it.
-                if guard_recovered in done:
-                    self._mm_guard_recovered.clear()
-                    guard_recovered = asyncio.create_task(self._mm_guard_recovered.wait())
+                if woken in done:
+                    self._observer_wakeup.clear()
+                    woken = asyncio.create_task(self._observer_wakeup.wait())
         finally:
             stopping.cancel()
-            guard_recovered.cancel()
-            await asyncio.gather(stopping, guard_recovered, return_exceptions=True)
+            woken.cancel()
+            await asyncio.gather(stopping, woken, return_exceptions=True)
 
     async def close(self):
         from hummingbot.core.order_submission_guard import install_guard

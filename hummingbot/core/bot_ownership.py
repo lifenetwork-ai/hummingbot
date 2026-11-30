@@ -327,7 +327,15 @@ class BotOwnership:
                 CASE WHEN jsonb_typeof(b.mm_session->'catalogue') = 'object' THEN
                     jsonb_set(b.mm_session - ARRAY['anchors', 'config_hash'], '{catalogue}',
                         jsonb_build_object('allow_until_stopped', b.mm_session->'catalogue'->'allow_until_stopped',
-                                           'markets', b.mm_session->'catalogue'->'markets'))
+                                           'markets', CASE
+                              WHEN jsonb_typeof(b.mm_session->'catalogue'->'markets') = 'object' THEN (
+                                  SELECT COALESCE(jsonb_object_agg(m.key, jsonb_build_object(
+                                      'inventory_reduction', CASE WHEN jsonb_typeof(m.value->'inventory_reduction') = 'object'
+                                          THEN jsonb_build_object('mode', m.value->'inventory_reduction'->'mode')
+                                          ELSE m.value->'inventory_reduction' END)), '{}'::jsonb)
+                                  FROM jsonb_each(b.mm_session->'catalogue'->'markets') m
+                                  WHERE jsonb_typeof(m.value) = 'object')
+                              ELSE b.mm_session->'catalogue'->'markets' END))
                 ELSE b.mm_session END AS mm_session"""
         elif not identity_only:
             columns += ", b.recovery_state, b.mm_session"

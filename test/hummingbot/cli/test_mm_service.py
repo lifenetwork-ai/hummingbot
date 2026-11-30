@@ -1,5 +1,6 @@
 import asyncio
 import random
+import threading
 from contextlib import nullcontext
 from copy import deepcopy
 from decimal import Decimal
@@ -210,12 +211,31 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
             host.store.finish_profile_switch.assert_not_called()
         else:
             release.set()
-            await asyncio.wait_for(host.profile_switch.task, 1)
+            await asyncio.wait_for(host._observer_wakeup.wait(), 1)
+            assert host.profile_switch.task.done()
             with patch.object(type(host.profile_switch), 'guards_ready', new_callable=PropertyMock, return_value=False, create=True):
                 assert await host.observe_profile_switch(preparing) is preparing
                 assert host.running and all(controller.session_admitted for controller in controllers.values())
                 host.store.finish_profile_switch.assert_not_called()
-            assert await host.observe_profile_switch(preparing) == promoted
+            entered, finish = threading.Event(), threading.Event()
+            loop_thread = threading.get_ident()
+            calls = []
+
+            def switch(**kwargs):
+                calls.append(threading.get_ident())
+                entered.set()
+                if calls[0] != loop_thread:
+                    assert finish.wait(2)
+                return True
+
+            host.store.finish_profile_switch.side_effect = switch
+            switching = asyncio.create_task(host.observe_profile_switch(preparing))
+            try:
+                assert await asyncio.to_thread(entered.wait, 1)
+                assert calls[0] != loop_thread and not switching.done()
+            finally:
+                finish.set()
+                assert await switching == promoted
             assert host.profile_switch.promoted
             provider.release_order_books.assert_not_awaited()
     finally:
@@ -252,13 +272,15 @@ async def test_profile_preparation_overlaps_reference_books_volatility_and_guard
     provider.acquire_candle_feed.return_value = feed
     monkeypatch.setattr(profile_switch, 'prepare_natr', warm_indicator)
     guard_sampled = asyncio.Event()
+    wakeup = asyncio.Event()
+    guard_ready = False
 
     def sample_guard(controller):
         guard_sampled.set()
-        return None
+        return SimpleNamespace(ready=True) if guard_ready else None
 
     monkeypatch.setattr(LifeMMController, 'sample_profile_guard', sample_guard)
-    preparation = profile_switch.ProfileSwitchPreparation(host.mm_session, provider, configs)
+    preparation = profile_switch.ProfileSwitchPreparation(host.mm_session, provider, configs, wake_observer=wakeup.set)
     try:
         await asyncio.wait_for(books_started.wait(), 2)
         await asyncio.wait_for(indicator_started.wait(), 2)
@@ -270,12 +292,17 @@ async def test_profile_preparation_overlaps_reference_books_volatility_and_guard
             await asyncio.wait_for(books_finished.wait(), 2)
             assert not preparation.task.done()
             feed.ready = True
-            await asyncio.wait_for(preparation.task, 2)
-            assert preparation.ready
+            await asyncio.wait_for(wakeup.wait(), 2)
+            assert preparation.ready and not preparation.guards_ready
+            wakeup.clear()
+            guard_ready = True
+            await asyncio.wait_for(wakeup.wait(), 2)
+            assert preparation.guards_ready
     finally:
         await preparation.close()
     assert books_finished.is_set()
     assert preparation.task.cancelled() is stop_while_preparing
+    assert not stop_while_preparing or not wakeup.is_set()
     provider.release_order_books.assert_awaited_once()
     assert provider.release_candle_feed.call_args_list == provider.acquire_candle_feed.call_args_list
 

@@ -10,7 +10,7 @@ PREPARE_SECONDS = 20
 
 
 class ProfileSwitchPreparation:
-    def __init__(self, session, provider, configs, *, automatic=False, history_scope=()):
+    def __init__(self, session, provider, configs, *, automatic=False, history_scope=(), wake_observer=None):
         self.session = session
         self.identity = session.id, session.generation
         self.automatic = automatic
@@ -28,9 +28,16 @@ class ProfileSwitchPreparation:
                 self.references.setdefault(config.reference_connector, set()).update(ref.pair for ref in config.references)
         self.candles = []
         self.guard_samples = {}
+        self.wake_observer = wake_observer
         self.guard_task = asyncio.create_task(self.sample_guards()) if self.strict_guards else None
         self.task = asyncio.create_task(self.prepare())
+        if wake_observer is not None:
+            self.task.add_done_callback(self._preparation_finished)
         self.promoted = False
+
+    def _preparation_finished(self, task):
+        if not task.cancelled():
+            self.wake_observer()
 
     def start_history(self, recorder):
         if self.history_scope and self.history is None and recorder is not None:
@@ -98,8 +105,11 @@ class ProfileSwitchPreparation:
 
     async def sample_guards(self):
         while True:
+            was_ready = self.guards_ready
             for controller in self.strict_guards:
                 self.guard_samples[controller.config.id] = controller.sample_profile_guard()
+            if self.wake_observer is not None and not was_ready and self.guards_ready:
+                self.wake_observer()
             await asyncio.sleep(.25)
 
     def apply_guards(self, controllers):

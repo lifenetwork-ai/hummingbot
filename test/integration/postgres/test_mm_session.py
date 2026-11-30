@@ -223,7 +223,7 @@ def test_stale_session_id_cannot_switch_current_session(sessions):
     assert store.read()["control_version"] == 1
 
 
-@pytest.mark.parametrize('outcome', ['promote', 'stop', 'failed'])
+@pytest.mark.parametrize('outcome', ['promote', 'stop', 'failed', 'lost_lock'])
 def test_same_market_admin_switch_keeps_old_gate_until_owned_promotion(sessions, outcome):
     store, catalogue = sessions
     admin = AdminStore(store)
@@ -255,13 +255,21 @@ def test_same_market_admin_switch_keeps_old_gate_until_owned_promotion(sessions,
             admin.command('another-key', payload, catalogue=catalogue, request=replacement)
         assert store.read(publication=True)['recovery_summary']['profile_switch_pending']
         assert not store.finish_profile_switch(owner_uuid='other', owner_generation=owner.generation, target_id=new_id)
+        if outcome == 'lost_lock':
+            owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
+            owner.connection.commit()
+            assert not store.finish_profile_switch(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
+                                                   target_id=new_id, advisory_lock=owner._advisory_lock_exists())
+            assert store.read(publication=True)['recovery_summary']['profile_switch_pending']
+            return
         if outcome == 'stop':
             stopped = admin.command('stop-key', dict(action='stop', expected_version=1, session_id=old_id), catalogue=catalogue)
             assert stopped['effective_version'] == 2
             assert admin.command_by_id(receipt['id'])['status'] == 'superseded'
         error = 'profile_preparation_unavailable' if outcome == 'failed' else None
         assert store.finish_profile_switch(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
-                                           target_id=new_id, error=error) is (outcome == 'promote')
+                                           target_id=new_id, error=error,
+                                           advisory_lock=owner._advisory_lock_exists()) is (outcome == 'promote')
         row = store.read()
         assert not (row['recovery_state'] or {}).get('mm_profile_switch')
         if outcome == 'failed':

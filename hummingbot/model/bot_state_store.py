@@ -482,14 +482,23 @@ class BotStateStore:
                 updated_at=func.clock_timestamp()))
         return remaining
 
-    def finish_profile_switch(self, *, owner_uuid, owner_generation, target_id, error=None):
+    def finish_profile_switch(self, *, owner_uuid, owner_generation, target_id, error=None, advisory_lock=None):
         from hummingbot.model.mm_event import record_transition
 
         with self.engine.begin() as connection:
             condition = (BotState.bot_id == self.bot_id, BotState.owner_uuid == owner_uuid,
                          BotState.owner_generation == owner_generation)
-            row = connection.execute(select(BotState.control_version, BotState.desired_state, BotState.mm_session,
-                                            BotState.recovery_state).where(*condition).with_for_update()).mappings().first()
+            locked = select(BotState.control_version, BotState.desired_state, BotState.mm_session,
+                            BotState.recovery_state).where(*condition).with_for_update().cte('locked_switch').prefix_with(
+                                'MATERIALIZED', dialect='postgresql')
+            # Take the timestamp only after taking the row lock. The worker
+            # proves the dedicated owner's advisory lock from its own session.
+            statement = select(locked, func.extract('epoch', func.clock_timestamp()).label('database_now'))
+            if advisory_lock is not None:
+                statement = statement.add_columns(case((advisory_lock, True), else_=False).label('owns_lock'))
+            row = connection.execute(statement.execution_options(ownership_row_writer='profile_switch')).mappings().first()
+            if row is not None and advisory_lock is not None and not row['owns_lock']:
+                return False
             recovery = (row['recovery_state'] or {}) if row is not None else {}
             pending = recovery.get('mm_profile_switch')
             if not owner_uuid or not pending or pending['target']['id'] != target_id:
@@ -502,7 +511,7 @@ class BotStateStore:
             if (any(recovery.get(key) for key in ('halt', 'pending_mutations', 'credential_operation', 'recovery_operation'))
                     or automatic in ('reconciling', 'bootstrapping_recovery', 'waiting_for_readiness')):
                 error = error or 'recovery_required'
-            now = float(connection.scalar(select(func.extract('epoch', func.clock_timestamp()))))
+            now = float(row['database_now'])
             if any(session.get(key) is not None and now >= session[key] for key in ('expires_at', 'step_expires_at')):
                 error = error or 'session_changed'
             if error:

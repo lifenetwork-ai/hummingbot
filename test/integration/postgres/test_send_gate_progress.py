@@ -19,7 +19,7 @@ from sqlalchemy.exc import DBAPIError, TimeoutError as SQLTimeout
 
 from hummingbot.cli.service import ServiceHost
 from hummingbot.cli.service_processes import probe_health
-from hummingbot.core.bot_ownership import ORDER_PATH, OwnershipLost
+from hummingbot.core.bot_ownership import ORDER_PATH, OwnershipLost, _MMSendConnection
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book import OrderBook
@@ -48,6 +48,41 @@ async def cancel_order(rest):
     return await rest.execute_request(
         url='https://offline.invalid/api/v5/trade/cancel-order', method=RESTMethod.POST,
         throttler_limit_id='cancel', is_auth_required=True, data={'clOrdId': 'order-1'})
+
+
+def test_final_authority_reads_reduction_mode_without_market_templates(native):
+    with native.engine.begin() as connection:
+        session = connection.scalar(select(BotState.mm_session))
+        markets = session['catalogue']['markets']
+        markets['spot']['inventory_reduction'] = {'mode': 'close_first', 'unrelated': 'x' * 4096}
+        markets['perpetual']['unrelated'] = 'x' * 4096
+        connection.execute(update(BotState).values(mm_session=session))
+
+    async def exercise():
+        async with _MMSendConnection() as lease:
+            row = await native.owner._read_mm_send_authority('future-order', lease)
+        projected = row['mm_session']['catalogue']['markets']
+        assert len(json.dumps(projected)) < 256
+        assert projected['spot']['inventory_reduction'] == {'mode': 'close_first'}
+        with pytest.raises(SubmissionBlocked, match='Close-first order authority'):
+            native.owner._check_mm_authority(row, (native.session.id, native.session.generation))
+
+    native.loop.run_until_complete(exercise())
+
+
+def test_duplicate_native_tracking_does_not_queue_a_recorder_write(native):
+    async def exercise():
+        with session_order_scope(native.session.id, native.session.generation):
+            await native.market._create_order(TradeType.SELL, 'duplicate-update', 'LIFE-USDT', Decimal('1'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+        order = native.market.in_flight_orders['duplicate-update']
+        update = OrderUpdate(order.trading_pair, time.time(), OrderState.OPEN, order.client_order_id, order.exchange_order_id)
+        assert order.current_state is OrderState.OPEN
+        async with native.recorder.order_writes:
+            await asyncio.wait_for(native.market._order_tracker.process_order_update(update), .5)
+        assert order.current_state is OrderState.OPEN
+
+    native.loop.run_until_complete(exercise())
 
 
 def test_slow_cancel_owner_proof_leaves_live_probe_responsive(owned):

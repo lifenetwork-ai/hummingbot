@@ -424,6 +424,12 @@ class ClientOrderTracker:
     async def _apply_native_order_update(self, recorder, order, update, proved_fills):
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(order.client_order_id):
+                # An unchanged observation needs neither a recorder turn nor
+                # a staged copy. A new venue ID and terminal proofs still
+                # follow the normal ordered path.
+                if (proved_fills is None and order.current_state is update.new_state
+                        and (update.exchange_order_id is None or update.exchange_order_id == order.exchange_order_id)):
+                    return
                 retry_open = update.new_state is OrderState.OPEN and order.is_pending_create
 
                 def can_apply():

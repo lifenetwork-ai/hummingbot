@@ -5,6 +5,7 @@ from pathlib import Path
 from test.integration.postgres.test_overview_fee_projection import seed
 from test.integration.postgres.test_overview_fees import store
 
+import pytest
 from sqlalchemy import text
 
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
@@ -38,13 +39,24 @@ def test_additive_reporting_migration_on_populated_legacy_schema_does_not_backfi
                                        "('idx_submission_attempts_overview_scope_order','idx_trade_fills_overview_order_market_trade')")).scalar_one() == 2
 
 
+@pytest.mark.timeout(240)
 def test_scope_and_fill_batches_do_not_scan_a_million_retained_rows(pg_engine):
     admin = store(pg_engine)
+    # Loading three million fixture rows has its own deadline. The query
+    # plans under test still use the short statement budget below.
+    seed_deadline = time.monotonic() + 210
 
     class Seeder:
         def sql(self, statement):
-            with admin.engine.begin() as connection, bootstrap_io_budget(connection, time.monotonic() + 120):
-                connection.exec_driver_sql("SET LOCAL statement_timeout = '120s'")
+            with admin.engine.begin() as connection, bootstrap_io_budget(connection, seed_deadline):
+                # Every synthetic child row is selected from an existing order.
+                # Skip the redundant per-row FK triggers only during bulk seeding.
+                connection.exec_driver_sql("SET LOCAL session_replication_role = replica")
+                # Cancel on the server before the client or pytest can leave a
+                # still-running seed holding locks needed by the next fixture.
+                remaining_ms = max(1, int((seed_deadline - time.monotonic() - 2) * 1000))
+                connection.execute(text("SELECT set_config('statement_timeout', :budget, true)"),
+                                   {'budget': f'{remaining_ms}ms'})
                 connection.execute(text(statement))
 
     with admin.engine.begin() as connection:

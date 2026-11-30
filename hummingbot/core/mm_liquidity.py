@@ -92,18 +92,24 @@ def rolling_coverage(frame, market, *, now, target_fraction=None):
     minute_start = math.floor(window_start / 60) * 60
     per_minute = []
     observed_total = two_sided_total = 0.0
+    first_interval = 0
     while minute_start < window_end:
         clip_start, clip_end = max(window_start, minute_start), min(window_end, minute_start + 60)
         duration = max(0.0, clip_end - clip_start)
         values = minutes.get(minute_start, zero)
         observed, two_sided = values[:2]
         if projected is None:
-            for interval in intervals:
+            while first_interval < len(intervals) and intervals[first_interval]['end'] <= clip_start:
+                first_interval += 1
+            index = first_interval
+            while index < len(intervals) and intervals[index]['start'] < clip_end:
+                interval = intervals[index]
                 overlap = max(0.0, min(clip_end, interval['end']) - max(clip_start, interval['start']))
                 if overlap:
                     observed += overlap
                     if interval['two_sided']:
                         two_sided += overlap
+                index += 1
             observed = min(observed, duration)
             two_sided = min(two_sided, observed)
         eligibility_seconds = {key: value for key, value in eligibility_fields(values, duration, full_window=False).items()
