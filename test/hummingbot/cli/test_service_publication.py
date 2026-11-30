@@ -30,15 +30,16 @@ def host(monkeypatch):
     item.observer_progress_at = time.monotonic()
     item.snapshot = MagicMock(return_value={})
     item.poll_reconciliation = AsyncMock()
-    item.poll_funding = item.poll_outflow = MagicMock()
+    item.poll_funding, item.poll_outflow = MagicMock(), MagicMock()
     item.stop_core = AsyncMock(return_value=True)
     monkeypatch.setattr('hummingbot.core.order_submission_guard.install_guard', lambda owner: None)
     return item
 
 
 @pytest.mark.asyncio
-async def test_slow_status_write_leaves_engine_health_loop_responsive(monkeypatch):
+async def test_slow_status_write_leaves_health_and_observation_polls_responsive(monkeypatch):
     item = host(monkeypatch)
+    item.owner.check_owner.return_value['acknowledged_version'] = 0
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     threads = []
     loop_thread = threading.get_ident()
@@ -46,7 +47,7 @@ async def test_slow_status_write_leaves_engine_health_loop_responsive(monkeypatc
     def write(**fields):
         threads.append(threading.get_ident())
         entered.set()
-        release.wait(1)
+        release.wait(3)
         finished.set()
         return True
 
@@ -56,12 +57,48 @@ async def test_slow_status_write_leaves_engine_health_loop_responsive(monkeypatc
         assert await asyncio.to_thread(entered.wait, 2)
         assert not finished.is_set(), 'Publication occupied the event loop until the DB write completed'
         assert (await item.health(SimpleNamespace(path='/live'))).status == 200
-        assert not task.done()
+        await asyncio.wait_for(asyncio.shield(task), .5)
+        await asyncio.wait_for(item.observe_once(), .5)
+        assert not finished.is_set()
         assert threads == [threads[0]] and threads[0] != loop_thread
         assert item.snapshot.call_count == 1
+        assert item.poll_reconciliation.await_count == 2
+        assert item.poll_funding.call_count == item.poll_outflow.call_count == 2
     finally:
         release.set()
         await task
+        await item._drain_publication()
+
+
+@pytest.mark.asyncio
+async def test_close_drains_periodic_publication_before_disposing_pool_after_owner_loss(monkeypatch):
+    item = host(monkeypatch)
+    item.engine = MagicMock()
+    entered, release = threading.Event(), threading.Event()
+
+    def write(**fields):
+        entered.set()
+        assert release.wait(3)
+        return False
+
+    item.owner.store.publish.side_effect = write
+    await item.publish_status(0, wait=False)
+    closing = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        item.owner.connection = None
+        closing = asyncio.create_task(item.close())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        item.engine.dispose.assert_not_called()
+        release.set()
+        assert await closing
+        item.engine.dispose.assert_called_once()
+    finally:
+        release.set()
+        if closing is not None:
+            await closing
+        await item._drain_publication()
 
 
 @pytest.mark.asyncio

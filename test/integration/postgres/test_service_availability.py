@@ -123,12 +123,12 @@ def test_background_publication_cannot_acknowledge_superseding_stop(publication,
                            asyncio.Event(), MagicMock())
         host.owner = owner
         host.snapshot = lambda: dict(status)
-        task = asyncio.create_task(host.publish_status(1))
+        await host.publish_status(1, wait=False)
         try:
             assert await asyncio.to_thread(entered.wait, 2)
             store.control(expected_version=1, desired_state='stopped')
             release.set()
-            await task
+            await host._drain_publication()
             row = store.read()
             assert row['control_version'] == 2 and row['acknowledged_version'] == 0
             assert AdminStore(store).command_by_id('stop-command')['status'] == 'accepted'
@@ -138,8 +138,65 @@ def test_background_publication_cannot_acknowledge_superseding_stop(publication,
             assert AdminStore(store).command_by_id('stop-command')['status'] == 'superseded'
         finally:
             release.set()
-            await asyncio.gather(task, return_exceptions=True)
+            await host._drain_publication()
 
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('advance', [dict(generation=2), dict(step_index=2)], ids=['new-generation', 'repeat-profile'])
+def test_periodic_publication_rejects_snapshot_from_before_same_version_rollover(publication, monkeypatch, advance):
+    import asyncio
+    import threading
+    from unittest.mock import MagicMock
+
+    from sqlalchemy import update
+
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+    from hummingbot.model.bot_state import BotState
+
+    store, owner, status = publication
+    original = dict(id='session', generation=1, status='running', step_index=1)
+    current = dict(original, **advance)
+    entered, release = threading.Event(), threading.Event()
+    write = owner.store.publish
+
+    def set_session(session):
+        with store.engine.begin() as connection:
+            connection.execute(update(BotState).values(mm_session=dict(session, catalogue={})))
+
+    def delayed(**fields):
+        entered.set()
+        assert release.wait(3)
+        return write(**fields)
+
+    async def exercise():
+        host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                           asyncio.Event(), MagicMock())
+        host.owner = owner
+        host.snapshot = lambda: dict(status, mm_session=original, phase='outdated')
+        await host.publish_status(1, wait=False)
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            await asyncio.to_thread(set_session, current)
+            release.set()
+            await host._drain_publication()
+            row = store.read()
+            assert row['control_version'] == row['acknowledged_version'] == 1
+            assert row['heartbeat'] == heartbeat
+            assert row['status']['mm_session'] == original and row['status'].get('phase') != 'outdated'
+            host.snapshot = lambda: dict(status, mm_session=current)
+            await host.publish_status(1, wait=False)
+            await host._drain_publication()
+            assert store.read()['status']['mm_session'] == current
+        finally:
+            release.set()
+            await host._drain_publication()
+
+    set_session(original)
+    assert publish(store, owner, dict(status, mm_session=original))
+    heartbeat = store.read()['heartbeat']
+    monkeypatch.setattr(owner.store, 'publish', delayed)
     asyncio.run(exercise())
 
 

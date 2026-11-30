@@ -40,6 +40,15 @@ def _optional_statement_timeout(error):
             and getattr(error.orig, "pgcode", None) in {"55P03", "57014"})
 
 
+def _publication_session_matches(observed, current):
+    if observed is None or current is None:
+        return observed is current
+    defaults = dict(id=None, generation=0, status='preparing', profile_id=None, step_index=0,
+                    started_at=None, expires_at=None, step_expires_at=None)
+    return isinstance(observed, dict) and isinstance(current, dict) and all(
+        observed.get(key, default) == current.get(key, default) for key, default in defaults.items())
+
+
 def _overview_policy_projection():
     """Bounded pinned fields for reporting; never transfer the archived catalogue."""
     markets = []
@@ -213,7 +222,7 @@ class BotStateStore:
 
     @trace_runtime('service.publication')
     def publish(self, *, owner_uuid: str, owner_generation: int, version: int, status: dict,
-                revision: Optional[str] = None, save_balances: bool = True) -> bool:
+                revision: Optional[str] = None, save_balances: bool = True, require_snapshot_session: bool = False) -> bool:
         """Atomically publish only fresh authority; yield to financial writers.
 
         Optional projections run before the authority row is locked. Their
@@ -273,6 +282,10 @@ class BotStateStore:
                 statement = statement.add_columns(checkpoint_exists.label('checkpoint_exists'))
             previous = connection.execute(statement).mappings().first()
             if previous is None or (previous['halt_basis'] is True and status.get('running') is True):
+                return False
+            if require_snapshot_session and not _publication_session_matches(status.get('mm_session'), previous['mm_session']):
+                # A scheduled snapshot can predate a same-version rollover,
+                # even when the database worker starts after the transition.
                 return False
 
             def same_json(column, value, name):

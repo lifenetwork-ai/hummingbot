@@ -881,6 +881,9 @@ class ServiceHost:
         from hummingbot.core.order_submission_guard import install_guard
         from hummingbot.model.bot_state_store import ControlConflict
 
+        if self._publication_task is not None and self._publication_task.done() and not self._publication_lock.locked():
+            await self._drain_publication()
+
         if self.migrations_pending:
             from hummingbot.model.db_migration.postgres.runner import (
                 BOOTSTRAP_TIMEOUT,
@@ -1196,7 +1199,10 @@ class ServiceHost:
             self.mm_overview_state = self.overview_recovery_observer = None
             self.availability.fail("liquidity", "liquidity_observation_unavailable", error)
         self.capture_overview_observation()
-        await self.publish_status(version)
+        if row.get('acknowledged_version') == version:
+            await self.publish_status(version, wait=False)
+        else:
+            await self.publish_status(version)
         await self.poll_reconciliation()
         self.poll_funding()
         self.poll_outflow()
@@ -1334,9 +1340,12 @@ class ServiceHost:
             self._publication_task = self._publication_context = None
             self._complete_status_publication(published, context)
 
-    async def publish_status(self, version):
+    async def publish_status(self, version, *, wait=True):
         # Reuse the existing thread executor, with one physical publication at a
         # time. Cancellation does not release its slot or the process's owner.
+        task = self._publication_task
+        if not wait and (self._publication_lock.locked() or (task is not None and not task.done())):
+            return  # The next observer tick can capture a fresher snapshot.
         async with self._publication_lock:
             if self._publication_closing:
                 return
@@ -1344,10 +1353,13 @@ class ServiceHost:
             if self._publication_closing:
                 return
             context = self._prepare_status_publication(version)
+            if not wait:
+                context[0]['require_snapshot_session'] = True
             self._publication_context = context
             self._publication_task = asyncio.create_task(asyncio.to_thread(self._write_status_publication, context[0]))
             self._publication_task.add_done_callback(self._publication_finished)
-            await self._drain_publication()
+            if wait:
+                await self._drain_publication()
 
     def poll_funding(self):
         self.funding.poll(self.engine, self.owner, self.hb.trading_core)
@@ -1558,11 +1570,17 @@ class ServiceHost:
         if self.reconciliation_task is not None and not self.reconciliation_task.done():
             self.reconciliation_task.cancel()
             await asyncio.gather(self.reconciliation_task, return_exceptions=True)
+        try:
+            # A periodic writer can outlive the observer that scheduled it,
+            # including on ownership loss. Settle it before disposing the pool.
+            await self._drain_publication()
+        except Exception:
+            self.log.error("Service cleanup incomplete while draining status publication.")
+            return False
         if self.owner is not None and self.owner.connection is not None:
             # Any cleanup error keeps the lock until OS process teardown. The
             # deadline must remain armed when this returns False.
             try:
-                await self._drain_publication()
                 if not await self.stop_core():
                     return False
                 row = self.owner.check_owner()
