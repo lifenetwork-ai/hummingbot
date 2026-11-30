@@ -6,9 +6,11 @@ count never prove absence. This worker has no order-submission authority.
 import asyncio
 import random
 import time
+from contextlib import nullcontext
 from contextvars import copy_context
 from copy import deepcopy
 from decimal import Decimal
+from functools import partial
 
 from sqlalchemy import func, select, update
 
@@ -311,69 +313,117 @@ class AutomaticOrderRecovery:
             row = connection.execute(select(SubmissionAttempt).where(SubmissionAttempt.order_id == identity)).mappings().first()
             return dict(row) if row else None
 
-    def _audit(self, action, identity, outcome, reason):
+    def _audit(self, action, identity, outcome, reason, *, connection=None):
         from hummingbot.core.admin_identity import Principal
         from hummingbot.model.admin_access import AdminAccessStore
         AdminAccessStore(self.owner.engine, self.owner.store.bot_id).audit(
-            self.owner.connection, actor=Principal('owner:' + self.owner.owner_uuid, 'runtime', 'write'),
+            self.owner.connection if connection is None else connection,
+            actor=Principal('owner:' + self.owner.owner_uuid, 'runtime', 'write'),
             action=action, outcome=outcome, request_id='automatic:' + identity, target_id=identity,
             reason_code=reason, details={'version': self.owner.generation, 'order_id': identity})
 
     def pause(self, identity, *, cancel=False):
-        self.owner.check_owner()
-        attempt = self._attempt(identity)
-        if not attempt or not eligible(attempt['context']) or identity in self.owner.cleanup_intents:
-            return False
-        if not cancel and attempt['state'] in ('acknowledged', 'terminal'):
-            with self.owner.engine.connect() as connection:
-                saved = connection.execute(select(Order.creation_pending, Order.exchange_order_id).where(Order.id == identity)).one()
-            if not saved.creation_pending and saved.exchange_order_id:
-                return True  # WS already supplied the durable ACK before HTTP failed.
-        if attempt['state'] not in ('possibly_sent', 'uncertain', 'acknowledged', 'terminal'):
-            return False
-        self.owner.allow_new_orders = False
-        self.owner.check_owner()
-        status = dict(phase='reconciling', reason_code='cancel_outcome_unknown' if cancel else 'order_outcome_unknown',
-                      operator_required=False, started_at=self.status.get('started_at', time.time()) if self.active else time.time(),
-                      cold_recovery_supported=self.status.get('cold_recovery_supported', False),
-                      next_retry_at=time.time(), order_id=identity)
+        from hummingbot.core.bot_ownership import OwnershipLost
 
-        def record(state):
-            if (state.get('halt') and state.get('halt_kind') != 'shutdown_pending') or state.get('pending_mutations'):
-                raise SubmissionBlocked('Manual recovery already owns the safety stop')
-            self.owner.connection.execute(update(SubmissionAttempt).where(
-                SubmissionAttempt.order_id == identity).values(state='uncertain'))
+        self.owner.require_owner_connection()
+        try:
+            result = self.owner._write_recovery_transaction(self._pause_write((identity,), cancel))
+        except OwnershipLost as error:
+            raise self.owner._lose_ownership(str(error), error.reason_code) from None
+        return self._apply_pause(result)
+
+    async def pause_transports(self, identities, *, cancel=False):
+        result, cancelled = await self.owner._drain_recovery_write(self._pause_write(identities, cancel))
+        handled = self._apply_pause(result)
+        if cancelled is not None:
+            raise cancelled
+        return handled
+
+    def _pause_write(self, identities, cancel):
+        identities = tuple(dict.fromkeys(identities))
+        active, previous = self.active, dict(self.status)
+        cleanup = set(self.owner.cleanup_intents).intersection(identities)
+        return partial(self._stage_pause, identities=identities, cancel=cancel, active=active, previous=previous,
+                       cleanup=cleanup, scoped=self.owner.scoped_recovery_enabled is True)
+
+    def _stage_pause(self, connection, row, state, *, identities, cancel, active, previous, cleanup, scoped):
+        attempts = {item['order_id']: item for item in connection.execute(
+            select(SubmissionAttempt.order_id, SubmissionAttempt.state, SubmissionAttempt.context,
+                   Order.creation_pending, Order.exchange_order_id).join(Order, Order.id == SubmissionAttempt.order_id)
+            .where(SubmissionAttempt.order_id.in_(identities)).with_for_update(of=SubmissionAttempt)).mappings()}
+        uncertain = []
+        for identity in identities:
+            attempt = attempts.get(identity)
+            if attempt is None or identity in cleanup or not eligible(attempt['context']):
+                return False, False
+            acknowledged = not attempt['creation_pending'] and bool(attempt['exchange_order_id'])
+            if attempt['state'] == 'terminal':
+                if not acknowledged:
+                    return False, False
+                continue
+            if not cancel and attempt['state'] == 'acknowledged' and acknowledged:
+                continue  # Durable venue evidence arrived before the transport error.
+            if attempt['state'] not in ('possibly_sent', 'uncertain', 'acknowledged'):
+                return False, False
+            uncertain.append(identity)
+        if not uncertain:
+            return False, True
+        if (state.get('halt') and state.get('halt_kind') != 'shutdown_pending') or state.get('pending_mutations'):
+            raise SubmissionBlocked('Manual recovery already owns the safety stop')
+        new = [identity for identity in uncertain if attempts[identity]['state'] != 'uncertain']
+        changed = bool(new or not active)
+        scope = tuple(attempts[uncertain[-1]]['context']['session'])
+        status = previous
+        if changed:
+            now = time.time()
+            status = dict(phase='reconciling', reason_code='cancel_outcome_unknown' if cancel else 'order_outcome_unknown',
+                          operator_required=False, started_at=previous.get('started_at', now) if active else now,
+                          cold_recovery_supported=previous.get('cold_recovery_supported', False),
+                          next_retry_at=now, order_id=uncertain[-1])
             state['automatic_recovery'] = status
-            if attempt['state'] != 'uncertain':
-                self._audit('automatic_recovery_paused', identity, 'applying', 'order_outcome_unknown')
+        if new:
+            connection.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id.in_(new)).values(state='uncertain'))
+            for identity in new:
+                self._audit('automatic_recovery_paused', identity, 'applying', 'order_outcome_unknown', connection=connection)
+        authority = dict(row, recovery_state=state)
+        pending = []
+        if scoped and status.get('cold_recovery_supported') is True:
+            pending = self._pending(connection)
+            authority['scoped_bindings'] = self._bindings(connection=connection)
+            authority['scoped_outflow_cap'] = ((state.get('spot_outflow') or {}).get('policy') or {}).get('max_net_outflow_quote')
+        return changed, (status, uncertain, scope, changed, authority, pending)
 
-        self.owner._mutate_recovery(record)
-        self.status = status
-        self.owner.sent_intents.add(identity)
-        self.resume_scope = tuple(attempt['context']['session'])
-        if self._isolate(self._pending()):
-            row = self.owner.check_owner()
+    def _apply_pause(self, result):
+        if isinstance(result, bool):
+            return result
+        status, uncertain, scope, changed, row, pending = result
+        self.owner.allow_new_orders = False
+        self.owner.sent_intents.update(uncertain)
+        if changed:
+            self.status = status
+            self.resume_scope = scope
+            self.next_poll = 0
+        if self._isolate(pending, authority=row):
             state = row['recovery_state'] or {}
             self.owner.allow_new_orders = bool(not state.get('halt') and not state.get('pending_mutations')
                                                and not self.owner.shutdown_requested and not self.owner.stopping()
                                                and row['desired_state'] == 'running'
                                                and row['control_version'] == self.owner.version)
-        self.next_poll = 0
         return True
 
-    def _pending(self):
-        with self.owner.engine.connect() as connection:
-            return [dict(row) for row in connection.execute(select(SubmissionAttempt).where(
+    def _pending(self, connection=None):
+        with (self.owner.engine.connect() if connection is None else nullcontext(connection)) as db:
+            return [dict(row) for row in db.execute(select(SubmissionAttempt).where(
                 SubmissionAttempt.state == 'uncertain')
                 .order_by(SubmissionAttempt.order_id).limit(MAX_ATTEMPTS + 1)).mappings()]
 
-    def _bindings(self, *, retiring=False):
+    def _bindings(self, *, retiring=False, connection=None):
         from hummingbot.model.exchange_credential import ExchangeCredential
-        with self.owner.engine.connect() as connection:
+        with (self.owner.engine.connect() if connection is None else nullcontext(connection)) as db:
             if retiring:
                 from hummingbot.model.runtime_journal import retiring_bindings
-                return retiring_bindings(connection, self.owner.check_owner())
-            return [dict(row) for row in connection.execute(select(
+                return retiring_bindings(db, self.owner.check_owner())
+            return [dict(row) for row in db.execute(select(
                 ExchangeCredential.connector, ExchangeCredential.environment, ExchangeCredential.account_id,
                 ExchangeCredential.version).where(ExchangeCredential.bot_id == self.owner.store.bot_id,
                                                   ExchangeCredential.state == 'active')).mappings()]

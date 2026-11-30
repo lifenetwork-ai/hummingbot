@@ -561,6 +561,53 @@ class BotOwnership:
                                     .values(recovery_state=recovery))
         return True
 
+    def _write_recovery_transaction(self, change):
+        identity = (BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
+                    BotState.owner_generation == self.generation)
+        advisory_lock = self._advisory_lock_exists()
+        locked = (select(BotState.recovery_state, BotState.control_version, BotState.desired_state, BotState.config_file_path)
+                  .where(*identity).with_for_update().cte('locked_recovery').prefix_with('MATERIALIZED', dialect='postgresql'))
+        proof = select(locked, case((advisory_lock, True), else_=False).label('owns_lock'))
+        with self.engine.begin() as connection:
+            row = connection.execute(proof.execution_options(ownership_row_writer='owner_recovery')).mappings().first()
+            if row is None or not row['owns_lock']:
+                raise OwnershipLost('Ownership changed before the recovery write.', reason_code='ownership_identity_mismatch')
+            state = dict(row['recovery_state'] or {})
+            changed, result = change(connection, row, state)
+            if changed and connection.execute(update(BotState).where(*identity, advisory_lock)
+                                              .values(recovery_state=state)).rowcount != 1:
+                raise OwnershipLost('Ownership changed during the recovery write.', reason_code='ownership_identity_mismatch')
+            return result
+
+    async def _drain_recovery_write(self, change):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        physical = self.require_owner_connection()
+        try:
+            result = await MarketsRecorder._drain_order_write(partial(self._write_recovery_transaction, change))
+        except OwnershipLost as error:
+            raise self._lose_ownership(str(error), error.reason_code) from None
+        if self.require_owner_connection() is not physical:
+            raise self._lose_ownership('Ownership changed after the recovery write.', 'ownership_identity_mismatch')
+        return result
+
+    async def _require_recovery_async(self, reason):
+        from hummingbot.core.halt_diagnostics import record_halt
+
+        self.allow_new_orders = False
+
+        def halt(connection, row, state):
+            record_halt(state, reason)
+            return True, None
+
+        try:
+            _, cancelled = await self._drain_recovery_write(halt)
+        except Exception as error:
+            self._owner_error(error)
+        else:
+            if cancelled is not None:
+                raise cancelled
+
     async def _write_shutdown_recovery(self, change, deadline, version):
         loop = asyncio.get_running_loop()
         while loop.time() < deadline:
@@ -995,29 +1042,29 @@ class BotOwnership:
         task = asyncio.current_task()
         self.transport_tasks[task] = self.transport_tasks.get(task, 0) + 1
 
-    def mutation_transport_failed(self, request):
+    async def mutation_transport_failed(self, request):
         try:
             if urlparse(request.url).path == ORDER_PATH:
                 identity = json.loads(request.data)['clOrdId']
-                if self.automatic_recovery.pause(identity):
+                if await self.automatic_recovery.pause_transports((identity,)):
                     return
             elif urlparse(request.url).path in CANCEL_PATHS and self.cleanup_operation_id is None:
                 data = json.loads(request.data)
                 rows = data if isinstance(data, list) else [data]
                 if 0 < len(rows) <= 20 and all(isinstance(row, dict) and row.get('clOrdId') for row in rows):
-                    if all(self.automatic_recovery.pause(row['clOrdId'], cancel=True) for row in rows):
+                    if await self.automatic_recovery.pause_transports(tuple(row['clOrdId'] for row in rows), cancel=True):
                         return
         except Exception:
             pass
-        self.require_recovery('An exchange mutation transport ended without a confirmed outcome.')
+        await self._require_recovery_async('An exchange mutation transport ended without a confirmed outcome.')
 
-    def cancel_failed(self, connector, order):
+    async def cancel_failed(self, connector, order):
         if self.cleanup_operation_id is not None:
             return False
         try:
-            return self.automatic_recovery.pause(order.client_order_id, cancel=True)
+            return await self.automatic_recovery.pause_transports((order.client_order_id,), cancel=True)
         except Exception:
-            self.require_recovery('Automatic order reconciliation could not be recorded durably.')
+            await self._require_recovery_async('Automatic order reconciliation could not be recorded durably.')
             return True
 
     async def record_transport_receipt(self, request, response):
@@ -1112,23 +1159,24 @@ class BotOwnership:
     def _write_order_receipts(self, receipts):
         from hummingbot.model.runtime_journal import SubmissionAttempt
 
-        # Serialize with a takeover, then check the dedicated backend's lock.
-        owner = (select(BotState.bot_id).where(
+        # Receipt evidence belongs to attempts that already crossed the send
+        # gate. Lock just those rows so an OPEN retry blocked on bot_state
+        # cannot also block an independent HTTP receipt.
+        matched = (select(SubmissionAttempt.order_id).where(SubmissionAttempt.order_id.in_(receipts))
+                   .order_by(SubmissionAttempt.order_id).with_for_update()
+                   .cte('receipt_attempts').prefix_with('MATERIALIZED', dialect='postgresql'))
+        complete = select(func.count()).select_from(matched).scalar_subquery() == len(receipts)
+        owner = select(BotState.bot_id).where(
             BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
-            BotState.owner_generation == self.generation).with_for_update(read=True)
-            .cte('receipt_owner').prefix_with('MATERIALIZED', dialect='postgresql'))
-        authority = select(case((self._advisory_lock_exists(), True), else_=False)).select_from(owner).scalar_subquery()
+            BotState.owner_generation == self.generation, self._advisory_lock_exists()).exists()
+        # Check the live advisory lock after any attempt lock wait. A missing
+        # attempt or lost owner leaves the whole batch unchanged.
+        authority = case((complete, owner), else_=False)
         received = values(column('identity', Text), column('receipt', JSONB),
                           name='received_orders').data(list(receipts.items()))
         statement = update(SubmissionAttempt).where(
             SubmissionAttempt.order_id == received.c.identity, authority,
         ).values(receipt=received.c.receipt)
-        if len(receipts) > 1:
-            # Lock the entire set before the update. A missing or concurrently
-            # deleted attempt must leave every receipt unchanged.
-            matched = (select(SubmissionAttempt.order_id).where(SubmissionAttempt.order_id.in_(receipts))
-                       .with_for_update(key_share=True).subquery('receipt_attempts'))
-            statement = statement.where(select(func.count()).select_from(matched).scalar_subquery() == len(receipts))
         with self.engine.connect() as connection, _ownership_autocommit(connection):
             written = connection.execute(statement).rowcount
             connection.commit()
@@ -1380,7 +1428,7 @@ class BotOwnership:
 
     async def authorize_rest(self, request):
         path = urlparse(request.url).path
-        if path != ORDER_PATH and path not in CANCEL_PATHS:
+        if path != ORDER_PATH and path not in CANCEL_PATHS and path not in ACCOUNT_PATHS:
             return await self._authorize_rest(request)
         from hummingbot.core.order_submission_guard import active_guard
 
@@ -1392,7 +1440,7 @@ class BotOwnership:
             self.submission_tasks.add(task)
         checkpoint_deadline = None
         try:
-            if path in CANCEL_PATHS:
+            if path != ORDER_PATH:
                 return await self._authorize_rest(request)
             while True:
                 checkpoint_ready = self.position_checkpoint_ready
@@ -1438,27 +1486,47 @@ class BotOwnership:
         if path == ORDER_PATH:
             async with _MMSendConnection() as lease:
                 return await self._authorize_order(request, lease, after_checkpoint_wait=after_checkpoint_wait)
-        self.check_owner()
         if path not in ACCOUNT_PATHS:
+            self.check_owner()
             raise SubmissionBlocked("Unreviewed authenticated exchange mutation is blocked.")
         await self.account_lock.acquire()
         try:
             async with self.order_write_scope():
-                authority = self.check_owner(new_risk=True, allow_setup=self.reconciling)
+                self._check_account_admission()
+                version, config_path = self.version, self.config_file_path
                 token = str(uuid.uuid4())
 
-                def record(state):
-                    self._check_shutdown()
+                def record(connection, row, state):
+                    if (row['control_version'], row['config_file_path'], row['desired_state']) != (version, config_path, 'running'):
+                        raise SessionSubmissionBlocked("Trading control changed before account mutation.")
                     if state.get("pending_mutations") or state.get("halt"):
                         raise SubmissionBlocked("An account mutation is unresolved.")
                     state["pending_mutations"] = [{"token": token, "path": path}]
-                if not self._mutate_recovery(record, expected_version=authority["control_version"]):
-                    raise SessionSubmissionBlocked("Trading control version changed before account mutation.")
+                    return True, None
+
+                _, cancelled = await self._drain_recovery_write(record)
+                try:
+                    if cancelled is not None:
+                        raise cancelled
+                    self._check_account_admission()
+                except BaseException:
+                    # The marker committed, but this coroutine has not sent
+                    # the request. Only its own token may be removed.
+                    await self._clear_account_mutation(token)
+                    raise
                 self.account_token = token
                 return token
         except BaseException:
             self.account_lock.release()
             raise
+
+    def _check_account_admission(self):
+        self._check_shutdown()
+        if not (self.allow_new_orders or self.reconciling):
+            raise SubmissionBlocked("Trading is stopped, unreconciled, superseded or requires recovery.")
+        recorder = self._order_recorder()
+        if recorder is not None:
+            recorder.sql_manager.assert_persistence_healthy()
 
     async def _authorize_order(self, request, lease, *, after_checkpoint_wait):
         from hummingbot.core.order_submission_guard import active_guard
@@ -1610,29 +1678,35 @@ class BotOwnership:
             raise MarketReadinessBlocked("MM markets/data/exposure are not jointly ready." + detail)
 
     async def finish_account_mutation(self, token, response):
+        payload = await asyncio.wait_for(response.json(), timeout=5)
+        if response.status >= 400 or str(payload.get("code")) != "0":
+            raise SubmissionBlocked("Account mutation was not positively acknowledged.")
+
+        async with self.order_write_scope():
+            _, cancelled = await self._clear_account_mutation(token)
+            self._release_account_token(token)
+        if cancelled is not None:
+            raise cancelled
+
+    async def _clear_account_mutation(self, token):
+        def finish(connection, row, state):
+            pending = state.get("pending_mutations") or []
+            if [item.get("token") for item in pending] != [token]:
+                raise SubmissionBlocked("Account mutation acknowledgment does not match durable state.")
+            state.pop("pending_mutations")
+            return True, None
+
+        return await self._drain_recovery_write(finish)
+
+    async def account_mutation_failed(self, token):
+        if self.account_token != token:
+            return
         try:
-            payload = await asyncio.wait_for(response.json(), timeout=5)
-            if response.status >= 400 or str(payload.get("code")) != "0":
-                raise SubmissionBlocked("Account mutation was not positively acknowledged.")
-
-            def finish(state):
-                pending = state.get("pending_mutations") or []
-                if [item.get("token") for item in pending] != [token]:
-                    raise SubmissionBlocked("Account mutation acknowledgment does not match durable state.")
-                state.pop("pending_mutations", None)
-            async with self.order_write_scope():
-                self._mutate_recovery(finish)
-        except BaseException:
-            async with self.order_write_scope():
-                self.account_mutation_failed(token)
-            raise
+            await self._require_recovery_async("An account mutation has an unresolved acknowledgment; verify exchange settings before recovery.")
         finally:
-            if self.account_token == token:
-                self.account_token = None
-                self.account_lock.release()
+            self._release_account_token(token)
 
-    def account_mutation_failed(self, token):
-        self.require_recovery("An account mutation has an unresolved acknowledgment; verify exchange settings before recovery.")
+    def _release_account_token(self, token):
         if self.account_token == token:
             self.account_token = None
             self.account_lock.release()

@@ -391,9 +391,23 @@ def test_account_mutation_pending_before_wire_and_cleared_only_after_positive_ac
         return response
 
     transport.call.side_effect = verify
-    owned.loop.run_until_complete(send(rest, sorted(ACCOUNT_PATHS)[0]))
+    loop_thread = threading.get_ident()
+    recovery_writers = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        assert connection is not owned.owner.connection
+        if (context.execution_options.get("ownership_row_writer") == "owner_recovery"
+                or statement.startswith("UPDATE bot_state SET recovery_state=")):
+            recovery_writers.append(threading.get_ident())
+
+    event.listen(owned.engine, "before_cursor_execute", capture)
+    try:
+        owned.loop.run_until_complete(send(rest, sorted(ACCOUNT_PATHS)[0]))
+    finally:
+        event.remove(owned.engine, "before_cursor_execute", capture)
     assert not owned.store.read()["recovery_state"].get("pending_mutations")
     assert not owned.owner.account_lock.locked()
+    assert len(recovery_writers) == 4 and loop_thread not in recovery_writers
 
 
 @pytest.mark.parametrize("path", sorted(ACCOUNT_PATHS))
@@ -429,6 +443,82 @@ def test_account_mutation_transport_failure_is_durable_and_closes_gate(owned):
     row = owned.store.read()
     assert row["recovery_state"]["halt"] and row["recovery_state"]["pending_mutations"]
     assert not owned.owner.allow_new_orders and not owned.owner.account_lock.locked()
+
+
+@pytest.mark.parametrize("interrupt", ["shutdown", "cancel"])
+def test_account_worker_drains_and_removes_only_its_unsent_marker(owned, interrupt):
+    entered, release = asyncio.Event(), threading.Event()
+    rest, transport = assistant()
+    writers = []
+
+    def hold_marker(connection, cursor, statement, parameters, context, executemany):
+        if context.execution_options.get("ownership_row_writer") == "owner_recovery":
+            writers.append(connection)
+            if len(writers) == 1:
+                owned.loop.call_soon_threadsafe(entered.set)
+                assert release.wait(4)
+
+    async def exercise():
+        request = asyncio.create_task(send(rest, sorted(ACCOUNT_PATHS)[0]))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            if interrupt == "cancel":
+                request.cancel()
+            else:
+                owned.owner.begin_shutdown()
+            await asyncio.sleep(0)
+            assert not request.done() and request in owned.owner.submission_tasks
+            transport.call.assert_not_awaited()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError if interrupt == "cancel" else SubmissionBlocked):
+                await request
+
+    event.listen(owned.engine, "before_cursor_execute", hold_marker)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, "before_cursor_execute", hold_marker)
+    state = owned.store.read()["recovery_state"]
+    assert not state.get("pending_mutations") and not state.get("halt")
+    assert len(writers) == 2 and not owned.owner.submission_tasks and not owned.owner.account_lock.locked()
+    transport.call.assert_not_awaited()
+
+
+def test_cancelled_account_ack_drains_its_commit_without_recording_a_halt(owned):
+    entered, release = asyncio.Event(), threading.Event()
+    rest, transport = assistant()
+    writers = []
+
+    def hold_ack(connection, cursor, statement, parameters, context, executemany):
+        if context.execution_options.get("ownership_row_writer") == "owner_recovery":
+            writers.append(connection)
+            if len(writers) == 2:
+                owned.loop.call_soon_threadsafe(entered.set)
+                assert release.wait(4)
+
+    async def exercise():
+        request = asyncio.create_task(send(rest, sorted(ACCOUNT_PATHS)[0]))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            request.cancel()
+            await asyncio.sleep(0)
+            assert not request.done() and request in owned.owner.transport_tasks
+            assert owned.store.read()["recovery_state"]["pending_mutations"]
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+
+    event.listen(owned.engine, "before_cursor_execute", hold_ack)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, "before_cursor_execute", hold_ack)
+    state = owned.store.read()["recovery_state"]
+    assert len(writers) == 2 and not state.get("pending_mutations") and not state.get("halt")
+    assert not owned.owner.transport_tasks and not owned.owner.account_lock.locked()
+    transport.call.assert_awaited_once()
 
 
 def test_postgres_mutations_without_service_owner_are_rejected(owned):

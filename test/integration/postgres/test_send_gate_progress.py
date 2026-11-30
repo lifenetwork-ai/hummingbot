@@ -787,7 +787,7 @@ def test_receipt_worker_leaves_event_loop_free_and_drains_before_releasing_write
 
     async def exercise():
         with owned.engine.begin() as locker:
-            locker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            locker.execute(select(SubmissionAttempt.order_id).where(SubmissionAttempt.order_id == 'order-1').with_for_update())
             pending = asyncio.create_task(owned.owner.record_transport_receipt(request, response))
             queued = None
             try:

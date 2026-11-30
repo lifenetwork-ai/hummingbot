@@ -1,6 +1,7 @@
 """Crash boundaries use the real recorder, PostgreSQL fences and V2 accounting."""
 import asyncio
 import json
+import threading
 import time
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.model.executors import Executors
@@ -613,6 +614,57 @@ def test_lost_cancel_response_reconciles_the_same_native_order_without_manual_ha
         with context.manager.get_new_session() as db:
             assert db.query(AdminAuditEvent).filter_by(action='automatic_recovery_resumed', target_id='auto-order').count() == 2
         assert cancel.await_count == 1 and transport.call.await_count == 1
+
+
+@pytest.mark.parametrize('terminal_websocket', [False, True])
+def test_cancel_transport_loss_preserves_terminal_proof_or_records_pause_once(managed_native, terminal_websocket, caplog):
+    from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+    from hummingbot.model.order import Order
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    context, exchange, recorder, transport = managed_native
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    venue = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                 px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+    with (
+        patch.object(exchange, '_request_order_update', AsyncMock(return_value={'code': '0', 'data': [venue]})),
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+    ):
+        context.loop.run_until_complete(recovery.step(core, force=True))
+    assert context.owner.allow_new_orders and not recovery.active
+    order = exchange.in_flight_orders['auto-order']
+    loop_thread = threading.get_ident()
+    pauses = []
+
+    def capture(connection, cursor, statement, parameters, execution_context, executemany):
+        if statement.startswith('UPDATE submission_attempts SET state=') and parameters.get('state') == 'uncertain':
+            pauses.append(threading.get_ident())
+
+    async def lose_reply(request):
+        if terminal_websocket:
+            canceled = dict(venue, state='canceled', uTime='1700000002000')
+            await exchange._order_tracker.process_order_update(OrderUpdate(
+                'BTC-USDT', 1700000002, OrderState.CANCELED, 'auto-order', 'venue-auto', {'venue_order': canceled}))
+            with context.manager.get_new_session() as db:
+                assert db.get(SubmissionAttempt, 'auto-order').state == 'terminal'
+        raise ConnectionResetError('lost cancel response')
+
+    transport.call.side_effect = lose_reply
+    event.listen(context.engine, 'before_cursor_execute', capture)
+    try:
+        context.loop.run_until_complete(exchange._execute_order_cancel(order))
+    finally:
+        event.remove(context.engine, 'before_cursor_execute', capture)
+    assert recovery.active is not terminal_websocket
+    assert context.owner.allow_new_orders is terminal_websocket
+    assert not context.store.read()['recovery_state'].get('halt')
+    with context.manager.get_new_session() as db:
+        assert db.get(SubmissionAttempt, 'auto-order').state == ('terminal' if terminal_websocket else 'uncertain')
+        if terminal_websocket:
+            assert db.get(Order, 'auto-order').last_status == 'OrderCancelled'
+    assert len(pauses) == int(not terminal_websocket) and loop_thread not in pauses
+    assert ('Cancel outcome awaits reconciliation:' in caplog.text) is not terminal_websocket
 
 
 def test_cancel_ack_does_not_retire_a_managed_order_before_terminal_fill_proof(managed_native):

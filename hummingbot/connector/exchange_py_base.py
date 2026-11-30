@@ -615,7 +615,8 @@ class ExchangePyBase(ExchangeBase, ABC):
         except asyncio.TimeoutError:
             from hummingbot.core.order_submission_guard import cancel_failed
             if await cancel_failed(self, order):
-                self.logger().warning('Cancel outcome awaits reconciliation: order_id=%s', order.client_order_id)
+                if not order.is_done:
+                    self.logger().warning('Cancel outcome awaits reconciliation: order_id=%s', order.client_order_id)
                 return None
             # some exchanges do not allow cancels with the client/user order id
             # so log a warning and wait for the creation of the order to complete
@@ -626,7 +627,8 @@ class ExchangePyBase(ExchangeBase, ABC):
         except Exception as ex:
             from hummingbot.core.order_submission_guard import cancel_failed
             if await cancel_failed(self, order):
-                self.logger().warning('Cancel outcome awaits reconciliation: order_id=%s', order.client_order_id)
+                if not order.is_done:
+                    self.logger().warning('Cancel outcome awaits reconciliation: order_id=%s', order.client_order_id)
                 return None
             if self._is_order_not_found_during_cancelation_error(cancelation_exception=ex):
                 self.logger().warning(f"Failed to cancel order {order.client_order_id} (order not found)")

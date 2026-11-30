@@ -143,9 +143,9 @@ async def failed_rest(context) -> None:
         guard, token, request = context
         async with guard.order_write_scope():
             if token is not None:
-                guard.account_mutation_failed(token)
+                await guard.account_mutation_failed(token)
             else:
-                guard.mutation_transport_failed(request)
+                await guard.mutation_transport_failed(request)
 
 
 def completed_rest(context) -> None:
@@ -197,7 +197,7 @@ async def cancel_failed(connector, order):
     if not postgres_requested() or guard is None:
         return False
     async with guard.order_write_scope():
-        return _guard is not guard or guard.cancel_failed(connector, order)
+        return _guard is not guard or await guard.cancel_failed(connector, order)
 
 
 def order_failed(connector, order, exception=None) -> bool:
