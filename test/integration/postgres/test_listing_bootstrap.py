@@ -23,6 +23,7 @@ from hummingbot.core.mm_session import MMSession, MMSessionRequest
 from hummingbot.core.order_submission_guard import SubmissionBlocked, session_order_scope
 from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
+from hummingbot.model.runtime_journal import SubmissionAttempt
 
 owned = _owned
 
@@ -258,28 +259,32 @@ def test_expiry_inside_real_rest_throttle_rejects_unsent_and_allows_cancel(owned
     session = admit(owned, session, controller, guard)
     order = proposal(owned, session)
     deadline = guard.deadlines['a'][1]
-    check_owner = owned.owner.check_owner
-    late = [False]
+    read_authority = owned.owner._read_mm_send_authority
+    throttled = False
 
-    def database_clock(**kwargs):
-        row = check_owner(**kwargs)
-        if late[0]:
+    async def database_clock(client_id):
+        row = await read_authority(client_id)
+        if throttled:
             row['database_now'] = deadline
         return row
 
     class ExpiredThrottle:
         @asynccontextmanager
         async def execute_task(self, limit_id):
-            late[0] = True
+            nonlocal throttled
+            throttled = True
             yield
 
     rest, transport = assistant(ExpiredThrottle())
-    with patch.object(owned.owner, 'check_owner', database_clock):
+    with patch.object(owned.owner, '_read_mm_send_authority', database_clock):
         with pytest.raises(SubmissionBlocked, match='bootstrap_expired'):
             owned.loop.run_until_complete(rest.execute_request(
                 url=request().url, method=RESTMethod.POST, throttler_limit_id='order',
                 is_auth_required=True, data=json.loads(request().data)))
         transport.call.assert_not_awaited()
+        with owned.manager.get_new_session() as db:
+            attempt = db.get(SubmissionAttempt, order.client_order_id)
+            assert attempt.state == 'prepared' and attempt.payload_hash is None and attempt.receipt is None
         owned.owner.order_failed(owned.market, order)
         owned.loop.run_until_complete(rest.execute_request(
             url='https://www.okx.com/api/v5/trade/cancel-order', method=RESTMethod.POST,
