@@ -10,6 +10,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from decimal import Decimal
+from functools import partial
 from urllib.parse import urlparse
 
 from psycopg2 import Error as PostgreSQLError
@@ -266,69 +267,11 @@ class BotOwnership:
         """Fresh proof on the physical owner session; writes need no state JSON."""
         connection = self.require_owner_connection()
         try:
-            columns = "pg_backend_pid() AS backend_pid" if identity_only else """
-                b.bot_id, b.config_file_path, b.config_type, b.desired_state, b.control_version,
-                b.acknowledged_version, b.owner_uuid, b.owner_generation, b.heartbeat, b.revision,
-                pg_backend_pid() AS backend_pid,
-                EXTRACT(EPOCH FROM clock_timestamp()) AS database_now""".strip()
-            if order_authority:
-                # The order gate still reads fresh state on the lock-owning
-                # session. Leave checkpoint history and profile definitions in PG.
-                columns += """,
-                    CASE WHEN jsonb_typeof(b.recovery_state) = 'object' THEN jsonb_build_object(
-                        'halt', b.recovery_state->'halt', 'halt_kind', b.recovery_state->'halt_kind',
-                        'reason', b.recovery_state->'reason',
-                        'shutdown_incomplete', b.recovery_state->'shutdown_incomplete',
-                        'pending_mutations', b.recovery_state->'pending_mutations',
-                        'listing_bootstrap', b.recovery_state->'listing_bootstrap'
-                    ) ELSE b.recovery_state END AS recovery_state,
-                    CASE WHEN jsonb_typeof(b.mm_session->'catalogue') = 'object' THEN
-                        jsonb_set(b.mm_session - ARRAY['anchors', 'config_hash'], '{catalogue}',
-                            jsonb_build_object('allow_until_stopped', b.mm_session->'catalogue'->'allow_until_stopped',
-                                               'markets', b.mm_session->'catalogue'->'markets'))
-                    ELSE b.mm_session END AS mm_session"""
-            elif not identity_only:
-                columns += ", b.recovery_state, b.mm_session"
-            parameters = {"bot_id": self.store.bot_id, "owner": self.owner_uuid, "generation": self.generation,
-                          "namespace": OWNER_NAMESPACE, "key": OWNER_KEY}
-            if include_pending:
-                from hummingbot.core.automatic_recovery import MAX_ATTEMPTS
-
-                # Read the bounded unresolved set in the same fresh statement
-                # as authority. Admission and final send each take their own read.
-                columns += """, (SELECT COALESCE(jsonb_agg(jsonb_build_array(p.id, p.market)), '[]'::jsonb)
-                    FROM (SELECT id, market FROM public.orders
-                          WHERE creation_pending IS true LIMIT :pending_limit) p) AS pending_intents"""
-                parameters["pending_limit"] = MAX_ATTEMPTS + 1
-            if send_order_id is not None:
-                columns += """, (SELECT a.context FROM public.submission_attempts a
-                    WHERE b.config_type='mm-session' AND a.order_id=:send_order_id
-                    AND a.state='prepared') AS prepared_send_context"""
-                parameters["send_order_id"] = send_order_id
-            if order_authority and self.scoped_recovery_enabled and self.automatic_recovery.active:
-                # The same statement must see the owner, both bounded attempt
-                # sets and the active credential basis. Keep receipt evidence
-                # on quarantined attempts for the reconciliation worker.
-                for states, name in (("'uncertain'", 'scoped_pending'), ("'uncertain', 'possibly_sent'", 'scoped_sends')):
-                    columns += f""", (SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.order_id), '[]'::jsonb)
-                        FROM (SELECT * FROM public.submission_attempts WHERE state IN ({states})
-                              ORDER BY order_id LIMIT :pending_limit) a) AS {name}"""
-                columns += """,
-                    (SELECT COALESCE(jsonb_agg(jsonb_build_object(
-                        'connector', c.connector, 'environment', c.environment,
-                        'account_id', c.account_id, 'version', c.version)), '[]'::jsonb)
-                        FROM public.exchange_credentials c WHERE c.bot_id=b.bot_id AND c.state='active') AS scoped_bindings,
-                    b.recovery_state #>> '{spot_outflow,policy,max_net_outflow_quote}' AS scoped_outflow_cap,
-                    (SELECT context->'order' FROM public.submission_attempts
-                        WHERE order_id=:isolated_order_id) AS scoped_original_order"""
-                parameters["isolated_order_id"] = isolated_order_id
+            statement, parameters = self._owner_read_statement(
+                identity_only=identity_only, include_pending=include_pending, order_authority=order_authority,
+                isolated_order_id=isolated_order_id, send_order_id=send_order_id)
             with _ownership_autocommit(connection):
-                row = connection.execute(text(f"""
-                    SELECT {columns} FROM public.bot_state b
-                    WHERE bot_id=:bot_id AND owner_uuid=:owner AND owner_generation=:generation
-                    AND EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted
-                        AND pid=pg_backend_pid() AND classid=:namespace AND objid=:key AND objsubid=2)
-                """), parameters).mappings().first()
+                row = connection.execute(statement, parameters).mappings().first()
                 connection.commit()
             if not row or row["backend_pid"] != self.backend_pid:
                 raise OwnershipLost("The bot ownership lock/generation no longer matches.", reason_code='ownership_identity_mismatch')
@@ -338,6 +281,92 @@ class BotOwnership:
             raise self._owner_error(error) from None
         self._owner_last_read_at = time.monotonic()
         return dict(row)
+
+    def _owner_read_statement(self, *, identity_only=False, include_pending=False, order_authority=False,
+                              isolated_order_id=None, send_order_id=None, pooled=False):
+        columns = "pg_backend_pid() AS backend_pid" if identity_only else """
+            b.bot_id, b.config_file_path, b.config_type, b.desired_state, b.control_version,
+            b.acknowledged_version, b.owner_uuid, b.owner_generation, b.heartbeat, b.revision,
+            pg_backend_pid() AS backend_pid,
+            EXTRACT(EPOCH FROM clock_timestamp()) AS database_now""".strip()
+        if order_authority:
+            # Leave checkpoint history and profile definitions in PostgreSQL.
+            columns += """,
+                CASE WHEN jsonb_typeof(b.recovery_state) = 'object' THEN jsonb_build_object(
+                    'halt', b.recovery_state->'halt', 'halt_kind', b.recovery_state->'halt_kind',
+                    'reason', b.recovery_state->'reason',
+                    'shutdown_incomplete', b.recovery_state->'shutdown_incomplete',
+                    'pending_mutations', b.recovery_state->'pending_mutations',
+                    'listing_bootstrap', b.recovery_state->'listing_bootstrap'
+                ) ELSE b.recovery_state END AS recovery_state,
+                CASE WHEN jsonb_typeof(b.mm_session->'catalogue') = 'object' THEN
+                    jsonb_set(b.mm_session - ARRAY['anchors', 'config_hash'], '{catalogue}',
+                        jsonb_build_object('allow_until_stopped', b.mm_session->'catalogue'->'allow_until_stopped',
+                                           'markets', b.mm_session->'catalogue'->'markets'))
+                ELSE b.mm_session END AS mm_session"""
+        elif not identity_only:
+            columns += ", b.recovery_state, b.mm_session"
+        parameters = {"bot_id": self.store.bot_id, "owner": self.owner_uuid, "generation": self.generation,
+                      "namespace": OWNER_NAMESPACE, "key": OWNER_KEY}
+        if include_pending:
+            from hummingbot.core.automatic_recovery import MAX_ATTEMPTS
+
+            # Read the bounded unresolved set in the same fresh statement
+            # as authority. Admission and final send each take their own read.
+            columns += """, (SELECT COALESCE(jsonb_agg(jsonb_build_array(p.id, p.market)), '[]'::jsonb)
+                FROM (SELECT id, market FROM public.orders
+                      WHERE creation_pending IS true LIMIT :pending_limit) p) AS pending_intents"""
+            parameters["pending_limit"] = MAX_ATTEMPTS + 1
+        if send_order_id is not None:
+            columns += """, (SELECT a.context FROM public.submission_attempts a
+                WHERE b.config_type='mm-session' AND a.order_id=:send_order_id
+                AND a.state='prepared') AS prepared_send_context"""
+            parameters["send_order_id"] = send_order_id
+        if order_authority and self.scoped_recovery_enabled and self.automatic_recovery.active:
+            # The same statement must see the owner, both bounded attempt
+            # sets and the active credential basis. Keep receipt evidence
+            # on quarantined attempts for the reconciliation worker.
+            for states, name in (("'uncertain'", 'scoped_pending'), ("'uncertain', 'possibly_sent'", 'scoped_sends')):
+                columns += f""", (SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.order_id), '[]'::jsonb)
+                    FROM (SELECT * FROM public.submission_attempts WHERE state IN ({states})
+                          ORDER BY order_id LIMIT :pending_limit) a) AS {name}"""
+            columns += """,
+                (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                    'connector', c.connector, 'environment', c.environment,
+                    'account_id', c.account_id, 'version', c.version)), '[]'::jsonb)
+                    FROM public.exchange_credentials c WHERE c.bot_id=b.bot_id AND c.state='active') AS scoped_bindings,
+                b.recovery_state #>> '{spot_outflow,policy,max_net_outflow_quote}' AS scoped_outflow_cap,
+                (SELECT context->'order' FROM public.submission_attempts
+                    WHERE order_id=:isolated_order_id) AS scoped_original_order"""
+            parameters["isolated_order_id"] = isolated_order_id
+        predicate = self._advisory_lock_exists().text
+        parameters['pid'] = self.backend_pid
+        if not pooled:
+            predicate += ' AND pg_backend_pid()=:pid'
+        return text(f"""
+            SELECT {columns} FROM public.bot_state b
+            WHERE bot_id=:bot_id AND owner_uuid=:owner AND owner_generation=:generation AND {predicate}
+        """), parameters
+
+    @trace_runtime('owner.read')
+    async def _read_mm_send_authority(self, client_id):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        self._check_shutdown()
+        physical = self.require_owner_connection()
+        statement, parameters = self._owner_read_statement(
+            include_pending=True, order_authority=True, isolated_order_id=client_id, send_order_id=client_id, pooled=True)
+
+        try:
+            row, cancelled = await MarketsRecorder._drain_order_write(partial(self._select_pooled_owner, statement, parameters))
+        except SQLAlchemyError:
+            # A failed pooled read does not establish loss of the physical owner.
+            raise SubmissionBlocked('Could not verify ownership before sending the order.') from None
+        if cancelled is not None:
+            raise cancelled
+        if self.require_owner_connection() is not physical or row is None:
+            raise self._lose_ownership("The bot ownership lock/generation no longer matches.", 'ownership_identity_mismatch')
+        return self._validate_owner_row(row, new_risk=True)
 
     def _lose_ownership(self, message, code, **diagnostic):
         self.lost = True
@@ -381,24 +410,7 @@ class BotOwnership:
             BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
             BotState.owner_generation == self.generation, self._advisory_lock_exists())
 
-        def select_state(connection):
-            with _ownership_autocommit(connection):
-                row = connection.execute(statement).mappings().first()
-                connection.commit()
-                return row
-
-        def read():
-            try:
-                with connect_for_observation(self.engine) as connection:
-                    return select_state(connection)
-            except DBAPIError as error:
-                if not error.connection_invalidated:
-                    raise
-            # Repeat the read once on a validated pooled connection after a
-            # disconnect. The physical owner session is never retried here.
-            with self.engine.connect() as connection:
-                return select_state(connection)
-
+        read = partial(self._select_pooled_owner, statement)
         try:
             if identity_only:
                 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -415,7 +427,24 @@ class BotOwnership:
             return {'halt': (row['recovery_state'] or {}).get('halt')} if halt_only else row
         if self.require_owner_connection() is not physical or row is None:
             raise self._lose_ownership("The bot ownership lock/generation no longer matches.", 'ownership_identity_mismatch')
-        return dict(row)
+        return row
+
+    def _select_pooled_owner(self, statement, parameters=None):
+        def select_state(connection):
+            with _ownership_autocommit(connection):
+                row = connection.execute(statement, parameters).mappings().first()
+                connection.commit()
+                return dict(row) if row is not None else None
+
+        try:
+            with connect_for_observation(self.engine) as connection:
+                return select_state(connection)
+        except DBAPIError as error:
+            if not error.connection_invalidated:
+                raise
+        # Retry a read once on a validated pooled connection after disconnect.
+        with self.engine.connect() as connection:
+            return select_state(connection)
 
     async def observe_halt(self):
         return bool((await self.observe_state(halt_only=True))['halt'])
@@ -429,6 +458,9 @@ class BotOwnership:
                                    send_order_id=send_order_id)
         else:
             row = self._read_owner(include_pending=True) if include_pending else self._read_owner()
+        return self._validate_owner_row(row, new_risk=new_risk, allow_setup=allow_setup)
+
+    def _validate_owner_row(self, row, *, new_risk=False, allow_setup=False):
         # A signal can arrive while the synchronous database check is in flight.
         if new_risk:
             self._check_shutdown()
@@ -1054,6 +1086,75 @@ class BotOwnership:
             BotState.owner_generation == self.generation, func.pg_backend_pid() == self.backend_pid,
             self._advisory_lock_exists()).exists()
 
+    async def _record_mm_send_attempt(self, client_id, data, deadline, headers, authority):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.core.order_submission_guard import active_guard
+        from hummingbot.model.runtime_journal import SubmissionAttempt, digest
+
+        physical = self.require_owner_connection()
+        recorder, scope = self._order_recorder(), self.intent_scopes.get(client_id)
+        context = authority['prepared_send_context']
+        self._validate_send_context(context, client_id, data, headers)
+        mm = authority['mm_session']
+        session = {key: mm[key] for key in ('id', 'generation', 'status', 'started_at', 'expires_at', 'step_expires_at')}
+        # Serialize the marker with a concurrent control-row change. Keep
+        # validation on the loop and give the worker only a fenced statement.
+        owner = select(BotState.bot_id).where(
+            BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
+            BotState.owner_generation == self.generation, self._advisory_lock_exists(),
+            BotState.control_version == authority['control_version'], BotState.desired_state == 'running',
+            BotState.config_file_path == authority['config_file_path'], BotState.config_type == 'mm-session',
+            BotState.mm_session.contains(session),
+            func.coalesce(BotState.recovery_state['halt'].astext, 'false') == 'false',
+            func.coalesce(BotState.recovery_state['pending_mutations'].astext, '[]') == '[]',
+            func.extract('epoch', func.clock_timestamp()) * 1000 < deadline,
+        ).with_for_update(read=True)
+        transition = update(SubmissionAttempt).where(
+            SubmissionAttempt.order_id == client_id, SubmissionAttempt.state == 'prepared',
+            SubmissionAttempt.context == context, owner.exists(),
+        ).values(state='possibly_sent', payload_hash=digest(data), deadline_ms=deadline)
+
+        def write():
+            try:
+                connection = self.engine.connect()
+            except SQLAlchemyError:
+                return None  # The worker never issued the marker.
+            with connection, _ownership_autocommit(connection):
+                try:
+                    changed = connection.execute(transition).rowcount
+                except OperationalError as error:
+                    # PostgreSQL positively aborted the statement. A client
+                    # timeout or disconnect has no such rollback proof.
+                    if (not error.connection_invalidated and not connection.invalidated
+                            and getattr(error.orig, 'pgcode', None) in ('55P03', '57014')):
+                        return None
+                    raise
+                connection.commit()
+                return changed
+
+        # A cancelled wait or missing statement reply must retain the identity
+        # until the write settles and the normal recovery path can inspect it.
+        self.sent_intents.add(client_id)
+        changed, cancelled = await MarketsRecorder._drain_order_write(write)
+        if changed is None or changed == 0:
+            self.sent_intents.discard(client_id)
+            if cancelled is not None:
+                raise cancelled
+            if changed is None:
+                raise MarketReadinessBlocked('final_send_storage_busy')
+            await self.observe_state(identity_only=True)
+            raise SessionSubmissionBlocked('Submission authority or its prepared order changed before the send marker.')
+        if cancelled is not None:
+            raise cancelled
+        if changed != 1:
+            raise SubmissionBlocked('Could not confirm the send marker outcome.')
+        if (active_guard() is not self or self.require_owner_connection() is not physical
+                or self._order_recorder() is not recorder or self.intent_scopes.get(client_id) != scope
+                or self.version != authority['control_version'] or self.config_file_path != authority['config_file_path']
+                or not self.allow_new_orders):
+            raise SessionSubmissionBlocked('Submission authority changed while the send marker was committing.')
+        self._check_shutdown()
+
     def _record_send_attempt(self, client_id, data, deadline, headers, prepared_context=None):
         """A committed, immutable transport identity precedes any network call."""
         from hummingbot.model.runtime_journal import SubmissionAttempt, digest
@@ -1268,10 +1369,10 @@ class BotOwnership:
                 self.submission_tasks.discard(task)
 
     async def _authorize_rest(self, request, *, after_checkpoint_wait=False):
+        from hummingbot.core.order_submission_guard import active_guard
+
         path = urlparse(request.url).path
         if path in CANCEL_PATHS:
-            from hummingbot.core.order_submission_guard import active_guard
-
             # Read only the current owner row and its physical advisory lock.
             # Bound pooled reads independently of the order writer so a cancel
             # burst leaves capacity for commits, observation and shutdown.
@@ -1289,11 +1390,17 @@ class BotOwnership:
         client_id = data.get("clOrdId")
         cleanup = self.cleanup_intents.get(client_id) if path == ORDER_PATH else None
         order_authority = path == ORDER_PATH and cleanup is None
+        mm_send = order_authority and self.intent_scopes.get(client_id) is not None
         with submission_timing('final_owner_read_ms'):
-            row = self.check_owner(new_risk=order_authority, include_pending=path == ORDER_PATH,
-                                   order_authority=order_authority,
-                                   isolated_order_id=client_id if isinstance(client_id, str) else None,
-                                   send_order_id=client_id if order_authority and isinstance(client_id, str) else None)
+            if mm_send:
+                row = await self._read_mm_send_authority(client_id)
+                if active_guard() is not self:
+                    raise SubmissionBlocked('Trading owner changed while reading final send authority.')
+            else:
+                row = self.check_owner(new_risk=order_authority, include_pending=path == ORDER_PATH,
+                                       order_authority=order_authority,
+                                       isolated_order_id=client_id if isinstance(client_id, str) else None,
+                                       send_order_id=client_id if order_authority and isinstance(client_id, str) else None)
         if path == ORDER_PATH:
             if cleanup is not None:
                 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -1381,7 +1488,10 @@ class BotOwnership:
             if order is not None and getattr(order, '_managed_before_transport', False) is True:
                 order._managed_before_transport = False
             with submission_timing('final_journal_ms'):
-                self._record_send_attempt(client_id, data, expiry, headers, row.get('prepared_send_context'))
+                if mm_send and row.get('prepared_send_context') is not None:
+                    await self._record_mm_send_attempt(client_id, data, expiry, headers, row)
+                else:
+                    self._record_send_attempt(client_id, data, expiry, headers, row.get('prepared_send_context'))
             return None
         if path not in ACCOUNT_PATHS:
             raise SubmissionBlocked("Unreviewed authenticated exchange mutation is blocked.")

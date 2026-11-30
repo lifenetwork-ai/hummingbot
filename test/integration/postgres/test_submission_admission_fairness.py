@@ -356,8 +356,8 @@ def test_native_burst_commits_bounded_intent_batches_before_sending(native, size
     reply = native.transport.call.side_effect
 
     def observe_authority(connection, cursor, statement, *args):
-        if connection is native.owner.connection and 'creation_pending IS true' in statement:
-            authority_reads.append(statement)
+        if 'public.bot_state' in statement and 'creation_pending IS true' in statement:
+            authority_reads.append(connection is native.owner.connection)
             time.sleep(.008)  # Measure with the extra owner round trips visible.
 
     def inspect_flush(session, *_):
@@ -400,6 +400,7 @@ def test_native_burst_commits_bounded_intent_batches_before_sending(native, size
     assert batches == [{f'batch-{i}' for i in range(start, min(start + 10, size))} for start in range(0, size, 10)]
     assert native.transport.call.await_count == size
     assert len(authority_reads) == len(batches) + native.transport.call.await_count
+    assert sum(authority_reads) == len(batches)
 
 
 def test_batch_updates_each_connector_snapshot_with_its_own_intents(native):

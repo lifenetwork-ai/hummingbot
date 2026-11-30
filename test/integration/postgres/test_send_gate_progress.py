@@ -287,14 +287,15 @@ def test_native_final_send_commits_before_transport(native, monkeypatch, legacy)
     started = None
     journal_pending = False
     venue = native.transport.call.side_effect
-    owner_read = native.owner._read_owner
+    owner_read = native.owner._read_mm_send_authority
     driver = native.owner.connection.connection.driver_connection
     commit = type(driver).commit
 
-    def read(*args, **kwargs):
+    async def read(client_id):
+        authority = await owner_read(client_id)
         if legacy:
-            kwargs.pop('send_order_id', None)
-        return owner_read(*args, **kwargs)
+            authority.pop('prepared_send_context', None)
+        return authority
 
     def observe(connection, cursor, statement, parameters, *_):
         nonlocal journal_pending, started
@@ -329,7 +330,7 @@ def test_native_final_send_commits_before_transport(native, monkeypatch, legacy)
             await native.market._create_order(TradeType.SELL, 'one-write', 'LIFE-USDT', Decimal('1'),
                                               OrderType.LIMIT_MAKER, Decimal('10'))
 
-    monkeypatch.setattr(native.owner, '_read_owner', read)
+    monkeypatch.setattr(native.owner, '_read_mm_send_authority', read)
     monkeypatch.setattr(type(driver), 'commit', delayed_commit)
     event.listen(native.engine, 'before_cursor_execute', observe)
     try:
@@ -338,10 +339,154 @@ def test_native_final_send_commits_before_transport(native, monkeypatch, legacy)
     finally:
         event.remove(native.engine, 'before_cursor_execute', observe)
     native.transport.call.assert_awaited_once()
-    assert transitions == [(native.owner.backend_pid, not legacy)]
+    [(backend_pid, autocommit)] = transitions
+    assert (backend_pid == native.owner.backend_pid) is legacy
+    assert autocommit is not legacy
     assert len(commits) == int(legacy)
     with native.manager.get_new_session() as db:
         assert db.get(SubmissionAttempt, 'one-write').state == 'acknowledged'
+
+
+@pytest.mark.parametrize('stage', ['authority', 'journal'])
+def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage):
+    entered, release = asyncio.Event(), threading.Event()
+    observations = []
+
+    def pause(connection, cursor, statement, parameters, *_):
+        final_read = 'prepared_send_context' in statement and 'send_order_id' in parameters
+        journal_write = statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values()
+        selected = final_read if stage == 'authority' else journal_write
+        if selected:
+            native.loop.call_soon_threadsafe(entered.set)
+            observations.append(release.wait(.6))
+
+    async def exercise():
+        with session_order_scope(native.session.id, native.session.generation):
+            task = asyncio.create_task(native.market._create_order(
+                TradeType.SELL, 'slow-final-' + stage, 'LIFE-USDT', Decimal('1'),
+                OrderType.LIMIT_MAKER, Decimal('10')))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            native.transport.call.assert_not_awaited()
+        finally:
+            release.set()
+            await task
+
+    event.listen(native.engine, 'before_cursor_execute', pause)
+    try:
+        native.loop.run_until_complete(exercise())
+    finally:
+        event.remove(native.engine, 'before_cursor_execute', pause)
+    assert observations == [True]
+    native.transport.call.assert_awaited_once()
+
+
+@pytest.mark.parametrize('action', ['stop', 'cancel', 'version', 'unlock', 'lost_reply'])
+def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(native, action):
+    entered, release = asyncio.Event(), threading.Event()
+    order_id = 'fenced-worker-order'
+    marker = []
+
+    def on_marker(connection, cursor, statement, parameters, *_):
+        if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
+            marker.append(connection.connection.driver_connection.get_backend_pid())
+            if action == 'lost_reply':
+                connection.invalidate()
+                raise OperationalError('test lost marker response')
+            native.loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+
+    def advance_version():
+        with native.engine.begin() as connection:
+            connection.execute(update(BotState).values(control_version=native.owner.version + 1))
+
+    async def exercise():
+        with session_order_scope(native.session.id, native.session.generation):
+            task = asyncio.create_task(native.market._create_order(
+                TradeType.SELL, order_id, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10')))
+        try:
+            if action != 'lost_reply':
+                await asyncio.wait_for(entered.wait(), 3)
+                if action == 'stop':
+                    native.owner.begin_shutdown()
+                elif action == 'cancel':
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done() and native.recorder.order_writes.locked()
+                elif action == 'version':
+                    await asyncio.to_thread(advance_version)
+                else:
+                    native.owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
+                    native.owner.connection.commit()
+                native.transport.call.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=(action == 'cancel'))
+        assert task.cancelled() is (action == 'cancel')
+
+    hook = 'after_cursor_execute' if action == 'lost_reply' else 'before_cursor_execute'
+    event.listen(native.engine, hook, on_marker)
+    try:
+        native.loop.run_until_complete(exercise())
+    finally:
+        event.remove(native.engine, hook, on_marker)
+    [backend_pid] = marker
+    assert backend_pid != native.owner.backend_pid
+    native.transport.call.assert_not_awaited()
+    with native.manager.get_new_session() as db:
+        attempt = db.get(SubmissionAttempt, order_id)
+        marked = action not in ('version', 'unlock')
+        assert (attempt.payload_hash is not None) is marked
+        assert attempt.receipt is None
+        assert attempt.state in (('possibly_sent', 'uncertain') if marked else ('prepared', 'terminal'))
+    if action == 'unlock':
+        assert native.owner.lost
+
+
+def test_pooled_send_marker_row_lock_timeout_releases_the_proven_unsent_intent(native):
+    entered, aborted = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    order_id = 'worker-row-lock'
+
+    def pause_marker(connection, cursor, statement, parameters, *_):
+        if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
+            native.loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+
+    def report_abort(context):
+        if (context.statement and context.statement.startswith('UPDATE submission_attempts')
+                and getattr(context.original_exception, 'pgcode', None) == '55P03'):
+            native.loop.call_soon_threadsafe(aborted.set)
+
+    async def exercise():
+        with session_order_scope(native.session.id, native.session.generation):
+            task = asyncio.create_task(native.market._create_order(
+                TradeType.SELL, order_id, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10')))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            with native.engine.begin() as control:
+                control.execute(select(BotState.bot_id).with_for_update())
+                release.set()
+                await asyncio.wait_for(aborted.wait(), 3)
+        finally:
+            release.set()
+            await task
+
+    event.listen(native.engine, 'before_cursor_execute', pause_marker)
+    event.listen(native.engine, 'handle_error', report_abort)
+    try:
+        native.loop.run_until_complete(exercise())
+    finally:
+        event.remove(native.engine, 'before_cursor_execute', pause_marker)
+        event.remove(native.engine, 'handle_error', report_abort)
+    native.transport.call.assert_not_awaited()
+    assert order_id not in native.owner.sent_intents
+    assert native.owner.allow_new_orders and not native.owner.lost
+    assert not native.store.read()['recovery_state'].get('halt')
+    with native.manager.get_new_session() as db:
+        attempt = db.get(SubmissionAttempt, order_id)
+        assert attempt.payload_hash is None and attempt.receipt is None
+        assert not db.get(Order, order_id).creation_pending
 
 
 @pytest.mark.parametrize('change', ['context', 'advisory_lock', 'credentials'])
@@ -803,7 +948,7 @@ def test_native_quote_remains_local_until_the_final_journal_write(native):
     rest, transport = assistant(Throttler(entered, release))
     rest._auth = native.market.authenticator
     order_id = 'local-before-send'
-    record = native.owner._record_send_attempt
+    record = native.owner._record_mm_send_attempt
     now = native.market.current_timestamp
     book = OrderBook()
     update_id = int(now)
@@ -815,11 +960,11 @@ def test_native_quote_remains_local_until_the_final_journal_write(native):
 
     native.owner.mm_order_ready_check = lambda connector, order: outside_price(connector, order) is not None
 
-    def record_attempt(*args):
+    async def record_attempt(*args):
         order = native.market.in_flight_orders[order_id]
         assert order._managed_before_transport is False
         assert outside_price(native.market, order) is None
-        return record(*args)
+        return await record(*args)
 
     async def run():
         with session_order_scope(native.session.id, native.session.generation):
@@ -837,9 +982,9 @@ def test_native_quote_remains_local_until_the_final_journal_write(native):
         transport.call.assert_awaited_once()
 
     with (patch.object(native.market._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)),
-          patch.object(native.owner, '_record_send_attempt', side_effect=record_attempt) as gate):
+          patch.object(native.owner, '_record_mm_send_attempt', side_effect=record_attempt) as gate):
         native.loop.run_until_complete(run())
-        gate.assert_called_once()
+        gate.assert_awaited_once()
 
 
 @pytest.mark.parametrize('cancel_during_commit', [False, True])
