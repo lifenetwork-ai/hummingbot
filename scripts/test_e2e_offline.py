@@ -595,7 +595,11 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         self.cli("start", "pmm.yml", "--replace", "--expected-version", "6", "--timeout", "0", "--json")
         self.wait_running(fifth_port)
         self.wait_orders(12)
-        assert self.sql("SELECT count(*) FROM orders WHERE creation_pending") == "0"
+        # The venue ledger records acceptance before delivering the create ACK.
+        # Prove all twelve rows are durable before injecting the database outage.
+        poll(lambda: self.sql("SELECT count(*) = 12 AND count(*) FILTER (WHERE creation_pending) = 0 "
+                              "FROM public.orders") == "t",
+             timeout=20, description="durable creation acknowledgments before the PostgreSQL outage")
         assert all(order["state"] in ("filled", "canceled") for order in self.ledger()["orders"][:10])
         failed_identity = self.engine_identity(fifth)
         docker("stop", "--time", "5", self.pg)
