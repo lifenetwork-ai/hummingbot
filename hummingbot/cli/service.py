@@ -114,6 +114,7 @@ class ServiceHost:
         self._publication_context = None
         self._publication_lock = asyncio.Lock()
         self._publication_closing = False
+        self._published_lifecycle = None
         self.reconciliation_task = None
         self.next_check_poll = 0
         from hummingbot.cli.funding_observer import FundingObserver
@@ -1199,7 +1200,8 @@ class ServiceHost:
             self.mm_overview_state = self.overview_recovery_observer = None
             self.availability.fail("liquidity", "liquidity_observation_unavailable", error)
         self.capture_overview_observation()
-        if row.get('acknowledged_version') == version:
+        # Startup and recovery can change phase under an already-acknowledged version.
+        if row.get('acknowledged_version') == version and self._publication_lifecycle(version) == self._published_lifecycle:
             await self.publish_status(version, wait=False)
         else:
             await self.publish_status(version)
@@ -1260,6 +1262,9 @@ class ServiceHost:
             self.overview_recovery_observer = None
             self.availability.fail("overview", "overview_observation_unavailable", error)
 
+    def _publication_lifecycle(self, version):
+        return self.owner.owner_uuid, self.owner.generation, version, self.phase, self.running, self.error
+
     def _prepare_status_publication(self, version):
         # Connector/strategy state is loop-owned. Only the detached snapshot
         # and immutable ownership identity may cross to the database worker.
@@ -1305,9 +1310,12 @@ class ServiceHost:
         return self.owner.store.publish(**fields)
 
     def _complete_status_publication(self, published, context):
-        fields, now, signature, due = context
+        fields, now, signature, due, lifecycle = context
         status = fields['status']
-        if published and due:
+        if not published:
+            return
+        self._published_lifecycle = lifecycle
+        if due:
             if status.get("daily_snapshot_error"):
                 delay = self.availability.fail("daily_balances", "daily_snapshot_unavailable", retry=True)
                 self._daily_retry_at = now + delay
@@ -1352,7 +1360,7 @@ class ServiceHost:
             await self._drain_publication()
             if self._publication_closing:
                 return
-            context = self._prepare_status_publication(version)
+            context = (*self._prepare_status_publication(version), self._publication_lifecycle(version))
             if not wait:
                 context[0]['require_snapshot_session'] = True
             self._publication_context = context

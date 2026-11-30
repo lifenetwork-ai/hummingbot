@@ -40,6 +40,9 @@ def host(monkeypatch):
 async def test_slow_status_write_leaves_health_and_observation_polls_responsive(monkeypatch):
     item = host(monkeypatch)
     item.owner.check_owner.return_value['acknowledged_version'] = 0
+    item.owner.store.publish.return_value = True
+    await item.publish_status(0)
+    item.snapshot.reset_mock()
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     threads = []
     loop_thread = threading.get_ident()
@@ -68,6 +71,26 @@ async def test_slow_status_write_leaves_health_and_observation_polls_responsive(
         release.set()
         await task
         await item._drain_publication()
+
+
+@pytest.mark.asyncio
+async def test_same_version_lifecycle_transition_retries_until_published(monkeypatch):
+    item = host(monkeypatch)
+    row = item.owner.check_owner.return_value
+    row['acknowledged_version'] = 0
+    item.phase = 'starting'
+    item.snapshot.side_effect = lambda: {'phase': item.phase}
+    item.owner.store.publish.side_effect = [True, False, True]
+    await item.publish_status(0)
+
+    row['recovery_state']['halt'] = True
+    await item.observe_once()
+    await item.observe_once()
+
+    calls = item.owner.store.publish.call_args_list
+    assert [call.kwargs['status']['phase'] for call in calls] == ['starting', 'halted', 'halted']
+    assert all(not call.kwargs.get('require_snapshot_session') for call in calls)
+    assert item._publication_task is None
 
 
 @pytest.mark.asyncio
