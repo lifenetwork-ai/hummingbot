@@ -261,9 +261,10 @@ def test_expiry_inside_real_rest_throttle_rejects_unsent_and_allows_cancel(owned
     deadline = guard.deadlines['a'][1]
     read_authority = owned.owner._read_mm_send_authority
     throttled = False
+    initially_checked_out = owned.engine.pool.checkedout()
 
-    async def database_clock(client_id):
-        row = await read_authority(client_id)
+    async def database_clock(client_id, lease):
+        row = await read_authority(client_id, lease)
         if throttled:
             row['database_now'] = deadline
         return row
@@ -282,6 +283,7 @@ def test_expiry_inside_real_rest_throttle_rejects_unsent_and_allows_cancel(owned
                 url=request().url, method=RESTMethod.POST, throttler_limit_id='order',
                 is_auth_required=True, data=json.loads(request().data)))
         transport.call.assert_not_awaited()
+        assert owned.engine.pool.checkedout() == initially_checked_out
         with owned.manager.get_new_session() as db:
             attempt = db.get(SubmissionAttempt, order.client_order_id)
             assert attempt.state == 'prepared' and attempt.payload_hash is None and attempt.receipt is None

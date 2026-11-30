@@ -13,11 +13,12 @@ import pytest
 from sqlalchemy import event, update
 
 from hummingbot.connector import markets_recorder
-from hummingbot.core import bot_ownership
+from hummingbot.core import bot_ownership, engine_diagnostics
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 from hummingbot.core.order_submission_guard import session_order_scope
 from hummingbot.model.bot_state import BotState
+from hummingbot.model.db_migration.postgres.connection import _OBSERVATION_ENGINE
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.runtime_journal import SubmissionAttempt
@@ -250,6 +251,69 @@ def test_two_sided_ladder_uses_native_persistence_with_production_batch_limits(n
     report(f'two_sided_ladder_ack_{markets_recorder.MAX_ORDER_ACK_BATCH}', {
         'first_dispatch_ms': min(dispatched.values()), 'last_dispatch_ms': max(dispatched.values()),
         'last_open_ms': max(opened.values()), 'sql_statements': len(statements),
+    })
+
+
+@pytest.mark.parametrize('size', [10, 20])
+@pytest.mark.parametrize('reuse', [False, True], ids=['separate-checkouts', 'shared-checkout'])
+def test_mm_send_burst_reuses_the_connection_that_read_authority(native, monkeypatch, size, reuse):
+    read_connections, marker_connections = {}, {}
+    checkout = native.engine.dialect.do_ping
+    select_owner = native.owner._select_pooled_owner
+    initially_checked_out = native.engine.pool.checkedout()
+    tracer = engine_diagnostics.EngineDiagnostics(max_active=64)
+    placements = []
+    retain_submission = tracer._retain_submission
+
+    def retain(row):
+        retain_submission(row)
+        if row['operation'] == 'order.place':
+            placements.append(row)
+
+    def ping(connection):
+        if _OBSERVATION_ENGINE.get() is not native.engine:
+            time.sleep(.008)  # Model the extra round trip when pre-ping reaches PostgreSQL.
+        return checkout(connection)
+
+    def read(statement, parameters=None, *, lease=None):
+        return select_owner(statement, parameters, lease=lease if reuse else None)
+
+    def observe(connection, cursor, statement, parameters, *_):
+        if 'prepared_send_context' in statement and 'send_order_id' in parameters:
+            read_connections[parameters['send_order_id']] = connection
+        if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
+            marker_connections[parameters['order_id_1']] = connection
+
+    async def burst():
+        with session_order_scope(native.session.id, native.session.generation):
+            await asyncio.gather(*(native.market._create_order(
+                TradeType.BUY if index % 2 else TradeType.SELL, f'checkout-{index}', 'LIFE-USDT',
+                Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10')) for index in range(size)))
+
+    monkeypatch.setattr(native.engine.dialect, 'do_ping', ping)
+    monkeypatch.setattr(native.owner, '_select_pooled_owner', read)
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
+    monkeypatch.setattr(tracer, '_retain_submission', retain)
+    event.listen(native.engine, 'before_cursor_execute', observe)
+    try:
+        native.loop.run_until_complete(asyncio.wait_for(burst(), 10))
+    finally:
+        event.remove(native.engine, 'before_cursor_execute', observe)
+    assert len(read_connections) == native.transport.call.await_count == size
+    assert set(read_connections) == set(marker_connections)
+    assert sum(connection is marker_connections[key] for key, connection in read_connections.items()) == (size if reuse else 0)
+    assert native.engine.pool.checkedout() == initially_checked_out
+    with native.manager.get_new_session() as db:
+        assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == size
+    assert len(placements) == size
+    latencies = sorted(span['ready_to_dispatch_ms'] for span in placements)
+    slot_waits = sorted(span['final_slot_wait_ms'] for span in placements)
+    p95_index = (size * 95 + 99) // 100 - 1
+    report(f'mm_send_checkout_{size}_{reuse}', {
+        'ready_to_dispatch_p95_ms': latencies[p95_index],
+        'final_slot_wait_p95_ms': slot_waits[p95_index],
+        'ready_to_dispatch_max_ms': latencies[-1],
+        'pooled_authority_and_marker_checkouts': size if reuse else 2 * size,
     })
 
 

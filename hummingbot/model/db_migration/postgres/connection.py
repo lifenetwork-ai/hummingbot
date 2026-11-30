@@ -14,14 +14,19 @@ IDLE_SESSION_TIMEOUT_SECONDS = 30
 _OBSERVATION_ENGINE = ContextVar('postgres_observation_engine', default=None)
 
 
+def checkout_for_observation(engine: Engine):
+    """Let the immediate SELECT validate the checkout instead of pre-ping."""
+    token = _OBSERVATION_ENGINE.set(engine)
+    try:
+        return engine.connect()
+    finally:
+        _OBSERVATION_ENGINE.reset(token)
+
+
 @contextmanager
 def connect_for_observation(engine: Engine):
     """Use the observer's immediate SELECT as the pooled connection probe."""
-    token = _OBSERVATION_ENGINE.set(engine)
-    try:
-        connection = engine.connect()
-    finally:
-        _OBSERVATION_ENGINE.reset(token)
+    connection = checkout_for_observation(engine)
     with connection:
         yield connection
 

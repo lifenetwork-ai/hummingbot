@@ -291,8 +291,8 @@ def test_native_final_send_commits_before_transport(native, monkeypatch, legacy)
     driver = native.owner.connection.connection.driver_connection
     commit = type(driver).commit
 
-    async def read(client_id):
-        authority = await owner_read(client_id)
+    async def read(client_id, lease):
+        authority = await owner_read(client_id, lease)
         if legacy:
             authority.pop('prepared_send_context', None)
         return authority
@@ -347,10 +347,11 @@ def test_native_final_send_commits_before_transport(native, monkeypatch, legacy)
         assert db.get(SubmissionAttempt, 'one-write').state == 'acknowledged'
 
 
-@pytest.mark.parametrize('stage', ['authority', 'journal'])
-def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage):
+@pytest.mark.parametrize('stage,cancel', [('authority', False), ('journal', False), ('authority', True)])
+def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, cancel):
     entered, release = asyncio.Event(), threading.Event()
     observations = []
+    initially_checked_out = native.engine.pool.checkedout()
 
     def pause(connection, cursor, statement, parameters, *_):
         final_read = 'prepared_send_context' in statement and 'send_order_id' in parameters
@@ -368,9 +369,14 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage):
         try:
             await asyncio.wait_for(entered.wait(), 3)
             native.transport.call.assert_not_awaited()
+            if cancel:
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
         finally:
             release.set()
-            await task
+            await asyncio.gather(task, return_exceptions=cancel)
+        assert task.cancelled() is cancel
 
     event.listen(native.engine, 'before_cursor_execute', pause)
     try:
@@ -378,7 +384,8 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage):
     finally:
         event.remove(native.engine, 'before_cursor_execute', pause)
     assert observations == [True]
-    native.transport.call.assert_awaited_once()
+    assert native.transport.call.await_count == int(not cancel)
+    assert native.engine.pool.checkedout() == initially_checked_out
 
 
 @pytest.mark.parametrize('action', ['stop', 'cancel', 'version', 'unlock', 'lost_reply'])
@@ -386,6 +393,7 @@ def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(nativ
     entered, release = asyncio.Event(), threading.Event()
     order_id = 'fenced-worker-order'
     marker = []
+    initially_checked_out = native.engine.pool.checkedout()
 
     def on_marker(connection, cursor, statement, parameters, *_):
         if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
@@ -433,6 +441,7 @@ def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(nativ
     [backend_pid] = marker
     assert backend_pid != native.owner.backend_pid
     native.transport.call.assert_not_awaited()
+    assert native.engine.pool.checkedout() == initially_checked_out
     with native.manager.get_new_session() as db:
         attempt = db.get(SubmissionAttempt, order_id)
         marked = action not in ('version', 'unlock')
