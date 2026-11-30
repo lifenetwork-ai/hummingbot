@@ -165,7 +165,6 @@ async def test_capture_uses_current_executor_event_without_repeating_trading_eva
     source.TICK_INTERVAL_LIMIT = 120
     controller.determine_executor_actions = MagicMock(side_effect=AssertionError('Do not repeat trading work'))
     owner = SimpleNamespace(generation=1, store=MagicMock())
-    owner.store.read.return_value = {}
     session = SimpleNamespace(id='session', generation=1, profile_id='sideways', started_at=1000,
                               status='running', expires_at=1600)
     host = SimpleNamespace(mm_session=session, owner=owner, phase='running', _mm_controllers=lambda: [controller])

@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from decimal import Decimal
 from test.integration.postgres.test_ownership import owned as _owned
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event, select, text, update
@@ -42,11 +43,12 @@ def prepare(engine, status):
     return store
 
 
-def test_service_publication_worker_retains_full_restart_checkpoint(owned):
+def test_service_publication_worker_retains_full_restart_checkpoint(owned, monkeypatch):
     from unittest.mock import MagicMock
 
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings
+    from hummingbot.core.bot_ownership import BotOwnership
 
     status = large_status()
     status['mm_liquidity']['markets'] = {'spot': {'best_bid': Decimal('123.4500')}}
@@ -64,6 +66,42 @@ def test_service_publication_worker_retains_full_restart_checkpoint(owned):
     # Normalization/DB metadata cannot mutate the engine's resident snapshot.
     assert status['mm_liquidity']['markets']['spot']['best_bid'] == Decimal('123.4500')
     assert 'mm_guard_observation' not in status
+
+    # Restore the previous owner's packed reporting frame on a worker. Hold
+    # the actual checkpoint SELECT to prove the engine loop can still run.
+    host.mm_session = SimpleNamespace(id='session')
+    monkeypatch.setattr('hummingbot.core.mm_liquidity.capture_liquidity', lambda host: host.liquidity_observer.frame)
+    entered, release = threading.Event(), threading.Event()
+    reads = []
+
+    def hold_checkpoint_select(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith('SELECT') and 'bot_liquidity_checkpoints' in statement:
+            reads.append((threading.get_ident(), statement))
+            entered.set()
+            assert release.wait(3)
+
+    async def exercise_restore():
+        restore = asyncio.create_task(host.capture_liquidity_observation())
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert not restore.done()
+            assert len(reads) == 1 and reads[0][0] != threading.get_ident()
+            assert 'bot_state.*' not in reads[0][1] and 'bot_state.mm_session' not in reads[0][1]
+        finally:
+            release.set()
+            await restore
+
+    owned.owner.release()
+    successor = BotOwnership(owned.engine, 'hummingbot')
+    assert successor.try_acquire() and successor.generation == owned.owner.generation + 1
+    host.owner = successor
+    event.listen(owned.engine, 'before_cursor_execute', hold_checkpoint_select)
+    try:
+        owned.loop.run_until_complete(exercise_restore())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', hold_checkpoint_select)
+        successor.release()
+    assert host.mm_liquidity_state == expected['mm_liquidity']
 
 
 def test_publication_excludes_private_history_before_driver_json_decode(pg_engine):
@@ -93,6 +131,7 @@ def test_publication_excludes_private_history_before_driver_json_decode(pg_engin
     # The financial/owner read still receives the exact full checkpoint, and a
     # publication read does not rewrite or truncate durable restart evidence.
     assert store.read()['status'] == status
+    assert store.read_liquidity_checkpoint() == status['mm_liquidity']
 
 
 @pytest.mark.parametrize('liquidity', [None, 'legacy', [], [1], {}, {'public': 3}])
@@ -101,6 +140,7 @@ def test_publication_preserves_missing_and_non_object_checkpoints(pg_engine, liq
     store = prepare(pg_engine, status)
     assert store.read(publication=True)['status'] == status
     assert store.read()['status'] == status
+    assert store.read_liquidity_checkpoint() == liquidity
 
 
 def test_publication_preserves_status_without_liquidity(pg_engine):
@@ -108,6 +148,7 @@ def test_publication_preserves_status_without_liquidity(pg_engine):
     store = prepare(pg_engine, status)
     assert store.read(publication=True)['status'] == status
     assert store.read()['status'] == status
+    assert store.read_liquidity_checkpoint() is None
 
 
 def test_private_checkpoint_is_written_before_the_ownership_lock_and_restored_atomically(owned):

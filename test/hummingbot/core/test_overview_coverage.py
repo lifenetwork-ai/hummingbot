@@ -1,3 +1,5 @@
+import pytest
+
 from hummingbot.core.mm_liquidity import LiquidityObserver, copy_liquidity_checkpoint, rolling_coverage
 
 
@@ -27,6 +29,31 @@ def test_partial_window_uses_known_history_and_unknown_gaps_in_denominator():
     assert result['rolling_30m_fraction'] == 1
     assert result['target_fraction'] is None
     assert result['full_window'] is False
+
+
+def test_valid_coverage_buckets_skip_the_legacy_interval_scan(monkeypatch):
+    import hummingbot.core.mm_liquidity as liquidity
+
+    observer = LiquidityObserver()
+    observer_sample(observer, at=1000, mono=0)
+    frame = observer_sample(observer, at=1002, mono=2)
+    expected = rolling_coverage(frame, 'spot', now=1002)
+
+    def reject_legacy_scan(*args, **kwargs):
+        raise AssertionError('Modern coverage should use its valid second buckets')
+
+    monkeypatch.setattr(liquidity, '_valid_intervals', reject_legacy_scan)
+    assert rolling_coverage(frame, 'spot', now=1002) == expected
+
+
+@pytest.mark.parametrize('buckets', [{'spot': {'1000': [float('nan')]}}, ['invalid']])
+def test_corrupt_coverage_buckets_fall_back_to_valid_legacy_intervals(buckets):
+    frame = {'started_at': 1000, '_coverage_history': {'spot': [
+        {'start': 1000, 'end': 1002, 'two_sided': True},
+    ]}}
+    corrupt = {**frame, '_coverage_buckets': buckets}
+
+    assert rolling_coverage(corrupt, 'spot', now=1003) == rolling_coverage(frame, 'spot', now=1003)
 
 
 def test_full_window_exactly_clips_old_interval_at_rolling_edge():

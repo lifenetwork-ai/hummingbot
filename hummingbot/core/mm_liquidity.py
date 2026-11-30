@@ -77,64 +77,56 @@ def rolling_coverage(frame, market, *, now, target_fraction=None):
     window_end = min(float(now), float(ended)) if ended is not None else float(now)
     window_start = max(float(started), window_end - COVERAGE_WINDOW_SECONDS)
     elapsed = max(0.0, window_end - window_start)
-    history_ceiling = window_end
-    raw_history = frame.get('_coverage_history')
-    raw_market_history = raw_history.get(market) if isinstance(raw_history, dict) else None
-    intervals = _valid_intervals(raw_market_history, ceiling=history_ceiling)
-    if not intervals:
-        intervals = []
+    zero = [0.] * (4 + len(GROUPS))
+    buckets = frame.get('_coverage_buckets')
+    projected = project_buckets(buckets.get(market) if isinstance(buckets, dict) else None,
+                                start=window_start, end=window_end)
+    if projected is None:
+        history = frame.get('_coverage_history')
+        intervals = _valid_intervals(history.get(market) if isinstance(history, dict) else None, ceiling=window_end)
+        totals, minutes = zero, {}
+    else:
+        totals, minutes = projected
+        intervals = ()
 
-    first_minute = math.floor(window_start / 60) * 60
+    minute_start = math.floor(window_start / 60) * 60
     per_minute = []
-    minute_start = first_minute
     observed_total = two_sided_total = 0.0
     while minute_start < window_end:
-        minute_end = min(minute_start + 60, window_end)
-        clip_start, clip_end = max(window_start, minute_start), min(window_end, minute_end)
-        observed = two_sided = 0.0
-        for interval in intervals:
-            overlap = max(0.0, min(clip_end, interval['end']) - max(clip_start, interval['start']))
-            if overlap:
-                observed += overlap
-                if interval['two_sided']:
-                    two_sided += overlap
+        clip_start, clip_end = max(window_start, minute_start), min(window_end, minute_start + 60)
         duration = max(0.0, clip_end - clip_start)
-        observed = min(observed, duration)
-        two_sided = min(two_sided, observed)
+        values = minutes.get(minute_start, zero)
+        observed, two_sided = values[:2]
+        if projected is None:
+            for interval in intervals:
+                overlap = max(0.0, min(clip_end, interval['end']) - max(clip_start, interval['start']))
+                if overlap:
+                    observed += overlap
+                    if interval['two_sided']:
+                        two_sided += overlap
+            observed = min(observed, duration)
+            two_sided = min(two_sided, observed)
+        eligibility_seconds = {key: value for key, value in eligibility_fields(values, duration, full_window=False).items()
+                               if key.endswith('_seconds')}
         per_minute.append(dict(minute_ts=minute_start, observed_seconds=observed,
-                               unknown_seconds=max(0.0, duration - observed),
-                               two_sided_seconds=two_sided))
+                               unknown_seconds=max(0.0, duration - observed), two_sided_seconds=two_sided,
+                               **eligibility_seconds))
         observed_total += observed
         two_sided_total += two_sided
         minute_start += 60
-    observed_total = min(observed_total, elapsed)
-    two_sided_total = min(two_sided_total, observed_total)
-    result = dict(window_seconds=COVERAGE_WINDOW_SECONDS, window_start=window_start, window_end=window_end,
-                  elapsed_seconds=elapsed, observed_seconds=observed_total,
-                  unknown_seconds=max(0.0, elapsed - observed_total), two_sided_seconds=two_sided_total,
-                  rolling_30m_fraction=two_sided_total / elapsed if elapsed > 0 else None,
-                  target_fraction=target_fraction, full_window=elapsed >= COVERAGE_WINDOW_SECONDS,
-                  per_minute=per_minute)
-    zero = [0.] * (4 + len(GROUPS))
-    projected = project_buckets((frame.get('_coverage_buckets') or {}).get(market), start=window_start, end=window_end)
-    result.update(eligibility_fields(zero, elapsed, full_window=result['full_window']))
-    for minute in per_minute:
-        duration = max(0., min(minute['minute_ts'] + 60, window_end) - max(minute['minute_ts'], window_start))
-        minute.update({key: value for key, value in eligibility_fields(zero, duration, full_window=False).items()
-                       if key.endswith('_seconds')})
-    if projected is not None:
-        totals, minutes = projected
-        result.update(observed_seconds=totals[0], two_sided_seconds=totals[1],
-                      unknown_seconds=max(0., elapsed - totals[0]),
-                      rolling_30m_fraction=totals[1] / elapsed if elapsed > 0 else None,
-                      **eligibility_fields(totals, elapsed, full_window=result['full_window']))
-        for minute in per_minute:
-            duration = max(0., min(minute['minute_ts'] + 60, window_end) - max(minute['minute_ts'], window_start))
-            values = minutes.get(minute['minute_ts'], zero)
-            minute.update(observed_seconds=values[0], two_sided_seconds=values[1], unknown_seconds=max(0., duration - values[0]))
-            minute.update({key: value for key, value in eligibility_fields(values, duration, full_window=False).items()
-                           if key.endswith('_seconds')})
-    return result
+
+    if projected is None:
+        observed_total = min(observed_total, elapsed)
+        two_sided_total = min(two_sided_total, observed_total)
+    else:
+        observed_total, two_sided_total = totals[:2]
+    full_window = elapsed >= COVERAGE_WINDOW_SECONDS
+    return dict(window_seconds=COVERAGE_WINDOW_SECONDS, window_start=window_start, window_end=window_end,
+                elapsed_seconds=elapsed, observed_seconds=observed_total,
+                unknown_seconds=max(0.0, elapsed - observed_total), two_sided_seconds=two_sided_total,
+                rolling_30m_fraction=two_sided_total / elapsed if elapsed > 0 else None,
+                target_fraction=target_fraction, full_window=full_window, per_minute=per_minute,
+                **eligibility_fields(totals, elapsed, full_window=full_window))
 
 
 def own_quotes(connector, pair, *, max_orders):
@@ -315,8 +307,7 @@ def capture_liquidity(host):
         return None
     observer = getattr(host, 'liquidity_observer', None)
     if not isinstance(observer, LiquidityObserver):
-        row = host.owner.store.read()
-        observer = host.liquidity_observer = LiquidityObserver((row.get('status') or {}).get('mm_liquidity'))
+        observer = host.liquidity_observer = LiquidityObserver()
     observations = {}
     for controller in host._mm_controllers():
         name = controller.config.connector_name

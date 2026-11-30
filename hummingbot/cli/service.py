@@ -97,6 +97,7 @@ class ServiceHost:
         self.mm_overview_state = None
         self.overview_recovery_observer = None
         self.liquidity_observer = None
+        self._liquidity_restore_task = None
         self.mm_readiness_reason = None
         self.outflow_task = None
         self.next_outflow_poll = 0
@@ -1191,14 +1192,7 @@ class ServiceHost:
                         or core.connector_manager.connectors or getattr(core, "_is_running", False)):
                     if not await self.stop_core():
                         raise RuntimeError("Durable HALT cleanup did not complete; process recovery is required.")
-        from hummingbot.core.mm_liquidity import capture_liquidity
-        try:
-            self.mm_liquidity_state = capture_liquidity(self)
-            self.availability.clear("liquidity")
-        except Exception as error:
-            self.mm_liquidity_state = self.liquidity_observer = None
-            self.mm_overview_state = self.overview_recovery_observer = None
-            self.availability.fail("liquidity", "liquidity_observation_unavailable", error)
+        await self.capture_liquidity_observation()
         self.capture_overview_observation()
         # Startup and recovery can change phase under an already-acknowledged version.
         if row.get('acknowledged_version') == version and self._publication_lifecycle(version) == self._published_lifecycle:
@@ -1250,6 +1244,27 @@ class ServiceHost:
                 self.next_outflow_poll = self._outflow_retry_at = time.monotonic() + self.availability.fail(
                     "spot_outflow", "spot_outflow_observation_unavailable", error, retry=True)
         self.outflow_task = asyncio.create_task(observe(), context=Context() if terminal_guard is not None else None)
+
+    async def capture_liquidity_observation(self):
+        from hummingbot.core.mm_liquidity import LiquidityObserver, capture_liquidity
+
+        try:
+            if self.mm_session is not None and self.liquidity_observer is None:
+                if self._liquidity_restore_task is None:
+                    read_checkpoint = self.owner.store.read_liquidity_checkpoint
+                    self._liquidity_restore_task = asyncio.create_task(
+                        asyncio.to_thread(lambda: LiquidityObserver(read_checkpoint())))
+                # Restore before the first publication can replace the previous
+                # owner's checkpoint. Only the detached reporting state crosses threads.
+                self.liquidity_observer = await asyncio.shield(self._liquidity_restore_task)
+                self._liquidity_restore_task = None
+            self.mm_liquidity_state = capture_liquidity(self)
+            self.availability.clear("liquidity")
+        except Exception as error:
+            self._liquidity_restore_task = None
+            self.mm_liquidity_state = self.liquidity_observer = None
+            self.mm_overview_state = self.overview_recovery_observer = None
+            self.availability.fail("liquidity", "liquidity_observation_unavailable", error)
 
     def capture_overview_observation(self):
         # Optional reporting cannot change admission, order state or lifecycle.
@@ -1578,6 +1593,10 @@ class ServiceHost:
         if self.reconciliation_task is not None and not self.reconciliation_task.done():
             self.reconciliation_task.cancel()
             await asyncio.gather(self.reconciliation_task, return_exceptions=True)
+        if self._liquidity_restore_task is not None:
+            # Cancelling observation does not cancel a checked-out PostgreSQL read.
+            await asyncio.gather(asyncio.shield(self._liquidity_restore_task), return_exceptions=True)
+            self._liquidity_restore_task = None
         try:
             # A periodic writer can outlive the observer that scheduled it,
             # including on ownership loss. Settle it before disposing the pool.

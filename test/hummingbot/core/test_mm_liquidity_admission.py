@@ -21,7 +21,6 @@ def test_liquidity_explains_shared_admission_without_hiding_local_or_stale_data(
     source._user_stream_tracker.last_recv_time = 0 if stale else 1000
     source.TICK_INTERVAL_LIMIT = 120
     owner = SimpleNamespace(generation=1, store=MagicMock())
-    owner.store.read.return_value = {}
     session = SimpleNamespace(id='session', generation=1, profile_id='sideways',
                               started_at=1000, status='running', expires_at=1600)
     host = SimpleNamespace(mm_session=session, owner=owner, phase=phase, mm_readiness_reason='exposure_limit',

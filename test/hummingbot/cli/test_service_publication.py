@@ -125,6 +125,40 @@ async def test_close_drains_periodic_publication_before_disposing_pool_after_own
 
 
 @pytest.mark.asyncio
+async def test_close_drains_checkpoint_restore_after_observer_cancellation(monkeypatch):
+    item = host(monkeypatch)
+    item.engine = MagicMock()
+    item.mm_session = SimpleNamespace(id='session')
+    item.owner.connection = None
+    entered, release = threading.Event(), threading.Event()
+
+    def read():
+        entered.set()
+        assert release.wait(3)
+        return None
+
+    item.owner.store.read_liquidity_checkpoint.side_effect = read
+    observation = asyncio.create_task(item.capture_liquidity_observation())
+    closing = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        observation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await observation
+        closing = asyncio.create_task(item.close())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        item.engine.dispose.assert_not_called()
+        release.set()
+        assert await closing
+        item.engine.dispose.assert_called_once()
+        assert item._liquidity_restore_task is None
+    finally:
+        release.set()
+        await asyncio.gather(observation, *([closing] if closing is not None else []), return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_observer_cannot_release_owner_before_physical_publication_finishes(monkeypatch):
     item = host(monkeypatch)
     entered, release = threading.Event(), threading.Event()

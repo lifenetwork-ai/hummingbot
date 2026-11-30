@@ -33,6 +33,15 @@ def _serialize_checkpoint(checkpoint, serialize, *, pack):
     return encoded if len(encoded) < len(raw) else payload
 
 
+def _restore_liquidity_checkpoint(frame, checkpoint):
+    if checkpoint:
+        encoded = checkpoint.pop(_PACKED_HISTORY, None)
+        if encoded is not None:
+            checkpoint.update(json.loads(zlib.decompress(base64.b64decode(encoded, validate=True))))
+        frame.update(checkpoint)
+    return frame
+
+
 def _optional_statement_timeout(error):
     # These failures leave the physical session usable after SAVEPOINT rollback.
     # A lost/invalidated connection or another operational failure stays fatal.
@@ -124,11 +133,19 @@ class BotStateStore:
             status = result['status']
             status.pop(_CHECKPOINT_REF, None)
             if checkpoint:
-                encoded = checkpoint.pop(_PACKED_HISTORY, None)
-                if encoded is not None:
-                    checkpoint.update(json.loads(zlib.decompress(base64.b64decode(encoded, validate=True))))
-                status['mm_liquidity'].update(checkpoint)
+                _restore_liquidity_checkpoint(status['mm_liquidity'], checkpoint)
         return result
+
+    @trace_runtime('service.liquidity_restore')
+    def read_liquidity_checkpoint(self):
+        """Restore the published liquidity frame without decoding unrelated status or session data."""
+        statement = select(BotState.status['mm_liquidity'], BotLiquidityCheckpoint.payload).outerjoin(
+            BotLiquidityCheckpoint, (BotLiquidityCheckpoint.bot_id == BotState.bot_id)
+            & (BotLiquidityCheckpoint.token == BotState.status[_CHECKPOINT_REF].astext),
+        ).where(BotState.bot_id == self.bot_id)
+        with self.engine.connect() as connection:
+            row = connection.execute(statement).first()
+        return _restore_liquidity_checkpoint(*row) if row is not None else None
 
     def ensure(self) -> None:
         with self.engine.begin() as connection:

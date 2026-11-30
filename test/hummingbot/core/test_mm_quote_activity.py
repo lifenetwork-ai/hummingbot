@@ -145,7 +145,6 @@ async def test_capture_connects_actual_controller_reasons_to_fresh_liquidity_wit
     now = [1000]
     monkeypatch.setattr(liquidity, 'time', SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0]))
     owner = SimpleNamespace(generation=1, store=MagicMock())
-    owner.store.read.return_value = {}
     session = SimpleNamespace(id='session', generation=1, profile_id='sideways',
                               started_at=1000, status='running', expires_at=1600)
     host = SimpleNamespace(mm_session=session, owner=owner, phase='running', _mm_controllers=lambda: [controller],
@@ -165,5 +164,5 @@ async def test_capture_connects_actual_controller_reasons_to_fresh_liquidity_wit
     assert coverage['restriction_seconds']['balance'] == expected_restricted
     assert 'slo_scope_valid' not in result['markets']['spot']
     assert 'session_admitted' not in result['markets']['spot']
-    owner.store.read.assert_called_once()
+    assert not owner.store.mock_calls
     source._api_request.assert_not_called()
