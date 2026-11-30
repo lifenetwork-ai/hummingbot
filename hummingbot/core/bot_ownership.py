@@ -381,26 +381,30 @@ class BotOwnership:
             WHERE bot_id=:bot_id AND owner_uuid=:owner AND owner_generation=:generation AND {predicate}
         """), parameters
 
-    @trace_runtime('owner.read')
     async def _read_mm_send_authority(self, client_id, lease):
+        return await self._read_order_authority(new_risk=True, client_id=client_id, lease=lease)
+
+    @trace_runtime('owner.read')
+    async def _read_order_authority(self, *, new_risk, client_id=None, lease=None):
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
-        self._check_shutdown()
+        if new_risk:
+            self._check_shutdown()
         physical = self.require_owner_connection()
         statement, parameters = self._owner_read_statement(
-            include_pending=True, order_authority=True, isolated_order_id=client_id, send_order_id=client_id, pooled=True)
+            include_pending=True, order_authority=new_risk, isolated_order_id=client_id, send_order_id=client_id, pooled=True)
 
         try:
             row, cancelled = await MarketsRecorder._drain_order_write(
                 partial(self._select_pooled_owner, statement, parameters, lease=lease))
         except SQLAlchemyError:
             # A failed pooled read does not establish loss of the physical owner.
-            raise SubmissionBlocked('Could not verify ownership before sending the order.') from None
+            raise SubmissionBlocked('Could not verify ownership for the order.') from None
         if cancelled is not None:
             raise cancelled
         if self.require_owner_connection() is not physical or row is None:
             raise self._lose_ownership("The bot ownership lock/generation no longer matches.", 'ownership_identity_mismatch')
-        return self._validate_owner_row(row, new_risk=True)
+        return self._validate_owner_row(row, new_risk=new_risk)
 
     def _lose_ownership(self, message, code, **diagnostic):
         self.lost = True
@@ -744,7 +748,10 @@ class BotOwnership:
                 if peers:
                     await self._persist_intent_group(recorder, intent, peers)
                     return True
-                recorder = self._prepare_order_intent(connector, order)
+                authority = await self._read_order_authority(new_risk=current_cleanup_scope() is None)
+                if active_guard() is not self or MarketsRecorder.service_recorder_for(connector) is not recorder:
+                    raise SubmissionBlocked("Owner or recorder changed while reading order admission authority.")
+                recorder = self._prepare_order_intent(connector, order, authority=authority)
                 try:
                     cancelled = await recorder.persist_order_intent(connector, order)
                 except IntentAdmissionBusy as error:
@@ -773,7 +780,7 @@ class BotOwnership:
             # No other task can change native state between these checks. Read
             # the durable pending set once and include each staged reservation
             # as we validate the batch. Final send still reads fresh authority.
-            authority = self.check_owner(new_risk=True, order_authority=True)
+            authority = await self._read_order_authority(new_risk=True)
             for index, intent in enumerate(requests):
                 if intent.cancelled:
                     continue
@@ -781,7 +788,7 @@ class BotOwnership:
                     raise SubmissionBlocked('Owner or recorder changed during intent batch validation.')
                 try:
                     intent.context.run(self._prepare_order_intent, intent.connector, intent.order,
-                                       staged=staged, batch_authority=authority)
+                                       staged=staged, authority=authority)
                 except OwnershipLost:
                     raise
                 except SubmissionBlocked as error:
@@ -842,12 +849,12 @@ class BotOwnership:
         self._intent_admission_retry_at = time.monotonic() + INTENT_ADMISSION_RETRY_DELAYS[index]
         self._intent_admission_retry_index = min(index + 1, len(INTENT_ADMISSION_RETRY_DELAYS) - 1)
 
-    def _prepare_order_intent(self, connector, order, *, staged=(), batch_authority=None):
+    def _prepare_order_intent(self, connector, order, *, staged=(), authority=None):
         from hummingbot.core.cleanup_authority import current_cleanup_scope, validate_close
         from hummingbot.core.order_submission_guard import current_session_scope
         cleanup = current_cleanup_scope()
         row = (self.check_owner(new_risk=cleanup is None, include_pending=True, order_authority=cleanup is None)
-               if batch_authority is None else batch_authority)
+               if authority is None else authority)
         if time.monotonic() < self._intent_admission_retry_at:
             raise IntentAdmissionBusy('Intent admission is backing off after ownership-row contention.')
         if (connector.in_flight_orders.get(order.client_order_id) is not order
@@ -1437,14 +1444,16 @@ class BotOwnership:
         await self.account_lock.acquire()
         try:
             async with self.order_write_scope():
-                self.check_owner(new_risk=True, allow_setup=self.reconciling)
+                authority = self.check_owner(new_risk=True, allow_setup=self.reconciling)
                 token = str(uuid.uuid4())
 
                 def record(state):
+                    self._check_shutdown()
                     if state.get("pending_mutations") or state.get("halt"):
                         raise SubmissionBlocked("An account mutation is unresolved.")
                     state["pending_mutations"] = [{"token": token, "path": path}]
-                self._mutate_recovery(record)
+                if not self._mutate_recovery(record, expected_version=authority["control_version"]):
+                    raise SessionSubmissionBlocked("Trading control version changed before account mutation.")
                 self.account_token = token
                 return token
         except BaseException:

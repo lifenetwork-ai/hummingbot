@@ -245,6 +245,33 @@ def test_repeated_reference_checks_preserve_composed_spread_multiplier():
     assert controller.get_price_and_amount("buy_0")[0] == Decimal(".098")
 
 
+def test_repeated_quote_checks_reuse_unchanged_ladder_and_validate_new_inputs():
+    levels = [level / 1000 for level in range(1, 11)]
+    controller, prices = make_controller(configuration(
+        scenario="follow_market", references=[{"pair": "BTC-USDT", "weight": "1"}],
+        buy_spreads=levels, sell_spreads=levels))
+    controller.quote_price_valid = MagicMock(wraps=controller.quote_price_valid)
+
+    for _ in range(3):
+        controller.update_reference()
+        assert controller.processed_data["ready"]
+    assert controller.quote_price_valid.call_count == 20
+
+    prices["BTC-USDT"] = Decimal("101")
+    controller.update_reference()
+    assert controller.processed_data["reference_price"] == Decimal(".101")
+    assert controller.quote_price_valid.call_count == 40
+
+    controller.config.max_price = Decimal(".1015")
+    controller.update_reference()
+    assert controller.processed_data["reason"] == "quote_out_of_bounds"
+
+    controller.config.max_price = Decimal("1")
+    controller.market_data_provider.time.return_value = 1100
+    controller.update_reference()
+    assert controller.processed_data["reason"].startswith("stale_reference")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["follow_market", "follow_token"])
 async def test_single_pair_follow_modes_are_equivalent(scenario):

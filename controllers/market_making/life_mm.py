@@ -4,7 +4,7 @@ import math
 import time
 from copy import copy, deepcopy
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, ROUND_DOWN, Decimal, localcontext
+from decimal import ROUND_CEILING, ROUND_DOWN, Decimal, getcontext, localcontext
 from typing import Dict, List, Literal, Optional
 
 from async_timeout import timeout
@@ -244,6 +244,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._inventory_sell_floor = None
         self._life_anchor = config.saved_life_anchor
         self._source_anchors = dict(config.saved_source_anchors)
+        self._reference_calculation = None
+        self._validated_quote_ladder = None
         self._stops_requested = set()
         self._account_ready = config.connector_name == "okx"
         self._session_admitted = config.mm_session_id is None
@@ -732,6 +734,35 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if self._bootstrap is not None and not self._bootstrap.market_qualified else self.config.total_amount_quote)
         return base * self._spread_policy.size_factor(self.market_data_provider.time())
 
+    def _check_quote_ladder(self, reference, spread_multiplier, arithmetic):
+        cfg = self.config
+        bootstrapping = self._bootstrap is not None and not self._bootstrap.market_qualified
+        # Bootstrap also checks rounded prices against live opposing depth.
+        inputs = None
+        if not bootstrapping:
+            spreads = tuple(map(tuple, self._effective_spreads)) if cfg.spread_policy.enabled else None
+            factor = (self._spread_policy.size_factor(self.market_data_provider.time())
+                      if self._spread_policy.defense is not None else None)
+            inventory = self._inventory_status or {}
+            inputs = (arithmetic, reference, spread_multiplier, cfg.min_price, cfg.max_price,
+                      tuple(cfg.buy_spreads), tuple(cfg.sell_spreads), tuple(cfg.buy_amounts_pct),
+                      tuple(cfg.sell_amounts_pct), cfg.total_amount_quote, spreads, factor, cfg.inventory_skew.enabled,
+                      self._inventory_factors, self._inventory_sell_floor, inventory.get('state'),
+                      inventory.get('range_mode'), self._inside_sell_band())
+            if inputs == self._validated_quote_ladder:
+                return
+        for level in self.get_not_active_levels_ids([]):
+            price, _ = self.get_price_and_amount(level)
+            if not self.quote_price_valid(price):
+                raise ValueError("quote_out_of_bounds")
+            if bootstrapping:
+                connector = self.market_data_provider.get_connector_with_fallback(cfg.connector_name)
+                price = connector.quantize_order_price(cfg.trading_pair, price)
+                if not self.quote_price_valid(price):
+                    raise ValueError("quote_out_of_bounds")
+                self.check_maker_crossing(price, self.get_trade_type_from_level_id(level))
+        self._validated_quote_ladder = inputs
+
     @trace_runtime('controller.reference')
     def update_reference(self, *, sample_guard=False, refresh_volatility=True):
         guard_status = None
@@ -760,8 +791,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if life_anchor is None:
                 raise ValueError("market_price_unavailable")
             source_anchors = self._source_anchors or sources
-            reference = life_anchor * (1 + sum(
-                ref.weight * (sources[ref.pair] / source_anchors[ref.pair] - 1) for ref in self.config.references))
+            # Freshness is checked above on every call. Memoize only arithmetic
+            # on the observed prices and anchors, including Decimal settings.
+            context = getcontext()
+            arithmetic = (context.prec, context.rounding, context.Emin, context.Emax, context.clamp, tuple(context.traps.values()))
+            basket = tuple((ref.weight, sources[ref.pair], source_anchors[ref.pair]) for ref in self.config.references)
+            basis = (arithmetic, life_anchor, basket)
+            if self._reference_calculation is None or self._reference_calculation[0] != basis:
+                reference = life_anchor * (1 + sum(weight * (price / anchor - 1) for weight, price, anchor in basket))
+                self._reference_calculation = basis, reference
+            else:
+                reference = self._reference_calculation[1]
             if not reference.is_finite() or not self.config.min_price <= reference <= self.config.max_price:
                 raise ValueError("reference_out_of_bounds")
             if observation is not None:
@@ -796,16 +836,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 self._effective_spreads = self._spread_policy.compose(
                     connector, self.config.trading_pair, reference, buy, sell, buy_quote, sell_quote, now=provider.time())
             self._update_inventory_skew(guard_status)
-            for level in self.get_not_active_levels_ids([]):
-                price, _ = self.get_price_and_amount(level)
-                if not self.quote_price_valid(price):
-                    raise ValueError("quote_out_of_bounds")
-                if self._bootstrap is not None and not self._bootstrap.market_qualified:
-                    connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-                    price = connector.quantize_order_price(self.config.trading_pair, price)
-                    if not self.quote_price_valid(price):
-                        raise ValueError("quote_out_of_bounds")
-                    self.check_maker_crossing(price, self.get_trade_type_from_level_id(level))
+            self._check_quote_ladder(reference, spread_multiplier, arithmetic)
             # Capture the complete basket together; a missing member never saves partial anchors.
             self._life_anchor, self._source_anchors = life_anchor, dict(source_anchors)
             self._profile_guard_sample = None

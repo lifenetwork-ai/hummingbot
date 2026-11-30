@@ -396,6 +396,31 @@ def test_account_mutation_pending_before_wire_and_cleared_only_after_positive_ac
     assert not owned.owner.account_lock.locked()
 
 
+@pytest.mark.parametrize("path", sorted(ACCOUNT_PATHS))
+def test_stop_winning_before_account_mutation_row_lock_prevents_transport(owned, path):
+    rest, transport = assistant()
+    superseded = False
+
+    def stop_before_write(connection, cursor, statement, parameters, context, executemany):
+        nonlocal superseded
+        if context.execution_options.get("ownership_row_writer") == "owner_recovery" and not superseded:
+            superseded = True
+            assert owned.store.control(expected_version=1, desired_state="stopped") == 2
+
+    event.listen(owned.engine, "before_cursor_execute", stop_before_write)
+    try:
+        with pytest.raises(SubmissionBlocked):
+            owned.loop.run_until_complete(send(rest, path))
+    finally:
+        event.remove(owned.engine, "before_cursor_execute", stop_before_write)
+
+    row = owned.store.read()
+    assert superseded and row["desired_state"] == "stopped"
+    assert not row["recovery_state"].get("pending_mutations")
+    assert owned.owner.account_token is None and not owned.owner.account_lock.locked()
+    transport.call.assert_not_awaited()
+
+
 def test_account_mutation_transport_failure_is_durable_and_closes_gate(owned):
     rest, transport = assistant()
     transport.call.side_effect = asyncio.TimeoutError

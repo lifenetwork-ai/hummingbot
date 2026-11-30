@@ -73,13 +73,17 @@ def native(owned, request):
 @pytest.mark.parametrize(('after_probe', 'final_state'), [
     ('send', 'acknowledged'), ('stop', 'terminal'), ('cancel', 'rejected'),
 ])
-def test_slow_intent_read_keeps_engine_live_until_durable_admission(native, after_probe, final_state):
+@pytest.mark.parametrize('read', ['authority', 'tracking'])
+def test_slow_intent_read_keeps_engine_live_until_durable_admission(native, after_probe, final_state, read):
     delayed, release = threading.Event(), threading.Event()
     order_id = 'slow-intent'
     original_reply = native.transport.call.side_effect
 
     def hold_checkpoint(connection, cursor, statement, parameters, context, executemany):
-        if ('FROM market_states' in statement or 'JOIN market_states' in statement) and not delayed.is_set():
+        match = ('AS pending_intents' in statement if read == 'authority'
+                 else 'FROM market_states' in statement or 'JOIN market_states' in statement)
+        if match and not delayed.is_set():
+            assert threading.current_thread() is not threading.main_thread()
             delayed.set()
             release.wait(1.5)
 
@@ -141,8 +145,12 @@ def test_slow_intent_read_keeps_engine_live_until_durable_admission(native, afte
     sent = after_probe == 'send'
     assert native.transport.call.await_count == int(sent)
     with native.manager.get_new_session() as db:
-        assert not db.get(Order, order_id).creation_pending
-        assert db.get(SubmissionAttempt, order_id).state == final_state
+        order = db.get(Order, order_id)
+        attempt = db.get(SubmissionAttempt, order_id)
+        if read == 'authority' and not sent:
+            assert order is None and attempt is None
+        else:
+            assert not order.creation_pending and attempt.state == final_state
     assert not native.owner.submission_tasks and not native.store.read()['recovery_state'].get('halt')
 
 
@@ -260,7 +268,7 @@ def test_native_eight_quote_burst_allows_health_callback_between_admissions(nati
 
 @pytest.mark.parametrize('size', [1, 4])
 def test_worker_intent_coalesces_metadata_reads_under_both_owner_fences(native, size):
-    worker_fences, worker_reads = [], []
+    authority_reads, worker_fences, worker_reads = [], [], []
     binding = dict(connector='okx', environment='demo', account_id='test-account', version=7)
     with native.engine.begin() as connection:
         connection.execute(ExchangeCredential.__table__.insert().values(
@@ -270,7 +278,9 @@ def test_worker_intent_coalesces_metadata_reads_under_both_owner_fences(native, 
     def observe_fence(connection, cursor, statement, parameters, context, executemany):
         if threading.current_thread() is threading.main_thread():
             return
-        if 'FOR SHARE NOWAIT' in statement or 'SELECT 1 FROM pg_locks' in statement:
+        if 'AS pending_intents' in statement:
+            authority_reads.append(statement)
+        elif 'FOR SHARE NOWAIT' in statement or 'SELECT 1 FROM pg_locks' in statement:
             worker_fences.append(statement)
         elif statement.startswith('SELECT'):
             worker_reads.append(statement)
@@ -289,6 +299,8 @@ def test_worker_intent_coalesces_metadata_reads_under_both_owner_fences(native, 
     finally:
         event.remove(native.engine, 'before_cursor_execute', observe_fence)
 
+    authority, = authority_reads
+    assert 'SELECT 1 FROM pg_locks' in authority
     assert len(worker_fences) == 2, worker_fences
     first, last = worker_fences
     assert 'FOR SHARE NOWAIT' in first and 'SELECT 1 FROM pg_locks' in first
@@ -357,7 +369,9 @@ def test_native_burst_commits_bounded_intent_batches_before_sending(native, size
 
     def observe_authority(connection, cursor, statement, *args):
         if 'public.bot_state' in statement and 'creation_pending IS true' in statement:
-            authority_reads.append(connection is native.owner.connection)
+            assert connection is not native.owner.connection
+            assert threading.current_thread() is not threading.main_thread()
+            authority_reads.append('AS prepared_send_context' not in statement)
             time.sleep(.008)  # Measure with the extra owner round trips visible.
 
     def inspect_flush(session, *_):
