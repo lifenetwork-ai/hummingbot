@@ -16,6 +16,7 @@ from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.bot_ownership import (
     ACCOUNT_PATHS,
     ORDER_PATH,
+    OWNER_SESSION_REFRESH_SECONDS,
     SHUTDOWN_ORDER_PROOF_CONCURRENCY,
     BotOwnership,
     OwnershipLost,
@@ -774,6 +775,45 @@ def test_observer_halt_probe_uses_dedicated_owner_check_when_pool_unavailable(ow
         row = owned.loop.run_until_complete(owned.owner.observe_state())
         assert row['control_version'] == 1 and row['recovery_state']['halt']
     assert not owned.owner.lost
+
+
+def test_owner_keepalive_drains_off_loop_and_leaves_physical_connection_exclusive(owned):
+    owner = owned.owner
+    owner._owner_last_read_at = time.monotonic() - OWNER_SESSION_REFRESH_SECONDS
+    entered, release = asyncio.Event(), threading.Event()
+    dedicated_reads = []
+    loop_thread = threading.get_ident()
+
+    def hold_keepalive(connection, cursor, statement, parameters, context, executemany):
+        if connection is owner.connection and 'AS backend_pid' in statement:
+            dedicated_reads.append(threading.get_ident())
+            assert threading.get_ident() != loop_thread
+            owned.loop.call_soon_threadsafe(entered.set)
+            assert release.wait(4)
+
+    async def exercise():
+        observing = asyncio.create_task(owner.observe_state())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert owner.check_owner()['backend_pid'] == owner.backend_pid
+            assert owner._mutate_recovery(lambda state: state.update(test_keepalive=True))
+            observing.cancel()
+            await asyncio.sleep(0)
+            assert not observing.done()
+            with pytest.raises(SubmissionBlocked, match='ownership.*read'):
+                owner.release()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await observing
+
+    event.listen(owned.engine, 'before_cursor_execute', hold_keepalive)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', hold_keepalive)
+    assert len(dedicated_reads) == 1 and not owner.lost
+    assert owned.store.read()['recovery_state']['test_keepalive']
 
 
 def test_observer_prior_halt_finishes_restored_order_reconciliation(owned, monkeypatch):

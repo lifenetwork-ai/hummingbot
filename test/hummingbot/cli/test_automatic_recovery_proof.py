@@ -46,22 +46,21 @@ async def test_resume_keeps_recovery_active_until_fenced_commit(interruption):
         await release.wait()
         yield
 
-    row = dict(desired_state='running', control_version=1, config_file_path='mm.yml', recovery_state={})
+    row = dict(desired_state='running', control_version=1, config_file_path='mm.yml', recovery_state={}, pending_intents=[])
     owner = Mock(version=1, config_file_path='mm.yml', allow_new_orders=False, scoped_recovery_enabled=False,
-                 shutdown_requested=False, mm_ready_check=None, order_write_scope=recorder_write)
-    owner.check_owner.return_value = row
+                 shutdown_requested=False, mm_ready_check=None, order_write_scope=recorder_write, stopping=lambda: False,
+                 observe_state=AsyncMock(return_value=row))
     recovery = AutomaticOrderRecovery(owner)
     recovery.status.update(phase='reconciling', order_id='canceling-order')
-    recovery._pending = Mock(return_value=[])
+    recovery._read_cohort = Mock(return_value=([], []))
     recovery._audit = Mock()
 
-    def mutate(change, *, expected_version=None):
-        if expected_version is not None and row['control_version'] != expected_version:
-            return False
-        change(row['recovery_state'])
-        return True
+    async def write(change):
+        connection = SimpleNamespace(scalar=Mock(return_value=False))
+        _, result = change(connection, row, row['recovery_state'])
+        return result, None
 
-    owner._mutate_recovery.side_effect = mutate
+    owner._drain_recovery_write = AsyncMock(side_effect=write)
     core = SimpleNamespace(trade_fill_db=SimpleNamespace(assert_persistence_healthy=Mock()), markets_recorder=Mock())
     task = asyncio.create_task(recovery.step(core, force=True))
     try:

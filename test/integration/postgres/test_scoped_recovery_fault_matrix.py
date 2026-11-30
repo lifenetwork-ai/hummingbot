@@ -210,10 +210,10 @@ def test_retry_between_durable_fill_and_verification_receipt_does_not_apply_twic
     status, raw = evidence()
     record = recovery._record_verified
 
-    def interrupted(*args):
+    async def interrupted(*args):
         assert_one_fill(context)
         if settled_before_error:
-            record(*args)
+            await record(*args)
         raise IOError('Interrupted verification receipt boundary')
 
     with proof_reads(exchange, status), patch.object(exchange, '_request_order_fills', AsyncMock(

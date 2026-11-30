@@ -507,6 +507,89 @@ def test_newer_authority_wins_over_a_successful_delayed_proof(managed_native, in
             successor.release()
 
 
+@pytest.mark.parametrize('source', ['private_stream', 'durable_order'])
+def test_newer_cancel_wins_while_recovery_waits_to_commit_a_live_proof(managed_native, source):
+    from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+    from hummingbot.model.order import Order
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    context, exchange, recorder, _ = managed_native
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    venue = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                 px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+    order = exchange.in_flight_orders['auto-order']
+    original_scope = context.owner.order_write_scope
+
+    async def exercise():
+        ready, resume = asyncio.Event(), asyncio.Event()
+
+        @asynccontextmanager
+        async def scope(*, received_evidence=False):
+            if asyncio.current_task() is proof and order.current_state is OrderState.OPEN:
+                ready.set()
+                await resume.wait()
+            async with original_scope(received_evidence=received_evidence):
+                yield
+
+        with patch.object(context.owner, 'order_write_scope', scope):
+            proof = asyncio.create_task(recovery._merge(core, exchange, recovery._attempt('auto-order'), order))
+            try:
+                await asyncio.wait_for(ready.wait(), 3)
+                if source == 'private_stream':
+                    canceled = dict(venue, state='canceled', uTime='1700000002000')
+                    await exchange._order_tracker.process_order_update(OrderUpdate(
+                        'BTC-USDT', 1700000002, OrderState.CANCELED, 'auto-order', 'venue-auto', {'venue_order': canceled}))
+                    assert order.current_state is OrderState.CANCELED
+                else:
+                    with context.manager.get_new_session() as db, db.begin():
+                        db.get(Order, 'auto-order').last_status = 'OrderCancelled'
+                    assert order.current_state is OrderState.OPEN
+            finally:
+                resume.set()
+                with pytest.raises(IOError, match='older than'):
+                    await proof
+
+    with (
+        patch.object(exchange, '_request_order_update', AsyncMock(return_value={'code': '0', 'data': [venue]})),
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+    ):
+        context.loop.run_until_complete(exercise())
+    with context.manager.get_new_session() as db:
+        assert db.get(Order, 'auto-order').last_status == 'OrderCancelled'
+        assert db.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
+    assert recovery.active and not context.owner.allow_new_orders
+
+
+def test_recovery_account_binding_reads_and_proof_commit_run_on_workers(managed_native):
+    context, exchange, recorder, _ = managed_native
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    venue = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                 px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+    loop_thread = threading.get_ident()
+    binding_reads, proof_writes = [], []
+
+    def capture(connection, cursor, statement, parameters, execution_context, executemany):
+        if 'FROM exchange_credentials' in statement and 'exchange_credentials.envelope' not in statement:
+            binding_reads.append(threading.get_ident())
+        if statement.startswith('UPDATE submission_attempts SET state=') and parameters.get('state') == 'acknowledged':
+            proof_writes.append(threading.get_ident())
+
+    event.listen(context.engine, 'before_cursor_execute', capture)
+    try:
+        with (
+            patch.object(exchange, '_request_order_update', AsyncMock(return_value={'code': '0', 'data': [venue]})),
+            patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+        ):
+            context.loop.run_until_complete(recovery.step(core, force=True))
+    finally:
+        event.remove(context.engine, 'before_cursor_execute', capture)
+    assert context.owner.allow_new_orders and not recovery.active
+    assert len(binding_reads) == 2 and len(proof_writes) == 1
+    assert loop_thread not in binding_reads + proof_writes
+
+
 def test_verified_stopped_attempt_allows_a_later_explicit_start_with_fresh_scope(managed_native):
     context, exchange, recorder, transport = managed_native
     previous = context.owner.automatic_recovery
@@ -564,8 +647,8 @@ def test_lost_cancel_response_reconciles_the_same_native_order_without_manual_ha
         recorder_scope = context.owner.order_write_scope
         record_verified = recovery._record_verified
 
-        def record(*args):
-            record_verified(*args)
+        async def record(*args):
+            await record_verified(*args)
             proof_recorded.set()
 
         @asynccontextmanager

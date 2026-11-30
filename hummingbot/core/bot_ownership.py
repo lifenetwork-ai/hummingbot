@@ -135,6 +135,7 @@ class BotOwnership:
         self.connection = None
         self.backend_pid = None
         self._owner_last_read_at = 0.
+        self._owner_read_task = None
         self.lost = False
         self._ownership_failure = None
         self.allow_new_orders = False
@@ -291,21 +292,75 @@ class BotOwnership:
                     send_order_id=None):
         """Fresh proof on the physical owner session; writes need no state JSON."""
         connection = self.require_owner_connection()
+        pooled = self._owner_read_task is not None
         try:
             statement, parameters = self._owner_read_statement(
                 identity_only=identity_only, include_pending=include_pending, order_authority=order_authority,
-                isolated_order_id=isolated_order_id, send_order_id=send_order_id)
-            with _ownership_autocommit(connection):
-                row = connection.execute(statement, parameters).mappings().first()
-                connection.commit()
-            if not row or row["backend_pid"] != self.backend_pid:
-                raise OwnershipLost("The bot ownership lock/generation no longer matches.", reason_code='ownership_identity_mismatch')
+                isolated_order_id=isolated_order_id, send_order_id=send_order_id, pooled=pooled)
+            row = (self._select_pooled_owner(statement, parameters) if pooled
+                   else self._execute_owner_read(connection, statement, parameters))
+            if pooled and row is not None:
+                row['backend_pid'] = self.backend_pid
+            return self._accept_owner_read(row, physical=not pooled)
         except OwnershipLost as error:
             raise self._lose_ownership(str(error), error.reason_code) from None
         except Exception as error:
+            if pooled and isinstance(error, SQLAlchemyError):
+                raise SubmissionBlocked("Could not verify ownership while the physical owner read is in progress.") from None
             raise self._owner_error(error) from None
-        self._owner_last_read_at = time.monotonic()
-        return dict(row)
+
+    @staticmethod
+    def _execute_owner_read(connection, statement, parameters):
+        with _ownership_autocommit(connection):
+            row = connection.execute(statement, parameters).mappings().first()
+            connection.commit()
+        return dict(row) if row is not None else None
+
+    def _accept_owner_read(self, row, *, physical):
+        if not row or row['backend_pid'] != self.backend_pid:
+            raise OwnershipLost("The bot ownership lock/generation no longer matches.", reason_code='ownership_identity_mismatch')
+        if physical:
+            self._owner_last_read_at = time.monotonic()
+        return row
+
+    async def _wait_owner_read(self):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        task = self._owner_read_task
+        if task is not None:
+            row, cancelled = await MarketsRecorder._drain_order_job(task)
+            if cancelled is not None:
+                raise cancelled
+            return row
+
+    async def _read_owner_async(self, *, identity_only=False, include_pending=False):
+        while self._owner_read_task is not None:
+            row = await self._wait_owner_read()
+            if identity_only or ('recovery_state' in row and (not include_pending or 'pending_intents' in row)):
+                return row
+        connection = self.require_owner_connection()
+        statement, parameters = self._owner_read_statement(identity_only=identity_only, include_pending=include_pending)
+
+        async def read():
+            from hummingbot.connector.markets_recorder import MarketsRecorder
+
+            try:
+                row, cancelled = await MarketsRecorder._drain_order_write(
+                    partial(self._execute_owner_read, connection, statement, parameters))
+                if cancelled is not None:
+                    raise cancelled
+                if self.require_owner_connection() is not connection:
+                    raise OwnershipLost("The bot ownership session changed during its read.", reason_code='ownership_identity_mismatch')
+                return self._accept_owner_read(row, physical=True)
+            except OwnershipLost as error:
+                raise self._lose_ownership(str(error), error.reason_code) from None
+            except Exception as error:
+                raise self._owner_error(error) from None
+            finally:
+                self._owner_read_task = None
+
+        self._owner_read_task = asyncio.create_task(read())
+        return await self._wait_owner_read()
 
     def _owner_read_statement(self, *, identity_only=False, include_pending=False, order_authority=False,
                               isolated_order_id=None, send_order_id=None, pooled=False):
@@ -426,13 +481,12 @@ class BotOwnership:
         return self._lose_ownership("The bot ownership session failed; submissions are closed.", code, **diagnostic)
 
     @trace_runtime('owner.read')
-    async def observe_state(self, *, halt_only=False, identity_only=False):
+    async def observe_state(self, *, halt_only=False, identity_only=False, include_pending=False):
         """Read current control state off-loop while proving the owner's physical lock."""
         physical = self.require_owner_connection()
-        # A pooled read can see the advisory lock but does not reset the owning
-        # backend's idle timer. Native authority reads already reset that timer.
+        # The pool can prove the lock, but only a physical read resets the idle timer.
         if not identity_only and time.monotonic() - self._owner_last_read_at >= OWNER_SESSION_REFRESH_SECONDS:
-            self._read_owner(identity_only=True)
+            await self._read_owner_async(identity_only=True)
         if identity_only:
             columns = (text('1 AS owner_present'),)
         elif halt_only:
@@ -448,7 +502,10 @@ class BotOwnership:
             BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
             BotState.owner_generation == self.generation, self._advisory_lock_exists())
 
-        read = partial(self._select_pooled_owner, statement)
+        parameters = None
+        if include_pending:
+            statement, parameters = self._owner_read_statement(include_pending=True, pooled=True)
+        read = partial(self._select_pooled_owner, statement, parameters)
         try:
             if identity_only:
                 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -461,7 +518,7 @@ class BotOwnership:
             if identity_only:
                 raise SubmissionBlocked('Could not verify ownership before cancelling an order.') from None
             # A pool error alone does not prove that the dedicated owner was lost.
-            row = self.check_owner()
+            row = await self._read_owner_async(include_pending=include_pending)
             return {'halt': (row['recovery_state'] or {}).get('halt')} if halt_only else row
         if self.require_owner_connection() is not physical or row is None:
             raise self._lose_ownership("The bot ownership lock/generation no longer matches.", 'ownership_identity_mismatch')
@@ -537,6 +594,20 @@ class BotOwnership:
         return dict(row)
 
     def _mutate_recovery(self, change, *, expected_version=None, nowait=False):
+        if self._owner_read_task is not None:
+            self.require_owner_connection()
+
+            def pooled(connection, row, state):
+                if expected_version is not None and row['control_version'] != expected_version:
+                    return False, False
+                change(state)
+                return True, True
+
+            try:
+                return self._write_recovery_transaction(pooled, nowait=nowait)
+            except OwnershipLost as error:
+                raise self._lose_ownership(str(error), error.reason_code) from None
+
         self.check_owner()
         with self.connection.begin():
             try:
@@ -561,15 +632,21 @@ class BotOwnership:
                                     .values(recovery_state=recovery))
         return True
 
-    def _write_recovery_transaction(self, change):
+    def _write_recovery_transaction(self, change, *, nowait=False):
         identity = (BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
                     BotState.owner_generation == self.generation)
         advisory_lock = self._advisory_lock_exists()
         locked = (select(BotState.recovery_state, BotState.control_version, BotState.desired_state, BotState.config_file_path)
-                  .where(*identity).with_for_update().cte('locked_recovery').prefix_with('MATERIALIZED', dialect='postgresql'))
+                  .where(*identity).with_for_update(nowait=nowait).cte('locked_recovery').prefix_with('MATERIALIZED', dialect='postgresql'))
         proof = select(locked, case((advisory_lock, True), else_=False).label('owns_lock'))
         with self.engine.begin() as connection:
-            row = connection.execute(proof.execution_options(ownership_row_writer='owner_recovery')).mappings().first()
+            try:
+                row = connection.execute(proof.execution_options(ownership_row_writer='owner_recovery')).mappings().first()
+            except OperationalError as error:
+                if not nowait or error.connection_invalidated or getattr(error.orig, 'pgcode', None) != '55P03':
+                    raise
+                connection.rollback()
+                return None
             if row is None or not row['owns_lock']:
                 raise OwnershipLost('Ownership changed before the recovery write.', reason_code='ownership_identity_mismatch')
             state = dict(row['recovery_state'] or {})
@@ -611,6 +688,9 @@ class BotOwnership:
     async def _write_shutdown_recovery(self, change, deadline, version):
         loop = asyncio.get_running_loop()
         while loop.time() < deadline:
+            await self._wait_owner_read()
+            if loop.time() >= deadline:
+                break
             result = self._mutate_recovery(change, expected_version=version, nowait=True)
             if result is not None:
                 return result
@@ -1260,6 +1340,8 @@ class BotOwnership:
     def _record_send_attempt(self, client_id, data, deadline, headers, prepared_context=None):
         """A committed, immutable transport identity precedes any network call."""
         from hummingbot.model.runtime_journal import SubmissionAttempt, digest
+        if self._owner_read_task is not None:
+            raise SubmissionBlocked('The physical owner read is still in progress.')
         connection = self.require_owner_connection()
         transition = update(SubmissionAttempt).where(
             SubmissionAttempt.order_id == client_id, SubmissionAttempt.state == 'prepared',
@@ -1547,6 +1629,7 @@ class BotOwnership:
                 if active_guard() is not self:
                     raise SubmissionBlocked('Trading owner changed while reading final send authority.')
             else:
+                await self._wait_owner_read()
                 row = self.check_owner(new_risk=order_authority, include_pending=True,
                                        order_authority=order_authority,
                                        isolated_order_id=client_id if isinstance(client_id, str) else None,
@@ -2090,6 +2173,8 @@ class BotOwnership:
     def release(self):
         """Caller must stop all order-producing tasks before releasing the session."""
         self.allow_new_orders = False
+        if self._owner_read_task is not None:
+            raise SubmissionBlocked("Drain the physical ownership read before releasing its session.")
         if any(not task.done() for task in self.submission_tasks | self.terminal_tasks | set(self.transport_tasks)) or self.account_token:
             raise SubmissionBlocked("Stop all order-producing/transport tasks before releasing ownership.")
         connection, self.connection = self.connection, None

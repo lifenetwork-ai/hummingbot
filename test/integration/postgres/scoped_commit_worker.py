@@ -36,23 +36,26 @@ def main():
     recovery._isolate(recovery._pending())
     core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
     status, raw = evidence()
-    armed = [False]
-    connection = context.owner.connection
-    driver = connection.connection.driver_connection
+    armed = None
+    driver = None
     audit = recovery._audit
 
-    def audited(*args):
-        audit(*args)
-        if args[0] == 'automatic_recovery_order_verified':
-            armed[0] = True
+    def audited(connection, action, *args):
+        nonlocal armed, driver
+        audit(connection, action, *args)
+        if action == 'automatic_recovery_order_verified':
+            assert connection is not context.owner.connection
+            armed = connection
+            driver = connection.connection.driver_connection
 
     def committing(current):
-        if armed[0]:
-            armed[0] = False
+        nonlocal armed
+        if current is armed:
+            armed = None
             print('COMMIT_READY', flush=True)
             input()
 
-    event.listen(connection, 'commit', committing)
+    event.listen(engine, 'commit', committing)
     try:
         with proof_reads(exchange, status), patch.object(exchange, '_request_order_fills', AsyncMock(
                 return_value={'code': '0', 'data': [raw]})), patch.object(recovery, '_audit', audited):
@@ -63,7 +66,8 @@ def main():
                 print(json.dumps({'stage': 'uncertain', 'closed': bool(driver.closed)}), flush=True)
             else:
                 raise AssertionError('Cut verification COMMIT unexpectedly succeeded')
-        input()  # Parent restores network; this failed owner still cannot send.
+        input()  # Parent restores network; only the pooled proof connection failed.
+        assert not context.owner.connection.invalidated and not context.owner.allow_new_orders
         sale = InFlightOrder('sale', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.SELL,
                              Decimal('.1'), 1700000002, Decimal('100'))
         try:
@@ -74,7 +78,7 @@ def main():
             blocked = False
         print(json.dumps({'stage': 'blocked', 'blocked': blocked, 'posts': transport.call.await_count}), flush=True)
     finally:
-        event.remove(connection, 'commit', committing)
+        event.remove(engine, 'commit', committing)
         native.close()
         fixture.close()
         monkeypatch.undo()
