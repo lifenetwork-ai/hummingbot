@@ -223,6 +223,9 @@ class LifeMMConfig(pmm_simple.PMMSimpleConfig):
 
 class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     STARTUP_OPERATION_TIMEOUT = 30
+    # Allow the bounded PostgreSQL checkout retries and the in-flight transaction
+    # to finish. The watchdog still stops a checkpoint stuck beyond this window.
+    VOLATILITY_CHECKPOINT_TIMEOUT = 12
     manages_account_settings = True
 
     def __init__(self, config: LifeMMConfig, *args, **kwargs):
@@ -351,6 +354,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return False
         if self._volatility_saved_pause == paused:
             return True
+        self._control_wait_until = time.monotonic() + self.VOLATILITY_CHECKPOINT_TIMEOUT
         try:
             if not await self._volatility_checkpoint(paused):
                 return False
@@ -358,6 +362,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self.logger().error('MM volatility checkpoint failed controller=%s', self.config.id,
                                 extra={'event': 'mm_volatility_checkpoint_failed', 'scope': self.config.id})
             raise
+        finally:
+            self._control_wait_until = None
         self._volatility_saved_pause = paused
         return True
 

@@ -273,7 +273,7 @@ class ServiceHost:
             if report_error in ("position_checkpoint_pending", "position_checkpoint_waiting"):
                 return waiting(report_error)
             defense = getattr(self.owner, 'volatility_checkpoints', None)
-            if defense is not None and not defense.attach():
+            if defense is not None and not defense.ready():
                 return waiting('volatility_checkpoint_pending')
             if self.mm_session.catalogue.drawdown_policy() is not None:
                 if strategy is None or not strategy.mm_drawdown_ready():
@@ -445,6 +445,20 @@ class ServiceHost:
     async def admit_mm_session(self):
         if self.mm_session is None or self.mm_session.status not in ("preparing", "running"):
             return False
+        from hummingbot.core.bot_ownership import OwnershipLost
+        from hummingbot.core.order_submission_guard import SubmissionBlocked
+
+        defense = getattr(self.owner, 'volatility_checkpoints', None)
+        if defense is not None and not defense.ready():
+            try:
+                attached = await defense.attach()
+            except OwnershipLost:
+                raise
+            except SubmissionBlocked:
+                attached = False
+            if not attached:
+                self.mm_readiness_reason = 'volatility_checkpoint_pending'
+                return False
         from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
         outflow = getattr(self.owner, "spot_outflow", None)
         if isinstance(outflow, SpotOutflowGuard):

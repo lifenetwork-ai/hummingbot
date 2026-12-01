@@ -1,7 +1,7 @@
 """Steady admission uses one fresh strict check; state transitions retain both."""
 from test.hummingbot.cli.test_mm_service import setup_host
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -52,6 +52,38 @@ async def test_next_admission_reads_current_provider_and_recovers_without_cachin
     provider.ready = True
     assert await item.admit_mm_session()
     item.store.update_mm_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_order_readiness_does_not_load_volatility_checkpoint_when_identity_arrives_late():
+    item, _, _ = await ready_host()
+    defense = SimpleNamespace(ready=MagicMock(return_value=False), attach=AsyncMock())
+
+    async def attach():
+        defense.ready.return_value = True
+        return True
+
+    defense.attach.side_effect = attach
+    item.owner.volatility_checkpoints = defense
+    assert not item.mm_runtime_ready()
+    assert item.mm_readiness_reason == 'volatility_checkpoint_pending'
+    defense.attach.assert_not_called()
+    assert await item.admit_mm_session()
+    defense.attach.assert_awaited_once()
+    assert item.mm_runtime_ready()
+    assert await item.admit_mm_session()
+    defense.attach.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_losing_ownership_while_attaching_volatility_checkpoint_stops_admission():
+    from hummingbot.core.bot_ownership import OwnershipLost
+
+    item, _, _ = await ready_host()
+    item.owner.volatility_checkpoints = SimpleNamespace(
+        ready=lambda: False, attach=AsyncMock(side_effect=OwnershipLost('physical session lost')))
+    with pytest.raises(OwnershipLost):
+        await item.admit_mm_session()
 
 
 @pytest.mark.asyncio

@@ -2109,7 +2109,9 @@ class BotOwnership:
             finally:
                 self.reconciling = False
             await self._wait_owner_read()
-            if ((await self._read_owner_async())["recovery_state"] or {}).get("halt"):
+            final_row = await self._read_owner_async()
+            final_state = final_row["recovery_state"] or {}
+            if final_state.get("halt"):
                 raise SubmissionBlocked("spot_outflow binding requires recovery before new orders")
         elif final_state.get("spot_outflow"):
             self.require_recovery("spot_outflow_policy_unavailable")
@@ -2120,7 +2122,7 @@ class BotOwnership:
                 or (final_state.get('volatility_defense') or {}).get('pauses')):
             from hummingbot.core.volatility_defense import VolatilityCheckpoints
             self.volatility_checkpoints = VolatilityCheckpoints(self, controllers)
-            self.volatility_checkpoints.attach()
+            await self.volatility_checkpoints.attach(final_row)
         else:
             self.volatility_checkpoints = None
         if self.automatic_recovery.status['phase'] == 'settled_stopped' and not self.automatic_recovery.isolated:

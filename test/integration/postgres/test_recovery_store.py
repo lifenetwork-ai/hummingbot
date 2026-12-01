@@ -1,8 +1,11 @@
+import asyncio
 from copy import deepcopy
 from test.hummingbot.core.test_recovery import drawdown_checkpoint
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from hummingbot.core.admin_identity import AccessDenied, Principal
 from hummingbot.core.bot_ownership import BotOwnership
@@ -25,6 +28,40 @@ def recovering(pg_engine):
         yield RecoveryStore(state), owner
     finally:
         owner.release()
+
+
+def test_recovery_observer_resumes_same_receipt_after_postgres_claim_lock_timeout(recovering):
+    from hummingbot.cli.recovery_runtime import RecoveryCoordinator
+    from hummingbot.cli.service import ServiceHost
+
+    store, owner = recovering
+    receipt = store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'req')
+    host = ServiceHost.__new__(ServiceHost)
+    host.store, host.owner, host.log = store.state, owner, MagicMock()
+    host.running = False
+    host.start_task = host.recovery_task = host.managed_credentials = None
+    host.hb = SimpleNamespace(trading_core=SimpleNamespace(strategy=None, _is_running=False,
+                                                           connector_manager=SimpleNamespace(connectors={})))
+
+    async def exercise():
+        host.recovery_coordinator = RecoveryCoordinator(host)
+        row = store.state.read()
+        try:
+            with store.engine.begin() as blocker:
+                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                assert await host.observe_recovery_operation(row)
+                await asyncio.wait_for(host.recovery_task, 4)
+                assert await host.observe_recovery_operation(row)
+                assert store.get(receipt['id'])['status'] == 'accepted'
+            assert await host.observe_recovery_operation(store.state.read())
+            await asyncio.wait_for(host.recovery_task, 4)
+            assert await host.observe_recovery_operation(row)
+        finally:
+            await host.recovery_coordinator.close()
+
+    asyncio.run(exercise())
+    assert store.get(receipt['id'])['error'] == 'recovery_credentials_unavailable'
+    assert not owner.lost
 
 
 @pytest.mark.parametrize('role', ['read', 'write'])

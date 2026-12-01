@@ -2,9 +2,9 @@
 import asyncio
 import functools
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError, TimeoutError as PoolTimeout
 
-from hummingbot.cli.admin_database import AdminDatabaseExecutor, retryable_statement_timeout
+from hummingbot.cli.admin_database import AdminDatabaseExecutor, DatabaseBusy, retryable_statement_timeout
 from hummingbot.core.admin_identity import AccessDenied
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.api_throttler.data_types import RateLimit
@@ -19,6 +19,12 @@ from hummingbot.model.checkpoint_recovery import CHECKPOINT_READ_SECONDS
 from hummingbot.model.recovery_store import RecoveryStore
 
 CHECKPOINT_FINALIZATION_SECONDS = CHECKPOINT_READ_SECONDS + 15
+
+
+def _storage_busy(error):
+    return (isinstance(error, (PoolTimeout, DatabaseBusy)) or retryable_statement_timeout(error)
+            or (isinstance(error, DBAPIError) and not error.connection_invalidated
+                and getattr(error.orig, 'pgcode', None) == '55P03'))
 
 
 class RecoveryReader:
@@ -69,6 +75,7 @@ class RecoveryCoordinator:
         self.readers = {}
         self.fill_throttle = AsyncThrottler(RecoveryReader.FILL_LIMITS)
         self.checkpoint_resume = None
+        self.pending_failure = None
         self.active_row = None
         self.segmented = False
         self.finalizing = False
@@ -94,6 +101,12 @@ class RecoveryCoordinator:
             raise
 
     async def run(self, operation_id):
+        if self.pending_failure is not None:
+            pending_id, code = self.pending_failure
+            if operation_id == pending_id:
+                await self._record_failure(operation_id, code)
+                return
+            self.pending_failure = None  # The observer supplied a different durable operation.
         self.active_row, self.segmented, self.finalizing = None, False, False
         self.stage = 'claim'
         try:
@@ -104,14 +117,22 @@ class RecoveryCoordinator:
         except OwnershipLost:
             raise
         except Exception as error:
+            if self.stage == 'claim' and _storage_busy(error):
+                self._wait_for_storage(operation_id, 'claim')
+                return
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
             await self.host.owner._read_owner_async(identity_only=True)
             if (self.segmented and not self.finalizing and self.active_row is not None
                     and (isinstance(error, (asyncio.TimeoutError, OSError, SQLAlchemyError)) or code == 'recovery_exchange_unavailable')):
-                await self.finish(self.store.defer_proof, self.active_row, code)
+                try:
+                    await self.finish(self.store.defer_proof, self.active_row, code)
+                except (SQLAlchemyError, DatabaseBusy) as defer_error:
+                    if not _storage_busy(defer_error):
+                        raise
+                    self._wait_for_storage(operation_id, 'defer_proof')
                 return
-            await self.finish(self.store.fail, operation_id, code)
+            await self._record_failure(operation_id, code)
             sqlstate = getattr(getattr(error, 'orig', None), 'pgcode', None) if isinstance(error, SQLAlchemyError) else None
             self.host.log.warning('Recovery operation blocked code=%s stage=%s type=%s sqlstate=%s',
                                   code, self.stage, type(error).__name__, sqlstate,
@@ -120,6 +141,23 @@ class RecoveryCoordinator:
         finally:
             readers, self.readers = self.readers, {}
             await asyncio.gather(*(reader.close() for reader in readers.values()), return_exceptions=True)
+
+    def _wait_for_storage(self, operation_id, stage):
+        self.host.log.info('Recovery waiting for PostgreSQL at stage=%s', stage,
+                           extra={'event': 'recovery_storage_wait', 'operation_id': operation_id, 'recovery_stage': stage})
+
+    async def _record_failure(self, operation_id, code):
+        # The next observer tick may retry publishing the failure. It must
+        # never repeat a financial reset with an uncertain commit outcome.
+        try:
+            await self.finish(self.store.fail, operation_id, code)
+        except (SQLAlchemyError, DatabaseBusy) as error:
+            if not _storage_busy(error):
+                raise
+            self.pending_failure = operation_id, code
+            self._wait_for_storage(operation_id, 'record_failure')
+        else:
+            self.pending_failure = None
 
     async def _run(self, operation_id, deadline):
         host, owner = self.host, self.host.owner

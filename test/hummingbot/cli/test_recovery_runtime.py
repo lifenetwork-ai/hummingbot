@@ -35,6 +35,32 @@ def coordinator(monkeypatch, *, action='recovery_check'):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['claim', 'record_failure'])
+async def test_recovery_retries_storage_contention_without_replaying_a_reset(monkeypatch, stage):
+    instance, store = coordinator(monkeypatch, action='recovery_reset')
+    error = RuntimeError('temporary row lock')
+    error.pgcode = '55P03'
+    contention = OperationalError('', {}, error)
+    if stage == 'claim':
+        store.claim.side_effect = [contention, store.claim.return_value]
+    else:
+        store.finish_reset.side_effect = OSError('unknown commit outcome')
+        store.fail.side_effect = [contention, None]
+    try:
+        await instance.run('op')
+        if stage == 'claim':
+            store.fail.assert_not_called()
+            module.verify_exchange.assert_not_awaited()
+        await instance.run('op')
+        store.finish_reset.assert_called_once()
+        module.verify_exchange.assert_awaited_once()
+        assert store.claim.call_count == (2 if stage == 'claim' else 1)
+        assert store.fail.call_count == (0 if stage == 'claim' else 2)
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_claim_runs_off_the_event_loop_and_drains_when_cancelled(monkeypatch):
     instance, store = coordinator(monkeypatch)
     loop_thread = threading.get_ident()

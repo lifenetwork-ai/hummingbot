@@ -1,6 +1,7 @@
 """Real owner-fenced pause persistence, independent of profile/session identity."""
 import asyncio
 import threading
+from contextlib import ExitStack
 from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration, make_controller
 from test.hummingbot.strategy_v2.controllers.test_volatility_defense import defense_policy
 from test.integration.postgres.test_ownership import owned as _owned
@@ -22,7 +23,7 @@ def checkpoints(context, item):
     from hummingbot.core.volatility_defense import VolatilityCheckpoints
     context.market.account_uid, context.market.trading_environment = 'account-A', 'demo'
     result = VolatilityCheckpoints(context.owner, {item.config.id: item})
-    assert result.attach()
+    assert context.loop.run_until_complete(result.attach())
     return result
 
 
@@ -141,7 +142,7 @@ def test_clean_owner_restart_restores_pause_without_offline_recovery_credit(owne
         asyncio.run(replacement.prepare(1, 'test.yml'))
         replacement.connectors = {'okx': owned.market}
         new = controller()
-        assert VolatilityCheckpoints(replacement, {new.config.id: new}).attach()
+        assert owned.loop.run_until_complete(VolatilityCheckpoints(replacement, {new.config.id: new}).attach())
         assert new._spread_policy.defense.state == 'paused'
         assert new._spread_policy.defense.good_since is None
         assert new._spread_policy.defense.good_samples == 0
@@ -204,7 +205,7 @@ def test_corrupt_checkpoint_is_not_treated_as_no_pause(owned):
     checkpoints(owned, item)
     owned.owner._mutate_recovery(lambda state: state.update(volatility_defense={'invalid': True}))
     with pytest.raises(SubmissionBlocked):
-        VolatilityCheckpoints(owned.owner, {item.config.id: item}).attach()
+        owned.loop.run_until_complete(VolatilityCheckpoints(owned.owner, {item.config.id: item}).attach())
     assert owned.store.read()['recovery_state']['halt']
 
 
@@ -220,6 +221,43 @@ def test_checkpoint_adapter_does_not_retain_retired_controller(owned):
     assert not adapter.controllers
 
 
+def test_first_attach_joins_physical_read_even_when_postgres_pool_is_full(owned, monkeypatch):
+    from hummingbot.core.volatility_defense import VolatilityCheckpoints
+
+    item = controller()
+    owned.market.account_uid, owned.market.trading_environment = 'account-A', 'demo'
+    adapter = VolatilityCheckpoints(owned.owner, {item.config.id: item})
+    entered, release = asyncio.Event(), threading.Event()
+    execute = owned.owner._execute_owner_read
+
+    def read(*args):
+        owned.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(2)
+        return execute(*args)
+
+    monkeypatch.setattr(owned.owner, '_execute_owner_read', read)
+
+    async def exercise():
+        with ExitStack() as stack:
+            pool = owned.engine.pool
+            for _ in range(pool.size() - pool.checkedout()):
+                stack.enter_context(owned.engine.connect())
+            owner_read = asyncio.create_task(owned.owner._read_owner_async())
+            await asyncio.wait_for(entered.wait(), 1)
+            try:
+                assert not adapter.ready()
+                attaching = asyncio.create_task(adapter.attach())
+                await asyncio.sleep(0)
+                assert not attaching.done() and not adapter.ready()
+            finally:
+                release.set()
+                await owner_read
+            assert await asyncio.wait_for(attaching, 1)
+            assert adapter.ready() and not owned.owner.lost
+
+    owned.loop.run_until_complete(exercise())
+
+
 def test_attached_readiness_does_not_query_or_write_database(owned):
     from sqlalchemy import event
     item = controller()
@@ -231,7 +269,7 @@ def test_attached_readiness_does_not_query_or_write_database(owned):
     event.listen(owned.engine, 'before_cursor_execute', count)
     try:
         for _ in range(20):
-            assert adapter.attach()
+            assert adapter.ready()
     finally:
         event.remove(owned.engine, 'before_cursor_execute', count)
     assert not queries
@@ -248,10 +286,10 @@ def test_pause_rejects_changed_policy_and_account(owned):
     changed.config = changed.config.model_copy(update={'spread_policy': changed.config.spread_policy.model_copy(
         update={'volatility': changed.config.spread_policy.volatility.model_copy(update={'defense': None})})})
     with pytest.raises((SubmissionBlocked, ValueError)):
-        VolatilityCheckpoints(owned.owner, {changed.config.id: changed}).attach()
+        owned.loop.run_until_complete(VolatilityCheckpoints(owned.owner, {changed.config.id: changed}).attach())
     owned.market.account_uid = 'other-account'
     with pytest.raises(SubmissionBlocked):
-        VolatilityCheckpoints(owned.owner, {item.config.id: item}).attach()
+        owned.loop.run_until_complete(VolatilityCheckpoints(owned.owner, {item.config.id: item}).attach())
 
 
 def test_final_transport_rejects_quote_queued_before_spread_restriction(owned, monkeypatch):

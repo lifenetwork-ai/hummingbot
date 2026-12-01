@@ -126,6 +126,40 @@ async def test_pause_sends_position_preserving_cancellation_before_checkpoint(mo
 
 
 @pytest.mark.asyncio
+async def test_watchdog_allows_in_flight_pause_write_with_a_bounded_deadline(monkeypatch, clock):
+    from test.hummingbot.cli.test_controller_stall_confirmation import running_host
+
+    host, _ = running_host(monkeypatch)
+    controller = defended_controller(monkeypatch, clock)
+    host.hb.trading_core.strategy.controllers = {'defense': controller}
+    controller.update_interval = .25
+    controller._control_progress_at = clock.monotonic
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def checkpoint(paused):
+        assert paused
+        entered.set()
+        await release.wait()
+        return True
+
+    controller.bind_volatility_defense(paused=False, checkpoint=checkpoint)
+    controller._spread_policy.defense.state = 'paused'
+    saving = asyncio.create_task(controller.sync_volatility_checkpoint())
+    controller._control_loop_task = saving
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        clock.monotonic += 5.1
+        assert await host.confirmed_runtime_problem() is None
+        assert not controller._volatility_saved_pause
+        clock.monotonic = controller._control_wait_until + .1
+        assert await host.confirmed_runtime_problem() == 'controller_task_stalled'
+    finally:
+        release.set()
+        assert await saving
+    assert controller._volatility_saved_pause and controller._control_wait_until is None
+
+
+@pytest.mark.asyncio
 async def test_restored_pause_requires_fresh_recovery_before_pending_clear(monkeypatch, clock):
     controller = defended_controller(monkeypatch, clock)
     controller.bind_volatility_defense(paused=True, checkpoint=AsyncMock(return_value=False))

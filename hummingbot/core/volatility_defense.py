@@ -80,21 +80,35 @@ class VolatilityCheckpoints:
         self.binding = None
         self.attached = False
 
-    def attach(self):
+    def ready(self):
+        if self.attached:
+            try:
+                return account_identity(self.owner.connectors) == self.binding
+            except ValueError:
+                pass
+        return False
+
+    async def attach(self, row=None):
         try:
             binding = account_identity(self.owner.connectors)
         except ValueError as error:
             if str(error) == 'identity_unavailable':
                 return False
-            self.owner.require_recovery('volatility_binding_mismatch')
+            await self.owner._require_recovery_async('volatility_binding_mismatch')
             raise SubmissionBlocked('Volatility account binding mismatch') from error
         if self.attached:
             if binding != self.binding:
-                self.owner.require_recovery('volatility_binding_mismatch')
+                await self.owner._require_recovery_async('volatility_binding_mismatch')
                 raise SubmissionBlocked('Volatility account binding mismatch')
             return True
-        row = self.owner.check_owner()
+        if row is None:
+            row = await self.owner._read_owner_async()
+        # Identity can disappear or change while the physical read is pending.
+        if self.ready():
+            return True
         try:
+            if account_identity(self.owner.connectors) != binding:
+                raise ValueError('binding_mismatch')
             raw = (row['recovery_state'] or {}).get('volatility_defense')
             frame = VolatilityCheckpoint.model_validate(raw) if raw is not None else None
             if frame is not None and frame.binding.model_dump() != binding:
@@ -109,7 +123,9 @@ class VolatilityCheckpoints:
                     controller.bind_volatility_defense(paused=pause is not None,
                                                        checkpoint=lambda paused, policy=policy: self.checkpoint(policy, paused))
         except (ValueError, TypeError) as error:
-            self.owner.require_recovery('volatility_checkpoint_invalid')
+            if str(error) == 'identity_unavailable':
+                return False
+            await self.owner._require_recovery_async('volatility_checkpoint_invalid')
             raise SubmissionBlocked('Volatility checkpoint requires operator review') from error
         self.binding, self.attached = binding, True
         return True
