@@ -127,6 +127,58 @@ def test_prepare_waits_for_postgres_fence_off_the_event_loop(owned):
         event.remove(owned.engine, 'before_cursor_execute', observe)
 
 
+def test_halt_keeps_ownership_under_row_contention_and_commits_after_unlock(owned):
+    owner = owned.owner
+
+    async def exercise():
+        with owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            halting = asyncio.create_task(owner._require_recovery_async('volatility_checkpoint_invalid'))
+            # The ordinary blocking write would have hit PostgreSQL's 1 s lock timeout.
+            await asyncio.sleep(1.2)
+            assert not halting.done() and not owner.lost and not owner.allow_new_orders
+        await asyncio.wait_for(halting, 2)
+
+    owned.loop.run_until_complete(exercise())
+    saved = owned.store.read()['recovery_state']
+    assert saved['halt'] and saved['reason'] == 'volatility_checkpoint_invalid'
+    assert not owner.lost
+
+
+@pytest.mark.parametrize('contention', ['row', 'pool'])
+def test_pending_halt_blocks_prepare_and_cannot_be_cleared_by_clean_shutdown(owned, contention):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+
+    async def shutdown(**kwargs):
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = AsyncMock(side_effect=shutdown)
+
+    async def exercise():
+        with ExitStack() as blockers:
+            if contention == 'row':
+                blocker = blockers.enter_context(owned.engine.begin())
+                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            else:
+                pool = owned.engine.pool
+                for _ in range(pool.size() - pool.checkedout()):
+                    blockers.enter_context(owned.engine.connect())
+            await owner._require_recovery_async('volatility_checkpoint_invalid', retry=False)
+            assert owner.has_pending_halt and not owner.lost
+            with pytest.raises(ControlConflict, match='HALT checkpoint'):
+                await owner.prepare(1, 'test.yml')
+            assert owner.has_pending_halt and not owner.allow_new_orders
+        assert await owner.shutdown_core(core)
+        assert not owner.has_pending_halt
+
+    owned.loop.run_until_complete(exercise())
+    recovery = owned.store.read()['recovery_state']
+    assert recovery['halt'] and recovery['reason'] == 'volatility_checkpoint_invalid'
+    assert not recovery.get('shutdown_incomplete')
+
+
 class Throttler:
     def __init__(self, enter=None, release=None):
         self.enter = enter

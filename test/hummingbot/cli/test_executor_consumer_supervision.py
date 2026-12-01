@@ -57,7 +57,7 @@ async def test_stopped_action_consumer_enters_existing_recovery_teardown(monkeyp
     item.running, item.applied_version = True, 0
     row = dict(control_version=0, config_type='controller', config_file_path='test.yml', desired_state='running',
                recovery_state={}, mm_session=None)
-    item.owner = MagicMock()
+    item.owner = MagicMock(_require_recovery_async=AsyncMock())
     item.owner.try_acquire.return_value = True
     item.owner.check_owner.return_value = row
     item.owner.observe_state = AsyncMock(side_effect=item.owner.check_owner)
@@ -69,7 +69,7 @@ async def test_stopped_action_consumer_enters_existing_recovery_teardown(monkeyp
     monkeypatch.setattr('hummingbot.core.order_submission_guard.install_guard', lambda owner: None)
     try:
         await item.observe_once()
-        item.owner.require_recovery.assert_called_once()
+        item.owner._require_recovery_async.assert_awaited_once()
         item.stop_core.assert_awaited_once()
         assert not item.running and item.phase == 'halted'
         incident = item.availability.snapshot()['incidents'][0]

@@ -62,7 +62,8 @@ async def test_final_shutdown_snapshot_persists_drawdown_as_json_without_a_custo
 
 
 @pytest.mark.asyncio
-async def test_drawdown_stop_closes_admission_before_its_async_halt_write():
+@pytest.mark.parametrize('reason', ['drawdown_global_limit', None])
+async def test_risk_stop_closes_admission_before_its_async_halt_write(reason):
     item = host()
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -72,7 +73,7 @@ async def test_drawdown_stop_closes_admission_before_its_async_halt_write():
 
     item.owner = MagicMock(allow_new_orders=True, _require_recovery_async=AsyncMock(side_effect=write))
     item.hb.trading_core._is_running = False
-    item.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+    item.strategy_stop(mm_drawdown_reason=reason)
     assert not item.owner.allow_new_orders and not item.running and item.halt_requested
     item.owner.require_recovery.assert_not_called()
     stopped = asyncio.create_task(item.stop_core())
@@ -82,7 +83,24 @@ async def test_drawdown_stop_closes_admission_before_its_async_halt_write():
     finally:
         release.set()
         assert await asyncio.wait_for(stopped, 2)
-    item.owner._require_recovery_async.assert_awaited_once_with('drawdown_global_limit')
+    item.owner._require_recovery_async.assert_awaited_once_with(
+        reason or 'The strategy requested a risk stop; operator review is required.')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stored', [False, True])
+async def test_idle_runtime_cannot_finish_stop_before_pending_halt_is_stored(stored):
+    item = host()
+    item.hb.trading_core._is_running = False
+    item.owner = MagicMock(has_pending_halt=True)
+
+    async def flush(*, retry):
+        assert retry
+        item.owner.has_pending_halt = not stored
+
+    item.owner.flush_pending_halt = AsyncMock(side_effect=flush)
+    assert await item.stop_core() is stored
+    assert not item.owner.allow_new_orders
 
 
 def test_reporting_failure_preserves_control_snapshot_but_invalidates_old_observations(monkeypatch):
@@ -170,7 +188,7 @@ async def test_failed_controller_task_halts_instead_of_waiting_forever(monkeypat
     item.running, item.applied_version = True, 0
     row = dict(control_version=0, config_type="controller", config_file_path="test.yml", desired_state="running",
                recovery_state={}, mm_session=None)
-    item.owner = MagicMock()
+    item.owner = MagicMock(_require_recovery_async=AsyncMock())
     item.owner.try_acquire.return_value = True
     item.owner.check_owner.return_value = row
     item.owner.observe_state = AsyncMock(side_effect=item.owner.check_owner)
@@ -181,8 +199,8 @@ async def test_failed_controller_task_halts_instead_of_waiting_forever(monkeypat
     item.poll_funding = MagicMock()
     monkeypatch.setattr("hummingbot.core.order_submission_guard.install_guard", lambda owner: None)
     await item.observe_once()
-    item.owner.require_recovery.assert_called_once()
-    evidence = item.owner.require_recovery.call_args.kwargs
+    item.owner._require_recovery_async.assert_awaited_once()
+    evidence = item.owner._require_recovery_async.call_args.kwargs
     assert evidence['runtime_reason'] == 'controller_task_stopped'
     assert evidence['component'] == 'controller' and evidence['task'] == '_control_loop_task'
     item.stop_core.assert_awaited_once()
@@ -208,7 +226,7 @@ async def test_cancel_timeout_during_session_admission_halts_only_if_recorder_un
     item.prepare_next_random_profile = MagicMock()
     row = dict(control_version=1, config_type='mm-session', config_file_path='mm.yml', desired_state='running',
                recovery_state={}, mm_session={'id': 'session'})
-    item.owner = MagicMock(allow_new_orders=True)
+    item.owner = MagicMock(allow_new_orders=True, _require_recovery_async=AsyncMock())
     recovery = AutomaticOrderRecovery(item.owner)
     recovery.poll = MagicMock()
     item.owner.automatic_recovery = recovery
@@ -234,7 +252,7 @@ async def test_cancel_timeout_during_session_admission_halts_only_if_recorder_un
         item.stop_core.assert_not_awaited()
         assert item.running and item.phase == 'reconciling_orders'
     else:
-        item.owner.require_recovery.assert_called_once()
+        item.owner._require_recovery_async.assert_awaited_once()
         item.stop_core.assert_awaited_once()
         assert item.phase == 'halted'
 

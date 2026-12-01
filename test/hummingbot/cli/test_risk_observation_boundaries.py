@@ -67,14 +67,14 @@ async def test_running_invalid_checkpoint_uses_existing_halt_without_resetting_d
     item, row = observing(monkeypatch, {'spot_outflow': {'policy': {}}, 'kept': {'unchanged': True}})
     row['desired_state'] = 'running'
 
-    def halt(reason):
+    async def halt(reason, *, retry):
         row['recovery_state']['halt'] = True
         item.owner.allow_new_orders = False
 
-    item.owner.require_recovery.side_effect = halt
+    item.owner._require_recovery_async = AsyncMock(side_effect=halt)
     await item.observe_once()
     assert item.phase == 'halted' and not item.owner.allow_new_orders
-    item.owner.require_recovery.assert_called_once_with('spot_outflow_checkpoint_invalid')
+    item.owner._require_recovery_async.assert_awaited_once_with('spot_outflow_checkpoint_invalid', retry=False)
     assert row['recovery_state']['spot_outflow'] == {'policy': {}}
     assert row['recovery_state']['kept'] == {'unchanged': True}
 

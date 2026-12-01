@@ -21,7 +21,7 @@ def running_host(monkeypatch):
     item.running, item.phase, item.applied_version = True, "running", 0
     row = dict(control_version=0, config_type="controller", config_file_path="test.yml",
                desired_state="running", recovery_state={}, mm_session=None)
-    item.owner = MagicMock()
+    item.owner = MagicMock(_require_recovery_async=AsyncMock())
     item.owner.try_acquire.return_value = True
     item.owner.check_owner.return_value = row
     item.owner.observe_state = AsyncMock(side_effect=item.owner.check_owner)
@@ -79,7 +79,7 @@ async def test_genuinely_stalled_controller_still_latches_halt(monkeypatch):
     controller._control_loop_task = task
     try:
         await item.observe_once()
-        item.owner.require_recovery.assert_called_once()
+        item.owner._require_recovery_async.assert_awaited_once()
         item.stop_core.assert_awaited_once()
         assert not item.running and item.phase == "halted"
         assert item.error == "controller_task_stalled"
@@ -97,7 +97,7 @@ async def test_controller_failure_during_confirmation_cannot_reopen_send_gate(mo
     try:
         asyncio.get_running_loop().call_soon(setattr, controller, "_control_error", "RuntimeError")
         await item.observe_once()
-        item.owner.require_recovery.assert_called_once()
+        item.owner._require_recovery_async.assert_awaited_once()
         item.stop_core.assert_awaited_once()
         assert item.error == "controller_task_failed"
         assert not item.runtime_healthy()

@@ -33,6 +33,7 @@ async def setup_host():
     host.mm_session = session
     host.applied_version = 1
     host.owner = MagicMock(generation=1, owner_uuid="owner")
+    host.owner.listing_bootstrap = None
     host.owner.observe_state = AsyncMock(side_effect=host.owner.check_owner)
     host.owner.observe_halt = AsyncMock(return_value=False)
     host.store = MagicMock()

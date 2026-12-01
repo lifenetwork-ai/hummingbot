@@ -79,6 +79,7 @@ class VolatilityCheckpoints:
         self.owner, self.controllers = owner, WeakValueDictionary(controllers)
         self.binding = None
         self.attached = False
+        self._pending_pauses = {}
 
     def ready(self):
         if self.attached:
@@ -94,11 +95,11 @@ class VolatilityCheckpoints:
         except ValueError as error:
             if str(error) == 'identity_unavailable':
                 return False
-            await self.owner._require_recovery_async('volatility_binding_mismatch')
+            await self.owner._require_recovery_async('volatility_binding_mismatch', retry=False)
             raise SubmissionBlocked('Volatility account binding mismatch') from error
         if self.attached:
             if binding != self.binding:
-                await self.owner._require_recovery_async('volatility_binding_mismatch')
+                await self.owner._require_recovery_async('volatility_binding_mismatch', retry=False)
                 raise SubmissionBlocked('Volatility account binding mismatch')
             return True
         if row is None:
@@ -125,12 +126,59 @@ class VolatilityCheckpoints:
         except (ValueError, TypeError) as error:
             if str(error) == 'identity_unavailable':
                 return False
-            await self.owner._require_recovery_async('volatility_checkpoint_invalid')
+            await self.owner._require_recovery_async('volatility_checkpoint_invalid', retry=False)
             raise SubmissionBlocked('Volatility checkpoint requires operator review') from error
         self.binding, self.attached = binding, True
         return True
 
+    @staticmethod
+    def _update_checkpoint(state, now, binding, changes):
+        raw = state.get('volatility_defense')
+        frame = VolatilityCheckpoint.model_validate(raw) if raw is not None else VolatilityCheckpoint(binding=binding, pauses={})
+        if frame.binding.model_dump() != binding:
+            raise SubmissionBlocked('Volatility checkpoint authority changed')
+        pauses = dict(frame.pauses)
+        for policy, paused in changes:
+            previous = pauses.get(policy.key)
+            if previous is not None and previous.policy != policy:
+                raise SubmissionBlocked('Volatility pause policy changed')
+            if paused:
+                pauses[policy.key] = previous or VolatilityPause(policy=policy, paused_at=float(now))
+            else:
+                pauses.pop(policy.key, None)
+        state['volatility_defense'] = VolatilityCheckpoint(binding=binding, pauses=pauses).model_dump(mode='json')
+
+    def pending_pauses(self):
+        return tuple(self._pending_pauses.values())
+
+    def persist_pending_pauses(self, state, now, pending):
+        if pending:
+            self._update_checkpoint(state, now, self.binding, ((policy, True) for policy in pending))
+
+    def pauses_committed(self, pending):
+        for policy in pending:
+            if self._pending_pauses.get(policy.key) == policy:
+                self._pending_pauses.pop(policy.key)
+
+    async def flush_pending_pauses(self):
+        pending = self.pending_pauses()
+        if not pending:
+            return True
+
+        def save(connection, row, state):
+            self.persist_pending_pauses(state, row['database_now'], pending)
+            return True, True
+
+        if not await self.owner._retry_recovery_write(save):
+            return False
+        self.pauses_committed(pending)
+        return True
+
     async def checkpoint(self, policy, paused):
+        if paused and self.attached:
+            # Preserve the observation for the last verified account even if
+            # account data disappears while Stop is draining this controller.
+            self._pending_pauses[policy.key] = policy
         if account_identity(self.owner.connectors) != self.binding:
             raise SubmissionBlocked('Volatility account binding changed')
         version, binding = self.owner.version, self.binding
@@ -138,21 +186,8 @@ class VolatilityCheckpoints:
         def change(connection, row, state):
             if not paused and (row['control_version'] != version or state.get('halt')):
                 return False, False
-            raw = state.get('volatility_defense')
-            frame = VolatilityCheckpoint.model_validate(raw) if raw is not None else VolatilityCheckpoint(binding=binding, pauses={})
-            if frame.binding.model_dump() != binding:
-                raise SubmissionBlocked('Volatility checkpoint authority changed')
-            pauses = dict(frame.pauses)
-            previous = pauses.get(policy.key)
-            if previous is not None and previous.policy != policy:
-                raise SubmissionBlocked('Volatility pause policy changed')
-            if paused:
-                pauses[policy.key] = previous or VolatilityPause(policy=policy, paused_at=float(row['database_now']))
-            else:
-                pauses.pop(policy.key, None)
-            state['volatility_defense'] = VolatilityCheckpoint(binding=binding, pauses=pauses).model_dump(mode='json')
+            self._update_checkpoint(state, row['database_now'], binding, ((policy, paused),))
             return True, True
-        # A superseding Stop/Switch cannot discard a newly observed breach.
         if paused:
             from hummingbot.connector.markets_recorder import MarketsRecorder
 
@@ -160,6 +195,7 @@ class VolatilityCheckpoints:
             saved, cancelled = await MarketsRecorder._drain_order_job(job)
             if saved is None:
                 raise SubmissionBlocked('Volatility pause could not acquire storage before its deadline.')
+            self.pauses_committed((policy,))
             if cancelled is not None:
                 raise cancelled
             return saved

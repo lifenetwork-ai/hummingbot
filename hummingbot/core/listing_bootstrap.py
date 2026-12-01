@@ -73,7 +73,8 @@ class ListingBootstrapGuard:
     @staticmethod
     def _validate_frame(state, policies, read_binding):
         frame = deepcopy(state.get("listing_bootstrap"))
-        if (not frame or frame.get("policies") != policies or set(frame.get("episodes", {})) != set(policies)
+        if (not isinstance(frame, dict) or frame.get("policies") != policies
+                or not isinstance(frame.get('episodes'), dict) or set(frame['episodes']) != set(policies)
                 or read_binding is None or frame.get("binding") != read_binding()):
             raise SubmissionBlocked("bootstrap_binding_mismatch")
         for key, value in frame["episodes"].items():
@@ -88,62 +89,80 @@ class ListingBootstrapGuard:
             if key in self.policies:
                 controller.restore_bootstrap_episode(self.frame["episodes"][key] if self.frame else None)
 
-    def bind_if_ready(self):
+    async def _write_checkpoint(self, change):
+        version = self.owner.version
+
+        def fenced(connection, row, state):
+            if row['control_version'] != version or row['desired_state'] != 'running' or state.get('halt'):
+                return False, None
+            return change(row, state)
+
+        try:
+            frame, cancelled = await self.owner._drain_recovery_write(fenced, nowait=True)
+        except (ValueError, SubmissionBlocked):
+            if self.owner.lost:
+                raise  # OwnershipLost already closed the gate.
+            await self.owner._require_recovery_async('bootstrap_binding_mismatch', retry=False)
+            raise SubmissionBlocked('bootstrap_binding_mismatch') from None
+        if cancelled is not None:
+            raise cancelled
+        if frame is None:
+            return False
+        self.frame = frame
+        self.attach()
+        return True
+
+    async def bind_if_ready(self):
         if self.frame is not None:
-            self.attach()
             return True
         outflow = self.owner.spot_outflow
         if outflow is None or outflow.binding is None:
             return False
-        row = self.owner.check_owner()
-        state = row["recovery_state"] or {}
-        if state.get("listing_bootstrap") is None:
-            frame = dict(binding=dict(outflow.binding), policies=self.policies,
-                         episodes={key: BootstrapEpisode().model_dump(mode="json") for key in self.policies})
 
-            def bind(current):
-                if current.get("halt") or current.get("listing_bootstrap") not in (None, frame):
-                    raise SubmissionBlocked("bootstrap binding changed during admission")
-                current["listing_bootstrap"] = deepcopy(frame)
-            if not self.owner._mutate_recovery(bind, expected_version=self.owner.version):
-                return False
-            state = {"listing_bootstrap": frame}
         try:
-            self.frame = self._validated(state)
+            binding = outflow.identity()
+            if outflow.binding != binding:
+                raise SubmissionBlocked("bootstrap_binding_mismatch")
         except (ValueError, SubmissionBlocked):
-            self.owner.require_recovery("bootstrap_binding_mismatch")
+            await self.owner._require_recovery_async("bootstrap_binding_mismatch", retry=False)
             raise SubmissionBlocked("bootstrap_binding_mismatch") from None
-        self.attach()
-        return True
 
-    def sync_qualification(self):
-        if not self.bind_if_ready():
+        def bind(row, state):
+            missing = state.get('listing_bootstrap') is None
+            if missing:
+                state['listing_bootstrap'] = dict(binding=binding, policies=self.policies, episodes={
+                    key: BootstrapEpisode().model_dump(mode='json') for key in self.policies})
+            frame = self._validate_frame(state, self.policies, lambda: binding)
+            return missing, frame
+
+        return await self._write_checkpoint(bind)
+
+    async def sync_qualification(self):
+        if not await self.bind_if_ready():
             return False
         pending = []
         for key, controller in self.controllers.items():
-            if key in self.policies:
+            if key in self.policies and not self.frame['episodes'][key]['market_qualified']:
                 controller.update_reference()
                 if controller.processed_data.get("quote_guard", {}).get("qualification_pending"):
                     pending.append(key)
         if pending:
-            row = self.owner.check_owner()
+            binding = self.owner.spot_outflow.identity()
 
-            def qualify(state):
-                if state.get("halt"):
-                    raise SubmissionBlocked("Recovery HALT blocks qualification")
-                frame = self._validated(state)
+            def qualify(row, state):
+                frame = self._validate_frame(state, self.policies, lambda: binding)
+                changed = False
                 for key in pending:
                     if not frame["episodes"][key]["market_qualified"]:
                         frame["episodes"][key].update(market_qualified=True, qualified_at=float(row["database_now"]))
+                        changed = True
                 state["listing_bootstrap"] = frame
-            if not self.owner._mutate_recovery(qualify, expected_version=self.owner.version):
-                return False
-            self.refresh()
+                return changed, frame
+
+            return await self._write_checkpoint(qualify)
         return True
 
-    def refresh(self, recovery=None):
-        if recovery is None:
-            recovery = self.owner.check_owner()["recovery_state"] or {}
+    def refresh(self, recovery):
         self.frame = self._validated(recovery)
         self.attach()
 

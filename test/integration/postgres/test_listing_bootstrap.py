@@ -2,6 +2,7 @@
 import asyncio
 import json
 import random
+import threading
 import time
 from decimal import Decimal
 from test.hummingbot.client.config.test_bootstrap_profiles import catalogue as bootstrap_catalogue
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from controllers.market_making.life_mm import LifeMMConfig
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
@@ -60,7 +61,7 @@ def setup(context, *, duration_mode='timed', selection='fixed'):
     context.market.quantize_order_price.side_effect = lambda pair, price: price
     guard = ListingBootstrapGuard(context.owner, catalogue.bootstrap_policies(), {config.id: controller})
     context.owner.listing_bootstrap = guard
-    assert guard.bind_if_ready()
+    assert asyncio.run(guard.bind_if_ready())
     controller.update_reference()
     assert controller.processed_data['quote_guard']['can_admit']
     context.owner.mm_ready_check = lambda: controller.processed_data.get('ready')
@@ -73,7 +74,7 @@ def admit(context, session, controller, guard, risk_change=None):
         session_id=session.id, generation=session.generation,
         change=lambda current, now: current.ready(now=now, anchors={controller.config.id: controller.reference_state()}),
         risk_change=risk_change or guard.prepare_start_admission())
-    guard.refresh()
+    guard.refresh(context.store.read()['recovery_state'])
     controller.update_reference()
     return result
 
@@ -128,7 +129,7 @@ def test_atomic_start_rollback_and_restart_cannot_renew_original_episode(owned):
     assert episode['expires_at'] <= session.step_expires_at
     assert episode['expires_at'] - episode['started_at'] == 30
     replacement = ListingBootstrapGuard(owned.owner, guard.policies, guard.controllers)
-    assert replacement.bind_if_ready()
+    assert asyncio.run(replacement.bind_if_ready())
     # A new startup admission never starts an already armed instrument again.
     start_admission = replacement.prepare_start_admission()
     owned.owner._mutate_recovery(lambda state: start_admission(state, session, time.time() + 20))
@@ -166,7 +167,7 @@ def test_qualification_requires_commit_and_cannot_reenable_bootstrap(owned):
         controller.update_reference(sample_guard=True)
         assert controller.processed_data['quote_guard']['qualification_pending']
         assert not controller.processed_data['ready']
-        assert guard.sync_qualification()
+        assert asyncio.run(guard.sync_qualification())
         controller.update_reference()
         assert controller.processed_data['ready']
         assert guard.frame['episodes'][controller.config.id]['market_qualified']
@@ -175,6 +176,50 @@ def test_qualification_requires_commit_and_cannot_reenable_bootstrap(owned):
         assert not controller.processed_data['ready']
         assert controller.processed_data['reason'] == 'market_liquidity_unqualified'
         assert controller.processed_data['quote_guard']['bootstrap']['state'] == 'waiting'
+
+
+def test_qualification_defers_a_contended_write_and_retries_off_loop(owned):
+    _, session, controller, guard, _ = setup(owned)
+    admit(owned, session, controller, guard)
+    key = controller.config.id
+    controller.processed_data['quote_guard']['qualification_pending'] = True
+    loop_thread = threading.get_ident()
+    writer_threads = []
+
+    def record(connection, cursor, statement, parameters, context, many):
+        if context.execution_options.get('ownership_row_writer') == 'owner_recovery':
+            writer_threads.append(threading.get_ident())
+
+    async def exercise():
+        with patch.object(controller, 'update_reference'), owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            assert not await guard.sync_qualification()
+            assert not guard.frame['episodes'][key]['market_qualified']
+        with patch.object(controller, 'update_reference'):
+            assert await guard.sync_qualification()
+        assert guard.frame['episodes'][key]['market_qualified']
+        with patch.object(controller, 'update_reference') as refresh:
+            assert await guard.sync_qualification()
+            refresh.assert_not_called()
+
+    event.listen(owned.engine, 'before_cursor_execute', record)
+    try:
+        asyncio.run(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', record)
+    assert writer_threads and loop_thread not in writer_threads
+
+
+def test_corrupt_bootstrap_checkpoint_requires_recovery_during_qualification(owned):
+    _, session, controller, guard, _ = setup(owned)
+    admit(owned, session, controller, guard)
+    owned.owner._mutate_recovery(lambda state: state.update(listing_bootstrap=['invalid']))
+    controller.processed_data['quote_guard']['qualification_pending'] = True
+    with patch.object(controller, 'update_reference'), pytest.raises(SubmissionBlocked, match='bootstrap_binding_mismatch'):
+        asyncio.run(guard.sync_qualification())
+    recovery = owned.store.read()['recovery_state']
+    assert recovery['halt'] and recovery['listing_bootstrap'] == ['invalid']
+    assert not owned.owner.allow_new_orders and not owned.owner.lost
 
 
 def test_immutable_policy_and_control_version_halt_priority(owned):
@@ -222,7 +267,7 @@ def test_bootstrap_initialization_account_mismatch_retains_halt(owned):
     owned.market.account_uid = 'account-B'
     replacement = ListingBootstrapGuard(owned.owner, guard.policies, guard.controllers)
     with pytest.raises(SubmissionBlocked, match='binding'):
-        replacement.bind_if_ready()
+        asyncio.run(replacement.bind_if_ready())
     assert owned.store.read()['recovery_state']['halt']
 
 
@@ -252,7 +297,7 @@ def test_random_rotation_and_inactive_market_cannot_rearm_episode(owned):
     owned.owner._mutate_recovery(lambda state: start_admission(state, random_session, session.started_at + 61))
     assert owned.store.read()['recovery_state']['listing_bootstrap'] == before
     inactive = ListingBootstrapGuard(owned.owner, guard.policies, {})
-    assert inactive.bind_if_ready() and not inactive.needs_start()
+    assert asyncio.run(inactive.bind_if_ready()) and not inactive.needs_start()
     assert inactive.frame == before
 
 

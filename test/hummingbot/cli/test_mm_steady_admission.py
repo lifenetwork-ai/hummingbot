@@ -108,7 +108,7 @@ async def test_preparing_keeps_both_checks_and_cannot_admit_after_data_changes_d
 @pytest.mark.asyncio
 async def test_bootstrap_path_keeps_qualification_and_both_readiness_checks(qualified):
     item, _, _ = await ready_host()
-    item.owner.listing_bootstrap = SimpleNamespace(sync_qualification=MagicMock(return_value=qualified),
+    item.owner.listing_bootstrap = SimpleNamespace(sync_qualification=AsyncMock(return_value=qualified),
                                                    needs_start=lambda: False)
     item.mm_runtime_ready = MagicMock(wraps=item.mm_runtime_ready)
     assert await item.admit_mm_session() is qualified

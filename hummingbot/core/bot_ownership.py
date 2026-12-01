@@ -140,6 +140,8 @@ class BotOwnership:
         self.backend_pid = None
         self._owner_last_read_at = 0.
         self._owner_read_task = None
+        self._pending_halts = ()
+        self._halt_write_lock = asyncio.Lock()
         self.lost = False
         self._ownership_failure = None
         self.allow_new_orders = False
@@ -278,6 +280,9 @@ class BotOwnership:
     async def prepare(self, version, config_file_path):
         self.allow_new_orders = False
         self.reconciling = False
+        if self.has_pending_halt:
+            await self.flush_pending_halt()
+            raise ControlConflict('Trading start is waiting for the HALT checkpoint.')
 
         def begin(connection, row, state):
             if row['control_version'] != version:
@@ -586,6 +591,8 @@ class BotOwnership:
         # A signal can arrive while the synchronous database check is in flight.
         if new_risk:
             self._check_shutdown()
+            if self.has_pending_halt:
+                raise SubmissionBlocked('A HALT checkpoint is waiting for storage.')
         if new_risk and ((not self.allow_new_orders and not allow_setup) or row["desired_state"] != "running"
                          or row["control_version"] != self.version or row["config_file_path"] != self.config_file_path
                          or (row["recovery_state"] or {}).get("halt")
@@ -710,20 +717,49 @@ class BotOwnership:
             await asyncio.sleep(.05)
         return None
 
-    async def _require_recovery_async(self, reason):
+    @property
+    def has_pending_halt(self):
+        return bool(self._pending_halts)
+
+    @staticmethod
+    def _record_pending_halts(state, pending):
         from hummingbot.core.halt_diagnostics import record_halt
 
+        for reason, details in pending:
+            record_halt(state, reason, **details)
+
+    async def _require_recovery_async(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None,
+                                      retry=True):
         self.allow_new_orders = False
+        request = (reason, dict(runtime_reason_code=runtime_reason, component=component, task=task, task_state=task_state))
+        if not self._pending_halts:
+            self._pending_halts = (request,)
+        elif self._pending_halts[-1] != request:
+            self._pending_halts = (self._pending_halts[0], request)
+        await self.flush_pending_halt(retry=retry)
 
-        def halt(connection, row, state):
-            record_halt(state, reason)
-            return True, None
+    async def flush_pending_halt(self, *, retry=False):
+        if not retry and self._halt_write_lock.locked():
+            return
+        async with self._halt_write_lock:
+            pending = self._pending_halts
+            if not pending:
+                return
 
-        try:
-            _, cancelled = await self._drain_recovery_write(halt)
-        except Exception as error:
-            self._owner_error(error)
-        else:
+            def halt(connection, row, state):
+                self._record_pending_halts(state, pending)
+                return True, True
+
+            try:
+                if retry:
+                    saved, cancelled = await self._retry_recovery_write(halt), None
+                else:
+                    saved, cancelled = await self._drain_recovery_write(halt, nowait=True)
+            except Exception as error:
+                self._owner_error(error)
+                return
+            if saved and self._pending_halts is pending:
+                self._pending_halts = ()
             if cancelled is not None:
                 raise cancelled
 
@@ -2102,7 +2138,7 @@ class BotOwnership:
                     from hummingbot.core.listing_bootstrap import ListingBootstrapGuard
                     self.listing_bootstrap = ListingBootstrapGuard(
                         self, {key: value.model_dump() for key, value in policies.items()}, core.strategy.controllers)
-                    self.listing_bootstrap.bind_if_ready()
+                    await self.listing_bootstrap.bind_if_ready()
                 elif final_state.get("listing_bootstrap"):
                     self.require_recovery("bootstrap_policy_unavailable")
                     raise SubmissionBlocked("Armed listing_bootstrap requires its original policy")
@@ -2142,7 +2178,7 @@ class BotOwnership:
         if automatic_bootstrap:
             self.automatic_recovery.bootstrap_orders.clear()
             self.automatic_recovery.resume_scope = None
-        self.allow_new_orders = True
+        self.allow_new_orders = not self.has_pending_halt
 
     async def _publish_startup_checkpoint(self, core, version, config_path, managed, automatic_bootstrap):
         status = dict(self.automatic_recovery.status)
@@ -2563,6 +2599,8 @@ class BotOwnership:
         recovery_status = dict(self.automatic_recovery.status)
         previous_scope = self.automatic_recovery.resume_scope
         recovery_active = self.automatic_recovery.active
+        volatility = self.volatility_checkpoints
+        pending_pauses = volatility.pending_pauses() if volatility is not None else ()
 
         def finish(connection, row, state, *, may_continue):
             # Stop can advance the control version during cleanup. The owner
@@ -2571,6 +2609,9 @@ class BotOwnership:
             if (state.get('shutdown_incomplete') is not True or state.get('pending_mutations')
                     or connection.scalar(select(unresolved))):
                 return False, False
+            if pending_pauses:
+                volatility.persist_pending_pauses(state, row['database_now'], pending_pauses)
+            self._record_pending_halts(state, pending_halts)
             state.pop("shutdown_incomplete", None)
             state["runtime_active"] = False
             resumed = None
@@ -2599,8 +2640,14 @@ class BotOwnership:
             reuse = clear_halt and row['desired_state'] == 'running'
             return True, (resumed, reuse)
 
-        result, cancelled = await self._write_shutdown_recovery(finish, deadline, stage='final')
+        async with self._halt_write_lock:
+            pending_halts = self._pending_halts
+            result, cancelled = await self._write_shutdown_recovery(finish, deadline, stage='final')
+            if result and self._pending_halts is pending_halts:
+                self._pending_halts = ()
         if result:
+            if pending_pauses:
+                volatility.pauses_committed(pending_pauses)
             self._drain_mm_drawdown_checkpoint = None
             resumed, reuse = result
             if resumed is not None:

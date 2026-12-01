@@ -4,7 +4,9 @@ import threading
 from contextlib import ExitStack
 from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration, make_controller
 from test.hummingbot.strategy_v2.controllers.test_volatility_defense import defense_policy
-from test.integration.postgres.test_ownership import owned as _owned
+from test.integration.postgres.test_ownership import owned as _owned, reconciliation_core
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import event, text
@@ -105,6 +107,92 @@ def test_halt_allows_recording_breach_but_never_automatic_clearing(owned):
     assert not owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     state = owned.store.read()['recovery_state']
     assert state['halt'] and state['volatility_defense']['pauses']
+
+
+@pytest.mark.parametrize('idle_runtime', [False, True])
+def test_shutdown_preserves_pause_if_account_identity_is_temporarily_unavailable(owned, idle_runtime):
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+
+    item = controller()
+    owned.owner.volatility_checkpoints = checkpoints(owned, item)
+    item._spread_policy.defense.state = 'paused'
+    owned.market.account_uid = None
+    core = reconciliation_core(owned)
+
+    async def shutdown(**kwargs):
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = AsyncMock(side_effect=shutdown)
+    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}), asyncio.Event(), MagicMock())
+    host.owner = owned.owner
+    host.hb = SimpleNamespace(trading_core=core)
+    if idle_runtime:
+        core.strategy = None
+        core.connector_manager.connectors = {}
+        core._is_running = False
+
+    async def exercise():
+        with pytest.raises(ValueError, match='identity_unavailable'):
+            await item.sync_volatility_checkpoint()
+        assert await host.stop_core()
+
+    owned.loop.run_until_complete(exercise())
+    saved = owned.store.read()['recovery_state']['volatility_defense']
+    assert saved['binding']['account_id'] == 'account-A' and saved['pauses']
+
+
+@pytest.mark.parametrize('desired', ['stopped', 'running'])
+def test_shutdown_persists_pause_even_if_the_controller_write_exhausts_its_retry_window(owned, monkeypatch, desired):
+    from hummingbot.core.order_submission_guard import SubmissionBlocked
+    from hummingbot.core.volatility_defense import VolatilityCheckpoints
+
+    item = controller()
+    owned.owner.volatility_checkpoints = checkpoints(owned, item)
+    item._spread_policy.defense.state = 'paused'
+    owned.store.control(expected_version=1, desired_state=desired, config_file_path='test.yml', config_type='v1-strategy')
+    core = reconciliation_core(owned)
+    entered, miss, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    retry = owned.owner._retry_recovery_write
+
+    async def expire_pause(change):
+        result, _ = await owned.owner._drain_recovery_write(change, nowait=True)
+        assert result is None
+        miss.set()
+        await cancelled.wait()
+        return None
+
+    async def shutdown(**kwargs):
+        entered.set()
+        await miss.wait()
+        saving.cancel()
+        cancelled.set()
+        with pytest.raises(SubmissionBlocked, match='pause could not acquire storage'):
+            await saving
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = AsyncMock(side_effect=shutdown)
+
+    async def exercise():
+        nonlocal saving
+        stopping = asyncio.create_task(owned.owner.shutdown_core(core))
+        await asyncio.wait_for(entered.wait(), 2)
+        with owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            monkeypatch.setattr(owned.owner, '_retry_recovery_write', expire_pause)
+            saving = asyncio.create_task(item.sync_volatility_checkpoint())
+            await asyncio.wait_for(cancelled.wait(), 2)
+        monkeypatch.setattr(owned.owner, '_retry_recovery_write', retry)
+        assert await asyncio.wait_for(stopping, 3)
+        replacement = controller()
+        assert await VolatilityCheckpoints(owned.owner, {replacement.config.id: replacement}).attach()
+        assert replacement._volatility_saved_pause
+
+    saving = None
+    owned.loop.run_until_complete(exercise())
+    assert not owned.store.read()['recovery_state'].get('halt')
 
 
 def test_failed_checkpoint_cannot_reopen_admission(owned, monkeypatch):

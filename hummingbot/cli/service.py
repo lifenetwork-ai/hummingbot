@@ -91,7 +91,7 @@ class ServiceHost:
         self.start_task = None
         self.running = False
         self.halt_requested = False
-        self._drawdown_halt_write = None
+        self._risk_halt_write = None
         self.mm_session = None
         self._mm_session_snapshot = None
         self._observer_wakeup = asyncio.Event()
@@ -382,6 +382,7 @@ class ServiceHost:
         # this gate. The observer's UI acknowledgement can lag a healthy first
         # clock tick, especially on standby handover; it is not send authority.
         return (not self.stop.is_set() and getattr(self.owner, "shutdown_requested", False) is not True
+                and getattr(self.owner, 'has_pending_halt', False) is not True
                 and self.runtime_problem() is None)
 
     def runtime_failure_context(self):
@@ -467,8 +468,14 @@ class ServiceHost:
                 self.mm_readiness_reason = blocker
                 return False
         bootstrap = getattr(self.owner, "listing_bootstrap", None)
-        if bootstrap is not None and not bootstrap.sync_qualification():
-            return False
+        if bootstrap is not None:
+            try:
+                if not await bootstrap.sync_qualification():
+                    return False
+            except OwnershipLost:
+                raise
+            except SubmissionBlocked:
+                return False
         if (self.mm_session.status == "preparing" or bootstrap is not None) and not self.mm_runtime_ready(
                 allow_bootstrap_start=True):
             return False
@@ -682,22 +689,21 @@ class ServiceHost:
         reason = kwargs.get("mm_drawdown_reason")
         if reason in {"drawdown_global_limit", "drawdown_controller_limit", "drawdown_checkpoint_unavailable"}:
             self.availability.fail("drawdown", reason, operator=True)
-            if self.owner is not None:
-                self.owner.allow_new_orders = False
-                if self._drawdown_halt_write is None:
-                    self._drawdown_halt_write = asyncio.create_task(self.owner._require_recovery_async(reason), context=Context())
-        elif self.owner is not None:
-            self.owner.require_recovery(reason or "The strategy requested a risk stop; operator review is required.")
+        if self.owner is not None:
+            self.owner.allow_new_orders = False
+            if self._risk_halt_write is None:
+                self._risk_halt_write = asyncio.create_task(self.owner._require_recovery_async(
+                    reason or "The strategy requested a risk stop; operator review is required."), context=Context())
         self.running = False
         self.halt_requested = True
         self._observer_wakeup.set()
 
-    async def _drain_drawdown_halt(self):
-        write = self._drawdown_halt_write
+    async def _drain_risk_halt(self):
+        write = self._risk_halt_write
         if write is not None:
             await asyncio.shield(write)
-            if self._drawdown_halt_write is write:
-                self._drawdown_halt_write = None
+            if self._risk_halt_write is write:
+                self._risk_halt_write = None
 
     async def start_strategy(self, row):
         from hummingbot.client.runner import load_and_start_strategy
@@ -717,7 +723,7 @@ class ServiceHost:
                 self.hb, headless=True, read_only_configuration=True,
                 **{options[row["config_type"]]: row["config_file_path"]})
         if not success:
-            self.owner.require_recovery("Strategy initialization/reconciliation failed; inspect sanitized logs.")
+            await self.owner._require_recovery_async("Strategy initialization/reconciliation failed; inspect sanitized logs.", retry=False)
         return success
 
     async def _reconcile_mm_startup(self, core):
@@ -748,7 +754,7 @@ class ServiceHost:
         self.random_repeat = None
         self.running = False
         self.owner.allow_new_orders = False
-        await self._drain_drawdown_halt()
+        await self._drain_risk_halt()
         if not keep_market_data and getattr(self, 'profile_switch', None) is not None:
             preparation, self.profile_switch = self.profile_switch, None
             await preparation.close()
@@ -768,6 +774,15 @@ class ServiceHost:
         self.start_task = None
         core = self.hb.trading_core
         if core.strategy is None and not core.connector_manager.connectors and not core._is_running:
+            if getattr(self.owner, 'has_pending_halt', False) is True:
+                await self.owner.flush_pending_halt(retry=True)
+                if self.owner.has_pending_halt:
+                    return False
+            from hummingbot.core.volatility_defense import VolatilityCheckpoints
+
+            volatility = getattr(self.owner, 'volatility_checkpoints', None)
+            if isinstance(volatility, VolatilityCheckpoints):
+                return await volatility.flush_pending_pauses()
             return True
         self.observer_wait_until = time.monotonic() + 9
         try:
@@ -779,7 +794,7 @@ class ServiceHost:
         finally:
             self.observer_wait_until = None
             self.observer_progress_at = time.monotonic()
-            await self._drain_drawdown_halt()
+            await self._drain_risk_halt()
 
     def prepare_profile_switch(self, target, *, automatic=False):
         from hummingbot.cli.profile_switch import ProfileSwitchPreparation
@@ -971,6 +986,8 @@ class ServiceHost:
             return
         install_guard(self.owner)
         self.owner.runtime_ready_check = self.runtime_healthy
+        if getattr(self.owner, 'has_pending_halt', False) is True:
+            await self.owner.flush_pending_halt()
         row = await self.owner.observe_state()
         if self.profile_switch is not None or (row['recovery_state'] or {}).get('mm_profile_switch'):
             row = await self.observe_profile_switch(row)
@@ -1007,8 +1024,8 @@ class ServiceHost:
             # to start. Reuse HALT/reconciliation, preserving the raw checkpoint.
             self.owner.allow_new_orders = False
             if not (row["recovery_state"] or {}).get("halt"):
-                self.owner.require_recovery(invalid_checkpoint)
-            row = self.owner.check_owner()
+                await self.owner._require_recovery_async(invalid_checkpoint, retry=False)
+            row = await self.owner.observe_state()
         if row["config_type"] == "mm-session" and row.get("mm_session"):
             from random import SystemRandom
 
@@ -1183,8 +1200,8 @@ class ServiceHost:
             problem = await self.confirmed_runtime_problem()
             if problem is not None:
                 self.availability.fail("runtime", problem, operator=True)
-                self.owner.require_recovery("A required runtime task failed; inspect service availability status.",
-                                            runtime_reason=problem, **self.runtime_failure_context())
+                await self.owner._require_recovery_async("A required runtime task failed; inspect service availability status.",
+                                                         runtime_reason=problem, retry=False, **self.runtime_failure_context())
                 self.running, self.phase, self.error = False, "halted", problem
                 if not await self.stop_core():
                     raise RuntimeError("Failed runtime-task cleanup did not complete.")
@@ -1223,7 +1240,7 @@ class ServiceHost:
                 self.log.warning("Trading health failed recorder_healthy=%s strategy_running=%s admission_open=%s reconciling=%s",
                                  recorder_healthy, core._strategy_running, self.owner.allow_new_orders, automatic_active,
                                  extra={"event": "trading_health_failed"})
-                self.owner.require_recovery("Trading/recorder health requires reconciliation.")
+                await self.owner._require_recovery_async("Trading/recorder health requires reconciliation.", retry=False)
                 self.phase, self.error = "halted", "TradingHealthFailed"
                 if not await self.stop_core():
                     raise RuntimeError("Degraded runtime cleanup did not complete.")
