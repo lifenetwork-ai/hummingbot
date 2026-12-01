@@ -1971,7 +1971,7 @@ class BotOwnership:
                     else:
                         await connector.cancel_all(5)
                     while any(not order.is_done for order in restored):
-                        self.check_owner()
+                        await self._read_owner_async(identity_only=True)
                         await self._refresh_orders(connector, [order for order in restored if not order.is_done])
                         await asyncio.sleep(0.1)
                 if hasattr(connector, "_update_positions"):

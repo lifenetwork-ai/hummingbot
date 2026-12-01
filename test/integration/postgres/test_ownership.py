@@ -604,6 +604,66 @@ def test_reconciliation_reads_back_cancellation_before_enabling_strategy(owned):
     assert owned.owner.allow_new_orders
 
 
+def test_cold_reconciliation_waits_for_owner_read_while_cancellations_settle(owned, monkeypatch):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    order = intent(owned)
+    order.current_state = OrderState.OPEN
+    with owned.manager.get_new_session() as session, session.begin():
+        session.get(Order, order.client_order_id).creation_pending = False
+    owner.automatic_recovery.status['phase'] = 'bootstrapping_recovery'
+    monkeypatch.setattr(owner.automatic_recovery, 'restore', AsyncMock())
+    monkeypatch.setattr(owner.automatic_recovery, 'project', AsyncMock())
+    monkeypatch.setattr(owner, '_open_orders', AsyncMock(return_value=[{'clOrdId': order.client_order_id}]))
+    entered, release = asyncio.Event(), threading.Event()
+    execute_read = owner._execute_owner_read
+
+    def hold_read(*args):
+        owned.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return execute_read(*args)
+
+    async def refresh(connector, orders, **kwargs):
+        assert not owner.allow_new_orders
+        if connector.cancel_all.await_count:
+            assert release.is_set()
+            order.current_state = OrderState.CANCELED
+
+    monkeypatch.setattr(owner, '_refresh_orders', AsyncMock(side_effect=refresh))
+
+    async def exercise():
+        owner_read = None
+        with ExitStack() as checkouts:
+            def unblock():
+                checkouts.close()
+                release.set()
+
+            async def cancel_all(timeout):
+                nonlocal owner_read
+                pool = owned.engine.pool
+                for _ in range(pool.size() - pool.checkedout()):
+                    checkouts.enter_context(owned.engine.connect())
+                monkeypatch.setattr(owner, '_execute_owner_read', hold_read)
+                owner_read = asyncio.create_task(owner._read_owner_async(identity_only=True))
+                await asyncio.wait_for(entered.wait(), 2)
+                # Keep the pool exhausted until reconciliation yields to join
+                # the in-flight read after the cancel acknowledgement.
+                owned.loop.call_soon(unblock)
+
+            monkeypatch.setattr(owned.market, 'cancel_all', AsyncMock(side_effect=cancel_all))
+            try:
+                await asyncio.wait_for(owner.reconcile(core), 8)
+            finally:
+                unblock()
+                if owner_read is not None:
+                    await asyncio.gather(owner_read, return_exceptions=True)
+
+    owned.loop.run_until_complete(exercise())
+    assert order.is_done and owner.allow_new_orders and not owner.lost
+    state = owned.store.read()['recovery_state']
+    assert not state.get('halt') and state['automatic_recovery']['phase'] == 'idle'
+
+
 def test_checkpoint_restore_preserves_loss_limits_and_halt(owned):
     core = reconciliation_core(owned)
     owned.owner._mutate_recovery(lambda state: state.update(halt=True, strategy_checkpoints={"test.yml": {
