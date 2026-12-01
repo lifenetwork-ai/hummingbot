@@ -53,7 +53,7 @@ engine=create_postgres_engine(RuntimeSettings.from_environment({'DATABASE_URL':o
 bootstrap_postgres(engine,auto_migrate=True)
 store=BotStateStore(engine,'hummingbot');store.ensure()
 store.control(expected_version=0,desired_state='running',config_file_path='test.yml',config_type='v1-strategy')
-owner=BotOwnership(engine,'hummingbot');assert owner.try_acquire();owner.prepare(1,'test.yml')
+owner=BotOwnership(engine,'hummingbot');assert owner.try_acquire();asyncio.run(owner.prepare(1,'test.yml'))
 owner.allow_new_orders=True;owner.reconciling=False
 os.environ['DATABASE_URL']=os.environ['HBOT_TEST_POSTGRES_URL'];os.environ['K_SERVICE']='offline-test'
 loop=asyncio.new_event_loop();asyncio.set_event_loop(loop)

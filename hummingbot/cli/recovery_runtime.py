@@ -199,8 +199,8 @@ class RecoveryCoordinator:
                 return  # Same durable operation resumes on the next observer tick.
             if snapshot.get('terminal_orders') or uncertain or pending:
                 if uncertain:
-                    from hummingbot.core.recovery_uncertain import verify_uncertain_order
-                    changes = [await verify_uncertain_order(candidate, self.readers) for candidate in uncertain]
+                    from hummingbot.core.recovery_uncertain import verify_uncertain_orders
+                    changes = await verify_uncertain_orders(uncertain, self.readers)
                 else:
                     changes = await verify_terminal_orders(snapshot, self.readers)
                 proved_fills = await verify_pending_fills(snapshot, self.readers)

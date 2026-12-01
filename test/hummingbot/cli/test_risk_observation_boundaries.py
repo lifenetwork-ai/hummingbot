@@ -79,18 +79,20 @@ async def test_running_invalid_checkpoint_uses_existing_halt_without_resetting_d
     assert row['recovery_state']['kept'] == {'unchanged': True}
 
 
-def drawdown_host():
+async def drawdown_host():
     item = host()
     strategy = runner()
     strategy.control_max_drawdown()
+    await strategy.drain_mm_drawdown_checkpoint()
     item.hb.trading_core.strategy = strategy
     item.owner = SimpleNamespace(spot_outflow=None)
     return item, strategy
 
 
 @pytest.mark.parametrize('failure', ['read', 'model'])
-def test_drawdown_observation_fault_is_unavailable_and_recovers(failure):
-    item, strategy = drawdown_host()
+@pytest.mark.asyncio
+async def test_drawdown_observation_fault_is_unavailable_and_recovers(failure):
+    item, strategy = await drawdown_host()
     real = strategy.mm_drawdown_status
     strategy.mm_drawdown_status = MagicMock(side_effect=RuntimeError('private-valuation-data')) if failure == 'read' else lambda: {'invalid': 'private-valuation-data'}
     status = item.snapshot()
@@ -127,8 +129,9 @@ def test_outflow_observation_fault_does_not_change_the_actual_guard(failure):
 @pytest.mark.parametrize('component', ['drawdown', 'outflow'])
 @pytest.mark.parametrize('error', [OwnershipLost('private-owner'), OperationalError('private-sql', {}, RuntimeError('private-db')),
                                    asyncio.CancelledError()])
-def test_critical_and_cancellation_failures_still_escape_risk_projection(error, component):
-    item, strategy = drawdown_host()
+@pytest.mark.asyncio
+async def test_critical_and_cancellation_failures_still_escape_risk_projection(error, component):
+    item, strategy = await drawdown_host()
     if component == 'drawdown':
         strategy.mm_drawdown_status = MagicMock(side_effect=error)
     else:
@@ -176,7 +179,7 @@ async def test_invalid_drawdown_checkpoint_does_not_log_false_recovery_between_p
 @pytest.mark.parametrize('critical', [False, True])
 @pytest.mark.asyncio
 async def test_stop_finishes_cleanup_despite_optional_drawdown_view_failure(critical):
-    item, strategy = drawdown_host()
+    item, strategy = await drawdown_host()
     strategy.mm_drawdown_status = MagicMock(side_effect=RuntimeError('private-view'))
     item.owner = MagicMock()
     item.owner.shutdown_core = AsyncMock(side_effect=RuntimeError('critical-checkpoint') if critical else None,

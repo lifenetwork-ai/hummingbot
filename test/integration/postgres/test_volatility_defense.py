@@ -1,4 +1,5 @@
 """Real owner-fenced pause persistence, independent of profile/session identity."""
+import asyncio
 from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration, make_controller
 from test.hummingbot.strategy_v2.controllers.test_volatility_defense import defense_policy
 from test.integration.postgres.test_ownership import owned as _owned
@@ -105,7 +106,7 @@ def test_clean_owner_restart_restores_pause_without_offline_recovery_credit(owne
     replacement = BotOwnership(owned.engine, owned.store.bot_id)
     try:
         assert replacement.try_acquire()
-        replacement.prepare(1, 'test.yml')
+        asyncio.run(replacement.prepare(1, 'test.yml'))
         replacement.connectors = {'okx': owned.market}
         new = controller()
         assert VolatilityCheckpoints(replacement, {new.config.id: new}).attach()

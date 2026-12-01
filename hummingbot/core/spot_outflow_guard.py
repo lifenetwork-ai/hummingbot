@@ -28,6 +28,8 @@ from hummingbot.core.utils.read_retry import shutdown_order_read
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
+OUTFLOW_AUTHORITY_REFRESH_SECONDS = .25
+
 
 class SpotOutflowGuard:
     def __init__(self, owner, policy, *, on_terminal_pending=None):
@@ -46,6 +48,8 @@ class SpotOutflowGuard:
         self.terminal_failures = {}
         self._on_terminal_pending = on_terminal_pending
         self.initializing = False
+        self._advance_lock = asyncio.Lock()
+        self._clock_unverified = False
         self.reason_code = "spot_outflow_initializing"
         self.last_buy_denial = None
 
@@ -59,7 +63,7 @@ class SpotOutflowGuard:
     def can_reuse_for_handoff(self, policy, row):
         projection = self.projection
         saved = (row['recovery_state'] or {}).get('spot_outflow') or {}
-        if (projection is None or self.initializing or self.reason_code or self.pending or self.pending_overflow
+        if (projection is None or self.initializing or self._clock_unverified or self.reason_code or self.pending or self.pending_overflow
                 or self.orders or self.terminal_pending or projection.reservations or projection.reason()
                 or int(row['database_now'] * 1000) < projection.now_ms
                 or self.policy != policy or saved.get('policy') != policy
@@ -72,42 +76,54 @@ class SpotOutflowGuard:
             return False
 
     async def initialize(self):
-        row = self.owner.check_owner()
-        try:
-            binding = self.identity()
-        except ValueError as error:
-            self.reason_code = str(error)
-            if self.reason_code == "spot_outflow_binding_mismatch":
-                self.owner.require_recovery(self.reason_code)
+        if self.initializing:
             return False
-        previous = (row["recovery_state"] or {}).get("spot_outflow")
-        if previous is not None and (previous.get("binding") != binding or previous.get("policy") != self.policy):
-            self.reason_code = "spot_outflow_binding_mismatch"
-            self.owner.require_recovery(self.reason_code)
-            return False
-        now_ms = int(row["database_now"] * 1000)
-        if previous is None:
-            with self.owner.engine.connect() as connection:
-                legacy = connection.execute(select(Order.id).where(Order.market == "okx").limit(1)).first() is not None
-            previous = dict(binding=binding, policy=self.policy,
-                            coverage_start_ms=now_ms if legacy else now_ms - self.config.window_seconds * 1000)
-
-            def bind(state):
-                if state.get("spot_outflow") not in (None, previous):
-                    raise SubmissionBlocked("spot_outflow policy changed during initialization")
-                state["spot_outflow"] = previous
-            if not self.owner._mutate_recovery(bind, expected_version=self.owner.version):
-                return False
-        self.binding = binding
         self.initializing = True
         try:
+            version = self.owner.version
+            row = await self.owner._read_owner_async()
+            if row['control_version'] != version:
+                return False
+            try:
+                binding = self.identity()
+            except ValueError as error:
+                self.reason_code = str(error)
+                if self.reason_code == "spot_outflow_binding_mismatch":
+                    await self.owner._require_recovery_async(self.reason_code)
+                return False
+            previous = (row["recovery_state"] or {}).get("spot_outflow")
+            if previous is not None and (previous.get("binding") != binding or previous.get("policy") != self.policy):
+                self.reason_code = "spot_outflow_binding_mismatch"
+                await self.owner._require_recovery_async(self.reason_code)
+                return False
+            now_ms = int(row["database_now"] * 1000)
+            if previous is None:
+                def bind(connection, authority, state):
+                    if authority['control_version'] != version:
+                        return False, False
+                    existing = state.get('spot_outflow')
+                    if existing is not None:
+                        if existing.get('binding') != binding or existing.get('policy') != self.policy:
+                            raise SubmissionBlocked('spot_outflow policy changed during initialization')
+                        return False, existing
+                    legacy = connection.execute(select(Order.id).where(Order.market == 'okx').limit(1)).first() is not None
+                    coverage = now_ms if legacy else now_ms - self.config.window_seconds * 1000
+                    state['spot_outflow'] = dict(binding=binding, policy=self.policy, coverage_start_ms=coverage)
+                    return True, state['spot_outflow']
+
+                previous = await self.owner._retry_recovery_write(bind)
+                if not previous:
+                    return False
+            self.binding = binding
             try:
                 projection = await asyncio.to_thread(self._load, previous["coverage_start_ms"], now_ms)
             except (SQLAlchemyError, OSError):
-                self.owner.check_owner()
+                await self.owner._read_owner_async(identity_only=True)
                 self.reason_code = "spot_outflow_projection_unavailable"
                 return False
-            if self.owner.check_owner()["control_version"] != self.owner.version:
+            await self.owner._wait_owner_read()
+            authority = await self.owner._read_owner_async()
+            if authority['control_version'] != version or self.owner.version != version:
                 return False
             for fill in self.pending:
                 projection.add_fill(fill)
@@ -115,6 +131,7 @@ class SpotOutflowGuard:
                 projection.failure = "spot_outflow_projection_limit"
             self.pending.clear()
             self.projection = projection
+            self._clock_unverified = False
             self.reason_code = None
             return True
         finally:
@@ -138,25 +155,48 @@ class SpotOutflowGuard:
 
     async def advance(self, now_ms):
         """Catch up on the owner loop; partial projections never authorize BUY."""
-        projection, version = self.projection, self.owner.version
-        if projection is not None and (not isinstance(now_ms, int) or now_ms < projection.now_ms):
-            projection.advance(now_ms, max_work=ADVANCE_BATCH)
-            return False
-        target = projection.now_ms if projection is not None and projection.catching_up() else now_ms
-        yielded = False
-        while projection is not None and self.projection is projection:
-            projection.advance(target, max_work=ADVANCE_BATCH)
-            if projection.clock_failure or (not projection.catching_up() and target >= now_ms):
-                break
-            await asyncio.sleep(0)
-            yielded = True
-            row = self.owner.check_owner()
-            if row['control_version'] != version or (row['recovery_state'] or {}).get('halt'):
-                break
-            # Finish the prior clock (and its queued arrivals) before moving
-            # forward. Decimal rounding must not reorder arrivals and expiry.
-            target = projection.now_ms if projection.catching_up() else max(now_ms, projection.now_ms)
-        return yielded
+        async with self._advance_lock:
+            projection, version = self.projection, self.owner.version
+            if projection is None:
+                return False
+            if not isinstance(now_ms, int) or now_ms < projection.now_ms:
+                projection.advance(now_ms, max_work=ADVANCE_BATCH)
+                return False
+            target = projection.now_ms if projection.catching_up() else now_ms
+            yielded = False
+            next_check = 0
+            loop = asyncio.get_running_loop()
+            self._clock_unverified = self._catching_up()
+            while self.projection is projection:
+                projection.advance(target, max_work=ADVANCE_BATCH)
+                if projection.clock_failure:
+                    break
+                complete = not projection.catching_up() and target >= now_ms
+                if complete and not self._clock_unverified:
+                    break
+                self._clock_unverified = yielded = True
+                await asyncio.sleep(0)
+                if self.projection is not projection or self.owner.version != version or getattr(self.owner, 'shutdown_requested', False):
+                    break
+                if complete or loop.time() >= next_check:
+                    # Check at the first yield, periodically during large catch-ups,
+                    # and before releasing BUY admission at the end.
+                    if complete:
+                        await self.owner._wait_owner_read()
+                    row = await self.owner._read_owner_async()
+                    if (self.projection is not projection or self.owner.version != version or row['control_version'] != version
+                            or (row['recovery_state'] or {}).get('halt') or getattr(self.owner, 'shutdown_requested', False)):
+                        break
+                    next_check = loop.time() + OUTFLOW_AUTHORITY_REFRESH_SECONDS
+                if complete and not projection.catching_up():
+                    self._clock_unverified = False
+                    break
+                # Apply queued arrivals at the previous clock before moving forward.
+                target = projection.now_ms if projection.catching_up() else max(now_ms, projection.now_ms)
+            return yielded
+
+    def _catching_up(self):
+        return self._clock_unverified or (self.projection is not None and self.projection.catching_up())
 
     def fill_committed(self, row):
         if row["market"] != "okx" or row["symbol"] != self.policy["trading_pair"]:
@@ -223,7 +263,7 @@ class SpotOutflowGuard:
         if connector.name != "okx" or order.trade_type != TradeType.BUY:
             return
         now_ms = int(row['database_now'] * 1000)
-        if self.projection is not None and (not self.projection.catching_up() or now_ms < self.projection.now_ms):
+        if self.projection is not None and (not self._catching_up() or now_ms < self.projection.now_ms):
             self.projection.advance(now_ms, max_work=ADVANCE_BATCH)
         self._mark_terminal_orders()
         try:
@@ -231,7 +271,7 @@ class SpotOutflowGuard:
                 raise ValueError("spot_outflow_order_scope_unavailable")
             if self.projection is None or self.reason_code:
                 raise ValueError(self.reason_code or "spot_outflow_initializing")
-            if self.projection.catching_up():
+            if self._catching_up():
                 if self.projection.failure or self.projection.clock_failure:
                     raise ValueError(self.projection.reason())
                 self.last_buy_denial = 'spot_outflow_projection_catching_up'
@@ -264,7 +304,12 @@ class SpotOutflowGuard:
         if not self._identity_matches() or self.projection is None or self.reason_code:
             reason = self.reason_code or 'spot_outflow_initializing'
         else:
-            reason = self.projection.reason() or ('spot_outflow_reconciling' if self.terminal_pending else None)
+            reason = self.projection.reason()
+            if reason is None:
+                if self._clock_unverified:
+                    reason = 'spot_outflow_projection_catching_up'
+                elif self.terminal_pending:
+                    reason = 'spot_outflow_reconciling'
         if reason is not None:
             if quote_scope is not None:
                 observe_spot_buy_outflow(*quote_scope, reason)
@@ -569,11 +614,15 @@ class SpotOutflowGuard:
         value = self.projection.status() if self.projection is not None else dict(
             ready=False, recorded_net_outflow_quote=None, reserved_quote=ZERO, remaining_quote=None,
             non_usdt_fees={}, window_start_ms=None, window_end_ms=None, coverage_start_ms=None, fill_count=0)
-        reason = self.reason_code or value.get("reason_code") or ("spot_outflow_reconciling" if self.terminal_pending else None)
+        reason = self.reason_code or value.get('reason_code')
+        if self._clock_unverified:
+            value.update(ready=False, recorded_net_outflow_quote=None, remaining_quote=None, non_usdt_fees={})
+            reason = reason or 'spot_outflow_projection_catching_up'
+        reason = reason or ('spot_outflow_reconciling' if self.terminal_pending else None)
         return {**value, "ready": value["ready"] and reason is None, "reason_code": reason,
                 "binding": self.binding, "policy": self.policy, "last_buy_denial": self.last_buy_denial,
                 "pending_terminal_orders": len(self.terminal_pending),
-                "stale": self.projection is None or self.projection.catching_up(),
+                "stale": self.projection is None or self._catching_up(),
                 "observed_at": self.projection.now_ms / 1000 if self.projection is not None else None,
                 "buy_allowed": value["ready"] and reason is None and (value["remaining_quote"] or ZERO) > 0}
 

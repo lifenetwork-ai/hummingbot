@@ -1,8 +1,11 @@
 """An empty detail lookup alone cannot authorize an operator repair."""
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 
+from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_HISTORY_PATH
+from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.core.recovery_uncertain import verify_uncertain_order
 from hummingbot.model.recovery_uncertain import change_for
@@ -24,8 +27,9 @@ async def test_expired_order_requires_two_exact_reads_and_complete_history(monke
         connector.authenticator.api_key = 'different'
     calls = []
 
-    async def get(*, path_url, params, is_auth_required, **kwargs):
+    async def get(*, path_url, params, is_auth_required, limit_id, **kwargs):
         assert is_auth_required
+        assert limit_id == (OKX_ORDER_DETAILS_LIMIT_ID if path_url.endswith('/order') else OKX_ORDER_HISTORY_PATH)
         calls.append((path_url, dict(params)))
         if path_url.endswith('/order'):
             if (len(calls) == 1 and fault == 'found_first') or (len(calls) > 1 and fault == 'found_last'):
@@ -49,3 +53,55 @@ async def test_expired_order_requires_two_exact_reads_and_complete_history(monke
         assert await verify_uncertain_order(order, readers) == change_for(order)
         assert calls[2][1]['after'] == '100'
         assert calls[0] == calls[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('found', [False, True])
+async def test_uncertain_batch_bounds_concurrency_and_commits_no_partial_proof(monkeypatch, found):
+    from hummingbot.core.recovery_uncertain import verify_uncertain_orders
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    connector = SimpleNamespace(name='okx', authenticator=SimpleNamespace(api_key='fixture'))
+    candidates = [dict(id=f'order-{i}', pair='BTC-USDT', side='BUY', amount='1', price='100', created_ms=100000,
+                       deadline_ms=105000, credential_fingerprint=credential_fingerprint(connector))
+                  for i in range(MAX_RECOVERY_WORKERS + 2)]
+    last_in_first_batch = candidates[MAX_RECOVERY_WORKERS - 1]['id']
+    active, seen = set(), set()
+    saturated, release = asyncio.Event(), asyncio.Event()
+
+    async def get(*, path_url, params, **kwargs):
+        identity = params.get('clOrdId')
+        if path_url == OKX_ORDER_HISTORY_PATH:
+            return dict(code='0', data=[])
+        if identity not in seen:
+            seen.add(identity)
+            active.add(identity)
+            assert len(active) <= MAX_RECOVERY_WORKERS
+            if len(active) == MAX_RECOVERY_WORKERS:
+                saturated.set()
+            try:
+                if not found or identity == last_in_first_batch:
+                    await release.wait()
+                else:
+                    await asyncio.Future()
+            finally:
+                active.remove(identity)
+            if found:
+                return dict(code='0', data=[{'clOrdId': identity}])
+        return dict(code='51603', data=[])
+
+    readers = {'okx': SimpleNamespace(connector=connector, _api_get=get)}
+    task = asyncio.create_task(verify_uncertain_orders(candidates, readers))
+    try:
+        await asyncio.wait_for(saturated.wait(), 2)
+        release.set()
+        if found:
+            with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_found'):
+                await asyncio.wait_for(task, 2)
+            assert len(seen) == MAX_RECOVERY_WORKERS
+        else:
+            assert await asyncio.wait_for(task, 2) == [change_for(candidate) for candidate in candidates]
+        assert not active
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

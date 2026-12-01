@@ -43,5 +43,5 @@ async def test_cold_halt_keeps_owner_http_and_observer_without_starting_strategy
     await item.observe_once()
     assert item.start_task is not None
     await item.start_task
-    item.owner.prepare.assert_called_once_with(3, 'test.yml')
+    item.owner.prepare.assert_awaited_once_with(3, 'test.yml')
     item.start_strategy.assert_awaited_once()

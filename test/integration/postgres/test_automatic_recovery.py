@@ -462,7 +462,7 @@ def test_random_step_resumes_uncertain_sell_recovery_on_the_same_owner(disconnec
         await recovery.close()
         assert await owner.shutdown_core(core)
         assert owner.generation == owner_generation and not context.store.read()['recovery_state'].get('halt')
-        owner.prepare(state['control_version'], state['config_file_path'])
+        await owner.prepare(state['control_version'], state['config_file_path'])
         task = asyncio.create_task(owner.reconcile(core))
         try:
             await asyncio.wait_for(missing.wait(), 2)
@@ -530,7 +530,7 @@ def test_crash_after_send_recovers_from_new_journal_without_lifetime_replay(mana
     try:
         install_guard(successor)
         assert not context.store.read()['recovery_state'].get('halt')
-        successor.prepare(1, 'test.yml')
+        asyncio.run(successor.prepare(1, 'test.yml'))
         successor.connectors = {'okx': exchange}
         strategy = orchestrator()
         if scope not in ('drawdown', 'foreign_drawdown'):

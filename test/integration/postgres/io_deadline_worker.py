@@ -1,4 +1,5 @@
 """Child isolates a truly blocked DBAPI call so a Red test can safely kill it."""
+import asyncio
 import json
 import os
 import sys
@@ -21,7 +22,7 @@ def main():
         get_declarative_base()
         owner = BotOwnership(engine, 'hummingbot')
         assert owner.try_acquire()
-        owner.prepare(0, 'audit.yml')
+        asyncio.run(owner.prepare(0, 'audit.yml'))
         owner.allow_new_orders = True
         connection = owner.connection
     else:

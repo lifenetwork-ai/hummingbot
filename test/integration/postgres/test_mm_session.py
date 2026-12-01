@@ -305,7 +305,7 @@ def test_same_market_admin_switch_keeps_old_gate_until_owned_promotion(sessions,
                                 version=1, session_id=old_id, generation=0,
                                 change=lambda session, now: session.ready(now=now, anchors={
                                     'life_spot': {'life': '0.1', 'sources': {}}}))
-        owner.prepare(1, 'life_mm_profiles.yaml')
+        asyncio.run(owner.prepare(1, 'life_mm_profiles.yaml'))
         owner.allow_new_orders, owner.mm_ready_check = True, lambda: True
         payload = dict(action='switch', expected_version=1, session_id=old_id, profile_id='follow_token')
         replacement = request.model_copy(update={'profile_id': 'follow_token'})

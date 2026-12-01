@@ -43,7 +43,7 @@ def owned(pg_engine, monkeypatch):
     store.control(expected_version=0, desired_state="running", config_file_path="test.yml", config_type="v1-strategy")
     owner = BotOwnership(pg_engine, "hummingbot")
     assert owner.try_acquire()
-    owner.prepare(1, "test.yml")
+    asyncio.run(owner.prepare(1, "test.yml"))
     owner.allow_new_orders = True
     owner.reconciling = False
     monkeypatch.setenv("DATABASE_URL", "postgresql://test-unused/db")
@@ -87,18 +87,43 @@ def intent(context, order_id="order-1"):
     return order
 
 
-def test_prepare_uses_one_owner_read_and_rejects_a_superseded_start(owned):
+def test_prepare_uses_fenced_write_and_rejects_a_superseded_start(owned):
     owner = owned.owner
     with patch.object(owner, 'check_owner', wraps=owner.check_owner) as check:
-        owner.prepare(1, 'test.yml')
-        check.assert_called_once_with()
+        owned.loop.run_until_complete(owner.prepare(1, 'test.yml'))
+        check.assert_not_called()
     assert owner.reconciling and not owner.allow_new_orders
 
     owner.reconciling = False
     owned.store.control(expected_version=1, desired_state='stopped')
     with pytest.raises(ControlConflict):
-        owner.prepare(1, 'test.yml')
+        owned.loop.run_until_complete(owner.prepare(1, 'test.yml'))
     assert not owner.reconciling and not owner.allow_new_orders
+
+
+def test_prepare_waits_for_postgres_fence_off_the_event_loop(owned):
+    owner = owned.owner
+    attempted, loop_thread = asyncio.Event(), threading.get_ident()
+
+    def observe(connection, cursor, statement, parameters, context, many):
+        if context.execution_options.get('ownership_row_writer') == 'owner_recovery':
+            assert threading.get_ident() != loop_thread
+            owned.loop.call_soon_threadsafe(attempted.set)
+
+    async def exercise():
+        with owned.engine.begin() as blocker:
+            blocker.execute(text("SELECT bot_id FROM bot_state WHERE bot_id = 'hummingbot' FOR UPDATE"))
+            starting = asyncio.create_task(owner.prepare(1, 'test.yml'))
+            await asyncio.wait_for(attempted.wait(), 2)
+            assert not starting.done() and not owner.allow_new_orders and not owner.reconciling
+        await asyncio.wait_for(starting, 2)
+        assert owner.reconciling and owned.store.read()['recovery_state']['runtime_active']
+
+    event.listen(owned.engine, 'before_cursor_execute', observe)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', observe)
 
 
 class Throttler:
@@ -313,7 +338,7 @@ def test_inflight_uncertainty_survives_handover_and_further_restart(owned):
         successor = BotOwnership(owned.engine, "hummingbot")
         assert successor.try_acquire()
         try:
-            successor.prepare(1, "test.yml")
+            await successor.prepare(1, "test.yml")
             successor.allow_new_orders = True
             with pytest.raises(SubmissionBlocked):
                 successor.check_owner(new_risk=True)

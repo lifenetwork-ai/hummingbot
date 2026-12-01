@@ -1122,7 +1122,7 @@ class ServiceHost:
                                      extra={"event": "trading_bootstrap_blocked", "reason_code": "recovery_required"})
                 elif row["desired_state"] == "running":
                     try:
-                        self.owner.prepare(version, row["config_file_path"])
+                        await self.owner.prepare(version, row["config_file_path"])
                     except ControlConflict:
                         self.applied_version = None
                         return

@@ -49,7 +49,7 @@ def main():
         store.control(expected_version=0, desired_state='running', config_file_path='test.yml', config_type='v1-strategy')
         owner = BotOwnership(engine, 'hummingbot')
         assert owner.try_acquire()
-        owner.prepare(1, 'test.yml')
+        loop.run_until_complete(owner.prepare(1, 'test.yml'))
         owner.allow_new_orders, owner.reconciling = True, False
         owner.connectors = {'okx': market}
         install_guard(owner)

@@ -137,7 +137,7 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
     assert successor.try_acquire()
     try:
         install_guard(successor)
-        successor.prepare(1, 'test.yml')
+        asyncio.run(successor.prepare(1, 'test.yml'))
         successor.connectors = {'okx': exchange}
         core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
         with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))), \

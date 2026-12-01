@@ -126,7 +126,7 @@ def test_clean_handover_and_market_switch_restore_peaks_then_persist_breach(owne
     successor = BotOwnership(owned.engine, "hummingbot")
     assert successor.try_acquire()
     try:
-        successor.prepare(2, "life_mm_profiles.yaml")
+        asyncio.run(successor.prepare(2, "life_mm_profiles.yaml"))
         current = runner(spot="0", perpetual="89")
         current.mm_drawdown_checkpoint_callback = None
         assert bind_drawdown(successor, current)
@@ -173,7 +173,7 @@ def test_random_generation_reuses_bot_peak_and_policy_instead_of_starting_a_new_
         request=MMSessionRequest(market_mode="spot", selection="random", profile_ids=["sideways"],
                                  step_duration_seconds=15, duration_seconds=60))
     clean_stop(owned.owner, strategy)
-    owned.owner.prepare(2, "life_mm_profiles.yaml")
+    asyncio.run(owned.owner.prepare(2, "life_mm_profiles.yaml"))
 
     def update(generation, change):
         return owned.store.update_mm_session(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,

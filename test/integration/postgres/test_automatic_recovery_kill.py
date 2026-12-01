@@ -63,7 +63,7 @@ def test_sigkill_recovers_financial_boundary_once_without_a_new_post(pg_engine, 
     assert owner.try_acquire() and not owner.check_owner()['recovery_state'].get('halt')
     try:
         install_guard(owner)
-        owner.prepare(1, 'test.yml')
+        asyncio.run(owner.prepare(1, 'test.yml'))
         owner.connectors = {'okx': exchange}
         runtime = orchestrator()
         core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=manager,

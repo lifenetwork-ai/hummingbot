@@ -204,7 +204,7 @@ def test_successor_replays_rejection_receipt_without_second_send_or_financial_ch
         assert successor.try_acquire()
         try:
             install_guard(successor)
-            successor.prepare(1, 'test.yml')
+            asyncio.run(successor.prepare(1, 'test.yml'))
             successor.connectors = {exchange.name: exchange}
             with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=AssertionError('No REST needed'))):
                 context.loop.run_until_complete(successor.automatic_recovery.restore(

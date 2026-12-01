@@ -102,7 +102,7 @@ def test_native_close_lost_ack_cold_recovery_reduces_held_leg_and_applies_origin
         successor = BotOwnership(owned.engine, 'hummingbot')
         assert successor.try_acquire()
         install_guard(successor)
-        successor.prepare(1, 'test.yml')
+        asyncio.run(successor.prepare(1, 'test.yml'))
         successor.connectors = {'okx_perpetual': exchange}
         restarted = runtime()
         if not drawdown:

@@ -30,6 +30,7 @@ def guarded(projection):
     row = dict(control_version=1, recovery_state={}, config_type='mm-session', mm_session={'probe': True},
                database_now=30)
     owner = SimpleNamespace(version=1, connection=object(), check_owner=MagicMock(side_effect=lambda: row),
+                            _read_owner_async=AsyncMock(side_effect=lambda: row), _wait_owner_read=AsyncMock(),
                             require_recovery=MagicMock())
     guard = SpotOutflowGuard(owner, dict(trading_pair='LIFE-USDT', **policy().model_dump()))
     guard.identity = lambda: {'account_id': 'same'}
@@ -94,6 +95,37 @@ async def test_service_bulk_expiry_yields_before_finishing_and_never_authorizes_
     assert len(applied) == count and projection.status() == reference.status()
     assert projection.entries == reference.entries and projection.future == reference.future
     guard.owner.require_recovery.assert_not_called()
+    guard.owner.check_owner.assert_not_called()
+    assert 2 <= guard.owner._read_owner_async.await_count < count // 512
+
+
+@pytest.mark.asyncio
+async def test_completed_catchup_waits_for_final_owner_proof_before_releasing_buy():
+    projection = populated(1024)
+    guard, row = guarded(projection)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def verify():
+        if not projection.catching_up():
+            entered.set()
+            await release.wait()
+        return row
+
+    guard.owner._read_owner_async.side_effect = verify
+    task = asyncio.create_task(guard.advance(30000))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not projection.catching_up() and guard.status()['stale'] and not guard.status()['buy_allowed']
+        assert guard.status()['recorded_net_outflow_quote'] is None
+        assert guard.preview(SimpleNamespace(name='okx'), 1, 1) is None
+        row['control_version'] = 2
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.result() and not guard.status()['buy_allowed']
+    row['control_version'] = 1
+    await guard.advance(30000)
+    assert guard.status()['ready']
 
 
 @pytest.mark.parametrize('size', [1, 7, 512])
@@ -168,10 +200,10 @@ async def test_interrupted_catchup_remains_blocked_and_resumes_exactly(interrupt
         with pytest.raises(asyncio.CancelledError):
             await task
     elif interruption == 'ownership':
-        guard.owner.check_owner.side_effect = OSError('owner connection lost')
+        guard.owner._read_owner_async.side_effect = OSError('owner connection lost')
         with pytest.raises(OSError):
             await task
-        guard.owner.check_owner.side_effect = lambda: row
+        guard.owner._read_owner_async.side_effect = lambda: row
     else:
         if interruption == 'control':
             row['control_version'] = 2

@@ -275,9 +275,20 @@ class BotOwnership:
                 finally:
                     connection.close()
 
-    def prepare(self, version, config_file_path):
+    async def prepare(self, version, config_file_path):
         self.allow_new_orders = False
-        if not self._mutate_recovery(lambda state: state.update(runtime_active=True), expected_version=version):
+        self.reconciling = False
+
+        def begin(connection, row, state):
+            if row['control_version'] != version:
+                return False, False
+            state['runtime_active'] = True
+            return True, True
+
+        started = await self._retry_recovery_write(begin)
+        if started is None:
+            raise ControlConflict('Trading start is waiting for the recovery fence.')
+        if not started:
             raise ControlConflict("Trading start was superseded before its recovery fence was written.")
         self.unsent_rejections.clear()
         self._unresolved_intent_batch.clear()
@@ -684,6 +695,19 @@ class BotOwnership:
         if self.require_owner_connection() is not physical:
             raise self._lose_ownership('Ownership changed after the recovery write.', 'ownership_identity_mismatch')
         return result
+
+    async def _retry_recovery_write(self, change):
+        """Retry only confirmed contention before the transaction can write."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while loop.time() < deadline:
+            result, cancelled = await self._drain_recovery_write(change, nowait=True)
+            if cancelled is not None:
+                raise cancelled
+            if result is not None:
+                return result
+            await asyncio.sleep(.05)
+        return None
 
     async def _require_recovery_async(self, reason):
         from hummingbot.core.halt_diagnostics import record_halt
@@ -1908,18 +1932,11 @@ class BotOwnership:
             state["strategy_checkpoints"] = checkpoints
             return True, True
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 5
-        while loop.time() < deadline:
-            saved, cancelled = await self._drain_recovery_write(save, nowait=True)
-            if cancelled is not None:
-                raise cancelled
-            if saved is not None:
-                self.notify_position_checkpoint_ready()
-                return saved
-            # NOWAIT returns None only before the transaction can write.
-            await asyncio.sleep(.05)
-        raise SubmissionBlocked('Drawdown checkpoint could not acquire storage before its deadline.')
+        saved = await self._retry_recovery_write(save)
+        if saved is None:
+            raise SubmissionBlocked('Drawdown checkpoint could not acquire storage before its deadline.')
+        self.notify_position_checkpoint_ready()
+        return saved
 
     @trace_runtime('startup.reconcile')
     async def reconcile(self, core):

@@ -3,6 +3,7 @@ import json
 import random
 import threading
 import time
+from contextlib import ExitStack
 from decimal import Decimal
 from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
 from test.integration.postgres.test_ownership import owned as _owned
@@ -77,6 +78,42 @@ def test_binding_and_parallel_pre_intent_final_gate_count_one_reservation(owned)
     assert owned.owner.spot_outflow.status()["reserved_quote"] == Decimal("50.5")
     assert first.client_order_id in owned.owner.sent_intents
     assert owned.store.read()["recovery_state"]["spot_outflow"]["binding"] == dict(account_id="account-A", environment="demo", trading_pair="LIFE-USDT")
+
+
+def test_outflow_initialization_waits_for_owner_proof_with_no_free_pool_connections(owned):
+    setup(owned, initialize=False)
+    guard, owner = owned.owner.spot_outflow, owned.owner
+    entered, release = asyncio.Event(), threading.Event()
+    read = owner._execute_owner_read
+
+    def delayed_read(*args):
+        owned.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return read(*args)
+
+    async def exercise():
+        with patch.object(owner, '_execute_owner_read', delayed_read):
+            physical = asyncio.create_task(owner._read_owner_async(identity_only=True))
+            initializing = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                with ExitStack() as stack:
+                    pool = owned.engine.pool
+                    for _ in range(pool.size() - pool.checkedout()):
+                        stack.enter_context(owned.engine.connect())
+                    initializing = asyncio.create_task(guard.initialize())
+                    await asyncio.sleep(0)
+                    assert not initializing.done() and guard.binding is None
+            finally:
+                release.set()
+                await physical
+                if initializing is not None:
+                    await asyncio.gather(initializing, return_exceptions=True)
+        assert initializing.result()
+
+    owned.loop.run_until_complete(asyncio.wait_for(exercise(), 8))
+    assert guard.projection is not None and not owner.lost
+    assert not owned.store.read()['recovery_state'].get('halt')
 
 
 def test_cold_start_cannot_create_spot_history_before_pinning_outflow_coverage(owned):
@@ -190,7 +227,7 @@ def test_only_a_clean_prepared_handoff_can_keep_the_live_outflow_window(owned, b
         core, keep_market_data=boundary != 'cold'))
     if boundary == 'pending-proof':
         previous.mark_terminal_pending('proof-not-settled')
-    owned.owner.prepare(owned.owner.version, 'life_mm_profiles.yaml')
+    asyncio.run(owned.owner.prepare(owned.owner.version, 'life_mm_profiles.yaml'))
 
     with patch.object(SpotOutflowGuard, '_load', autospec=True, side_effect=SpotOutflowGuard._load) as read:
         owned.loop.run_until_complete(owned.owner.reconcile(core))
@@ -274,7 +311,7 @@ def test_reconstruction_after_switch_preserves_committed_spending_and_policy(own
     historical_fill(owned)
     changed = owned.store.request_mm_session(action="switch", expected_version=1, current_session_id=session.id,
                                              catalogue=catalogue, request=MMSessionRequest(market_mode="perpetual", profile_id="sideways", duration_seconds=60))
-    owned.owner.prepare(changed["control_version"], "life_mm_profiles.yaml")
+    asyncio.run(owned.owner.prepare(changed["control_version"], "life_mm_profiles.yaml"))
     replacement = SpotOutflowGuard(owned.owner, catalogue.outflow_policy())
     asyncio.run(replacement.initialize())
     assert replacement.status()["recorded_net_outflow_quote"] == Decimal("10.1")
