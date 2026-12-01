@@ -10,7 +10,7 @@ import pytest
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core import automatic_recovery as module
-from hummingbot.core.bot_ownership import OwnershipLost
+from hummingbot.core.bot_ownership import BotOwnership, OwnershipLost
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -29,14 +29,16 @@ def setup(monkeypatch):
         finally:
             closed.append(threading.get_ident())
 
-    owner = SimpleNamespace(engine=SimpleNamespace(connect=connect), terminal_tasks=set(), lost=False)
+    owner = BotOwnership(SimpleNamespace(connect=connect), 'test-bot')
+    owner.connection = SimpleNamespace(closed=False, invalidated=False)
+    owner.backend_pid = 42
 
-    def check():
-        assert threading.get_ident() == main, 'Physical owner access escaped its loop thread'
-        if owner.lost:
-            raise OwnershipLost('test physical owner lost')
+    def execute_owner_read(connection, statement, parameters):
+        assert connection is owner.connection
+        assert threading.get_ident() != main, 'Physical owner SQL blocked the loop thread'
+        return {'backend_pid': owner.backend_pid}
 
-    owner.check_owner = Mock(side_effect=check)
+    monkeypatch.setattr(owner, '_execute_owner_read', execute_owner_read)
     recorder = SimpleNamespace(sql_manager=SimpleNamespace(engine=owner.engine, assert_persistence_healthy=Mock()))
     monkeypatch.setattr(MarketsRecorder, '_shared_instance', recorder)
     connector = SimpleNamespace(name='okx')
@@ -47,7 +49,7 @@ def setup(monkeypatch):
                ordType='post_only', px='100', sz='.1', accFillSz='0', state='canceled', uTime='1700000001000')
     update = OrderUpdate(order.trading_pair, 1700000001, OrderState.CANCELED,
                          order.client_order_id, order.exchange_order_id, {'venue_order': raw})
-    return module.AutomaticOrderRecovery(owner), owner, connector, order, update, connection_threads, closed
+    return owner.automatic_recovery, owner, connector, order, update, connection_threads, closed
 
 
 async def entered(event):
