@@ -91,6 +91,7 @@ class ServiceHost:
         self.start_task = None
         self.running = False
         self.halt_requested = False
+        self._drawdown_halt_write = None
         self.mm_session = None
         self._mm_session_snapshot = None
         self._observer_wakeup = asyncio.Event()
@@ -240,6 +241,10 @@ class ServiceHost:
         from hummingbot.core.data_type.common import PositionAction
         from hummingbot.core.order_submission_guard import current_executor_scope
         self.owner.mm_order_readiness_reason = None
+        strategy = self.hb.trading_core.strategy
+        if getattr(strategy, 'mm_drawdown_checkpoint_pending', False) is True:
+            self.owner.mm_order_readiness_reason = 'drawdown_checkpoint_pending'
+            return False
         controller = next((value for value in self._mm_controllers()
                            if (value.config.connector_name, value.config.trading_pair) == (connector.name, order.trading_pair)), None)
         if controller is None:
@@ -663,10 +668,22 @@ class ServiceHost:
         reason = kwargs.get("mm_drawdown_reason")
         if reason in {"drawdown_global_limit", "drawdown_controller_limit", "drawdown_checkpoint_unavailable"}:
             self.availability.fail("drawdown", reason, operator=True)
-        if self.owner is not None:
+            if self.owner is not None:
+                self.owner.allow_new_orders = False
+                if self._drawdown_halt_write is None:
+                    self._drawdown_halt_write = asyncio.create_task(self.owner._require_recovery_async(reason), context=Context())
+        elif self.owner is not None:
             self.owner.require_recovery(reason or "The strategy requested a risk stop; operator review is required.")
         self.running = False
         self.halt_requested = True
+        self._observer_wakeup.set()
+
+    async def _drain_drawdown_halt(self):
+        write = self._drawdown_halt_write
+        if write is not None:
+            await asyncio.shield(write)
+            if self._drawdown_halt_write is write:
+                self._drawdown_halt_write = None
 
     async def start_strategy(self, row):
         from hummingbot.client.runner import load_and_start_strategy
@@ -717,6 +734,7 @@ class ServiceHost:
         self.random_repeat = None
         self.running = False
         self.owner.allow_new_orders = False
+        await self._drain_drawdown_halt()
         if not keep_market_data and getattr(self, 'profile_switch', None) is not None:
             preparation, self.profile_switch = self.profile_switch, None
             await preparation.close()
@@ -747,6 +765,7 @@ class ServiceHost:
         finally:
             self.observer_wait_until = None
             self.observer_progress_at = time.monotonic()
+            await self._drain_drawdown_halt()
 
     def prepare_profile_switch(self, target, *, automatic=False):
         from hummingbot.cli.profile_switch import ProfileSwitchPreparation

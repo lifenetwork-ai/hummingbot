@@ -1,6 +1,8 @@
 """Positive GET-only cancellation proofs; never infer absence or submit orders."""
 import asyncio
 
+from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants, okx_perpetual_web_utils
+from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_DETAILS_PATH
 from hummingbot.core.recovery import RecoveryBlocked, decimal
 from hummingbot.model.runtime_journal import credential_fingerprint
 
@@ -40,11 +42,12 @@ async def verify_terminal_orders(snapshot, readers):
             reader = readers[name]
             if credential_fingerprint(reader.connector) != candidate['credential_fingerprint']:
                 raise RecoveryBlocked('exchange_account_mismatch')
-            limit = ('' if name == 'okx' else 'GET-') + '/api/v5/account/config'
+            limit = (OKX_ORDER_DETAILS_LIMIT_ID if name == 'okx' else
+                     okx_perpetual_web_utils.get_rest_api_limit_id_for_endpoint(okx_perpetual_constants.GET, OKX_ORDER_DETAILS_PATH))
 
-            async def get(path, params):
+            async def get(path, params, limit_id):
                 response = await asyncio.wait_for(
-                    reader._api_get(path_url=path, params=params, is_auth_required=True, return_err=True, limit_id=limit), 10)
+                    reader._api_get(path_url=path, params=params, is_auth_required=True, return_err=True, limit_id=limit_id), 10)
                 if isinstance(response, dict) and response.get('code') not in ('0', '51603'):
                     raise RecoveryBlocked('recovery_exchange_unavailable')
                 if not isinstance(response, dict) or response.get('code') != '0' or not isinstance(response.get('data'), list):
@@ -53,7 +56,7 @@ async def verify_terminal_orders(snapshot, readers):
 
             async def status():
                 symbol = pair + ('-SWAP' if name == 'okx_perpetual' else '')
-                rows = await get('/api/v5/trade/order', dict(instId=symbol, clOrdId=candidate['id']))
+                rows = await get(OKX_ORDER_DETAILS_PATH, dict(instId=symbol, clOrdId=candidate['id']), limit)
                 if len(rows) != 1:
                     raise RecoveryBlocked('recovery_terminal_order_unproven')
                 actual = rows[0]
@@ -79,7 +82,7 @@ async def verify_terminal_orders(snapshot, readers):
 
             first = await status()
             fills = await get('/api/v5/trade/fills', dict(instType='SPOT' if name == 'okx' else 'SWAP',
-                                                          ordId=candidate['exchange_order_id'], limit='100'))
+                                                          ordId=candidate['exchange_order_id'], limit='100'), '/api/v5/trade/fills')
             if fills or await status() != first:
                 raise RecoveryBlocked('recovery_terminal_order_unproven')
             return first

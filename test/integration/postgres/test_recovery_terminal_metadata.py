@@ -144,6 +144,7 @@ class TerminalVenue:
         elif path_url.endswith(('/orders-pending', '/positions', '/fills')):
             data = []
         elif path_url.endswith('/order'):
+            assert kwargs['limit_id'] == ('GET /api/v5/trade/order' if self.name == 'okx' else 'GET-/api/v5/trade/order')
             row = next(r for r in self.snapshot['terminal_orders'] if r['id'] == params['clOrdId'])
             actual = dict(clOrdId=row['id'], ordId=row['exchange_order_id'], instId=row['pair'] + ('-SWAP' if self.name != 'okx' else ''),
                           side=row['side'].lower(), ordType='post_only', state='canceled', tdMode='cash' if self.name == 'okx' else 'cross',

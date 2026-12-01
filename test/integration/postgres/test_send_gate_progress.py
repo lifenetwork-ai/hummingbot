@@ -1096,6 +1096,35 @@ def test_native_quote_remains_local_until_the_final_journal_write(native):
         gate.assert_awaited_once()
 
 
+@pytest.mark.parametrize('breach', [False, True])
+def test_drawdown_checkpoint_that_overlaps_send_marker_fences_transport(native, breach):
+    entered, release = asyncio.Event(), asyncio.Event()
+    identity = 'drawdown-before-transport'
+
+    async def drain_checkpoint():
+        entered.set()
+        await release.wait()
+
+    async def exercise():
+        with session_order_scope(native.session.id, native.session.generation):
+            submit = asyncio.create_task(native.market._create_order(
+                TradeType.SELL, identity, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            with native.manager.get_new_session() as db:
+                assert db.get(SubmissionAttempt, identity).state == 'possibly_sent'
+            native.transport.call.assert_not_awaited()
+            if breach:
+                native.owner.allow_new_orders = False
+        finally:
+            release.set()
+            await asyncio.wait_for(submit, 3)
+
+    with patch.object(native.owner, '_drain_mm_drawdown_checkpoint', drain_checkpoint):
+        native.loop.run_until_complete(exercise())
+    assert native.transport.call.await_count == int(not breach)
+
+
 @pytest.mark.parametrize('cancel_during_commit', [False, True])
 def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(native, cancel_during_commit):
     identity = 'readiness-rejected'

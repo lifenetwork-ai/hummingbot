@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import time
+from contextvars import Context
 from decimal import Decimal
 from typing import Dict, List, Optional
 
@@ -112,6 +113,7 @@ class V2WithControllers(StrategyV2Base):
         self._last_performance_report_timestamp = 0
         self.mm_drawdown_checkpoint_callback = None
         self._mm_drawdown_last_checkpoint = self._mm_drawdown_state = self._mm_drawdown_breach = None
+        self._mm_drawdown_pending = self._mm_drawdown_writer = None
         self._mm_drawdown_bound = False
         self._mm_started = False
         self.mm_valuation_task = None
@@ -239,6 +241,33 @@ class V2WithControllers(StrategyV2Base):
     def mm_drawdown_ready(self):
         return self.mm_drawdown_status()["ready"]
 
+    @property
+    def mm_drawdown_checkpoint_pending(self):
+        return self._mm_drawdown_writer is not None
+
+    async def drain_mm_drawdown_checkpoint(self):
+        writer = self._mm_drawdown_writer
+        if writer is not None:
+            await asyncio.shield(writer)
+
+    async def _write_mm_drawdown_checkpoints(self):
+        try:
+            while self._mm_drawdown_pending is not None:
+                checkpoint, self._mm_drawdown_pending = self._mm_drawdown_pending, None
+                if checkpoint == self._mm_drawdown_last_checkpoint:
+                    continue
+                if not await self.mm_drawdown_checkpoint_callback(checkpoint):
+                    raise RuntimeError('Drawdown checkpoint did not commit.')
+                self._mm_drawdown_bound = True
+                self._mm_drawdown_last_checkpoint = checkpoint
+        except Exception as error:
+            self._mm_drawdown_state.update(ready=False, reason_code="drawdown_checkpoint_unavailable", operator_action_required=True)
+            self.logger().error('MM drawdown checkpoint failed type=%s', type(error).__name__)
+            if not self._is_stop_triggered:
+                self._halt_mm_drawdown("drawdown_checkpoint_unavailable")
+        finally:
+            self._mm_drawdown_pending = self._mm_drawdown_writer = None
+
     def _halt_mm_drawdown(self, reason):
         self._is_stop_triggered = True
         self.drawdown_exited_controllers = list(self.config.mm_drawdown_scope)
@@ -288,14 +317,11 @@ class V2WithControllers(StrategyV2Base):
             if self.mm_drawdown_checkpoint_callback is None:
                 self._mm_drawdown_state.update(ready=False, reason_code="drawdown_checkpoint_unavailable")
                 return
-            try:
-                self.mm_drawdown_checkpoint_callback(checkpoint)
-            except Exception:
-                self._mm_drawdown_state.update(ready=False, reason_code="drawdown_checkpoint_unavailable", operator_action_required=True)
-                self._halt_mm_drawdown("drawdown_checkpoint_unavailable")
-                raise
-            self._mm_drawdown_bound = True
-            self._mm_drawdown_last_checkpoint = checkpoint
+            # Peaks and a latched breach are cumulative. Keep only the latest
+            # snapshot while the single writer waits for PostgreSQL.
+            self._mm_drawdown_pending = checkpoint
+            if self._mm_drawdown_writer is None:
+                self._mm_drawdown_writer = asyncio.create_task(self._write_mm_drawdown_checkpoints(), context=Context())
         if reason:
             self._halt_mm_drawdown(reason)
 
@@ -329,7 +355,10 @@ class V2WithControllers(StrategyV2Base):
         if self.mm_valuation_task is not None and not self.mm_valuation_task.done():
             self.mm_valuation_task.cancel()
             await asyncio.gather(self.mm_valuation_task, return_exceptions=True)
-        await super().on_stop(**kwargs)
+        try:
+            await super().on_stop(**kwargs)
+        finally:
+            await self.drain_mm_drawdown_checkpoint()
         if kwargs.get('keep_market_data'):
             await self.market_data_provider.release_reference_books_for(self)
 

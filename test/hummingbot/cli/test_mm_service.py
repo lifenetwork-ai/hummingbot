@@ -791,6 +791,22 @@ async def test_position_checkpoint_pauses_order_admission_without_drawdown_polic
 
 
 @pytest.mark.asyncio
+async def test_pending_drawdown_fences_new_orders_without_revoking_resting_quotes():
+    host, controllers, _ = await setup_host()
+    config = next(iter(controllers.values())).config
+    connector = SimpleNamespace(name=config.connector_name)
+    order = SimpleNamespace(trading_pair=config.trading_pair, position=PositionAction.OPEN)
+    strategy = host.hb.trading_core.strategy
+
+    strategy.mm_drawdown_checkpoint_pending = True
+    assert host.mm_runtime_ready()
+    assert not host.mm_runtime_order_ready(connector, order)
+    assert host.owner.mm_order_readiness_reason == 'drawdown_checkpoint_pending'
+    strategy.mm_drawdown_checkpoint_pending = False
+    assert host.mm_runtime_order_ready(connector, order)
+
+
+@pytest.mark.asyncio
 async def test_admission_persists_joint_anchors_before_allowing_quotes():
     host, controllers, _ = await setup_host()
 

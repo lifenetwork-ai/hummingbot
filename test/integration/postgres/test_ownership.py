@@ -926,6 +926,47 @@ def test_owner_read_overlap_does_not_wait_for_an_exhausted_pool(owned):
         owned.loop.run_until_complete(exercise())
 
 
+def test_reconciliation_joins_physical_read_when_the_pool_is_exhausted(owned, monkeypatch):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    entered, release = asyncio.Event(), threading.Event()
+    execute_read = owner._execute_owner_read
+    venue = AsyncMock(return_value=[])
+    monkeypatch.setattr(owner, '_open_orders', venue)
+
+    def hold_read(*args):
+        owned.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return execute_read(*args)
+
+    async def exercise():
+        with patch.object(owner, '_execute_owner_read', hold_read):
+            pending = asyncio.create_task(owner._read_owner_async(identity_only=True))
+            startup = None
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                with ExitStack() as stack:
+                    pool = owned.engine.pool
+                    for _ in range(pool.size() - pool.checkedout()):
+                        stack.enter_context(owned.engine.connect())
+                    startup = asyncio.create_task(owner.reconcile(core))
+                    await asyncio.sleep(0)
+                    if startup.done():
+                        await startup  # Surface a failed ownership check from startup.
+                    assert not owner.allow_new_orders
+                    venue.assert_not_awaited()
+            finally:
+                release.set()
+                await pending
+                if startup is not None:
+                    await asyncio.gather(startup, return_exceptions=True)
+        startup.result()
+
+    owned.loop.run_until_complete(asyncio.wait_for(exercise(), 8))
+    assert owner.allow_new_orders and not owner.lost
+    assert not owned.store.read()['recovery_state'].get('halt')
+
+
 def test_observer_prior_halt_finishes_restored_order_reconciliation(owned, monkeypatch):
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings

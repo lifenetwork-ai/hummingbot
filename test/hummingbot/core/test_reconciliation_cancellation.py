@@ -16,7 +16,6 @@ def readiness_startup():
     owner.config_file_path = 'test.yml'
     owner.allow_new_orders, owner.reconciling = True, True
     state = {}
-    owner.check_owner = MagicMock(return_value={'recovery_state': state})
     owner._read_owner_async = AsyncMock(return_value={'recovery_state': state, 'pending_intents': []})
     owner._mutate_recovery = MagicMock(side_effect=lambda change: change(state))
     owner.require_recovery = MagicMock()
@@ -31,17 +30,12 @@ def readiness_startup():
 
 
 @pytest.mark.asyncio
-async def test_connector_readiness_joins_owner_read_without_requiring_recovery(readiness_startup):
+async def test_connector_readiness_joins_owner_read_without_requiring_recovery(readiness_startup, monkeypatch):
     item = readiness_startup
     reading, release = asyncio.Event(), asyncio.Event()
     row = {'recovery_state': item.state, 'pending_intents': []}
 
-    def check_owner():
-        if item.owner.check_owner.call_count > 1 and not item.connector.ready:
-            raise SubmissionBlocked('Could not verify ownership while the physical owner read is in progress.')
-        return row
-
-    item.owner.check_owner.side_effect = check_owner
+    monkeypatch.setattr(item.owner, 'check_owner', MagicMock(side_effect=AssertionError('Startup ownership read must be async')))
 
     async def read_owner(*, identity_only=False, include_pending=False):
         if identity_only:
@@ -68,6 +62,28 @@ async def test_connector_readiness_joins_owner_read_without_requiring_recovery(r
         ready.cancel()
         await asyncio.gather(ready, return_exceptions=True)
     assert item.owner.allow_new_orders
+    item.owner.require_recovery.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stop_can_cancel_initial_ownership_proof_without_latching_halt(readiness_startup):
+    entered = asyncio.Event()
+
+    async def read():
+        entered.set()
+        await asyncio.Future()
+
+    item = readiness_startup
+    item.owner._read_owner_async.side_effect = read
+    task = asyncio.create_task(item.owner.reconcile(item.core))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not item.owner.allow_new_orders and not item.owner.reconciling
+    item.owner._open_orders.assert_not_awaited()
     item.owner.require_recovery.assert_not_called()
 
 
@@ -264,7 +280,6 @@ async def test_reconciliation_cancel_distinguishes_readonly_startup_from_uncerta
     owner.config_file_path = 'test.yml'
     owner.allow_new_orders = True
     owner.reconciling = True
-    owner.check_owner = MagicMock(return_value={'recovery_state': {}})
     owner._read_owner_async = AsyncMock(return_value={'recovery_state': {}, 'pending_intents': []})
     owner.require_recovery = MagicMock()
     owner._open_orders = blocked if phase == 'open_orders_read' else AsyncMock(return_value=[])
@@ -289,8 +304,7 @@ async def test_reconciliation_cancel_distinguishes_readonly_startup_from_uncerta
 async def test_managed_runtime_baseline_does_not_require_an_enabled_drawdown_policy(config_type, expected):
     owner = BotOwnership(MagicMock(), 'test')
     owner.config_file_path = 'life_mm_profiles.yaml'
-    owner.check_owner = MagicMock(return_value={'config_type': config_type, 'recovery_state': {}})
-    owner._read_owner_async = AsyncMock(return_value={'recovery_state': {}, 'pending_intents': []})
+    owner._read_owner_async = AsyncMock(return_value={'config_type': config_type, 'recovery_state': {}, 'pending_intents': []})
     owner._mutate_recovery = MagicMock()
     owner._check_intents = MagicMock()
     recorder = SimpleNamespace(ensure_runtime_checkpoint=MagicMock(return_value=True))
@@ -311,8 +325,7 @@ async def test_explicit_start_retires_only_a_fully_settled_previous_recovery_sco
     old.status.update(phase='settled_stopped', reason_code='current_control_blocks_resume')
     old.resume_scope = ('previous-session', 1)
     owner.config_file_path = 'life_mm_profiles.yaml'
-    owner.check_owner = MagicMock(return_value={'config_type': 'mm-session', 'recovery_state': {}})
-    owner._read_owner_async = AsyncMock(return_value={'recovery_state': {}, 'pending_intents': []})
+    owner._read_owner_async = AsyncMock(return_value={'config_type': 'mm-session', 'recovery_state': {}, 'pending_intents': []})
     owner._mutate_recovery = MagicMock()
     owner.require_recovery = MagicMock()
     owner._check_intents = MagicMock(side_effect=SubmissionBlocked('Unresolved order') if unresolved else None)

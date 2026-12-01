@@ -176,6 +176,7 @@ class BotOwnership:
         self.mm_order_ready_check = None
         self.mm_order_readiness_reason = None
         self.mm_quote_check = None
+        self._drain_mm_drawdown_checkpoint = None
         self.runtime_ready_check = None
         self.intent_scopes = {}
         self.cleanup_operation_id = None
@@ -1379,6 +1380,8 @@ class BotOwnership:
             raise cancelled
         if changed != 1:
             raise SubmissionBlocked('Could not confirm the send marker outcome.')
+        if self._drain_mm_drawdown_checkpoint is not None:
+            await self._drain_mm_drawdown_checkpoint()
         if (active_guard() is not self or self.require_owner_connection() is not physical
                 or self._order_recorder() is not recorder or self.intent_scopes.get(client_id) != scope
                 or self.version != authority['control_version'] or self.config_file_path != authority['config_file_path']
@@ -1799,6 +1802,8 @@ class BotOwnership:
                  and connector is not None and order is not None else self.mm_ready_check())
         if not ready:
             reason = getattr(self, 'mm_order_readiness_reason', None)
+            if submission and reason == 'drawdown_checkpoint_pending':
+                raise PositionCheckpointOrderWait(reason)
             if (submission and reason in ('position_checkpoint_pending', 'position_checkpoint_waiting')
                     and getattr(connector, 'name', None) == 'okx' and order is not None
                     and order.order_type == OrderType.LIMIT_MAKER and order.trade_type == TradeType.SELL
@@ -1843,9 +1848,8 @@ class BotOwnership:
             self.account_token = None
             self.account_lock.release()
 
-    def bind_mm_drawdown(self, strategy):
+    async def bind_mm_drawdown(self, strategy, row):
         """Extend the existing strategy checkpoint; peaks are bot/market scoped."""
-        row = self.check_owner()
         if row["config_type"] != "mm-session" or self.config_file_path != "life_mm_profiles.yaml":
             raise SubmissionBlocked("Managed drawdown requires the MM service identity.")
         if row["control_version"] != self.version:
@@ -1854,7 +1858,7 @@ class BotOwnership:
         policy = strategy.mm_drawdown_policy()
         bound = checkpoint.get("mm_drawdown_policy")
         if bound is not None and bound != policy:
-            self.require_recovery("drawdown_policy_mismatch")
+            await self._require_recovery_async("drawdown_policy_mismatch")
             raise SubmissionBlocked("Drawdown policy/scope changed; operator-reviewed maintenance is required.")
         try:
             peak = Decimal(checkpoint.get("max_global_pnl", "0"))
@@ -1864,7 +1868,7 @@ class BotOwnership:
                     or any(value != 0 and identity not in policy["scope"] for identity, value in peaks.items())):
                 raise ValueError("Invalid or unbound peak scope")
         except (ValueError, ArithmeticError, TypeError):
-            self.require_recovery("drawdown_checkpoint_invalid")
+            await self._require_recovery_async("drawdown_checkpoint_invalid")
             raise SubmissionBlocked("Drawdown checkpoint coverage is invalid; operator review is required.") from None
         strategy.max_global_pnl = peak
         strategy.max_pnl_by_controller = {identity: peaks.get(identity, Decimal("0")) for identity in policy["scope"]}
@@ -1872,17 +1876,22 @@ class BotOwnership:
         strategy.drawdown_exited_controllers = list(checkpoint.get("drawdown_exited_controllers", []))
         strategy._mm_drawdown_breach = checkpoint.get("mm_drawdown_breach")
         saved = strategy.mm_drawdown_checkpoint()
-        if not self.checkpoint_mm_drawdown(saved, bind_version=self.version):
+        if not await self.checkpoint_mm_drawdown(saved, bind_version=self.version):
             return False
         strategy.mm_drawdown_checkpoint_callback = self.checkpoint_mm_drawdown
+        self._drain_mm_drawdown_checkpoint = strategy.drain_mm_drawdown_checkpoint
         strategy._mm_drawdown_last_checkpoint = saved
         strategy._mm_drawdown_bound = True
         return True
 
-    def checkpoint_mm_drawdown(self, checkpoint, *, bind_version=None):
-        def save(state):
+    async def checkpoint_mm_drawdown(self, checkpoint, *, bind_version=None):
+        config_path = self.config_file_path
+
+        def save(connection, row, state):
+            if bind_version is not None and row['control_version'] != bind_version:
+                return False, False
             checkpoints = dict(state.get("strategy_checkpoints") or {})
-            previous = dict(checkpoints.get(self.config_file_path) or {})
+            previous = dict(checkpoints.get(config_path) or {})
             bound = previous.get("mm_drawdown_policy")
             if bound is not None and bound != checkpoint["mm_drawdown_policy"]:
                 raise SubmissionBlocked("Drawdown policy changed during checkpoint publication.")
@@ -1895,29 +1904,47 @@ class BotOwnership:
             if old.get("_is_stop_triggered"):
                 previous.update(_is_stop_triggered=True, drawdown_exited_controllers=old.get("drawdown_exited_controllers", []),
                                 mm_drawdown_breach=old.get("mm_drawdown_breach"))
-            checkpoints[self.config_file_path] = previous
+            checkpoints[config_path] = previous
             state["strategy_checkpoints"] = checkpoints
-        return self._mutate_recovery(save, expected_version=bind_version)
+            return True, True
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while loop.time() < deadline:
+            saved, cancelled = await self._drain_recovery_write(save, nowait=True)
+            if cancelled is not None:
+                raise cancelled
+            if saved is not None:
+                self.notify_position_checkpoint_ready()
+                return saved
+            # NOWAIT returns None only before the transaction can write.
+            await asyncio.sleep(.05)
+        raise SubmissionBlocked('Drawdown checkpoint could not acquire storage before its deadline.')
 
     @trace_runtime('startup.reconcile')
     async def reconcile(self, core):
         """Reuse connector read APIs and tracker events before adding strategy to clock."""
         handoff_outflow, self._handoff_spot_outflow = self._handoff_spot_outflow, None
-        row = self.check_owner()
         self.connectors = core.connector_manager.connectors
         self.allow_new_orders = False
-        halted = bool((row["recovery_state"] or {}).get("halt"))
-        checkpoint = (row["recovery_state"] or {}).get("strategy_checkpoints", {}).get(self.config_file_path, {})
-        for name in ("_is_stop_triggered", "drawdown_exited_controllers"):
-            if name in checkpoint and hasattr(core.strategy, name):
-                setattr(core.strategy, name, checkpoint[name])
-        if "max_global_pnl" in checkpoint and hasattr(core.strategy, "max_global_pnl"):
-            core.strategy.max_global_pnl = Decimal(checkpoint["max_global_pnl"])
-        if "max_pnl_by_controller" in checkpoint and hasattr(core.strategy, "max_pnl_by_controller"):
-            core.strategy.max_pnl_by_controller = {key: Decimal(value) for key, value in checkpoint["max_pnl_by_controller"].items()}
-        scope = getattr(getattr(core.strategy, "config", None), "mm_drawdown_scope", None)
-        if isinstance(scope, dict) and scope:
-            self.bind_mm_drawdown(core.strategy)
+        self._drain_mm_drawdown_checkpoint = None
+        try:
+            row = await self._read_owner_async()
+            halted = bool((row["recovery_state"] or {}).get("halt"))
+            checkpoint = (row["recovery_state"] or {}).get("strategy_checkpoints", {}).get(self.config_file_path, {})
+            for name in ("_is_stop_triggered", "drawdown_exited_controllers"):
+                if name in checkpoint and hasattr(core.strategy, name):
+                    setattr(core.strategy, name, checkpoint[name])
+            if "max_global_pnl" in checkpoint and hasattr(core.strategy, "max_global_pnl"):
+                core.strategy.max_global_pnl = Decimal(checkpoint["max_global_pnl"])
+            if "max_pnl_by_controller" in checkpoint and hasattr(core.strategy, "max_pnl_by_controller"):
+                core.strategy.max_pnl_by_controller = {key: Decimal(value) for key, value in checkpoint["max_pnl_by_controller"].items()}
+            scope = getattr(getattr(core.strategy, "config", None), "mm_drawdown_scope", None)
+            if isinstance(scope, dict) and scope:
+                await self.bind_mm_drawdown(core.strategy, row)
+        except BaseException:
+            self.reconciling = False
+            raise
 
         may_have_exchange_effects = False
         automatic_bootstrap = (self.automatic_recovery.status['phase'] == 'bootstrapping_recovery'
@@ -2062,7 +2089,8 @@ class BotOwnership:
                     raise SubmissionBlocked("Armed listing_bootstrap requires its original policy")
             finally:
                 self.reconciling = False
-            if (self.check_owner()["recovery_state"] or {}).get("halt"):
+            await self._wait_owner_read()
+            if ((await self._read_owner_async())["recovery_state"] or {}).get("halt"):
                 raise SubmissionBlocked("spot_outflow binding requires recovery before new orders")
         elif final_state.get("spot_outflow"):
             self.require_recovery("spot_outflow_policy_unavailable")
@@ -2530,6 +2558,7 @@ class BotOwnership:
 
         result, cancelled = await self._write_shutdown_recovery(finish, deadline, stage='final')
         if result:
+            self._drain_mm_drawdown_checkpoint = None
             resumed, reuse = result
             if resumed is not None:
                 self.automatic_recovery.status.update(resumed)

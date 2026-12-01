@@ -16,6 +16,10 @@ SCOPE = {"life_spot": {"connector_name": "okx", "trading_pair": "LIFE-USDT"},
          "life_perpetual": {"connector_name": "okx_perpetual", "trading_pair": "LIFE-USDT"}}
 
 
+class DrawdownRunner(SimpleNamespace):
+    mm_drawdown_checkpoint_pending = V2WithControllers.mm_drawdown_checkpoint_pending
+
+
 def runner(global_limit="10", controller_limit=None, spot="0", perpetual="0", *, item=None):
     config = V2WithControllersConfig(max_global_drawdown_quote=global_limit,
                                      max_controller_drawdown_quote=controller_limit, mm_drawdown_scope=SCOPE)
@@ -23,9 +27,10 @@ def runner(global_limit="10", controller_limit=None, spot="0", perpetual="0", *,
                                  _session_admitted=True, stop=MagicMock(), start=MagicMock())
     controller.revoke_session = lambda: setattr(controller, "_session_admitted", False)
     if item is None:
-        item = SimpleNamespace()
+        item = DrawdownRunner()
         for name in ("control_max_drawdown", "_control_mm_drawdown", "mm_drawdown_policy", "mm_drawdown_checkpoint",
-                     "mm_drawdown_status", "mm_drawdown_ready", "_mm_report_values", "_halt_mm_drawdown", "check_manual_kill_switch"):
+                     "mm_drawdown_status", "mm_drawdown_ready", "_mm_report_values", "_halt_mm_drawdown", "check_manual_kill_switch",
+                     "_write_mm_drawdown_checkpoints", "drain_mm_drawdown_checkpoint"):
             setattr(item, name, MethodType(getattr(V2WithControllers, name), item))
     vars(item).update(
         config=config, controllers={"life_spot": controller},
@@ -36,7 +41,8 @@ def runner(global_limit="10", controller_limit=None, spot="0", perpetual="0", *,
         executor_orchestrator=SimpleNamespace(mm_valuation_ready=lambda: True, execute_actions=MagicMock()),
         controller_reports={key: {"performance": PerformanceReport(global_pnl_quote=Decimal(value))}
                             for key, value in (("life_spot", spot), ("life_perpetual", perpetual))},
-        mm_drawdown_checkpoint_callback=MagicMock(), _mm_drawdown_last_checkpoint=None,
+        mm_drawdown_checkpoint_callback=AsyncMock(return_value=True), _mm_drawdown_last_checkpoint=None,
+        _mm_drawdown_pending=None, _mm_drawdown_writer=None, logger=MagicMock(),
         _mm_drawdown_state=None, _mm_drawdown_breach=None, _mm_drawdown_bound=False,
         _mm_started=False,
     )
@@ -49,28 +55,35 @@ def test_mm_drawdown_rejects_nonpositive_or_nonfinite_limits(limit):
         V2WithControllersConfig(max_global_drawdown_quote=limit, mm_drawdown_scope=SCOPE)
 
 
-def test_zero_floor_and_observed_peaks_use_existing_report_basis_and_checkpoint_only_changes():
+@pytest.mark.asyncio
+async def test_zero_floor_and_observed_peaks_use_existing_report_basis_and_checkpoint_only_changes():
     item = runner(spot="-2")
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     assert item.max_global_pnl == Decimal("0")
     assert item.mm_drawdown_status()["global_drawdown_quote"] == Decimal("2")
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     assert item.mm_drawdown_checkpoint_callback.call_count == 1
     item.controller_reports["life_spot"]["performance"].global_pnl_quote = Decimal("3")
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     assert item.max_global_pnl == Decimal("3")
     assert item.max_pnl_by_controller["life_spot"] == Decimal("3")
     assert item.mm_drawdown_checkpoint_callback.call_count == 2
 
 
-def test_threshold_equality_is_permitted_and_breach_uses_position_preserving_service_stop():
+@pytest.mark.asyncio
+async def test_threshold_equality_is_permitted_and_breach_uses_position_preserving_service_stop():
     item = runner(spot="-10")
     with patch("scripts.v2_with_controllers.HummingbotApplication.main_application") as app:
         item.control_max_drawdown()
+        await item.drain_mm_drawdown_checkpoint()
         assert item.mm_drawdown_ready()
         app.return_value.stop.assert_not_called()
         item.controller_reports["life_spot"]["performance"].global_pnl_quote = Decimal("-10.0000001")
         item.control_max_drawdown()
+        await item.drain_mm_drawdown_checkpoint()
     assert item._is_stop_triggered
     assert not item.controllers["life_spot"]._session_admitted
     app.return_value.stop.assert_called_once_with(mm_drawdown_reason="drawdown_global_limit")
@@ -82,19 +95,23 @@ def test_threshold_equality_is_permitted_and_breach_uses_position_preserving_ser
     item.controllers["life_spot"].start.assert_not_called()
 
 
-def test_per_controller_limit_includes_retained_disabled_controller():
+@pytest.mark.asyncio
+async def test_per_controller_limit_includes_retained_disabled_controller():
     item = runner(global_limit=None, controller_limit="5", perpetual="-6")
     with patch("scripts.v2_with_controllers.HummingbotApplication.main_application") as app:
         item.control_max_drawdown()
+        await item.drain_mm_drawdown_checkpoint()
     assert item._is_stop_triggered
     assert item.mm_drawdown_status()["breached_controller_id"] == "life_perpetual"
     app.return_value.stop.assert_called_once_with(mm_drawdown_reason="drawdown_controller_limit")
 
 
 @pytest.mark.parametrize("failure", ["stale", "report_error", "valuation", "missing", "nonfinite"])
-def test_missing_required_coverage_is_not_fresh_zero_pnl_or_a_new_peak(failure):
+@pytest.mark.asyncio
+async def test_missing_required_coverage_is_not_fresh_zero_pnl_or_a_new_peak(failure):
     item = runner()
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     if failure == "stale":
         item.controller_reports_timestamp = 990
     elif failure == "report_error":
@@ -107,6 +124,7 @@ def test_missing_required_coverage_is_not_fresh_zero_pnl_or_a_new_peak(failure):
         item.controller_reports["life_perpetual"]["performance"].global_pnl_quote = Decimal("NaN")
     assert not item.mm_drawdown_ready()
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     status = item.mm_drawdown_status()
     assert not status["ready"] and status["stale"]
     assert status["global_pnl_quote"] is None
@@ -115,44 +133,84 @@ def test_missing_required_coverage_is_not_fresh_zero_pnl_or_a_new_peak(failure):
     assert item.mm_drawdown_checkpoint_callback.call_count == 1
 
 
-def test_checkpoint_failure_cannot_allow_new_risk_or_become_optional_report_error():
+@pytest.mark.asyncio
+async def test_checkpoint_failure_cannot_allow_new_risk_or_become_optional_report_error():
     item = runner(spot="5")
     item.mm_drawdown_checkpoint_callback.side_effect = RuntimeError("private-database-input")
     with patch("scripts.v2_with_controllers.HummingbotApplication.main_application") as app:
-        with pytest.raises(RuntimeError):
-            item.control_max_drawdown()
+        item.control_max_drawdown()
+        await item.drain_mm_drawdown_checkpoint()
     assert not item.mm_drawdown_ready()
     assert item._is_stop_triggered
     app.return_value.stop.assert_called_once_with(mm_drawdown_reason="drawdown_checkpoint_unavailable")
 
 
-def test_restored_peaks_and_breach_do_not_depend_on_current_controller_selection():
+@pytest.mark.asyncio
+async def test_drawdown_writer_coalesces_peaks_and_latches_a_breach_before_commit():
+    item = runner(spot='5')
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def write(checkpoint):
+        entered.set()
+        await release.wait()
+        return True
+
+    item.mm_drawdown_checkpoint_callback.side_effect = write
+    report = item.controller_reports['life_spot']['performance']
+    item.control_max_drawdown()
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        with patch('scripts.v2_with_controllers.HummingbotApplication.main_application') as app:
+            for pnl in ('6', '7', '-4'):
+                report.global_pnl_quote = Decimal(pnl)
+                item.control_max_drawdown()
+            app.return_value.stop.assert_called_once_with(mm_drawdown_reason='drawdown_global_limit')
+        assert item.mm_drawdown_checkpoint_pending and not item.mm_drawdown_ready()
+        assert not item.controllers['life_spot']._session_admitted
+        assert item.mm_drawdown_checkpoint_callback.await_count == 1
+    finally:
+        release.set()
+        await item.drain_mm_drawdown_checkpoint()
+    saved = [call.args[0] for call in item.mm_drawdown_checkpoint_callback.await_args_list]
+    assert [checkpoint['max_global_pnl'] for checkpoint in saved] == ['5', '7']
+    assert saved[1]['_is_stop_triggered'] and saved[1]['mm_drawdown_breach']['reason_code'] == 'drawdown_global_limit'
+    assert not item.mm_drawdown_checkpoint_pending
+
+
+@pytest.mark.asyncio
+async def test_restored_peaks_and_breach_do_not_depend_on_current_controller_selection():
     old = runner(spot="30", perpetual="70")
     old.control_max_drawdown()
+    await old.drain_mm_drawdown_checkpoint()
     saved = old.mm_drawdown_checkpoint()
     current = runner(spot="0", perpetual="89")
     current.max_global_pnl = Decimal(saved["max_global_pnl"])
     current.max_pnl_by_controller = {key: Decimal(value) for key, value in saved["max_pnl_by_controller"].items()}
     with patch("scripts.v2_with_controllers.HummingbotApplication.main_application"):
         current.control_max_drawdown()
+        await current.drain_mm_drawdown_checkpoint()
     assert current._is_stop_triggered
     assert current.max_global_pnl == Decimal("100")
     assert current.mm_drawdown_policy() == old.mm_drawdown_policy()
 
 
-def test_new_report_cache_activity_cannot_certify_an_old_drawdown_decision():
+@pytest.mark.asyncio
+async def test_new_report_cache_activity_cannot_certify_an_old_drawdown_decision():
     item = runner()
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     item.market_data_provider.time = lambda: 1010
     item.controller_reports_timestamp = 1010
     assert not item.mm_drawdown_ready()
     assert item.mm_drawdown_status()["stale"]
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     assert item.mm_drawdown_ready()
 
 
 @pytest.mark.parametrize('outcome', ['ready', 'breach', 'unavailable'])
-def test_reconciled_runtime_checks_its_first_drawdown_before_the_clock_tick(outcome):
+@pytest.mark.asyncio
+async def test_reconciled_runtime_checks_its_first_drawdown_before_the_clock_tick(outcome):
     item = runner(spot='-11' if outcome == 'breach' else '-2', item=V2WithControllers.__new__(V2WithControllers))
     item._mm_drawdown_bound = True
     item.controller_reports_timestamp = None
@@ -165,6 +223,7 @@ def test_reconciled_runtime_checks_its_first_drawdown_before_the_clock_tick(outc
             patch('time.time', return_value=1000), \
             patch('scripts.v2_with_controllers.HummingbotApplication.main_application') as app:
         item.start(None, 1000)
+        await item.drain_mm_drawdown_checkpoint()
     parent.assert_called_once_with(None, 1000)
     assert item.mm_drawdown_ready() is (outcome == 'ready')
     if outcome == 'breach':
@@ -190,15 +249,18 @@ async def test_checkpoint_report_rechecks_drawdown_before_the_next_tick(blocked,
     )
     runtime.get_all_reports = MagicMock(side_effect=[blocked(), recovered, recovered])
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
 
     item.update_executors_info()
     assert not controller.executors_update_event.is_set()
     assert not item.mm_drawdown_ready()
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     runtime.mm_valuation_ready = lambda: outcome != "valuation_missing"
     runtime._position_checkpoint_task.set_result(None)
     with patch("time.time", return_value=1000), patch("scripts.v2_with_controllers.HummingbotApplication.main_application") as app:
         ExecutorOrchestrator._position_checkpoint_done(runtime, runtime._position_checkpoint_task)
+        await item.drain_mm_drawdown_checkpoint()
     assert item.controller_reports_error is None
     assert item.mm_drawdown_ready() is (outcome == "ready")
     if outcome == "breach":
@@ -260,6 +322,7 @@ async def test_retained_valuation_completes_drawdown_without_waiting_for_tick(pn
         item.start(None, 1000)
         assert not item.mm_drawdown_ready()
         await item.initialize_mm_valuations()
+        await item.drain_mm_drawdown_checkpoint()
     source._update_trading_rules.assert_not_awaited()
     item.market_data_provider.acquire_order_books.assert_awaited_once_with('okx_perpetual', ['LIFE-USDT'], item)
     assert item.mm_drawdown_ready() is (pnl == '-2')
@@ -301,14 +364,17 @@ def test_legacy_runner_keeps_original_threshold_dispatch_and_zero_disable():
     assert item.check_max_global_drawdown.call_count == 1
 
 
-def test_stopped_drawdown_status_preserves_peak_and_breach_without_inventing_current_pnl():
+@pytest.mark.asyncio
+async def test_stopped_drawdown_status_preserves_peak_and_breach_without_inventing_current_pnl():
     from hummingbot.cli.admin_models import DrawdownStatus
     from hummingbot.core.mm_drawdown import checkpoint_drawdown_status
     item = runner(spot="20")
     item.control_max_drawdown()
+    await item.drain_mm_drawdown_checkpoint()
     item.controller_reports["life_spot"]["performance"].global_pnl_quote = Decimal("9")
     with patch("scripts.v2_with_controllers.HummingbotApplication.main_application"):
         item.control_max_drawdown()
+        await item.drain_mm_drawdown_checkpoint()
     stopped = checkpoint_drawdown_status(item.mm_drawdown_checkpoint())
     data = DrawdownStatus.model_validate(stopped).model_dump(mode="json")
     assert data["global_peak_quote"] == "20" and data["global_pnl_quote"] is None

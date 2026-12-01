@@ -61,6 +61,30 @@ async def test_final_shutdown_snapshot_persists_drawdown_as_json_without_a_custo
     item.owner.release.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_drawdown_stop_closes_admission_before_its_async_halt_write():
+    item = host()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def write(reason):
+        entered.set()
+        await release.wait()
+
+    item.owner = MagicMock(allow_new_orders=True, _require_recovery_async=AsyncMock(side_effect=write))
+    item.hb.trading_core._is_running = False
+    item.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+    assert not item.owner.allow_new_orders and not item.running and item.halt_requested
+    item.owner.require_recovery.assert_not_called()
+    stopped = asyncio.create_task(item.stop_core())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not stopped.done()
+    finally:
+        release.set()
+        assert await asyncio.wait_for(stopped, 2)
+    item.owner._require_recovery_async.assert_awaited_once_with('drawdown_global_limit')
+
+
 def test_reporting_failure_preserves_control_snapshot_but_invalidates_old_observations(monkeypatch):
     item = host()
     item.observations.reporting = {"accounts": [{"account_id": "a", "environment": "demo", "balances": []}]}
