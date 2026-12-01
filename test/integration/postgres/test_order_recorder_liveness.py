@@ -179,8 +179,13 @@ def tracked_fill(owned):
 
 def test_managed_fill_row_wait_expires_without_acknowledging(owned, tracked_fill, monkeypatch):
     tracker, order, trade = tracked_fill
-    monkeypatch.setattr(markets_recorder, '_ORDER_FENCE_RETRY_SECONDS', .25)
     attempts = []
+    retry_budget = 5
+    loop_time = owned.loop.time
+    monkeypatch.setattr(markets_recorder, '_ORDER_FENCE_RETRY_SECONDS', retry_budget)
+    # Expire the budget after PostgreSQL observes the retry, regardless of
+    # how much CPU the runner schedules during the first recorder write.
+    monkeypatch.setattr(owned.loop, 'time', lambda: loop_time() + (retry_budget if len(attempts) >= 2 else 0))
 
     def mark_attempt(connection, cursor, statement, *args):
         if 'FOR SHARE NOWAIT' in statement:

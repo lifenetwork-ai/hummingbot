@@ -1,6 +1,8 @@
 """Shutdown reuses one strong proof per phase, never across the checkpoint."""
 import asyncio
 import copy
+import threading
+from contextlib import ExitStack
 from decimal import Decimal
 from test.hummingbot.strategy_v2.controllers.test_quote_guard import order as make_order
 from test.integration.postgres.test_ownership import owned as _owned, reconciliation_core
@@ -9,14 +11,17 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import text
 
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import TradeFeeSchema
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESPACE
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -207,6 +212,73 @@ def test_one_strong_canceled_buy_proof_per_phase_fits_native_shutdown_deadline(o
     assert order.executed_amount_quote == 20
     assert owned.owner.spot_outflow.status()['recorded_net_outflow_quote'] == Decimal('20.2')
     assert owned.owner.spot_outflow.status()['reserved_quote'] == 0
+    assert not owned.store.read()['recovery_state'].get('halt')
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 1
+
+
+@pytest.mark.parametrize('lock_lost', [False, True])
+def test_stop_proves_canceled_buy_while_the_owner_read_and_pool_overlap(owned, monkeypatch, lock_lost):
+    core, order, _, _, requests = canceled_buy(owned, monkeypatch)
+    owner = owned.owner
+    entered, release = asyncio.Event(), threading.Event()
+    execute_read = owner._execute_owner_read
+    wait_owner_read = owner._wait_owner_read
+
+    def hold_read(connection, statement, parameters):
+        owned.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        if lock_lost:
+            with connection.begin():
+                assert connection.scalar(text('SELECT pg_advisory_unlock(:namespace, :key)'),
+                                         {'namespace': OWNER_NAMESPACE, 'key': OWNER_KEY})
+        return execute_read(connection, statement, parameters)
+
+    async def shutdown(**kwargs):
+        waiting_for_owner = owned.loop.create_future()
+
+        async def report_owner_wait():
+            if not waiting_for_owner.done():
+                waiting_for_owner.set_result(None)
+            return await wait_owner_read()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, '_execute_owner_read', hold_read)
+            keepalive = asyncio.create_task(owner._read_owner_async(identity_only=True))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                patch.setattr(owner, '_wait_owner_read', report_owner_wait)
+                with ExitStack() as connections:
+                    pool = owned.engine.pool
+                    for _ in range(pool.size() - pool.checkedout()):
+                        connections.enter_context(owned.engine.connect())
+                    proof = asyncio.create_task(core.before_position_checkpoint({'a': ('okx', order)}))
+                    done, _ = await asyncio.wait({proof, waiting_for_owner}, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+                    if proof in done:
+                        await proof  # Surface a premature ownership failure.
+                    assert done == {waiting_for_owner} and not requests
+                    assert not owner.allow_new_orders
+            finally:
+                release.set()
+                await asyncio.gather(keepalive, return_exceptions=True)
+        assert Decimal((await proof)['a']['executed_amount_base']) == 2
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = shutdown
+    owned.store.control(expected_version=1, desired_state='stopped')
+    if lock_lost:
+        with pytest.raises(OwnershipLost) as error:
+            owned.loop.run_until_complete(owner.shutdown_core(core))
+        assert error.value.reason_code == 'ownership_identity_mismatch'
+        assert owner.lost and not requests
+        assert owned.store.read()['recovery_state']['halt']
+        assert owner.spot_outflow.status()['reserved_quote'] > 0
+        return
+    assert owned.loop.run_until_complete(owner.shutdown_core(core))
+    assert requests == ['status', 'fills', 'status', 'status', 'fills']
+    assert owner.spot_outflow.status()['reserved_quote'] == 0
+    assert not owner.lost
     assert not owned.store.read()['recovery_state'].get('halt')
     with owned.manager.get_new_session() as db:
         assert db.query(TradeFill).count() == 1

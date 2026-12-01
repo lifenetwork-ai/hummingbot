@@ -627,6 +627,59 @@ def test_recovery_cancels_and_drains_the_bounded_venue_workers(managed_native):
     assert transport.call.await_count == 1 and not context.owner.allow_new_orders
 
 
+def test_cold_recovery_consults_each_order_before_retrying_not_found(managed_native):
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    context, exchange, recorder, transport = managed_native
+    clone_pending(context, 'later-order')
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    first_waiting = asyncio.Event()
+    notes = recovery.note_bootstrap_wait
+    read_bootstrap = recovery._read_bootstrap
+    calls = []
+
+    def ordered_bootstrap(*args):
+        anchors, attempts, bindings = read_bootstrap(*args)
+        return anchors, sorted(attempts, key=lambda attempt: attempt['order_id']), bindings
+
+    async def read(order):
+        identity = order.client_order_id
+        calls.append(identity)
+        if identity == 'auto-order':
+            raise OKXOrderNotFoundError('51603')
+        venue = dict(clOrdId=identity, ordId='venue-later', instId='BTC-USDT', side='buy', ordType='post_only',
+                     px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+        return {'code': '0', 'data': [venue]}
+
+    async def note(*args, **kwargs):
+        await notes(*args, **kwargs)
+        first_waiting.set()
+
+    async def exercise():
+        restoring = asyncio.create_task(recovery.restore(core))
+        try:
+            await asyncio.wait_for(first_waiting.wait(), 3)
+            assert calls.count('auto-order') == 1 and calls.count('later-order') == 2
+            with context.manager.get_new_session() as session:
+                assert session.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
+                assert session.get(SubmissionAttempt, 'later-order').state == 'acknowledged'
+            assert not restoring.done()
+        finally:
+            restoring.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await restoring
+
+    with (
+        patch.object(exchange, '_request_order_update', AsyncMock(side_effect=read)),
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+        patch.object(recovery, '_read_bootstrap', side_effect=ordered_bootstrap),
+        patch.object(recovery, 'note_bootstrap_wait', side_effect=note),
+    ):
+        context.loop.run_until_complete(exercise())
+    assert transport.call.await_count == 1 and not context.owner.allow_new_orders
+
+
 def test_previous_owner_and_current_risk_halt_cannot_use_scoped_admission(managed_native):
     from hummingbot.core.bot_ownership import BotOwnership, OwnershipLost
     from hummingbot.core.order_submission_guard import SubmissionBlocked

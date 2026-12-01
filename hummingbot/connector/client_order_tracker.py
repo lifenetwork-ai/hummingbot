@@ -279,16 +279,19 @@ class ClientOrderTracker:
             tracking[order.client_order_id] = staged.to_json()
         committed, cancelled = await recorder.persist_fill(self._connector, evt, tracking)
         order.update_with_trade_update(update)
-        self.logger().info(
-            f"The {order.trade_type.name.upper()} order {order.client_order_id} "
-            f"amounting to {order.executed_amount_base}/{order.amount} {order.base_asset} "
-            f"has been filled at {update.fill_price} {order.quote_asset}."
-        )
-        recorder.finish_recorded_fill(self._connector, evt, committed)
-        recorder.publish_recorded_order_event(self._connector, MarketEvent.OrderFilled, evt)
+        self._publish_recorded_trade(recorder, order, evt, committed)
         if cancelled is not None:
             raise cancelled
         return True
+
+    def _publish_recorded_trade(self, recorder, order, evt, committed):
+        self.logger().info(
+            f"The {order.trade_type.name.upper()} order {order.client_order_id} "
+            f"amounting to {order.executed_amount_base}/{order.amount} {order.base_asset} "
+            f"has been filled at {evt.price} {order.quote_asset}."
+        )
+        recorder.finish_recorded_fill(self._connector, evt, committed)
+        recorder.publish_recorded_order_event(self._connector, MarketEvent.OrderFilled, evt)
 
     async def persist_proved_trade(self, recorder, order, update):
         """Record complete venue evidence while the caller holds the recorder lock."""
@@ -301,6 +304,45 @@ class ClientOrderTracker:
         evt = evt._replace(timestamp=update.fill_timestamp)
         committed, cancelled = await recorder.persist_fill(self._connector, evt, dict(self._connector.tracking_states))
         recorder.finish_recorded_fill(self._connector, evt, committed)
+        if cancelled is not None:
+            raise cancelled
+
+    async def persist_proved_trades(self, recorder, order, updates):
+        """Commit one order's verified fills together before publishing any of them."""
+        if not updates:
+            return
+        if len(updates) == 1:
+            await self.persist_proved_trade(recorder, order, updates[0])
+            return
+
+        native = self.all_fillable_orders.get(order.client_order_id)
+        staged = None
+        if native is not None:
+            staged = copy(native)
+            staged.order_fills = dict(native.order_fills)
+            staged.completely_filled_event = asyncio.Event()
+        events, publish = [], []
+        for update in updates:
+            applied = False
+            if staged is not None:
+                previous_amount = staged.executed_amount_base
+                applied = staged.update_with_trade_update(update) and staged.executed_amount_base > previous_amount
+            evt = self._filled_event(native if applied else order, update.fill_base_amount, update.fill_price, update.fee,
+                                     update.trade_id, update.exchange_order_id, update.fill_timestamp)
+            events.append(evt if applied else evt._replace(timestamp=update.fill_timestamp))
+            publish.append(applied)
+        tracking = dict(self._connector.tracking_states)
+        if staged is not None and order.client_order_id in tracking:
+            tracking[order.client_order_id] = staged.to_json()
+
+        committed, cancelled = await recorder.persist_fill_batch(self._connector, events, tracking)
+        for update, evt, recorded, applied in zip(updates, events, committed, publish):
+            if native is not None:
+                native.update_with_trade_update(update)
+            if applied:
+                self._publish_recorded_trade(recorder, native, evt, recorded)
+            else:
+                recorder.finish_recorded_fill(self._connector, evt, recorded)
         if cancelled is not None:
             raise cancelled
 

@@ -346,7 +346,7 @@ class SpotOutflowGuard:
             self.terminal_pending.pop(client_id)
             self.terminal_pending[client_id] = None
             try:
-                if not self._confirm_committed_fill(client_id) and not await asyncio.wait_for(confirm(client_id), timeout=10):
+                if not await self._confirm_committed_fill(client_id) and not await asyncio.wait_for(confirm(client_id), timeout=10):
                     self._terminal_failure(client_id, 'not_terminal')
                     continue
             except (ValueError, OSError, asyncio.TimeoutError, KeyError, ArithmeticError) as error:
@@ -357,16 +357,16 @@ class SpotOutflowGuard:
             raise SubmissionBlocked("spot_outflow terminal fill reconciliation is incomplete")
         return bool(candidates and not self.terminal_pending)
 
-    def _confirm_committed_fill(self, client_id):
+    async def _confirm_committed_fill(self, client_id):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         connector, order = self.orders[client_id]
-        if not committed_full_fill(self.projection, connector, order):
+        if order.current_state != OrderState.FILLED:
             return False
+        await self.owner._read_owner_async(identity_only=True)
         recorder = MarketsRecorder._shared_instance
         if (self.reason_code is not None or recorder is None or recorder.sql_manager.engine is not self.owner.engine
-                or not self._identity_matches()):
+                or not self._identity_matches() or not committed_full_fill(self.projection, connector, order)):
             return False
-        self.owner.check_owner()
         recorder.sql_manager.assert_persistence_healthy()
         self.projection.confirm_terminal(client_id, order.amount)
         return True
@@ -384,15 +384,17 @@ class SpotOutflowGuard:
                                                OrderState.OPEN, OrderState.PARTIALLY_FILLED)
                 or retained is None or retained[0] is not connector or retained[1] is not order):
             return False
-        self._check_terminal_identity(connector, order)
+        await self._check_terminal_identity(connector, order)
         self.mark_terminal_pending(order.client_order_id)
         if not await self._confirm(order.client_order_id, apply_terminal=True, retry_deadline=retry_deadline):
             return False  # Stale/nonterminal venue data retains the native polling path.
         self._forget_terminal_order(order.client_order_id)
         return True
 
-    def _check_terminal_identity(self, connector, order):
-        self.owner.check_owner()
+    async def _check_terminal_identity(self, connector, order):
+        # Share an in-flight read of the dedicated owner session. A busy
+        # recorder pool must not turn a provable cancellation into a HALT.
+        await self.owner._read_owner_async(identity_only=True)
         retained = self.orders.get(order.client_order_id, (None, None))
         if not self._identity_matches() or retained[0] is not connector or retained[1] is not order:
             raise SubmissionBlocked('spot_outflow terminal order/account identity changed')
@@ -493,7 +495,7 @@ class SpotOutflowGuard:
         self.terminal_stages[client_id] = 'recording'
         recorder = MarketsRecorder._shared_instance
         async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
-            self._check_terminal_identity(connector, order)
+            await self._check_terminal_identity(connector, order)
             recorded_order, recorded_terms = self._recorded_creations.get(client_id, (None, None))
             terms = (order.exchange_order_id, order.trading_pair, order.order_type,
                      order.amount, order.price, order.creation_timestamp)
@@ -509,6 +511,7 @@ class SpotOutflowGuard:
                 recorder.finish_recorded_order_creation(connector, created)
                 if cancelled is not None:
                     raise cancelled
+            pending_fills = []
             for raw in fills.values():
                 fill = connector._trade_update_from_fill(order, raw)
                 native = order.order_fills.get(fill.trade_id)
@@ -518,14 +521,16 @@ class SpotOutflowGuard:
                 if not (native is not None
                         and native._replace(fill_timestamp=fill.fill_timestamp, is_taker=fill.is_taker) == fill
                         and committed_fill_receipt(self.projection, connector, order, fill.trade_id, fill) is not None):
-                    await connector._order_tracker.persist_proved_trade(recorder, order, fill)
+                    pending_fills.append(fill)
+            if pending_fills:
+                await connector._order_tracker.persist_proved_trades(recorder, order, pending_fills)
             recorder.sql_manager.assert_persistence_healthy()
         if apply_terminal:
             # Keep native fill-before-terminal ordering. The converter is the
             # connector's normal polling converter; it performs no second GET.
             await connector._order_tracker.process_order_update(
                 connector._order_update_from_data(order, final['data'][0]))
-            self._check_terminal_identity(connector, order)
+            await self._check_terminal_identity(connector, order)
             if order.executed_amount_base != total:
                 raise ValueError('Native terminal fill quantity does not match the proof')
         self.projection.confirm_terminal(client_id, total)

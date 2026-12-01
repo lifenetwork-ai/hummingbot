@@ -2253,7 +2253,7 @@ class BotOwnership:
         self.allow_new_orders = False
         self.reconciling = False
         deadline = asyncio.get_running_loop().time() + timeout
-        row = self.check_owner()
+        row = await self._read_owner_async()
         strategy = core.strategy
         was_halted = recoverable_shutdown = retiring = False
 
@@ -2357,7 +2357,7 @@ class BotOwnership:
                 if cancellation is not None:
                     await asyncio.shield(cancellation)
                 while any(not order.is_done and order.client_order_id not in deferred for order in orders):
-                    self.check_owner()
+                    await self._read_owner_async(identity_only=True)
                     await asyncio.sleep(0.1)
                     await self._refresh_orders(connector, [order for order in orders
                                                            if not order.is_done and order.client_order_id not in deferred],
@@ -2462,7 +2462,7 @@ class BotOwnership:
         with self.engine.connect() as connection:
             unresolved = connection.execute(select(Order.id).where(
                 Order.creation_pending.is_(True), Order.id.not_in(deferred)).limit(1)).first()
-        finishing_row = self.check_owner()
+        finishing_row = await self._read_owner_async()
         recovery = finishing_row["recovery_state"] or {}
         if unresolved or recovery.get("pending_mutations"):
             return False

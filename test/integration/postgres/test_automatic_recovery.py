@@ -3,7 +3,7 @@ import asyncio
 import json
 import threading
 import time
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from decimal import Decimal
 from test.integration.postgres.test_ownership import owned as owned_fixture
 from types import SimpleNamespace
@@ -245,6 +245,62 @@ def test_verified_unknown_send_recovers_automatically_without_a_second_post(mana
     assert transport.call.await_count == 1
 
 
+@pytest.mark.parametrize('interrupt', [False, True])
+def test_recovery_commits_complete_fill_proof_as_one_transaction(managed_native, interrupt):
+    from hummingbot.core.event.event_logger import EventLogger
+    from hummingbot.core.event.events import MarketEvent
+    from hummingbot.model.trade_fill import TradeFill
+
+    context, exchange, recorder, _ = managed_native
+    recovery = context.owner.automatic_recovery
+    order = exchange.in_flight_orders['auto-order']
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    venue = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                 px='100', sz='.1', accFillSz='.09', uTime='1700000001004', state='partially_filled')
+    fills = [dict(tradeId=f'fill-{index}', ordId='venue-auto', instId='BTC-USDT', side='buy', fillSz='.03',
+                  fillPx='100', fee='-.01', feeCcy='USDT', ts=str(1700000001000 + index)) for index in range(3)]
+    commits, fill_transactions = [], set()
+    stage = recorder._stage_fill
+    published = EventLogger()
+    exchange.add_listener(MarketEvent.OrderFilled, published)
+
+    def stage_fill(session, event_tag, market, evt, *args, **kwargs):
+        if interrupt and evt.exchange_trade_id == 'fill-1':
+            raise OSError('injected second fill failure')
+        return stage(session, event_tag, market, evt, *args, **kwargs)
+
+    def before_sql(connection, cursor, statement, parameters, execution_context, executemany):
+        if statement.startswith('INSERT INTO trade_fills'):
+            fill_transactions.add(connection)
+
+    def commit(connection):
+        if connection in fill_transactions:
+            fill_transactions.remove(connection)
+            commits.append(recorder.order_writes.locked())
+
+    event.listen(context.engine, 'before_cursor_execute', before_sql)
+    event.listen(context.engine, 'commit', commit)
+    try:
+        with (
+            patch.object(exchange, '_request_order_update', AsyncMock(return_value={'code': '0', 'data': [venue]})),
+            patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': fills})),
+            patch.object(recorder, '_stage_fill', side_effect=stage_fill),
+            pytest.raises(OSError, match='second fill failure') if interrupt else nullcontext(),
+        ):
+            context.loop.run_until_complete(recovery._merge(core, exchange, recovery._attempt('auto-order'), order))
+            if not interrupt:
+                context.loop.run_until_complete(recovery._merge(core, exchange, recovery._attempt('auto-order'), order))
+    finally:
+        event.remove(context.engine, 'before_cursor_execute', before_sql)
+        event.remove(context.engine, 'commit', commit)
+        exchange.remove_listener(MarketEvent.OrderFilled, published)
+    assert commits == ([] if interrupt else [True])
+    assert [fill.exchange_trade_id for fill in published.event_log] == ([] if interrupt else ['fill-0', 'fill-1', 'fill-2'])
+    with context.manager.get_new_session() as db:
+        assert db.query(TradeFill).filter_by(order_id='auto-order').count() == (0 if interrupt else 3)
+    assert order.executed_amount_base == Decimal('0' if interrupt else '.09')
+
+
 def test_repeated_not_found_does_not_retire_an_uncertain_native_order(managed_native):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
     from hummingbot.core.data_type.in_flight_order import OrderState
@@ -384,14 +440,18 @@ def test_random_step_resumes_uncertain_sell_recovery_on_the_same_owner(disconnec
         task = asyncio.create_task(owner.reconcile(core))
         try:
             await asyncio.wait_for(missing.wait(), 2)
+            reported = {}
             async with asyncio.timeout(2):
-                while not task.done() and recovery.status['reason_code'] != 'order_not_found_inconclusive':
+                while not task.done():
+                    # Recovery updates its in-memory status before the worker commits it.
+                    saved_state = await asyncio.to_thread(context.store.read)
+                    reported = saved_state['recovery_state']['automatic_recovery']
+                    if (reported['phase'], reported['reason_code']) == ('bootstrapping_recovery', 'order_not_found_inconclusive'):
+                        break
                     await asyncio.sleep(.01)
-            # Before the fix this raises 51603 and persists a technical HALT.
             if task.done():
                 await task
             assert not owner.allow_new_orders and not context.store.read()['recovery_state'].get('halt')
-            reported = context.store.read()['recovery_state']['automatic_recovery']
             assert reported['phase'] == 'bootstrapping_recovery' and reported['reason_code'] == 'order_not_found_inconclusive'
             with context.manager.get_new_session() as db:
                 assert db.get(Order, 'auto-order').creation_pending and db.query(TradeFill).count() == 0

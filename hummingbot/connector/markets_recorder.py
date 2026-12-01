@@ -1660,7 +1660,18 @@ class MarketsRecorder:
             self._stage_fill, MarketEvent.OrderFilled.value, market, evt, self._fill_quote_fee(evt), tracking_states,
         )
 
-    def _stage_fill(self, session, event_tag, market, evt, fee_in_quote=_QUOTE_FEE_NOT_CALCULATED, tracking_states=None):
+    async def persist_fill_batch(self, market, events, tracking_states):
+        fees = [self._fill_quote_fee(event) for event in events]
+
+        def stage(session):
+            return [self._stage_fill(session, MarketEvent.OrderFilled.value, market, event, fee, tracking_states,
+                                     save_tracking=index == len(events) - 1)
+                    for index, (event, fee) in enumerate(zip(events, fees))]
+
+        return await self._run_native_write(stage)
+
+    def _stage_fill(self, session, event_tag, market, evt, fee_in_quote=_QUOTE_FEE_NOT_CALCULATED, tracking_states=None,
+                    *, save_tracking=True):
         base_asset, quote_asset = evt.trading_pair.split("-")
         timestamp: int = int(evt.timestamp * 1e3) if evt.timestamp is not None else self.db_timestamp
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
@@ -1675,12 +1686,14 @@ class MarketsRecorder:
                     or existing_fill.amount != evt.amount or existing_fill.trade_type != evt.trade_type.name
                     or not self._same_trade_fee(existing_fill.trade_fee, evt.trade_fee.to_json())):
                 raise ValueError("Duplicate fill identity has conflicting economic values.")
-            self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
+            if save_tracking:
+                self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
         else:
             if fee_in_quote is _QUOTE_FEE_NOT_CALCULATED:
                 fee_in_quote = self._fill_quote_fee(evt)
             existing_fill = self._store_fill(session, market, evt, order_record, timestamp, event_type.name,
-                                             base_asset, quote_asset, fee_in_quote, tracking_states=tracking_states)
+                                             base_asset, quote_asset, fee_in_quote, tracking_states=tracking_states,
+                                             save_tracking=save_tracking)
         committed = {key: getattr(existing_fill, key) for key in (
             "market", "symbol", "timestamp", "order_id", "exchange_trade_id", "trade_type", "price", "amount", "trade_fee")}
         committed['late_held_fill'] = getattr(existing_fill, 'runtime_late_application', False)
@@ -1711,7 +1724,7 @@ class MarketsRecorder:
 
     def _store_fill(self, session: Session, market: ConnectorBase, evt: OrderFilledEvent,
                     order_record: Optional[Order], timestamp: int, status: str, base_asset: str, quote_asset: str,
-                    fee_in_quote, *, tracking_states=None):
+                    fee_in_quote, *, tracking_states=None, save_tracking=True):
         config_file_path, strategy_name = self._event_configuration(session, market, order_record)
         if order_record is None:
             # Preserve FKs even when exchange fill updates precede the create ack.
@@ -1759,7 +1772,8 @@ class MarketsRecorder:
         if order_record.cleanup_operation_id is not None:
             from hummingbot.model.cleanup_positions import apply_cleanup_fill
             apply_cleanup_fill(session, order_record, trade_fill_record)
-        self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
+        if save_tracking:
+            self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
         return trade_fill_record
 
     def _did_complete_funding_payment(self,

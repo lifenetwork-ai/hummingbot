@@ -430,7 +430,7 @@ async def test_unattempted_terminal_work_keeps_buy_blocked_without_failure_backo
     guard.projection = SimpleNamespace(reason=lambda: None)
     guard.reason_code = None
     guard._identity_matches = lambda: True
-    guard._confirm_committed_fill = lambda identity: False
+    guard._confirm_committed_fill = AsyncMock(return_value=False)
     attempts = []
 
     async def confirm(identity):
@@ -470,7 +470,7 @@ async def test_actual_terminal_proof_failure_keeps_incident_and_retry_backoff():
     guard.projection = SimpleNamespace(reason=lambda: None)
     guard.reason_code = None
     guard._identity_matches = lambda: True
-    guard._confirm_committed_fill = lambda identity: False
+    guard._confirm_committed_fill = AsyncMock(return_value=False)
 
     async def confirm(identity):
         guard.terminal_stages[identity] = 'order_read'
@@ -502,7 +502,7 @@ async def test_terminal_notification_keeps_one_worker_and_respects_failure_backo
     item.running = True
     item.next_outflow_poll = time.monotonic() + 60
     guard.projection = SimpleNamespace()
-    guard._confirm_committed_fill = lambda identity: False
+    guard._confirm_committed_fill = AsyncMock(return_value=False)
     started, fail = asyncio.Event(), asyncio.Event()
 
     async def confirm(identity):

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
 
@@ -14,7 +15,7 @@ def guard_with_pending(count=9):
                                                      max_net_outflow_quote='100', fee_allowance_rate='.01'))
     for index in range(count):
         identity = f'order-{index}'
-        guard.orders[identity] = (None, SimpleNamespace(is_done=True))
+        guard.orders[identity] = (None, SimpleNamespace(is_done=True, current_state=OrderState.CANCELED))
         guard.mark_terminal_pending(identity)
     return guard
 
@@ -76,7 +77,7 @@ def test_unsent_removal_and_new_arrival_during_proof_do_not_resurrect_queue_entr
         attempts.append(identity)
         if identity == first:
             guard.release_unsent(removed)
-            guard.orders['new'] = (None, SimpleNamespace(is_done=True))
+            guard.orders['new'] = (None, SimpleNamespace(is_done=True, current_state=OrderState.CANCELED))
             guard.mark_terminal_pending('new')
         return False
 

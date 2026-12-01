@@ -113,7 +113,7 @@ def test_uncertain_or_conflicting_execution_cannot_replace_exchange_terminal_pro
 def test_terminal_failure_reports_fixed_stage_without_exception_payload(stage, caplog):
     guard = SpotOutflowGuard(SimpleNamespace(), dict(trading_pair='BTC-USDT', window_seconds=60,
                                                      max_net_outflow_quote='100', fee_allowance_rate='.01'))
-    guard.orders['buy'] = (None, SimpleNamespace(is_done=True))
+    guard.orders['buy'] = (None, SimpleNamespace(is_done=True, current_state=OrderState.CANCELED))
 
     async def unavailable(identity):
         guard.terminal_stages[identity] = stage
@@ -135,7 +135,7 @@ def test_terminal_failure_reports_fixed_stage_without_exception_payload(stage, c
 def test_a_released_order_cannot_leave_diagnostics_after_an_inflight_reader_fails():
     guard = SpotOutflowGuard(SimpleNamespace(), dict(trading_pair='BTC-USDT', window_seconds=60,
                                                      max_net_outflow_quote='100', fee_allowance_rate='.01'))
-    guard.orders['buy'] = (None, SimpleNamespace(is_done=True))
+    guard.orders['buy'] = (None, SimpleNamespace(is_done=True, current_state=OrderState.CANCELED))
 
     async def released(identity):
         guard.release_unsent(identity)

@@ -996,7 +996,8 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
             row = self.state()
             state = row['recovery_state']
             checkpoint = state.get('strategy_checkpoints', {}).get('life_mm_profiles.yaml', {})
-            return dict(halt=state.get('halt'), reason=state.get('reason'), runtime_active=state.get('runtime_active'),
+            return dict(halt=state.get('halt'), halt_kind=state.get('halt_kind'), reason=state.get('reason'),
+                        runtime_active=state.get('runtime_active'),
                         shutdown_incomplete=state.get('shutdown_incomplete'),
                         pending_mutations=bool(state.get('pending_mutations')),
                         stopped_checkpoint=checkpoint.get('_is_stop_triggered'))
@@ -1070,8 +1071,11 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
                                                             no_operator_start_or_stop_during_handoff=True)
         self.mm_command(port, 'stop')
         assert all(order['state'] in ('filled', 'canceled') for order in self.ledger()['orders'])
+        stopped = self.state()
+        assert (stopped['owner_uuid'], stopped['owner_generation']) == (
+            after_handoff['owner_uuid'], after_handoff['owner_generation']), 'Stop restarted the engine.'
+        assert not stopped['recovery_state'].get('halt'), recovery_summary()
         self.metrics['until_stopped_random_restart_and_stop'] = True
-        assert not self.state()["recovery_state"].get("halt")
         assert not self.ledger()["unknown"]
         self.no_runtime_files(first)
 

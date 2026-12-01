@@ -192,8 +192,7 @@ def durable_fills(connection, identity, trades, *, missing_ok=False):
 
 async def persist_proved_trades(recorder, connector, order, trades):
     recorder.sql_manager.assert_persistence_healthy()
-    for trade in trades:
-        await connector._order_tracker.persist_proved_trade(recorder, order, trade)
+    await connector._order_tracker.persist_proved_trades(recorder, order, trades)
     recorder.sql_manager.assert_persistence_healthy()
 
 
@@ -758,22 +757,40 @@ class AutomaticOrderRecovery:
             if self.isolated and attempt['order_id'] in self.quarantined:
                 continue  # Restore its reservation now; the existing GET worker resolves it in background.
             self.bootstrap_orders[order.client_order_id] = (attempt, order)
-            failures = 0
-            while True:
-                await self.owner._read_owner_async(identity_only=True)
-                try:
-                    await self._merge(core, connector, attempt, order)
-                    break
-                except (IOError, asyncio.TimeoutError) as error:
-                    # Includes explicit 51603. A long outage remains a visible
-                    # initialization pause, not a repeated POST or timed reset.
-                    failures = min(failures + 1, 5)
-                    delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
-                    await self.note_bootstrap_wait(error, delay, order_id=order.client_order_id)
-                    await asyncio.sleep(delay)
+        await self._prove_bootstrap_orders(core)
         if self.isolated:
             pending, bindings = await self._read_recovery_storage(self._read_cohort)
             self._isolate(pending, authority=self._cohort_authority(await self.owner.observe_state(), bindings))
+
+    async def _prove_bootstrap_orders(self, core):
+        pending = dict(self.bootstrap_orders)
+        retries = {}
+
+        async def prove(identity):
+            attempt, order = pending[identity]
+            connector = self.owner.connectors[attempt['context']['executor']['connector_name']]
+            try:
+                await self._merge(core, connector, attempt, order)
+            except (IOError, asyncio.TimeoutError) as error:
+                previous = retries[identity][1] if identity in retries else 0
+                failures = min(previous + 1, 5)
+                delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
+                retries[identity] = (time.monotonic() + delay, failures, error)
+            else:
+                pending.pop(identity)
+                retries.pop(identity, None)
+
+        while pending:
+            now = time.monotonic()
+            ready = [identity for identity in pending if identity not in retries or retries[identity][0] <= now]
+            if ready:
+                await self.owner._read_owner_async(identity_only=True)
+                await self._run_recovery_workers(ready, prove)
+            if retries:
+                identity = min(retries, key=lambda identity: retries[identity][0])
+                deadline, _, error = retries[identity]
+                await self.note_bootstrap_wait(error, max(0, deadline - time.monotonic()), order_id=identity)
+                await asyncio.sleep(max(0, deadline - time.monotonic()))
 
     async def project(self, core):
         """Apply only terminal, fully proved orders missing their native hold transfer."""
@@ -970,8 +987,6 @@ class AutomaticOrderRecovery:
                            operator_required=now - self.status.get('started_at', now) >= 300)
 
     async def _recover_pending(self, core, pending, bindings, *, force):
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-
         binding_identity = sorted(bindings, key=digest)
         ready = []
         for attempt in pending:
@@ -980,38 +995,50 @@ class AutomaticOrderRecovery:
                 raise SubmissionBlocked('recovery_account_binding_changed')
             if not self.isolated or force or time.monotonic() >= self.attempt_retry.get(attempt['order_id'], (0, 0))[0]:
                 ready.append(attempt)
-        attempts = iter(ready)
         deferred_errors = []
 
-        async def recover():
-            for attempt in attempts:
-                identity = attempt['order_id']
-                connector = self.owner.connectors[attempt['context']['executor']['connector_name']]
-                order = connector._order_tracker.fetch_order(identity)
-                if order is None:
-                    order = self._restore_order(connector, attempt)
-                try:
-                    if not await self._reject_saved_submission(core, connector, attempt, order):
-                        await asyncio.wait_for(self._merge(core, connector, attempt, order), timeout=10)
-                except (IOError, asyncio.TimeoutError) as error:
-                    if not self.isolated:
-                        deferred_errors.append(error)
-                        continue  # Settle independent positive proofs before scheduling a global retry.
-                    previous = self.attempt_retry.get(identity, (0, 0))[1]
-                    failures = min(previous + 1, 5)
-                    delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
-                    self.attempt_retry[identity] = (time.monotonic() + delay, failures)
-                    self.status.update(reason_code='order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError)
-                                       else 'order_proof_pending', next_retry_at=time.time() + delay)
-                except SubmissionBlocked as error:
-                    if str(error) in MANUAL_PROOFS:
-                        self.owner.allow_new_orders = False
-                    raise
-                else:
-                    self.attempt_retry.pop(identity, None)
-                    self.status['last_progress_at'] = time.time()
+        async def recover(attempt):
+            identity = attempt['order_id']
+            connector = self.owner.connectors[attempt['context']['executor']['connector_name']]
+            order = connector._order_tracker.fetch_order(identity)
+            if order is None:
+                order = self._restore_order(connector, attempt)
+            try:
+                if not await self._reject_saved_submission(core, connector, attempt, order):
+                    await asyncio.wait_for(self._merge(core, connector, attempt, order), timeout=10)
+            except (IOError, asyncio.TimeoutError) as error:
+                if not self.isolated:
+                    deferred_errors.append(error)
+                    return  # Settle independent positive proofs before scheduling a global retry.
+                previous = self.attempt_retry.get(identity, (0, 0))[1]
+                failures = min(previous + 1, 5)
+                delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
+                self.attempt_retry[identity] = (time.monotonic() + delay, failures)
+                self.status.update(reason_code='order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError)
+                                   else 'order_proof_pending', next_retry_at=time.time() + delay)
+            except SubmissionBlocked as error:
+                if str(error) in MANUAL_PROOFS:
+                    self.owner.allow_new_orders = False
+                raise
+            else:
+                self.attempt_retry.pop(identity, None)
+                self.status['last_progress_at'] = time.time()
 
-        workers = [asyncio.create_task(recover()) for _ in range(min(MAX_RECOVERY_WORKERS, len(ready)))]
+        await self._run_recovery_workers(ready, recover)
+        if deferred_errors:
+            raise deferred_errors[0]
+
+    @staticmethod
+    async def _run_recovery_workers(ready, run):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        work = iter(ready)
+
+        async def worker():
+            for item in work:
+                await run(item)
+
+        workers = [asyncio.create_task(worker()) for _ in range(min(MAX_RECOVERY_WORKERS, len(ready)))]
         try:
             await asyncio.gather(*workers)
         except BaseException:
@@ -1022,8 +1049,6 @@ class AutomaticOrderRecovery:
             if cancelled is not None:
                 raise cancelled
             raise
-        if deferred_errors:
-            raise deferred_errors[0]
 
     async def step(self, core, *, force=False):
         if not self.active or not force and time.monotonic() < self.next_poll:
