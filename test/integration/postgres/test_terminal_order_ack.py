@@ -40,7 +40,7 @@ def test_terminal_cancel_ack_before_create_resolves_intent_without_reopening(own
         assert row.exchange_order_id == 'exchange-1'
         assert row.last_status == 'OrderCancelled'
         assert AdminStore._order_sides(session, [row])[row.id] == side.name
-    owned.owner._check_intents(owned.recorder)
+    owned.owner._check_intents(owned.recorder, pending=owned.owner.check_owner(include_pending=True)['pending_intents'])
     assert owned.owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
     event_class = BuyOrderCreatedEvent if side == TradeType.BUY else SellOrderCreatedEvent
     event_tag = MarketEvent.BuyOrderCreated if side == TradeType.BUY else MarketEvent.SellOrderCreated
@@ -63,7 +63,7 @@ def test_terminal_cancel_without_exchange_identity_still_requires_recovery(owned
     with owned.manager.get_new_session() as session:
         assert session.get(Order, order.client_order_id).creation_pending
     with pytest.raises(SubmissionBlocked):
-        owned.owner._check_intents(owned.recorder)
+        owned.owner._check_intents(owned.recorder, pending=owned.owner.check_owner(include_pending=True)['pending_intents'])
     assert owned.store.read()['recovery_state']['halt']
 
 

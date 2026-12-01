@@ -664,6 +664,24 @@ def test_cold_reconciliation_waits_for_owner_read_while_cancellations_settle(own
     assert not state.get('halt') and state['automatic_recovery']['phase'] == 'idle'
 
 
+def test_reconciliation_verifies_pending_intents_without_recorder_checkout(owned, monkeypatch):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    owner.automatic_recovery.status['phase'] = 'bootstrapping_recovery'
+    monkeypatch.setattr(owner.automatic_recovery, 'restore', AsyncMock())
+    monkeypatch.setattr(owner.automatic_recovery, 'project', AsyncMock())
+    monkeypatch.setattr(owner, '_open_orders', AsyncMock(return_value=[]))
+    checkout = MagicMock(side_effect=PoolTimeout('Temporary recorder pool exhaustion'))
+    monkeypatch.setattr(owned.manager, 'get_new_session', checkout)
+
+    owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
+
+    checkout.assert_not_called()
+    assert owned.manager.persistence_healthy and owner.allow_new_orders
+    state = owned.store.read()['recovery_state']
+    assert not state.get('halt') and state['automatic_recovery']['phase'] == 'idle'
+
+
 def test_checkpoint_restore_preserves_loss_limits_and_halt(owned):
     core = reconciliation_core(owned)
     owned.owner._mutate_recovery(lambda state: state.update(halt=True, strategy_checkpoints={"test.yml": {
@@ -1620,7 +1638,8 @@ def test_shutdown_does_not_clear_runtime_marker_on_cancel_ack_without_terminal_s
         return True
 
     core.shutdown = AsyncMock(side_effect=shutdown)
-    assert not owned.loop.run_until_complete(owned.owner.shutdown_core(core, timeout=0.02))
+    # Leave time for PostgreSQL to persist the initial fence before testing the terminal proof deadline.
+    assert not owned.loop.run_until_complete(owned.owner.shutdown_core(core, timeout=1))
     owned.owner._refresh_orders.assert_awaited()
     recovery = owned.store.read()["recovery_state"]
     assert recovery["runtime_active"] and recovery["halt"]
@@ -1645,7 +1664,7 @@ def test_correlated_expired_submission_requires_a_matching_durable_receipt(owned
         assert ('order-1' in session.query(MarketState).one().saved_state) is not expiry_proved
     assert bool(owned.owner.store.read()['recovery_state'].get('halt')) is not expiry_proved
     if expiry_proved:
-        owned.owner._check_intents(owned.recorder)
+        owned.owner._check_intents(owned.recorder, pending=owned.owner.check_owner(include_pending=True)['pending_intents'])
 
 
 def test_mismatched_expired_response_remains_unresolved_and_halted(owned):

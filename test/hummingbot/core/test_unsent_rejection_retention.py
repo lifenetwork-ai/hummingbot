@@ -30,8 +30,7 @@ def test_rejection_churn_retires_only_unreferenced_orders():
     gc.collect()
     recorder = MagicMock()
     recorder.sql_manager.assert_persistence_healthy = MagicMock()
-    recorder.sql_manager.get_new_session.return_value.__enter__.return_value.query.return_value.filter.return_value.all.return_value = []
-    owner._check_intents(recorder)
+    owner._check_intents(recorder, pending=[])
     assert retired() is None
     assert len(owner.unsent_rejections) == len(retained)
     assert all(order.client_order_id in owner.unsent_rejections for order in retained)

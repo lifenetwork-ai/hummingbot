@@ -37,6 +37,29 @@ MANUAL_PROOFS = frozenset({'recovery_order_identity_mismatch', 'recovery_positio
                            'recovery_account_binding_changed', 'recovery_position_application_conflict'})
 
 
+async def run_recovery_workers(ready, run):
+    """Process a bounded cohort and drain any outstanding work on failure."""
+    from hummingbot.connector.markets_recorder import MarketsRecorder
+
+    work = iter(ready)
+
+    async def worker():
+        for item in work:
+            await run(item)
+
+    workers = [asyncio.create_task(worker()) for _ in range(min(MAX_RECOVERY_WORKERS, len(ready)))]
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        for worker in workers:
+            if not worker.done():
+                worker.cancel()
+        _, cancelled = await MarketsRecorder._drain_order_job(asyncio.gather(*workers, return_exceptions=True))
+        if cancelled is not None:
+            raise cancelled
+        raise
+
+
 def eligible(context):
     config, scope = context.get('executor') or {}, context.get('session')
     barriers, order = config.get('triple_barrier_config') or {}, context.get('order') or {}
@@ -788,7 +811,7 @@ class AutomaticOrderRecovery:
             ready = [identity for identity in pending if identity not in retries or retries[identity][0] <= now]
             if ready:
                 await self.owner._read_owner_async(identity_only=True)
-                await self._run_recovery_workers(ready, prove)
+                await run_recovery_workers(ready, prove)
             if retries:
                 identity = min(retries, key=lambda identity: retries[identity][0])
                 deadline, _, error = retries[identity]
@@ -832,7 +855,7 @@ class AutomaticOrderRecovery:
                 raise SubmissionBlocked('recovery_terminal_proof_required')
             proved[identity] = status, trades
 
-        await self._run_recovery_workers(verify, prove)
+        await run_recovery_workers(verify, prove)
         # Verification above can commit fills. Take the journal cohort only
         # afterward so those fills can be transferred in this same startup.
         attempts = await self._read_recovery_storage(self._read_unapplied_fill_attempts)
@@ -869,7 +892,7 @@ class AutomaticOrderRecovery:
         executor_ids = list(dict.fromkeys(config.id for config, _ in ready_to_project.values()))
         if executor_ids and await self._read_recovery_storage(partial(core.markets_recorder.applied_position_executors, executor_ids)):
             raise SubmissionBlocked('recovery_position_application_conflict')
-        await self._run_recovery_workers(verify, prove)
+        await run_recovery_workers(verify, prove)
 
         # Workers may finish out of order. Build holds in journal order only
         # after every proof has settled, and recheck fills that arrived meanwhile.
@@ -1057,31 +1080,9 @@ class AutomaticOrderRecovery:
                 self.attempt_retry.pop(identity, None)
                 self.status['last_progress_at'] = time.time()
 
-        await self._run_recovery_workers(ready, recover)
+        await run_recovery_workers(ready, recover)
         if deferred_errors:
             raise deferred_errors[0]
-
-    @staticmethod
-    async def _run_recovery_workers(ready, run):
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-
-        work = iter(ready)
-
-        async def worker():
-            for item in work:
-                await run(item)
-
-        workers = [asyncio.create_task(worker()) for _ in range(min(MAX_RECOVERY_WORKERS, len(ready)))]
-        try:
-            await asyncio.gather(*workers)
-        except BaseException:
-            for worker in workers:
-                if not worker.done():
-                    worker.cancel()
-            _, cancelled = await MarketsRecorder._drain_order_job(asyncio.gather(*workers, return_exceptions=True))
-            if cancelled is not None:
-                raise cancelled
-            raise
 
     async def step(self, core, *, force=False):
         if not self.active or not force and time.monotonic() < self.next_poll:

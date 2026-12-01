@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from hummingbot.core.bot_ownership import BotOwnership
+from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders
 
 
@@ -16,6 +17,7 @@ def readiness_startup():
     owner.allow_new_orders, owner.reconciling = True, True
     state = {}
     owner.check_owner = MagicMock(return_value={'recovery_state': state})
+    owner._read_owner_async = AsyncMock(return_value={'recovery_state': state, 'pending_intents': []})
     owner._mutate_recovery = MagicMock(side_effect=lambda change: change(state))
     owner.require_recovery = MagicMock()
     owner._open_orders = AsyncMock(return_value=[])
@@ -26,6 +28,47 @@ def readiness_startup():
                            markets_recorder=SimpleNamespace(),
                            connector_manager=SimpleNamespace(connectors={'okx': connector}))
     return SimpleNamespace(owner=owner, connector=connector, core=core, state=state)
+
+
+@pytest.mark.asyncio
+async def test_connector_readiness_joins_owner_read_without_requiring_recovery(readiness_startup):
+    item = readiness_startup
+    reading, release = asyncio.Event(), asyncio.Event()
+    row = {'recovery_state': item.state, 'pending_intents': []}
+
+    def check_owner():
+        if item.owner.check_owner.call_count > 1 and not item.connector.ready:
+            raise SubmissionBlocked('Could not verify ownership while the physical owner read is in progress.')
+        return row
+
+    item.owner.check_owner.side_effect = check_owner
+
+    async def read_owner(*, identity_only=False, include_pending=False):
+        if identity_only:
+            reading.set()
+            await release.wait()
+        return row
+
+    item.owner._read_owner_async = AsyncMock(side_effect=read_owner)
+
+    async def check_ready():
+        try:
+            await asyncio.wait_for(reading.wait(), 2)
+            assert not item.owner.allow_new_orders
+            item.owner._open_orders.assert_not_awaited()
+            item.connector.ready = True
+        finally:
+            release.set()
+
+    ready = asyncio.create_task(check_ready())
+    try:
+        await item.owner.reconcile(item.core)
+        await ready
+    finally:
+        ready.cancel()
+        await asyncio.gather(ready, return_exceptions=True)
+    assert item.owner.allow_new_orders
+    item.owner.require_recovery.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -125,8 +168,6 @@ async def test_startup_refreshes_later_order_list_after_waiting_for_cancel_visib
 @pytest.mark.parametrize('outcome', ['recover', 'stop', 'prior_halt'])
 async def test_connector_outage_outlasts_reconciliation_deadline_without_inventing_halt(
         readiness_startup, monkeypatch, outcome):
-    from hummingbot.core.order_submission_guard import SubmissionBlocked
-
     item = readiness_startup
     if outcome == 'prior_halt':
         item.state.update(halt=True, reason='existing unresolved send')
@@ -224,6 +265,7 @@ async def test_reconciliation_cancel_distinguishes_readonly_startup_from_uncerta
     owner.allow_new_orders = True
     owner.reconciling = True
     owner.check_owner = MagicMock(return_value={'recovery_state': {}})
+    owner._read_owner_async = AsyncMock(return_value={'recovery_state': {}, 'pending_intents': []})
     owner.require_recovery = MagicMock()
     owner._open_orders = blocked if phase == 'open_orders_read' else AsyncMock(return_value=[])
     owner._refresh_orders = AsyncMock()
@@ -248,6 +290,7 @@ async def test_managed_runtime_baseline_does_not_require_an_enabled_drawdown_pol
     owner = BotOwnership(MagicMock(), 'test')
     owner.config_file_path = 'life_mm_profiles.yaml'
     owner.check_owner = MagicMock(return_value={'config_type': config_type, 'recovery_state': {}})
+    owner._read_owner_async = AsyncMock(return_value={'recovery_state': {}, 'pending_intents': []})
     owner._mutate_recovery = MagicMock()
     owner._check_intents = MagicMock()
     recorder = SimpleNamespace(ensure_runtime_checkpoint=MagicMock(return_value=True))
@@ -263,13 +306,13 @@ async def test_managed_runtime_baseline_does_not_require_an_enabled_drawdown_pol
 @pytest.mark.asyncio
 @pytest.mark.parametrize('unresolved', [False, True])
 async def test_explicit_start_retires_only_a_fully_settled_previous_recovery_scope(unresolved):
-    from hummingbot.core.order_submission_guard import SubmissionBlocked
     owner = BotOwnership(MagicMock(), 'test')
     old = owner.automatic_recovery
     old.status.update(phase='settled_stopped', reason_code='current_control_blocks_resume')
     old.resume_scope = ('previous-session', 1)
     owner.config_file_path = 'life_mm_profiles.yaml'
     owner.check_owner = MagicMock(return_value={'config_type': 'mm-session', 'recovery_state': {}})
+    owner._read_owner_async = AsyncMock(return_value={'recovery_state': {}, 'pending_intents': []})
     owner._mutate_recovery = MagicMock()
     owner.require_recovery = MagicMock()
     owner._check_intents = MagicMock(side_effect=SubmissionBlocked('Unresolved order') if unresolved else None)

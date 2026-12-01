@@ -730,17 +730,9 @@ class BotOwnership:
         except Exception as error:
             self._owner_error(error)
 
-    def _check_intents(self, recorder, *, admitting=False, staged=(), pending=None):
+    def _check_intents(self, recorder, *, pending, admitting=False, staged=()):
         from hummingbot.core.automatic_recovery import MAX_ATTEMPTS
         recorder.sql_manager.assert_persistence_healthy()
-        if pending is None:
-            try:
-                with recorder.sql_manager.get_new_session() as session:
-                    pending = session.query(Order.id, Order.market).filter(Order.creation_pending.is_(True)).limit(MAX_ATTEMPTS + 1).all()
-            except Exception:
-                recorder.sql_manager.persistence_healthy = False
-                self.allow_new_orders = False
-                raise SubmissionBlocked("Recorder state is unavailable; reconciliation is required.") from None
         if len(pending) > MAX_ATTEMPTS:
             self.require_recovery('Pending order recovery exceeds its bounded scope.')
             raise SubmissionBlocked('Pending order recovery exceeds its bounded scope.')
@@ -1982,7 +1974,11 @@ class BotOwnership:
                 if hasattr(connector, '_update_positions'):
                     self._verify_positions(core, connector)
             core.trade_fill_db.assert_persistence_healthy()
-            self._check_intents(core.markets_recorder)
+            # Start a fresh read after the cancellation and projection work.
+            await self._wait_owner_read()
+            authority = await self._read_owner_async(include_pending=True)
+            self._check_intents(core.markets_recorder, pending=authority['pending_intents'])
+            return authority
 
         async def retry_bootstrap(operation, *, retry_venue=False):
             while True:
@@ -2006,7 +2002,7 @@ class BotOwnership:
             # it must not consume the deadline for exchange reconciliation.
             # Stop/Switch still cancels this task and ownership is rechecked.
             while not all(connector.ready for connector in self.connectors.values()):
-                self.check_owner()
+                await self._read_owner_async(identity_only=True)
                 await asyncio.sleep(.1)
             if automatic_bootstrap:
                 # Each venue request/work unit is bounded. Unknown outcomes may
@@ -2015,9 +2011,9 @@ class BotOwnership:
                 await retry_bootstrap(partial(self.automatic_recovery.restore, core))
                 if self.automatic_recovery.isolated:
                     self.automatic_recovery.attach_quarantined_entries(core)
-                await retry_bootstrap(perform, retry_venue=True)
+                final_row = await retry_bootstrap(perform, retry_venue=True)
             else:
-                await asyncio.wait_for(perform(), timeout=30)
+                final_row = await asyncio.wait_for(perform(), timeout=30)
         except asyncio.CancelledError:
             # Stop/Switch may interrupt readiness or GET-only initialization.
             # No send authority has been granted and no exchange mutation was
@@ -2035,7 +2031,6 @@ class BotOwnership:
             self.reconciling = False
         if halted or getattr(core.strategy, "_is_stop_triggered", False):
             raise SubmissionBlocked("Reconciliation ran, but prior unresolved effects still require operator recovery.")
-        final_row = self.check_owner()
         final_state = final_row["recovery_state"] or {}
         if final_state.get("halt") or final_state.get("pending_mutations"):
             raise SubmissionBlocked("Reconciliation has unresolved durable effects.")
