@@ -1,5 +1,6 @@
 """Stopped recovery never owns a trading loop or an exchange write transport."""
 import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -23,13 +24,81 @@ def coordinator(monkeypatch, *, action='recovery_check'):
     store.operation_snapshot.side_effect = lambda _: store.snapshot()
     monkeypatch.setattr(module, 'RecoveryStore', lambda _: store)
     core = SimpleNamespace(strategy=None, _is_running=False, connector_manager=SimpleNamespace(connectors={}))
-    host = SimpleNamespace(store=None, owner=MagicMock(submission_tasks=set(), transport_tasks=set(), terminal_tasks=set()),
+    host = SimpleNamespace(store=None, owner=MagicMock(submission_tasks=set(), transport_tasks=set(), terminal_tasks=set(),
+                                                       _read_owner_async=AsyncMock(), _wait_owner_read=AsyncMock()),
                            hb=SimpleNamespace(trading_core=core), running=False, start_task=None, error='RecoveryRequired', halt_requested=True,
                            funding=SimpleNamespace(credentials_changed=AsyncMock()),
                            managed_credentials=SimpleNamespace(configs={}, reload=AsyncMock()), log=MagicMock())
     instance = RecoveryCoordinator(host)
     monkeypatch.setattr(module, 'verify_exchange', AsyncMock(return_value={'verified': True}))
     return instance, store
+
+
+@pytest.mark.asyncio
+async def test_claim_runs_off_the_event_loop_and_drains_when_cancelled(monkeypatch):
+    instance, store = coordinator(monkeypatch)
+    loop_thread = threading.get_ident()
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+
+    def claim(owner):
+        assert threading.get_ident() != loop_thread
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(2)
+        owner.check_owner()
+
+    store.claim.side_effect = claim
+    task = asyncio.create_task(instance.run('op'))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        store.operation_snapshot.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_claim_cancelled_while_waiting_for_fresh_owner_proof_aborts_worker(monkeypatch):
+    instance, store = coordinator(monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    cancelled = threading.Event()
+
+    async def wait_for_owner_read():
+        entered.set()
+        await release.wait()
+
+    def claim(owner):
+        try:
+            owner.check_owner()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    instance.host.owner._wait_owner_read.side_effect = wait_for_owner_read
+    store.claim.side_effect = claim
+    task = asyncio.create_task(instance.run('op'))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cancelled.is_set()
+        instance.host.owner._read_owner_async.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await instance.close()
 
 
 @pytest.mark.asyncio
@@ -305,14 +374,14 @@ async def test_review_requires_all_proof_workers_to_be_drained(monkeypatch, kind
 
 
 @pytest.mark.asyncio
-async def test_bulk_finalization_runs_off_loop_and_physical_owner_check_stays_on_loop(monkeypatch):
-    import threading
+async def test_bulk_finalization_uses_async_physical_owner_check(monkeypatch):
     instance, store = coordinator(monkeypatch)
     loop_thread = threading.get_ident()
     entered, release = threading.Event(), threading.Event()
     checked = []
 
-    def physical_check():
+    async def physical_check(*, identity_only):
+        assert identity_only
         checked.append(threading.get_ident())
         assert threading.get_ident() == loop_thread
         return {}
@@ -323,7 +392,7 @@ async def test_bulk_finalization_runs_off_loop_and_physical_owner_check_stays_on
         assert release.wait(2)
         owner.check_owner()
 
-    instance.host.owner.check_owner.side_effect = physical_check
+    instance.host.owner._read_owner_async.side_effect = physical_check
     store.finish_check.side_effect = finish
     task = asyncio.create_task(instance.run('op'))
     try:
@@ -335,6 +404,8 @@ async def test_bulk_finalization_runs_off_loop_and_physical_owner_check_stays_on
         release.set()
         await task
         assert checked and set(checked) == {loop_thread}
+        instance.host.owner._wait_owner_read.assert_awaited_once()
+        instance.host.owner.check_owner.assert_not_called()
         store.fail.assert_not_called()
     finally:
         release.set()

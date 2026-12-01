@@ -28,6 +28,7 @@ from hummingbot.core.order_submission_guard import SubmissionBlocked, install_gu
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
 from hummingbot.model.bot_state_store import BotStateStore
+from hummingbot.model.db_migration.postgres.connection import without_pool_wait
 from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESPACE
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
 from hummingbot.model.market_state import MarketState
@@ -562,6 +563,77 @@ def reconciliation_core(owned):
                            strategy=SimpleNamespace(_is_stop_triggered=False, max_global_pnl=Decimal("0"),
                                                     max_pnl_by_controller={}, drawdown_exited_controllers=[]),
                            trade_fill_db=owned.manager, markets_recorder=owned.recorder, KILL_TIMEOUT=20)
+
+
+def test_mm_start_waits_for_recorder_capacity_without_marking_persistence_unhealthy(owned, monkeypatch):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE bot_state SET config_type = 'mm-session'"))
+    monkeypatch.setattr(owner, '_open_orders', AsyncMock(return_value=[]))
+    proved = asyncio.Event()
+    check_intents = owner._check_intents
+
+    def check(*args, **kwargs):
+        check_intents(*args, **kwargs)
+        proved.set()
+
+    monkeypatch.setattr(owner, '_check_intents', check)
+
+    async def exercise():
+        with ExitStack() as stack:
+            pool = owned.engine.pool
+            for _ in range(pool.size() - pool.checkedout()):
+                stack.enter_context(owned.engine.connect())
+            with without_pool_wait(owned.engine):
+                starting = asyncio.create_task(owner.reconcile(core))
+                try:
+                    await asyncio.wait_for(proved.wait(), 2)
+                    assert not starting.done() and not owner.allow_new_orders
+                    assert owned.manager.persistence_healthy
+                finally:
+                    stack.close()
+                    await asyncio.wait_for(starting, 3)
+        assert owner.allow_new_orders and not owner.lost and owned.manager.persistence_healthy
+
+    owned.loop.run_until_complete(exercise())
+    assert owned.store.read()['recovery_state']['automatic_recovery']['cold_recovery_supported']
+    with owned.engine.connect() as db:
+        assert db.scalar(text("SELECT payload->>'baseline' FROM runtime_checkpoints WHERE config_file_path = 'test.yml'")) == 'empty_ledger'
+
+
+def test_mm_start_does_not_publish_a_checkpoint_after_stop_while_waiting_for_the_row(owned, monkeypatch):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE bot_state SET config_type = 'mm-session'"))
+    monkeypatch.setattr(owner, '_open_orders', AsyncMock(return_value=[]))
+    attempted, loop_thread = asyncio.Event(), threading.get_ident()
+
+    def observe(connection, cursor, statement, parameters, context, many):
+        if context.execution_options.get('ownership_row_writer') == 'owner_recovery':
+            assert threading.get_ident() != loop_thread
+            owned.loop.call_soon_threadsafe(attempted.set)
+
+    async def exercise():
+        with owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            starting = asyncio.create_task(owner.reconcile(core))
+            await asyncio.wait_for(attempted.wait(), 2)
+            assert not starting.done() and not owner.allow_new_orders
+            blocker.execute(text("UPDATE bot_state SET desired_state = 'stopped', control_version = 2"))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(starting, 2)
+
+    event.listen(owned.engine, 'before_cursor_execute', observe)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', observe)
+    assert not owner.allow_new_orders and owned.manager.persistence_healthy
+    assert 'automatic_recovery' not in owned.store.read()['recovery_state']
+    with owned.engine.connect() as db:
+        assert not db.scalar(text('SELECT count(*) FROM runtime_checkpoints'))
 
 
 def test_reconciliation_blocks_unknown_exchange_orders_before_strategy_can_run(owned):

@@ -343,7 +343,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._spread_policy.defense.reset_recovery()
 
     @trace_runtime('controller.policy')
-    def sync_volatility_checkpoint(self):
+    async def sync_volatility_checkpoint(self):
         if self._spread_policy.defense is None:
             return True
         paused = self._spread_policy.defense.state == 'paused'
@@ -352,7 +352,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self._volatility_saved_pause == paused:
             return True
         try:
-            if not self._volatility_checkpoint(paused):
+            if not await self._volatility_checkpoint(paused):
                 return False
         except Exception:
             self.logger().error('MM volatility checkpoint failed controller=%s', self.config.id,
@@ -897,11 +897,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             await self.send_actions(self.determine_executor_actions())
         else:
             observe_spot_quote_controller(self.config, 'wait', reason='executor_report_pending')
-        # Publish cancellation requests before the synchronous, owner-fenced
-        # transition write. A failed/pending write never reopens admission.
+        # Let the executor consume cancellations while the transition is
+        # persisted. A failed or pending write keeps admission closed.
         if self._spread_policy.defense is not None:
             previous = self._volatility_saved_pause
-            if self.sync_volatility_checkpoint() and previous != self._volatility_saved_pause:
+            if await self.sync_volatility_checkpoint() and previous != self._volatility_saved_pause:
                 self.update_reference()
 
     async def _wait_for_control_tick(self):

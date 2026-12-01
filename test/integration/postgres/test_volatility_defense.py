@@ -1,10 +1,12 @@
 """Real owner-fenced pause persistence, independent of profile/session identity."""
 import asyncio
+import threading
 from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration, make_controller
 from test.hummingbot.strategy_v2.controllers.test_volatility_defense import defense_policy
 from test.integration.postgres.test_ownership import owned as _owned
 
 import pytest
+from sqlalchemy import event, text
 
 owned = _owned
 
@@ -28,7 +30,7 @@ def test_pause_restores_across_profile_identity_and_clears_only_after_checkpoint
     first = controller()
     checkpoints(owned, first)
     first._spread_policy.defense.state = 'paused'
-    assert first.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(first.sync_volatility_checkpoint())
     saved = owned.store.read()['recovery_state']['volatility_defense']
     assert len(saved['pauses']) == 1
     other = controller()
@@ -37,7 +39,7 @@ def test_pause_restores_across_profile_identity_and_clears_only_after_checkpoint
     assert other._spread_policy.defense.state == 'paused'
     assert other._spread_policy.size_factor(1000) == 0
     other._spread_policy.defense.state = 'reduced'
-    assert other.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(other.sync_volatility_checkpoint())
     assert owned.store.read()['recovery_state']['volatility_defense']['pauses'] == {}
 
 
@@ -45,10 +47,10 @@ def test_stale_control_version_cannot_clear_pause(owned):
     item = controller()
     checkpoints(owned, item)
     item._spread_policy.defense.state = 'paused'
-    assert item.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     owned.store.control(expected_version=1, desired_state='stopped')
     item._spread_policy.defense.state = 'reduced'
-    assert not item.sync_volatility_checkpoint()
+    assert not owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     assert item._volatility_saved_pause
     assert owned.store.read()['recovery_state']['volatility_defense']['pauses']
 
@@ -58,7 +60,37 @@ def test_stop_racing_first_pause_write_cannot_discard_known_breach(owned):
     checkpoints(owned, item)
     item._spread_policy.defense.state = 'paused'
     owned.store.control(expected_version=1, desired_state='stopped')
-    assert item.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
+    assert owned.store.read()['recovery_state']['volatility_defense']['pauses']
+
+
+def test_cancelling_controller_while_volatility_pause_waits_still_records_breach(owned):
+    item = controller()
+    checkpoints(owned, item)
+    item._spread_policy.defense.state = 'paused'
+    attempted, loop_thread = asyncio.Event(), threading.get_ident()
+
+    def observe(connection, cursor, statement, parameters, context, many):
+        if 'FOR UPDATE' in statement.upper() and 'bot_state' in statement:
+            assert threading.get_ident() != loop_thread
+            owned.loop.call_soon_threadsafe(attempted.set)
+
+    async def exercise():
+        with owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            event.listen(owned.engine, 'before_cursor_execute', observe)
+            try:
+                saving = asyncio.create_task(item.sync_volatility_checkpoint())
+                await asyncio.wait_for(attempted.wait(), 2)
+                saving.cancel()
+                await asyncio.sleep(0)
+                assert not saving.done() and not item._volatility_saved_pause
+            finally:
+                event.remove(owned.engine, 'before_cursor_execute', observe)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(saving, 3)
+
+    owned.loop.run_until_complete(exercise())
     assert owned.store.read()['recovery_state']['volatility_defense']['pauses']
 
 
@@ -67,9 +99,9 @@ def test_halt_allows_recording_breach_but_never_automatic_clearing(owned):
     checkpoints(owned, item)
     owned.owner.require_recovery('test_review_required')
     item._spread_policy.defense.state = 'paused'
-    assert item.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     item._spread_policy.defense.state = 'reduced'
-    assert not item.sync_volatility_checkpoint()
+    assert not owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     state = owned.store.read()['recovery_state']
     assert state['halt'] and state['volatility_defense']['pauses']
 
@@ -78,18 +110,18 @@ def test_failed_checkpoint_cannot_reopen_admission(owned, monkeypatch):
     item = controller()
     checkpoints(owned, item)
     item._spread_policy.defense.state = 'paused'
-    assert item.sync_volatility_checkpoint()
-    original = owned.owner._mutate_recovery
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
+    original = owned.owner._write_recovery_transaction
 
     def fail(change, **kwargs):
-        def rollback(state):
-            change(state)
+        def rollback(connection, row, state):
+            change(connection, row, state)
             raise RuntimeError('simulated transaction rollback')
         return original(rollback, **kwargs)
-    monkeypatch.setattr(owned.owner, '_mutate_recovery', fail)
+    monkeypatch.setattr(owned.owner, '_write_recovery_transaction', fail)
     item._spread_policy.defense.state = 'reduced'
     with pytest.raises(RuntimeError):
-        item.sync_volatility_checkpoint()
+        owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     assert item._volatility_saved_pause
     assert owned.store.read()['recovery_state']['volatility_defense']['pauses']
 
@@ -100,7 +132,7 @@ def test_clean_owner_restart_restores_pause_without_offline_recovery_credit(owne
     item = controller()
     checkpoints(owned, item)
     item._spread_policy.defense.state = 'paused'
-    assert item.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     owned.owner._mutate_recovery(lambda state: state.update(runtime_active=False))
     owned.owner.release()
     replacement = BotOwnership(owned.engine, owned.store.bot_id)
@@ -126,7 +158,7 @@ def test_control_api_cannot_remove_paused_policy(owned):
     item = controller()
     checkpoints(owned, item)
     item._spread_policy.defense.state = 'paused'
-    assert item.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     owned.store.control(expected_version=1, desired_state='stopped')
     catalogue = asyncio.run(MMProfilesConfig.load(CATALOGUE))
     with pytest.raises(ControlConflict) as caught:
@@ -146,7 +178,7 @@ def test_stop_start_and_market_selection_keep_pause(owned, market_mode, duration
     item = controller()
     checkpoints(owned, item)
     item._spread_policy.defense.state = 'paused'
-    assert item.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     paused = owned.store.read()['recovery_state']['volatility_defense']
     owned.store.control(expected_version=1, desired_state='stopped')
     values = asyncio.run(MMProfilesConfig.load(CATALOGUE)).model_dump(mode='json')
@@ -211,7 +243,7 @@ def test_pause_rejects_changed_policy_and_account(owned):
     item = controller()
     checkpoints(owned, item)
     item._spread_policy.defense.state = 'paused'
-    assert item.sync_volatility_checkpoint()
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
     changed = controller()
     changed.config = changed.config.model_copy(update={'spread_policy': changed.config.spread_policy.model_copy(
         update={'volatility': changed.config.spread_policy.volatility.model_copy(update={'defense': None})})})

@@ -236,11 +236,15 @@ async def run_case(cfg, *, scenario, seed, profile, market_mode, variant, sensit
     exchange = Exchange(fixtures={'balances': {'data': [{'details': details}]}, 'order_event': {'arg': {}, 'data': [{}]}})
     markets = ('spot', 'perpetual') if market_mode == 'both' else (market_mode,)
     controllers = {market: LifeMMController(controller_config(cfg, profile, market, policy), provider, asyncio.Queue()) for market in markets}
+
+    async def checkpoint(paused):
+        return True
+
     for controller in controllers.values():
         if controller._spread_policy.defense is not None:
             # Controller replay models the boundary only. Real persistence and
             # owner fencing are certified by the PG/image tests, not this shim.
-            controller.bind_volatility_defense(paused=False, checkpoint=lambda paused: True)
+            controller.bind_volatility_defense(paused=False, checkpoint=checkpoint)
     outflow = SpotOutflowProjection(SpotOutflowConfig(window_seconds=cfg.outflow_window_seconds,
                                                       max_net_outflow_quote=cfg.outflow_cap_quote, fee_allowance_rate=cfg.fee_allowance_rate), 'LIFE-USDT',
                                     coverage_start_ms=(EPOCH - cfg.outflow_window_seconds) * 1000)
@@ -383,7 +387,7 @@ async def run_case(cfg, *, scenario, seed, profile, market_mode, variant, sensit
                                                                instId='LIFE-USDT' + ('-SWAP' if market == 'perpetual' else ''), side=config.side.name.lower(),
                                                                posSide='long' if config.side == TradeType.BUY else 'short', state='live', accFillSz='0',
                                                                px=str(price), sz=str(amount / (CONTRACT if market == 'perpetual' else 1)))
-                    controller.sync_volatility_checkpoint()
+                    await controller.sync_volatility_checkpoint()
                 peak_outflow = max(peak_outflow, max(ZERO, outflow.net) + outflow.reserved())
                 # Expiring earlier SELL credits can raise the rolling net after
                 # valid earlier buys. Only new BUY admission is constrained.

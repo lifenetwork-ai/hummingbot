@@ -1,6 +1,5 @@
-"""Verify physical ownership on its loop while bulk recovery uses a DB worker."""
+"""Coordinate physical ownership verification for recovery workers."""
 import asyncio
-import concurrent.futures
 import threading
 
 
@@ -16,21 +15,18 @@ class RecoveryOwner:
     def check_owner(self):
         if self._cancelled.is_set():
             raise asyncio.CancelledError()
-        result = concurrent.futures.Future()
 
-        def check():
+        async def check():
+            # Finalization must prove ownership after its last write, so do
+            # not join a read that could have started before that write.
+            await self._owner._wait_owner_read()
             if self._cancelled.is_set():
-                result.set_exception(asyncio.CancelledError())
-                return
-            try:
-                value = self._owner.check_owner()
-            except BaseException as error:
-                result.set_exception(error)
-            else:
-                result.set_result(value)
+                raise asyncio.CancelledError()
+            return await self._owner._read_owner_async(identity_only=True)
 
-        self._loop.call_soon_threadsafe(check)
-        value = result.result(timeout=5)
-        if self._cancelled.is_set():
-            raise asyncio.CancelledError()
-        return value
+        result = asyncio.run_coroutine_threadsafe(check(), self._loop)
+        try:
+            return result.result(timeout=5)
+        finally:
+            if self._cancelled.is_set():
+                raise asyncio.CancelledError()

@@ -84,9 +84,11 @@ class RecoveryCoordinator:
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
+            from hummingbot.connector.markets_recorder import MarketsRecorder
+
             owner.cancel()
             try:
-                await asyncio.shield(future)
+                await MarketsRecorder._drain_order_job(future)
             except BaseException:
                 pass
             raise
@@ -104,7 +106,7 @@ class RecoveryCoordinator:
         except Exception as error:
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
-            self.host.owner.check_owner()
+            await self.host.owner._read_owner_async(identity_only=True)
             if (self.segmented and not self.finalizing and self.active_row is not None
                     and (isinstance(error, (asyncio.TimeoutError, OSError, SQLAlchemyError)) or code == 'recovery_exchange_unavailable')):
                 await self.finish(self.store.defer_proof, self.active_row, code)
@@ -121,10 +123,7 @@ class RecoveryCoordinator:
 
     async def _run(self, operation_id, deadline):
         host, owner = self.host, self.host.owner
-        # Physical ownership connection belongs to this event-loop thread.
-        # Snapshot, replay and fenced finalization use the recovery worker;
-        # its ownership bridge schedules physical checks back on this loop.
-        row = self.store.claim(owner)
+        row = await self.finish(self.store.claim)
         if row is None:
             return
         self.active_row = row
@@ -152,7 +151,7 @@ class RecoveryCoordinator:
                 if not retryable_statement_timeout(error):
                     raise
                 # The read transaction has rolled back before exchange proof.
-                owner.check_owner()
+                await owner._read_owner_async(identity_only=True)
                 host.log.warning('PostgreSQL timed out reading the recovery snapshot; retrying once',
                                  extra={'event': 'recovery_snapshot_retry', 'operation_id': row['id'],
                                         'reason_code': 'statement_timeout'})
@@ -231,7 +230,7 @@ class RecoveryCoordinator:
                         proof['pending_fill_application'] = 'startup'
         else:
             proof = await verify_exchange(snapshot, plan, self.readers)
-        owner.check_owner()
+        await owner._read_owner_async(identity_only=True)
         if checkpoint:
             # Finalization independently scans the ledger under SHARE locks.
             # Reserve its bounded I/O window after the segmented exchange reads.

@@ -305,14 +305,15 @@ async def test_managed_runtime_baseline_does_not_require_an_enabled_drawdown_pol
     owner = BotOwnership(MagicMock(), 'test')
     owner.config_file_path = 'life_mm_profiles.yaml'
     owner._read_owner_async = AsyncMock(return_value={'config_type': config_type, 'recovery_state': {}, 'pending_intents': []})
-    owner._mutate_recovery = MagicMock()
+    row = {'control_version': owner.version, 'config_file_path': owner.config_file_path, 'desired_state': 'running'}
+    owner._retry_recovery_write = AsyncMock(side_effect=lambda change: change(None, row, {})[1])
     owner._check_intents = MagicMock()
-    recorder = SimpleNamespace(ensure_runtime_checkpoint=MagicMock(return_value=True))
+    recorder = SimpleNamespace(checkpoint_for_startup=MagicMock(return_value=True))
     core = SimpleNamespace(strategy=SimpleNamespace(config=None, controllers={}),
                            trade_fill_db=SimpleNamespace(assert_persistence_healthy=MagicMock()),
                            markets_recorder=recorder, connector_manager=SimpleNamespace(connectors={}))
     await owner.reconcile(core)
-    assert recorder.ensure_runtime_checkpoint.call_count == int(expected)
+    assert recorder.checkpoint_for_startup.call_count == int(expected)
     assert owner.automatic_recovery.status['cold_recovery_supported'] is expected
     assert owner.allow_new_orders
 
@@ -326,12 +327,12 @@ async def test_explicit_start_retires_only_a_fully_settled_previous_recovery_sco
     old.resume_scope = ('previous-session', 1)
     owner.config_file_path = 'life_mm_profiles.yaml'
     owner._read_owner_async = AsyncMock(return_value={'config_type': 'mm-session', 'recovery_state': {}, 'pending_intents': []})
-    owner._mutate_recovery = MagicMock()
+    owner._retry_recovery_write = AsyncMock(return_value={'cold_recovery_supported': True})
     owner.require_recovery = MagicMock()
     owner._check_intents = MagicMock(side_effect=SubmissionBlocked('Unresolved order') if unresolved else None)
     core = SimpleNamespace(strategy=SimpleNamespace(config=None, controllers={}),
                            trade_fill_db=SimpleNamespace(assert_persistence_healthy=MagicMock()),
-                           markets_recorder=SimpleNamespace(ensure_runtime_checkpoint=MagicMock(return_value=True)),
+                           markets_recorder=SimpleNamespace(checkpoint_for_startup=MagicMock(return_value=True)),
                            connector_manager=SimpleNamespace(connectors={}))
     if unresolved:
         with pytest.raises(SubmissionBlocked):

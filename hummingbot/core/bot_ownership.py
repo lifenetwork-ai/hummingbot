@@ -657,7 +657,8 @@ class BotOwnership:
                     BotState.owner_generation == self.generation)
         advisory_lock = self._advisory_lock_exists()
         locked = (select(BotState.recovery_state, BotState.control_version, BotState.desired_state, BotState.config_file_path,
-                         BotState.config_type, BotState.bot_id, BotState.owner_generation)
+                         BotState.config_type, BotState.bot_id, BotState.owner_generation,
+                         func.extract('epoch', func.clock_timestamp()).label('database_now'))
                   .where(*identity).with_for_update(nowait=nowait).cte('locked_recovery').prefix_with('MATERIALIZED', dialect='postgresql'))
         proof = select(locked, case((advisory_lock, True), else_=False).label('owns_lock'))
         try:
@@ -1945,6 +1946,7 @@ class BotOwnership:
         self.connectors = core.connector_manager.connectors
         self.allow_new_orders = False
         self._drain_mm_drawdown_checkpoint = None
+        start_version, start_config = self.version, self.config_file_path
         try:
             row = await self._read_owner_async()
             halted = bool((row["recovery_state"] or {}).get("halt"))
@@ -2128,24 +2130,46 @@ class BotOwnership:
             await self.automatic_recovery.close()
             from hummingbot.core.automatic_recovery import AutomaticOrderRecovery
             self.automatic_recovery = AutomaticOrderRecovery(self)
-        if row.get('config_type') == 'mm-session':
-            self.automatic_recovery.status['cold_recovery_supported'] = bool(core.markets_recorder.ensure_runtime_checkpoint())
+        managed = row.get('config_type') == 'mm-session'
+        if managed or automatic_bootstrap:
+            saved = await self._publish_startup_checkpoint(core, start_version, start_config, managed, automatic_bootstrap)
+            if (saved is False or self.shutdown_requested or self.stopping()
+                    or (self.version, self.config_file_path) != (start_version, start_config)):
+                raise asyncio.CancelledError()
+            self.automatic_recovery.status.update(saved)
         if automatic_bootstrap:
-            status = self.automatic_recovery.status
+            self.automatic_recovery.bootstrap_orders.clear()
+            self.automatic_recovery.resume_scope = None
+        self.allow_new_orders = True
+
+    async def _publish_startup_checkpoint(self, core, version, config_path, managed, automatic_bootstrap):
+        status = dict(self.automatic_recovery.status)
+        if automatic_bootstrap:
             isolated = self.automatic_recovery.isolated
             operator_required = isolated and time.time() - status.get('started_at', time.time()) >= 300
             status.update(phase='reconciling' if isolated else 'idle', reason_code='order_outcome_unknown' if isolated else None,
                           operator_required=operator_required)
-            self.automatic_recovery.bootstrap_orders.clear()
-            self.automatic_recovery.resume_scope = None
 
-            def recovered(state):
-                state.update(automatic_recovery=dict(self.automatic_recovery.status))
+        def publish(connection, row, state):
+            if (row['control_version'], row['config_file_path'], row['desired_state']) != (version, config_path, 'running'):
+                return False, False
+            if state.get('halt') or state.get('pending_mutations'):
+                raise SubmissionBlocked('Reconciliation has unresolved durable effects.')
+            if managed:
+                status['cold_recovery_supported'] = core.markets_recorder.checkpoint_for_startup(connection, self)
+            if automatic_bootstrap:
                 state.pop('shutdown_incomplete', None)
-            self._mutate_recovery(recovered)
-        elif row.get('config_type') == 'mm-session':
-            self._mutate_recovery(lambda state: state.update(automatic_recovery=dict(self.automatic_recovery.status)))
-        self.allow_new_orders = True
+            state['automatic_recovery'] = status
+            return True, status
+
+        while not self.shutdown_requested and not self.stopping():
+            saved = await self._retry_recovery_write(publish)
+            if saved is not None:
+                return saved
+            # A pool/row lock miss precedes every write. Keep waiting while the
+            # observer owns this startup instead of latching an incident.
+            core.trade_fill_db.assert_persistence_healthy()
+        return False
 
     def fill_committed(self, row):
         if row.get('late_held_fill'):

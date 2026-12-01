@@ -1,9 +1,10 @@
 """Volatility defense contracts on the existing LIFE execution path."""
+import asyncio
 from decimal import Decimal
 from pathlib import Path
 from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration, make_controller
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
@@ -97,25 +98,37 @@ def test_recovery_rejects_backwards_replayed_candles(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_pause_sends_position_preserving_cancellation_before_checkpoint(monkeypatch, clock):
-    from unittest.mock import AsyncMock
     controller = defended_controller(monkeypatch, clock)
-    events = []
-    controller.bind_volatility_defense(paused=False, checkpoint=lambda paused: events.append(('checkpoint', paused)) or True)
-    controller.send_actions = AsyncMock(side_effect=lambda actions: events.append(('cancel', actions)))
+    entered, committed = asyncio.Event(), asyncio.Event()
+
+    async def checkpoint(paused):
+        assert paused
+        entered.set()
+        await committed.wait()
+        return True
+
+    controller.bind_volatility_defense(paused=False, checkpoint=checkpoint)
     controller.executors_info = [SimpleNamespace(id='working', is_active=True)]
     monkeypatch.setattr('hummingbot.strategy_v2.utils.mm_spread.natr_value', lambda *args: Decimal('.05'))
-    await controller.control_task()
-    assert events[0][0] == 'cancel'
-    assert events[0][1][0].keep_position
-    assert events[1] == ('checkpoint', True)
+    control = asyncio.create_task(controller.control_task())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        action, = await asyncio.wait_for(controller.actions_queue.get(), 1)
+        assert action.executor_id == 'working' and action.keep_position
+        assert not controller._volatility_saved_pause
+        assert not controller.processed_data['quote_guard']['can_admit']
+    finally:
+        committed.set()
+        await control
     assert controller.processed_data['reason'] == 'volatility_paused'
     assert not controller.processed_data['quote_guard']['can_admit']
     assert not controller.processed_data['ready']
 
 
-def test_restored_pause_requires_fresh_recovery_before_pending_clear(monkeypatch, clock):
+@pytest.mark.asyncio
+async def test_restored_pause_requires_fresh_recovery_before_pending_clear(monkeypatch, clock):
     controller = defended_controller(monkeypatch, clock)
-    controller.bind_volatility_defense(paused=True, checkpoint=lambda paused: False)
+    controller.bind_volatility_defense(paused=True, checkpoint=AsyncMock(return_value=False))
     monkeypatch.setattr('hummingbot.strategy_v2.utils.mm_spread.natr_value', lambda *args: Decimal('.01'))
     controller.update_reference(sample_guard=True)
     assert controller.processed_data['reason'] == 'volatility_paused'
@@ -124,7 +137,7 @@ def test_restored_pause_requires_fresh_recovery_before_pending_clear(monkeypatch
     controller.market_data_provider.candles_feeds['feed'] = feed(now=clock.epoch)
     controller.update_reference(sample_guard=True)
     assert controller.processed_data['reason'] == 'volatility_checkpoint_pending'
-    assert not controller.sync_volatility_checkpoint()
+    assert not await controller.sync_volatility_checkpoint()
     assert controller._volatility_saved_pause
 
 
@@ -200,7 +213,7 @@ def test_random_rotation_defers_known_pause_recovery_without_extending_authority
     from hummingbot.cli.service import ServiceHost
     controller = defended_controller(monkeypatch, clock)
     controller._startup_stage = 'ready'
-    controller.bind_volatility_defense(paused=True, checkpoint=lambda paused: True)
+    controller.bind_volatility_defense(paused=True, checkpoint=AsyncMock(return_value=True))
     host = ServiceHost.__new__(ServiceHost)
     host.start_task = None
     host._mm_controllers = lambda: [controller]
@@ -235,7 +248,7 @@ def defended_controller(monkeypatch, clock, **updates):
                   quote_guards=dict(enabled=True, max_deviation_bps='200', resume_deviation_bps='100'))
     values.update(updates)
     controller, _ = make_controller(configuration(**values))
-    controller.bind_volatility_defense(paused=False, checkpoint=lambda paused: True)
+    controller.bind_volatility_defense(paused=False, checkpoint=AsyncMock(return_value=True))
     controller._session_admitted = True
     controller._evaluate_guard = MagicMock(return_value=dict(ready=True, can_admit=True))
     monkeypatch.setattr('controllers.market_making.life_mm.observe_market',

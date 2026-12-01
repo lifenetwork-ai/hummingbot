@@ -271,7 +271,6 @@ class RecoveryStore:
         return current
 
     def claim(self, owner):
-        owner.check_owner()
         with self.engine.begin() as connection:
             state = self._state(connection, lock=True)
             operation = (state['recovery_state'] or {}).get('recovery_operation') or {}
@@ -280,6 +279,8 @@ class RecoveryStore:
                 return None
             if state['owner_uuid'] != owner.owner_uuid or state['owner_generation'] != owner.generation:
                 _conflict('recovery_owner_changed')
+            # The row lock may have waited while the owner or task was lost.
+            owner.check_owner()
             if not self._same_owner(state, row['result']['_private']):
                 return self._fail(connection, state, row, 'recovery_owner_changed')
             self._authorize_actor(connection, row)

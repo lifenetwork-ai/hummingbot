@@ -1,4 +1,5 @@
 """Small owner-fenced pause checkpoints on the existing recovery JSON."""
+import asyncio
 from typing import Dict, Literal
 from weakref import WeakValueDictionary
 
@@ -113,29 +114,37 @@ class VolatilityCheckpoints:
         self.binding, self.attached = binding, True
         return True
 
-    def checkpoint(self, policy, paused):
+    async def checkpoint(self, policy, paused):
         if account_identity(self.owner.connectors) != self.binding:
             raise SubmissionBlocked('Volatility account binding changed')
-        row = self.owner.check_owner()
-        if not paused and (row['recovery_state'] or {}).get('halt'):
-            return False
-        now = float(row['database_now'])
+        version, binding = self.owner.version, self.binding
 
-        def change(state):
+        def change(connection, row, state):
+            if not paused and (row['control_version'] != version or state.get('halt')):
+                return False, False
             raw = state.get('volatility_defense')
-            frame = VolatilityCheckpoint.model_validate(raw) if raw is not None else VolatilityCheckpoint(binding=self.binding, pauses={})
-            if frame.binding.model_dump() != self.binding or state.get('halt') and not paused:
+            frame = VolatilityCheckpoint.model_validate(raw) if raw is not None else VolatilityCheckpoint(binding=binding, pauses={})
+            if frame.binding.model_dump() != binding:
                 raise SubmissionBlocked('Volatility checkpoint authority changed')
             pauses = dict(frame.pauses)
             previous = pauses.get(policy.key)
             if previous is not None and previous.policy != policy:
                 raise SubmissionBlocked('Volatility pause policy changed')
             if paused:
-                pauses[policy.key] = previous or VolatilityPause(policy=policy, paused_at=now)
+                pauses[policy.key] = previous or VolatilityPause(policy=policy, paused_at=float(row['database_now']))
             else:
                 pauses.pop(policy.key, None)
-            state['volatility_defense'] = VolatilityCheckpoint(binding=self.binding, pauses=pauses).model_dump(mode='json')
+            state['volatility_defense'] = VolatilityCheckpoint(binding=binding, pauses=pauses).model_dump(mode='json')
+            return True, True
         # A superseding Stop/Switch cannot discard a newly observed breach.
-        # Recording it grants no trading permission. Clearing still requires
-        # the exact current control version in addition to owner fencing.
-        return self.owner._mutate_recovery(change, expected_version=None if paused else self.owner.version)
+        if paused:
+            from hummingbot.connector.markets_recorder import MarketsRecorder
+
+            job = asyncio.create_task(self.owner._retry_recovery_write(change))
+            saved, cancelled = await MarketsRecorder._drain_order_job(job)
+            if saved is None:
+                raise SubmissionBlocked('Volatility pause could not acquire storage before its deadline.')
+            if cancelled is not None:
+                raise cancelled
+            return saved
+        return bool(await self.owner._retry_recovery_write(change))

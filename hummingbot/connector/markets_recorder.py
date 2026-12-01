@@ -704,6 +704,20 @@ class MarketsRecorder:
         baseline. A normal Start cannot certify legacy financial completeness.
         """
         from hummingbot.core.order_submission_guard import active_guard
+
+        with self._sql_manager.get_new_session() as session, session.begin():
+            return self._ensure_runtime_checkpoint(session, active_guard())
+
+    def checkpoint_for_startup(self, connection, owner):
+        # The caller already holds the owner row and commits this checkpoint
+        # together with the runtime recovery state.
+        self._sql_manager.assert_persistence_healthy()
+        with Session(connection, join_transaction_mode='rollback_only') as session:
+            supported = self._ensure_runtime_checkpoint(session, owner)
+            session.flush()
+            return supported
+
+    def _ensure_runtime_checkpoint(self, session, owner):
         from hummingbot.model.runtime_journal import (
             RuntimeCheckpoint,
             binding_hash,
@@ -713,36 +727,34 @@ class MarketsRecorder:
             environment_identity,
             financial_hash,
         )
-        with self._sql_manager.get_new_session() as session, session.begin():
-            existing = session.get(RuntimeCheckpoint, self._config_file_path)
-            owner = active_guard()
-            current_bindings = bindings(session, owner.store.bot_id)
-            anchors = {name: credential_fingerprint(connector) for name, connector in owner.connectors.items()}
-            if existing is not None:
-                if existing.financial_hash != financial_hash(session) or existing.payload.get('environment') != environment_identity():
-                    return False
-                previous_bindings = existing.payload.get('bindings') or []
-
-                def identity(rows):
-                    return sorted((r['connector'], r['environment'], r['account_id']) for r in rows)
-                if identity(previous_bindings) != identity(current_bindings):
-                    return False
-                old_anchors = existing.payload.get('credential_fingerprints') or {}
-                same_version = sorted(previous_bindings, key=digest) == sorted(current_bindings, key=digest)
-                if same_version and any(name in old_anchors and old_anchors[name] != value for name, value in anchors.items()):
-                    return False
-                existing.bindings_hash = binding_hash(session, owner.store.bot_id)
-                existing.payload = {**existing.payload, 'bindings': current_bindings,
-                                    'credential_fingerprints': {**old_anchors, **anchors}}
-                return True
-            if session.query(TradeFill.order_id).first() or session.query(Position.id).first():
+        existing = session.get(RuntimeCheckpoint, self._config_file_path)
+        current_bindings = bindings(session, owner.store.bot_id)
+        anchors = {name: credential_fingerprint(connector) for name, connector in owner.connectors.items()}
+        if existing is not None:
+            if existing.financial_hash != financial_hash(session) or existing.payload.get('environment') != environment_identity():
                 return False
-            session.add(RuntimeCheckpoint(config_file_path=self._config_file_path,
-                                          financial_hash=financial_hash(session), bindings_hash=binding_hash(session, owner.store.bot_id),
-                                          watermark=0, payload={'baseline': 'empty_ledger', 'generation': owner.generation,
-                                                                'environment': environment_identity(),
-                                                                'bindings': current_bindings,
-                                                                'credential_fingerprints': anchors}))
+            previous_bindings = existing.payload.get('bindings') or []
+
+            def identity(rows):
+                return sorted((r['connector'], r['environment'], r['account_id']) for r in rows)
+            if identity(previous_bindings) != identity(current_bindings):
+                return False
+            old_anchors = existing.payload.get('credential_fingerprints') or {}
+            same_version = sorted(previous_bindings, key=digest) == sorted(current_bindings, key=digest)
+            if same_version and any(name in old_anchors and old_anchors[name] != value for name, value in anchors.items()):
+                return False
+            existing.bindings_hash = binding_hash(session, owner.store.bot_id)
+            existing.payload = {**existing.payload, 'bindings': current_bindings,
+                                'credential_fingerprints': {**old_anchors, **anchors}}
+            return True
+        if session.query(TradeFill.order_id).first() or session.query(Position.id).first():
+            return False
+        session.add(RuntimeCheckpoint(config_file_path=self._config_file_path,
+                                      financial_hash=financial_hash(session), bindings_hash=binding_hash(session, owner.store.bot_id),
+                                      watermark=0, payload={'baseline': 'empty_ledger', 'generation': owner.generation,
+                                                            'environment': environment_identity(),
+                                                            'bindings': current_bindings,
+                                                            'credential_fingerprints': anchors}))
         return True
 
     def get_reduction_bases(self):
