@@ -10,7 +10,7 @@ from decimal import Decimal
 from test.hummingbot.strategy_v2.controllers.test_filled_entry_handoff import account_observed
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import seed_lifecycle
 from test.hummingbot.strategy_v2.controllers.test_inventory_skew_percent import btc_edge_controller
-from test.hummingbot.strategy_v2.controllers.test_quote_progress_replay import complete, eventually, replay
+from test.hummingbot.strategy_v2.controllers.test_quote_progress_replay import complete, replay
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,6 +28,8 @@ from hummingbot.core.mm_liquidity import LiquidityObserver, own_quotes, rolling_
 from hummingbot.core.mm_quote_activity import quote_activity
 from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
+
+REPLAY_TIMEOUT = 5  # The fixture's 60s periodic clock cannot satisfy these waits.
 
 
 @pytest.mark.asyncio
@@ -93,8 +95,24 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
                 assert connector_name == 'okx'
                 return getattr(native, _method)(trading_pair, amount, order_type, price, position_action=position_action, **kwargs)
             setattr(state.strategy, name, MagicMock(side_effect=submit))
-        entered, ack = asyncio.Event(), asyncio.Event()
+        entered, ack, order_opened = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        controller_cycle = asyncio.Event()
         requests = []
+        control_task = state.controller.control_task
+
+        async def observe_control_cycle():
+            await control_task()
+            controller_cycle.set()
+
+        monkeypatch.setattr(state.controller, 'control_task', observe_control_cycle)
+
+        async def assert_no_duplicate():
+            # Exercise another native proposal with the current executor state.
+            controller_cycle.clear()
+            state.strategy.update_executors_info()
+            await asyncio.wait_for(controller_cycle.wait(), REPLAY_TIMEOUT)
+            assert state.controller.quote_diagnostics['proposed'][side.name] == 0
+            assert len(requests) == 1
 
         def observe_cash():
             if btc_edge:
@@ -110,6 +128,7 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
         def order_created(event):
             if event.exchange_order_id == 'replacement-venue':
                 timings['open'] = clock()
+                order_opened.set()
 
         listener = EventForwarder(order_created)
         native.add_listener(MarketEvent.BuyOrderCreated if side == TradeType.BUY else MarketEvent.SellOrderCreated, listener)
@@ -142,7 +161,7 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
             timings['fill'] = clock()
             complete(state)
             if not account_first:
-                await asyncio.sleep(.08)
+                await asyncio.wait_for(controller_cycle.wait(), REPLAY_TIMEOUT)
                 assert not requests  # No account coverage means no capacity release/send.
                 before = own_quotes(native, pair, max_orders=16)
                 assert not before['two_sided'] and not before['pending_orders'][side.name]['submission_pending']
@@ -153,10 +172,11 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
                 observe_cash()
                 state.account_event.set()
             try:
-                await asyncio.wait_for(entered.wait(), 1)
+                await asyncio.wait_for(entered.wait(), REPLAY_TIMEOUT)
             except asyncio.TimeoutError:
                 pytest.fail(f'Replacement did not reach REST: {state.controller.quote_diagnostics!r}, '
-                            f'report_error={state.strategy.controller_reports_error!r}')
+                            f'report_error={state.strategy.controller_reports_error!r}, '
+                            f'checkpoint_committed={"checkpoint" in timings}, sends={len(requests)}')
             state.recorder.checkpoint_held_positions.assert_called_once()
             holds = state.orchestrator.positions_held[state.controller.config.id]
             assert len(holds) == 1 and abs(holds[0].net_amount_base) == state.order.amount
@@ -165,12 +185,11 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
             activity = quote_activity(dict(valid=True, eligible=True, proposal=state.controller.quote_diagnostics, **pending),
                                       now=1003, previous=None, delta=0, continuous=False, monitoring=True, warning_seconds=20)
             assert activity['sides'][side.name]['diagnosis']['stage'] == 'submission_pending'
-            await asyncio.sleep(.08)
-            assert len(requests) == 1  # Pending transport/ACK cannot free the same level again.
+            await assert_no_duplicate()
             ack.set()
-            await eventually(lambda: own_quotes(native, pair, max_orders=16)['two_sided'])
-            await asyncio.sleep(.08)
-            assert len(requests) == 1
+            await asyncio.wait_for(order_opened.wait(), REPLAY_TIMEOUT)
+            assert own_quotes(native, pair, max_orders=16)['two_sided']
+            await assert_no_duplicate()
             assert requests[0]['side'] == side.name.lower()
             assert len(state.orchestrator.active_executors[state.controller.config.id]) == (4 if btc_edge else 3)
             ready = max(timings['fill'], timings['cash_ready'])
