@@ -17,8 +17,12 @@ def readiness_startup():
     owner.allow_new_orders, owner.reconciling = True, True
     state = {}
     owner._read_owner_async = AsyncMock(return_value={'recovery_state': state, 'pending_intents': []})
-    owner._mutate_recovery = MagicMock(side_effect=lambda change: change(state))
-    owner.require_recovery = MagicMock()
+
+    async def halt(reason, *, startup_evidence=None, retry=True):
+        if startup_evidence is not None:
+            state['startup_untracked_orders'] = startup_evidence
+
+    owner._require_recovery_async = AsyncMock(side_effect=halt)
     owner._open_orders = AsyncMock(return_value=[])
     owner._refresh_orders = AsyncMock()
     owner._check_intents = MagicMock()
@@ -62,7 +66,7 @@ async def test_connector_readiness_joins_owner_read_without_requiring_recovery(r
         ready.cancel()
         await asyncio.gather(ready, return_exceptions=True)
     assert item.owner.allow_new_orders
-    item.owner.require_recovery.assert_not_called()
+    item.owner._require_recovery_async.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -84,7 +88,7 @@ async def test_stop_can_cancel_initial_ownership_proof_without_latching_halt(rea
             await task
     assert not item.owner.allow_new_orders and not item.owner.reconciling
     item.owner._open_orders.assert_not_awaited()
-    item.owner.require_recovery.assert_not_called()
+    item.owner._require_recovery_async.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -137,7 +141,7 @@ async def test_startup_reads_both_open_order_lists_before_touching_orders(readin
         assert not active
         assert item.owner.allow_new_orders is (outcome == 'ready')
         assert item.owner._refresh_orders.await_count == (2 if outcome == 'ready' else 0)
-        assert item.owner.require_recovery.call_count == int(outcome in ('untracked', 'read_failed'))
+        assert item.owner._require_recovery_async.await_count == int(outcome in ('untracked', 'read_failed'))
         assert ('startup_untracked_orders' in item.state) is (outcome == 'untracked')
         item.connector.cancel_all.assert_not_awaited()
         perpetual.cancel_all.assert_not_awaited()
@@ -203,7 +207,7 @@ async def test_connector_outage_outlasts_reconciliation_deadline_without_inventi
         item.owner._open_orders.assert_not_awaited()
         item.connector.cancel_all.assert_not_awaited()
         item.owner._check_intents.assert_not_called()
-        item.owner.require_recovery.assert_not_called()
+        item.owner._require_recovery_async.assert_not_awaited()
         if outcome == 'stop':
             from hummingbot.cli.service import ServiceHost
             from hummingbot.client.config.runtime_config import RuntimeSettings
@@ -233,7 +237,7 @@ async def test_connector_outage_outlasts_reconciliation_deadline_without_inventi
             item.core.trade_fill_db.assert_persistence_healthy.assert_called_once()
         assert item.owner.allow_new_orders is (outcome == 'recover')
         assert not item.owner.reconciling
-        item.owner.require_recovery.assert_not_called()
+        item.owner._require_recovery_async.assert_not_awaited()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -261,7 +265,7 @@ async def test_readiness_fix_preserves_bounded_exchange_reconciliation(readiness
     with pytest.raises(asyncio.TimeoutError):
         await wait_for(item.owner.reconcile(item.core), 1)
     assert not item.owner.allow_new_orders and not item.owner.reconciling
-    item.owner.require_recovery.assert_called_once()
+    item.owner._require_recovery_async.assert_awaited_once()
     item.owner._check_intents.assert_not_called()
 
 
@@ -281,7 +285,7 @@ async def test_reconciliation_cancel_distinguishes_readonly_startup_from_uncerta
     owner.allow_new_orders = True
     owner.reconciling = True
     owner._read_owner_async = AsyncMock(return_value={'recovery_state': {}, 'pending_intents': []})
-    owner.require_recovery = MagicMock()
+    owner._require_recovery_async = AsyncMock()
     owner._open_orders = blocked if phase == 'open_orders_read' else AsyncMock(return_value=[])
     owner._refresh_orders = AsyncMock()
     core = SimpleNamespace(strategy=SimpleNamespace(config=None), trade_fill_db=MagicMock(),
@@ -296,7 +300,7 @@ async def test_reconciliation_cancel_distinguishes_readonly_startup_from_uncerta
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not owner.allow_new_orders and not owner.reconciling
-    assert owner.require_recovery.call_count == int(halt)
+    assert owner._require_recovery_async.await_count == int(halt)
 
 
 @pytest.mark.asyncio
@@ -328,7 +332,7 @@ async def test_explicit_start_retires_only_a_fully_settled_previous_recovery_sco
     owner.config_file_path = 'life_mm_profiles.yaml'
     owner._read_owner_async = AsyncMock(return_value={'config_type': 'mm-session', 'recovery_state': {}, 'pending_intents': []})
     owner._retry_recovery_write = AsyncMock(return_value={'cold_recovery_supported': True})
-    owner.require_recovery = MagicMock()
+    owner._require_recovery_async = AsyncMock()
     owner._check_intents = MagicMock(side_effect=SubmissionBlocked('Unresolved order') if unresolved else None)
     core = SimpleNamespace(strategy=SimpleNamespace(config=None, controllers={}),
                            trade_fill_db=SimpleNamespace(assert_persistence_healthy=MagicMock()),

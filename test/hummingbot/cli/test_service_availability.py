@@ -103,6 +103,37 @@ async def test_idle_runtime_cannot_finish_stop_before_pending_halt_is_stored(sto
     assert not item.owner.allow_new_orders
 
 
+@pytest.mark.asyncio
+async def test_stop_has_bounded_liveness_budget_while_waiting_for_halt(monkeypatch):
+    item = host()
+    item.hb.trading_core._is_running = False
+    item.owner = MagicMock(has_pending_halt=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    now = time.monotonic()
+    monkeypatch.setattr('hummingbot.cli.service.time', SimpleNamespace(monotonic=lambda: now))
+    item.observer_progress_at = now
+    request = SimpleNamespace(path='/live')
+
+    async def flush(*, retry):
+        entered.set()
+        await release.wait()
+        item.owner.has_pending_halt = False
+
+    item.owner.flush_pending_halt = AsyncMock(side_effect=flush)
+    stopping = asyncio.create_task(item.stop_core())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        now += 5.1
+        assert (await item.health(request)).status == 200
+        now = item.observer_wait_until + .1
+        assert (await item.health(request)).status == 503
+    finally:
+        release.set()
+        assert await asyncio.wait_for(stopping, 1)
+    assert item.observer_wait_until is None
+    assert (await item.health(request)).status == 200
+
+
 def test_reporting_failure_preserves_control_snapshot_but_invalidates_old_observations(monkeypatch):
     item = host()
     item.observations.reporting = {"accounts": [{"account_id": "a", "environment": "demo", "balances": []}]}

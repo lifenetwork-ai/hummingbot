@@ -25,6 +25,7 @@ from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked, install_guard, session_order_scope
+from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
 from hummingbot.model.bot_state_store import BotStateStore
@@ -143,6 +144,27 @@ def test_halt_keeps_ownership_under_row_contention_and_commits_after_unlock(owne
     saved = owned.store.read()['recovery_state']
     assert saved['halt'] and saved['reason'] == 'volatility_checkpoint_invalid'
     assert not owner.lost
+
+
+def test_managed_fill_callback_queues_halt_without_waiting_for_postgres(owned):
+    owner = owned.owner
+    notified = asyncio.Event()
+    owner._on_halt_pending = notified.set
+
+    async def exercise():
+        with owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            owner.fill_committed({'late_held_fill': True})
+            assert notified.is_set() and owner.has_pending_halt
+            assert not owner.lost and not owner.allow_new_orders
+            await owner.flush_pending_halt()
+            assert owner.has_pending_halt
+        await owner.flush_pending_halt()
+
+    owned.loop.run_until_complete(exercise())
+    recovery = owned.store.read()['recovery_state']
+    assert recovery['halt'] and recovery['halt_diagnostic']['reason_code'] == 'late_fill_reconciliation'
+    assert not owner.has_pending_halt and not owner.lost
 
 
 @pytest.mark.parametrize('contention', ['row', 'pool'])
@@ -695,6 +717,44 @@ def test_reconciliation_blocks_unknown_exchange_orders_before_strategy_can_run(o
         owned.loop.run_until_complete(owned.owner.reconcile(core))
     assert not owned.owner.allow_new_orders
     assert owned.store.read()["recovery_state"]["halt"]
+
+
+@pytest.mark.parametrize('contention', ['row', 'pool'])
+def test_startup_contention_preserves_untracked_order_evidence_and_original_error(owned, contention):
+    core = reconciliation_core(owned)
+    owner = owned.owner
+    owner._open_orders = AsyncMock(return_value=[{'clOrdId': 'untracked-order'}])
+
+    async def shutdown(**kwargs):
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = AsyncMock(side_effect=shutdown)
+
+    async def exercise():
+        with ExitStack() as blockers:
+            if contention == 'row':
+                blocker = blockers.enter_context(owned.engine.begin())
+                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            else:
+                pool = owned.engine.pool
+                for _ in range(pool.size() - pool.checkedout()):
+                    blockers.enter_context(owned.engine.connect())
+            with pytest.raises(UntrackedOpenOrders, match='untracked'):
+                await owner.reconcile(core)
+            assert owner.has_pending_halt and not owner.lost and not owner.allow_new_orders
+            # A later generic startup failure must retain the earlier evidence.
+            await owner._require_recovery_async('Strategy initialization/reconciliation failed; inspect sanitized logs.', retry=False)
+        if contention == 'pool':
+            assert await owner.shutdown_core(core)
+        else:
+            await owner.flush_pending_halt()
+
+    owned.loop.run_until_complete(exercise())
+    recovery = owned.store.read()['recovery_state']
+    assert recovery['halt'] and recovery['startup_untracked_orders']['orders'][0]['client_order_id'] == 'untracked-order'
+    assert not owner.has_pending_halt and not owner.lost
+    assert owned.manager.persistence_healthy
 
 
 def test_untracked_order_disappearing_does_not_automatically_clear_startup_halt(owned):
@@ -1653,6 +1713,34 @@ def test_fill_during_v2_shutdown_requires_position_reconciliation(owned):
     assert "fill arrived" in recovery["reason"]
     successor = BotOwnership(owned.engine, "hummingbot")
     assert not successor.try_acquire()
+
+
+def test_fill_during_shutdown_leaves_retryable_halt_under_row_contention(owned):
+    core = reconciliation_core(owned)
+    core.strategy.executor_orchestrator = object()
+    owner = owned.owner
+    order = intent(owned)
+    order.current_state = OrderState.OPEN
+
+    async def refresh(connector, orders, **kwargs):
+        order.executed_amount_base = Decimal('.1')
+        order.current_state = OrderState.FILLED
+
+    async def shutdown(**kwargs):
+        with owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            with pytest.raises(SubmissionBlocked, match='Position checkpoint changed'):
+                await core.after_order_cancellation()
+            assert owner.has_pending_halt and not owner.lost and not owner.allow_new_orders
+        await owner.flush_pending_halt()
+        return False
+
+    core.shutdown = AsyncMock(side_effect=shutdown)
+    owner._refresh_orders = AsyncMock(side_effect=refresh)
+    assert not owned.loop.run_until_complete(owner.shutdown_core(core))
+    recovery = owned.store.read()['recovery_state']
+    assert recovery['halt'] and recovery['shutdown_incomplete'] and 'fill arrived' in recovery['reason']
+    assert not owner.has_pending_halt and not owner.lost
 
 
 @pytest.mark.parametrize("race", ["covered", "uncovered", "after_checkpoint"])

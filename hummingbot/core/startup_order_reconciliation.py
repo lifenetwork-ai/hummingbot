@@ -70,7 +70,7 @@ async def _venue_canceled_without_fills(owner, connector, proof):
         )
         status_limit = get_rest_api_limit_id_for_endpoint('GET', '/api/v5/trade/order')
     for local in proof.values():
-        owner.check_owner()
+        await owner._read_owner_async(identity_only=True)
         response = await connector._api_get(path_url='/api/v5/trade/order', params={
             'instId': local['instrument'], 'clOrdId': local['id']}, is_auth_required=True, limit_id=status_limit)
         actual = order_status_data(response)
@@ -125,19 +125,19 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
 
     logging.getLogger(__name__).warning('Startup untracked-order observation=%s',
                                         json.dumps(observation('untracked_order_observed'), sort_keys=True))
-    proof = _canceled_without_local_fills(owner, manager, unknown)
-    if proof is None:
-        reject('untracked_order_identity_unproven')
     try:
+        proof = await asyncio.to_thread(_canceled_without_local_fills, owner, manager, unknown)
+        if proof is None:
+            reject('untracked_order_identity_unproven')
         if not await _venue_canceled_without_fills(owner, connector, proof):
             reject('untracked_order_terminal_proof_mismatch')
         for attempt in range(CANCEL_VISIBILITY_READS):
-            owner.check_owner()
+            await owner._read_owner_async(identity_only=True)
             await asyncio.sleep(CANCEL_VISIBILITY_INTERVAL)
             open_orders = await owner._open_orders(connector)
             unknown = [item for item in open_orders if item.get('clOrdId') not in known]
             if not unknown:
-                if (_canceled_without_local_fills(owner, manager, original) != proof
+                if (await asyncio.to_thread(_canceled_without_local_fills, owner, manager, original) != proof
                         or not await _venue_canceled_without_fills(owner, connector, proof)):
                     unknown = original
                     reject('untracked_order_terminal_proof_changed')
@@ -145,11 +145,14 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
                                                     len(proof), attempt + 1)
                 return True
             # A new or conflicting identity never inherits the earlier proof.
-            if _canceled_without_local_fills(owner, manager, unknown) != {item['clOrdId']: proof.get(item['clOrdId']) for item in unknown}:
+            current = await asyncio.to_thread(_canceled_without_local_fills, owner, manager, unknown)
+            if current != {item['clOrdId']: proof.get(item['clOrdId']) for item in unknown}:
                 reject('untracked_order_identity_changed')
         reject('untracked_order_visibility_unconfirmed')
     except UntrackedOpenOrders:
         raise
     except Exception:
+        if owner.lost:
+            raise
         unknown = unknown or original
         reject('untracked_order_read_unavailable')

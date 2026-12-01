@@ -8,6 +8,7 @@ import uuid
 import weakref
 from collections import deque
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
 from functools import partial
@@ -131,7 +132,8 @@ class _MMSendConnection:
 
 
 class BotOwnership:
-    def __init__(self, engine, bot_id, *, stopping=None, scoped_recovery=False, on_outflow_terminal_pending=None):
+    def __init__(self, engine, bot_id, *, stopping=None, scoped_recovery=False, on_outflow_terminal_pending=None,
+                 on_halt_pending=None):
         self.engine = engine
         self.store = BotStateStore(engine, bot_id)
         self.owner_uuid = str(uuid.uuid4())
@@ -141,7 +143,9 @@ class BotOwnership:
         self._owner_last_read_at = 0.
         self._owner_read_task = None
         self._pending_halts = ()
+        self._pending_startup_evidence = None
         self._halt_write_lock = asyncio.Lock()
+        self._on_halt_pending = on_halt_pending
         self.lost = False
         self._ownership_failure = None
         self.allow_new_orders = False
@@ -722,20 +726,34 @@ class BotOwnership:
         return bool(self._pending_halts)
 
     @staticmethod
-    def _record_pending_halts(state, pending):
+    def _record_pending_halts(state, pending, startup_evidence):
         from hummingbot.core.halt_diagnostics import record_halt
 
+        if startup_evidence is not None:
+            state['startup_untracked_orders'] = startup_evidence
         for reason, details in pending:
             record_halt(state, reason, **details)
 
-    async def _require_recovery_async(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None,
-                                      retry=True):
+    def _queue_recovery_halt(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None,
+                             startup_evidence=None):
         self.allow_new_orders = False
         request = (reason, dict(runtime_reason_code=runtime_reason, component=component, task=task, task_state=task_state))
         if not self._pending_halts:
             self._pending_halts = (request,)
         elif self._pending_halts[-1] != request:
             self._pending_halts = (self._pending_halts[0], request)
+        if startup_evidence is not None:
+            self._pending_startup_evidence = deepcopy(startup_evidence)
+        if self._on_halt_pending is not None:
+            self._on_halt_pending()
+
+    def _acknowledge_pending_halts(self, pending, startup_evidence):
+        if self._pending_halts is pending and self._pending_startup_evidence is startup_evidence:
+            self._pending_halts = ()
+            self._pending_startup_evidence = None
+
+    async def _require_recovery_async(self, reason, *, retry=True, **details):
+        self._queue_recovery_halt(reason, **details)
         await self.flush_pending_halt(retry=retry)
 
     async def flush_pending_halt(self, *, retry=False):
@@ -745,9 +763,10 @@ class BotOwnership:
             pending = self._pending_halts
             if not pending:
                 return
+            startup_evidence = self._pending_startup_evidence
 
             def halt(connection, row, state):
-                self._record_pending_halts(state, pending)
+                self._record_pending_halts(state, pending, startup_evidence)
                 return True, True
 
             try:
@@ -758,8 +777,8 @@ class BotOwnership:
             except Exception as error:
                 self._owner_error(error)
                 return
-            if saved and self._pending_halts is pending:
-                self._pending_halts = ()
+            if saved:
+                self._acknowledge_pending_halts(pending, startup_evidence)
             if cancelled is not None:
                 raise cancelled
 
@@ -784,6 +803,11 @@ class BotOwnership:
         return None, None
 
     def require_recovery(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None):
+        if self._on_halt_pending is not None:
+            # Managed callbacks can run inside order/recorder processing. The
+            # observer owns persistence, while the send gate closes immediately.
+            self._queue_recovery_halt(reason, runtime_reason=runtime_reason, component=component, task=task, task_state=task_state)
+            return
         self.allow_new_orders = False
         try:
             from hummingbot.core.halt_diagnostics import record_halt
@@ -2102,12 +2126,12 @@ class BotOwnership:
             # attempted. Preserve prior HALT/intents, but do not invent a new
             # unresolved-effect HALT for a cleanly cancelled read.
             if may_have_exchange_effects and not automatic_bootstrap:
-                self.require_recovery("Exchange reconciliation did not complete; new risk remains blocked.")
+                await self._require_recovery_async("Exchange reconciliation did not complete; new risk remains blocked.", retry=False)
             raise
         except BaseException as error:
-            if isinstance(error, UntrackedOpenOrders):
-                self._mutate_recovery(lambda state, evidence=error.evidence: state.update(startup_untracked_orders=evidence))
-            self.require_recovery("Exchange reconciliation did not complete; new risk remains blocked.")
+            evidence = error.evidence if isinstance(error, UntrackedOpenOrders) else None
+            await self._require_recovery_async("Exchange reconciliation did not complete; new risk remains blocked.",
+                                               startup_evidence=evidence, retry=False)
             raise
         finally:
             self.reconciling = False
@@ -2140,7 +2164,7 @@ class BotOwnership:
                         self, {key: value.model_dump() for key, value in policies.items()}, core.strategy.controllers)
                     await self.listing_bootstrap.bind_if_ready()
                 elif final_state.get("listing_bootstrap"):
-                    self.require_recovery("bootstrap_policy_unavailable")
+                    await self._require_recovery_async("bootstrap_policy_unavailable", retry=False)
                     raise SubmissionBlocked("Armed listing_bootstrap requires its original policy")
             finally:
                 self.reconciling = False
@@ -2150,7 +2174,7 @@ class BotOwnership:
             if final_state.get("halt"):
                 raise SubmissionBlocked("spot_outflow binding requires recovery before new orders")
         elif final_state.get("spot_outflow"):
-            self.require_recovery("spot_outflow_policy_unavailable")
+            await self._require_recovery_async("spot_outflow_policy_unavailable", retry=False)
             raise SubmissionBlocked("Armed spot_outflow requires its original managed policy")
         controllers = getattr(core.strategy, 'controllers', {})
         if (any(getattr(getattr(controller.config, 'spread_policy', None), 'volatility', None) is not None
@@ -2521,8 +2545,9 @@ class BotOwnership:
                     if order.client_order_id not in deferred
                     and order.executed_amount_base != execution_before_stop[order.client_order_id]}
 
-        def reject_checkpoint_change():
-            self.require_recovery("A fill arrived during position checkpoint cleanup; operator reconciliation is required.")
+        async def reject_checkpoint_change():
+            await self._require_recovery_async(
+                "A fill arrived during position checkpoint cleanup; operator reconciliation is required.", retry=False)
             raise SubmissionBlocked("Position checkpoint changed during shutdown.")
 
         @trace_runtime('shutdown.proof_before')
@@ -2551,7 +2576,7 @@ class BotOwnership:
             # The full proof still joins cancellation before any snapshot.
             await read_terminal_orders(asyncio.create_task(core.cancel_outstanding_orders()))
             if not changed_orders() <= checkpoint_orders.keys():
-                reject_checkpoint_change()  # An older/already-processed hold is not repairable here.
+                await reject_checkpoint_change()  # An older/already-processed hold is not repairable here.
             proof = {order.client_order_id: order.to_json() for _, orders in tracked for order in orders
                      if order.client_order_id in checkpoint_orders}
             execution_before_stop.update({order.client_order_id: order.executed_amount_base
@@ -2564,7 +2589,7 @@ class BotOwnership:
             if held_snapshot and changed_orders():
                 # A change after terminal proof/snapshot is still uncertainty.
                 # Unsupported executor types also retain their original guard.
-                reject_checkpoint_change()
+                await reject_checkpoint_change()
 
         core.before_position_checkpoint = before_position_checkpoint if held_snapshot else None
         core.after_order_cancellation = confirm_cancellations
@@ -2611,7 +2636,7 @@ class BotOwnership:
                 return False, False
             if pending_pauses:
                 volatility.persist_pending_pauses(state, row['database_now'], pending_pauses)
-            self._record_pending_halts(state, pending_halts)
+            self._record_pending_halts(state, pending_halts, startup_evidence)
             state.pop("shutdown_incomplete", None)
             state["runtime_active"] = False
             resumed = None
@@ -2642,9 +2667,10 @@ class BotOwnership:
 
         async with self._halt_write_lock:
             pending_halts = self._pending_halts
+            startup_evidence = self._pending_startup_evidence
             result, cancelled = await self._write_shutdown_recovery(finish, deadline, stage='final')
-            if result and self._pending_halts is pending_halts:
-                self._pending_halts = ()
+            if result:
+                self._acknowledge_pending_halts(pending_halts, startup_evidence)
         if result:
             if pending_pauses:
                 volatility.pauses_committed(pending_pauses)

@@ -26,6 +26,10 @@ from hummingbot.core.engine_diagnostics import EngineDiagnostics, trace_runtime
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
 from hummingbot.core.reporting import verified_account_identity
 
+# Allow the bounded risk writes before and after the engine's eight-second
+# shutdown. A Stop that exceeds the whole budget still fails liveness.
+STOP_OBSERVER_WAIT_SECONDS = 20
+
 
 class ShutdownDeadline:
     """Independent process deadline, including synchronous DB/cleanup work."""
@@ -610,7 +614,7 @@ class ServiceHost:
         self.observations.reporting = ((initial_state or {}).get("status") or {}).get("reporting") or {}
         self.owner = BotOwnership(self.engine, self.settings.bot_id, stopping=self.stop.is_set,
                                   scoped_recovery=self.settings.scoped_recovery_enabled,
-                                  on_outflow_terminal_pending=self.poll_outflow)
+                                  on_outflow_terminal_pending=self.poll_outflow, on_halt_pending=self._observer_wakeup.set)
         self.catalogue = {kind: list_configs(kind) for kind in STRATEGY_TYPES}
         self.config_hashes = {kind: {name: hashlib.sha256(config_path(kind, name).read_bytes()).hexdigest()
                                      for name in files} for kind, files in self.catalogue.items()}
@@ -751,6 +755,17 @@ class ServiceHost:
             raise
 
     async def stop_core(self, *, keep_market_data=False):
+        previous_wait = self.observer_wait_until
+        stop_wait = max(previous_wait or 0, time.monotonic() + STOP_OBSERVER_WAIT_SECONDS)
+        self.observer_wait_until = stop_wait
+        try:
+            return await self._stop_core(keep_market_data=keep_market_data)
+        finally:
+            if self.observer_wait_until == stop_wait:
+                self.observer_wait_until = previous_wait
+            self.observer_progress_at = time.monotonic()
+
+    async def _stop_core(self, *, keep_market_data):
         self.random_repeat = None
         self.running = False
         self.owner.allow_new_orders = False
@@ -784,7 +799,6 @@ class ServiceHost:
             if isinstance(volatility, VolatilityCheckpoints):
                 return await volatility.flush_pending_pauses()
             return True
-        self.observer_wait_until = time.monotonic() + 9
         try:
             if keep_market_data:
                 self.profile_switch.retain_valuation_books(strategy)
@@ -792,9 +806,9 @@ class ServiceHost:
                                                       after_executor_checkpoint=self.profile_switch.start_history)
             return await self.owner.shutdown_core(core)
         finally:
-            self.observer_wait_until = None
-            self.observer_progress_at = time.monotonic()
             await self._drain_risk_halt()
+            if getattr(self.owner, 'has_pending_halt', False) is True:
+                await self.owner.flush_pending_halt()
 
     def prepare_profile_switch(self, target, *, automatic=False):
         from hummingbot.cli.profile_switch import ProfileSwitchPreparation
