@@ -27,9 +27,10 @@ from hummingbot.model.runtime_journal import (
 )
 from hummingbot.model.trade_fill import TradeFill
 
-BATCH_SIZE = 4000
+BATCH_SIZE = 16000
 MODE = 'verified_checkpoint'
 LEDGER_MODELS = (Order, OrderStatus, TradeFill, RuntimeJournal, SubmissionAttempt, MarketState)
+CHECKPOINT_READ_SECONDS = 75
 
 
 def fill_identity():
@@ -42,9 +43,9 @@ def fill_identity():
 def _recovery_read_budget(connection):
     # Only the read-only checkpoint proof gets this budget. A failed SQL read rolls
     # back to the savepoint with the original setting and the caller's locks.
-    with bootstrap_io_budget(connection, time.monotonic() + 50), connection.begin_nested():
+    with bootstrap_io_budget(connection, time.monotonic() + CHECKPOINT_READ_SECONDS), connection.begin_nested():
         timeout = connection.exec_driver_sql('SHOW statement_timeout').scalar_one()
-        connection.exec_driver_sql("SET LOCAL statement_timeout = '6s'")
+        connection.exec_driver_sql("SET LOCAL statement_timeout = '10s'")
         yield
         connection.execute(select(func.set_config('statement_timeout', timeout, True)))
 
@@ -152,16 +153,13 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids):
         if unresolved_attempts(connection, excluding=excluded):
             return None
         from hummingbot.model.recovery_pending_fills import candidates as pending_candidates
-        pending = pending_candidates(connection, state, positions, bindings, checkpoint, anchor)
-        if pending is None or uncertain and pending[0]:
+        pending = pending_candidates(connection, state, positions, bindings, checkpoint, anchor, defer_application=bool(uncertain))
+        if pending is None:
             return None
-        # Native fill identities are unique by the trade_fills primary key. A set
-        # difference reads the two identity sets once and collapses duplicate journal
-        # entries, avoiding repeated probes of the JSON journal on large ledgers.
-        unjournaled_keys = select(TradeFill.order_id, TradeFill.market, TradeFill.exchange_trade_id).except_(
-            select(RuntimeJournal.order_id, RuntimeJournal.payload['market'].as_string(),
-                   RuntimeJournal.payload['exchange_trade_id'].as_string()).where(RuntimeJournal.kind == 'fill'))
-        unjournaled = connection.scalar(select(func.count()).select_from(unjournaled_keys.subquery()))
+        # Count each native fill with no matching journal entry. The anti-join
+        # has the same duplicate handling as EXCEPT without sorting both ledgers.
+        journaled = exists(select(1).select_from(RuntimeJournal).where(fill_identity()).correlate(TradeFill))
+        unjournaled = connection.scalar(select(func.count()).select_from(TradeFill).where(~journaled))
         if unjournaled != anchor['prefix_unjournaled_fills']:
             return None
         work = and_(RuntimeJournal.kind == 'fill', RuntimeJournal.id > anchor['journal_watermark'])

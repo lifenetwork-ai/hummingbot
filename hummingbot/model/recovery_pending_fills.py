@@ -31,7 +31,7 @@ MAX_PENDING_FILLS = 64
 POSITION_FIELDS = (*FINANCIAL_FIELDS, 'side', 'unrealized_pnl_quote')
 
 
-def candidates(connection, state, positions, bindings, checkpoint, anchor):
+def candidates(connection, state, positions, bindings, checkpoint, anchor, *, defer_application=False):
     """Return native hold transfers and their preview, or None for unsupported work."""
     rows = connection.execute(select(RuntimeJournal).where(RuntimeJournal.applied.is_(False))
                               .order_by(RuntimeJournal.id).limit(MAX_PENDING_FILLS + 1)).mappings().all()
@@ -57,6 +57,10 @@ def candidates(connection, state, positions, bindings, checkpoint, anchor):
             matching = [p for p in positions if p['connector_name'] == 'okx' and p['trading_pair'] == pair]
             if len(matching) != 1 or any(item['executor']['controller_id'] != matching[0]['controller_id'] for item in items):
                 return None
+            if defer_application:
+                # Scoped recovery proves the tail but leaves position application
+                # to native startup reconciliation, including non-prefix fills.
+                continue
             earliest = min(fill['journal_id'] for item in items for fill in item['fills'])
             # A later same-market transfer would make the stored checkpoint
             # a non-prefix. Application IDs also cover late-recorded holds.
@@ -86,6 +90,11 @@ def _transfer(connection, state, active, checkpoint, identity, pending):
     original, receipt = context['order'], attempt['receipt'] or {}
     side = original.get('trade_type')
     credential = (checkpoint.get('credential_fingerprints') or {}).get('okx')
+    recovered_receipt = (set(receipt) == {'exchange_order_id', 'state', 'fill_ids'}
+                         and receipt['exchange_order_id'] == order['exchange_order_id'] and receipt['state'] == 'FILLED')
+    ack = receipt.get('order') or {}
+    native_ack = (receipt.get('code') == '0' and receipt.get('http_status') == 200 and ack.get('sCode') == '0'
+                  and ack.get('clOrdId') == identity and ack.get('ordId') == order['exchange_order_id'])
     if (not eligible(context) or not credential or context['credential_fingerprint'] != credential
             or context['bot_id'] != state['bot_id'] or context['environment'] != checkpoint['environment']
             or context['config_file_path'] != state['config_file_path']
@@ -96,9 +105,7 @@ def _transfer(connection, state, active, checkpoint, identity, pending):
             or original['exchange_order_id'] is not None or original['order_fills']
             or decimal(original['executed_amount_base']) != 0 or decimal(original['executed_amount_quote']) != 0
             or decimal(original['amount']) != order['amount'] or decimal(original['price']) != order['price']
-            or receipt.get('code') != '0' or receipt.get('http_status') != 200
-            or (receipt.get('order') or {}).get('sCode') != '0'
-            or receipt['order'].get('clOrdId') != identity or receipt['order'].get('ordId') != order['exchange_order_id']):
+            or not (native_ack or recovered_receipt)):
         raise blocked
     raw_config = context['executor']
     config = PositionExecutorConfig.model_validate(raw_config)
@@ -118,6 +125,8 @@ def _transfer(connection, state, active, checkpoint, identity, pending):
     if len(fills) != len(pending) or sorted(journal_ids) != [row['id'] for row in pending]:
         raise blocked
     by_id = {fill['exchange_trade_id']: fill for fill in fills}
+    if recovered_receipt and receipt['fill_ids'] != sorted(by_id):
+        raise blocked
     tracked = InFlightOrder.from_json({**original, 'exchange_order_id': order['exchange_order_id']})
     refs, fees = [], Decimal(0)
     for row in pending:

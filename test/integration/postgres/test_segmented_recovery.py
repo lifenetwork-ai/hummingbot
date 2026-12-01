@@ -1,6 +1,6 @@
 """Durable paged evidence is never authority until both scans commit fully."""
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from test.hummingbot.core.test_segmented_recovery import Venue
 from test.integration.postgres.test_checkpoint_recovery import seed_checkpoint
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
@@ -102,6 +102,12 @@ async def test_10001_native_fills_review_and_fresh_reset_across_jobs(recovering,
                           confirmation_token=check['result']['confirmation_token']), ADMIN, 'reset')
             row = store.claim(owner)
         else:
+            # The preview was confirmed on time. A long segmented reset may
+            # finish after that approval window, using its own current evidence.
+            report = deepcopy(check['result'])
+            report['expires_at'] = (row['created_at'] + timedelta(microseconds=1)).isoformat()
+            with store.engine.begin() as db:
+                db.execute(update(AdminCommand).where(AdminCommand.id == check['id']).values(result=report))
             store.finish_reset(owner, row, store.snapshot(), [], proof)
     after = store.snapshot()
     assert (after['ledger_hash'], after['positions']) == before

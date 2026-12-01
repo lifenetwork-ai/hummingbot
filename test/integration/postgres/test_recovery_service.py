@@ -6,31 +6,42 @@ from test.integration.postgres.test_managed_service import call
 from test.integration.postgres.test_service import eventually, start_service, terminate, wait_for_startup
 
 import pytest
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 
 from hummingbot.model.bot_state_store import BotStateStore
+from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import SubmissionAttempt
 
 
 @pytest.mark.parametrize(
-    'checkpoint_history,terminal_metadata,uncertain_count,pending_fills,sell_last,rollover_halt,price_rejected,failed_start,lost_buy_receipt',
+    'checkpoint_history,terminal_metadata,uncertain_count,pending_fills,sell_last,rollover_halt,price_rejected,failed_start,'
+    'lost_buy_receipt,gateway_timeout',
     [
-        (False, False, 0, False, False, False, False, False, False), (True, False, 0, False, False, False, False, False, False),
-        (True, True, 0, False, False, False, False, False, False), (True, False, 1, False, False, False, False, False, False),
-        (True, True, 0, True, False, False, False, False, False), (True, False, 2, False, False, False, False, False, False),
-        (True, False, 1, False, True, False, False, False, False), (True, False, 2, False, True, False, False, False, False),
-        pytest.param(True, False, 1, False, True, True, False, False, False, id='halted-spot-sell-rollover'),
-        pytest.param(True, False, 1, False, True, False, True, False, False, id='spot-sell-price-limit'),
-        pytest.param(True, False, 1, False, True, False, True, True, False, id='halted-price-limit-after-failed-start'),
-        pytest.param(True, False, 1, False, False, False, False, False, True, id='spot-buy-lost-receipt'),
+        (False, False, 0, False, False, False, False, False, False, False),
+        (True, False, 0, False, False, False, False, False, False, False),
+        (True, True, 0, False, False, False, False, False, False, False),
+        (True, False, 1, False, False, False, False, False, False, False),
+        (True, True, 0, True, False, False, False, False, False, False),
+        (True, False, 2, False, False, False, False, False, False, False),
+        (True, False, 1, False, True, False, False, False, False, False),
+        (True, False, 2, False, True, False, False, False, False, False),
+        pytest.param(True, False, 1, False, True, True, False, False, False, False, id='halted-spot-sell-rollover'),
+        pytest.param(True, False, 1, False, True, False, True, False, False, False, id='spot-sell-price-limit'),
+        pytest.param(True, False, 1, False, True, False, True, True, False, False, id='halted-price-limit-after-failed-start'),
+        pytest.param(True, False, 1, False, False, False, False, False, True, False, id='spot-buy-lost-receipt'),
+        pytest.param(True, False, 1, False, True, False, False, False, False, True, id='spot-sell-gateway-timeout'),
+        pytest.param(True, False, 1, True, True, False, False, False, False, True, id='spot-sell-gateway-timeout-with-recovered-buy-fill'),
     ],
 )
 def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         pg_engine, tmp_path, monkeypatch, checkpoint_history, terminal_metadata, uncertain_count, pending_fills, sell_last,
-        rollover_halt, price_rejected, failed_start, lost_buy_receipt):
+        rollover_halt, price_rejected, failed_start, lost_buy_receipt, gateway_timeout):
     uncertain = bool(uncertain_count)
     batch = uncertain_count > 1
+    deferred_fills = pending_fills and uncertain
     halted_review = rollover_halt or failed_start
+    terminal_count = (1 if pending_fills else 5) if terminal_metadata else 0
+    native_orders, native_fills = {}, []
     monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
     monkeypatch.setenv('KMS_PROVIDER', 'local')
     monkeypatch.setenv('KMS_LOCAL_SECRET_KEY', base64.b64encode(b'K' * 32).decode())
@@ -72,7 +83,11 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                 from test.integration.postgres.test_recovery_uncertain import seed_failed_replacement, seed_uncertain
                 seeded = seed_uncertain(RecoveryStore(state), existing_binding=True, api_key='RECOVERY-CANARY-API',
                                         count=uncertain_count, sell_last=sell_last,
-                                        lost_receipt=lost_buy_receipt or sell_last and not batch)
+                                        lost_receipt=lost_buy_receipt or sell_last and not batch, pending_fills=pending_fills)
+                if pending_fills:
+                    seeded, filled = seeded
+                    identities = [seeded, *filled]
+                    store = RecoveryStore(state)
                 reviewed_ids = seeded if batch else [seeded]
                 if failed_start:
                     seed_failed_replacement(RecoveryStore(state), seeded)
@@ -80,6 +95,22 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                     with pg_engine.begin() as db:
                         db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == seeded).values(
                             receipt=dict(http_status=200, code='1', order=dict(clOrdId=seeded, ordId='', sCode='51138'))))
+                elif gateway_timeout:
+                    with pg_engine.begin() as db:
+                        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == seeded).values(
+                            receipt=dict(http_status=504, code='')))
+                if pending_fills:
+                    from test.integration.postgres.test_recovery_pending_fills import pending_native_fills
+                    with pg_engine.connect() as db:
+                        created = db.scalar(select(Order.creation_timestamp).where(Order.id == seeded))
+                    snapshot = store.snapshot(uncertain_ids=(seeded,))
+                    native_fills = pending_native_fills(snapshot, timestamp=created)
+                    for item in snapshot['pending_fill_transfers']:
+                        native_orders[item['id']] = dict(
+                            clOrdId=item['id'], ordId=item['exchange_order_id'], instId=item['pair'], side='buy',
+                            ordType='post_only', state='filled', tdMode='cash', sz='1', px='100', accFillSz='1')
+                    fills_path.write_text(json.dumps(native_fills))
+                    orders_path.write_text(json.dumps(native_orders))
                 if rollover_halt:
                     incident = dict(halt=True, halt_kind='manual', runtime_active=True, shutdown_incomplete=True,
                                     reason='Strategy initialization/reconciliation failed; inspect sanitized logs.',
@@ -140,12 +171,15 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         assert check['can_recover'], check
         if checkpoint_history:
             assert check['verification']['scope'] == 'verified_checkpoint'
-            assert len(check['proposed_changes']) == int(pending_fills)
-            assert len(check['proposed_order_changes']) == (1 if pending_fills else 5 if terminal_metadata else 0)
+            assert len(check['proposed_changes']) == int(pending_fills and not deferred_fills)
+            assert len(check['proposed_order_changes']) == terminal_count
         if pending_fills:
             assert len(check['verification']['pending_fill_ids']) == 2
             assert {item['id'] for item in check['verification']['pending_fill_orders']} == set(identities[1:])
-            assert check['proposed_changes'][0]['after']['amount'] == '1'
+            if deferred_fills:
+                assert check['verification']['pending_fill_application'] == 'startup'
+            else:
+                assert check['proposed_changes'][0]['after']['amount'] == '1'
         assert bool(state.read()['recovery_state'].get('halt')) is (halted_review or not uncertain)
         if uncertain:
             preview = check['proposed_uncertain_orders'] if batch else [check['proposed_uncertain_order']]
@@ -153,7 +187,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             expected_statuses = ['PendingBuy'] * (uncertain_count - int(sell_last)) + ['PendingSell'] * int(sell_last)
             assert [item['before'] for item in preview] == expected_statuses
             assert [item['side'] for item in preview] == [value.removeprefix('Pending').upper() for value in expected_statuses]
-            assert check['verification']['orders_checked'] == uncertain_count
+            assert check['verification']['orders_checked'] == uncertain_count + 2 * int(pending_fills)
             assert call(port, path)[1]['reset_available']
             assert all(call(port, '/orders/' + identity)[1]['order']['creation_pending'] for identity in reviewed_ids)
         payload = dict(**expected, check_id=check['id'], confirmation_token='0' * 32)
@@ -170,7 +204,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             assert code == 409
             assert rejected['code'] == ('recovery_stop_incomplete' if rollover_halt else 'recovery_state_changed')
             identity = reviewed_ids[-1]  # Finding one exchange record must block the entire batch.
-            orders_path.write_text(json.dumps({identity: {'clOrdId': identity, 'ordId': '1', 'state': 'live'}}))
+            orders_path.write_text(json.dumps({**native_orders, identity: {'clOrdId': identity, 'ordId': '1', 'state': 'live'}}))
             code, late = call(port, '/recovery/reset', key='late-ack', body=payload)
             assert code == 202, late
             late = eventually(lambda: (item if (item := call(port, '/recovery/operations/' + late['id'])[1]).get('status') == 'failed' else None))
@@ -178,19 +212,19 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             assert all(call(port, '/orders/' + identity)[1]['order']['creation_pending'] for identity in reviewed_ids)
             if halted_review:
                 assert state.read()['recovery_state']['halt']
-            orders_path.write_text('{}')
+            orders_path.write_text(json.dumps(native_orders))
             if sell_last or lost_buy_receipt:
                 fill = dict(billId='1', tradeId='2', ordId='3', clOrdId=identity, instId='BTC-USDT',
                             side='sell' if sell_last else 'buy', ts=str(int(time.time() * 1000) - 1000))
                 if lost_buy_receipt:
                     fill.pop('clOrdId')  # The account scan must detect even unattributed fills.
-                fills_path.write_text(json.dumps([fill]))
+                fills_path.write_text(json.dumps([fill, *native_fills]))
                 code, late_fill = call(port, '/recovery/reset', key='late-fill', body=payload)
                 assert code == 202, late_fill
                 late_fill = eventually(lambda: (item if (item := call(port, '/recovery/operations/' + late_fill['id'])[1]).get('status') == 'failed' else None))
                 assert late_fill['blockers'][0]['code'] == 'recovery_unrecorded_or_duplicate_venue_fill'
                 assert all(call(port, '/orders/' + identity)[1]['order']['creation_pending'] for identity in reviewed_ids)
-                fills_path.write_text('[]')
+                fills_path.write_text(json.dumps(native_fills))
         if pending_fills:
             changed = identities[-1]
             orders_path.write_text(json.dumps({**native_orders, changed: {**native_orders[changed], 'state': 'live'}}))
@@ -201,24 +235,27 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             with pg_engine.connect() as db:
                 assert db.scalar(text('SELECT count(*) FROM runtime_journal WHERE NOT applied')) == 2
                 assert db.scalar(text("SELECT amount FROM positions WHERE id = 'spot'")) == 3
-            assert state.read()['recovery_state']['halt']
+            assert bool(state.read()['recovery_state'].get('halt')) is (halted_review or not uncertain)
             orders_path.write_text(json.dumps(native_orders))
         code, reset = call(port, '/recovery/reset', key='reset', body=payload)
         assert code == 202, reset
         reset = eventually(lambda: (item if (item := call(port, '/recovery/operations/' + reset['id'])[1]).get('status') in ('succeeded', 'failed') else None))
         assert reset['stage'] == 'recovered', reset
-        assert len(reset['repaired_orders']) == (1 if pending_fills else 5 if terminal_metadata else 0)
+        assert len(reset['repaired_orders']) == terminal_count
         if pending_fills:
             from test.integration.postgres.test_recovery_pending_fills import assert_pending_applied
             assert reset['repaired_positions'] == check['proposed_changes']
             assert reset['verification']['pending_fill_ids'] == check['verification']['pending_fill_ids']
             assert reset['verification']['pending_fill_orders'] == check['verification']['pending_fill_orders']
-            assert_pending_applied(store, identities)
-            audit_code, audit = call(port, '/audit?operation_id=' + reset['id'])
-            assert audit_code == 200, audit
-            fill_repairs = [item for item in audit['items'] if item['action'] == 'recovery_pending_fill_applied']
-            assert {item['target_id'] for item in fill_repairs} == set(identities[1:])
-            assert all(item['actor_role'] == 'admin' for item in fill_repairs)
+            if deferred_fills:
+                assert reset['verification']['pending_fill_application'] == 'startup'
+            else:
+                assert_pending_applied(store, identities)
+                audit_code, audit = call(port, '/audit?operation_id=' + reset['id'])
+                assert audit_code == 200, audit
+                fill_repairs = [item for item in audit['items'] if item['action'] == 'recovery_pending_fill_applied']
+                assert {item['target_id'] for item in fill_repairs} == set(identities[1:])
+                assert all(item['actor_role'] == 'admin' for item in fill_repairs)
         if uncertain:
             repaired = reset['repaired_uncertain_orders'] if batch else [reset['repaired_uncertain_order']]
             assert repaired == preview
@@ -237,7 +274,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             repairs = [event for event in audit['items'] if event['action'] == 'recovery_order_repaired']
             assert sorted(event['target_id'] for event in repairs) == reviewed_ids
             assert all(event['actor_role'] == 'admin' for event in repairs)
-            if rollover_halt or lost_buy_receipt:
+            if rollover_halt or lost_buy_receipt or gateway_timeout:
                 assert repairs[0]['reason_code'] == 'operator_reviewed_transport_absence'
             if rollover_halt:
                 assert any(event['action'] == 'recovery_reset_completed'
@@ -257,7 +294,14 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         if lost_buy_receipt:
             status_code, status = call(port, '/status')
             assert status_code == 200 and status['actions']['start']['allowed'], status
-        if pending_fills:
+        if deferred_fills:
+            status_code, status = call(port, '/status')
+            assert status_code == 200 and status['actions']['start']['allowed'], status
+            assert state.read()['recovery_state']['automatic_recovery']['phase'] == 'bootstrapping_recovery'
+            with pg_engine.connect() as db:
+                assert db.scalar(text('SELECT count(*) FROM runtime_journal WHERE NOT applied')) == 2
+                assert db.scalar(text("SELECT amount FROM positions WHERE id = 'spot'")) == 3
+        elif pending_fills:
             assert_pending_applied(store, identities)
     finally:
         for process, log in processes:

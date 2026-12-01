@@ -12,6 +12,11 @@ def fill_ids(snapshot):
     return sorted(fill['journal_id'] for item in snapshot.get('pending_fill_transfers', []) for fill in item['fills'])
 
 
+def pending_fill_bootstrap_status():
+    return dict(phase='bootstrapping_recovery', reason_code='verified_fill_projection_pending',
+                operator_required=False, cold_recovery_supported=True)
+
+
 async def verify_pending_fills(snapshot, readers):
     items = snapshot.get('pending_fill_transfers', [])
     if not items:

@@ -19,13 +19,25 @@ from hummingbot.model.market_state import MarketState
 from hummingbot.model.mm_event import record_transition
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
-from hummingbot.model.runtime_journal import RuntimeCheckpoint, SubmissionAttempt, digest
+from hummingbot.model.runtime_journal import RuntimeCheckpoint, RuntimeJournal, SubmissionAttempt, digest
 
 recovering = _recovering
 
 
-def seed_uncertain(store, *, existing_binding=False, api_key='offline', count=1, sell_last=False, lost_receipt=False):
-    identities = seed_terminal_work(store, count=count, existing_binding=existing_binding, api_key=api_key)
+def seed_uncertain(store, *, existing_binding=False, api_key='offline', count=1, sell_last=False, lost_receipt=False,
+                   pending_fills=False):
+    if pending_fills:
+        from test.integration.postgres.test_recovery_pending_fills import seed_pending
+        identity, *filled = seed_pending(store, existing_binding=existing_binding, api_key=api_key)
+        assert count == 1
+        identities = [identity]
+        with store.engine.begin() as db:
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == filled[0]).values(
+                receipt=dict(exchange_order_id='5003', state='FILLED', fill_ids=['5003'])))
+            db.execute(RuntimeJournal.__table__.insert().values(event_key='applied-order:o00000',
+                       kind='applied_order', order_id='o00000', applied=True, payload={}))
+    else:
+        identities = seed_terminal_work(store, count=count, existing_binding=existing_binding, api_key=api_key)
     catalogue = asyncio.run(MMProfilesConfig.load(CATALOGUE))
     session = MMSession.create(catalogue, MMSessionRequest(market_mode='spot', profile_id='follow_market',
                                                            duration_seconds=600), rng=Random(1), session_id='old-session')
@@ -54,6 +66,8 @@ def seed_uncertain(store, *, existing_binding=False, api_key='offline', count=1,
                                          side=side.lower(), sz='1', px='100'))))
             tracker[identity].update(trade_type=side, last_state=str(OrderState.PENDING_CANCEL.value), exchange_order_id=None)
         db.execute(update(MarketState).values(saved_state=tracker))
+    if pending_fills:
+        return identities[0], filled
     return identities[0] if count == 1 else identities
 
 
@@ -126,6 +140,29 @@ def test_uncertain_batch_requires_complete_exact_set(recovering, monkeypatch):
             receipt=dict(code='50011', http_status=429)))
     with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
         store.operation_snapshot({'uncertain_order_ids': identities})
+
+
+@pytest.mark.parametrize('fault', [None, 'venue_response', 'venue_order', 'other_gateway', 'buy'])
+def test_scoped_sell_review_accepts_only_an_empty_gateway_timeout_receipt(recovering, monkeypatch, fault):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identity = seed_uncertain(store, sell_last=fault != 'buy')
+    receipt = dict(http_status=504, code='')
+    if fault == 'venue_response':
+        receipt['code'] = '0'
+    elif fault == 'venue_order':
+        receipt['order'] = {'clOrdId': identity, 'ordId': '42'}
+    elif fault == 'other_gateway':
+        receipt['http_status'] = 502
+    with store.engine.begin() as db:
+        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(receipt=receipt))
+    if fault:
+        with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+            store.operation_snapshot({'uncertain_order_id': identity})
+    else:
+        candidate = store.operation_snapshot({'uncertain_order_id': identity})['uncertain_order']
+        assert candidate['id'] == identity and candidate['side'] == 'SELL'
 
 
 @pytest.mark.parametrize('fault', [None, 'wrong_client_id', 'venue_id', 'http_error', 'missing_venue_id', 'unknown_code'])

@@ -11,13 +11,14 @@ from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.recovery import RECOVERY_TIMEOUT_SECONDS, RecoveryBlocked, recovery_blockers, replay_positions
 from hummingbot.core.recovery_exchange import verify_exchange
-from hummingbot.core.recovery_pending_fills import fill_ids, verify_pending_fills
+from hummingbot.core.recovery_pending_fills import fill_ids, pending_fill_bootstrap_status, verify_pending_fills
 from hummingbot.core.recovery_terminal import verify_terminal_orders
 from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES, verify_segment
 from hummingbot.model.bot_state_store import ControlConflict
+from hummingbot.model.checkpoint_recovery import CHECKPOINT_READ_SECONDS
 from hummingbot.model.recovery_store import RecoveryStore
 
-CHECKPOINT_FINALIZATION_SECONDS = 60
+CHECKPOINT_FINALIZATION_SECONDS = CHECKPOINT_READ_SECONDS + 15
 
 
 class RecoveryReader:
@@ -32,6 +33,9 @@ class RecoveryReader:
     def __init__(self, connector, *, fill_throttle=None):
         self.connector = connector
         self.name = connector.name
+        # The transport also acquires its local bucket before sending. Keep the
+        # shared cross-connector budget and register both paths on this reader.
+        connector.throttler.add_rate_limits(self.FILL_LIMITS)
         self.fill_throttle = fill_throttle if fill_throttle is not None else AsyncThrottler(self.FILL_LIMITS)
 
     async def _api_get(self, *, path_url, **kwargs):
@@ -64,6 +68,7 @@ class RecoveryCoordinator:
         self.work = AdminDatabaseExecutor()
         self.readers = {}
         self.fill_throttle = AsyncThrottler(RecoveryReader.FILL_LIMITS)
+        self.checkpoint_resume = None
         self.active_row = None
         self.segmented = False
         self.finalizing = False
@@ -132,20 +137,26 @@ class RecoveryCoordinator:
                 or isinstance(automatic, AutomaticOrderRecovery) and automatic.task is not None and not automatic.task.done()):
             raise RecoveryBlocked('recovery_stop_incomplete')
         owner.allow_new_orders = False
-        payload = row['payload']
         self.stage = 'snapshot'
-        try:
-            snapshot = await self.call(self.store.operation_snapshot, payload)
-        except SQLAlchemyError as error:
-            if not retryable_statement_timeout(error):
-                raise
-            # The read transaction has rolled back. Retry once within the
-            # same operation deadline, before exchange proof or any write.
-            owner.check_owner()
-            host.log.warning('PostgreSQL timed out reading the recovery snapshot; retrying once',
-                             extra={'event': 'recovery_snapshot_retry', 'operation_id': row['id'],
-                                    'reason_code': 'statement_timeout'})
-            snapshot = await self.call(self.store.operation_snapshot, payload)
+        cached = self.checkpoint_resume
+        progress = ((row.get('result') or {}).get('_private') or {}).get('proof')
+        if cached is not None and cached[0] == row['id'] and progress:
+            # Each persisted segment still checks the current control fence.
+            # Finalization rereads the full ledger under financial table locks.
+            snapshot = {**cached[1], 'state': {**cached[1]['state'], 'database_now': row['updated_at']}}
+        else:
+            self.checkpoint_resume = None
+            try:
+                snapshot = await self.call(self.store.operation_snapshot, row['payload'])
+            except SQLAlchemyError as error:
+                if not retryable_statement_timeout(error):
+                    raise
+                # The read transaction has rolled back before exchange proof.
+                owner.check_owner()
+                host.log.warning('PostgreSQL timed out reading the recovery snapshot; retrying once',
+                                 extra={'event': 'recovery_snapshot_retry', 'operation_id': row['id'],
+                                        'reason_code': 'statement_timeout'})
+                snapshot = await self.call(self.store.operation_snapshot, row['payload'])
         single = snapshot.get('uncertain_order')
         uncertain = snapshot.get('uncertain_orders') or ([single] if single else [])
         blockers = recovery_blockers(snapshot['state'], uncertain_ids=tuple(order['id'] for order in uncertain))
@@ -175,11 +186,11 @@ class RecoveryCoordinator:
         self.stage = 'exchange_proof'
         if checkpoint:
             self.segmented = True
+            self.checkpoint_resume = row['id'], snapshot
             pending = fill_ids(snapshot)
 
             async def lookup(keys, watermark):
                 return await self.call(self.store.checkpoint_fill_rows, keys, watermark, pending_ids=pending)
-            progress = ((row.get('result') or {}).get('_private') or {}).get('proof')
 
             async def save(before, after, entries):
                 return await self.finish(self.store.save_proof_progress, row, snapshot, before, after, entries)
@@ -216,6 +227,8 @@ class RecoveryCoordinator:
                         for item in snapshot['pending_fill_transfers']
                     ]
                     proof['orders_checked'] += len(snapshot['pending_fill_transfers'])
+                    if uncertain:
+                        proof['pending_fill_application'] = 'startup'
         else:
             proof = await verify_exchange(snapshot, plan, self.readers)
         owner.check_owner()
@@ -224,6 +237,7 @@ class RecoveryCoordinator:
             # Reserve its bounded I/O window after the segmented exchange reads.
             deadline.reschedule(max(deadline.when(), asyncio.get_running_loop().time() + CHECKPOINT_FINALIZATION_SECONDS))
         self.finalizing = True  # Never automatically repeat a financial reset.
+        self.checkpoint_resume = None
         if row['action'] == 'recovery_check':
             self.stage = 'finish_check'
             await self.finish(self.store.finish_check, row, snapshot, plan, proof, blockers=[])
@@ -233,6 +247,8 @@ class RecoveryCoordinator:
             # The reviewed transaction committed while all old work was drained.
             # Its in-memory resume scope must not survive into a new Start.
             owner.automatic_recovery = AutomaticOrderRecovery(owner)
+            if uncertain and pending:
+                owner.automatic_recovery.status.update(pending_fill_bootstrap_status())
             host.error = None
             host.halt_requested = False
             host.applied_version = None

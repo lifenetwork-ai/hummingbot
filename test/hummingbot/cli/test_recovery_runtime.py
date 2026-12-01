@@ -1,5 +1,6 @@
 """Stopped recovery never owns a trading loop or an exchange write transport."""
 import asyncio
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,6 +9,7 @@ from sqlalchemy.exc import OperationalError
 
 from hummingbot.cli import recovery_runtime as module
 from hummingbot.cli.recovery_runtime import RecoveryCoordinator, RecoveryReader
+from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.recovery import RecoveryBlocked
 
@@ -90,6 +92,28 @@ async def test_account_change_during_terminal_reads_cannot_finalize_recovery(mon
         store.finish_check.assert_not_called()
         store.finish_reset.assert_not_called()
         assert not instance.host.running and instance.host.halt_requested
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_segments_reuse_the_same_checkpoint_with_fresh_database_time(monkeypatch):
+    instance, store = coordinator(monkeypatch)
+    before = datetime.now(timezone.utc)
+    after = before + timedelta(seconds=30)
+    snapshot = store.snapshot.return_value
+    snapshot.update(mode='verified_checkpoint')
+    snapshot['state']['database_now'] = before
+    row = store.claim.return_value
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(side_effect=[None, dict(verified=True, scope='verified_checkpoint')]))
+    try:
+        await instance.run('op')
+        store.claim.return_value = {**row, 'updated_at': after, 'result': {'_private': {'proof': {'pages': 100}}}}
+        await instance.run('op')
+        store.operation_snapshot.assert_called_once()
+        resumed = module.verify_segment.await_args.args[0]
+        assert resumed['state']['database_now'] == after and snapshot['state']['database_now'] == before
+        store.finish_check.assert_called_once()
     finally:
         await instance.close()
 
@@ -182,7 +206,13 @@ async def test_both_recovery_readers_use_shared_fill_budget_instead_of_account_c
     for name in ('okx', 'okx_perpetual'):
         connector = MagicMock()
         connector.name = name
-        connector._api_get = AsyncMock(return_value={'code': '0', 'data': []})
+        connector.throttler = AsyncThrottler([])
+
+        async def request(*, limit_id, **kwargs):
+            async with connector.throttler.execute_task(limit_id):
+                return {'code': '0', 'data': []}
+
+        connector._api_get = AsyncMock(side_effect=request)
         await RecoveryReader(connector, fill_throttle=throttle)._api_get(
             path_url=path, limit_id='/api/v5/account/config')
         assert connector._api_get.call_args.kwargs['limit_id'] == path

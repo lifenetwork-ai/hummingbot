@@ -25,7 +25,7 @@ from hummingbot.core.recovery import (
     supports_halted_order_review,
     uncertain_order_ids,
 )
-from hummingbot.core.recovery_pending_fills import fill_ids
+from hummingbot.core.recovery_pending_fills import fill_ids, pending_fill_bootstrap_status
 from hummingbot.model.admin_access import AdminAccessStore
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.bot_state import BotState
@@ -170,7 +170,7 @@ class RecoveryStore:
     def _same_owner(state, private):
         return state['owner_uuid'] == private['owner_uuid'] and state['owner_generation'] == private['owner_generation']
 
-    def _checked_preview(self, connection, payload, state, *, current_snapshot=None, actor=None):
+    def _checked_preview(self, connection, payload, state, *, current_snapshot=None, actor=None, confirmed_at=None):
         check = self.get(payload['check_id'], connection)
         if (not check or check['action'] != 'recovery_check' or check['status'] != 'succeeded'
                 or not (check['result'] or {}).get('can_recover')):
@@ -180,7 +180,7 @@ class RecoveryStore:
         if (not isinstance(token, str) or not token.isascii()
                 or not hmac.compare_digest(token, str(report['confirmation_token']))):
             _conflict('recovery_confirmation_invalid')
-        if datetime.fromisoformat(report['expires_at']) <= state['database_now']:
+        if datetime.fromisoformat(report['expires_at']) <= (confirmed_at or state['database_now']):
             _conflict('recovery_proof_expired')
         if not self._same_owner(state, report['_private']):
             _conflict('recovery_owner_changed')
@@ -448,7 +448,11 @@ class RecoveryStore:
             payload = row['payload']
             prepared = self.operation_snapshot(payload, connection) if snapshot.get('mode') == 'verified_checkpoint' else None
             state, actor = self._operation(connection, owner, row)
-            check = self._checked_preview(connection, payload, state, current_snapshot=prepared, actor=actor)
+            # A segmented reset was confirmed when queued. Its separately
+            # expiring, fresh exchange proof regulates execution duration.
+            confirmed_at = row['created_at'] if prepared is not None and verification.get('segmented') else None
+            check = self._checked_preview(connection, payload, state, current_snapshot=prepared, actor=actor,
+                                          confirmed_at=confirmed_at)
             current = self.operation_snapshot(payload, connection) if prepared is None else prepared
             if (not verification.get('verified') or fingerprint({**current, 'state': state}) != fingerprint(snapshot)
                     or plan != check['result']['proposed_changes']
@@ -566,11 +570,16 @@ class RecoveryStore:
                               operation_id=row['id'], request_id=row['result']['_private']['request_id'],
                               target_id=change['id'], connector='okx', exchange='okx', environment=environment,
                               reason_code=('operator_reviewed_transport_absence'
-                                           if candidate.get('transport_receipt_missing') else reason),
+                                           if candidate.get('transport_receipt_missing') or candidate.get('receipt_http_status') == 504
+                                           else reason),
                               details=dict(order_id=change['id'], pair=change['pair'], amount=change['amount'],
                                            stage='uncertain_submission_retired'))
         recovery = deepcopy(state['recovery_state'])
         recovery.pop('automatic_recovery', None)
+        if snapshot.get('pending_fill_transfers'):
+            # The checked fill tail is separate from the zero-fill retirement.
+            # Enable the native, fenced projection before the next Start can quote.
+            recovery['automatic_recovery'] = pending_fill_bootstrap_status()
         result = dict(stage='recovered', can_recover=False, blockers=[],
                       **({'repaired_uncertain_order': changes[0]} if len(changes) == 1 else {'repaired_uncertain_orders': changes}),
                       verification=verification, trading_state='stopped', _private=row['result']['_private'])

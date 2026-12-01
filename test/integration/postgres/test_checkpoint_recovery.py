@@ -101,12 +101,12 @@ def test_checkpoint_counts_unjournaled_history_in_one_set_pass(recovering, monke
     assert snapshot['checkpoint']['prefix_unjournaled_fills'] == 1
     assert snapshot['checkpoint']['expected_fills'] == 10000
 
-    # The baseline count should scan the two identity sets once. A correlated
-    # anti-join can instead probe the JSON journal repeatedly on larger ledgers.
+    # PostgreSQL should compare both ledgers in a hash anti-join instead of
+    # sorting both identity sets or probing the journal for every native fill.
     statement, parameters = statements[0]
     with store.engine.connect() as db:
         plan = db.exec_driver_sql('EXPLAIN (ANALYZE, FORMAT JSON) ' + statement, parameters).scalar_one()[0]['Plan']
-    assert any(node.get('Command') == 'Except' for node in nodes(plan)), plan
+    assert any(node.get('Node Type') == 'Hash Join' and node.get('Join Type') == 'Anti' for node in nodes(plan)), plan
     assert all(node['Actual Loops'] <= 1 for node in nodes(plan)), plan
 
 
@@ -154,7 +154,7 @@ def test_recovery_ledger_fetch_uses_a_bounded_budget_and_restores_the_runtime_ti
         assert db.exec_driver_sql('SHOW statement_timeout').scalar_one() == '2s'
 
 
-@pytest.mark.parametrize('query_delay', [2.1, 10])
+@pytest.mark.parametrize('query_delay', [2.1, 12])
 def test_checkpoint_fill_coverage_has_a_bounded_recovery_budget(recovering, monkeypatch, query_delay):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
@@ -169,7 +169,7 @@ def test_checkpoint_fill_coverage_has_a_bounded_recovery_budget(recovering, monk
     with store.engine.begin() as db:
         event.listen(db, 'before_cursor_execute', slow_coverage, retval=True)
         try:
-            if query_delay < 6:
+            if query_delay < 10:
                 snapshot = store.operation_snapshot({}, db)
                 assert snapshot['checkpoint']['expected_fills'] == 2
             else:
