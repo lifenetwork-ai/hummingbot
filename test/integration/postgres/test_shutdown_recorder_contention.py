@@ -29,6 +29,7 @@ def test_stop_stays_responsive_while_recorder_holds_owner_row(owned, tracked_fil
     async def shutdown(**kwargs):
         assert not owned.owner.allow_new_orders
         assert owned.store.read()['recovery_state']['shutdown_incomplete']
+        assert 'keep_market_data' not in kwargs
         return True
 
     core.shutdown = AsyncMock(side_effect=shutdown)
@@ -71,7 +72,8 @@ def test_stop_stays_responsive_while_recorder_holds_owner_row(owned, tracked_fil
             with owned.engine.begin() as blocker:
                 params = {'bot': owned.store.bot_id}
                 blocker.execute(text('SELECT bot_id FROM bot_state WHERE bot_id = :bot FOR SHARE'), params)
-                stop_task = asyncio.create_task(owned.owner.shutdown_core(core, timeout=.6 if outcome == 'deadline' else 4))
+                stop_task = asyncio.create_task(owned.owner.shutdown_core(
+                    core, timeout=.6 if outcome == 'deadline' else 4, keep_market_data=outcome == 'superseded'))
                 tasks.append(stop_task)
                 await asyncio.wait_for(shutdown_blocked.wait(), 3)
                 assert not owned.owner.allow_new_orders
@@ -99,9 +101,9 @@ def test_stop_stays_responsive_while_recorder_holds_owner_row(owned, tracked_fil
                 else:
                     assert not stop_task.done()
                     if outcome == 'superseded':
-                        blocker.execute(text('UPDATE bot_state SET control_version = control_version + 1 WHERE bot_id = :bot'),
-                                        params)
-            assert await stop_task is (outcome == 'drained')
+                        blocker.execute(text("UPDATE bot_state SET desired_state = 'stopped', "
+                                             'control_version = control_version + 1 WHERE bot_id = :bot'), params)
+            assert await stop_task is (outcome != 'deadline')
         finally:
             release_fill.set()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -110,11 +112,54 @@ def test_stop_stays_responsive_while_recorder_holds_owner_row(owned, tracked_fil
             await runner.cleanup()
 
     owned.loop.run_until_complete(exercise())
-    assert core.shutdown.await_count == int(outcome == 'drained')
-    recovery = owned.store.read()['recovery_state']
+    assert core.shutdown.await_count == int(outcome != 'deadline')
+    row = owned.store.read()
+    assert row['owner_uuid'] == owned.owner.owner_uuid and row['owner_generation'] == owned.owner.generation
+    if outcome == 'superseded':
+        assert row['desired_state'] == 'stopped' and row['control_version'] == 2
+    recovery = row['recovery_state']
+    assert not recovery.get('halt')
     assert not recovery.get('shutdown_incomplete')
     with owned.manager.get_new_session() as session:
         assert session.query(TradeFill).count() == 1
+
+
+def test_initial_shutdown_checkpoint_does_not_block_engine_loop(owned):
+    core = reconciliation_core(owned)
+    core.shutdown = AsyncMock(return_value=True)
+    engine_thread = threading.get_ident()
+    entered, release = asyncio.Event(), threading.Event()
+    checkpoint_threads = []
+
+    def pause_initial_checkpoint(connection, cursor, statement, parameters, context, executemany):
+        if checkpoint_threads or context.execution_options.get('ownership_row_writer') != 'owner_recovery':
+            return
+        checkpoint_threads.append(threading.get_ident())
+        assert checkpoint_threads[0] != engine_thread
+        owned.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+
+    async def exercise():
+        stopping = asyncio.create_task(owned.owner.shutdown_core(core))
+        waiting = asyncio.create_task(entered.wait())
+        try:
+            done, _ = await asyncio.wait({stopping, waiting}, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+            if stopping in done:
+                await stopping
+            assert done == {waiting}
+            assert not owned.owner.allow_new_orders
+            core.shutdown.assert_not_awaited()
+        finally:
+            release.set()
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        assert await stopping
+
+    event.listen(owned.engine, 'before_cursor_execute', pause_initial_checkpoint)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', pause_initial_checkpoint)
 
 
 @pytest.mark.parametrize('introduce_halt', [False, True])

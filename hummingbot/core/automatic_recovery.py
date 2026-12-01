@@ -499,7 +499,7 @@ class AutomaticOrderRecovery:
         receipt = attempt.get('receipt')
         if not order_rejection_reason(receipt, attempt['order_id']):
             return False
-        await self.owner.observe_state(identity_only=True)
+        await self.owner._read_owner_async(identity_only=True)
         context = attempt['context']
         if (context.get('environment') != environment_identity()
                 or context['credential_fingerprint'] != credential_fingerprint(connector)
@@ -577,7 +577,7 @@ class AutomaticOrderRecovery:
         spot_history = (attempt['state'] == 'uncertain' and connector.name == 'okx'
                         and (self.isolated or (self.owner.scoped_recovery_enabled is True and order.trade_type.name == 'SELL')))
         status, trades = await asyncio.wait_for(read_order_proof(connector, order, spot_history=spot_history), timeout=10)
-        await self.owner.observe_state(identity_only=True)
+        await self.owner._read_owner_async(identity_only=True)
         bindings = await self._read_recovery_storage(self._bindings)
         context = attempt['context']
         async with self.owner.order_write_scope():
@@ -686,13 +686,16 @@ class AutomaticOrderRecovery:
 
     async def note_bootstrap_wait(self, error, delay, *, order_id=None):
         self.status.setdefault('started_at', time.time())
-        reason = 'order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError) else 'order_proof_pending'
+        if isinstance(error, PoolTimeout):
+            reason = 'recovery_storage_busy'
+        else:
+            reason = 'order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError) else 'order_proof_pending'
         self.status.update(phase='bootstrapping_recovery', reason_code=reason,
                            operator_required=time.time() - self.status['started_at'] >= 300,
                            next_retry_at=time.time() + delay)
         if order_id is not None:
             self.status['order_id'] = order_id
-        await self._publish_recovery_state()
+        await self._publish_recovery_state(nowait=True)
 
     async def restore(self, core):
         """Before native startup cancellation, restore only journaled live effects."""
@@ -996,7 +999,7 @@ class AutomaticOrderRecovery:
                 ~select(TradeFill.order_id).where(TradeFill.order_id == Order.id).exists())).all())
         return saved == {identity: f'Pending{side.title()}' for identity, side in directions.items()}
 
-    async def _publish_recovery_state(self):
+    async def _publish_recovery_state(self, *, nowait=False):
         async with self.owner.order_write_scope():
             snapshot = dict(self.status)
 
@@ -1004,7 +1007,7 @@ class AutomaticOrderRecovery:
                 state['automatic_recovery'] = snapshot
                 return True, None
 
-            _, cancelled = await self.owner._drain_recovery_write(publish)
+            _, cancelled = await self.owner._drain_recovery_write(publish, nowait=nowait)
             if cancelled is not None:
                 raise cancelled
 

@@ -644,7 +644,8 @@ class BotOwnership:
         identity = (BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
                     BotState.owner_generation == self.generation)
         advisory_lock = self._advisory_lock_exists()
-        locked = (select(BotState.recovery_state, BotState.control_version, BotState.desired_state, BotState.config_file_path)
+        locked = (select(BotState.recovery_state, BotState.control_version, BotState.desired_state, BotState.config_file_path,
+                         BotState.config_type, BotState.bot_id, BotState.owner_generation)
                   .where(*identity).with_for_update(nowait=nowait).cte('locked_recovery').prefix_with('MATERIALIZED', dialect='postgresql'))
         proof = select(locked, case((advisory_lock, True), else_=False).label('owns_lock'))
         try:
@@ -700,20 +701,25 @@ class BotOwnership:
             if cancelled is not None:
                 raise cancelled
 
-    async def _write_shutdown_recovery(self, change, deadline, version):
+    async def _write_shutdown_recovery(self, change, deadline, *, stage):
         loop = asyncio.get_running_loop()
-        while loop.time() < deadline:
-            await self._wait_owner_read()
+
+        def checkpoint(connection, row, state, *, may_continue):
             if loop.time() >= deadline:
-                break
-            result = self._mutate_recovery(change, expected_version=version, nowait=True)
-            if result is not None:
-                return result
+                return False, None
+            return change(connection, row, state, may_continue=may_continue)
+
+        while loop.time() < deadline:
+            write = partial(checkpoint, may_continue=not self.shutdown_requested and not self.stopping())
+            result, cancelled = await self._drain_recovery_write(write, nowait=True)
+            if result is not None or cancelled is not None:
+                return result, cancelled
             await asyncio.sleep(max(0, min(.05, deadline - loop.time())))
         logging.getLogger(__name__).warning(
-            "Shutdown could not persist its recovery checkpoint before the deadline.",
-            extra={"event": "runtime_shutdown_checkpoint_timeout", "reason_code": "runtime_shutdown_checkpoint_timeout"})
-        return False
+            'Shutdown could not persist its %s recovery checkpoint before the deadline.', stage,
+            extra={'event': 'runtime_shutdown_checkpoint_timeout', 'reason_code': 'runtime_shutdown_checkpoint_timeout',
+                   'checkpoint_stage': stage})
+        return None, None
 
     def require_recovery(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None):
         self.allow_new_orders = False
@@ -1977,6 +1983,23 @@ class BotOwnership:
                     self._verify_positions(core, connector)
             core.trade_fill_db.assert_persistence_healthy()
             self._check_intents(core.markets_recorder)
+
+        async def retry_bootstrap(operation, *, retry_venue=False):
+            while True:
+                try:
+                    return await operation()
+                except (PoolTimeout, IOError, asyncio.TimeoutError) as error:
+                    storage_busy = isinstance(error, PoolTimeout)
+                    if not storage_busy and not retry_venue:
+                        raise
+                    await self._read_owner_async(identity_only=True)
+                    core.trade_fill_db.assert_persistence_healthy()
+                    # A missed checkout has no write outcome to reconcile. A
+                    # recorder failure or a lost owner still stops bootstrap.
+                    delay = .25 if storage_busy else 1
+                    await self.automatic_recovery.note_bootstrap_wait(error, delay)
+                await asyncio.sleep(delay)
+
         try:
             # Native connector tasks reconnect in the background. Waiting for
             # readiness grants no send authority and attempts no cancellation;
@@ -1989,18 +2012,10 @@ class BotOwnership:
                 # Each venue request/work unit is bounded. Unknown outcomes may
                 # outlast startup's ordinary drain deadline without inventing a
                 # terminal order or requiring a process restart.
-                await self.automatic_recovery.restore(core)
+                await retry_bootstrap(partial(self.automatic_recovery.restore, core))
                 if self.automatic_recovery.isolated:
                     self.automatic_recovery.attach_quarantined_entries(core)
-            if automatic_bootstrap:
-                while True:
-                    try:
-                        await perform()
-                        break
-                    except (IOError, asyncio.TimeoutError) as error:
-                        self.check_owner()
-                        await self.automatic_recovery.note_bootstrap_wait(error, 1)
-                        await asyncio.sleep(1)
+                await retry_bootstrap(perform, retry_venue=True)
             else:
                 await asyncio.wait_for(perform(), timeout=30)
         except asyncio.CancelledError:
@@ -2260,54 +2275,66 @@ class BotOwnership:
         self.allow_new_orders = False
         self.reconciling = False
         deadline = asyncio.get_running_loop().time() + timeout
-        row = await self._read_owner_async()
         strategy = core.strategy
-        was_halted = recoverable_shutdown = retiring = False
+        config_path = self.config_file_path
+        scoped_recovery_enabled = self.scoped_recovery_enabled
+        checkpoint = {}
+        has_drawdown_scope = drawdown_bound = False
+        if strategy is not None:
+            if hasattr(strategy, '_is_stop_triggered'):
+                from hummingbot.core.mm_drawdown import checkpoint_stop_triggered
+                checkpoint['_is_stop_triggered'] = checkpoint_stop_triggered(strategy)
+            if hasattr(strategy, 'drawdown_exited_controllers'):
+                checkpoint['drawdown_exited_controllers'] = list(strategy.drawdown_exited_controllers)
+            if hasattr(strategy, 'max_global_pnl'):
+                checkpoint['max_global_pnl'] = str(strategy.max_global_pnl)
+            if hasattr(strategy, 'max_pnl_by_controller'):
+                checkpoint['max_pnl_by_controller'] = {key: str(value) for key, value in strategy.max_pnl_by_controller.items()}
+            scope = getattr(getattr(strategy, 'config', None), 'mm_drawdown_scope', None)
+            has_drawdown_scope = isinstance(scope, dict) and bool(scope)
+            drawdown_bound = has_drawdown_scope and getattr(strategy, '_mm_drawdown_bound', False)
+            if drawdown_bound:
+                checkpoint.update(strategy.mm_drawdown_checkpoint())
 
-        def begin_shutdown(state):
+        def begin_shutdown(connection, row, state, *, may_continue):
             from sqlalchemy.orm import Session
 
             from hummingbot.model.runtime_journal import can_bootstrap
 
-            nonlocal was_halted, recoverable_shutdown, retiring
-            checkpoint = {}
-            scope = None
-            if strategy is not None:
-                for name in ("_is_stop_triggered", "drawdown_exited_controllers"):
-                    if hasattr(strategy, name):
-                        checkpoint[name] = getattr(strategy, name)
-                if hasattr(strategy, "max_global_pnl"):
-                    checkpoint["max_global_pnl"] = str(strategy.max_global_pnl)
-                if hasattr(strategy, "max_pnl_by_controller"):
-                    checkpoint["max_pnl_by_controller"] = {key: str(value) for key, value in strategy.max_pnl_by_controller.items()}
-                scope = getattr(getattr(strategy, "config", None), "mm_drawdown_scope", None)
-                if isinstance(scope, dict) and scope and getattr(strategy, "_mm_drawdown_bound", False):
-                    checkpoint.update(strategy.mm_drawdown_checkpoint())
-                if "_is_stop_triggered" in checkpoint:
-                    from hummingbot.core.mm_drawdown import checkpoint_stop_triggered
-                    checkpoint["_is_stop_triggered"] = checkpoint_stop_triggered(strategy)
             was_halted = bool(state.get("halt"))
-            retiring = bool(self.scoped_recovery_enabled and row['desired_state'] == 'stopped'
+            same_config = row['config_file_path'] == config_path
+            retiring = bool(scoped_recovery_enabled and row['desired_state'] == 'stopped'
                             and (state.get('credential_operation') or {}).get('action') == 'credentials_disconnect')
-            # The owner row is locked; use its recovery state and the current
-            # ledger before deciding which effects can be left for recovery.
-            with Session(self.connection) as session:
-                recoverable_shutdown = (not was_halted and not checkpoint.get('_is_stop_triggered')
+            # Cleanup belongs to the attached runtime. A newer control version
+            # may revoke trading, but it cannot make that cleanup obsolete.
+            with Session(connection) as session:
+                # Disconnect uses its own recorder config, with the retiring
+                # receipt still bound to the original trading checkpoint.
+                recoverable_shutdown = ((same_config or retiring) and not was_halted and not checkpoint.get('_is_stop_triggered')
                                         and not state.get('pending_mutations')
                                         and can_bootstrap(session, dict(row, recovery_state=state), retiring=retiring))
             state.update(halt=True, shutdown_incomplete=True)
             if recoverable_shutdown and not state.get('reason'):
                 state['halt_kind'] = 'shutdown_pending'
-            if self.config_file_path is not None:
+            if config_path is not None:
                 checkpoints = dict(state.get("strategy_checkpoints") or {})
-                previous = dict(checkpoints.get(self.config_file_path) or {})
+                previous = dict(checkpoints.get(config_path) or {})
+                stopped_since_snapshot = previous.get('_is_stop_triggered') and not checkpoint.get('_is_stop_triggered')
                 if not (previous.get("mm_drawdown_policy") is not None
-                        and isinstance(scope, dict) and scope and not getattr(strategy, "_mm_drawdown_bound", False)):
+                        and has_drawdown_scope and not drawdown_bound) and not stopped_since_snapshot:
                     previous.update(checkpoint)
-                checkpoints[self.config_file_path] = previous
+                checkpoints[config_path] = previous
                 state["strategy_checkpoints"] = checkpoints
-        if not await self._write_shutdown_recovery(begin_shutdown, deadline, row['control_version']):
+            retain_data = may_continue and same_config and row['desired_state'] == 'running' and not was_halted
+            return True, (was_halted, recoverable_shutdown, retiring, retain_data)
+
+        begun, cancelled = await self._write_shutdown_recovery(begin_shutdown, deadline, stage='initial')
+        if cancelled is not None:
+            raise cancelled
+        if begun is None:
             return False
+        was_halted, recoverable_shutdown, retiring, retain_data = begun
+        keep_market_data = keep_market_data and retain_data and not self.shutdown_requested and not self.stopping()
         deferred = self.automatic_recovery.defer_shutdown(core, retiring=retiring) if recoverable_shutdown else set()
         # A cancel acknowledgment alone is not terminal. Read back known orders
         # while connectors/recorder still run, before returning ownership.
@@ -2506,22 +2533,13 @@ class BotOwnership:
             reuse = clear_halt and row['desired_state'] == 'running'
             return True, (resumed, reuse)
 
-        loop = asyncio.get_running_loop()
-        while loop.time() < deadline:
-            change = partial(finish, may_continue=not self.shutdown_requested and not self.stopping())
-            result, cancelled = await self._drain_recovery_write(change, nowait=True)
-            if result:
-                resumed, reuse = result
-                if resumed is not None:
-                    self.automatic_recovery.status.update(resumed)
-                if reuse and keep_market_data and recoverable_shutdown and not deferred:
-                    self._handoff_spot_outflow = self.spot_outflow
-            if cancelled is not None:
-                raise cancelled
-            if result is not None:
-                return result is not False
-            await asyncio.sleep(max(0, min(.05, deadline - loop.time())))
-        logging.getLogger(__name__).warning(
-            'Shutdown could not finalize its recovery checkpoint before the deadline.',
-            extra={'event': 'runtime_shutdown_checkpoint_timeout', 'reason_code': 'runtime_shutdown_checkpoint_timeout'})
-        return False
+        result, cancelled = await self._write_shutdown_recovery(finish, deadline, stage='final')
+        if result:
+            resumed, reuse = result
+            if resumed is not None:
+                self.automatic_recovery.status.update(resumed)
+            if reuse and keep_market_data and recoverable_shutdown and not deferred:
+                self._handoff_spot_outflow = self.spot_outflow
+        if cancelled is not None:
+            raise cancelled
+        return bool(result)

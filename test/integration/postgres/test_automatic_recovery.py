@@ -318,6 +318,32 @@ def test_repeated_not_found_does_not_retire_an_uncertain_native_order(managed_na
     assert transport.call.await_count == 1
 
 
+@pytest.mark.parametrize('stage', ['restore', 'project'])
+def test_cold_recovery_retries_checkout_without_setting_halt(owned, monkeypatch, stage):
+    from test.integration.postgres.test_ownership import reconciliation_core
+
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    recovery = owner.automatic_recovery
+    recovery.status['phase'] = 'bootstrapping_recovery'
+    monkeypatch.setattr(owner, '_open_orders', AsyncMock(return_value=[]))
+    reader_name = '_read_bootstrap' if stage == 'restore' else '_read_unapplied_fill_attempts'
+    original = getattr(recovery, reader_name)
+    attempts = []
+
+    def read(*args):
+        attempts.append(threading.get_ident())
+        if len(attempts) == 1:
+            raise PoolTimeout('Temporary pool checkout exhaustion')
+        return original(*args)
+
+    monkeypatch.setattr(recovery, reader_name, read)
+    owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), timeout=5))
+    assert len(attempts) == 2 and all(thread != threading.get_ident() for thread in attempts)
+    assert not owned.store.read()['recovery_state'].get('halt')
+    assert not owner.lost and owner.allow_new_orders
+
+
 def test_recovery_retries_an_initial_pool_timeout_without_exiting_the_observer(managed_native):
     context, exchange, recorder, transport = managed_native
     owner = context.owner
