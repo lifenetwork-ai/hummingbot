@@ -1,6 +1,8 @@
 """An exact durable venue rejection can resolve a lost local failure callback."""
 import asyncio
+import threading
 import time
+from copy import deepcopy
 from test.integration.postgres.test_automatic_recovery import (
     managed_native as managed_native_fixture,
     owned as owned_fixture,
@@ -9,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.data_type.common import TradeType
@@ -24,8 +26,23 @@ def receipt(identity='auto-order', code='50037'):
     return dict(http_status=200, code='1', order=dict(clOrdId=identity, ordId='', sCode=code))
 
 
+@pytest.fixture
+def rejection_writers(pg_engine):
+    threads = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith('INSERT INTO admin_audit') and parameters.get('action') == 'automatic_recovery_order_rejected':
+            threads.append(threading.get_ident())
+
+    event.listen(pg_engine, 'before_cursor_execute', capture)
+    try:
+        yield threads
+    finally:
+        event.remove(pg_engine, 'before_cursor_execute', capture)
+
+
 @pytest.mark.parametrize('code', ['50036', '50037', '51006', '51138'])
-def test_cold_recovery_consumes_only_correlated_rejection_receipt_atomically(managed_native, code):
+def test_cold_recovery_consumes_only_correlated_rejection_receipt_atomically(managed_native, code, rejection_writers):
     context, exchange, recorder, transport = managed_native
     proof = receipt(code=code)
     with context.engine.begin() as db:
@@ -45,9 +62,39 @@ def test_cold_recovery_consumes_only_correlated_rejection_receipt_atomically(man
     assert 'auto-order' not in context.owner.active_intents
     assert 'auto-order' not in context.owner.sent_intents
     assert not recovery.bootstrap_orders
+    assert len(rejection_writers) == 1 and rejection_writers[0] != threading.get_ident()
     assert transport.call.await_count == 1
     read.assert_not_awaited()
     assert not context.store.read()['recovery_state'].get('halt')
+
+
+def test_cold_recovery_reads_one_binding_cohort_then_rechecks_each_rejection(managed_native):
+    context, exchange, recorder, _ = managed_native
+    with context.engine.begin() as db:
+        db.execute(update(SubmissionAttempt).values(receipt=receipt()))
+        order = dict(db.execute(select(Order.__table__)).mappings().one())
+        attempt = dict(db.execute(select(SubmissionAttempt.__table__)).mappings().one())
+        for index in range(3):
+            identity = f'bootstrap-binding-{index}'
+            recovery_context = deepcopy(attempt['context'])
+            recovery_context['order']['client_order_id'] = identity
+            db.execute(Order.__table__.insert().values({**order, 'id': identity}))
+            db.execute(SubmissionAttempt.__table__.insert().values({
+                **attempt, 'order_id': identity, 'context': recovery_context, 'receipt': receipt(identity)}))
+    threads = []
+
+    def capture(connection, cursor, statement, parameters, execution_context, executemany):
+        if statement.startswith('SELECT') and 'FROM exchange_credentials' in statement:
+            threads.append(threading.get_ident())
+
+    event.listen(context.engine, 'before_cursor_execute', capture)
+    try:
+        core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+        context.loop.run_until_complete(context.owner.automatic_recovery.restore(core))
+    finally:
+        event.remove(context.engine, 'before_cursor_execute', capture)
+    assert not exchange.in_flight_orders
+    assert len(threads) == 5 and threading.get_ident() not in threads
 
 
 @pytest.mark.parametrize('change', ['identity', 'exchange_id', 'http', 'busy', 'missing', 'changed'])
@@ -97,7 +144,8 @@ def test_bootstrap_not_found_escalates_without_settling_or_resending(managed_nat
     assert transport.call.await_count == 1
 
 
-def test_expired_rejection_commit_failure_rolls_back_intent_tracker_and_audit(managed_native):
+@pytest.mark.parametrize('worker', [False, True])
+def test_expired_rejection_commit_failure_rolls_back_intent_tracker_and_audit(managed_native, worker):
     from hummingbot.model.admin_access import AdminAccessStore, AdminAuditEvent
     from hummingbot.model.market_state import MarketState
     context, exchange, recorder, _ = managed_native
@@ -113,7 +161,10 @@ def test_expired_rejection_commit_failure_rolls_back_intent_tracker_and_audit(ma
         raise OSError('transaction interrupted')
 
     with patch.object(AdminAccessStore, 'audit', fail_after_insert), pytest.raises(OSError):
-        recorder.reject_unsent_order(exchange, 'auto-order', require_existing=True, rejection_receipt=proof)
+        if worker:
+            context.loop.run_until_complete(recorder.reject_exchange_order(exchange, 'auto-order', rejection_receipt=proof))
+        else:
+            recorder.reject_unsent_order(exchange, 'auto-order', require_existing=True, rejection_receipt=proof)
     with context.manager.get_new_session() as db:
         assert db.get(Order, 'auto-order').creation_pending
         assert db.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
@@ -196,7 +247,7 @@ def test_positive_expiry_cannot_override_conflicting_durable_financial_evidence(
 
 
 @pytest.mark.parametrize('code', ['50036', '50037'])
-def test_native_transport_expiry_never_enters_unknown_outcome_recovery(owned, code):
+def test_native_transport_expiry_never_enters_unknown_outcome_recovery(owned, code, rejection_writers):
     fixture = managed_native_fixture.__wrapped__(owned, expiry_code=code)
     context, exchange, recorder, transport = next(fixture)
     try:
@@ -205,6 +256,7 @@ def test_native_transport_expiry_never_enters_unknown_outcome_recovery(owned, co
         assert 'auto-order' not in context.owner.sent_intents
         assert 'auto-order' not in context.owner.active_intents
         assert not context.store.read()['recovery_state'].get('halt')
+        assert len(rejection_writers) == 1 and rejection_writers[0] != threading.get_ident()
         with context.manager.get_new_session() as db:
             assert not db.get(Order, 'auto-order').creation_pending
             saved = db.get(SubmissionAttempt, 'auto-order')

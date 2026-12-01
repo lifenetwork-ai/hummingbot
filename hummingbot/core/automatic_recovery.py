@@ -20,9 +20,16 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState,
 from hummingbot.core.engine_diagnostics import trace_runtime
 from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
 from hummingbot.model.order import Order
-from hummingbot.model.runtime_journal import SubmissionAttempt, credential_fingerprint, digest, environment_identity
+from hummingbot.model.runtime_journal import (
+    SubmissionAttempt,
+    active_bindings_query,
+    credential_fingerprint,
+    digest,
+    environment_identity,
+)
 
 MAX_ATTEMPTS = 64
+MAX_RECOVERY_WORKERS = 3
 PAGE_SIZE = 100
 MAX_FILL_PAGES = 10
 MANUAL_PROOFS = frozenset({'recovery_order_identity_mismatch', 'recovery_position_side_mismatch',
@@ -449,9 +456,9 @@ class AutomaticOrderRecovery:
         cap = ((state.get('spot_outflow') or {}).get('policy') or {}).get('max_net_outflow_quote')
         return dict(row, scoped_bindings=bindings, scoped_outflow_cap=cap)
 
-    def _bootstrap_pending(self, core):
+    def _bootstrap_pending(self, core, *, session=None):
         from hummingbot.model.runtime_journal import RuntimeJournal
-        with core.trade_fill_db.get_new_session() as session:
+        with (core.trade_fill_db.get_new_session() if session is None else nullcontext(session)) as session:
             ids = set(session.execute(select(SubmissionAttempt.order_id).where(SubmissionAttempt.state.in_(
                 ('prepared', 'possibly_sent', 'uncertain', 'acknowledged'))).limit(MAX_ATTEMPTS + 1)).scalars())
             ids.update(session.execute(select(Order.id).where(Order.creation_pending.is_(True)).limit(MAX_ATTEMPTS + 1)).scalars())
@@ -463,6 +470,16 @@ class AutomaticOrderRecovery:
             if {row.order_id for row in rows} != ids or any(not eligible(row.context) for row in rows):
                 raise SubmissionBlocked('automatic_recovery_context_missing')
             return [dict(order_id=row.order_id, state=row.state, context=row.context, receipt=row.receipt) for row in rows]
+
+    def _read_bootstrap(self, core, config_file_path):
+        from hummingbot.model.runtime_journal import RuntimeCheckpoint
+
+        with core.trade_fill_db.get_new_session() as session:
+            checkpoint = session.get(RuntimeCheckpoint, config_file_path)
+            anchors = (checkpoint.payload if checkpoint else {}).get('credential_fingerprints') or {}
+            pending = self._bootstrap_pending(core, session=session)
+            bindings = self._bindings(connection=session.connection()) if pending else []
+        return anchors, pending, bindings
 
     def _restore_order(self, connector, attempt):
         from hummingbot.core.data_type.in_flight_order import InFlightOrder
@@ -493,15 +510,16 @@ class AutomaticOrderRecovery:
         if order.exchange_order_id or order.executed_amount_base or order.order_fills:
             raise SubmissionBlocked('recovery_order_identity_mismatch')
         async with self.owner.order_write_scope():
-            await self.owner.observe_state(identity_only=True)
             if order.exchange_order_id or order.executed_amount_base or order.order_fills:
                 raise SubmissionBlocked('recovery_order_identity_mismatch')
-            core.markets_recorder.reject_unsent_order(connector, order.client_order_id,
-                                                      require_existing=True, rejection_receipt=receipt)
+            self._require_terminal_recorder(core.markets_recorder)
+            cancelled = await core.markets_recorder.reject_exchange_order(connector, order.client_order_id, rejection_receipt=receipt)
         await connector._order_tracker.process_order_update(OrderUpdate(
             order.trading_pair, time.time(), OrderState.FAILED, order.client_order_id))
         self.owner.sent_intents.discard(order.client_order_id)
         self.owner._release_unsent_admission(order.client_order_id)
+        if cancelled is not None:
+            raise cancelled
         return True
 
     async def _record_verified(self, core, attempt, status, trades):
@@ -518,15 +536,20 @@ class AutomaticOrderRecovery:
             MarketEvent.OrderFailure.name: OrderState.FAILED,
         }
         snapshot = deepcopy(trades)
+        expected_bindings = sorted(attempt['context']['bindings'], key=digest)
 
         def settled(connection, row, state):
+            bindings = active_bindings_query(self.owner.store.bot_id).subquery()
+            active_bindings = select(func.jsonb_agg(bindings.table_valued())).scalar_subquery()
             order_proof = (select(Order.creation_pending, Order.exchange_order_id, Order.last_status,
-                                  SubmissionAttempt.state, SubmissionAttempt.context)
+                                  SubmissionAttempt.state, SubmissionAttempt.context, active_bindings.label('bindings'))
                            .join(SubmissionAttempt, SubmissionAttempt.order_id == Order.id)
                            .where(Order.id == identity).with_for_update(of=SubmissionAttempt))
             saved = connection.execute(order_proof).mappings().one_or_none()
             if saved is None or saved['creation_pending'] or saved['exchange_order_id'] != status.exchange_order_id:
                 raise SubmissionBlocked('recovery_ack_not_durable')
+            if sorted(saved['bindings'] or [], key=digest) != expected_bindings:
+                raise SubmissionBlocked('recovery_account_binding_changed')
             durable_terminal = terminal_states.get(saved['last_status'])
             if (saved['state'] == 'rejected' or (not terminal and saved['state'] == 'terminal')
                     or durable_terminal is not None and durable_terminal != status.new_state
@@ -555,12 +578,15 @@ class AutomaticOrderRecovery:
         spot_history = (attempt['state'] == 'uncertain' and connector.name == 'okx'
                         and (self.isolated or (self.owner.scoped_recovery_enabled is True and order.trade_type.name == 'SELL')))
         status, trades = await asyncio.wait_for(read_order_proof(connector, order, spot_history=spot_history), timeout=10)
+        await self.owner.observe_state(identity_only=True)
+        bindings = await self._read_recovery_storage(self._bindings)
+        context = attempt['context']
         async with self.owner.order_write_scope():
-            await self.owner.observe_state(identity_only=True)
-            bindings = await self._read_recovery_storage(self._bindings)
-            if (attempt['context'].get('environment') != environment_identity()
-                    or attempt['context']['credential_fingerprint'] != credential_fingerprint(connector)
-                    or sorted(attempt['context']['bindings'], key=digest) != sorted(bindings, key=digest)):
+            self.owner.require_owner_connection()
+            if (context.get('environment') != environment_identity()
+                    or context['credential_fingerprint'] != credential_fingerprint(connector)
+                    or context.get('config_file_path') != self.owner.config_file_path
+                    or sorted(context['bindings'], key=digest) != sorted(bindings, key=digest)):
                 raise SubmissionBlocked('recovery_account_binding_changed')
             self._require_terminal_recorder(core.markets_recorder)
             proof_covers_local(order, status, trades)
@@ -604,6 +630,8 @@ class AutomaticOrderRecovery:
             job = asyncio.get_running_loop().run_in_executor(None, copy_context().run, read)
             try:
                 return await asyncio.shield(job), snapshot
+            except PoolTimeout as error:
+                raise IOError('Terminal fill proof is waiting for a PostgreSQL connection') from error
             except asyncio.CancelledError:
                 while not job.done():
                     try:
@@ -657,7 +685,7 @@ class AutomaticOrderRecovery:
         finally:
             self.owner.terminal_tasks.discard(task)
 
-    def note_bootstrap_wait(self, error, delay, *, order_id=None):
+    async def note_bootstrap_wait(self, error, delay, *, order_id=None):
         self.status.setdefault('started_at', time.time())
         reason = 'order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError) else 'order_proof_pending'
         self.status.update(phase='bootstrapping_recovery', reason_code=reason,
@@ -665,23 +693,23 @@ class AutomaticOrderRecovery:
                            next_retry_at=time.time() + delay)
         if order_id is not None:
             self.status['order_id'] = order_id
-        self.owner._mutate_recovery(lambda state: state.update(automatic_recovery=dict(self.status)))
+        await self._publish_recovery_state()
 
     async def restore(self, core):
         """Before native startup cancellation, restore only journaled live effects."""
-        from hummingbot.model.runtime_journal import RuntimeCheckpoint
-        with core.trade_fill_db.get_new_session() as session:
-            checkpoint = session.get(RuntimeCheckpoint, self.owner.config_file_path)
-            anchors = (checkpoint.payload if checkpoint else {}).get('credential_fingerprints') or {}
+        read_bootstrap = partial(self._read_bootstrap, core, self.owner.config_file_path)
+        anchors, pending, bindings = await self._read_recovery_storage(read_bootstrap)
         for name, connector in self.owner.connectors.items():
             if name in anchors and anchors[name] != credential_fingerprint(connector):
                 raise SubmissionBlocked('recovery_account_binding_changed')
         self.bootstrap_orders = {}
-        pending = self._bootstrap_pending(core)
         candidates = deepcopy([attempt for attempt in pending if attempt['state'] in ('possibly_sent', 'uncertain')])
         for attempt in candidates:
             attempt['state'] = 'uncertain'
-        if self._isolate(candidates):
+        authority = None
+        if self.owner.scoped_recovery_enabled is True and self.status.get('cold_recovery_supported') is True:
+            authority = self._cohort_authority(await self.owner.observe_state(), bindings)
+        if self._isolate(candidates, authority=authority):
             # A successor owns the physical fence. A prior possibly-sent POST is
             # uncertain, never a new request to replay. Ordinary live sends in
             # this process are not added to the recovery worker's queue.
@@ -696,13 +724,16 @@ class AutomaticOrderRecovery:
                 _, cancelled = await self.owner._drain_recovery_write(quarantine)
                 if cancelled is not None:
                     raise cancelled
-            pending = self._bootstrap_pending(core)
-            self._isolate(self._pending())
+            _, pending, bindings = await self._read_recovery_storage(read_bootstrap)
+            uncertain = sorted((attempt for attempt in pending if attempt['state'] == 'uncertain'),
+                               key=lambda attempt: attempt['order_id'])
+            self._isolate(uncertain, authority=self._cohort_authority(await self.owner.observe_state(), bindings))
             self.resume_scope = None  # Quarantine is not the prior session's trading authority.
+        binding_identity = sorted(bindings, key=digest)
         for attempt in pending:
             context = attempt['context']
             if (context.get('environment') != environment_identity() or context['config_file_path'] != self.owner.config_file_path
-                    or sorted(context['bindings'], key=digest) != sorted(self._bindings(), key=digest)):
+                    or sorted(context['bindings'], key=digest) != binding_identity):
                 raise SubmissionBlocked('recovery_account_binding_changed')
             connector = self.owner.connectors[context['executor']['connector_name']]
             if context['credential_fingerprint'] != credential_fingerprint(connector):
@@ -711,10 +742,16 @@ class AutomaticOrderRecovery:
             if attempt['state'] == 'prepared':
                 # Every transport must commit possibly_sent first. A prepared
                 # record under a successor fence therefore proves no send.
-                core.markets_recorder.reject_unsent_order(connector, attempt['order_id'], require_existing=True)
+                async with self.owner.order_write_scope():
+                    if binding_identity != sorted(await self._read_recovery_storage(self._bindings), key=digest):
+                        raise SubmissionBlocked('recovery_account_binding_changed')
+                    self._require_terminal_recorder(core.markets_recorder)
+                    cancelled = await core.markets_recorder.reject_prepared_order(connector, attempt['order_id'])
                 await connector._order_tracker.process_order_update(OrderUpdate(
                     order.trading_pair, time.time(), OrderState.FAILED, order.client_order_id))
                 self.owner.sent_intents.discard(order.client_order_id)
+                if cancelled is not None:
+                    raise cancelled
                 continue
             if await self._reject_saved_submission(core, connector, attempt, order):
                 continue
@@ -723,7 +760,7 @@ class AutomaticOrderRecovery:
             self.bootstrap_orders[order.client_order_id] = (attempt, order)
             failures = 0
             while True:
-                self.owner.check_owner()
+                await self.owner._read_owner_async(identity_only=True)
                 try:
                     await self._merge(core, connector, attempt, order)
                     break
@@ -732,10 +769,11 @@ class AutomaticOrderRecovery:
                     # initialization pause, not a repeated POST or timed reset.
                     failures = min(failures + 1, 5)
                     delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
-                    self.note_bootstrap_wait(error, delay, order_id=order.client_order_id)
+                    await self.note_bootstrap_wait(error, delay, order_id=order.client_order_id)
                     await asyncio.sleep(delay)
         if self.isolated:
-            self._isolate(self._pending())
+            pending, bindings = await self._read_recovery_storage(self._read_cohort)
+            self._isolate(pending, authority=self._cohort_authority(await self.owner.observe_state(), bindings))
 
     async def project(self, core):
         """Apply only terminal, fully proved orders missing their native hold transfer."""
@@ -931,6 +969,62 @@ class AutomaticOrderRecovery:
         self.status.update(phase=phase, reason_code=reason, next_retry_at=now + delay,
                            operator_required=now - self.status.get('started_at', now) >= 300)
 
+    async def _recover_pending(self, core, pending, bindings, *, force):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        binding_identity = sorted(bindings, key=digest)
+        ready = []
+        for attempt in pending:
+            context = attempt['context']
+            if not eligible(context) or sorted(context['bindings'], key=digest) != binding_identity:
+                raise SubmissionBlocked('recovery_account_binding_changed')
+            if not self.isolated or force or time.monotonic() >= self.attempt_retry.get(attempt['order_id'], (0, 0))[0]:
+                ready.append(attempt)
+        attempts = iter(ready)
+        deferred_errors = []
+
+        async def recover():
+            for attempt in attempts:
+                identity = attempt['order_id']
+                connector = self.owner.connectors[attempt['context']['executor']['connector_name']]
+                order = connector._order_tracker.fetch_order(identity)
+                if order is None:
+                    order = self._restore_order(connector, attempt)
+                try:
+                    if not await self._reject_saved_submission(core, connector, attempt, order):
+                        await asyncio.wait_for(self._merge(core, connector, attempt, order), timeout=10)
+                except (IOError, asyncio.TimeoutError) as error:
+                    if not self.isolated:
+                        deferred_errors.append(error)
+                        continue  # Settle independent positive proofs before scheduling a global retry.
+                    previous = self.attempt_retry.get(identity, (0, 0))[1]
+                    failures = min(previous + 1, 5)
+                    delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
+                    self.attempt_retry[identity] = (time.monotonic() + delay, failures)
+                    self.status.update(reason_code='order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError)
+                                       else 'order_proof_pending', next_retry_at=time.time() + delay)
+                except SubmissionBlocked as error:
+                    if str(error) in MANUAL_PROOFS:
+                        self.owner.allow_new_orders = False
+                    raise
+                else:
+                    self.attempt_retry.pop(identity, None)
+                    self.status['last_progress_at'] = time.time()
+
+        workers = [asyncio.create_task(recover()) for _ in range(min(MAX_RECOVERY_WORKERS, len(ready)))]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            for worker in workers:
+                if not worker.done():
+                    worker.cancel()
+            _, cancelled = await MarketsRecorder._drain_order_job(asyncio.gather(*workers, return_exceptions=True))
+            if cancelled is not None:
+                raise cancelled
+            raise
+        if deferred_errors:
+            raise deferred_errors[0]
+
     async def step(self, core, *, force=False):
         if not self.active or not force and time.monotonic() < self.next_poll:
             return
@@ -950,33 +1044,7 @@ class AutomaticOrderRecovery:
                     await self.owner._require_recovery_async('automatic_recovery_scope_limit')
                 self.status.update(phase='manual_required', operator_required=True, reason_code='automatic_recovery_scope_limit')
                 return
-            # One bounded worker per bot; no task per lifetime order and no POST.
-            binding_identity = sorted(bindings, key=digest)
-            for attempt in pending:
-                context = attempt['context']
-                if not eligible(context) or sorted(context['bindings'], key=digest) != binding_identity:
-                    raise SubmissionBlocked('recovery_account_binding_changed')
-                connector = self.owner.connectors[context['executor']['connector_name']]
-                order = connector._order_tracker.fetch_order(attempt['order_id'])
-                if order is None:
-                    order = self._restore_order(connector, attempt)
-                if self.isolated and not force and time.monotonic() < self.attempt_retry.get(attempt['order_id'], (0, 0))[0]:
-                    continue
-                try:
-                    if not await self._reject_saved_submission(core, connector, attempt, order):
-                        await asyncio.wait_for(self._merge(core, connector, attempt, order), timeout=10)
-                except (IOError, asyncio.TimeoutError) as error:
-                    if not self.isolated:
-                        raise
-                    previous = self.attempt_retry.get(attempt['order_id'], (0, 0))[1]
-                    failures = min(previous + 1, 5)
-                    delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
-                    self.attempt_retry[attempt['order_id']] = (time.monotonic() + delay, failures)
-                    self.status.update(reason_code='order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError)
-                                       else 'order_proof_pending', next_retry_at=time.time() + delay)
-                    continue  # Another positively provable intent still gets a turn.
-                self.attempt_retry.pop(attempt['order_id'], None)
-                self.status['last_progress_at'] = time.time()
+            await self._recover_pending(core, pending, bindings, force=force)
             remaining, bindings = await self._read_recovery_storage(self._read_cohort)
             row = await self.owner.observe_state(include_pending=True)
             if self.isolated and remaining:

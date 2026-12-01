@@ -1257,7 +1257,7 @@ class ServiceHost:
                         for controller in self._mm_controllers():
                             controller.notify_spot_outflow_ready(guard.policy['trading_pair'])
             except Exception as error:
-                self.owner.check_owner()
+                await self.owner._read_owner_async(identity_only=True)
                 self.hb.trading_core.trade_fill_db.assert_persistence_healthy()
                 guard.reason_code = "spot_outflow_observation_unavailable"
                 self.next_outflow_poll = self._outflow_retry_at = time.monotonic() + self.availability.fail(
@@ -1518,7 +1518,7 @@ class ServiceHost:
             row = await asyncio.to_thread(storage.claim_check, self.owner.owner_uuid, self.owner.generation)
         except Exception as error:
             # A pool/read error must not hide loss of the dedicated owner lease.
-            self.owner.check_owner()
+            await self.owner._read_owner_async(identity_only=True)
             self.next_check_poll = time.monotonic() + self.availability.fail(
                 "reconciliation", "reconciliation_unavailable", error, retry=True)
             return

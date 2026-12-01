@@ -1,4 +1,5 @@
 """A busy venue cannot grant duplicate authority or stop funded cash reduction."""
+import asyncio
 import time
 from decimal import Decimal
 from test.integration.postgres.test_automatic_recovery import managed_native as managed_native_fixture
@@ -537,6 +538,93 @@ def test_inconclusive_first_order_does_not_starve_later_positive_proof(managed_n
                                                                       trade_fill_db=context.manager), force=True))
     assert calls == ['auto-order', 'later']
     assert recovery.isolated and not context.store.read()['recovery_state'].get('halt')
+
+
+@pytest.mark.parametrize('scoped', [False, True])
+def test_slow_venue_proof_does_not_delay_a_sibling_commit(managed_native, scoped):
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    context, exchange, recorder, transport = managed_native
+    if scoped:
+        isolate(context, exchange, recorder)
+    clone_pending(context, 'later-order')
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    started, release, later_committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    record_verified = recovery._record_verified
+
+    async def status(order):
+        identity = order.client_order_id
+        if identity == 'auto-order':
+            started.set()
+            await release.wait()
+        venue = dict(clOrdId=identity, ordId='venue-' + identity, instId='BTC-USDT', side='buy',
+                     ordType='post_only', px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+        return {'code': '0', 'data': [venue]}
+
+    async def record(core, attempt, update, trades):
+        await record_verified(core, attempt, update, trades)
+        if attempt['order_id'] == 'later-order':
+            later_committed.set()
+
+    async def exercise():
+        sweep = asyncio.create_task(recovery.step(core, force=True))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            await asyncio.wait_for(later_committed.wait(), 3)
+            assert not sweep.done()
+            with context.manager.get_new_session() as session:
+                assert session.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
+                assert session.get(SubmissionAttempt, 'later-order').state == 'acknowledged'
+        finally:
+            release.set()
+            await sweep
+
+    with (
+        patch.object(exchange, '_request_order_update', AsyncMock(side_effect=status)),
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+        patch.object(recovery, '_record_verified', side_effect=record),
+    ):
+        context.loop.run_until_complete(exercise())
+    assert transport.call.await_count == 1 and not recovery.active
+
+
+def test_recovery_cancels_and_drains_the_bounded_venue_workers(managed_native):
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    context, exchange, recorder, transport = managed_native
+    for index in range(4):
+        clone_pending(context, f'other-{index}')
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    ready = asyncio.Event()
+    entered, exited = set(), set()
+
+    async def read(order):
+        entered.add(order.client_order_id)
+        if len(entered) == 3:
+            ready.set()
+        try:
+            await asyncio.Future()
+        finally:
+            exited.add(order.client_order_id)
+
+    async def exercise():
+        sweep = asyncio.create_task(recovery.step(core, force=True))
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            assert len(entered) == 3
+        finally:
+            sweep.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sweep
+
+    with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=read)):
+        context.loop.run_until_complete(exercise())
+    assert entered == exited and len(exited) == 3
+    with context.manager.get_new_session() as session:
+        assert session.query(SubmissionAttempt).filter_by(state='uncertain').count() == 5
+    assert transport.call.await_count == 1 and not context.owner.allow_new_orders
 
 
 def test_previous_owner_and_current_risk_halt_cannot_use_scoped_admission(managed_native):

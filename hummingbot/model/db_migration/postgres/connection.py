@@ -4,6 +4,7 @@ from contextvars import ContextVar
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
+from sqlalchemy.pool import QueuePool
 
 from hummingbot.client.config.runtime_config import RuntimeSettings
 from hummingbot.core.engine_diagnostics import trace_runtime
@@ -12,6 +13,28 @@ from hummingbot.model.ownership_lock_observation import observe_ownership_locks
 
 IDLE_SESSION_TIMEOUT_SECONDS = 30
 _OBSERVATION_ENGINE = ContextVar('postgres_observation_engine', default=None)
+_NOWAIT_POOL = ContextVar('postgres_nowait_pool', default=None)
+
+
+class _PostgresQueuePool(QueuePool):
+    @property
+    def _timeout(self):
+        # QueuePool reads this for each checkout. Keep the normal budget for other threads and pools.
+        return 0 if _NOWAIT_POOL.get() is self else self._checkout_timeout
+
+    @_timeout.setter
+    def _timeout(self, val):
+        self._checkout_timeout = val
+
+
+@contextmanager
+def without_pool_wait(engine: Engine):
+    """Skip queue wait on synchronous fallbacks, while enforcing the same connection ceiling."""
+    token = _NOWAIT_POOL.set(engine.pool)
+    try:
+        yield
+    finally:
+        _NOWAIT_POOL.reset(token)
 
 
 def checkout_for_observation(engine: Engine):
@@ -39,6 +62,7 @@ def create_postgres_engine(settings: RuntimeSettings) -> Engine:
         # Retain warm reader connections within the configured ceiling.
         # API DB concurrency is bounded separately; never create overflow.
         pool_size=settings.database_pool_size,
+        poolclass=_PostgresQueuePool,
         max_overflow=0,
         pool_timeout=2,
         hide_parameters=True,

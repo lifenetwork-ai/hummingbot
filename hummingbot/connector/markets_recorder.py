@@ -1335,10 +1335,39 @@ class MarketsRecorder:
         _, cancelled = await self._run_native_write(stage)
         return cancelled
 
+    @trace_runtime('order.reject', order_parameter='order_id')
+    async def reject_exchange_order(self, market: ConnectorBase, order_id: str, *, rejection_receipt=None, rejection_reason=None):
+        if rejection_receipt is None and rejection_reason is None:
+            raise ValueError('Exchange rejection requires durable venue evidence.')
+        market_name = market.display_name
+
+        def stage(session):
+            self._stage_unsent_rejection(session, market_name, order_id, require_existing=True,
+                                         rejection_receipt=rejection_receipt, rejection_reason=rejection_reason)
+
+        _, cancelled = await self._run_native_write(stage)
+        return cancelled
+
     def _stage_unsent_rejection(self, session, market_name, order_id, *, require_existing, prepared_only=False,
                                 rejection_receipt=None, rejection_reason=None):
         from hummingbot.connector.okx_order_status import order_rejection_reason
         from hummingbot.model.runtime_journal import SubmissionAttempt
+
+        exchange_rejected = rejection_receipt is not None or rejection_reason is not None
+        if exchange_rejected:
+            from hummingbot.core.order_submission_guard import active_guard
+
+            worker = session.info.get('worker_order_owner')
+            guard = worker if worker is not None else active_guard()
+            if guard is None or guard.engine is not self.sql_manager.engine:
+                raise ValueError('Exchange rejection requires the current trading owner.')
+            if worker is None:
+                guard.check_owner()
+            else:
+                from hummingbot.model.intent_admission import capture_prewrite_lock_failure
+
+                with capture_prewrite_lock_failure(session):
+                    guard.fence_recorder_session(session, nowait=True)
 
         if prepared_only:
             proof = session.execute(select(Order, SubmissionAttempt).join(
@@ -1352,13 +1381,7 @@ class MarketsRecorder:
         else:
             order = session.get(Order, order_id, with_for_update=True)
             attempt = None
-        exchange_rejected = rejection_receipt is not None or rejection_reason is not None
         if exchange_rejected:
-            from hummingbot.core.order_submission_guard import active_guard
-            guard = active_guard()
-            if guard is None or guard.engine is not self.sql_manager.engine:
-                raise ValueError("Exchange rejection requires the current trading owner.")
-            guard.check_owner()
             attempt = session.get(SubmissionAttempt, order_id, with_for_update=True)
             reason = order_rejection_reason(attempt.receipt, order_id) if attempt is not None else None
             if (not reason or (rejection_receipt is not None and attempt.receipt != rejection_receipt)

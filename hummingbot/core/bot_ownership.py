@@ -40,7 +40,11 @@ from hummingbot.core.submission_admission import QueuedIntent, SubmissionAdmissi
 from hummingbot.core.utils.read_retry import shutdown_order_read
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import BotStateStore
-from hummingbot.model.db_migration.postgres.connection import IDLE_SESSION_TIMEOUT_SECONDS, checkout_for_observation
+from hummingbot.model.db_migration.postgres.connection import (
+    IDLE_SESSION_TIMEOUT_SECONDS,
+    checkout_for_observation,
+    without_pool_wait,
+)
 from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESPACE
 from hummingbot.model.order import Order
 
@@ -162,6 +166,7 @@ class BotOwnership:
         self.position_checkpoint_ready = asyncio.Event()
         self.terminal_tasks = set()
         self.transport_tasks = {}
+        self._handled_transport_failures = weakref.WeakKeyDictionary()
         self._order_receipts = deque()
         self._order_receipt_writer = None
         self.account_lock = asyncio.Lock()
@@ -297,10 +302,13 @@ class BotOwnership:
             statement, parameters = self._owner_read_statement(
                 identity_only=identity_only, include_pending=include_pending, order_authority=order_authority,
                 isolated_order_id=isolated_order_id, send_order_id=send_order_id, pooled=pooled)
-            row = (self._select_pooled_owner(statement, parameters) if pooled
-                   else self._execute_owner_read(connection, statement, parameters))
-            if pooled and row is not None:
-                row['backend_pid'] = self.backend_pid
+            if pooled:
+                with without_pool_wait(self.engine):
+                    row = self._select_pooled_owner(statement, parameters)
+                if row is not None:
+                    row['backend_pid'] = self.backend_pid
+            else:
+                row = self._execute_owner_read(connection, statement, parameters)
             return self._accept_owner_read(row, physical=not pooled)
         except OwnershipLost as error:
             raise self._lose_ownership(str(error), error.reason_code) from None
@@ -1030,9 +1038,38 @@ class BotOwnership:
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         identity = order.client_order_id
+        if identity in self._unresolved_intent_batch:
+            return True
+        if self._is_correlated_rejection(connector, order, exception):
+            try:
+                recorder = self._order_recorder()
+                if recorder is None:
+                    raise SubmissionBlocked('Exchange rejection has no matching recorder.')
+                cancelled = await recorder.reject_exchange_order(connector, identity, rejection_reason=exception.reason_code)
+            except Exception:
+                await self._require_recovery_async('An exchange-rejected order could not be resolved durably.')
+                return True
+            self._finish_exchange_rejection(order)
+            if cancelled is not None:
+                raise cancelled
+            return False
+        task = asyncio.current_task()
+        if self._handled_transport_failures.get(task) == identity:
+            del self._handled_transport_failures[task]
+            return True  # This same submit task already settled transport recovery.
+        if order.exchange_order_id or identity in self.sent_intents:
+            try:
+                if await self.automatic_recovery.pause_transports((identity,)):
+                    return True
+            except Exception:
+                await self._require_recovery_async('Automatic order reconciliation could not be recorded durably.')
+                return True
+            if identity in self.sent_intents:
+                await self._require_recovery_async('An order submission did not finish with a durable acknowledgment.')
+                return True
+            return False
         if (not isinstance(exception, MarketReadinessBlocked) or identity not in self.active_intents
-                or identity in self.sent_intents or identity in self._unresolved_intent_batch
-                or order.exchange_order_id or order.executed_amount_base or order.order_fills):
+                or order.executed_amount_base or order.order_fills):
             return self.order_failed(connector, order, exception)
         recorder = MarketsRecorder.service_recorder_for(connector)
         if recorder is None or recorder is not self._order_recorder():
@@ -1044,31 +1081,37 @@ class BotOwnership:
         try:
             cancelled = await recorder.reject_prepared_order(connector, identity)
         except Exception:
-            self.require_recovery("An unsent order intent could not be resolved durably.")
+            await self._require_recovery_async("An unsent order intent could not be resolved durably.")
             return True
         self._release_unsent_admission(identity)
         if cancelled is not None:
             raise cancelled
         return False
 
-    def order_failed(self, connector, order, exception=None):
-        from hummingbot.connector.okx_order_status import OKXOrderRejection, OKXPriceLimitOrderRejection
-        if order.client_order_id in self._unresolved_intent_batch:
-            return True
-        if (isinstance(exception, OKXOrderRejection)
+    def _is_correlated_rejection(self, connector, order, exception):
+        from hummingbot.connector.okx_order_status import OKXOrderRejection
+
+        return (isinstance(exception, OKXOrderRejection)
                 and exception.client_order_id == order.client_order_id
                 and connector is not None and connector.name in SUPPORTED_CONNECTORS
                 and order.client_order_id in self.sent_intents and not order.exchange_order_id
-                and not order.executed_amount_base and not order.order_fills):
+                and not order.executed_amount_base and not order.order_fills)
+
+    def _finish_exchange_rejection(self, order):
+        self.exchange_rejections[order.client_order_id] = order
+        self.sent_intents.discard(order.client_order_id)
+        self._release_unsent_admission(order.client_order_id)
+
+    def order_failed(self, connector, order, exception=None):
+        if order.client_order_id in self._unresolved_intent_batch:
+            return True
+        if self._is_correlated_rejection(connector, order, exception):
             try:
                 self.check_owner()
                 from hummingbot.connector.markets_recorder import MarketsRecorder
                 recorder = MarketsRecorder._shared_instance
-                reason = exception.reason_code if isinstance(exception, OKXPriceLimitOrderRejection) else None
-                recorder.reject_unsent_order(connector, order.client_order_id, require_existing=True, rejection_reason=reason)
-                self.exchange_rejections[order.client_order_id] = order
-                self.sent_intents.discard(order.client_order_id)
-                self._release_unsent_admission(order.client_order_id)
+                recorder.reject_unsent_order(connector, order.client_order_id, require_existing=True, rejection_reason=exception.reason_code)
+                self._finish_exchange_rejection(order)
             except Exception:
                 self.require_recovery("An exchange-rejected order could not be resolved durably.")
             return order.client_order_id in self.sent_intents
@@ -1127,6 +1170,7 @@ class BotOwnership:
             if urlparse(request.url).path == ORDER_PATH:
                 identity = json.loads(request.data)['clOrdId']
                 if await self.automatic_recovery.pause_transports((identity,)):
+                    self._handled_transport_failures[asyncio.current_task()] = identity
                     return
             elif urlparse(request.url).path in CANCEL_PATHS and self.cleanup_operation_id is None:
                 data = json.loads(request.data)
@@ -1948,7 +1992,7 @@ class BotOwnership:
                         break
                     except (IOError, asyncio.TimeoutError) as error:
                         self.check_owner()
-                        self.automatic_recovery.note_bootstrap_wait(error, 1)
+                        await self.automatic_recovery.note_bootstrap_wait(error, 1)
                         await asyncio.sleep(1)
             else:
                 await asyncio.wait_for(perform(), timeout=30)

@@ -83,10 +83,12 @@ def test_reporting_failure_preserves_control_snapshot_but_invalidates_old_observ
 async def test_failed_observational_claim_retries_without_stopping_owner_or_losing_reason(monkeypatch):
     item = host()
     item.store, item.owner = MagicMock(), MagicMock()
+    item.owner._read_owner_async = AsyncMock()
     claim = MagicMock(side_effect=[ValueError("secret"), None])
     monkeypatch.setattr("hummingbot.model.admin_store.AdminStore.claim_check", claim)
     await item.poll_reconciliation()
     await item.reconciliation_task
+    item.owner._read_owner_async.assert_awaited_once_with(identity_only=True)
     assert item.availability.snapshot()["incidents"][0]["reason_code"] == "reconciliation_unavailable"
     assert item.next_check_poll > time.monotonic()
     await item.poll_reconciliation()
@@ -300,7 +302,7 @@ async def test_optional_claim_failure_cannot_hide_lost_ownership(monkeypatch):
     from hummingbot.core.bot_ownership import OwnershipLost
     item = host()
     item.store, item.owner = MagicMock(), MagicMock()
-    item.owner.check_owner.side_effect = OwnershipLost("owner lost")
+    item.owner._read_owner_async = AsyncMock(side_effect=OwnershipLost("owner lost"))
     monkeypatch.setattr("hummingbot.model.admin_store.AdminStore.claim_check", MagicMock(side_effect=OSError()))
     await item.poll_reconciliation()
     with pytest.raises(OwnershipLost):
@@ -395,6 +397,27 @@ async def test_outflow_poll_does_not_duplicate_an_owner_rebuild():
     guard.initialize.assert_not_awaited()
     guard.reconcile_terminal.assert_not_awaited()
     assert item.outflow_task is None
+
+
+@pytest.mark.asyncio
+async def test_failed_outflow_rebuild_checks_ownership_asynchronously_and_retries():
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
+
+    item = host()
+    item.owner = SimpleNamespace(_read_owner_async=AsyncMock())
+    guard = SpotOutflowGuard(item.owner, dict(window_seconds=86400, max_net_outflow_quote='100',
+                                              fee_allowance_rate='.01', trading_pair='LIFE-USDT'))
+    item.owner.spot_outflow = guard
+    item.hb.trading_core.trade_fill_db = SimpleNamespace(assert_persistence_healthy=MagicMock())
+    guard.initialize = AsyncMock(side_effect=PoolTimeout('Pool in use'))
+    item.poll_outflow()
+    await item.outflow_task
+    item.owner._read_owner_async.assert_awaited_once_with(identity_only=True)
+    assert guard.reason_code == 'spot_outflow_observation_unavailable'
+    assert item._outflow_retry_at > 0
+    assert not item.stop.is_set()
 
 
 @pytest.mark.asyncio

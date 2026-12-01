@@ -3,7 +3,7 @@ import asyncio
 import json
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from decimal import Decimal
 from test.integration.postgres.test_ownership import owned as owned_fixture
 from types import SimpleNamespace
@@ -306,6 +306,27 @@ def test_recovery_retries_an_initial_pool_timeout_without_exiting_the_observer(m
 @pytest.fixture
 def disconnected_sell(owned):
     yield from managed_native.__wrapped__(owned, side=TradeType.SELL, connection_reset=True)
+
+
+@pytest.mark.parametrize('connection_reset', [True, False], ids=['transport-failure', 'response-error'])
+def test_uncertain_submission_locks_recovery_once_off_loop(owned, connection_reset):
+    threads = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if 'locked_recovery AS MATERIALIZED' in statement:
+            threads.append(threading.get_ident())
+
+    event.listen(owned.engine, 'before_cursor_execute', capture)
+    fixture = managed_native.__wrapped__(owned, connection_reset=connection_reset)
+    try:
+        context, exchange, _, transport = next(fixture)
+        assert context.owner.automatic_recovery.active
+        assert 'auto-order' in context.owner.sent_intents and 'auto-order' in exchange.in_flight_orders
+        assert transport.call.await_count == 1
+    finally:
+        fixture.close()
+        event.remove(owned.engine, 'before_cursor_execute', capture)
+    assert len(threads) == 1 and threads[0] != threading.get_ident()
 
 
 @pytest.mark.parametrize('settle', ['confirmed_cancel', 'stop'])
@@ -628,8 +649,43 @@ def test_recovery_account_binding_reads_and_proof_commit_run_on_workers(managed_
     finally:
         event.remove(context.engine, 'before_cursor_execute', capture)
     assert context.owner.allow_new_orders and not recovery.active
-    assert len(binding_reads) == 2 and len(proof_writes) == 1
+    assert len(binding_reads) == 3 and len(proof_writes) == 1
     assert loop_thread not in binding_reads + proof_writes
+
+
+def test_recovery_binding_read_does_not_hold_the_native_writer(managed_native):
+    context, exchange, recorder, _ = managed_native
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    venue = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                 px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+    entered, release = asyncio.Event(), threading.Event()
+    bindings = recovery._bindings
+
+    def read_bindings(*, connection=None):
+        if connection is None:
+            context.loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        return bindings(connection=connection)
+
+    async def exercise():
+        order = exchange.in_flight_orders['auto-order']
+        proof = asyncio.create_task(recovery._merge(core, exchange, recovery._attempt('auto-order'), order))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            async with asyncio.timeout(2):
+                async with recorder.native_order_write(exchange):
+                    assert not proof.done()
+        finally:
+            release.set()
+            await proof
+
+    with (
+        patch.object(recovery, '_bindings', side_effect=read_bindings),
+        patch.object(exchange, '_request_order_update', AsyncMock(return_value={'code': '0', 'data': [venue]})),
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+    ):
+        context.loop.run_until_complete(exercise())
 
 
 def test_verified_stopped_attempt_allows_a_later_explicit_start_with_fresh_scope(managed_native):
@@ -1002,6 +1058,30 @@ def test_complete_private_zero_cancel_keeps_the_fast_path_without_extra_rest(man
         event.remove(context.engine, 'before_cursor_execute', capture)
     assert len(owner_reads) == 1 and owner_reads[0] != loop_thread
     assert 'auto-order' not in exchange.in_flight_orders
+    assert not context.store.read()['recovery_state'].get('halt')
+
+
+def test_terminal_update_can_retry_after_postgres_pool_exhaustion(managed_native, caplog):
+    from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+
+    context, exchange, _, _ = managed_native
+    order = exchange.in_flight_orders['auto-order']
+    raw = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy',
+               ordType='post_only', px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='canceled')
+    update = OrderUpdate('BTC-USDT', 1700000001, OrderState.CANCELED, 'auto-order', 'venue-auto', {'venue_order': raw})
+    with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=AssertionError('Unexpected REST read'))) as read:
+        with ExitStack() as stack:
+            pool = context.engine.pool
+            for _ in range(pool.size() - pool.checkedout()):
+                stack.enter_context(context.engine.connect())
+            context.loop.run_until_complete(exchange._order_tracker.process_order_update(update))
+        assert not order.is_done and order._terminal_proof_pending
+        assert not context.owner.lost and not context.owner.terminal_tasks
+        assert 'Terminal order evidence pending' in caplog.text
+        assert 'Unhandled error in background task' not in caplog.text
+        context.loop.run_until_complete(exchange._order_tracker.process_order_update(update))
+        read.assert_not_awaited()
+    assert order.current_state is OrderState.CANCELED and not order._terminal_proof_pending
     assert not context.store.read()['recovery_state'].get('halt')
 
 

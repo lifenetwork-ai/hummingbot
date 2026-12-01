@@ -2,7 +2,7 @@ import asyncio
 import json
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -816,6 +816,38 @@ def test_owner_keepalive_drains_off_loop_and_leaves_physical_connection_exclusiv
     assert owned.store.read()['recovery_state']['test_keepalive']
 
 
+def test_owner_read_overlap_does_not_wait_for_an_exhausted_pool(owned):
+    owner = owned.owner
+    entered, release = asyncio.Event(), threading.Event()
+    execute_read = owner._execute_owner_read
+
+    def hold_read(*args):
+        owned.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return execute_read(*args)
+
+    async def exercise():
+        pending = asyncio.create_task(owner._read_owner_async(identity_only=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            with ExitStack() as stack:
+                pool = owned.engine.pool
+                for _ in range(pool.size() - pool.checkedout()):
+                    stack.enter_context(owned.engine.connect())
+                started = time.monotonic()
+                with pytest.raises(SubmissionBlocked, match='physical owner read is in progress'):
+                    owner.check_owner()
+                assert time.monotonic() - started < .5
+                assert owner.allow_new_orders and not owner.lost
+        finally:
+            release.set()
+            await pending
+        assert owner.check_owner()['backend_pid'] == owner.backend_pid
+
+    with patch.object(owner, '_execute_owner_read', hold_read):
+        owned.loop.run_until_complete(exercise())
+
+
 def test_observer_prior_halt_finishes_restored_order_reconciliation(owned, monkeypatch):
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings
@@ -1534,18 +1566,26 @@ def test_shutdown_does_not_clear_runtime_marker_on_cancel_ack_without_terminal_s
     assert recovery["runtime_active"] and recovery["halt"]
 
 
-def test_correlated_expired_submission_is_durably_rejected_without_halt(owned):
+def expired_order_assistant():
+    rest, transport = assistant()
+    transport.call.return_value.json.return_value = {'code': '1', 'data': [dict(clOrdId='order-1', ordId='', sCode='50036')]}
+    return rest
+
+
+@pytest.mark.parametrize('expiry_proved', [False, True])
+def test_correlated_expired_submission_requires_a_matching_durable_receipt(owned, expiry_proved):
     from hummingbot.connector.okx_order_status import OKXExpiredOrderRejection
 
     order = intent(owned)
-    rest, _ = assistant()
+    rest = expired_order_assistant() if expiry_proved else assistant()[0]
     owned.loop.run_until_complete(send(rest))
     owned.owner.order_failed(owned.market, order, OKXExpiredOrderRejection('order-1'))
     with owned.manager.get_new_session() as session:
-        assert not session.get(Order, 'order-1').creation_pending
-        assert 'order-1' not in session.query(MarketState).one().saved_state
-    assert not (owned.owner.store.read()['recovery_state'] or {}).get('halt')
-    owned.owner._check_intents(owned.recorder)
+        assert session.get(Order, 'order-1').creation_pending is not expiry_proved
+        assert ('order-1' in session.query(MarketState).one().saved_state) is not expiry_proved
+    assert bool(owned.owner.store.read()['recovery_state'].get('halt')) is not expiry_proved
+    if expiry_proved:
+        owned.owner._check_intents(owned.recorder)
 
 
 def test_mismatched_expired_response_remains_unresolved_and_halted(owned):
@@ -1566,7 +1606,7 @@ def test_shutdown_skips_only_exact_object_with_durable_exchange_expiry_proof(own
 
     core = reconciliation_core(owned)
     order = intent(owned)
-    rest, _ = assistant()
+    rest = expired_order_assistant()
     owned.loop.run_until_complete(send(rest))
     owned.owner.order_failed(owned.market, order, OKXExpiredOrderRejection('order-1'))
     order.current_state = OrderState.FAILED
@@ -1588,12 +1628,13 @@ def test_shutdown_skips_only_exact_object_with_durable_exchange_expiry_proof(own
 
 def test_expired_rejection_with_failed_durable_write_stays_unresolved(owned):
     from hummingbot.connector.okx_order_status import OKXExpiredOrderRejection
+    from hummingbot.core.order_submission_guard import resolve_order_failure
 
     order = intent(owned)
-    rest, _ = assistant()
+    rest = expired_order_assistant()
     owned.loop.run_until_complete(send(rest))
-    with patch.object(owned.recorder, 'reject_unsent_order', side_effect=RuntimeError('db unavailable')):
-        owned.owner.order_failed(owned.market, order, OKXExpiredOrderRejection('order-1'))
+    with patch.object(owned.recorder, 'reject_exchange_order', AsyncMock(side_effect=RuntimeError('db unavailable'))):
+        assert owned.loop.run_until_complete(resolve_order_failure(owned.market, order, OKXExpiredOrderRejection('order-1')))
     with owned.manager.get_new_session() as session:
         assert session.get(Order, 'order-1').creation_pending
     assert 'order-1' in owned.owner.sent_intents
