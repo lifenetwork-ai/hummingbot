@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from sqlalchemy import event, select, text
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.model.executors import Executors
@@ -259,6 +260,47 @@ def test_repeated_not_found_does_not_retire_an_uncertain_native_order(managed_na
     assert exchange.in_flight_orders['auto-order'].current_state == OrderState.PENDING_CREATE
     assert context.owner.automatic_recovery.active and not context.owner.allow_new_orders
     assert transport.call.await_count == 1
+
+
+def test_recovery_retries_an_initial_pool_timeout_without_exiting_the_observer(managed_native):
+    context, exchange, recorder, transport = managed_native
+    owner = context.owner
+    recovery = owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    venue = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                 px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+    read_cohort = recovery._read_cohort
+
+    def read():
+        if cohort.call_count == 1:
+            raise PoolTimeout('Recovery checkout unavailable')
+        return read_cohort()
+
+    async def exercise():
+        started = time.monotonic()
+        recovery.poll(core)
+        await asyncio.wait_for(asyncio.wait({recovery.task}), 3)
+        assert recovery.next_poll > started
+        recovery.next_poll = float('inf')
+        recovery.poll(core)  # The service must be able to collect the completed task.
+        assert recovery.task is None
+        assert recovery.active and not owner.allow_new_orders and not owner.lost
+        assert recovery.status['reason_code'] == 'recovery_storage_busy'
+        status.assert_not_awaited()
+        recovery.next_poll = 0
+        recovery.poll(core)
+        await asyncio.wait_for(asyncio.wait({recovery.task}), 3)
+        recovery.poll(core)
+        assert recovery.task is None and not recovery.active and owner.allow_new_orders
+
+    with (
+        patch.object(recovery, '_read_cohort', side_effect=read) as cohort,
+        patch.object(exchange, '_request_order_update', AsyncMock(return_value={'code': '0', 'data': [venue]})) as status,
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+    ):
+        context.loop.run_until_complete(exercise())
+    assert transport.call.await_count == 1
+    assert not context.store.read()['recovery_state'].get('halt')
 
 
 @pytest.fixture
@@ -945,8 +987,20 @@ def test_complete_private_zero_cancel_keeps_the_fast_path_without_extra_rest(man
     raw = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy',
                ordType='post_only', px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='canceled')
     terminal = OrderUpdate('BTC-USDT', 1700000001, OrderState.CANCELED, 'auto-order', 'venue-auto', {'venue_order': raw})
-    with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=AssertionError('Unexpected REST read'))):
-        context.loop.run_until_complete(exchange._order_tracker.process_order_update(terminal))
+    loop_thread = threading.get_ident()
+    owner_reads = []
+
+    def capture(connection, cursor, statement, parameters, execution_context, executemany):
+        if 'AS backend_pid' in statement or 'AS owner_present' in statement:
+            owner_reads.append(threading.get_ident())
+
+    event.listen(context.engine, 'before_cursor_execute', capture)
+    try:
+        with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=AssertionError('Unexpected REST read'))):
+            context.loop.run_until_complete(exchange._order_tracker.process_order_update(terminal))
+    finally:
+        event.remove(context.engine, 'before_cursor_execute', capture)
+    assert len(owner_reads) == 1 and owner_reads[0] != loop_thread
     assert 'auto-order' not in exchange.in_flight_orders
     assert not context.store.read()['recovery_state'].get('halt')
 
@@ -984,13 +1038,15 @@ def test_terminal_proofs_bound_concurrent_venue_reads(managed_native):
     from hummingbot.core import automatic_recovery as module
     from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
     context, exchange, recorder, transport = managed_native
-    release = asyncio.Event()
+    started, release = asyncio.Event(), asyncio.Event()
     active, peak = 0, 0
 
     async def proof(connector, order):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
+        if active == 3:
+            started.set()
         try:
             await release.wait()
             return OrderUpdate(order.trading_pair, 1700000001, OrderState.CANCELED, order.client_order_id), []
@@ -1004,9 +1060,8 @@ def test_terminal_proofs_bound_concurrent_venue_reads(managed_native):
             order.client_order_id = 'bounded-' + str(index)
             update = OrderUpdate(order.trading_pair, 1700000001, OrderState.CANCELED, order.client_order_id)
             tasks.append(asyncio.create_task(context.owner.automatic_recovery.terminal_update(exchange, order, update)))
-        for _ in range(10):
-            await asyncio.sleep(0)
         try:
+            await asyncio.wait_for(started.wait(), 3)
             assert peak == 3, 'Terminal proofs exceeded their bounded concurrency'
         finally:
             release.set()

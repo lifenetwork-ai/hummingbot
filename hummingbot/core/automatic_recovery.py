@@ -13,10 +13,11 @@ from decimal import Decimal
 from functools import partial
 
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, order_rejection_reason, order_status_data
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
+from hummingbot.core.engine_diagnostics import trace_runtime
 from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import SubmissionAttempt, credential_fingerprint, digest, environment_identity
@@ -571,8 +572,9 @@ class AutomaticOrderRecovery:
             await self._record_verified(core, attempt, status, trades)
         return status, trades
 
-    def _terminal_fence(self, recorder):
-        self.owner.check_owner()
+    @trace_runtime('owner.read')
+    async def _terminal_fence(self, recorder):
+        await self.owner._read_owner_async(identity_only=True)
         self._require_terminal_recorder(recorder)
 
     def _require_terminal_recorder(self, recorder):
@@ -622,7 +624,8 @@ class AutomaticOrderRecovery:
         self.owner.terminal_tasks.add(task)
         try:
             async with self.terminal_slots:
-                self._terminal_fence(recorder)
+                self.owner.require_owner_connection()
+                self._require_terminal_recorder(recorder)
                 raw = deepcopy((update.misc_updates or {}).get('venue_order'))
                 if isinstance(raw, dict):
                     try:
@@ -633,22 +636,21 @@ class AutomaticOrderRecovery:
                         durable, snapshot = await self._read_durable_fills(
                             order.client_order_id, list(order.order_fills.values()), missing_ok=True)
                         if durable:
-                            self._terminal_fence(recorder)
+                            await self._terminal_fence(recorder)
                             proof_covers_local(order, update, snapshot)
                             state, filled = decode_order_evidence(connector, order, raw)
                             if state != update.new_state or filled != order.executed_amount_base:
                                 raise IOError('Native terminal evidence changed during durable read')
                             order._managed_terminal_proved = True
                             return update
-                self.owner.check_owner()
+                await self._terminal_fence(recorder)
                 proof, trades = await asyncio.wait_for(read_order_proof(connector, order), timeout=10)
-                self.owner.check_owner()
                 async with self.owner.order_write_scope():
-                    self._terminal_fence(recorder)
+                    await self._terminal_fence(recorder)
                     proof_covers_local(order, proof, trades)
                     await persist_proved_trades(recorder, connector, order, trades)
                 _, snapshot = await self._read_durable_fills(order.client_order_id, trades)
-                self._terminal_fence(recorder)
+                await self._terminal_fence(recorder)
                 proof_covers_local(order, proof, snapshot)
                 order._managed_terminal_proved = True
                 return proof
@@ -921,25 +923,33 @@ class AutomaticOrderRecovery:
             if cancelled is not None:
                 raise cancelled
 
+    def _schedule_retry(self, reason, *, phase='reconciling'):
+        self.failures = min(self.failures + 1, 10)
+        delay = min(15, 2 ** min(self.failures - 1, 4)) * random.uniform(.8, 1.2)
+        self.next_poll = time.monotonic() + delay
+        now = time.time()
+        self.status.update(phase=phase, reason_code=reason, next_retry_at=now + delay,
+                           operator_required=now - self.status.get('started_at', now) >= 300)
+
     async def step(self, core, *, force=False):
         if not self.active or not force and time.monotonic() < self.next_poll:
             return
         row = await self.owner.observe_state()
         core.trade_fill_db.assert_persistence_healthy()
-        pending, bindings = await self._read_recovery_storage(self._read_cohort)
-        if not self.isolated and self._isolate(pending, authority=self._cohort_authority(row, bindings)):
-            row = await self.owner.observe_state()
-            recovery = row['recovery_state'] or {}
-            self.owner.allow_new_orders = bool(not recovery.get('halt') and not recovery.get('pending_mutations')
-                                               and not self.owner.shutdown_requested and not self.owner.stopping()
-                                               and row['desired_state'] == 'running'
-                                               and row['control_version'] == self.owner.version)
-        if len(pending) > MAX_ATTEMPTS:
-            async with self.owner.order_write_scope():
-                await self.owner._require_recovery_async('automatic_recovery_scope_limit')
-            self.status.update(phase='manual_required', operator_required=True, reason_code='automatic_recovery_scope_limit')
-            return
         try:
+            pending, bindings = await self._read_recovery_storage(self._read_cohort)
+            if not self.isolated and self._isolate(pending, authority=self._cohort_authority(row, bindings)):
+                row = await self.owner.observe_state()
+                recovery = row['recovery_state'] or {}
+                self.owner.allow_new_orders = bool(not recovery.get('halt') and not recovery.get('pending_mutations')
+                                                   and not self.owner.shutdown_requested and not self.owner.stopping()
+                                                   and row['desired_state'] == 'running'
+                                                   and row['control_version'] == self.owner.version)
+            if len(pending) > MAX_ATTEMPTS:
+                async with self.owner.order_write_scope():
+                    await self.owner._require_recovery_async('automatic_recovery_scope_limit')
+                self.status.update(phase='manual_required', operator_required=True, reason_code='automatic_recovery_scope_limit')
+                return
             # One bounded worker per bot; no task per lifetime order and no POST.
             binding_identity = sorted(bindings, key=digest)
             for attempt in pending:
@@ -1034,6 +1044,12 @@ class AutomaticOrderRecovery:
             self.failures = 0
         except asyncio.CancelledError:
             raise
+        except PoolTimeout:
+            self.owner.allow_new_orders = False
+            self.owner.require_owner_connection()
+            core.trade_fill_db.assert_persistence_healthy()
+            # A missed checkout has no database effects. Retry without entering the same busy pool to publish status.
+            self._schedule_retry('recovery_storage_busy')
         except Exception as error:
             await self.owner.observe_halt()  # Never hide loss of the physical fence.
             core.trade_fill_db.assert_persistence_healthy()
@@ -1043,18 +1059,17 @@ class AutomaticOrderRecovery:
                 self.status.update(phase='manual_required', reason_code=str(error), operator_required=True)
                 await self._publish_recovery_state()
                 return
-            self.failures = min(self.failures + 1, 10)
-            delay = min(15, 2 ** min(self.failures - 1, 4)) * random.uniform(.8, 1.2)
-            self.next_poll = time.monotonic() + delay
             reason = 'order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError) else 'order_proof_pending'
             phase = 'reconciling'
             if isinstance(error, MarketReadinessBlocked):
                 phase, reason = 'waiting_for_readiness', 'market_readiness_pending'
             elif isinstance(error, SessionSubmissionBlocked):
                 phase, reason = 'settled_stopped', 'session_authority_changed'
-            self.status.update(phase=phase, reason_code=reason, next_retry_at=time.time() + delay,
-                               operator_required=time.time() - self.status.get('started_at', time.time()) >= 300)
-            await self._publish_recovery_state()
+            self._schedule_retry(reason, phase=phase)
+            try:
+                await self._publish_recovery_state()
+            except PoolTimeout:
+                self.owner.require_owner_connection()
 
     def poll(self, core):
         if self.task is not None and self.task.done():
