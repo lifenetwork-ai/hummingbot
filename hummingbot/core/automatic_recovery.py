@@ -792,31 +792,52 @@ class AutomaticOrderRecovery:
                 await self.note_bootstrap_wait(error, max(0, deadline - time.monotonic()), order_id=identity)
                 await asyncio.sleep(max(0, deadline - time.monotonic()))
 
+    def _read_unapplied_fill_attempts(self):
+        from hummingbot.model.runtime_journal import RuntimeJournal
+
+        oldest = func.min(RuntimeJournal.id).label('oldest')
+        pending = (select(RuntimeJournal.order_id, oldest)
+                   .where(RuntimeJournal.kind == 'fill', RuntimeJournal.applied.is_(False))
+                   .group_by(RuntimeJournal.order_id).order_by(oldest).limit(MAX_ATTEMPTS + 1).subquery())
+        statement = (select(pending.c.order_id.label('journal_order_id'), SubmissionAttempt)
+                     .outerjoin(SubmissionAttempt, SubmissionAttempt.order_id == pending.c.order_id)
+                     .order_by(pending.c.oldest))
+        with self.owner.engine.connect() as connection:
+            rows = connection.execute(statement).mappings().all()
+        if len(rows) > MAX_ATTEMPTS:
+            raise SubmissionBlocked('automatic_recovery_scope_limit')
+        return {row['journal_order_id']: dict(row) if row['order_id'] is not None else None for row in rows}
+
     async def project(self, core):
         """Apply only terminal, fully proved orders missing their native hold transfer."""
-        from hummingbot.model.runtime_journal import RuntimeJournal
+        from hummingbot.model.runtime_journal import held_order_snapshot
         from hummingbot.strategy_v2.executors.order_executor.data_types import OrderExecutorConfig
         from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
         from hummingbot.strategy_v2.models.base import RunnableStatus
         from hummingbot.strategy_v2.models.executors import CloseType
         from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
         proved = {}
-        for identity, (attempt, order) in self.bootstrap_orders.items():
+        verify = dict(self.bootstrap_orders)
+
+        async def prove(identity):
+            attempt, order = verify[identity]
             connector = self.owner.connectors[attempt['context']['executor']['connector_name']]
             status, trades = await self._merge(core, connector, attempt, order)
             if status.new_state not in (OrderState.FILLED, OrderState.CANCELED):
-                raise IOError('Recovery is waiting for native startup cancellation to become terminal')
+                if identity in self.bootstrap_orders:
+                    raise IOError('Recovery is waiting for native startup cancellation to become terminal')
+                raise SubmissionBlocked('recovery_terminal_proof_required')
             proved[identity] = status, trades
-        with core.trade_fill_db.get_new_session() as session:
-            ids = list(session.execute(select(RuntimeJournal.order_id).where(RuntimeJournal.kind == 'fill',
-                                                                             RuntimeJournal.applied.is_(False)).group_by(RuntimeJournal.order_id).order_by(func.min(RuntimeJournal.id)).limit(MAX_ATTEMPTS + 1)).scalars())
-        if len(ids) > MAX_ATTEMPTS:
-            raise SubmissionBlocked('automatic_recovery_scope_limit')
-        groups = {}
-        for identity in ids:
+
+        await self._run_recovery_workers(verify, prove)
+        # Verification above can commit fills. Take the journal cohort only
+        # afterward so those fills can be transferred in this same startup.
+        attempts = await self._read_recovery_storage(self._read_unapplied_fill_attempts)
+        verify.clear()
+        ready_to_project = {}
+        for identity, attempt in attempts.items():
             if self.isolated and identity in self.quarantined:
                 continue  # The original journal work remains unapplied until exact terminal proof.
-            attempt = self._attempt(identity)
             if not attempt or not eligible(attempt['context']):
                 raise SubmissionBlocked('recovery_fill_context_missing')
             raw = attempt['context']['executor']
@@ -834,15 +855,24 @@ class AutomaticOrderRecovery:
                        and getattr(current, 'mm_session_id', None) == config.mm_session_id
                        and (getattr(current, 'connector_name', None), getattr(current, 'trading_pair', None))
                        == (config.connector_name, config.trading_pair))
-            if (not covered
-                    or core.markets_recorder.applied_position_executors([config.id])):
+            if not covered:
                 raise SubmissionBlocked('recovery_position_application_conflict')
             connector = self.owner.connectors[config.connector_name]
             order = self._restore_order(connector, attempt)
-            status, trades = proved.get(identity) or await self._merge(core, connector, attempt, order)
-            if status.new_state not in (OrderState.FILLED, OrderState.CANCELED):
-                raise SubmissionBlocked('recovery_terminal_proof_required')
-            from hummingbot.model.runtime_journal import held_order_snapshot
+            ready_to_project[identity] = config, order
+            if identity not in proved:
+                verify[identity] = attempt, order
+
+        executor_ids = list(dict.fromkeys(config.id for config, _ in ready_to_project.values()))
+        if executor_ids and await self._read_recovery_storage(partial(core.markets_recorder.applied_position_executors, executor_ids)):
+            raise SubmissionBlocked('recovery_position_application_conflict')
+        await self._run_recovery_workers(verify, prove)
+
+        # Workers may finish out of order. Build holds in journal order only
+        # after every proof has settled, and recheck fills that arrived meanwhile.
+        groups = {}
+        for identity, (config, order) in ready_to_project.items():
+            proof_covers_local(order, *proved[identity])
             saved = held_order_snapshot(order)
             group = groups.setdefault(config.id, {'config': config, 'orders': []})
             group['orders'].append(saved)

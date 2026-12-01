@@ -549,6 +549,74 @@ def test_crash_after_send_recovers_from_new_journal_without_lifetime_replay(mana
         install_guard(context.owner)
 
 
+@pytest.mark.parametrize('source', ['bootstrap', 'journal'])
+def test_project_verifies_fresh_terminal_orders_with_bounded_workers(owned, monkeypatch, source):
+    from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS
+    from hummingbot.core.data_type.common import OrderType
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+    from hummingbot.model.runtime_journal import RuntimeJournal, SubmissionAttempt
+
+    recovery = owned.owner.automatic_recovery
+    count = MAX_RECOVERY_WORKERS + 2
+    orders, attempts = {}, []
+    for index in range(count):
+        identity = str(index)
+        order = InFlightOrder(identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
+                              Decimal('.1'), 1700000000, price=Decimal('100'), initial_state=OrderState.CANCELED)
+        config = executor_info(identity).config.model_copy(update={'mm_session_id': 'mm-auto', 'mm_generation': 0})
+        context = dict(executor=config.model_dump(mode='json'), session=['mm-auto', 0],
+                       order=order.to_json(), credential_fingerprint='offline')
+        attempts.append(dict(order_id=identity, state='terminal', context=context))
+        orders[identity] = order
+    if source == 'bootstrap':
+        recovery.bootstrap_orders.update((attempt['order_id'], (attempt, orders[attempt['order_id']])) for attempt in attempts)
+    else:
+        with owned.engine.begin() as db:
+            db.execute(SubmissionAttempt.__table__.insert(), attempts)
+            db.execute(RuntimeJournal.__table__.insert(), [
+                dict(event_key='fill:' + identity, kind='fill', order_id=identity, applied=False, payload={})
+                for identity in orders])
+    owned.market._order_tracker.fetch_order.side_effect = orders.get
+    strategy = orchestrator()
+    strategy.update_positions_from_done_executors = AsyncMock()
+    strategy._update_cached_performance = MagicMock()
+    core = SimpleNamespace(markets_recorder=owned.recorder, strategy=SimpleNamespace(executor_orchestrator=strategy))
+    started = []
+    concurrent = peak_concurrent = 0
+
+    async def exercise():
+        ready = asyncio.Event()
+
+        async def merge(core, connector, attempt, order):
+            nonlocal concurrent, peak_concurrent
+            started.append(order.client_order_id)
+            concurrent += 1
+            peak_concurrent = max(peak_concurrent, concurrent)
+            try:
+                if len(started) == MAX_RECOVERY_WORKERS:
+                    ready.set()
+                await ready.wait()
+                strategy.update_positions_from_done_executors.assert_not_awaited()
+                return SimpleNamespace(new_state=OrderState.CANCELED), []
+            finally:
+                concurrent -= 1
+
+        monkeypatch.setattr(recovery, '_merge', merge)
+        await asyncio.wait_for(recovery.project(core), timeout=2)
+
+    with patch.object(recovery, '_attempt', side_effect=AssertionError('unexpected per-order PostgreSQL lookup')), \
+            patch.object(owned.recorder, 'applied_position_executors', wraps=owned.recorder.applied_position_executors) as applied:
+        owned.loop.run_until_complete(exercise())
+    assert set(started) == set(orders) and len(started) == count
+    assert peak_concurrent == MAX_RECOVERY_WORKERS
+    if source == 'journal':
+        applied.assert_called_once_with(list(orders))
+        assert [call.args[0]['maker'][0].id for call in strategy.update_positions_from_done_executors.await_args_list] == list(orders)
+    else:
+        applied.assert_not_called()
+        strategy.update_positions_from_done_executors.assert_not_awaited()
+
+
 def test_incomplete_native_hold_cannot_consume_a_larger_durable_fill(managed_native):
     from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, TradeUpdate
     from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount

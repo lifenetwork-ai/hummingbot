@@ -1,6 +1,7 @@
 """Stop and native fill processing while a recorder transaction holds ownership."""
 import asyncio
 import threading
+from contextlib import ExitStack
 from test.integration.postgres.test_order_recorder_liveness import tracked_fill as tracked_fill_fixture
 from test.integration.postgres.test_ownership import assistant, owned as owned_fixture, reconciliation_core, send
 from types import SimpleNamespace
@@ -114,6 +115,72 @@ def test_stop_stays_responsive_while_recorder_holds_owner_row(owned, tracked_fil
     assert not recovery.get('shutdown_incomplete')
     with owned.manager.get_new_session() as session:
         assert session.query(TradeFill).count() == 1
+
+
+@pytest.mark.parametrize('introduce_halt', [False, True])
+def test_stop_during_final_profile_shutdown_checkpoint_keeps_current_owner(owned, introduce_halt):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    core.shutdown = AsyncMock(return_value=True)
+    stop_version = None
+
+    def stop_before_final_lock(connection, cursor, statement, parameters, context, executemany):
+        nonlocal stop_version
+        if (context.execution_options.get('ownership_row_writer') == 'owner_recovery'
+                and core.shutdown.await_count and stop_version is None):
+            stop_version = owned.store.control(expected_version=1, desired_state='stopped')
+            if introduce_halt:
+                with owned.engine.begin() as db:
+                    db.execute(text("UPDATE bot_state SET recovery_state=recovery_state || "
+                                    "'{\"halt_kind\":\"manual\",\"reason\":\"operator review required\"}'::jsonb"))
+
+    event.listen(owned.engine, 'before_cursor_execute', stop_before_final_lock)
+    try:
+        assert owned.loop.run_until_complete(owner.shutdown_core(core, keep_market_data=True))
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', stop_before_final_lock)
+    core.shutdown.assert_awaited_once()
+    row = owned.store.read()
+    assert row['owner_uuid'] == owner.owner_uuid and row['owner_generation'] == owner.generation
+    assert row['desired_state'] == 'stopped' and row['control_version'] == stop_version == 2
+    recovery = row['recovery_state']
+    assert not recovery['runtime_active'] and not recovery.get('shutdown_incomplete')
+    assert bool(recovery.get('halt')) is introduce_halt
+    assert recovery.get('reason') == ('operator review required' if introduce_halt else None)
+    assert not owner.allow_new_orders
+
+
+def test_final_shutdown_checkpoint_waits_for_pool_off_loop(owned):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+
+    async def exercise():
+        pool_full = asyncio.Event()
+        with ExitStack() as connections:
+            async def shutdown(**kwargs):
+                pool = owned.engine.pool
+                for _ in range(pool.size() - pool.checkedout()):
+                    connections.enter_context(owned.engine.connect())
+                pool_full.set()
+                return True
+
+            core.shutdown = shutdown
+            stopping = asyncio.create_task(owner.shutdown_core(core, timeout=4))
+            try:
+                await asyncio.wait_for(pool_full.wait(), 2)
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                await asyncio.sleep(.05)
+                assert loop.time() - started < 1
+                assert not stopping.done() and not owner.allow_new_orders
+            finally:
+                connections.close()
+                completed = await stopping
+        assert completed
+
+    owned.loop.run_until_complete(exercise())
+    recovery = owned.store.read()['recovery_state']
+    assert not recovery.get('halt') and not recovery['runtime_active']
 
 
 def test_shutdown_does_not_retry_a_lock_error_reported_at_commit(owned):

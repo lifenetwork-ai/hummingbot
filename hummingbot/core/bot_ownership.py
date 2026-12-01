@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from psycopg2 import Error as PostgreSQLError
 from sqlalchemy import Text, case, column, func, select, text, update, values
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -647,7 +647,14 @@ class BotOwnership:
         locked = (select(BotState.recovery_state, BotState.control_version, BotState.desired_state, BotState.config_file_path)
                   .where(*identity).with_for_update(nowait=nowait).cte('locked_recovery').prefix_with('MATERIALIZED', dialect='postgresql'))
         proof = select(locked, case((advisory_lock, True), else_=False).label('owns_lock'))
-        with self.engine.begin() as connection:
+        try:
+            with without_pool_wait(self.engine) if nowait else nullcontext():
+                connection = self.engine.connect()
+        except PoolTimeout:
+            if not nowait:
+                raise
+            return None  # No statement reached PostgreSQL.
+        with connection, connection.begin():
             try:
                 row = connection.execute(proof.execution_options(ownership_row_writer='owner_recovery')).mappings().first()
             except OperationalError as error:
@@ -664,12 +671,12 @@ class BotOwnership:
                 raise OwnershipLost('Ownership changed during the recovery write.', reason_code='ownership_identity_mismatch')
             return result
 
-    async def _drain_recovery_write(self, change):
+    async def _drain_recovery_write(self, change, *, nowait=False):
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         physical = self.require_owner_connection()
         try:
-            result = await MarketsRecorder._drain_order_write(partial(self._write_recovery_transaction, change))
+            result = await MarketsRecorder._drain_order_write(partial(self._write_recovery_transaction, change, nowait=nowait))
         except OwnershipLost as error:
             raise self._lose_ownership(str(error), error.reason_code) from None
         if self.require_owner_connection() is not physical:
@@ -2459,23 +2466,23 @@ class BotOwnership:
             _, pending = await asyncio.wait(requests, timeout=max(0, deadline - asyncio.get_running_loop().time()))
             if pending:
                 return False
-        with self.engine.connect() as connection:
-            unresolved = connection.execute(select(Order.id).where(
-                Order.creation_pending.is_(True), Order.id.not_in(deferred)).limit(1)).first()
-        finishing_row = await self._read_owner_async()
-        recovery = finishing_row["recovery_state"] or {}
-        if unresolved or recovery.get("pending_mutations"):
-            return False
+        unresolved = select(Order.id).where(Order.creation_pending.is_(True), Order.id.not_in(deferred)).exists()
+        recovery_status = dict(self.automatic_recovery.status)
+        previous_scope = self.automatic_recovery.resume_scope
+        recovery_active = self.automatic_recovery.active
 
-        finished = False
-
-        def finish(state):
-            nonlocal finished
-            if state.get("pending_mutations"):
-                return  # A pending account mutation may have appeared during a lock wait.
+        def finish(connection, row, state, *, may_continue):
+            # Stop can advance the control version during cleanup. The owner
+            # lock still fences this runtime; inspect the new intent in the
+            # same transaction that closes its shutdown checkpoint.
+            if (state.get('shutdown_incomplete') is not True or state.get('pending_mutations')
+                    or connection.scalar(select(unresolved))):
+                return False, False
             state.pop("shutdown_incomplete", None)
             state["runtime_active"] = False
-            if not was_halted and not state.get("reason"):
+            resumed = None
+            clear_halt = not was_halted and not state.get('reason') and state.get('halt_kind') != 'manual'
+            if clear_halt:
                 state.pop("halt", None)
                 state.pop('halt_diagnostic', None)
                 if state.get('halt_kind') == 'shutdown_pending':
@@ -2483,27 +2490,38 @@ class BotOwnership:
                 if deferred:
                     # A profile rollover can replace the strategy without a new
                     # DB owner. Carry its proved recovery scope into startup too.
-                    session = finishing_row.get('mm_session') or {}
+                    session = connection.scalar(select(BotState.mm_session).where(BotState.bot_id == self.store.bot_id)) or {}
                     generation = session.get('generation')
-                    previous_scope = self.automatic_recovery.resume_scope
-                    continuing = (finishing_row['desired_state'] == 'running'
+                    continuing = (may_continue and row['desired_state'] == 'running'
                                   and session.get('status') == 'preparing' and previous_scope is not None
                                   and session.get('id') == previous_scope[0]
                                   and type(generation) is int and type(previous_scope[1]) is int
-                                  and generation > previous_scope[1]
-                                  and not self.shutdown_requested and not self.stopping())
-                    self.automatic_recovery.status.update(
-                        phase='bootstrapping_recovery' if continuing else 'settled_stopped',
-                        reason_code='uncertain_effects_retained')
-                    state['automatic_recovery'] = dict(self.automatic_recovery.status)
-                elif self.automatic_recovery.active or state.get('automatic_recovery'):
-                    self.automatic_recovery.status.update(phase='idle', reason_code=None, operator_required=False)
-                    state['automatic_recovery'] = dict(self.automatic_recovery.status)
-            finished = True
+                                  and generation > previous_scope[1])
+                    resumed = dict(recovery_status, phase='bootstrapping_recovery' if continuing else 'settled_stopped',
+                                   reason_code='uncertain_effects_retained')
+                elif recovery_active or state.get('automatic_recovery'):
+                    resumed = dict(recovery_status, phase='idle', reason_code=None, operator_required=False)
+                if resumed is not None:
+                    state['automatic_recovery'] = resumed
+            reuse = clear_halt and row['desired_state'] == 'running'
+            return True, (resumed, reuse)
 
-        persisted = await self._write_shutdown_recovery(finish, deadline, finishing_row['control_version'])
-        if persisted and finished and keep_market_data and recoverable_shutdown and not deferred and not recovery.get('reason'):
-            # Capture this one time, after order/position/ownership proof and a
-            # durable shutdown. The same runtime keeps observing fills until startup.
-            self._handoff_spot_outflow = self.spot_outflow
-        return persisted and finished
+        loop = asyncio.get_running_loop()
+        while loop.time() < deadline:
+            change = partial(finish, may_continue=not self.shutdown_requested and not self.stopping())
+            result, cancelled = await self._drain_recovery_write(change, nowait=True)
+            if result:
+                resumed, reuse = result
+                if resumed is not None:
+                    self.automatic_recovery.status.update(resumed)
+                if reuse and keep_market_data and recoverable_shutdown and not deferred:
+                    self._handoff_spot_outflow = self.spot_outflow
+            if cancelled is not None:
+                raise cancelled
+            if result is not None:
+                return result is not False
+            await asyncio.sleep(max(0, min(.05, deadline - loop.time())))
+        logging.getLogger(__name__).warning(
+            'Shutdown could not finalize its recovery checkpoint before the deadline.',
+            extra={'event': 'runtime_shutdown_checkpoint_timeout', 'reason_code': 'runtime_shutdown_checkpoint_timeout'})
+        return False
