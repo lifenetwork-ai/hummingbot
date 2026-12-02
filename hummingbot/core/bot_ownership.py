@@ -793,33 +793,42 @@ class BotOwnership:
     async def _write_shutdown_recovery(self, change, deadline, *, stage):
         loop = asyncio.get_running_loop()
         committed = None
-        async with self._halt_write_lock:
-            while loop.time() < deadline:
-                snapshot = self._pending_halt
+        lock = self._halt_write_lock
+        try:
+            # Bound the wait for the lock. An already-dispatched DB write still drains.
+            await asyncio.wait_for(lock.acquire(), timeout=max(0, deadline - loop.time()))
+        except asyncio.TimeoutError:
+            pass
+        else:
+            try:
+                while loop.time() < deadline:
+                    snapshot = self._pending_halt
 
-                def checkpoint(connection, row, state, *, may_continue):
-                    if loop.time() >= deadline:
-                        return False, None
-                    self._record_pending_halts(state, *snapshot)
-                    if committed is not None:
-                        return True, committed
-                    changed, result = change(connection, row, state, may_continue=may_continue)
-                    return changed or bool(snapshot[0]), result
+                    def checkpoint(connection, row, state, *, may_continue):
+                        if loop.time() >= deadline:
+                            return False, None
+                        self._record_pending_halts(state, *snapshot)
+                        if committed is not None:
+                            return True, committed
+                        changed, result = change(connection, row, state, may_continue=may_continue)
+                        return changed or bool(snapshot[0]), result
 
-                write = partial(checkpoint, may_continue=not self.shutdown_requested and not self.stopping())
-                result, cancelled = await self._drain_recovery_write(write, nowait=True,
-                                                                     commit_if=lambda: self._pending_halt is snapshot)
-                if result is not None:
-                    self._acknowledge_pending_halts(snapshot)
-                    if not self.has_pending_halt or cancelled is not None:
-                        return result, committed is not None, cancelled
-                    # The queue changed during COMMIT. Persist the new HALT
-                    # before proceeding, without replaying the transition.
-                    committed = result
-                    continue
-                if cancelled is not None:
-                    return None, committed is not None, cancelled
-                await asyncio.sleep(max(0, min(.05, deadline - loop.time())))
+                    write = partial(checkpoint, may_continue=not self.shutdown_requested and not self.stopping())
+                    result, cancelled = await self._drain_recovery_write(write, nowait=True,
+                                                                         commit_if=lambda: self._pending_halt is snapshot)
+                    if result is not None:
+                        self._acknowledge_pending_halts(snapshot)
+                        if not self.has_pending_halt or cancelled is not None:
+                            return result, committed is not None, cancelled
+                        # The queue changed during COMMIT. Persist the new HALT
+                        # before proceeding, without replaying the transition.
+                        committed = result
+                        continue
+                    if cancelled is not None:
+                        return None, committed is not None, cancelled
+                    await asyncio.sleep(max(0, min(.05, deadline - loop.time())))
+            finally:
+                lock.release()
         logging.getLogger(__name__).warning(
             'Shutdown could not persist its %s recovery checkpoint before the deadline.', stage,
             extra={'event': 'runtime_shutdown_checkpoint_timeout', 'reason_code': 'runtime_shutdown_checkpoint_timeout',

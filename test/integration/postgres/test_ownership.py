@@ -338,6 +338,86 @@ def test_shutdown_checkpoint_includes_halt_queued_during_write(owned, monkeypatc
         successor.release()
 
 
+@pytest.mark.parametrize('stage', ['initial', 'final'])
+def test_shutdown_deadline_bounds_wait_for_halt_writer(owned, monkeypatch, caplog, stage):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    entered_core = asyncio.Event()
+    finish_core = asyncio.Event()
+    entered_checkpoint = asyncio.Event()
+    writer_contended = asyncio.Event()
+    original_write = owner._drain_recovery_write
+    original_checkpoint = owner._write_shutdown_recovery
+    clock = owned.loop.time
+    advance = deadline = 0.0
+    monkeypatch.setattr(owned.loop, 'time', lambda: clock() + advance)
+
+    async def write(change, **kwargs):
+        result = await original_write(change, **kwargs)
+        if result == (None, None):
+            writer_contended.set()
+        return result
+
+    async def checkpoint(change, stop_deadline, *, stage):
+        nonlocal deadline
+        if stage == target_stage:
+            deadline = stop_deadline
+            entered_checkpoint.set()
+        return await original_checkpoint(change, stop_deadline, stage=stage)
+
+    async def shutdown(**kwargs):
+        entered_core.set()
+        await finish_core.wait()
+        await core.after_order_cancellation()
+        return True
+
+    target_stage = stage
+    monkeypatch.setattr(owner, '_drain_recovery_write', write)
+    monkeypatch.setattr(owner, '_write_shutdown_recovery', checkpoint)
+    core.shutdown = AsyncMock(side_effect=shutdown)
+
+    async def exercise():
+        nonlocal advance
+        stop = writer = None
+        try:
+            if stage == 'final':
+                stop = asyncio.create_task(owner.shutdown_core(core))
+                await asyncio.wait_for(entered_core.wait(), 3)
+                advance = 6.0  # The core has spent most of its eight-second budget.
+            with owned.engine.begin() as blocker:
+                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                writer = asyncio.create_task(owner._require_recovery_async('volatility_binding_mismatch'))
+                await asyncio.wait_for(writer_contended.wait(), 3)
+                if stage == 'initial':
+                    stop = asyncio.create_task(owner.shutdown_core(core, timeout=2.0))
+                finish_core.set()
+                await asyncio.wait_for(entered_checkpoint.wait(), 3)
+                assert owner._halt_write_lock.locked() and not writer.done()
+                advance += max(0, deadline - owned.loop.time()) + 0.1
+                done, _ = await asyncio.wait({stop}, timeout=1)
+                assert stop in done and stop.result() is False
+                assert owner._halt_write_lock.locked() and not writer.done()
+                assert owner.has_pending_halt and not owner.allow_new_orders
+            await asyncio.wait_for(writer, 3)
+        finally:
+            finish_core.set()
+            active = [task for task in (stop, writer) if task is not None]
+            for task in active:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*active, return_exceptions=True)
+
+    owned.loop.run_until_complete(exercise())
+    assert not owner.has_pending_halt and not owner._halt_write_lock.locked()
+    assert core.shutdown.await_count == int(stage == 'final')
+    recovery = owned.store.read()['recovery_state']
+    assert recovery['halt_kind'] == 'manual' and recovery['reason'] == 'volatility_binding_mismatch'
+    assert recovery['runtime_active'] and bool(recovery.get('shutdown_incomplete')) is (stage == 'final')
+    assert not BotOwnership(owned.engine, owned.store.bot_id).try_acquire()
+    assert any(getattr(row, 'event', None) == 'runtime_shutdown_checkpoint_timeout'
+               and row.checkpoint_stage == stage for row in caplog.records)
+
+
 class Throttler:
     def __init__(self, enter=None, release=None):
         self.enter = enter
