@@ -108,6 +108,7 @@ class ServiceHost:
         self._outflow_retry_at = 0
         self.applied_mm_identity = None
         self.profile_switch = None
+        self._profile_cleanup_task = None
         self.random_repeat = None
         self.catalogue = {}
         self.config_hashes = {}
@@ -752,10 +753,16 @@ class ServiceHost:
         self.observer_wait_until = stop_wait
         try:
             try:
+                if not keep_market_data and self.profile_switch is not None:
+                    self.profile_switch.cancel_preparation()
                 stopped = await self._stop_core(keep_market_data=keep_market_data, deadline=deadline)
             finally:
+                # Profile book release can wait on another consumer. Start it
+                # after the runtime has had its chance to checkpoint and stop.
+                if not keep_market_data:
+                    self._retire_profile_switch()
                 risk_stored = await self.owner.flush_shutdown_risk(deadline)
-            return stopped and risk_stored
+            return stopped and risk_stored and await self._wait_profile_cleanup(deadline)
         finally:
             if self.observer_wait_until == stop_wait:
                 self.observer_wait_until = previous_wait
@@ -778,9 +785,6 @@ class ServiceHost:
         self.random_repeat = None
         self.running = False
         self.owner.allow_new_orders = False
-        if not keep_market_data and getattr(self, 'profile_switch', None) is not None:
-            preparation, self.profile_switch = self.profile_switch, None
-            await preparation.close()
         if self.automatic_order_recovery is not None:
             await self.automatic_order_recovery.close()
         if self.outflow_task is not None and not self.outflow_task.done():
@@ -806,9 +810,40 @@ class ServiceHost:
                                                   after_executor_checkpoint=self.profile_switch.start_history)
         return await self.owner.shutdown_core(core, deadline=deadline)
 
+    def _retire_profile_switch(self):
+        preparation, self.profile_switch = self.profile_switch, None
+        if preparation is not None:
+            self._profile_cleanup_task = asyncio.create_task(preparation.close(), context=Context())
+
+    def _profile_cleanup_finished(self):
+        cleanup = self._profile_cleanup_task
+        if cleanup is None:
+            return True
+        if not cleanup.done():
+            return False
+        cleanup.result()
+        self._profile_cleanup_task = None
+        return True
+
+    async def _wait_profile_cleanup(self, deadline=None):
+        cleanup = self._profile_cleanup_task
+        if cleanup is None:
+            return True
+        if deadline is None:
+            await asyncio.shield(cleanup)
+        elif not cleanup.done():
+            done, _ = await asyncio.wait({cleanup}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+            if not done:
+                self.log.warning("Profile market-data cleanup is still running at the shutdown deadline.",
+                                 extra={'event': 'mm_profile_cleanup_timeout'})
+                return False
+        return self._profile_cleanup_finished()
+
     def prepare_profile_switch(self, target, *, automatic=False):
         from hummingbot.cli.profile_switch import ProfileSwitchPreparation
 
+        if not self._profile_cleanup_finished():
+            return
         config = self.mm_effective_config(target)
         provider = self.hb.trading_core.strategy.market_data_provider
         self.profile_switch = ProfileSwitchPreparation(
@@ -834,8 +869,7 @@ class ServiceHost:
             else:
                 keep = preparation.automatic and current_identity == (preparation.session.id, preparation.session.generation - 1)
             if not keep or row['desired_state'] != 'running':
-                self.profile_switch = None
-                await preparation.close()
+                self._retire_profile_switch()
                 preparation = None
         if not pending:
             return row
@@ -884,8 +918,7 @@ class ServiceHost:
         if cancelled is not None:
             raise cancelled
         if not promoted and preparation is not None:
-            self.profile_switch = None
-            await preparation.close()
+            self._retire_profile_switch()
         return await self.owner.observe_state()
 
     def prepare_next_random_profile(self, row, session, rng):
@@ -904,7 +937,8 @@ class ServiceHost:
                 or (session.id, session.generation) != self.applied_mm_identity
                 or any(recovery.get(key) for key in ('mm_profile_switch', 'halt', 'pending_mutations'))
                 or session.request.selection != 'random' or step_end is None
-                or session.expires_at is not None and step_end >= session.expires_at):
+                or session.expires_at is not None and step_end >= session.expires_at
+                or not self._profile_cleanup_finished()):
             return
         lead = min(PREPARE_SECONDS, session.request.step_duration_seconds / 2)
         if 0 < step_end - float(row['database_now']) <= lead:
@@ -1002,8 +1036,10 @@ class ServiceHost:
             await self._stop_for_halt()
             return
         row = await self.owner.observe_state()
-        if self.profile_switch is not None or (row['recovery_state'] or {}).get('mm_profile_switch'):
-            row = await self.observe_profile_switch(row)
+        if row.get('desired_state') == 'running':
+            self._profile_cleanup_finished()
+            if self.profile_switch is not None or (row['recovery_state'] or {}).get('mm_profile_switch'):
+                row = await self.observe_profile_switch(row)
         if await self.observe_recovery_operation(row):
             await self.publish_status(row['control_version'])
             return
@@ -1012,6 +1048,10 @@ class ServiceHost:
             self.mm_overview_state = self.overview_recovery_observer = None
             await self.publish_status(row["control_version"])
             return
+        if (row.get('desired_state') == 'stopped' and not self.running and row['control_version'] == self.applied_version
+                and (row['recovery_state'] or {}).get('mm_profile_switch')):
+            # Credential operations can leave a superseded request after stopping.
+            row = await self.observe_profile_switch(row)
         guard = getattr(self.owner, "spot_outflow", None)
         invalid_checkpoint = None
         if guard is None:
@@ -1239,8 +1279,7 @@ class ServiceHost:
                       and all(controller._startup_stage == 'ready' for controller in self._mm_controllers())):
                     valuation_task = getattr(core.strategy, 'mm_valuation_task', None)
                     if valuation_task is None or valuation_task.done():
-                        preparation, self.profile_switch = self.profile_switch, None
-                        await preparation.close()
+                        self._retire_profile_switch()
             # A native timeout can close the gate while session admission or
             # quote withdrawal is awaiting. Judge health from the current pause.
             automatic_active = automatic is not None and automatic.active
@@ -1701,9 +1740,8 @@ class ServiceHost:
                 self.log.error("Service cleanup incomplete; ownership retained until process exit.")
                 return False
         # Ownership loss skips stop_core. Drain any handoff reader before disposing its pool.
-        if self.profile_switch is not None:
-            preparation, self.profile_switch = self.profile_switch, None
-            await preparation.close()
+        self._retire_profile_switch()
+        await self._wait_profile_cleanup()
         install_guard(None)
         if self.managed_credentials is not None:
             await self.managed_credentials.close()

@@ -129,7 +129,7 @@ class ProfileSwitchPreparation:
         for name, pair in self.provider.retain_reference_books_for(strategy, self):
             self.references.setdefault(name, set()).add(pair)
 
-    async def close(self):
+    def cancel_preparation(self):
         self.history_scope = ()
         tasks = [self.task]
         if self.guard_task is not None:
@@ -137,8 +137,12 @@ class ProfileSwitchPreparation:
         if self.history is not None:
             tasks.append(self.history.task)
         for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        return tasks
+
+    async def close(self):
+        await asyncio.gather(*self.cancel_preparation(), return_exceptions=True)
         for config in self.candles:
             self.provider.release_candle_feed(config, self)
         for name, pairs in self.references.items():

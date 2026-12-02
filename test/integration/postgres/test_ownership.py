@@ -485,6 +485,106 @@ def test_risk_stop_shares_one_deadline_across_postgres_checkpoints(owned, monkey
     assert not BotOwnership(owned.engine, owned.store.bot_id).try_acquire()
 
 
+@pytest.mark.parametrize('risk_stop', [False, True], ids=['api', 'drawdown'])
+@pytest.mark.parametrize('retiring', [False, True], ids=['preparing', 'retiring'])
+def test_stop_checkpoints_before_waiting_for_profile_reference_cleanup(owned, monkeypatch, risk_stop, retiring):
+    from hummingbot.cli.profile_switch import ProfileSwitchPreparation
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+    from hummingbot.data_feed.market_data_provider import MarketDataProvider
+
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                       asyncio.Event(), MagicMock())
+    host.owner, host.hb, host.applied_version = owner, SimpleNamespace(trading_core=core), 1
+    host.running = True
+    owner._on_halt_pending = host._observer_wakeup.set
+    owned.market.trading_pairs = []
+    provider = MarketDataProvider({'okx': owned.market})
+    book_started, release_book, release_started, core_stopped, waiting_cleanup = (asyncio.Event() for _ in range(5))
+    original_release = provider.release_order_books
+    original_wait = host._wait_profile_cleanup
+    clock = owned.loop.time
+    advance = 0.0
+    monkeypatch.setattr(owned.loop, 'time', lambda: clock() + advance)
+
+    async def initialize(*args):
+        book_started.set()
+        await release_book.wait()
+        return True
+
+    async def release(*args):
+        release_started.set()
+        return await original_release(*args)
+
+    async def wait_cleanup(deadline=None):
+        if deadline is not None:
+            waiting_cleanup.set()
+        return await original_wait(deadline)
+
+    async def shutdown(**kwargs):
+        recovery = owned.store.read()['recovery_state']
+        assert recovery['shutdown_incomplete']
+        if risk_stop:
+            assert recovery['halt_kind'] == 'manual' and recovery['reason'] == 'drawdown_global_limit'
+        await core.after_order_cancellation()
+        core_stopped.set()
+        return True
+
+    provider.initialize_order_book = initialize
+    provider.release_order_books = release
+    monkeypatch.setattr(host, '_wait_profile_cleanup', wait_cleanup)
+    core.shutdown = AsyncMock(side_effect=shutdown)
+
+    async def exercise():
+        nonlocal advance
+        preparation = ProfileSwitchPreparation(SimpleNamespace(id='pending', generation=1), provider, [])
+        await preparation.task
+        preparation.references['okx'] = {'BTC-USDT'}
+        host.profile_switch = preparation
+        acquire = asyncio.create_task(provider.acquire_order_books('okx', ['BTC-USDT'], object()))
+        stop = None
+        try:
+            await asyncio.wait_for(book_started.wait(), 3)
+            if retiring:
+                host._retire_profile_switch()
+                await asyncio.wait_for(release_started.wait(), 3)
+                host.prepare_profile_switch(preparation.session)
+                assert host.profile_switch is None
+            if risk_stop:
+                host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+                stop = asyncio.create_task(host.stop_core())
+            else:
+                owned.store.control(expected_version=1, desired_state='stopped')
+                stop = asyncio.create_task(host.observe_once())
+            await asyncio.wait_for(core_stopped.wait(), 3)
+            await asyncio.wait_for(release_started.wait(), 3)
+            await asyncio.wait_for(waiting_cleanup.wait(), 3)
+            assert not acquire.done() and not owner.allow_new_orders
+            assert not owned.store.read()['recovery_state']['runtime_active']
+            advance = 8.25
+            done, _ = await asyncio.wait({stop}, timeout=1)
+            assert stop in done and not acquire.done()
+            if risk_stop:
+                assert stop.result() is False
+                assert owned.store.read()['recovery_state']['halt_kind'] == 'manual'
+            else:
+                with pytest.raises(RuntimeError, match='Service cleanup did not complete'):
+                    stop.result()
+                assert owned.store.read()['acknowledged_version'] != 2
+            release_book.set()
+            assert await host._wait_profile_cleanup()
+        finally:
+            if stop is not None and not stop.done():
+                stop.cancel()
+            release_book.set()
+            await asyncio.gather(acquire, *([stop] if stop is not None else []), return_exceptions=True)
+
+    owned.loop.run_until_complete(exercise())
+    assert not BotOwnership(owned.engine, owned.store.bot_id).try_acquire()
+
+
 class Throttler:
     def __init__(self, enter=None, release=None):
         self.enter = enter

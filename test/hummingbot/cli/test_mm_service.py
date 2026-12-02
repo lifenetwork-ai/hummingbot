@@ -208,6 +208,7 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
             stopped = {**preparing, 'desired_state': 'stopped', 'recovery_state': {}}
             assert await host.observe_profile_switch(stopped) is stopped
             assert host.profile_switch is None
+            assert await host._wait_profile_cleanup()
             provider.release_order_books.assert_awaited_once()
             host.store.finish_profile_switch.assert_not_called()
         else:
@@ -849,6 +850,26 @@ def running_row(host, controllers, now):
     host.hb.trading_core.trade_fill_db = SimpleNamespace(persistence_healthy=True)
     host.hb.trading_core._strategy_running = True
     return row
+
+
+@pytest.mark.asyncio
+async def test_stopped_observer_discards_profile_request_left_by_credential_cleanup():
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    row['desired_state'] = 'stopped'
+    row['mm_session']['status'] = 'stopped'
+    row['recovery_state']['mm_profile_switch'] = {'target': {'id': 'superseded', 'generation': 0},
+                                                  'version': 0, 'session_id': host.mm_session.id, 'generation': 0}
+    host.owner.order_write_scope.side_effect = nullcontext
+
+    def discard(**kwargs):
+        row['recovery_state'].pop('mm_profile_switch')
+        return False
+
+    host.store.finish_profile_switch.side_effect = discard
+    await host.observe_once()
+    assert host.store.finish_profile_switch.call_args.kwargs['error'] == 'session_changed'
+    assert not row['recovery_state']
 
 
 @pytest.mark.asyncio
