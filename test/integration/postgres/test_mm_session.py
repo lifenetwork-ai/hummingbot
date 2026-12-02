@@ -13,7 +13,7 @@ from sqlalchemy import event, text
 
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core.bot_ownership import BotOwnership, OwnershipLost
-from hummingbot.core.mm_session import MMSession, MMSessionRequest
+from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS, MMSession, MMSessionRequest
 from hummingbot.core.order_submission_guard import SessionSubmissionBlocked
 from hummingbot.model.admin_store import AdminStore
 from hummingbot.model.bot_state_store import BotStateStore, ControlConflict
@@ -290,8 +290,9 @@ def test_stale_session_id_cannot_switch_current_session(sessions):
     assert store.read()["control_version"] == 1
 
 
-@pytest.mark.parametrize('outcome', ['promote', 'stop', 'failed', 'lost_lock', 'disconnect_on_promote', 'disconnect_on_reject'])
-def test_same_market_admin_switch_keeps_old_gate_until_owned_promotion(sessions, outcome):
+@pytest.mark.parametrize('outcome', ['promote', 'stop', 'failed', 'prepare_expired', 'expires_during_history', 'lost_lock',
+                                     'disconnect_on_promote', 'disconnect_on_reject'])
+def test_same_market_admin_switch_keeps_old_gate_until_owned_promotion(sessions, outcome, monkeypatch):
     store, catalogue = sessions
     admin = AdminStore(store)
     request = MMSessionRequest(market_mode='spot', profile_id='sideways', duration_seconds=60)
@@ -353,14 +354,39 @@ def test_same_market_admin_switch_keeps_old_gate_until_owned_promotion(sessions,
             stopped = admin.command('stop-key', dict(action='stop', expected_version=1, session_id=old_id), catalogue=catalogue)
             assert stopped['effective_version'] == 2
             assert admin.command_by_id(receipt['id'])['status'] == 'superseded'
+        if outcome in ('prepare_expired', 'expires_during_history'):
+            # The observer approved preparation before waiting for the recorder.
+            # Its observation no longer authorizes the eventual database write.
+            age = PROFILE_SWITCH_PREPARE_SECONDS + (1 if outcome == 'prepare_expired' else -1)
+            with store.engine.begin() as db:
+                db.execute(text("""UPDATE bot_state SET recovery_state=jsonb_set(recovery_state,
+                    '{mm_profile_switch,queued_at}', to_jsonb(extract(epoch FROM clock_timestamp()) - :age))"""), {'age': age})
+        if outcome == 'expires_during_history':
+            from hummingbot.model import mm_event
+            record_transition = mm_event.record_transition
+
+            def delayed_history(connection, *args, **kwargs):
+                record_transition(connection, *args, **kwargs)
+                connection.execute(text("""SELECT pg_sleep_until(to_timestamp(
+                    (recovery_state->'mm_profile_switch'->>'queued_at')::double precision + :budget))
+                    FROM bot_state"""), {'budget': PROFILE_SWITCH_PREPARE_SECONDS})
+
+            monkeypatch.setattr(mm_event, 'record_transition', delayed_history)
         error = 'profile_preparation_unavailable' if outcome == 'failed' else None
         assert store.finish_profile_switch(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
                                            target_id=new_id, error=error,
                                            advisory_lock=owner._advisory_lock_exists()) is (outcome == 'promote')
         row = store.read()
+        if outcome == 'expires_during_history' and row['recovery_state'].get('mm_profile_switch'):
+            assert not session_events(store, old_id, event_type='session_switched')['items']
+            assert not store.finish_profile_switch(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
+                                                   target_id=new_id, advisory_lock=owner._advisory_lock_exists())
+            row = store.read()
         assert not (row['recovery_state'] or {}).get('mm_profile_switch')
-        if outcome == 'failed':
-            assert admin.command_by_id(receipt['id'])['error'] == error
+        if outcome in ('failed', 'prepare_expired', 'expires_during_history'):
+            assert admin.command_by_id(receipt['id'])['error'] == 'profile_preparation_unavailable'
+            assert (row['mm_session']['id'], row['control_version']) == (old_id, 1)
+            assert not session_events(store, old_id, event_type='session_switched')['items']
             owner._check_mm_authority(owner.check_owner(new_risk=True), old_scope)
         else:
             with pytest.raises(SessionSubmissionBlocked):

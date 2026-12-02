@@ -898,9 +898,8 @@ class ServiceHost:
             wake_observer=None if automatic else self._observer_wakeup.set)
 
     async def observe_profile_switch(self, row):
-        from hummingbot.cli.profile_switch import PREPARE_SECONDS
         from hummingbot.connector.markets_recorder import MarketsRecorder
-        from hummingbot.core.mm_session import MMSession
+        from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS, MMSession
 
         recovery = row['recovery_state'] or {}
         pending = recovery.get('mm_profile_switch')
@@ -931,7 +930,7 @@ class ServiceHost:
             error = 'session_changed'
         elif recovery.get('halt') or recovery.get('pending_mutations'):
             error = 'recovery_required'
-        elif float(row['database_now']) >= pending['queued_at'] + PREPARE_SECONDS:
+        elif float(row['database_now']) >= pending['queued_at'] + PROFILE_SWITCH_PREPARE_SECONDS:
             error = 'profile_preparation_unavailable'
         elif preparation is None:
             if (not self.running or self.applied_version != row['control_version']
@@ -947,7 +946,7 @@ class ServiceHost:
         elif not preparation.guards_ready:
             # Spend the remaining warmup budget with the working orders live.
             # Leave a turn to finish before the request or old step expires.
-            deadline = pending['queued_at'] + PREPARE_SECONDS
+            deadline = pending['queued_at'] + PROFILE_SWITCH_PREPARE_SECONDS
             if expiry is not None:
                 deadline = min(deadline, expiry)
             if float(row['database_now']) < deadline - 1:
@@ -956,10 +955,14 @@ class ServiceHost:
             if self.stop.is_set():
                 return row
             self.owner.require_owner_connection()
+            if not error and self.owner.has_pending_risk and not self.owner.has_pending_halt:
+                # Keep the prepared target until the market pause is durable
+                # and the switch transaction can compare its effective policy.
+                return row
             promoted, cancelled = await MarketsRecorder._drain_order_write(partial(
                 self.store.finish_profile_switch, owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
                 target_id=target_id, error=error, advisory_lock=self.owner._advisory_lock_exists(),
-                halt_pending=lambda: self.owner.has_pending_halt))
+                halt_pending=lambda: self.owner.has_pending_risk))
         if promoted and preparation is not None:
             preparation.promoted = True
         if cancelled is not None:
@@ -971,7 +974,7 @@ class ServiceHost:
     def prepare_next_random_profile(self, row, session, rng):
         from math import inf, nextafter
 
-        from hummingbot.cli.profile_switch import PREPARE_SECONDS
+        from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS
 
         step_end = session.step_expires_at
         recovery = row['recovery_state'] or {}
@@ -987,7 +990,7 @@ class ServiceHost:
                 or session.expires_at is not None and step_end >= session.expires_at
                 or not self._profile_cleanup_finished()):
             return
-        lead = min(PREPARE_SECONDS, session.request.step_duration_seconds / 2)
+        lead = min(PROFILE_SWITCH_PREPARE_SECONDS, session.request.step_duration_seconds / 2)
         if 0 < step_end - float(row['database_now']) <= lead:
             target = session.model_copy(deep=True)
             if target.advance(now=nextafter(step_end, inf), rng=rng) and target.status == 'preparing':

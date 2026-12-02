@@ -3,10 +3,9 @@ import asyncio
 import logging
 
 from controllers.market_making.life_mm import LifeMMConfig, LifeMMController
+from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS as PREPARE_SECONDS
 from hummingbot.core.startup_history import StartupHistoryRead
 from hummingbot.strategy_v2.utils.mm_spread import prepare_natr
-
-PREPARE_SECONDS = 20
 
 
 class ProfileSwitchPreparation:

@@ -13,6 +13,7 @@ from hummingbot.client.config.mm_profiles import DurationMode, MarketMode, MMPro
 from hummingbot.core.control_errors import RequestError
 
 MMSessionStatus = Literal["preparing", "running", "stopping", "stopped", "expired"]
+PROFILE_SWITCH_PREPARE_SECONDS = 20
 
 
 def session_permits(state, *, session_id, generation, now):
@@ -98,12 +99,12 @@ class MMSession(BaseModel):
         return {**values, "catalogue": {**catalogue, "random": {**policy, "profile_ids": pool}}}
 
     @classmethod
-    def create(cls, catalogue, request, *, rng, session_id=None):
+    def create(cls, catalogue, request, *, rng, session_id=None, volatility_checkpoint=None):
         catalogue.validate_duration(request.duration_seconds, duration_mode=request.duration_mode)
         if request.selection == "fixed":
             if request.profile_id not in catalogue.profiles or request.profile_ids is not None or request.step_duration_seconds is not None:
                 raise RequestError("Fixed selection requires one known profile and no random fields", code="selection_invalid", field="profile_id")
-            profile_id = request.profile_id
+            candidates = [request.profile_id]
         else:
             if request.references is not None or request.profile_id is not None:
                 raise RequestError("Random selection uses configured profile pools and baskets", code="selection_invalid", field="profile_id")
@@ -117,7 +118,14 @@ class MMSession(BaseModel):
             })
             if request.step_duration_seconds > catalogue.max_duration_seconds:
                 raise ValueError("Random step exceeds maximum duration")
-            profile_id = cls._draw(catalogue, request, rng)
+            candidates = pool
+        if volatility_checkpoint is not None:
+            from hummingbot.core.volatility_defense import VolatilityCheckpoint
+            checkpoint = VolatilityCheckpoint.model_validate(volatility_checkpoint)
+            candidates = checkpoint.compatible_profiles(catalogue, request.market_mode, candidates)
+        # Only the first draw is restricted by an existing pause. The original
+        # pool is still the authority for rotation after fresh-data recovery.
+        profile_id = candidates[0] if request.selection == 'fixed' else cls._draw(catalogue, request, rng, candidates=candidates)
         # Static validation only. Runtime admission must also supply fresh instrument
         # membership, available collateral and jointly ready connectors.
         catalogue.controller_configs(profile_id, request.market_mode, None, references=request.references)
@@ -128,8 +136,8 @@ class MMSession(BaseModel):
                    config_hash=digest, profile_id=profile_id)
 
     @staticmethod
-    def _draw(catalogue, request, rng):
-        return rng.choice(sorted(request.profile_ids))
+    def _draw(catalogue, request, rng, *, candidates=None):
+        return rng.choice(sorted(request.profile_ids if candidates is None else candidates))
 
     def ready(self, *, now, anchors):
         if not math.isfinite(now) or (self.started_at is not None and now < self.started_at):

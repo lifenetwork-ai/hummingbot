@@ -432,9 +432,6 @@ class BotStateStore:
             if action != "stop" and bootstrap is not None and bootstrap.get("policies") != catalogue.bootstrap_policies():
                 raise ControlConflict("listing_bootstrap policy is already bound; operator-reviewed maintenance is required", code="bootstrap_policy_bound")
             outflow = (row["recovery_state"] or {}).get("spot_outflow")
-            if action != 'stop':
-                from hummingbot.core.volatility_defense import validate_catalogue_pauses
-                validate_catalogue_pauses(row['recovery_state'] or {}, catalogue)
             if action != "stop" and outflow is not None and outflow.get("policy") != catalogue.outflow_policy():
                 raise ControlConflict("spot_outflow policy is already bound; operator-reviewed maintenance is required to change it", code="outflow_policy_bound")
             if action == "stop":
@@ -445,7 +442,7 @@ class BotStateStore:
                 if action == "switch" and current.status not in ("preparing", "running"):
                     raise ControlConflict("Only an active MM session can be switched", code="session_not_active")
                 effective = MMSession.create(catalogue, MMSessionRequest.model_validate(request),
-                                             rng=rng or SystemRandom())
+                                             rng=rng or SystemRandom(), volatility_checkpoint=recovery.get('volatility_defense'))
             values = {"control_version": expected_version + 1, "mm_session": effective.model_dump(mode="json"),
                       "desired_state": "stopped" if action == "stop" else "running"}
             if action != "stop":
@@ -484,6 +481,7 @@ class BotStateStore:
 
     def finish_profile_switch(self, *, owner_uuid, owner_generation, target_id, error=None, advisory_lock=None,
                               halt_pending=None):
+        from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS, MMSession
         from hummingbot.model.mm_event import record_transition
 
         with self.engine.begin() as connection:
@@ -514,12 +512,29 @@ class BotStateStore:
                     or (halt_pending is not None and halt_pending())):
                 error = error or 'recovery_required'
             now = float(row['database_now'])
-            if any(session.get(key) is not None and now >= session[key] for key in ('expires_at', 'step_expires_at')):
+            prepare_deadline = pending['queued_at'] + PROFILE_SWITCH_PREPARE_SECONDS
+            session_deadline = min((session[key] for key in ('expires_at', 'step_expires_at') if session.get(key) is not None),
+                                   default=float('inf'))
+            if now >= session_deadline:
                 error = error or 'session_changed'
+            elif now >= prepare_deadline:
+                error = error or 'profile_preparation_unavailable'
+            if not error:
+                target = {**pending['target'], 'catalogue': session['catalogue']}
+                if recovery.get('volatility_defense') is not None:
+                    from hummingbot.core.volatility_defense import VolatilityCheckpoint
+
+                    # A pause can be committed after the API accepted the switch.
+                    checkpoint = VolatilityCheckpoint.model_validate(recovery['volatility_defense'])
+                    if checkpoint.pauses:
+                        prepared = MMSession.model_validate(target)
+                        try:
+                            checkpoint.compatible_profiles(prepared.catalogue, prepared.request.market_mode, [prepared.profile_id])
+                        except ControlConflict as conflict:
+                            error = conflict.code
             if error:
                 values = {'recovery_state': self._discard_profile_switch(connection, recovery, error=error)}
             else:
-                target = {**pending['target'], 'catalogue': session['catalogue']}
                 version = row['control_version'] + 1
                 record_transition(connection, self.bot_id, session, target, version,
                                   source=pending['source'], principal=pending['principal'])
@@ -528,6 +543,10 @@ class BotStateStore:
             write = update(BotState).where(*condition).values(**values)
             if advisory_lock is not None:
                 write = write.where(advisory_lock)
+            if not error:
+                # History writes can also wait. A late promotion rolls back with
+                # its history; the next observation rejects the pending receipt.
+                write = write.where(func.extract('epoch', func.clock_timestamp()) < min(prepare_deadline, session_deadline))
             updated = connection.execute(write).rowcount
             if updated != 1 or (not error and halt_pending is not None and halt_pending()):
                 # Roll back the command status or session history along with the switch.

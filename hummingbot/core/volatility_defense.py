@@ -6,6 +6,7 @@ from weakref import WeakValueDictionary
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from hummingbot.connector.okx_account_observations import account_identity
+from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicyConfig
 from hummingbot.strategy_v2.utils.quote_guard import QuoteGuardConfig
@@ -53,25 +54,28 @@ class VolatilityCheckpoint(BaseModel):
             raise ValueError('Invalid volatility checkpoint market identity')
         return self
 
+    def compatible_profiles(self, catalogue, market_mode, candidates):
+        """Match the effective fallback spreads and guards bound at the breach."""
+        for pause in self.pauses.values():
+            market = 'spot' if pause.policy.connector_name == 'okx' else 'perpetual'
+            selected = market_mode in (market, 'both')
+            # An excluded market must still have a recoverable profile in the catalogue.
+            profiles = candidates if selected else catalogue.profiles
+            matching = [profile for profile in profiles if market in catalogue.markets and
+                        market_policy(catalogue.controller_configs(profile, market, None)[0]) == pause.policy]
+            if not matching:
+                raise ControlConflict('A volatility pause is active. Restore its YAML policy and wait for fresh-data recovery.',
+                                      code='volatility_pause_policy_bound')
+            if selected:
+                candidates = matching
+        return candidates
+
 
 def market_policy(config):
     if config.spread_policy.volatility.defense is None:
         return None
     return VolatilityMarketPolicy(connector_name=config.connector_name, trading_pair=config.trading_pair,
                                   spread_policy=config.spread_policy, quote_guards=config.quote_guards)
-
-
-def validate_catalogue_pauses(recovery, catalogue):
-    """Called inside existing control transactions; changing session is no reset."""
-    saved = recovery.get('volatility_defense')
-    if saved is None:
-        return
-    frame = VolatilityCheckpoint.model_validate(saved)
-    policies = {policy.key: policy for config in catalogue.markets.values() if (policy := market_policy(config)) is not None}
-    if any(policies.get(key) != pause.policy for key, pause in frame.pauses.items()):
-        from hummingbot.core.control_errors import ControlConflict
-        raise ControlConflict('A volatility pause is active. Restore its YAML policy and wait for fresh-data recovery.',
-                              code='volatility_pause_policy_bound')
 
 
 class VolatilityCheckpoints:
@@ -179,9 +183,12 @@ class VolatilityCheckpoints:
             raise cancelled
 
     async def checkpoint(self, policy, paused):
-        if paused and self.attached:
-            # Preserve the observation for the last verified account even if
-            # account data disappears while Stop is draining this controller.
+        if not self.attached:
+            raise SubmissionBlocked('Volatility account binding is unavailable')
+        if paused:
+            # The breach belongs to the account verified at attach. Its UID may
+            # disappear during the incident. Persist the restriction for that
+            # account before acknowledging it, including during normal operation.
             self._pending_pauses[policy.key] = policy
             self.owner.schedule_shutdown_risk()
         version, binding = self.owner.version, self.binding
@@ -190,8 +197,6 @@ class VolatilityCheckpoints:
             if account_identity(self.owner.connectors) != binding:
                 raise SubmissionBlocked('Volatility account binding changed')
             return True
-
-        verified_account()
 
         def change(connection, row, state):
             if not paused and (row['control_version'] != version or state.get('halt')):
@@ -210,4 +215,5 @@ class VolatilityCheckpoints:
                 raise cancelled
             return saved
         # A clear can wait for a connection, the row lock or the UPDATE itself.
+        verified_account()
         return bool(await self.owner._retry_recovery_write(change, commit_if=verified_account))

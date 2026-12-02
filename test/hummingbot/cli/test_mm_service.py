@@ -219,6 +219,11 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
                 assert await host.observe_profile_switch(preparing) is preparing
                 assert host.running and all(controller.session_admitted for controller in controllers.values())
                 host.store.finish_profile_switch.assert_not_called()
+            host.owner.has_pending_risk, host.owner.has_pending_halt = True, False
+            assert await host.observe_profile_switch(preparing) is preparing
+            assert host.running and host.profile_switch.task.done()
+            host.store.finish_profile_switch.assert_not_called()
+            host.owner.has_pending_risk = False
             entered, finish = threading.Event(), threading.Event()
             loop_thread = threading.get_ident()
             calls = []

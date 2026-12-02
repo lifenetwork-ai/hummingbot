@@ -824,6 +824,11 @@ API/send checks earn no recovery credit. A paused policy cannot be removed or
 changed on session admission until it recovers under its saved policy; restore
 the YAML or arrange operator-reviewed maintenance if necessary.
 
+Start and Switch compare the saved policy with the profile's effective fallback
+spreads, including its per-market quote levels. During a pause, a Random start
+draws its first profile from compatible members of the requested pool. The full
+pool remains available for rotation after recovery.
+
 Automatic random rotation keeps the recovering controller while a known pause
 or its pending checkpoint remains active, then skips elapsed windows after
 recovery. The old step's send authority still expires on schedule; overall timed

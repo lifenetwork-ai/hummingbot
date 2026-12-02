@@ -116,9 +116,11 @@ def test_stop_racing_first_pause_write_cannot_discard_known_breach(owned):
     assert owned.store.read()['recovery_state']['volatility_defense']['pauses']
 
 
-def test_cancelling_controller_while_volatility_pause_waits_still_records_breach(owned):
+@pytest.mark.parametrize('account_uid', ['account-A', None])
+def test_cancelling_controller_while_volatility_pause_waits_still_records_breach(owned, account_uid):
     item = controller()
     checkpoints(owned, item)
+    owned.market.account_uid = account_uid
     item._spread_policy.defense.state = 'paused'
     attempted, loop_thread = asyncio.Event(), threading.get_ident()
 
@@ -158,6 +160,41 @@ def test_halt_allows_recording_breach_but_never_automatic_clearing(owned):
     assert state['halt'] and state['volatility_defense']['pauses']
 
 
+@pytest.mark.parametrize('current_uid', [None, 'account-B'], ids=['missing', 'replaced'])
+def test_runtime_pause_survives_abrupt_takeover_without_current_account_identity(owned, current_uid):
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.volatility_defense import VolatilityCheckpoints
+
+    item = controller()
+    risk = owned.owner.volatility_checkpoints = checkpoints(owned, item)
+    owned.market.account_uid = current_uid
+    item._spread_policy.defense.state = 'paused'
+
+    async def exercise():
+        async with owned.recorder.order_writes:
+            try:
+                assert not risk.ready()
+                assert await item.sync_volatility_checkpoint()
+            finally:
+                # Abrupt owner loss cannot run stop_core or flush shutdown checkpoints.
+                physical, owned.owner.connection = owned.owner.connection, None
+                physical.invalidate()
+                physical.close()
+        successor = BotOwnership(owned.engine, owned.store.bot_id)
+        assert successor.try_acquire()
+        try:
+            owned.market.account_uid = 'account-A'
+            successor.connectors = {'okx': owned.market}
+            replacement = controller()
+            assert await VolatilityCheckpoints(successor, {replacement.config.id: replacement}).attach()
+            assert replacement._volatility_saved_pause
+            assert replacement._spread_policy.size_factor(1000) == 0
+        finally:
+            successor.release()
+
+    owned.loop.run_until_complete(exercise())
+
+
 @pytest.mark.parametrize('idle_runtime', [False, True])
 def test_shutdown_preserves_pause_if_account_identity_is_temporarily_unavailable(owned, idle_runtime):
     from hummingbot.cli.service import ServiceHost
@@ -183,8 +220,8 @@ def test_shutdown_preserves_pause_if_account_identity_is_temporarily_unavailable
         core._is_running = False
 
     async def exercise():
-        with pytest.raises(ValueError, match='identity_unavailable'):
-            await item.sync_volatility_checkpoint()
+        assert await item.sync_volatility_checkpoint()
+        assert not owned.owner.volatility_checkpoints.ready()
         assert await host.stop_core()
 
     owned.loop.run_until_complete(exercise())
@@ -270,8 +307,7 @@ def test_successor_restores_pause_when_identity_disappears_and_stop_times_out(ow
     async def pause():
         owned.market.account_uid = None
         item._spread_policy.defense.state = 'paused'
-        with pytest.raises(ValueError, match='identity_unavailable'):
-            await item.sync_volatility_checkpoint()
+        assert await item.sync_volatility_checkpoint()
 
     async def exercise():
         nonlocal elapsed
@@ -339,24 +375,26 @@ def test_shutdown_joins_pause_writer_if_controller_already_acknowledged_it(owned
     owned.market.account_uid = None
     returned, resume = asyncio.Event(), threading.Event()
     write = owner._write_recovery_transaction
+    retry = owner._retry_recovery_write
 
     def finish_write(change, **kwargs):
         result = write(change, **kwargs)
-        if kwargs.get('commit_if') is not None and not returned.is_set():
+        if result and kwargs.get('commit_if') is not None and not returned.is_set():
             owned.loop.call_soon_threadsafe(returned.set)
             assert resume.wait(5)
         return result
 
+    async def after_shutdown_write(change):
+        await asyncio.wait_for(returned.wait(), 3)
+        return await retry(change)
+
     monkeypatch.setattr(owner, '_write_recovery_transaction', finish_write)
+    monkeypatch.setattr(owner, '_retry_recovery_write', after_shutdown_write)
 
     async def exercise():
-        with pytest.raises(ValueError, match='identity_unavailable'):
-            await item.sync_volatility_checkpoint()
         deadline = owned.loop.time() + 5
         async with owner.persist_shutdown_risk(deadline):
             try:
-                await asyncio.wait_for(returned.wait(), 2)
-                owned.market.account_uid = 'account-A'
                 assert await item.sync_volatility_checkpoint()
                 assert not risk.pending_pauses()
                 with pytest.raises(SubmissionBlocked):
@@ -413,6 +451,79 @@ def test_control_api_cannot_remove_paused_policy(owned):
                                        request=dict(market_mode='spot', profile_id='sideways', duration_seconds=60))
     assert caught.value.code == 'volatility_pause_policy_bound'
     assert owned.store.read()['control_version'] == 2
+
+
+@pytest.mark.parametrize('profile, market_mode, selection', [
+    ('follow_market', 'spot', 'fixed'), ('sideways', 'both', 'random'), ('sideways', 'perpetual', 'fixed')])
+def test_start_restores_paused_profile_ladder_after_stop(owned, monkeypatch, profile, market_mode, selection):
+    from test.hummingbot.client.config.test_mm_profiles import DEMO_CATALOGUE
+
+    from hummingbot.client.config.mm_profiles import MMProfilesConfig
+    from hummingbot.core.control_errors import ControlConflict
+    from hummingbot.core.mm_session import MMSessionRequest
+    from hummingbot.model.admin_store import AdminStore
+
+    raw = owned.loop.run_until_complete(MMProfilesConfig.load(DEMO_CATALOGUE)).model_dump(mode='json')
+    volatility = raw['markets']['spot']['spread_policy']['volatility']
+    volatility.update(min_multiplier='1', defense=defense_policy()['volatility']['defense'])
+    catalogue = MMProfilesConfig.model_validate(raw)
+    admin = AdminStore(owned.store)
+    version = owned.store.control(expected_version=1, desired_state='stopped')
+    request = MMSessionRequest(market_mode='spot', profile_id=profile, duration_mode='until_stopped')
+
+    def start(key, requested, profiles):
+        return admin.command(key, dict(action='start', expected_version=version, **requested.model_dump(exclude_none=True)),
+                             catalogue=profiles, request=requested)
+
+    first = start('first', request, catalogue)
+    session_id, version = first['session_id'], first['effective_version']
+    owned.loop.run_until_complete(owned.owner.prepare(version, 'life_mm_profiles.yaml'))
+    config, = catalogue.controller_configs(profile, 'spot', None)
+    anchors = {config.id: {'life': '100', 'sources': {ref.pair: '100' for ref in config.references}}}
+    owned.store.update_mm_session(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
+                                  version=version, session_id=session_id, generation=0,
+                                  change=lambda session, now: session.ready(now=now, anchors=anchors))
+    other = request.model_copy(update={'profile_id': 'follow_market' if profile == 'sideways' else 'sideways'})
+    pending = admin.command('warm-switch', dict(action='switch', expected_version=version, session_id=session_id,
+                                                profile_id=other.profile_id), catalogue=catalogue, request=other)
+    item, _ = make_controller(config.model_copy(update={'mm_session_id': session_id, 'mm_generation': 0}))
+    checkpoints(owned, item)
+    item._spread_policy.defense.state = 'paused'
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
+    saved = owned.store.read()['recovery_state']['volatility_defense']
+    assert not owned.store.finish_profile_switch(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
+                                                 advisory_lock=owned.owner._advisory_lock_exists(), target_id=pending['session_id'])
+    assert admin.command_by_id(pending['id'])['error'] == 'volatility_pause_policy_bound'
+    assert owned.store.read()['mm_session']['id'] == session_id
+    stopped = admin.command('stop', dict(action='stop', session_id=session_id, expected_version=version), catalogue=catalogue)
+    version = stopped['effective_version']
+    owned.store.update_mm_session(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
+                                  version=version, session_id=session_id, generation=1,
+                                  change=lambda session, now: setattr(session, 'status', 'stopped'))
+    restart = MMSessionRequest(market_mode=market_mode, duration_mode='until_stopped', selection=selection,
+                               **({} if selection == 'random' else {'profile_id': profile}))
+    monkeypatch.setattr('random.SystemRandom.choice', lambda self, choices: choices[0])
+    volatility['defense']['stop_at_natr'] = '.06'
+    with pytest.raises(ControlConflict) as changed:
+        start('changed-threshold', restart, MMProfilesConfig.model_validate(raw))
+    assert changed.value.code == 'volatility_pause_policy_bound'
+    if market_mode != 'perpetual':
+        with pytest.raises(ControlConflict) as different_ladder:
+            start('different-ladder', other, catalogue)
+        assert different_ladder.value.code == 'volatility_pause_policy_bound'
+
+    restarted = start('restart', restart, catalogue)
+    assert restarted['effective_version'] == version + 1
+    row = owned.store.read()
+    assert row['recovery_state']['volatility_defense'] == saved
+    assert row['mm_session']['profile_id'] == profile
+    if selection == 'random':
+        assert row['mm_session']['request']['profile_ids'] == catalogue.random.profile_ids
+    if market_mode != 'perpetual':
+        restored, _ = make_controller(config.model_copy(update={'mm_session_id': restarted['session_id'], 'mm_generation': 0}))
+        checkpoints(owned, restored)
+        assert restored._volatility_saved_pause
+        assert restored._spread_policy.size_factor(1000) == 0
 
 
 @pytest.mark.parametrize('market_mode', ['spot', 'perpetual', 'both'])
