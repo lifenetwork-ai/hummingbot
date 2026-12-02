@@ -63,19 +63,22 @@ async def test_final_shutdown_snapshot_persists_drawdown_as_json_without_a_custo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reason', ['drawdown_global_limit', None])
-async def test_risk_stop_closes_admission_before_its_async_halt_write(reason):
+async def test_risk_stop_queues_halt_before_its_shutdown_write(reason):
     item = host()
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def write(reason):
+    async def write(deadline):
         entered.set()
         await release.wait()
+        return True
 
-    item.owner = MagicMock(allow_new_orders=True, _require_recovery_async=AsyncMock(side_effect=write))
+    item.owner = MagicMock(allow_new_orders=True, flush_shutdown_risk=AsyncMock(side_effect=write))
     item.hb.trading_core._is_running = False
     item.strategy_stop(mm_drawdown_reason=reason)
     assert not item.owner.allow_new_orders and not item.running and item.halt_requested
-    item.owner.require_recovery.assert_not_called()
+    item.owner.require_recovery.assert_called_once_with(
+        reason or 'The strategy requested a risk stop; operator review is required.')
+    item.owner.flush_shutdown_risk.assert_not_awaited()
     stopped = asyncio.create_task(item.stop_core())
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -83,8 +86,7 @@ async def test_risk_stop_closes_admission_before_its_async_halt_write(reason):
     finally:
         release.set()
         assert await asyncio.wait_for(stopped, 2)
-    item.owner._require_recovery_async.assert_awaited_once_with(
-        reason or 'The strategy requested a risk stop; operator review is required.')
+    item.owner.flush_shutdown_risk.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -92,13 +94,7 @@ async def test_risk_stop_closes_admission_before_its_async_halt_write(reason):
 async def test_idle_runtime_cannot_finish_stop_before_pending_halt_is_stored(stored):
     item = host()
     item.hb.trading_core._is_running = False
-    item.owner = MagicMock(has_pending_halt=True)
-
-    async def flush(*, retry):
-        assert retry
-        item.owner.has_pending_halt = not stored
-
-    item.owner.flush_pending_halt = AsyncMock(side_effect=flush)
+    item.owner = MagicMock(has_pending_halt=True, flush_shutdown_risk=AsyncMock(return_value=stored))
     assert await item.stop_core() is stored
     assert not item.owner.allow_new_orders
 
@@ -114,12 +110,12 @@ async def test_stop_has_bounded_liveness_budget_while_waiting_for_halt(monkeypat
     item.observer_progress_at = now
     request = SimpleNamespace(path='/live')
 
-    async def flush(*, retry):
+    async def flush(deadline):
         entered.set()
         await release.wait()
-        item.owner.has_pending_halt = False
+        return True
 
-    item.owner.flush_pending_halt = AsyncMock(side_effect=flush)
+    item.owner.flush_shutdown_risk = AsyncMock(side_effect=flush)
     stopping = asyncio.create_task(item.stop_core())
     try:
         await asyncio.wait_for(entered.wait(), 1)

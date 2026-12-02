@@ -418,6 +418,73 @@ def test_shutdown_deadline_bounds_wait_for_halt_writer(owned, monkeypatch, caplo
                and row.checkpoint_stage == stage for row in caplog.records)
 
 
+def test_risk_stop_shares_one_deadline_across_postgres_checkpoints(owned, monkeypatch):
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                       asyncio.Event(), MagicMock())
+    host.owner, host.hb = owner, SimpleNamespace(trading_core=core)
+    owner._on_halt_pending = host._observer_wakeup.set
+    contended = asyncio.Event()
+    core_entered, finish_core = asyncio.Event(), asyncio.Event()
+    original_write = owner._drain_recovery_write
+    clock = owned.loop.time
+    advance = 0.0
+    monkeypatch.setattr(owned.loop, 'time', lambda: clock() + advance)
+
+    async def write(change, **kwargs):
+        result = await original_write(change, **kwargs)
+        if result == (None, None):
+            contended.set()
+        return result
+
+    async def shutdown(**kwargs):
+        await core.after_order_cancellation()
+        core_entered.set()
+        await finish_core.wait()
+        return True
+
+    monkeypatch.setattr(owner, '_drain_recovery_write', write)
+    core.shutdown = AsyncMock(side_effect=shutdown)
+
+    async def exercise():
+        nonlocal advance
+        stop = None
+        try:
+            with owned.engine.begin() as blocker:
+                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+                stop = asyncio.create_task(host.stop_core())
+                await asyncio.wait_for(contended.wait(), 3)
+                advance = 4.1
+                assert not owner.allow_new_orders and not core_entered.is_set()
+            await asyncio.wait_for(core_entered.wait(), 3)
+            contended.clear()
+            with owned.engine.begin() as blocker:
+                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                finish_core.set()
+                await asyncio.wait_for(contended.wait(), 3)
+                advance = 8.2
+                done, _ = await asyncio.wait({stop}, timeout=1)
+                assert stop in done and stop.result() is False
+        finally:
+            finish_core.set()
+            if stop is not None:
+                if not stop.done():
+                    stop.cancel()
+                await asyncio.gather(stop, return_exceptions=True)
+
+    owned.loop.run_until_complete(exercise())
+    recovery = owned.store.read()['recovery_state']
+    assert recovery['halt_kind'] == 'manual' and recovery['reason'] == 'drawdown_global_limit'
+    assert recovery['runtime_active'] and recovery['shutdown_incomplete']
+    assert not owner.has_pending_halt and not owner.allow_new_orders
+    assert not BotOwnership(owned.engine, owned.store.bot_id).try_acquire()
+
+
 class Throttler:
     def __init__(self, enter=None, release=None):
         self.enter = enter

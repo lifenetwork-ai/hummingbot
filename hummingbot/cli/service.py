@@ -26,8 +26,7 @@ from hummingbot.core.engine_diagnostics import EngineDiagnostics, trace_runtime
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
 from hummingbot.core.reporting import verified_account_identity
 
-# Allow the bounded risk writes before and after the engine's eight-second
-# shutdown. A Stop that exceeds the whole budget still fails liveness.
+# Leave time to drain already-dispatched I/O before declaring the observer stalled.
 STOP_OBSERVER_WAIT_SECONDS = 20
 
 
@@ -95,7 +94,6 @@ class ServiceHost:
         self.start_task = None
         self.running = False
         self.halt_requested = False
-        self._risk_halt_write = None
         self.mm_session = None
         self._mm_session_snapshot = None
         self._observer_wakeup = asyncio.Event()
@@ -695,19 +693,10 @@ class ServiceHost:
             self.availability.fail("drawdown", reason, operator=True)
         if self.owner is not None:
             self.owner.allow_new_orders = False
-            if self._risk_halt_write is None:
-                self._risk_halt_write = asyncio.create_task(self.owner._require_recovery_async(
-                    reason or "The strategy requested a risk stop; operator review is required."), context=Context())
+            self.owner.require_recovery(reason or "The strategy requested a risk stop; operator review is required.")
         self.running = False
         self.halt_requested = True
         self._observer_wakeup.set()
-
-    async def _drain_risk_halt(self):
-        write = self._risk_halt_write
-        if write is not None:
-            await asyncio.shield(write)
-            if self._risk_halt_write is write:
-                self._risk_halt_write = None
 
     async def start_strategy(self, row):
         from hummingbot.client.runner import load_and_start_strategy
@@ -755,11 +744,18 @@ class ServiceHost:
             raise
 
     async def stop_core(self, *, keep_market_data=False):
+        from hummingbot.core.bot_ownership import SHUTDOWN_TIMEOUT_SECONDS
+
+        deadline = asyncio.get_running_loop().time() + SHUTDOWN_TIMEOUT_SECONDS
         previous_wait = self.observer_wait_until
         stop_wait = max(previous_wait or 0, time.monotonic() + STOP_OBSERVER_WAIT_SECONDS)
         self.observer_wait_until = stop_wait
         try:
-            return await self._stop_core(keep_market_data=keep_market_data)
+            try:
+                stopped = await self._stop_core(keep_market_data=keep_market_data, deadline=deadline)
+            finally:
+                risk_stored = await self.owner.flush_shutdown_risk(deadline)
+            return stopped and risk_stored
         finally:
             if self.observer_wait_until == stop_wait:
                 self.observer_wait_until = previous_wait
@@ -773,12 +769,15 @@ class ServiceHost:
                 or core.connector_manager.connectors or getattr(core, "_is_running", False)):
             if not await self.stop_core():
                 raise RuntimeError("HALT cleanup did not complete; process recovery is required.")
+            self.halt_requested = False
+        elif getattr(self.owner, 'has_pending_halt', False) is True:
+            await self.owner.flush_pending_halt()
 
-    async def _stop_core(self, *, keep_market_data):
+    async def _stop_core(self, *, keep_market_data, deadline):
+        loop = asyncio.get_running_loop()
         self.random_repeat = None
         self.running = False
         self.owner.allow_new_orders = False
-        await self._drain_risk_halt()
         if not keep_market_data and getattr(self, 'profile_switch', None) is not None:
             preparation, self.profile_switch = self.profile_switch, None
             await preparation.close()
@@ -792,32 +791,20 @@ class ServiceHost:
             self.observations.capture_drawdown(strategy, self.availability)
         if self.start_task is not None and not self.start_task.done():
             self.start_task.cancel()
-            done, _ = await asyncio.wait({self.start_task}, timeout=0.5)
+            done, _ = await asyncio.wait({self.start_task}, timeout=max(0, min(0.5, deadline - loop.time())))
             if not done:
                 return False
         self.start_task = None
+        if loop.time() >= deadline:
+            return False
         core = self.hb.trading_core
         if core.strategy is None and not core.connector_manager.connectors and not core._is_running:
-            if getattr(self.owner, 'has_pending_halt', False) is True:
-                await self.owner.flush_pending_halt(retry=True)
-                if self.owner.has_pending_halt:
-                    return False
-            from hummingbot.core.volatility_defense import VolatilityCheckpoints
-
-            volatility = getattr(self.owner, 'volatility_checkpoints', None)
-            if isinstance(volatility, VolatilityCheckpoints):
-                return await volatility.flush_pending_pauses()
             return True
-        try:
-            if keep_market_data:
-                self.profile_switch.retain_valuation_books(strategy)
-                return await self.owner.shutdown_core(core, keep_market_data=True,
-                                                      after_executor_checkpoint=self.profile_switch.start_history)
-            return await self.owner.shutdown_core(core)
-        finally:
-            await self._drain_risk_halt()
-            if getattr(self.owner, 'has_pending_halt', False) is True:
-                await self.owner.flush_pending_halt()
+        if keep_market_data:
+            self.profile_switch.retain_valuation_books(strategy)
+            return await self.owner.shutdown_core(core, deadline=deadline, keep_market_data=True,
+                                                  after_executor_checkpoint=self.profile_switch.start_history)
+        return await self.owner.shutdown_core(core, deadline=deadline)
 
     def prepare_profile_switch(self, target, *, automatic=False):
         from hummingbot.cli.profile_switch import ProfileSwitchPreparation
@@ -1012,7 +999,6 @@ class ServiceHost:
         if getattr(self.owner, 'has_pending_halt', False) is True:
             # A contended write can leave the manual HALT pending. Give shutdown
             # priority over the automatic reconciliation and profile work below.
-            await self.owner.flush_pending_halt()
             await self._stop_for_halt()
             return
         row = await self.owner.observe_state()

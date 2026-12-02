@@ -63,6 +63,7 @@ POSITION_CHECKPOINT_ORDER_WAIT_SECONDS = 1.0
 POSITION_CHECKPOINT_ORDER_RECHECK_SECONDS = .1
 SHUTDOWN_ORDER_PROOF_CONCURRENCY = 6
 PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY = 10
+SHUTDOWN_TIMEOUT_SECONDS = 8.0
 OWNER_SESSION_REFRESH_SECONDS = IDLE_SESSION_TIMEOUT_SECONDS / 3
 
 
@@ -834,6 +835,24 @@ class BotOwnership:
             extra={'event': 'runtime_shutdown_checkpoint_timeout', 'reason_code': 'runtime_shutdown_checkpoint_timeout',
                    'checkpoint_stage': stage})
         return None, committed is not None, None
+
+    async def flush_shutdown_risk(self, deadline):
+        volatility = self.volatility_checkpoints
+        pauses = volatility.pending_pauses() if volatility is not None else ()
+        if not self.has_pending_halt and not pauses:
+            return True
+
+        def save(connection, row, state, *, may_continue):
+            if pauses:
+                volatility.persist_pending_pauses(state, row['database_now'], pauses)
+            return bool(pauses), True
+
+        saved, _, cancelled = await self._write_shutdown_recovery(save, deadline, stage='risk')
+        if saved and pauses:
+            volatility.pauses_committed(pauses)
+        if cancelled is not None:
+            raise cancelled
+        return bool(saved) and not self.has_pending_halt and (volatility is None or not volatility.pending_pauses())
 
     def require_recovery(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None):
         if self._on_halt_pending is not None:
@@ -2423,7 +2442,8 @@ class BotOwnership:
                 connection.close()
 
     @trace_runtime('shutdown.total')
-    async def shutdown_core(self, core, timeout=8.0, *, keep_market_data=False, after_executor_checkpoint=None) -> bool:
+    async def shutdown_core(self, core, timeout=SHUTDOWN_TIMEOUT_SECONDS, *, deadline=None, keep_market_data=False,
+                            after_executor_checkpoint=None) -> bool:
         """Retain ownership until tasks stop; preserve uncertainty before cleanup.
 
         False means the host must exit without returning ownership to standby while
@@ -2432,7 +2452,11 @@ class BotOwnership:
         self._handoff_spot_outflow = None
         self.allow_new_orders = False
         self.reconciling = False
-        deadline = asyncio.get_running_loop().time() + timeout
+        now = asyncio.get_running_loop().time()
+        if deadline is None:
+            deadline = now + timeout
+        else:
+            timeout = max(0, deadline - now)
         strategy = core.strategy
         config_path = self.config_file_path
         scoped_recovery_enabled = self.scoped_recovery_enabled

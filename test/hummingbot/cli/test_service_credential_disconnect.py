@@ -78,6 +78,7 @@ async def test_stop_core_called_by_cleanup_does_not_await_its_own_task():
     service = host()
     service.stop_core = ServiceHost.stop_core.__get__(service)
     service.owner.allow_new_orders = False
+    service.owner.flush_shutdown_risk = AsyncMock(return_value=True)
     service.hb.trading_core = SimpleNamespace(strategy=None, connector_manager=SimpleNamespace(connectors={}), _is_running=False)
     service.credential_cleanup_task = asyncio.current_task()
     assert await asyncio.wait_for(service.stop_core(), .1)

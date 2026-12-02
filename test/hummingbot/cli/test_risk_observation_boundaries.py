@@ -6,7 +6,7 @@ import time
 from test.hummingbot.cli.test_service_availability import host
 from test.hummingbot.strategy_v2.test_mm_drawdown import runner
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy.exc import OperationalError
@@ -181,7 +181,7 @@ async def test_invalid_drawdown_checkpoint_does_not_log_false_recovery_between_p
 async def test_stop_finishes_cleanup_despite_optional_drawdown_view_failure(critical):
     item, strategy = await drawdown_host()
     strategy.mm_drawdown_status = MagicMock(side_effect=RuntimeError('private-view'))
-    item.owner = MagicMock()
+    item.owner = MagicMock(flush_shutdown_risk=AsyncMock(return_value=True))
     item.owner.shutdown_core = AsyncMock(side_effect=RuntimeError('critical-checkpoint') if critical else None,
                                          return_value=True)
     if critical:
@@ -189,7 +189,8 @@ async def test_stop_finishes_cleanup_despite_optional_drawdown_view_failure(crit
             await item.stop_core()
     else:
         assert await item.stop_core()
-    item.owner.shutdown_core.assert_awaited_once_with(item.hb.trading_core)
+    item.owner.shutdown_core.assert_awaited_once_with(item.hb.trading_core, deadline=ANY)
+    item.owner.flush_shutdown_risk.assert_awaited_once_with(item.owner.shutdown_core.call_args.kwargs['deadline'])
     assert not item.running and not item.owner.allow_new_orders
 
 

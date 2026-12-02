@@ -160,20 +160,6 @@ class VolatilityCheckpoints:
             if self._pending_pauses.get(policy.key) == policy:
                 self._pending_pauses.pop(policy.key)
 
-    async def flush_pending_pauses(self):
-        pending = self.pending_pauses()
-        if not pending:
-            return True
-
-        def save(connection, row, state):
-            self.persist_pending_pauses(state, row['database_now'], pending)
-            return True, True
-
-        if not await self.owner._retry_recovery_write(save):
-            return False
-        self.pauses_committed(pending)
-        return True
-
     async def checkpoint(self, policy, paused):
         if paused and self.attached:
             # Preserve the observation for the last verified account even if
