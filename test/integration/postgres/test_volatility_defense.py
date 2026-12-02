@@ -58,6 +58,55 @@ def test_stale_control_version_cannot_clear_pause(owned):
     assert owned.store.read()['recovery_state']['volatility_defense']['pauses']
 
 
+@pytest.mark.parametrize('account_uid', [None, 'account-B'], ids=['missing', 'changed'])
+@pytest.mark.parametrize('wait', ['row', 'after_update'])
+def test_pause_clear_rechecks_account_before_commit(owned, account_uid, wait):
+    from hummingbot.core.order_submission_guard import SubmissionBlocked
+
+    item = controller()
+    checkpoints(owned, item)
+    item._spread_policy.defense.state = 'paused'
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
+    before = owned.store.read()['recovery_state']['volatility_defense']
+    item._spread_policy.defense.state = 'reduced'
+    entered, resume = asyncio.Event(), threading.Event()
+
+    def observe(connection, cursor, statement, parameters, context, many):
+        if wait == 'row' and context.execution_options.get('ownership_row_writer') == 'owner_recovery':
+            owned.loop.call_soon_threadsafe(entered.set)
+        if wait == 'after_update' and statement.startswith('UPDATE bot_state SET recovery_state='):
+            owned.loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(5)
+
+    async def exercise():
+        signal = 'before_cursor_execute' if wait == 'row' else 'after_cursor_execute'
+        event.listen(owned.engine, signal, observe)
+        try:
+            with ExitStack() as locks:
+                if wait == 'row':
+                    locks.enter_context(owned.engine.begin()).execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                clearing = asyncio.create_task(item.sync_volatility_checkpoint())
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    owned.market.account_uid = account_uid
+                finally:
+                    resume.set()
+            with pytest.raises((ValueError, SubmissionBlocked)):
+                await asyncio.wait_for(clearing, 3)
+        finally:
+            event.remove(owned.engine, signal, observe)
+
+    owned.loop.run_until_complete(exercise())
+    assert item._volatility_saved_pause
+    assert owned.store.read()['recovery_state']['volatility_defense'] == before
+    restored = controller()
+    checkpoints(owned, restored)
+    assert restored._spread_policy.defense.state == 'paused'
+    restored._spread_policy.defense.state = 'reduced'
+    assert owned.loop.run_until_complete(restored.sync_volatility_checkpoint())
+    assert not owned.store.read()['recovery_state']['volatility_defense']['pauses']
+
+
 def test_stop_racing_first_pause_write_cannot_discard_known_breach(owned):
     item = controller()
     checkpoints(owned, item)

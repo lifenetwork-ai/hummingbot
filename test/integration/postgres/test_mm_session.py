@@ -290,7 +290,7 @@ def test_stale_session_id_cannot_switch_current_session(sessions):
     assert store.read()["control_version"] == 1
 
 
-@pytest.mark.parametrize('outcome', ['promote', 'stop', 'failed', 'lost_lock'])
+@pytest.mark.parametrize('outcome', ['promote', 'stop', 'failed', 'lost_lock', 'disconnect_on_promote', 'disconnect_on_reject'])
 def test_same_market_admin_switch_keeps_old_gate_until_owned_promotion(sessions, outcome):
     store, catalogue = sessions
     admin = AdminStore(store)
@@ -328,6 +328,26 @@ def test_same_market_admin_switch_keeps_old_gate_until_owned_promotion(sessions,
             assert not store.finish_profile_switch(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
                                                    target_id=new_id, advisory_lock=owner._advisory_lock_exists())
             assert store.read(publication=True)['recovery_summary']['profile_switch_pending']
+            return
+        if outcome in ('disconnect_on_promote', 'disconnect_on_reject'):
+            def lose_owner(connection, cursor, statement, *args):
+                if statement.startswith('UPDATE bot_state SET'):
+                    with store.engine.begin() as observer:
+                        assert observer.scalar(text('SELECT pg_terminate_backend(:pid, 1000)'), {'pid': owner.backend_pid})
+
+            event.listen(store.engine, 'before_cursor_execute', lose_owner)
+            try:
+                assert not store.finish_profile_switch(
+                    owner_uuid=owner.owner_uuid, owner_generation=owner.generation, target_id=new_id,
+                    error='profile_preparation_unavailable' if outcome == 'disconnect_on_reject' else None,
+                    advisory_lock=owner._advisory_lock_exists())
+            finally:
+                event.remove(store.engine, 'before_cursor_execute', lose_owner)
+            row = store.read()
+            assert (row['mm_session']['id'], row['control_version']) == (old_id, 1)
+            assert row['recovery_state']['mm_profile_switch']['target']['id'] == new_id
+            assert admin.command_by_id(receipt['id'])['status'] == receipt['status']
+            assert not session_events(store, old_id, event_type='session_switched')['items']
             return
         if outcome == 'stop':
             stopped = admin.command('stop-key', dict(action='stop', expected_version=1, session_id=old_id), catalogue=catalogue)

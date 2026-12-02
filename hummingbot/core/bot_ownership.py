@@ -715,12 +715,12 @@ class BotOwnership:
             raise self._lose_ownership('Ownership changed after the recovery write.', 'ownership_identity_mismatch')
         return result
 
-    async def _retry_recovery_write(self, change):
+    async def _retry_recovery_write(self, change, *, commit_if=None):
         """Retry only confirmed contention before the transaction can write."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 5
         while loop.time() < deadline:
-            result, cancelled = await self._drain_recovery_write(change, nowait=True)
+            result, cancelled = await self._drain_recovery_write(change, nowait=True, commit_if=commit_if)
             if cancelled is not None:
                 raise cancelled
             if result is not None:

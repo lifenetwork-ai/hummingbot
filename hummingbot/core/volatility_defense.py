@@ -184,9 +184,14 @@ class VolatilityCheckpoints:
             # account data disappears while Stop is draining this controller.
             self._pending_pauses[policy.key] = policy
             self.owner.schedule_shutdown_risk()
-        if account_identity(self.owner.connectors) != self.binding:
-            raise SubmissionBlocked('Volatility account binding changed')
         version, binding = self.owner.version, self.binding
+
+        def verified_account():
+            if account_identity(self.owner.connectors) != binding:
+                raise SubmissionBlocked('Volatility account binding changed')
+            return True
+
+        verified_account()
 
         def change(connection, row, state):
             if not paused and (row['control_version'] != version or state.get('halt')):
@@ -204,4 +209,5 @@ class VolatilityCheckpoints:
             if cancelled is not None:
                 raise cancelled
             return saved
-        return bool(await self.owner._retry_recovery_write(change))
+        # A clear can wait for a connection, the row lock or the UPDATE itself.
+        return bool(await self.owner._retry_recovery_write(change, commit_if=verified_account))

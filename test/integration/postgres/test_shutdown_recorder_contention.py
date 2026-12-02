@@ -27,18 +27,26 @@ def shutdown_host(owned, core):
     host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
                        asyncio.Event(), MagicMock())
     host.owner, host.hb = owned.owner, SimpleNamespace(trading_core=core)
-    host.owner._on_halt_pending = host._observer_wakeup.set
+    host.owner._on_halt_pending = host._wake_for_halt
     return host
 
 
-@pytest.mark.parametrize('halt_first', [True, False])
-def test_stop_persists_drawdown_before_blocked_observer_can_enter_close(owned, halt_first):
+@pytest.mark.parametrize('timing', ['before_stop', 'after_stop', 'running'])
+def test_stop_persists_drawdown_before_blocked_observer_can_enter_close(owned, timing, monkeypatch):
     with owned.engine.begin() as db:
         db.execute(text("UPDATE bot_state SET config_type='mm-session'"))
     assert owned.recorder.ensure_runtime_checkpoint()
     host = shutdown_host(owned, reconciliation_core(owned))
     host.bootstrap = AsyncMock()
     entered = asyncio.Event()
+    contended = asyncio.Event()
+    write = owned.owner._drain_recovery_write
+
+    async def observe_write(change, **kwargs):
+        result = await write(change, **kwargs)
+        if result == (None, None):
+            contended.set()
+        return result
 
     async def observe():
         entered.set()
@@ -52,12 +60,20 @@ def test_stop_persists_drawdown_before_blocked_observer_can_enter_close(owned, h
         try:
             async with owned.recorder.order_writes:
                 await asyncio.wait_for(entered.wait(), 2)
-                if halt_first:
-                    host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
-                host.stop.set()  # The event set by the service's SIGTERM handler.
-                await asyncio.sleep(0)
-                if not halt_first:
-                    host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+                if timing == 'running':
+                    monkeypatch.setattr(owned.owner, '_drain_recovery_write', observe_write)
+                    with owned.engine.begin() as blocker:
+                        blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                        host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+                        await asyncio.wait_for(contended.wait(), 2)
+                    assert not host.stop.is_set()
+                else:
+                    if timing == 'before_stop':
+                        host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+                    host.stop.set()
+                    await asyncio.sleep(0)
+                    if timing == 'after_stop':
+                        host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
                 assert not owned.owner.allow_new_orders
                 async with asyncio.timeout(2):
                     while not (owned.store.read()['recovery_state'] or {}).get('reason'):

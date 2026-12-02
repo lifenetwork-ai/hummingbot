@@ -525,10 +525,12 @@ class BotStateStore:
                                   source=pending['source'], principal=pending['principal'])
                 values = dict(control_version=version, mm_session=target,
                               recovery_state={key: value for key, value in recovery.items() if key != 'mm_profile_switch'})
-            connection.execute(update(BotState).where(*condition).values(**values))
-            if not error and halt_pending is not None and halt_pending():
-                # The risk writer cannot acquire this row until we finish. Roll back
-                # both the promotion and its history; the observer can reject the request.
+            write = update(BotState).where(*condition).values(**values)
+            if advisory_lock is not None:
+                write = write.where(advisory_lock)
+            updated = connection.execute(write).rowcount
+            if updated != 1 or (not error and halt_pending is not None and halt_pending()):
+                # Roll back the command status or session history along with the switch.
                 connection.rollback()
                 return False
             return not error

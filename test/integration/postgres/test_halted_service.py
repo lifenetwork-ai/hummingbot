@@ -39,7 +39,8 @@ def test_cold_unknown_send_keeps_process_owner_stop_and_recovery_api_available(p
         for _ in range(3):
             assert health(port, '/live')[0] == 200
             assert health(port, '/ready')[0] == 503
-            assert call(port, '/status')[1]['recovery']['halted']
+            code, status = call(port, '/status')
+            assert code == 200 and (status.get('recovery') or {}).get('halted') is True, (code, status)
             assert (store.read()['owner_uuid'], store.read()['owner_generation']) == identity
             time.sleep(.4)
         code, stopped = call(port, '/commands', key='stop-halted', body={

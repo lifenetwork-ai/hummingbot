@@ -98,6 +98,7 @@ class ServiceHost:
         self.mm_session = None
         self._mm_session_snapshot = None
         self._observer_wakeup = asyncio.Event()
+        self._halt_wakeup = asyncio.Event()
         self.mm_liquidity_state = None
         self.mm_overview_state = None
         self.overview_recovery_observer = None
@@ -615,7 +616,8 @@ class ServiceHost:
         self.observations.reporting = ((initial_state or {}).get("status") or {}).get("reporting") or {}
         self.owner = BotOwnership(self.engine, self.settings.bot_id, stopping=self.stop.is_set,
                                   scoped_recovery=self.settings.scoped_recovery_enabled,
-                                  on_outflow_terminal_pending=self.poll_outflow, on_halt_pending=self._observer_wakeup.set)
+                                  on_outflow_terminal_pending=self.poll_outflow,
+                                  on_halt_pending=partial(asyncio.get_running_loop().call_soon_threadsafe, self._wake_for_halt))
         self.catalogue = {kind: list_configs(kind) for kind in STRATEGY_TYPES}
         self.config_hashes = {kind: {name: hashlib.sha256(config_path(kind, name).read_bytes()).hexdigest()
                                      for name in files} for kind, files in self.catalogue.items()}
@@ -689,6 +691,21 @@ class ServiceHost:
                 Security.api_keys(connector)
             else:
                 load_connector_credentials(connector)
+
+    def _wake_for_halt(self):
+        self._halt_wakeup.set()
+        self._observer_wakeup.set()
+
+    async def _persist_runtime_halts(self):
+        # The observer can be waiting for a recorder action which itself raised the HALT.
+        while not self.stop.is_set():
+            await self._halt_wakeup.wait()
+            self._halt_wakeup.clear()
+            owner = self.owner
+            while owner.has_pending_halt and owner.connection is not None and not owner.lost and not self.stop.is_set():
+                await owner.flush_pending_halt()
+                if owner.has_pending_halt:
+                    await asyncio.sleep(.05)
 
     def strategy_stop(self, *args, **kwargs):
         reason = kwargs.get("mm_drawdown_reason")
@@ -1717,6 +1734,7 @@ class ServiceHost:
                 await shutdown.enter_async_context(self.owner.persist_shutdown_risk(deadline))
 
         stopping = asyncio.create_task(wait_for_stop())
+        halt_writer = asyncio.create_task(self._persist_runtime_halts())
         woken = asyncio.create_task(self._observer_wakeup.wait())
         noticed_startup = None
         try:
@@ -1736,8 +1754,9 @@ class ServiceHost:
                     woken = asyncio.create_task(self._observer_wakeup.wait())
         finally:
             stopping.cancel()
+            halt_writer.cancel()
             woken.cancel()
-            await asyncio.gather(stopping, woken, return_exceptions=True)
+            await asyncio.gather(stopping, halt_writer, woken, return_exceptions=True)
             await shutdown.aclose()
 
     async def close(self):
