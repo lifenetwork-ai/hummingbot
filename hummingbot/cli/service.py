@@ -823,8 +823,29 @@ class ServiceHost:
         return task
 
     async def _wait_outflow_stop(self, task, deadline):
-        done, _ = await asyncio.wait({task}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
-        if not done:
+        loop = asyncio.get_running_loop()
+        owner = self.owner
+        while not task.done() and loop.time() < deadline:
+            waiters = {task}
+            halt_waiter = None
+            if owner is not None and self.owner is owner and owner.connection is not None and not owner.lost:
+                if owner.has_pending_halt:
+                    if not await owner.flush_shutdown_risk(deadline):
+                        return False
+                    continue
+                # Wake for a late HALT so it can use the remaining Stop budget.
+                halt_waiter = asyncio.create_task(owner.wait_for_pending_halt())
+                waiters.add(halt_waiter)
+            try:
+                done, _ = await asyncio.wait(waiters, timeout=max(0, deadline - loop.time()),
+                                             return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                if halt_waiter is not None:
+                    halt_waiter.cancel()
+                    await asyncio.gather(halt_waiter, return_exceptions=True)
+            if not done:
+                break
+        if not task.done():
             self.log.warning("Spot terminal reconciliation is still running at the shutdown deadline.",
                              extra={'event': 'spot_outflow_shutdown_timeout'})
             return False

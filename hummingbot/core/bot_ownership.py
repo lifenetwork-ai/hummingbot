@@ -145,6 +145,7 @@ class BotOwnership:
         self._owner_last_read_at = 0.
         self._owner_read_task = None
         self._pending_halt = ((), None)
+        self._pending_halt_ready = asyncio.Event()
         self._halt_write_lock = asyncio.Lock()
         self._on_halt_pending = on_halt_pending
         self.lost = False
@@ -730,6 +731,9 @@ class BotOwnership:
     def has_pending_halt(self):
         return bool(self._pending_halt[0])
 
+    async def wait_for_pending_halt(self):
+        await self._pending_halt_ready.wait()
+
     @staticmethod
     def _record_pending_halts(state, pending, startup_evidence):
         if startup_evidence is not None:
@@ -755,12 +759,14 @@ class BotOwnership:
         if pending is not snapshot[0] or evidence is not snapshot[1]:
             # The DB worker compares a single snapshot identity before committing.
             self._pending_halt = (pending, evidence)
+            self._pending_halt_ready.set()
         if self._on_halt_pending is not None:
             self._on_halt_pending()
 
     def _acknowledge_pending_halts(self, snapshot):
         if self._pending_halt is snapshot:
             self._pending_halt = ((), None)
+            self._pending_halt_ready.clear()
 
     async def _require_recovery_async(self, reason, *, retry=True, **details):
         self._queue_recovery_halt(reason, **details)

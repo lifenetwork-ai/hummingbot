@@ -1,10 +1,10 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
-from hummingbot.core.bot_ownership import BotOwnership
+from hummingbot.core.bot_ownership import SHUTDOWN_TIMEOUT_SECONDS, BotOwnership
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders
 
@@ -220,9 +220,14 @@ async def test_connector_outage_outlasts_reconciliation_deadline_without_inventi
             item.owner.shutdown_core = AsyncMock(return_value=True)
             for path, status in (('/startup', 200), ('/live', 200), ('/ready', 503)):
                 assert (await host.health(SimpleNamespace(path=path))).status == status
+            loop = asyncio.get_running_loop()
+            before_stop = loop.time()
             assert await wait_for(host.stop_core(), 1)
+            after_stop = loop.time()
             assert task.cancelled() and host.start_task is None
-            item.owner.shutdown_core.assert_awaited_once_with(item.core)
+            item.owner.shutdown_core.assert_awaited_once_with(item.core, deadline=ANY)
+            deadline = item.owner.shutdown_core.await_args.kwargs['deadline']
+            assert before_stop + SHUTDOWN_TIMEOUT_SECONDS <= deadline <= after_stop + SHUTDOWN_TIMEOUT_SECONDS
         else:
             item.connector.ready = True
             if outcome == 'prior_halt':

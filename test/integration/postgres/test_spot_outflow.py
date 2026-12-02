@@ -19,7 +19,7 @@ from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeSchema
-from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, OrderFilledEvent
+from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, OrderCancelledEvent, OrderFilledEvent
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
 from hummingbot.core.order_submission_guard import SpotOutflowPending, SubmissionBlocked, session_order_scope
 from hummingbot.core.spot_outflow import SpotOutflowPolicy
@@ -468,16 +468,29 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
     assert owned.store.read()['recovery_state']['halt_kind'] == 'manual'
 
 
-def test_drawdown_stop_checkpoints_before_waiting_for_outflow_read(owned, monkeypatch):
+@pytest.mark.parametrize('arrival', ['before_checkpoint', 'while_waiting', 'while_postgres_locked'])
+def test_drawdown_stop_persists_halt_while_waiting_for_outflow_read(owned, monkeypatch, arrival):
     from test.integration.postgres.test_ownership import reconciliation_core
 
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings
+    from hummingbot.core.bot_ownership import BotOwnership
 
     session, _ = setup(owned)
     order = buy(owned, session)
     order.current_state = OrderState.CANCELED
+    order.update_exchange_order_id('1')
+    owned.market._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    owned.recorder._did_create_order(MarketEvent.BuyOrderCreated.value, owned.market, BuyOrderCreatedEvent(
+        timestamp=order.creation_timestamp, type=order.order_type, trading_pair=order.trading_pair,
+        amount=order.amount, price=order.price, order_id=order.client_order_id,
+        creation_timestamp=order.creation_timestamp, exchange_order_id='1'))
+    owned.recorder._did_cancel_order(MarketEvent.OrderCancelled.value, owned.market, OrderCancelledEvent(
+        timestamp=time.time(), order_id=order.client_order_id, exchange_order_id='1'))
+    assert owned.recorder.ensure_runtime_checkpoint()
+
     read_started, release_read, draining = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    blocked = asyncio.Event()
     core = reconciliation_core(owned)
     core.shutdown = AsyncMock()
     host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
@@ -485,6 +498,7 @@ def test_drawdown_stop_checkpoints_before_waiting_for_outflow_read(owned, monkey
     host.owner, host.hb = owned.owner, SimpleNamespace(trading_core=core)
     owned.owner._on_halt_pending = host._observer_wakeup.set
     original_wait = host._wait_outflow_stop
+    original_write = owned.owner._drain_recovery_write
     clock = owned.loop.time
     advance = 0.0
     monkeypatch.setattr(owned.loop, 'time', lambda: clock() + advance)
@@ -499,13 +513,24 @@ def test_drawdown_stop_checkpoints_before_waiting_for_outflow_read(owned, monkey
 
     async def wait(task, deadline):
         recovery = owned.store.read()['recovery_state']
-        assert recovery['halt_kind'] == 'manual' and recovery['reason'] == 'drawdown_global_limit'
+        assert recovery['halt_kind'] == ('manual' if arrival == 'before_checkpoint' else 'shutdown_pending')
         assert recovery['shutdown_incomplete']
         draining.set()
         return await original_wait(task, deadline)
 
+    async def write(change, **kwargs):
+        result = await original_write(change, **kwargs)
+        if result == (None, None):
+            blocked.set()
+        return result
+
+    async def wait_for_saved_halt():
+        while owned.owner.has_pending_halt:
+            await asyncio.sleep(.01)
+
     owned.market._request_order_update = status
     monkeypatch.setattr(host, '_wait_outflow_stop', wait)
+    monkeypatch.setattr(owned.owner, '_drain_recovery_write', write)
 
     async def exercise():
         nonlocal advance
@@ -514,14 +539,39 @@ def test_drawdown_stop_checkpoints_before_waiting_for_outflow_read(owned, monkey
         stop = None
         try:
             await asyncio.wait_for(read_started.wait(), 3)
-            host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+            if arrival == 'before_checkpoint':
+                host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
             stop = asyncio.create_task(host.stop_core())
             await asyncio.wait_for(draining.wait(), 3)
             assert not outflow.done() and not owned.owner.allow_new_orders
+            if arrival == 'while_postgres_locked':
+                with owned.engine.begin() as lock:
+                    lock.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                    host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+                    await asyncio.wait_for(blocked.wait(), 3)
+                    assert not outflow.done() and not stop.done()
+            elif arrival == 'while_waiting':
+                host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+            await asyncio.wait_for(wait_for_saved_halt(), 3)
+            assert owned.store.read()['recovery_state']['reason'] == 'drawdown_global_limit'
+            assert not outflow.done() and not stop.done()
             advance = 8.25
             done, _ = await asyncio.wait({stop}, timeout=1)
             assert stop in done and stop.result() is False
             assert not outflow.done()
+            # Drop the old physical owner session as on process loss, before
+            # the outstanding Spot Outflow read gets a chance to finish.
+            connection, owned.owner.connection = owned.owner.connection, None
+            connection.invalidate()
+            connection.close()
+            successor = BotOwnership(owned.engine, owned.store.bot_id)
+            try:
+                assert successor.try_acquire()
+                recovery = owned.store.read()['recovery_state']
+                assert recovery['halt_kind'] == 'manual' and recovery['reason'] == 'drawdown_global_limit'
+                assert recovery['shutdown_incomplete'] and not successor.allow_new_orders
+            finally:
+                successor.release()
         finally:
             release_read.set()
             await asyncio.gather(outflow, *([stop] if stop is not None else []), return_exceptions=True)
