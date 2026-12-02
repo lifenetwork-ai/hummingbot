@@ -2443,7 +2443,7 @@ class BotOwnership:
 
     @trace_runtime('shutdown.total')
     async def shutdown_core(self, core, timeout=SHUTDOWN_TIMEOUT_SECONDS, *, deadline=None, keep_market_data=False,
-                            after_executor_checkpoint=None) -> bool:
+                            after_initial_checkpoint=None, after_executor_checkpoint=None) -> bool:
         """Retain ownership until tasks stop; preserve uncertainty before cleanup.
 
         False means the host must exit without returning ownership to standby while
@@ -2515,6 +2515,21 @@ class BotOwnership:
             raise cancelled
         if begun is None:
             return False
+        if after_initial_checkpoint is not None:
+            if not await after_initial_checkpoint(deadline) or asyncio.get_running_loop().time() >= deadline:
+                return False
+            self.require_owner_connection()
+            if self.has_pending_halt:
+                # A last native fill can require operator review while draining.
+                if not await self.flush_shutdown_risk(deadline):
+                    return False
+                late_halt = True
+            elif not begun[0] and not late_halt:
+                # The outflow task can also persist its pending HALT as it exits.
+                recovery = (await self.observe_state())['recovery_state'] or {}
+                late_halt = recovery.get('halt_kind') == 'manual' or bool(recovery.get('reason'))
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
         was_halted, recoverable_shutdown, retiring, retain_data = begun
         was_halted = was_halted or late_halt
         recoverable_shutdown = recoverable_shutdown and not late_halt

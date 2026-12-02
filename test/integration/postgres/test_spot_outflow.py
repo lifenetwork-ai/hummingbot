@@ -363,6 +363,173 @@ def test_terminal_proof_backfills_actual_fills_then_releases_only_unfilled_remai
         assert not session.get(Order, "a").creation_pending
 
 
+@pytest.mark.parametrize('expires', [False, True], ids=['drains', 'deadline'])
+def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeypatch, expires):
+    from test.integration.postgres.test_ownership import reconciliation_core
+
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+
+    session, _ = setup(owned)
+    order = buy(owned, session)
+    order.update_exchange_order_id('1')
+    order.current_state = OrderState.CANCELED
+    stamp = str(int(time.time() * 1000))
+    detail = dict(ordId='1', clOrdId='a', instId='LIFE-USDT', side='buy', sz='5', px='10', state='canceled', accFillSz='2', uTime=stamp)
+    owned.market._request_order_update = AsyncMock(return_value=dict(code='0', data=[detail]))
+    owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[dict(
+        tradeId='1', billId='2', ordId='1', fillSz='2', fillPx='10', fee='-.2', feeCcy='USDT', ts=str(int(stamp) - 1000))]))
+    owned.market._trade_update_from_fill = MethodType(OkxExchange._trade_update_from_fill, owned.market)
+    owned.market.trade_fee_schema.return_value = TradeFeeSchema()
+
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                       asyncio.Event(), MagicMock())
+    host.owner, host.hb, host.running = owner, SimpleNamespace(trading_core=core), True
+    owner._on_halt_pending = host._observer_wakeup.set
+    checkpoint_contended = asyncio.Event()
+    committing_fill, release_fill = threading.Event(), threading.Event()
+    fill_connection = None
+    original_write = owner._drain_recovery_write
+    clock = owned.loop.time
+    advance = 0.0
+    monkeypatch.setattr(owned.loop, 'time', lambda: clock() + advance)
+
+    async def write(change, **kwargs):
+        result = await original_write(change, **kwargs)
+        if result == (None, None):
+            checkpoint_contended.set()
+        return result
+
+    def identify_fill(connection, cursor, statement, *args):
+        nonlocal fill_connection
+        if statement.startswith('INSERT INTO trade_fills'):
+            fill_connection = connection
+
+    def hold_fill_commit(connection):
+        if connection is fill_connection:
+            committing_fill.set()
+            assert release_fill.wait(5)
+
+    async def shutdown(**kwargs):
+        with owned.manager.get_new_session() as db:
+            assert db.query(TradeFill).count() == 1
+        recovery = owned.store.read()['recovery_state']
+        assert recovery['halt_kind'] == 'manual' and recovery['reason'] == 'drawdown_global_limit'
+        assert recovery['runtime_active'] and recovery['shutdown_incomplete']
+        return False  # Leave terminal-order cleanup unproven in this test.
+
+    monkeypatch.setattr(owner, '_drain_recovery_write', write)
+    core.shutdown = AsyncMock(side_effect=shutdown)
+
+    async def exercise():
+        nonlocal advance
+        host.poll_outflow()
+        outflow = host.outflow_task
+        assert outflow is not None
+        stop = None
+        try:
+            assert await asyncio.to_thread(committing_fill.wait, 3)
+            host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+            stop = asyncio.create_task(host.stop_core())
+            await asyncio.wait_for(checkpoint_contended.wait(), 3)
+            recovery = owned.store.read()['recovery_state']
+            assert recovery['runtime_active'] and not recovery.get('halt')
+            assert owner.has_pending_halt
+            assert not outflow.done() and not owner.allow_new_orders
+            core.shutdown.assert_not_awaited()
+            if expires:
+                advance = 8.25
+                done, _ = await asyncio.wait({stop}, timeout=1)
+                assert stop in done and stop.result() is False
+                assert host.outflow_task is outflow and not outflow.done() and owner.terminal_tasks
+                with pytest.raises(SubmissionBlocked, match='Stop all order-producing/transport tasks'):
+                    owner.release()
+            release_fill.set()
+            assert not await asyncio.wait_for(stop, 3)
+            await asyncio.gather(outflow, return_exceptions=True)
+            assert not owner.has_pending_halt
+        finally:
+            release_fill.set()
+            await asyncio.gather(outflow, *([stop] if stop is not None else []), return_exceptions=True)
+
+    event.listen(owned.engine, 'before_cursor_execute', identify_fill)
+    event.listen(owned.engine, 'commit', hold_fill_commit)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'commit', hold_fill_commit)
+        event.remove(owned.engine, 'before_cursor_execute', identify_fill)
+
+    assert core.shutdown.await_count == int(not expires)
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 1
+    assert owned.store.read()['recovery_state']['halt_kind'] == 'manual'
+
+
+def test_drawdown_stop_checkpoints_before_waiting_for_outflow_read(owned, monkeypatch):
+    from test.integration.postgres.test_ownership import reconciliation_core
+
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+
+    session, _ = setup(owned)
+    order = buy(owned, session)
+    order.current_state = OrderState.CANCELED
+    read_started, release_read, draining = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    core = reconciliation_core(owned)
+    core.shutdown = AsyncMock()
+    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                       asyncio.Event(), MagicMock())
+    host.owner, host.hb = owned.owner, SimpleNamespace(trading_core=core)
+    owned.owner._on_halt_pending = host._observer_wakeup.set
+    original_wait = host._wait_outflow_stop
+    clock = owned.loop.time
+    advance = 0.0
+    monkeypatch.setattr(owned.loop, 'time', lambda: clock() + advance)
+
+    async def status(requested):
+        read_started.set()
+        try:
+            await release_read.wait()
+        except asyncio.CancelledError:
+            await release_read.wait()
+            raise
+
+    async def wait(task, deadline):
+        recovery = owned.store.read()['recovery_state']
+        assert recovery['halt_kind'] == 'manual' and recovery['reason'] == 'drawdown_global_limit'
+        assert recovery['shutdown_incomplete']
+        draining.set()
+        return await original_wait(task, deadline)
+
+    owned.market._request_order_update = status
+    monkeypatch.setattr(host, '_wait_outflow_stop', wait)
+
+    async def exercise():
+        nonlocal advance
+        host.poll_outflow()
+        outflow = host.outflow_task
+        stop = None
+        try:
+            await asyncio.wait_for(read_started.wait(), 3)
+            host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+            stop = asyncio.create_task(host.stop_core())
+            await asyncio.wait_for(draining.wait(), 3)
+            assert not outflow.done() and not owned.owner.allow_new_orders
+            advance = 8.25
+            done, _ = await asyncio.wait({stop}, timeout=1)
+            assert stop in done and stop.result() is False
+            assert not outflow.done()
+        finally:
+            release_read.set()
+            await asyncio.gather(outflow, *([stop] if stop is not None else []), return_exceptions=True)
+
+    owned.loop.run_until_complete(exercise())
+    core.shutdown.assert_not_awaited()
+
+
 def test_large_window_rebuild_has_bounded_queries_and_no_sql_on_projection_or_reservation(owned):
     _, catalogue = setup(owned, window_seconds=60)
     historical_fill(owned)

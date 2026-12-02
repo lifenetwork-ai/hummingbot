@@ -773,7 +773,8 @@ class ServiceHost:
         self.running, self.phase, self.error = False, "halted", "RecoveryRequired"
         core = self.hb.trading_core
         if (self.start_task is not None or core.strategy is not None
-                or core.connector_manager.connectors or getattr(core, "_is_running", False)):
+                or core.connector_manager.connectors or getattr(core, "_is_running", False)
+                or (self.outflow_task is not None and not self.outflow_task.done())):
             if not await self.stop_core():
                 raise RuntimeError("HALT cleanup did not complete; process recovery is required.")
             self.halt_requested = False
@@ -785,11 +786,9 @@ class ServiceHost:
         self.random_repeat = None
         self.running = False
         self.owner.allow_new_orders = False
+        outflow_task = self._cancel_outflow()
         if self.automatic_order_recovery is not None:
             await self.automatic_order_recovery.close()
-        if self.outflow_task is not None and not self.outflow_task.done():
-            self.outflow_task.cancel()
-            await asyncio.gather(self.outflow_task, return_exceptions=True)
         strategy = self.hb.trading_core.strategy
         if strategy is not None and isinstance(getattr(getattr(strategy, "config", None), "mm_drawdown_scope", None), dict):
             self.observations.capture_drawdown(strategy, self.availability)
@@ -803,12 +802,36 @@ class ServiceHost:
             return False
         core = self.hb.trading_core
         if core.strategy is None and not core.connector_manager.connectors and not core._is_running:
-            return True
+            return outflow_task is None or (await self.owner.flush_shutdown_risk(deadline)
+                                            and await self._wait_outflow_stop(outflow_task, deadline))
+        options = {}
+        if outflow_task is not None:
+            # Preserve the first recovery checkpoint before waiting for a fill
+            # already issued by the recorder, then settle it before order proof.
+            options['after_initial_checkpoint'] = partial(self._wait_outflow_stop, outflow_task)
         if keep_market_data:
             self.profile_switch.retain_valuation_books(strategy)
-            return await self.owner.shutdown_core(core, deadline=deadline, keep_market_data=True,
-                                                  after_executor_checkpoint=self.profile_switch.start_history)
-        return await self.owner.shutdown_core(core, deadline=deadline)
+            options.update(keep_market_data=True, after_executor_checkpoint=self.profile_switch.start_history)
+        return await self.owner.shutdown_core(core, deadline=deadline, **options)
+
+    def _cancel_outflow(self):
+        task = self.outflow_task
+        if task is None or task.done():
+            return None
+        if not task.cancelling():
+            task.cancel()
+        return task
+
+    async def _wait_outflow_stop(self, task, deadline):
+        done, _ = await asyncio.wait({task}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+        if not done:
+            self.log.warning("Spot terminal reconciliation is still running at the shutdown deadline.",
+                             extra={'event': 'spot_outflow_shutdown_timeout'})
+            return False
+        await asyncio.gather(task, return_exceptions=True)
+        if self.outflow_task is task:
+            self.outflow_task = None
+        return True
 
     def _retire_profile_switch(self):
         preparation, self.profile_switch = self.profile_switch, None
@@ -1327,7 +1350,8 @@ class ServiceHost:
 
     def poll_outflow(self, *, terminal_guard=None):
         from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
-        guard = getattr(self.owner, "spot_outflow", None)
+        owner = self.owner
+        guard = getattr(owner, "spot_outflow", None)
         if (not isinstance(guard, SpotOutflowGuard) or guard.initializing or self.stop.is_set()
                 or (self.outflow_task is not None and not self.outflow_task.done())):
             return
@@ -1365,6 +1389,12 @@ class ServiceHost:
                 guard.reason_code = "spot_outflow_observation_unavailable"
                 self.next_outflow_poll = self._outflow_retry_at = time.monotonic() + self.availability.fail(
                     "spot_outflow", "spot_outflow_observation_unavailable", error, retry=True)
+            finally:
+                # The recorder can hold bot_state past the Stop deadline.
+                # Once it drains, allow the same owner to persist queued HALT.
+                if (self.owner is owner and getattr(owner, 'has_pending_halt', False) is True
+                        and owner.connection is not None and not owner.lost):
+                    await owner.flush_pending_halt()
         self.outflow_task = asyncio.create_task(observe(), context=Context() if terminal_guard is not None else None)
 
     async def capture_liquidity_observation(self):
@@ -1690,6 +1720,7 @@ class ServiceHost:
             await asyncio.gather(stopping, woken, return_exceptions=True)
 
     async def close(self):
+        from hummingbot.core.bot_ownership import SHUTDOWN_TIMEOUT_SECONDS
         from hummingbot.core.order_submission_guard import install_guard
         self.running, self.phase = False, "stopping"
         self._publication_closing = True
@@ -1739,7 +1770,11 @@ class ServiceHost:
             except Exception:
                 self.log.error("Service cleanup incomplete; ownership retained until process exit.")
                 return False
-        # Ownership loss skips stop_core. Drain any handoff reader before disposing its pool.
+        # Ownership loss skips stop_core. Drain its remaining I/O before disposing the pool.
+        outflow_task = self._cancel_outflow()
+        if outflow_task is not None:
+            if not await self._wait_outflow_stop(outflow_task, asyncio.get_running_loop().time() + SHUTDOWN_TIMEOUT_SECONDS):
+                return False
         self._retire_profile_switch()
         await self._wait_profile_cleanup()
         install_guard(None)
