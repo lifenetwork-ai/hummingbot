@@ -7,7 +7,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
@@ -145,7 +145,8 @@ class BotOwnership:
         self._owner_last_read_at = 0.
         self._owner_read_task = None
         self._pending_halt = ((), None)
-        self._pending_halt_ready = asyncio.Event()
+        self._shutdown_halt_deadlines = []
+        self._shutdown_halt_writer = None
         self._halt_write_lock = asyncio.Lock()
         self._on_halt_pending = on_halt_pending
         self.lost = False
@@ -731,8 +732,45 @@ class BotOwnership:
     def has_pending_halt(self):
         return bool(self._pending_halt[0])
 
-    async def wait_for_pending_halt(self):
-        await self._pending_halt_ready.wait()
+    @asynccontextmanager
+    async def persist_shutdown_halts(self, deadline):
+        """Keep one owner-fenced HALT writer available across all shutdown waits."""
+        self._shutdown_halt_deadlines.append(deadline)
+        try:
+            self._schedule_shutdown_halt()
+            yield
+        finally:
+            try:
+                # A callback can enqueue a HALT and raise before the writer's first turn.
+                # Keep the final scope active until that write has used its remaining budget.
+                while len(self._shutdown_halt_deadlines) == 1 and self._shutdown_halt_writer is not None:
+                    from hummingbot.connector.markets_recorder import MarketsRecorder
+
+                    _, cancelled = await MarketsRecorder._drain_order_job(self._shutdown_halt_writer)
+                    if cancelled is not None:
+                        raise cancelled
+            finally:
+                self._shutdown_halt_deadlines.remove(deadline)
+
+    def _schedule_shutdown_halt(self):
+        writer = self._shutdown_halt_writer
+        if (self._shutdown_halt_deadlines and self.has_pending_halt and (writer is None or writer.done())
+                and self.connection is not None and not self.lost):
+            self._shutdown_halt_writer = asyncio.create_task(self._persist_shutdown_halts(self.connection))
+
+    async def _persist_shutdown_halts(self, physical):
+        loop = asyncio.get_running_loop()
+        try:
+            while (self._shutdown_halt_deadlines and self.has_pending_halt and self.connection is physical
+                   and not self.lost and loop.time() < max(self._shutdown_halt_deadlines)):
+                # Each NOWAIT attempt releases the writer lock between retries so the
+                # initial and final shutdown checkpoints can also commit this HALT.
+                await self.flush_pending_halt()
+                if self.has_pending_halt and self._shutdown_halt_deadlines:
+                    remaining = max(self._shutdown_halt_deadlines) - loop.time()
+                    await asyncio.sleep(max(0, min(.05, remaining)))
+        finally:
+            self._shutdown_halt_writer = None
 
     @staticmethod
     def _record_pending_halts(state, pending, startup_evidence):
@@ -759,14 +797,13 @@ class BotOwnership:
         if pending is not snapshot[0] or evidence is not snapshot[1]:
             # The DB worker compares a single snapshot identity before committing.
             self._pending_halt = (pending, evidence)
-            self._pending_halt_ready.set()
+            self._schedule_shutdown_halt()
         if self._on_halt_pending is not None:
             self._on_halt_pending()
 
     def _acknowledge_pending_halts(self, snapshot):
         if self._pending_halt is snapshot:
             self._pending_halt = ((), None)
-            self._pending_halt_ready.clear()
 
     async def _require_recovery_async(self, reason, *, retry=True, **details):
         self._queue_recovery_halt(reason, **details)
@@ -861,9 +898,9 @@ class BotOwnership:
         return bool(saved) and not self.has_pending_halt and (volatility is None or not volatility.pending_pauses())
 
     def require_recovery(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None):
-        if self._on_halt_pending is not None:
-            # Managed callbacks can run inside order/recorder processing. The
-            # observer owns persistence, while the send gate closes immediately.
+        if self._on_halt_pending is not None or self._shutdown_halt_deadlines:
+            # A callback inside recorder processing must close the gate immediately.
+            # The observer or the active shutdown writer persists its evidence.
             self._queue_recovery_halt(reason, runtime_reason=runtime_reason, component=component, task=task, task_state=task_state)
             return
         self.allow_new_orders = False
@@ -2426,6 +2463,9 @@ class BotOwnership:
             raise SubmissionBlocked("Drain the physical ownership read before releasing its session.")
         if any(not task.done() for task in self.submission_tasks | self.terminal_tasks | set(self.transport_tasks)) or self.account_token:
             raise SubmissionBlocked("Stop all order-producing/transport tasks before releasing ownership.")
+        if (self.has_pending_halt and self.connection is not None and not self.lost
+                and not self.connection.closed and not self.connection.invalidated):
+            raise SubmissionBlocked("Persist pending HALT before releasing ownership.")
         connection, self.connection = self.connection, None
         if connection is not None:
             if connection.closed or connection.invalidated:
@@ -2463,6 +2503,15 @@ class BotOwnership:
             deadline = now + timeout
         else:
             timeout = max(0, deadline - now)
+        async with self.persist_shutdown_halts(deadline):
+            stopped = await self._shutdown_core(core, timeout, deadline, keep_market_data,
+                                                after_initial_checkpoint, after_executor_checkpoint)
+        if stopped and self.has_pending_halt:
+            return await self.flush_shutdown_risk(deadline)
+        return stopped
+
+    async def _shutdown_core(self, core, timeout, deadline, keep_market_data,
+                             after_initial_checkpoint, after_executor_checkpoint):
         strategy = core.strategy
         config_path = self.config_file_path
         scoped_recovery_enabled = self.scoped_recovery_enabled

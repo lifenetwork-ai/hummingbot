@@ -744,29 +744,33 @@ class ServiceHost:
                                  return_exceptions=True)
             raise
 
-    async def stop_core(self, *, keep_market_data=False):
+    async def stop_core(self, *, keep_market_data=False, deadline=None):
         from hummingbot.core.bot_ownership import SHUTDOWN_TIMEOUT_SECONDS
 
-        deadline = asyncio.get_running_loop().time() + SHUTDOWN_TIMEOUT_SECONDS
+        if deadline is None:
+            deadline = asyncio.get_running_loop().time() + SHUTDOWN_TIMEOUT_SECONDS
         previous_wait = self.observer_wait_until
         stop_wait = max(previous_wait or 0, time.monotonic() + STOP_OBSERVER_WAIT_SECONDS)
         self.observer_wait_until = stop_wait
         try:
-            try:
-                if not keep_market_data and self.profile_switch is not None:
-                    self.profile_switch.cancel_preparation()
-                stopped = await self._stop_core(keep_market_data=keep_market_data, deadline=deadline)
-            finally:
-                # Profile book release can wait on another consumer. Start it
-                # after the runtime has had its chance to checkpoint and stop.
-                if not keep_market_data:
-                    self._retire_profile_switch()
-                risk_stored = await self.owner.flush_shutdown_risk(deadline)
-            return stopped and risk_stored and await self._wait_profile_cleanup(deadline)
+            async with self.owner.persist_shutdown_halts(deadline):
+                try:
+                    if not keep_market_data and self.profile_switch is not None:
+                        self.profile_switch.cancel_preparation()
+                    stopped = await self._stop_core(keep_market_data=keep_market_data, deadline=deadline)
+                finally:
+                    if not keep_market_data:
+                        self._retire_profile_switch()
+                if stopped and self._profile_cleanup_task is not None:
+                    stopped = await self.owner.flush_shutdown_risk(deadline) and await self._wait_profile_cleanup(deadline)
         finally:
-            if self.observer_wait_until == stop_wait:
-                self.observer_wait_until = previous_wait
-            self.observer_progress_at = time.monotonic()
+            try:
+                risk_stored = await self.owner.flush_shutdown_risk(deadline)
+            finally:
+                if self.observer_wait_until == stop_wait:
+                    self.observer_wait_until = previous_wait
+                self.observer_progress_at = time.monotonic()
+        return stopped and risk_stored
 
     async def _stop_for_halt(self):
         self.owner.allow_new_orders = False
@@ -823,29 +827,8 @@ class ServiceHost:
         return task
 
     async def _wait_outflow_stop(self, task, deadline):
-        loop = asyncio.get_running_loop()
-        owner = self.owner
-        while not task.done() and loop.time() < deadline:
-            waiters = {task}
-            halt_waiter = None
-            if owner is not None and self.owner is owner and owner.connection is not None and not owner.lost:
-                if owner.has_pending_halt:
-                    if not await owner.flush_shutdown_risk(deadline):
-                        return False
-                    continue
-                # Wake for a late HALT so it can use the remaining Stop budget.
-                halt_waiter = asyncio.create_task(owner.wait_for_pending_halt())
-                waiters.add(halt_waiter)
-            try:
-                done, _ = await asyncio.wait(waiters, timeout=max(0, deadline - loop.time()),
-                                             return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                if halt_waiter is not None:
-                    halt_waiter.cancel()
-                    await asyncio.gather(halt_waiter, return_exceptions=True)
-            if not done:
-                break
-        if not task.done():
+        done, _ = await asyncio.wait({task}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+        if not done:
             self.log.warning("Spot terminal reconciliation is still running at the shutdown deadline.",
                              extra={'event': 'spot_outflow_shutdown_timeout'})
             return False
@@ -1742,13 +1725,19 @@ class ServiceHost:
 
     async def close(self):
         from hummingbot.core.bot_ownership import SHUTDOWN_TIMEOUT_SECONDS
-        from hummingbot.core.order_submission_guard import install_guard
+        deadline = asyncio.get_running_loop().time() + SHUTDOWN_TIMEOUT_SECONDS
         self.running, self.phase = False, "stopping"
         self._publication_closing = True
         if self.owner is not None:
             self.owner.begin_shutdown()
-            if self.automatic_order_recovery is not None:
-                await self.automatic_order_recovery.close()
+            async with self.owner.persist_shutdown_halts(deadline):
+                return await self._close(deadline)
+        return await self._close(deadline)
+
+    async def _close(self, deadline):
+        from hummingbot.core.order_submission_guard import install_guard
+        if self.automatic_order_recovery is not None:
+            await self.automatic_order_recovery.close()
         if self.recovery_task is not None:
             self.recovery_task.cancel()
             await asyncio.gather(self.recovery_task, return_exceptions=True)
@@ -1782,7 +1771,7 @@ class ServiceHost:
             # Any cleanup error keeps the lock until OS process teardown. The
             # deadline must remain armed when this returns False.
             try:
-                if not await self.stop_core():
+                if not await self.stop_core(deadline=deadline):
                     return False
                 row = self.owner.check_owner()
                 self.owner.store.publish(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
@@ -1794,7 +1783,7 @@ class ServiceHost:
         # Ownership loss skips stop_core. Drain its remaining I/O before disposing the pool.
         outflow_task = self._cancel_outflow()
         if outflow_task is not None:
-            if not await self._wait_outflow_stop(outflow_task, asyncio.get_running_loop().time() + SHUTDOWN_TIMEOUT_SECONDS):
+            if not await self._wait_outflow_stop(outflow_task, deadline):
                 return False
         self._retire_profile_switch()
         await self._wait_profile_cleanup()

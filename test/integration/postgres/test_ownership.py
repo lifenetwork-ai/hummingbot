@@ -159,6 +159,9 @@ def test_managed_fill_callback_queues_halt_without_waiting_for_postgres(owned):
             assert not owner.lost and not owner.allow_new_orders
             await owner.flush_pending_halt()
             assert owner.has_pending_halt
+            with pytest.raises(SubmissionBlocked, match='Persist pending HALT'):
+                owner.release()
+            assert owner.connection is not None and not owner.lost
         await owner.flush_pending_halt()
 
     owned.loop.run_until_complete(exercise())

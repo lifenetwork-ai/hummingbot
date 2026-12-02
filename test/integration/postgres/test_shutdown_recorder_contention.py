@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from test.integration.postgres.test_order_recorder_liveness import tracked_fill as tracked_fill_fixture
 from test.integration.postgres.test_ownership import assistant, owned as owned_fixture, reconciliation_core, send
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
@@ -14,11 +14,113 @@ from sqlalchemy.exc import OperationalError
 
 from hummingbot.cli.service import ServiceHost
 from hummingbot.cli.service_processes import probe_health
+from hummingbot.client.config.runtime_config import RuntimeSettings
+from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.model.trade_fill import TradeFill
 
 owned = owned_fixture
 tracked_fill = tracked_fill_fixture
+
+
+def shutdown_host(owned, core):
+    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                       asyncio.Event(), MagicMock())
+    host.owner, host.hb = owned.owner, SimpleNamespace(trading_core=core)
+    host.owner._on_halt_pending = host._observer_wakeup.set
+    return host
+
+
+@pytest.mark.parametrize('stage', ['core_shutdown', 'terminal_tasks', 'profile_cleanup', 'service_close'])
+def test_successor_keeps_halt_raised_while_shutdown_is_waiting(owned, monkeypatch, stage):
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE bot_state SET config_type='mm-session'"))
+    assert owned.recorder.ensure_runtime_checkpoint()
+    core = reconciliation_core(owned)
+    owner = owned.owner
+    host = shutdown_host(owned, core)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    clock = owned.loop.time
+    advance = 0.0
+    monkeypatch.setattr(owned.loop, 'time', lambda: clock() + advance)
+
+    async def blocked(**kwargs):
+        waiting.set()
+        await release.wait()
+        return True
+
+    async def terminal_request():
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await blocked()
+            raise
+
+    async def wait_for_commit():
+        while owner.has_pending_halt:
+            await asyncio.sleep(.01)
+
+    async def exercise():
+        nonlocal advance
+        terminal = None
+        core.shutdown = blocked if stage == 'core_shutdown' else AsyncMock(return_value=True)
+        if stage == 'terminal_tasks':
+            terminal = asyncio.create_task(terminal_request())
+            owner.terminal_tasks.add(terminal)
+        elif stage == 'profile_cleanup':
+            host.profile_switch = SimpleNamespace(cancel_preparation=MagicMock(), close=blocked)
+        elif stage == 'service_close':
+            host.funding.close = blocked
+        stop = asyncio.create_task(host.close() if stage == 'service_close' else host.stop_core())
+        try:
+            await asyncio.wait_for(waiting.wait(), 3)
+            initial = owned.store.read()['recovery_state']
+            if stage in ('core_shutdown', 'terminal_tasks'):
+                assert initial['halt_kind'] == 'shutdown_pending'
+            elif stage == 'profile_cleanup':
+                assert not initial.get('runtime_active') and not initial.get('shutdown_incomplete')
+            host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+            assert owner.has_pending_halt and not owner.allow_new_orders
+            await asyncio.wait_for(wait_for_commit(), 3)
+            assert owned.store.read()['recovery_state']['reason'] == 'drawdown_global_limit'
+            assert not stop.done() and not release.is_set()
+            if stage != 'service_close':
+                advance = 8.25
+                assert await asyncio.wait_for(stop, 1) is False
+            # Lose the old session while cleanup is still incomplete, as on process exit.
+            connection, owner.connection = owner.connection, None
+            connection.invalidate()
+            connection.close()
+            successor = BotOwnership(owned.engine, owned.store.bot_id)
+            try:
+                assert successor.try_acquire()
+                saved = owned.store.read()['recovery_state']
+                assert saved['halt_kind'] == 'manual' and saved['reason'] == 'drawdown_global_limit'
+                assert (saved.get('automatic_recovery') or {}).get('phase') != 'bootstrapping_recovery'
+                assert not successor.allow_new_orders
+            finally:
+                successor.release()
+        finally:
+            stop.cancel()
+            release.set()
+            await asyncio.gather(stop, *([terminal] if terminal is not None else []), return_exceptions=True)
+
+    owned.loop.run_until_complete(exercise())
+
+
+def test_service_close_drains_halt_raised_immediately_before_cleanup_fails(owned):
+    host = shutdown_host(owned, reconciliation_core(owned))
+
+    async def failed_cleanup():
+        host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+        raise RuntimeError('cleanup interrupted')
+
+    host.funding.close = failed_cleanup
+    with pytest.raises(RuntimeError, match='cleanup interrupted'):
+        owned.loop.run_until_complete(host.close())
+    saved = owned.store.read()['recovery_state']
+    assert saved.get('reason') == 'drawdown_global_limit'
+    assert saved['halt_kind'] == 'manual' and not owned.owner.has_pending_halt
 
 
 @pytest.mark.parametrize('outcome', ['drained', 'deadline', 'superseded'])
