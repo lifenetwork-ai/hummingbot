@@ -228,6 +228,116 @@ def test_pending_halt_blocks_prepare_and_cannot_be_cleared_by_clean_shutdown(own
     assert not recovery.get('shutdown_incomplete')
 
 
+@pytest.mark.parametrize('stage', ['initial', 'final'])
+@pytest.mark.parametrize('arrival', ['row_contention', 'write_in_flight', 'commit_in_flight'])
+def test_shutdown_checkpoint_includes_halt_queued_during_write(owned, monkeypatch, stage, arrival):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    with owned.engine.begin() as connection:
+        connection.execute(text("UPDATE bot_state SET config_type='mm-session'"))
+    assert owned.recorder.ensure_runtime_checkpoint()
+    owner._on_halt_pending = asyncio.Event().set
+    entered_shutdown = asyncio.Event()
+    finish_shutdown = asyncio.Event()
+    blocked_attempt = asyncio.Event()
+    update_ready, allow_update = threading.Event(), threading.Event()
+    checkpoint_connection = None
+    rolled_back = threading.Event()
+    original_write = owner._drain_recovery_write
+
+    async def write(change, **kwargs):
+        result = await original_write(change, **kwargs)
+        if result == (None, None):
+            blocked_attempt.set()
+        return result
+
+    def block_checkpoint():
+        update_ready.set()
+        assert allow_update.wait(5)
+
+    def hold_update(connection, cursor, statement, *args):
+        nonlocal checkpoint_connection
+        if ((stage == 'initial' or entered_shutdown.is_set()) and checkpoint_connection is None
+                and statement.startswith('UPDATE bot_state SET recovery_state=')):
+            checkpoint_connection = connection
+            if arrival == 'write_in_flight':
+                block_checkpoint()
+
+    def hold_commit(connection):
+        if connection is checkpoint_connection:
+            block_checkpoint()
+
+    def observe_rollback(connection):
+        if connection is checkpoint_connection:
+            rolled_back.set()
+
+    async def shutdown(**kwargs):
+        entered_shutdown.set()
+        if stage == 'initial':
+            return False  # Emulate an interruption before the final checkpoint.
+        await finish_shutdown.wait()
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = AsyncMock(side_effect=shutdown)
+
+    def queue_halt():
+        owner.require_recovery('volatility_binding_mismatch')
+        assert owner.has_pending_halt and not owner.allow_new_orders
+
+    async def exercise():
+        stopping = asyncio.create_task(owner.shutdown_core(core))
+        try:
+            if stage == 'final':
+                await asyncio.wait_for(entered_shutdown.wait(), 3)
+            if arrival == 'row_contention':
+                with owned.engine.begin() as blocker:
+                    blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                    finish_shutdown.set()
+                    await asyncio.wait_for(blocked_attempt.wait(), 3)
+                    queue_halt()
+            else:
+                finish_shutdown.set()
+                assert await asyncio.to_thread(update_ready.wait, 3)
+                queue_halt()
+                allow_update.set()
+            assert await asyncio.wait_for(stopping, 3) is (stage == 'final')
+        finally:
+            allow_update.set()
+            finish_shutdown.set()
+            if not stopping.done():
+                stopping.cancel()
+            await asyncio.gather(stopping, return_exceptions=True)
+
+    transaction_event, callback = ('commit', hold_commit) if arrival == 'commit_in_flight' else ('rollback', observe_rollback)
+    if arrival == 'row_contention':
+        monkeypatch.setattr(owner, '_drain_recovery_write', write)
+    else:
+        event.listen(owned.engine, 'before_cursor_execute', hold_update)
+        event.listen(owned.engine, transaction_event, callback)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        if arrival != 'row_contention':
+            event.remove(owned.engine, 'before_cursor_execute', hold_update)
+            event.remove(owned.engine, transaction_event, callback)
+
+    assert rolled_back.is_set() is (arrival == 'write_in_flight')
+    assert not owner.has_pending_halt
+    recovery = owned.store.read()['recovery_state']
+    assert recovery['halt'] and recovery['halt_kind'] == 'manual'
+    assert recovery['reason'] == 'volatility_binding_mismatch'
+    assert bool(recovery.get('shutdown_incomplete')) is (stage == 'initial')
+    owner.release()
+    successor = BotOwnership(owned.engine, owned.store.bot_id)
+    try:
+        assert successor.try_acquire()
+        assert owned.store.read()['recovery_state']['halt_kind'] == 'manual'
+        assert not successor.allow_new_orders
+    finally:
+        successor.release()
+
+
 class Throttler:
     def __init__(self, enter=None, release=None):
         self.enter = enter

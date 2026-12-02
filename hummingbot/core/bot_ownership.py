@@ -143,8 +143,7 @@ class BotOwnership:
         self.backend_pid = None
         self._owner_last_read_at = 0.
         self._owner_read_task = None
-        self._pending_halts = ()
-        self._pending_startup_evidence = None
+        self._pending_halt = ((), None)
         self._halt_write_lock = asyncio.Lock()
         self._on_halt_pending = on_halt_pending
         self.lost = False
@@ -664,7 +663,7 @@ class BotOwnership:
                                     .values(recovery_state=recovery))
         return True
 
-    def _write_recovery_transaction(self, change, *, nowait=False):
+    def _write_recovery_transaction(self, change, *, nowait=False, commit_if=None):
         identity = (BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
                     BotState.owner_generation == self.generation)
         advisory_lock = self._advisory_lock_exists()
@@ -695,14 +694,18 @@ class BotOwnership:
             if changed and connection.execute(update(BotState).where(*identity, advisory_lock)
                                               .values(recovery_state=state)).rowcount != 1:
                 raise OwnershipLost('Ownership changed during the recovery write.', reason_code='ownership_identity_mismatch')
+            if commit_if is not None and not commit_if():
+                connection.rollback()
+                return None
             return result
 
-    async def _drain_recovery_write(self, change, *, nowait=False):
+    async def _drain_recovery_write(self, change, *, nowait=False, commit_if=None):
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         physical = self.require_owner_connection()
         try:
-            result = await MarketsRecorder._drain_order_write(partial(self._write_recovery_transaction, change, nowait=nowait))
+            result = await MarketsRecorder._drain_order_write(
+                partial(self._write_recovery_transaction, change, nowait=nowait, commit_if=commit_if))
         except OwnershipLost as error:
             raise self._lose_ownership(str(error), error.reason_code) from None
         if self.require_owner_connection() is not physical:
@@ -724,7 +727,7 @@ class BotOwnership:
 
     @property
     def has_pending_halt(self):
-        return bool(self._pending_halts)
+        return bool(self._pending_halt[0])
 
     @staticmethod
     def _record_pending_halts(state, pending, startup_evidence):
@@ -737,22 +740,26 @@ class BotOwnership:
                              startup_evidence=None):
         self.allow_new_orders = False
         request = (reason, dict(runtime_reason_code=runtime_reason, component=component, task=task, task_state=task_state))
-        if not self._pending_halts:
-            self._pending_halts = (request,)
+        snapshot = self._pending_halt
+        pending, evidence = snapshot
+        if not pending:
+            pending = (request,)
         else:
             # Keep the first diagnostic and the most recent reason at the highest priority.
-            latest = self._pending_halts[-1]
+            latest = pending[-1]
             if latest != request and (is_risk_halt(reason) or not is_risk_halt(latest[0])):
-                self._pending_halts = (self._pending_halts[0], request)
+                pending = (pending[0], request)
         if startup_evidence is not None:
-            self._pending_startup_evidence = deepcopy(startup_evidence)
+            evidence = deepcopy(startup_evidence)
+        if pending is not snapshot[0] or evidence is not snapshot[1]:
+            # The DB worker compares a single snapshot identity before committing.
+            self._pending_halt = (pending, evidence)
         if self._on_halt_pending is not None:
             self._on_halt_pending()
 
-    def _acknowledge_pending_halts(self, pending, startup_evidence):
-        if self._pending_halts is pending and self._pending_startup_evidence is startup_evidence:
-            self._pending_halts = ()
-            self._pending_startup_evidence = None
+    def _acknowledge_pending_halts(self, snapshot):
+        if self._pending_halt is snapshot:
+            self._pending_halt = ((), None)
 
     async def _require_recovery_async(self, reason, *, retry=True, **details):
         self._queue_recovery_halt(reason, **details)
@@ -762,13 +769,12 @@ class BotOwnership:
         if not retry and self._halt_write_lock.locked():
             return
         async with self._halt_write_lock:
-            pending = self._pending_halts
-            if not pending:
+            if not self.has_pending_halt:
                 return
-            startup_evidence = self._pending_startup_evidence
+            snapshot = self._pending_halt
 
             def halt(connection, row, state):
-                self._record_pending_halts(state, pending, startup_evidence)
+                self._record_pending_halts(state, *snapshot)
                 return True, True
 
             try:
@@ -780,29 +786,45 @@ class BotOwnership:
                 self._owner_error(error)
                 return
             if saved:
-                self._acknowledge_pending_halts(pending, startup_evidence)
+                self._acknowledge_pending_halts(snapshot)
             if cancelled is not None:
                 raise cancelled
 
     async def _write_shutdown_recovery(self, change, deadline, *, stage):
         loop = asyncio.get_running_loop()
+        committed = None
+        async with self._halt_write_lock:
+            while loop.time() < deadline:
+                snapshot = self._pending_halt
 
-        def checkpoint(connection, row, state, *, may_continue):
-            if loop.time() >= deadline:
-                return False, None
-            return change(connection, row, state, may_continue=may_continue)
+                def checkpoint(connection, row, state, *, may_continue):
+                    if loop.time() >= deadline:
+                        return False, None
+                    self._record_pending_halts(state, *snapshot)
+                    if committed is not None:
+                        return True, committed
+                    changed, result = change(connection, row, state, may_continue=may_continue)
+                    return changed or bool(snapshot[0]), result
 
-        while loop.time() < deadline:
-            write = partial(checkpoint, may_continue=not self.shutdown_requested and not self.stopping())
-            result, cancelled = await self._drain_recovery_write(write, nowait=True)
-            if result is not None or cancelled is not None:
-                return result, cancelled
-            await asyncio.sleep(max(0, min(.05, deadline - loop.time())))
+                write = partial(checkpoint, may_continue=not self.shutdown_requested and not self.stopping())
+                result, cancelled = await self._drain_recovery_write(write, nowait=True,
+                                                                     commit_if=lambda: self._pending_halt is snapshot)
+                if result is not None:
+                    self._acknowledge_pending_halts(snapshot)
+                    if not self.has_pending_halt or cancelled is not None:
+                        return result, committed is not None, cancelled
+                    # The queue changed during COMMIT. Persist the new HALT
+                    # before proceeding, without replaying the transition.
+                    committed = result
+                    continue
+                if cancelled is not None:
+                    return None, committed is not None, cancelled
+                await asyncio.sleep(max(0, min(.05, deadline - loop.time())))
         logging.getLogger(__name__).warning(
             'Shutdown could not persist its %s recovery checkpoint before the deadline.', stage,
             extra={'event': 'runtime_shutdown_checkpoint_timeout', 'reason_code': 'runtime_shutdown_checkpoint_timeout',
                    'checkpoint_stage': stage})
-        return None, None
+        return None, committed is not None, None
 
     def require_recovery(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None):
         if self._on_halt_pending is not None:
@@ -2428,8 +2450,6 @@ class BotOwnership:
 
             from hummingbot.model.runtime_journal import can_bootstrap
 
-            # A successor must observe the manual HALT from the initial shutdown checkpoint.
-            self._record_pending_halts(state, pending_halts, startup_evidence)
             was_halted = bool(state.get("halt"))
             same_config = row['config_file_path'] == config_path
             retiring = bool(scoped_recovery_enabled and row['desired_state'] == 'stopped'
@@ -2457,18 +2477,15 @@ class BotOwnership:
             retain_data = may_continue and same_config and row['desired_state'] == 'running' and not was_halted
             return True, (was_halted, recoverable_shutdown, retiring, retain_data)
 
-        async with self._halt_write_lock:
-            pending_halts = self._pending_halts
-            startup_evidence = self._pending_startup_evidence
-            begun, cancelled = await self._write_shutdown_recovery(begin_shutdown, deadline, stage='initial')
-            if begun is not None:
-                self._acknowledge_pending_halts(pending_halts, startup_evidence)
+        begun, late_halt, cancelled = await self._write_shutdown_recovery(begin_shutdown, deadline, stage='initial')
         if cancelled is not None:
             raise cancelled
         if begun is None:
             return False
         was_halted, recoverable_shutdown, retiring, retain_data = begun
-        keep_market_data = keep_market_data and retain_data and not self.shutdown_requested and not self.stopping()
+        was_halted = was_halted or late_halt
+        recoverable_shutdown = recoverable_shutdown and not late_halt
+        keep_market_data = keep_market_data and retain_data and not was_halted and not self.shutdown_requested and not self.stopping()
         deferred = self.automatic_recovery.defer_shutdown(core, retiring=retiring) if recoverable_shutdown else set()
         # A cancel acknowledgment alone is not terminal. Read back known orders
         # while connectors/recorder still run, before returning ownership.
@@ -2644,7 +2661,6 @@ class BotOwnership:
                 return False, False
             if pending_pauses:
                 volatility.persist_pending_pauses(state, row['database_now'], pending_pauses)
-            self._record_pending_halts(state, pending_halts, startup_evidence)
             state.pop("shutdown_incomplete", None)
             state["runtime_active"] = False
             resumed = None
@@ -2673,12 +2689,7 @@ class BotOwnership:
             reuse = clear_halt and row['desired_state'] == 'running'
             return True, (resumed, reuse)
 
-        async with self._halt_write_lock:
-            pending_halts = self._pending_halts
-            startup_evidence = self._pending_startup_evidence
-            result, cancelled = await self._write_shutdown_recovery(finish, deadline, stage='final')
-            if result:
-                self._acknowledge_pending_halts(pending_halts, startup_evidence)
+        result, late_halt, cancelled = await self._write_shutdown_recovery(finish, deadline, stage='final')
         if result:
             if pending_pauses:
                 volatility.pauses_committed(pending_pauses)
@@ -2686,7 +2697,7 @@ class BotOwnership:
             resumed, reuse = result
             if resumed is not None:
                 self.automatic_recovery.status.update(resumed)
-            if reuse and keep_market_data and recoverable_shutdown and not deferred:
+            if reuse and not late_halt and keep_market_data and recoverable_shutdown and not deferred:
                 self._handoff_spot_outflow = self.spot_outflow
         if cancelled is not None:
             raise cancelled
