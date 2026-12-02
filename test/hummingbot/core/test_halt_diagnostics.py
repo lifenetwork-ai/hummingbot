@@ -44,6 +44,22 @@ def test_later_risk_reason_remains_authoritative_for_recovery():
     assert halt_cause(recovery)['current_reason_code'] == 'drawdown_global_limit'
 
 
+@pytest.mark.parametrize('legacy_overwrite', [False, True])
+def test_technical_failure_cannot_make_a_risk_halt_recoverable(legacy_overwrite):
+    from hummingbot.core.halt_diagnostics import RUNTIME_REASON, record_halt
+    from hummingbot.core.recovery import recovery_blockers
+
+    recovery = {}
+    record_halt(recovery, 'drawdown_global_limit')
+    if legacy_overwrite:
+        recovery['reason'] = RUNTIME_REASON
+    else:
+        record_halt(recovery, RUNTIME_REASON)
+        assert recovery['reason'] == 'drawdown_global_limit'
+    state = dict(desired_state='stopped', control_version=1, acknowledged_version=1, recovery_state=recovery)
+    assert recovery_blockers(state) == ['recovery_risk_stop']
+
+
 @pytest.mark.parametrize('kind,code', [('missing', 'ownership_session_unavailable'),
                                        ('closed', 'ownership_connection_closed'),
                                        ('invalidated', 'ownership_connection_invalidated'),

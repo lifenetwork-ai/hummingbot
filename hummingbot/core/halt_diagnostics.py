@@ -19,8 +19,13 @@ LEGACY_REASONS = {
     'drawdown_global_limit': 'drawdown_global_limit',
     'drawdown_checkpoint_invalid': 'drawdown_checkpoint_invalid',
     'drawdown_policy_mismatch': 'drawdown_policy_mismatch',
+    'bootstrap_binding_mismatch': 'bootstrap_binding_mismatch',
     'bootstrap_policy_unavailable': 'bootstrap_policy_unavailable',
+    'spot_outflow_binding_mismatch': 'spot_outflow_binding_mismatch',
+    'spot_outflow_checkpoint_invalid': 'spot_outflow_checkpoint_invalid',
     'spot_outflow_policy_unavailable': 'spot_outflow_policy_unavailable',
+    'volatility_binding_mismatch': 'volatility_binding_mismatch',
+    'volatility_checkpoint_invalid': 'volatility_checkpoint_invalid',
     'Pending order recovery exceeds its bounded scope.': 'pending_recovery_scope_limit',
     'An exchange-rejected order could not be resolved durably.': 'order_rejection_not_durable',
     'Automatic order reconciliation could not be recorded durably.': 'reconciliation_not_durable',
@@ -70,8 +75,13 @@ CAUSES.update({code: ('technical', label, detail) for code, label, detail in (
 )})
 CAUSES.update({code: ('risk', label, detail) for code, label, detail in (
     ('drawdown_policy_mismatch', 'Drawdown policy changed', 'The configured drawdown policy differs from its saved binding. Review the policy before restarting.'),
+    ('bootstrap_binding_mismatch', 'Bootstrap binding changed', 'The bootstrap policy does not match the saved account or market.'),
     ('bootstrap_policy_unavailable', 'Bootstrap policy unavailable', 'The bound bootstrap policy cannot be loaded. Review its configuration.'),
+    ('spot_outflow_binding_mismatch', 'Spot spending binding changed', 'The spot spending policy does not match the saved account or market.'),
+    ('spot_outflow_checkpoint_invalid', 'Spot spending checkpoint invalid', 'Saved spot spending information requires review before trading can restart.'),
     ('spot_outflow_policy_unavailable', 'Spot spending policy unavailable', 'The bound spot spending policy cannot be loaded. Review its configuration.'),
+    ('volatility_binding_mismatch', 'Volatility binding changed', 'The volatility policy does not match the saved account or market.'),
+    ('volatility_checkpoint_invalid', 'Volatility checkpoint invalid', 'Saved volatility information requires review before trading can restart.'),
 )})
 RUNTIME_REASONS = frozenset({
     'clock_task_stopped', 'connector_task_stopped', 'executor_action_listener_stopped',
@@ -105,10 +115,21 @@ def _task_fields(details):
         if isinstance(value := details.get(key), str) and value in allowed}
 
 
+def is_risk_halt(reason):
+    if not isinstance(reason, str):
+        return False
+    code = LEGACY_REASONS.get(reason)
+    if code is not None:
+        return CAUSES[code][0] == 'risk'
+    # Older checkpoints can contain risk reasons outside the public allowlist.
+    return any(word in reason.lower() for word in ('drawdown', 'risk', 'outflow', 'bootstrap', 'volatility'))
+
+
 def record_halt(state, reason, **details):
-    # Preserve the first stop; later cleanup failures do not rewrite its cause
-    # or pretend the latest process observed the original event time.
+    # Preserve the original diagnostic and keep a risk reason authoritative for recovery.
     existing = state.get('halt') and state.get('reason')
+    if is_risk_halt(existing) and not is_risk_halt(reason):
+        reason = existing
     state.update(halt=True, halt_kind='manual', reason=reason)
     if existing:
         if not state.get('halt_diagnostic'):
@@ -130,8 +151,8 @@ def halt_cause(state):
         code = 'shutdown_verification_incomplete'
     metadata = state.get('halt_diagnostic')
     metadata = metadata if isinstance(metadata, dict) else {}
-    # Metadata retains the original cause; the current reason still controls
-    # recovery eligibility and may reflect a subsequent risk/cleanup failure.
+    # Metadata retains the original cause. The current reason can reflect a
+    # subsequent risk or cleanup failure, so recovery considers both.
     current_code = code
     persisted_code = metadata.get('reason_code')
     matching = isinstance(persisted_code, str) and persisted_code in CAUSES and persisted_code != 'halt_reason_unknown'

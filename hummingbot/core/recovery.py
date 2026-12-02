@@ -7,7 +7,7 @@ from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 
-from hummingbot.core.halt_diagnostics import halt_cause
+from hummingbot.core.halt_diagnostics import halt_cause, is_risk_halt
 
 MAX_FILLS = 2000
 MAX_ORDERS = 5000
@@ -168,9 +168,10 @@ def recovery_blockers(state, *, uncertain_order=False, uncertain_ids=()):
     elif defense.get('pauses'):
         reasons.append('recovery_risk_stop')
     reason = recovery.get('reason')
-    if (not uncertain_order or reason) and (not isinstance(reason, str) or reason not in TECHNICAL_HALTS):
-        reasons.append('recovery_risk_stop' if isinstance(reason, str) and any(
-            word in reason.lower() for word in ('drawdown', 'risk', 'outflow', 'bootstrap', 'volatility')) else 'recovery_reason_unsupported')
+    if is_risk_halt(reason) or (halt_cause(recovery) or {}).get('category') == 'risk':
+        reasons.append('recovery_risk_stop')
+    elif (not uncertain_order or reason) and (not isinstance(reason, str) or reason not in TECHNICAL_HALTS):
+        reasons.append('recovery_reason_unsupported')
     return sorted(set(reasons))
 
 

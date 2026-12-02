@@ -167,12 +167,39 @@ def test_managed_fill_callback_queues_halt_without_waiting_for_postgres(owned):
     assert not owner.has_pending_halt and not owner.lost
 
 
+def test_queued_risk_halt_survives_technical_failures_on_both_sides(owned):
+    from hummingbot.core.halt_diagnostics import RUNTIME_REASON, halt_cause
+    from hummingbot.core.recovery import recovery_blockers
+
+    owner = owned.owner
+    owner._on_halt_pending = asyncio.Event().set
+
+    async def exercise():
+        with owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            owner.require_recovery(RUNTIME_REASON)
+            await owner._require_recovery_async('volatility_binding_mismatch', retry=False)
+            owner.require_recovery('Trading/recorder health requires reconciliation.')
+            assert owner.has_pending_halt and not owner.allow_new_orders
+        await owner.flush_pending_halt()
+
+    owned.loop.run_until_complete(exercise())
+    row = owned.store.read()
+    cause = halt_cause(row['recovery_state'])
+    assert cause['reason_code'] == 'runtime_task_failed'
+    assert cause['current_reason_code'] == 'volatility_binding_mismatch'
+    assert 'recovery_risk_stop' in recovery_blockers(row)
+
+
 @pytest.mark.parametrize('contention', ['row', 'pool'])
 def test_pending_halt_blocks_prepare_and_cannot_be_cleared_by_clean_shutdown(owned, contention):
     owner = owned.owner
     core = reconciliation_core(owned)
 
     async def shutdown(**kwargs):
+        recovery = owned.store.read()['recovery_state']
+        assert recovery['halt_kind'] == 'manual'
+        assert recovery['reason'] == 'volatility_checkpoint_invalid'
         await core.after_order_cancellation()
         return True
 
@@ -935,6 +962,49 @@ def test_clean_shutdown_checkpoints_before_cleanup_and_closes_runtime_marker(own
 
 
 @pytest.mark.parametrize('late', [False, True])
+def test_observer_dispatches_shutdown_for_pending_halt_during_automatic_recovery(owned, late):
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+
+    core = reconciliation_core(owned)
+    core._strategy_running = core._is_running = True
+    owner = owned.owner
+    owner.automatic_recovery.status['phase'] = 'reconciling'
+    owner.automatic_recovery.poll = MagicMock()
+    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                       asyncio.Event(), MagicMock())
+    host.owner, host.hb, host.applied_version = owner, SimpleNamespace(trading_core=core), 1
+    host.running, host.phase = True, 'running'
+    host.stop_core = AsyncMock(return_value=True)
+    host.capture_liquidity_observation = AsyncMock()
+    host.capture_overview_observation = MagicMock()
+    host.publish_status = host.poll_reconciliation = AsyncMock()
+    host.poll_funding = host.poll_outflow = MagicMock()
+    owner._on_halt_pending = host._observer_wakeup.set
+
+    def halt():
+        owner.fill_committed({'late_held_fill': True})
+
+    if late:
+        host.confirmed_runtime_problem = AsyncMock(side_effect=halt)
+
+    async def exercise():
+        with owned.engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            if not late:
+                halt()
+            await host.observe_once()
+            assert owner.has_pending_halt and not host.runtime_healthy()
+            host.stop_core.assert_awaited_once()
+            owner.automatic_recovery.poll.assert_not_called()
+            assert not host.running and host.phase == 'halted'
+        await owner.flush_pending_halt()
+
+    owned.loop.run_until_complete(exercise())
+    assert owned.store.read()['recovery_state']['halt']
+
+
+@pytest.mark.parametrize('late', [False, True])
 @pytest.mark.parametrize('cleanup_succeeds', [False, True])
 def test_observer_durable_halt_drains_orders_and_preserves_recovery(owned, monkeypatch, late, cleanup_succeeds):
     from hummingbot.cli.service import ServiceHost
@@ -1532,7 +1602,7 @@ def test_shutdown_skips_only_proven_unsent_failed_creates(owned, transport_attem
 
 
 @pytest.mark.parametrize("proof", ["unsent", "sent", "exchange_id", "different_object", "not_terminal", "no_proof", "read_failure"])
-def test_shutdown_rechecks_local_rejection_after_terminal_request_has_started(owned, proof):
+def test_shutdown_rechecks_local_rejection_after_terminal_request_has_started(owned, proof, monkeypatch):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 
     core = reconciliation_core(owned)
@@ -1541,8 +1611,15 @@ def test_shutdown_rechecks_local_rejection_after_terminal_request_has_started(ow
     tracker = SimpleNamespace(process_trade_update=MagicMock(), process_order_update=AsyncMock())
     owned.market._order_tracker = tracker
     owned.market._all_trade_updates_for_order = AsyncMock(return_value=[])
+    clock = owned.loop.time
+    read_delay = 0.0
+    monkeypatch.setattr(owned.loop, 'time', lambda: clock() + read_delay)
 
     async def status(requested):
+        nonlocal read_delay
+        if proof == 'read_failure':
+            # Deliver the read error after one second, inside the runtime's shutdown budget.
+            read_delay = 1.25
         # The reader selected a pending create, then yielded to its create
         # coroutine. The final send gate rejected it while the GET was in flight.
         await asyncio.sleep(0)
@@ -1571,14 +1648,17 @@ def test_shutdown_rechecks_local_rejection_after_terminal_request_has_started(ow
 
     core.shutdown = AsyncMock(side_effect=shutdown)
     if proof == "unsent":
-        assert owned.loop.run_until_complete(owned.owner.shutdown_core(core, timeout=1))
+        assert owned.loop.run_until_complete(owned.owner.shutdown_core(core))
         recovery = owned.store.read()["recovery_state"]
         assert not recovery.get("halt") and not recovery["runtime_active"]
     else:
         expected = OSError if proof == "read_failure" else OKXOrderNotFoundError
-        with pytest.raises(expected):
-            owned.loop.run_until_complete(owned.owner.shutdown_core(core, timeout=1))
-        assert owned.store.read()["recovery_state"]["shutdown_incomplete"]
+        message = "status read failed" if proof == "read_failure" else "51603"
+        with pytest.raises(expected, match=message):
+            owned.loop.run_until_complete(owned.owner.shutdown_core(core))
+        recovery = owned.store.read()["recovery_state"]
+        assert recovery["halt"] and recovery["shutdown_incomplete"] and recovery["runtime_active"]
+        assert not owned.owner.allow_new_orders
     owned.market._request_order_status.assert_awaited_once_with(order)
     owned.market._all_trade_updates_for_order.assert_not_awaited()
     tracker.process_order_update.assert_not_awaited()

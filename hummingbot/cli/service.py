@@ -765,6 +765,15 @@ class ServiceHost:
                 self.observer_wait_until = previous_wait
             self.observer_progress_at = time.monotonic()
 
+    async def _stop_for_halt(self):
+        self.owner.allow_new_orders = False
+        self.running, self.phase, self.error = False, "halted", "RecoveryRequired"
+        core = self.hb.trading_core
+        if (self.start_task is not None or core.strategy is not None
+                or core.connector_manager.connectors or getattr(core, "_is_running", False)):
+            if not await self.stop_core():
+                raise RuntimeError("HALT cleanup did not complete; process recovery is required.")
+
     async def _stop_core(self, *, keep_market_data):
         self.random_repeat = None
         self.running = False
@@ -1001,7 +1010,11 @@ class ServiceHost:
         install_guard(self.owner)
         self.owner.runtime_ready_check = self.runtime_healthy
         if getattr(self.owner, 'has_pending_halt', False) is True:
+            # A contended write can leave the manual HALT pending. Give shutdown
+            # priority over the automatic reconciliation and profile work below.
             await self.owner.flush_pending_halt()
+            await self._stop_for_halt()
+            return
         row = await self.owner.observe_state()
         if self.profile_switch is not None or (row['recovery_state'] or {}).get('mm_profile_switch'):
             row = await self.observe_profile_switch(row)
@@ -1219,6 +1232,9 @@ class ServiceHost:
                 self.running, self.phase, self.error = False, "halted", problem
                 if not await self.stop_core():
                     raise RuntimeError("Failed runtime-task cleanup did not complete.")
+        if getattr(self.owner, 'has_pending_halt', False) is True:
+            await self._stop_for_halt()
+            return
         if self.running:
             automatic = self.automatic_order_recovery
             if automatic is not None:
@@ -1258,23 +1274,21 @@ class ServiceHost:
                 self.phase, self.error = "halted", "TradingHealthFailed"
                 if not await self.stop_core():
                     raise RuntimeError("Degraded runtime cleanup did not complete.")
-        if await self.owner.observe_halt():
-            self.owner.allow_new_orders = False
+        durable_halt = await self.owner.observe_halt()
+        if getattr(self.owner, 'has_pending_halt', False) is True:
+            await self._stop_for_halt()
+            return
+        if durable_halt:
             recovering_prior_halt = (self.start_task is not None and not self.start_task.done()
                                      and self.owner.reconciling is True
                                      and bool((row["recovery_state"] or {}).get("halt")))
-            self.running, self.error = False, "RecoveryRequired"
             if recovering_prior_halt:
                 # Cold recovery must cancel restored exchange orders before its
                 # prior-HALT rejection. It has no permission to add new risk.
-                self.phase = "starting"
+                self.owner.allow_new_orders = False
+                self.running, self.phase, self.error = False, "starting", "RecoveryRequired"
             else:
-                self.phase = "halted"
-                # Blocking new submissions does not cancel resting orders.
-                if (self.start_task is not None or core.strategy is not None
-                        or core.connector_manager.connectors or getattr(core, "_is_running", False)):
-                    if not await self.stop_core():
-                        raise RuntimeError("Durable HALT cleanup did not complete; process recovery is required.")
+                await self._stop_for_halt()
         await self.capture_liquidity_observation()
         self.capture_overview_observation()
         # Startup and recovery can change phase under an already-acknowledged version.

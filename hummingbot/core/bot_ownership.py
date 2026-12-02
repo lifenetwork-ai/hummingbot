@@ -27,6 +27,7 @@ from hummingbot.core.engine_diagnostics import (
     timed_submission_lock,
     trace_runtime,
 )
+from hummingbot.core.halt_diagnostics import is_risk_halt, record_halt
 from hummingbot.core.operational_warnings import OperationalWarnings
 from hummingbot.core.order_submission_guard import (
     SUPPORTED_CONNECTORS,
@@ -727,8 +728,6 @@ class BotOwnership:
 
     @staticmethod
     def _record_pending_halts(state, pending, startup_evidence):
-        from hummingbot.core.halt_diagnostics import record_halt
-
         if startup_evidence is not None:
             state['startup_untracked_orders'] = startup_evidence
         for reason, details in pending:
@@ -740,8 +739,11 @@ class BotOwnership:
         request = (reason, dict(runtime_reason_code=runtime_reason, component=component, task=task, task_state=task_state))
         if not self._pending_halts:
             self._pending_halts = (request,)
-        elif self._pending_halts[-1] != request:
-            self._pending_halts = (self._pending_halts[0], request)
+        else:
+            # Keep the first diagnostic and the most recent reason at the highest priority.
+            latest = self._pending_halts[-1]
+            if latest != request and (is_risk_halt(reason) or not is_risk_halt(latest[0])):
+                self._pending_halts = (self._pending_halts[0], request)
         if startup_evidence is not None:
             self._pending_startup_evidence = deepcopy(startup_evidence)
         if self._on_halt_pending is not None:
@@ -810,7 +812,6 @@ class BotOwnership:
             return
         self.allow_new_orders = False
         try:
-            from hummingbot.core.halt_diagnostics import record_halt
             self._mutate_recovery(lambda state: record_halt(state, reason, runtime_reason_code=runtime_reason,
                                                             component=component, task=task, task_state=task_state))
         except Exception as error:
@@ -2427,6 +2428,8 @@ class BotOwnership:
 
             from hummingbot.model.runtime_journal import can_bootstrap
 
+            # A successor must observe the manual HALT from the initial shutdown checkpoint.
+            self._record_pending_halts(state, pending_halts, startup_evidence)
             was_halted = bool(state.get("halt"))
             same_config = row['config_file_path'] == config_path
             retiring = bool(scoped_recovery_enabled and row['desired_state'] == 'stopped'
@@ -2454,7 +2457,12 @@ class BotOwnership:
             retain_data = may_continue and same_config and row['desired_state'] == 'running' and not was_halted
             return True, (was_halted, recoverable_shutdown, retiring, retain_data)
 
-        begun, cancelled = await self._write_shutdown_recovery(begin_shutdown, deadline, stage='initial')
+        async with self._halt_write_lock:
+            pending_halts = self._pending_halts
+            startup_evidence = self._pending_startup_evidence
+            begun, cancelled = await self._write_shutdown_recovery(begin_shutdown, deadline, stage='initial')
+            if begun is not None:
+                self._acknowledge_pending_halts(pending_halts, startup_evidence)
         if cancelled is not None:
             raise cancelled
         if begun is None:
