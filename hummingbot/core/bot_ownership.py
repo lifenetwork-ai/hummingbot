@@ -145,8 +145,8 @@ class BotOwnership:
         self._owner_last_read_at = 0.
         self._owner_read_task = None
         self._pending_halt = ((), None)
-        self._shutdown_halt_deadlines = []
-        self._shutdown_halt_writer = None
+        self._shutdown_risk_deadlines = []
+        self._shutdown_risk_writer = None
         self._halt_write_lock = asyncio.Lock()
         self._on_halt_pending = on_halt_pending
         self.lost = False
@@ -732,45 +732,65 @@ class BotOwnership:
     def has_pending_halt(self):
         return bool(self._pending_halt[0])
 
+    @property
+    def has_pending_risk(self):
+        return self.has_pending_halt or (self.volatility_checkpoints is not None
+                                         and bool(self.volatility_checkpoints.pending_pauses()))
+
     @asynccontextmanager
-    async def persist_shutdown_halts(self, deadline):
-        """Keep one owner-fenced HALT writer available across all shutdown waits."""
-        self._shutdown_halt_deadlines.append(deadline)
+    async def persist_shutdown_risk(self, deadline):
+        """Persist HALTs and market pauses independently of the task draining the runtime."""
+        self._shutdown_risk_deadlines.append(deadline)
         try:
-            self._schedule_shutdown_halt()
+            self.schedule_shutdown_risk()
             yield
         finally:
             try:
                 # A callback can enqueue a HALT and raise before the writer's first turn.
                 # Keep the final scope active until that write has used its remaining budget.
-                while len(self._shutdown_halt_deadlines) == 1 and self._shutdown_halt_writer is not None:
+                while len(self._shutdown_risk_deadlines) == 1 and self._shutdown_risk_writer is not None:
                     from hummingbot.connector.markets_recorder import MarketsRecorder
 
-                    _, cancelled = await MarketsRecorder._drain_order_job(self._shutdown_halt_writer)
+                    _, cancelled = await MarketsRecorder._drain_order_job(self._shutdown_risk_writer)
                     if cancelled is not None:
                         raise cancelled
             finally:
-                self._shutdown_halt_deadlines.remove(deadline)
+                self._shutdown_risk_deadlines.remove(deadline)
 
-    def _schedule_shutdown_halt(self):
-        writer = self._shutdown_halt_writer
-        if (self._shutdown_halt_deadlines and self.has_pending_halt and (writer is None or writer.done())
+    def schedule_shutdown_risk(self):
+        writer = self._shutdown_risk_writer
+        if (self._shutdown_risk_deadlines and self.has_pending_risk and (writer is None or writer.done())
                 and self.connection is not None and not self.lost):
-            self._shutdown_halt_writer = asyncio.create_task(self._persist_shutdown_halts(self.connection))
+            self._shutdown_risk_writer = asyncio.create_task(self._persist_shutdown_risk(self.connection))
 
-    async def _persist_shutdown_halts(self, physical):
+    async def _persist_shutdown_risk(self, physical):
         loop = asyncio.get_running_loop()
+        invalid_pause = False
         try:
-            while (self._shutdown_halt_deadlines and self.has_pending_halt and self.connection is physical
-                   and not self.lost and loop.time() < max(self._shutdown_halt_deadlines)):
-                # Each NOWAIT attempt releases the writer lock between retries so the
-                # initial and final shutdown checkpoints can also commit this HALT.
-                await self.flush_pending_halt()
-                if self.has_pending_halt and self._shutdown_halt_deadlines:
-                    remaining = max(self._shutdown_halt_deadlines) - loop.time()
+            while (self._shutdown_risk_deadlines and self.has_pending_risk and self.connection is physical
+                   and not self.lost and loop.time() < max(self._shutdown_risk_deadlines)):
+                if self.has_pending_halt:
+                    await self.flush_pending_halt()
+                elif invalid_pause:
+                    return
+                else:
+                    try:
+                        await self.volatility_checkpoints.flush_pending_pauses()
+                    except (ValueError, SubmissionBlocked):
+                        if self.lost:
+                            return
+                        # Keep the incompatible checkpoint intact and persist its manual
+                        # HALT using the same owner proof and remaining shutdown budget.
+                        self._queue_recovery_halt('volatility_checkpoint_invalid')
+                        invalid_pause = True
+                        continue
+                if self.has_pending_risk and self._shutdown_risk_deadlines:
+                    remaining = max(self._shutdown_risk_deadlines) - loop.time()
                     await asyncio.sleep(max(0, min(.05, remaining)))
+        except Exception as error:
+            self._owner_error(error)
         finally:
-            self._shutdown_halt_writer = None
+            self._shutdown_risk_writer = None
 
     @staticmethod
     def _record_pending_halts(state, pending, startup_evidence):
@@ -797,7 +817,7 @@ class BotOwnership:
         if pending is not snapshot[0] or evidence is not snapshot[1]:
             # The DB worker compares a single snapshot identity before committing.
             self._pending_halt = (pending, evidence)
-            self._schedule_shutdown_halt()
+            self.schedule_shutdown_risk()
         if self._on_halt_pending is not None:
             self._on_halt_pending()
 
@@ -880,6 +900,14 @@ class BotOwnership:
         return None, committed is not None, None
 
     async def flush_shutdown_risk(self, deadline):
+        writer = self._shutdown_risk_writer
+        if writer is not None:
+            # The controller or final checkpoint may have acknowledged the same
+            # pause while this worker was still using the owner's connection proof.
+            done, _ = await asyncio.wait({writer}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+            if not done:
+                return False
+            writer.result()
         volatility = self.volatility_checkpoints
         pauses = volatility.pending_pauses() if volatility is not None else ()
         if not self.has_pending_halt and not pauses:
@@ -898,7 +926,7 @@ class BotOwnership:
         return bool(saved) and not self.has_pending_halt and (volatility is None or not volatility.pending_pauses())
 
     def require_recovery(self, reason, *, runtime_reason=None, component=None, task=None, task_state=None):
-        if self._on_halt_pending is not None or self._shutdown_halt_deadlines:
+        if self._on_halt_pending is not None or self._shutdown_risk_deadlines:
             # A callback inside recorder processing must close the gate immediately.
             # The observer or the active shutdown writer persists its evidence.
             self._queue_recovery_halt(reason, runtime_reason=runtime_reason, component=component, task=task, task_state=task_state)
@@ -2463,9 +2491,9 @@ class BotOwnership:
             raise SubmissionBlocked("Drain the physical ownership read before releasing its session.")
         if any(not task.done() for task in self.submission_tasks | self.terminal_tasks | set(self.transport_tasks)) or self.account_token:
             raise SubmissionBlocked("Stop all order-producing/transport tasks before releasing ownership.")
-        if (self.has_pending_halt and self.connection is not None and not self.lost
+        if ((self.has_pending_risk or self._shutdown_risk_writer is not None) and self.connection is not None and not self.lost
                 and not self.connection.closed and not self.connection.invalidated):
-            raise SubmissionBlocked("Persist pending HALT before releasing ownership.")
+            raise SubmissionBlocked("Persist pending HALT or volatility pause and drain its writer before releasing ownership.")
         connection, self.connection = self.connection, None
         if connection is not None:
             if connection.closed or connection.invalidated:
@@ -2503,10 +2531,10 @@ class BotOwnership:
             deadline = now + timeout
         else:
             timeout = max(0, deadline - now)
-        async with self.persist_shutdown_halts(deadline):
+        async with self.persist_shutdown_risk(deadline):
             stopped = await self._shutdown_core(core, timeout, deadline, keep_market_data,
                                                 after_initial_checkpoint, after_executor_checkpoint)
-        if stopped and self.has_pending_halt:
+        if stopped and self.has_pending_risk:
             return await self.flush_shutdown_risk(deadline)
         return stopped
 

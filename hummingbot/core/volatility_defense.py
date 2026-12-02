@@ -160,11 +160,30 @@ class VolatilityCheckpoints:
             if self._pending_pauses.get(policy.key) == policy:
                 self._pending_pauses.pop(policy.key)
 
+    async def flush_pending_pauses(self):
+        pending = self.pending_pauses()
+        if not pending:
+            return
+
+        def save(connection, row, state):
+            self.persist_pending_pauses(state, row['database_now'], pending)
+            return True, True
+
+        # A controller can finish its own checkpoint while this worker waits.
+        # Do not replay an acknowledged pause over a subsequent recovery.
+        saved, cancelled = await self.owner._drain_recovery_write(
+            save, nowait=True, commit_if=lambda: self.pending_pauses() == pending)
+        if saved:
+            self.pauses_committed(pending)
+        if cancelled is not None:
+            raise cancelled
+
     async def checkpoint(self, policy, paused):
         if paused and self.attached:
             # Preserve the observation for the last verified account even if
             # account data disappears while Stop is draining this controller.
             self._pending_pauses[policy.key] = policy
+            self.owner.schedule_shutdown_risk()
         if account_identity(self.owner.connectors) != self.binding:
             raise SubmissionBlocked('Volatility account binding changed')
         version, binding = self.owner.version, self.binding

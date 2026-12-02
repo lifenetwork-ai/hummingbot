@@ -31,6 +31,59 @@ def shutdown_host(owned, core):
     return host
 
 
+@pytest.mark.parametrize('halt_first', [True, False])
+def test_stop_persists_drawdown_before_blocked_observer_can_enter_close(owned, halt_first):
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE bot_state SET config_type='mm-session'"))
+    assert owned.recorder.ensure_runtime_checkpoint()
+    host = shutdown_host(owned, reconciliation_core(owned))
+    host.bootstrap = AsyncMock()
+    entered = asyncio.Event()
+
+    async def observe():
+        entered.set()
+        async with owned.owner.order_write_scope():
+            pass
+
+    host.observe_once = observe
+
+    async def exercise():
+        run = asyncio.create_task(host.run())
+        try:
+            async with owned.recorder.order_writes:
+                await asyncio.wait_for(entered.wait(), 2)
+                if halt_first:
+                    host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+                host.stop.set()  # The event set by the service's SIGTERM handler.
+                await asyncio.sleep(0)
+                if not halt_first:
+                    host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
+                assert not owned.owner.allow_new_orders
+                async with asyncio.timeout(2):
+                    while not (owned.store.read()['recovery_state'] or {}).get('reason'):
+                        await asyncio.sleep(.01)
+                assert not run.done()
+                # An interrupted process cannot execute close() or release its advisory lock.
+                physical, owned.owner.connection = owned.owner.connection, None
+                physical.invalidate()
+                physical.close()
+                successor = BotOwnership(owned.engine, owned.store.bot_id)
+                try:
+                    assert successor.try_acquire()
+                    state = owned.store.read()['recovery_state']
+                    assert (state['halt_kind'], state['reason']) == ('manual', 'drawdown_global_limit')
+                    assert (state.get('automatic_recovery') or {}).get('phase') != 'bootstrapping_recovery'
+                finally:
+                    successor.release()
+        finally:
+            host.stop.set()
+            await asyncio.wait_for(run, 3)
+            if owned.owner.connection is not None:
+                await owned.owner.flush_pending_halt()
+
+    owned.loop.run_until_complete(exercise())
+
+
 @pytest.mark.parametrize('stage', ['core_shutdown', 'terminal_tasks', 'profile_cleanup', 'service_close'])
 def test_successor_keeps_halt_raised_while_shutdown_is_waiting(owned, monkeypatch, stage):
     with owned.engine.begin() as db:

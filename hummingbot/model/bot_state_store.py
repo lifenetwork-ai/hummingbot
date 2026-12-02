@@ -482,7 +482,8 @@ class BotStateStore:
                 updated_at=func.clock_timestamp()))
         return remaining
 
-    def finish_profile_switch(self, *, owner_uuid, owner_generation, target_id, error=None, advisory_lock=None):
+    def finish_profile_switch(self, *, owner_uuid, owner_generation, target_id, error=None, advisory_lock=None,
+                              halt_pending=None):
         from hummingbot.model.mm_event import record_transition
 
         with self.engine.begin() as connection:
@@ -509,7 +510,8 @@ class BotStateStore:
                 error = error or 'session_changed'
             automatic = (recovery.get('automatic_recovery') or {}).get('phase')
             if (any(recovery.get(key) for key in ('halt', 'pending_mutations', 'credential_operation', 'recovery_operation'))
-                    or automatic in ('reconciling', 'bootstrapping_recovery', 'waiting_for_readiness')):
+                    or automatic in ('reconciling', 'bootstrapping_recovery', 'waiting_for_readiness')
+                    or (halt_pending is not None and halt_pending())):
                 error = error or 'recovery_required'
             now = float(row['database_now'])
             if any(session.get(key) is not None and now >= session[key] for key in ('expires_at', 'step_expires_at')):
@@ -524,10 +526,15 @@ class BotStateStore:
                 values = dict(control_version=version, mm_session=target,
                               recovery_state={key: value for key, value in recovery.items() if key != 'mm_profile_switch'})
             connection.execute(update(BotState).where(*condition).values(**values))
+            if not error and halt_pending is not None and halt_pending():
+                # The risk writer cannot acquire this row until we finish. Roll back
+                # both the promotion and its history; the observer can reject the request.
+                connection.rollback()
+                return False
             return not error
 
     def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change,
-                          risk_change=None, advisory_lock=None):
+                          risk_change=None, advisory_lock=None, halt_pending=None):
         from hummingbot.core.mm_session import MMSession
         with self.engine.begin() as connection:
             locked = select(BotState.mm_session, BotState.recovery_state).where(
@@ -548,7 +555,8 @@ class BotStateStore:
                 raise ControlConflict("MM session or random step changed")
             now = float(row["database_now"])
             change(session, now)
-            if (row["recovery_state"] or {}).get("halt") and session.status in ("preparing", "running"):
+            activating = session.status in ("preparing", "running")
+            if activating and ((row["recovery_state"] or {}).get("halt") or (halt_pending is not None and halt_pending())):
                 raise ControlConflict("Recovery HALT blocks session activation or a new draw")
             values = {"mm_session": session.model_dump(mode="json")}
             if risk_change is not None:
@@ -565,4 +573,6 @@ class BotStateStore:
                 write = write.where(advisory_lock)
             if connection.execute(write).rowcount != 1:
                 raise ControlConflict("MM session advisory lock was lost")
+            if activating and halt_pending is not None and halt_pending():
+                raise ControlConflict("Recovery HALT blocks session activation or a new draw")
             return session

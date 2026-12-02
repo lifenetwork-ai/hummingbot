@@ -12,6 +12,7 @@ import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
 from contextvars import Context
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -530,6 +531,7 @@ class ServiceHost:
         async with recorder.order_writes.write('session_update') if matches else nullcontext():
             self.owner.require_owner_connection()
             write = partial(self.store.update_mm_session, **fields, advisory_lock=self.owner._advisory_lock_exists(),
+                            halt_pending=lambda: self.owner.has_pending_halt,
                             risk_change=bootstrap.prepare_start_admission() if bootstrap is not None else None)
             try:
                 session, cancelled = await MarketsRecorder._drain_order_write(write)
@@ -753,7 +755,7 @@ class ServiceHost:
         stop_wait = max(previous_wait or 0, time.monotonic() + STOP_OBSERVER_WAIT_SECONDS)
         self.observer_wait_until = stop_wait
         try:
-            async with self.owner.persist_shutdown_halts(deadline):
+            async with self.owner.persist_shutdown_risk(deadline):
                 try:
                     if not keep_market_data and self.profile_switch is not None:
                         self.profile_switch.cancel_preparation()
@@ -939,7 +941,8 @@ class ServiceHost:
             self.owner.require_owner_connection()
             promoted, cancelled = await MarketsRecorder._drain_order_write(partial(
                 self.store.finish_profile_switch, owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
-                target_id=target_id, error=error, advisory_lock=self.owner._advisory_lock_exists()))
+                target_id=target_id, error=error, advisory_lock=self.owner._advisory_lock_exists(),
+                halt_pending=lambda: self.owner.has_pending_halt))
         if promoted and preparation is not None:
             preparation.promoted = True
         if cancelled is not None:
@@ -1700,7 +1703,20 @@ class ServiceHost:
                         pass
                 self.log.warning('Engine diagnostics could not start',
                                  extra={'event': 'engine_diagnostics_unavailable', 'scope': 'runtime'})
-        stopping = asyncio.create_task(self.stop.wait())
+        shutdown = AsyncExitStack()
+
+        async def wait_for_stop():
+            await self.stop.wait()
+            # SIGTERM starts the process deadline even if observe_once is still
+            # waiting for the recorder. Arm persistence on this independent task.
+            if self.owner is not None:
+                from hummingbot.core.bot_ownership import SHUTDOWN_TIMEOUT_SECONDS
+
+                self.owner.begin_shutdown()
+                deadline = asyncio.get_running_loop().time() + SHUTDOWN_TIMEOUT_SECONDS
+                await shutdown.enter_async_context(self.owner.persist_shutdown_risk(deadline))
+
+        stopping = asyncio.create_task(wait_for_stop())
         woken = asyncio.create_task(self._observer_wakeup.wait())
         noticed_startup = None
         try:
@@ -1722,6 +1738,7 @@ class ServiceHost:
             stopping.cancel()
             woken.cancel()
             await asyncio.gather(stopping, woken, return_exceptions=True)
+            await shutdown.aclose()
 
     async def close(self):
         from hummingbot.core.bot_ownership import SHUTDOWN_TIMEOUT_SECONDS
@@ -1730,7 +1747,7 @@ class ServiceHost:
         self._publication_closing = True
         if self.owner is not None:
             self.owner.begin_shutdown()
-            async with self.owner.persist_shutdown_halts(deadline):
+            async with self.owner.persist_shutdown_risk(deadline):
                 return await self._close(deadline)
         return await self._close(deadline)
 
