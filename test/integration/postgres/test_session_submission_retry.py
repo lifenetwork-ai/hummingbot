@@ -142,12 +142,20 @@ def test_native_shutdown_fence_retires_one_queued_entry_without_send_or_retry(ow
 def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, monkeypatch, stage, outcome):
     exchange, _, executor, identities = managed_entry
     reason = 'position_checkpoint_waiting' if stage == 'before_intent' else None
-    blocked = asyncio.Event()
+    waiting, woke_on_checkpoint = asyncio.Event(), asyncio.Event()
+    checkpoint = owned.owner.position_checkpoint_ready
+    wait = checkpoint.wait
+
+    async def observe_wait():
+        waiting.set()
+        result = await wait()
+        woke_on_checkpoint.set()
+        return result
+
+    monkeypatch.setattr(checkpoint, 'wait', observe_wait)
 
     def ready(connector, order):
         owned.owner.mm_order_readiness_reason = reason
-        if reason:
-            blocked.set()
         return reason is None
 
     owned.owner.mm_order_ready_check = ready
@@ -163,16 +171,20 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
     rest, transport = assistant(CheckpointThrottle())
     rest._auth = exchange.authenticator
     if outcome == 'ready':
-        # A published checkpoint must wake the same native order without a poll.
-        monkeypatch.setattr(bot_ownership, 'POSITION_CHECKPOINT_ORDER_RECHECK_SECONDS', 5)
+        # Drive this case by publication even if CI pauses the loop while we inspect the pending intent.
+        monkeypatch.setattr(bot_ownership, 'POSITION_CHECKPOINT_ORDER_RECHECK_SECONDS', float('inf'))
+        monkeypatch.setattr(bot_ownership, 'POSITION_CHECKPOINT_ORDER_WAIT_SECONDS', float('inf'))
     if outcome == 'timed_out':
         monkeypatch.setattr(bot_ownership, 'POSITION_CHECKPOINT_ORDER_WAIT_SECONDS', .15)
     if outcome == 'expired_signature':
         authenticate = rest._auth.rest_authenticate
+        expires_at = None
 
         async def expiring(request):
+            nonlocal expires_at
             request = await authenticate(request)
-            request.headers['expTime'] = str(int(time.time() * 1000) + 35)
+            expires_at = time.time() + .035
+            request.headers['expTime'] = str(int(expires_at * 1000))
             return request
 
         monkeypatch.setattr(rest._auth, 'rest_authenticate', expiring)
@@ -181,8 +193,7 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
         nonlocal reason
         with patch.object(exchange._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)):
             await executor.control_task()
-            await asyncio.wait_for(blocked.wait(), 2)
-            await asyncio.sleep(.04)
+            await asyncio.wait_for(waiting.wait(), timeout=5)
             transport.call.assert_not_awaited()
             assert not owned.owner.submission_admission.locked() and not owned.owner.order_write_scope().locked()
             assert exchange.in_flight_orders[identities[0]].is_pending_create
@@ -193,6 +204,8 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
                     assert attempt.state == 'prepared' and attempt.payload_hash is None
                 else:
                     assert attempt is None
+            if outcome == 'expired_signature':
+                await asyncio.sleep(max(0, expires_at - time.time()))
             if outcome == 'stopped':
                 owned.owner.begin_shutdown()
             if outcome == 'recorder_failed':
@@ -203,7 +216,7 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
                 reason = None
             if outcome == 'ready':
                 owned.owner.notify_position_checkpoint_ready()
-            await asyncio.wait_for(asyncio.gather(*owned.owner.submission_tasks), .6 if outcome == 'ready' else 2)
+            await asyncio.wait_for(asyncio.gather(*owned.owner.submission_tasks), timeout=5)
 
     owned.loop.run_until_complete(run())
     assert len(identities) == 1
@@ -212,6 +225,8 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
     assert transport.call.await_count == int(outcome == 'ready')
     assert not owned.owner.submission_tasks and not owned.owner.submission_admission.locked()
     if outcome == 'ready':
+        # A polling timeout cancels the event wait. Only a notification returns from it.
+        assert woke_on_checkpoint.is_set(), 'The SELL must wake on the published checkpoint.'
         assert not owned.store.read()['recovery_state'].get('halt')
         assert exchange.in_flight_orders[identities[0]].exchange_order_id == 'exchange-1'
     elif stage == 'after_throttle':
