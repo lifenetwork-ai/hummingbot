@@ -1,0 +1,37 @@
+steps:
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    env:
+      - HBOT_COMMIT=$COMMIT_SHA
+      - HBOT_BRANCH=$BRANCH_NAME
+    args:
+      - -ceu
+      - |
+        : "$${HBOT_COMMIT:?Missing triggering commit}"
+        docker buildx create --name hbot --driver docker-container --use
+        python3 deploy/cloudrun/build_demo.py
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        digest=$$(python3 -c 'import json; print(json.load(open("/workspace/demo-build.json"))["demo"]["containerimage.digest"])')
+        echo "Deploying $$HBOT_IMAGE@$$digest from $COMMIT_SHA"
+        gcloud run services update hummingbot-demo --image="$$HBOT_IMAGE@$$digest" \
+          --region=${_REGION} --project=$PROJECT_ID --quiet && exit 0
+        status=$$?
+        gcloud run revisions list --service=hummingbot-demo --region=${_REGION} --project=$PROJECT_ID \
+          --filter="spec.containers.image=$$HBOT_IMAGE@$$digest" --limit=1 --sort-by='~metadata.creationTimestamp' \
+          --format='yaml(metadata.name,status.conditions)' || true
+        exit "$$status"
+substitutions:
+  _REGION: asia-southeast1
+options:
+  env:
+    - HBOT_IMAGE=${_REGION}-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/hummingbot/hummingbot-demo
+  machineType: E2_HIGHCPU_8
+  diskSizeGb: '100'
+  logging: CLOUD_LOGGING_ONLY
+timeout: 3600s

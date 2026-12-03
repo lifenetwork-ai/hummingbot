@@ -70,6 +70,9 @@ status. Changing packaged YAML requires rebuilding/retesting the intended image.
 
 ## Runtime image
 
+The Demo trigger publishes a native runtime when its inputs change and deploys
+each application build by manifest digest. See the [Cloud Build configuration and registry retention guide](../deploy/cloudrun/README.md#demo-cloud-build).
+
 Build the service artifact with `make build-cloudrun`; `CLOUDRUN_IMAGE` selects
 its local tag. The upstream `release` / `legacy` targets retain their original
 development/interactive packaging.
