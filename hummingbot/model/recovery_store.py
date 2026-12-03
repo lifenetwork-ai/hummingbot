@@ -170,8 +170,7 @@ class RecoveryStore:
     def _same_owner(state, private):
         return state['owner_uuid'] == private['owner_uuid'] and state['owner_generation'] == private['owner_generation']
 
-    def _checked_preview(self, connection, payload, state, *, current_snapshot=None, actor=None, confirmed_at=None):
-        check = self.get(payload['check_id'], connection)
+    def _validate_preview(self, check, payload, state, actor, confirmed_at=None):
         if (not check or check['action'] != 'recovery_check' or check['status'] != 'succeeded'
                 or not (check['result'] or {}).get('can_recover')):
             _conflict('recovery_check_required')
@@ -193,8 +192,12 @@ class RecoveryStore:
                   or (report.get('verification') or {}).get('pending_fill_ids'))
         if review and payload.get('confirm_order_changes') is not True:
             _conflict('recovery_order_review_required')
+
+    def _checked_preview(self, connection, payload, state, *, current_snapshot=None, actor=None, confirmed_at=None):
+        check = self.get(payload['check_id'], connection)
+        self._validate_preview(check, payload, state, actor, confirmed_at)
         current_snapshot = self.operation_snapshot(payload, connection) if current_snapshot is None else current_snapshot
-        if fingerprint({**current_snapshot, 'state': state}) != report['_private']['fingerprint']:
+        if fingerprint({**current_snapshot, 'state': state}) != check['result']['_private']['fingerprint']:
             _conflict('recovery_state_changed')
         return check
 
@@ -206,6 +209,25 @@ class RecoveryStore:
         if prior['request_hash'] != digest:
             _conflict('idempotency_key_reused')
         return dict(prior)
+
+    @staticmethod
+    def _validate_request_state(action, state, payload, identities):
+        if state['control_version'] != payload['expected_version']:
+            _conflict('control_version_changed')
+        if not isinstance(state['recovery_state'], dict):
+            _conflict('recovery_checkpoint_invalid')
+        uncertain = bool(identities)
+        blockers = recovery_blockers(state, uncertain_ids=identities)
+        if action == 'recovery_check' and not uncertain:
+            blockers = [code for code in blockers if code in ('recovery_stop_required', 'recovery_stop_incomplete',
+                                                              'recovery_not_halted', 'credential_operation_in_progress', 'recovery_pending_mutations')]
+        if blockers:
+            _conflict(blockers[0])
+        if (not state['owner_uuid'] or state['heartbeat'] is None
+                or not 0 <= (state['database_now'] - state['heartbeat']).total_seconds() <= 5):
+            _conflict('owner_unavailable')
+        if (state['recovery_state'] or {}).get('recovery_operation'):
+            _conflict('recovery_operation_in_progress')
 
     def request(self, action, key, payload, principal, request_id):
         if action not in ACTIONS or not isinstance(key, str) or not 1 <= len(key) <= 128 or any(not 33 <= ord(c) <= 126 for c in key):
@@ -231,30 +253,18 @@ class RecoveryStore:
             if (preview and uncertain_order_ids(preview['payload']) == identities
                     and ((preview.get('result') or {}).get('verification') or {}).get('scope') == 'verified_checkpoint'):
                 try:
+                    observed = self._state(connection)
+                    self._validate_request_state(action, observed, payload, identities)
+                    self._validate_preview(preview, payload, observed, actor)
                     prepared = self.operation_snapshot(payload, connection)
-                except RecoveryBlocked as error:
+                except (ControlConflict, RecoveryBlocked) as error:
                     preparation_error = error.code
             state = self._state(connection, lock=True)
             # Another caller can commit the same key during checkpoint preparation.
             prior = self._existing_request(connection, key, digest)
             if prior is not None:
                 return prior
-            if state['control_version'] != payload['expected_version']:
-                _conflict('control_version_changed')
-            if not isinstance(state['recovery_state'], dict):
-                _conflict('recovery_checkpoint_invalid')
-            uncertain = bool(identities)
-            blockers = recovery_blockers(state, uncertain_ids=identities)
-            if action == 'recovery_check' and not uncertain:
-                blockers = [code for code in blockers if code in ('recovery_stop_required', 'recovery_stop_incomplete',
-                                                                  'recovery_not_halted', 'credential_operation_in_progress', 'recovery_pending_mutations')]
-            if blockers:
-                _conflict(blockers[0])
-            if (not state['owner_uuid'] or state['heartbeat'] is None
-                    or not 0 <= (state['database_now'] - state['heartbeat']).total_seconds() <= 5):
-                _conflict('owner_unavailable')
-            if (state['recovery_state'] or {}).get('recovery_operation'):
-                _conflict('recovery_operation_in_progress')
+            self._validate_request_state(action, state, payload, identities)
             if action == 'recovery_reset':
                 if preparation_error:
                     _conflict(preparation_error)

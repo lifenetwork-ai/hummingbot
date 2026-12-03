@@ -1345,6 +1345,25 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             pass
         return None
 
+    def frozen_spot_buy_quote(self):
+        """Pending BUY collateral already included in OKX's frozen USDT."""
+        connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+        observation = getattr(connector, 'frozen_quote_observation', None)
+        if not isinstance(observation, tuple):
+            return Decimal(0)
+        frozen, updated = observation
+        if frozen <= 0:
+            return Decimal(0)
+        covered = {}
+        for executor in self.executors_info:
+            config = executor.config
+            if executor.is_active and not executor.is_trading and config.side == TradeType.BUY:
+                order = self._acknowledged_refresh_entry(executor)
+                if order is not None and updated >= Decimal(str(order.last_update_timestamp)) * 1000:
+                    remaining = (order.amount - order.executed_amount_base) * order.price
+                    covered[order.client_order_id] = min(remaining, config.amount * config.entry_price / config.leverage)
+        return min(frozen, sum(covered.values(), Decimal(0)))
+
     async def _startup_once(self, operation):
         """One bounded startup await; account mutations must never be retried.
 
@@ -1642,6 +1661,21 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return True
         return False
 
+    def entry_tick_occupied(self, connector, level_id, side, price, *, order_id=None):
+        spreads = self.config.buy_spreads if side == TradeType.BUY else self.config.sell_spreads
+        if len(spreads) < 2 or level_id is None:
+            return False
+        for order in connector.in_flight_orders.values():
+            if (order.client_order_id != order_id and order.trading_pair == self.config.trading_pair
+                    and order.trade_type == side and order.price == price
+                    and order.current_state not in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED)):
+                return True
+        # A queued peer can own the tick before the connector has its order ID.
+        return any(executor.is_active and not executor.is_trading and executor.config.side == side
+                   and quote_price(executor.config) == price and not executor.custom_info.get('order_ids')
+                   and executor.custom_info.get('level_id', getattr(executor.config, 'level_id', None)) != level_id
+                   for executor in self.executors_info)
+
     def _maker_entry_config(self, level_id, price, amount, *, original=None):
         side = self.get_trade_type_from_level_id(level_id)
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
@@ -1660,6 +1694,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if not self.quote_price_valid(price) or price <= 0:
             self._quote_reason('quote_price_rejected', side, level_id=level_id)
             return None
+        if managed and self.entry_tick_occupied(connector, level_id, side, price):
+            self._quote_reason('level_price_occupied', side, level_id=level_id)
+            return None
         if self._price_limit_wait(connector, level_id, side, price):
             return None
         with localcontext() as context:
@@ -1671,6 +1708,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if price > original.entry_price:
                     queued_amount = original.amount * original.entry_price / price
                 amount = min(amount, queued_amount)
+        if managed:
+            rule = connector.trading_rules[self.config.trading_pair]
+            amount = min(amount, getattr(rule, 'max_order_size', amount))
         fresh = self._get_open_executor_config(level_id, price, amount, prepared=managed)
         if fresh is None:
             return None

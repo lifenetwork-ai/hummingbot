@@ -447,3 +447,45 @@ async def test_large_postgres_ledger_verifies_complete_paged_native_venue_suffix
         assert not owner.check_owner()['recovery_state'].get('halt')
     finally:
         await reader.close()
+
+
+def test_ineligible_reset_rejected_before_hashing_checkpoint(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'check')
+    row = store.claim(owner)
+    monkeypatch.setattr('hummingbot.model.recovery_store.PROOF_TTL_SECONDS', -1)
+    store.finish_check(owner, row, store.snapshot(), [], dict(verified=True, scope='verified_checkpoint'), blockers=[])
+    payload = dict(check_id=row['id'], expected_version=0, confirmation_token=store.get(row['id'])['result']['confirmation_token'])
+    monkeypatch.setattr(store, 'operation_snapshot', lambda *args: pytest.fail('ineligible reset scanned history'))
+    for changes, code in [({}, 'recovery_proof_expired'), ({'expected_version': 1}, 'control_version_changed'),
+                          ({'confirmation_token': 'invalid'}, 'recovery_confirmation_invalid')]:
+        with pytest.raises(ControlConflict) as conflict:
+            store.request('recovery_reset', 'reset', {**payload, **changes}, ADMIN, 'reset')
+        assert conflict.value.code == code
+
+
+def test_reset_rechecks_control_version_after_ledger_scan(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'check')
+    row = store.claim(owner)
+    store.finish_check(owner, row, store.snapshot(), [], dict(verified=True, scope='verified_checkpoint'), blockers=[])
+    payload = dict(check_id=row['id'], expected_version=0, confirmation_token=store.get(row['id'])['result']['confirmation_token'])
+    snapshot = store.operation_snapshot
+
+    def change_control_during_scan(*args):
+        result = snapshot(*args)
+        with store.engine.begin() as writer:
+            writer.exec_driver_sql("SET LOCAL lock_timeout = '1s'")
+            writer.execute(update(BotState).where(BotState.bot_id == store.bot_id).values(control_version=1))
+        return result
+
+    monkeypatch.setattr(store, 'operation_snapshot', change_control_during_scan)
+    with pytest.raises(ControlConflict, match='control_version_changed'):
+        store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
+    assert not owner.check_owner()['recovery_state'].get('recovery_operation')

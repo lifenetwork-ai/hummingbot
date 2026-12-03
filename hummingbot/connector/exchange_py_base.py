@@ -466,6 +466,13 @@ class ExchangePyBase(ExchangeBase, ABC):
                 order._local_submission_in_progress = True
                 if self.name == 'okx' and order_type == OrderType.LIMIT_MAKER:
                     order._managed_before_transport = True
+            if self.name in ("okx", "okx_perpetual") and order_type.is_limit_type() and quantized_amount > trading_rule.max_order_size:
+                from hummingbot.core.order_submission_guard import QuoteRefreshRequired, current_session_scope
+                if current_session_scope() is not None:
+                    raise QuoteRefreshRequired('order_size_rejected')
+                message = f"Order amount {quantized_amount} exceeds maximum limit order size {trading_rule.max_order_size} for {trading_pair}."
+                self._update_order_after_failure(order_id=order_id, trading_pair=trading_pair, exception=ValueError(message))
+                return
             with submission_timing('admission_ms'):
                 await before_order(self, order)
             await self._place_order_and_process_update(order=order, **kwargs,)

@@ -21,6 +21,7 @@ from hummingbot.connector.okx_order_status import (
     REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
     check_order_submission,
+    max_limit_order_size,
     order_status_data,
 )
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
@@ -479,6 +480,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                     trading_rules[trading_pair] = TradingRule(
                         trading_pair=trading_pair,
                         min_order_size=Decimal(str(min_order_size)),
+                        max_order_size=max_limit_order_size(rule, contract_size),
                         min_price_increment=Decimal(str(min_price_increment)),
                         min_base_amount_increment=Decimal(str(min_base_amount_increment)),
                         buy_order_collateral_token=collateral_token,

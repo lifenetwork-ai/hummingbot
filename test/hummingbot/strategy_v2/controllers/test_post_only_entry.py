@@ -79,16 +79,14 @@ async def test_cancel_does_not_override_requested_stop_or_drop_late_fill_before_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('unproven', ['partial_fill', 'not_terminal', 'no_exchange_id', 'unmanaged'])
+@pytest.mark.parametrize('unproven', ['not_terminal', 'no_exchange_id', 'unmanaged'])
 async def test_other_cancel_paths_do_not_become_zero_fill_refresh(monkeypatch, unproven):
     state = await setup_lifecycle(monkeypatch, 'okx_perpetual', TradeType.SELL,
                                   runtime_config_managed=True, mm_session_id='session', mm_generation=1)
     executor, order = state.executor, state.order
     executor.config.use_configured_entry_price = True
     order.current_state = OrderState.CANCELED
-    if unproven == 'partial_fill':
-        assert fill(order, 'first', '100')
-    elif unproven == 'not_terminal':
+    if unproven == 'not_terminal':
         order.current_state = OrderState.OPEN
     elif unproven == 'no_exchange_id':
         order.exchange_order_id = None

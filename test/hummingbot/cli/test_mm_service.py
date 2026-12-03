@@ -1159,3 +1159,66 @@ async def test_close_discards_handoff_after_ownership_connection_loss():
     assert await host.close()
     pending.close.assert_awaited_once_with()
     assert host.profile_switch is None
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_spot_buy_does_not_charge_frozen_quote_twice(monkeypatch):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import seed_lifecycle, setup_lifecycle
+
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+    from hummingbot.core.data_type.common import TradeType
+    from hummingbot.core.data_type.in_flight_order import OrderState
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    host, _, _ = await setup_host()
+    host.mm_session.request.market_mode = 'spot'
+    cid, = host.mm_session.catalogue.controller_ids(host.mm_session.profile_id, 'spot')
+    setup = await setup_lifecycle(monkeypatch, 'okx', TradeType.BUY, id=cid, runtime_config_managed=True,
+                                  mm_session_id=host.mm_session.id, mm_generation=host.mm_session.generation, total_amount_quote='120')
+    controller = setup.controller
+    config = setup.executor.config.model_copy(update={'entry_price': Decimal('.1'), 'amount': Decimal(600)})
+    resident = seed_lifecycle(monkeypatch, controller, config)
+    resident.connector.name = 'okx'
+    resident.connector.in_flight_orders = {resident.order.client_order_id: resident.order}
+    assert resident.order.current_state == OrderState.OPEN and resident.order.exchange_order_id
+    controller.executors_info = [resident.executor.executor_info]
+    assert not controller.executors_info[0].is_trading
+    host.hb.trading_core.strategy.controllers = {cid: controller}
+    venue = OkxExchange('', '', '', trading_pairs=['LIFE-USDT'], trading_required=False)
+    try:
+        for asset, available, frozen in [('USDT', '40', '60'), ('LIFE', '1000', '0')]:
+            venue._update_balance_from_details(dict(ccy=asset, eq='', availEq='', availBal=available, frozenBal=frozen, uTime='1001000'))
+        resident.connector.get_balance.side_effect = venue.get_balance
+        resident.connector.get_available_balance.side_effect = venue.get_available_balance
+        monkeypatch.setattr(type(resident.connector), 'frozen_quote_observation',
+                            PropertyMock(side_effect=lambda: venue.frozen_quote_observation), raising=False)
+        assert venue.get_available_balance('USDT') == 40 and venue.get_balance('USDT') == 100
+        assert resident.order.amount * resident.order.price == 60
+        proposed = [a.executor_config for a in controller.create_actions_proposal()]
+        sell, = [config for config in proposed if config.side == TradeType.SELL]
+        assert sell.amount <= venue.get_available_balance('LIFE')
+        sell_order = SimpleNamespace(trading_pair=controller.config.trading_pair, position=PositionAction.OPEN,
+                                     trade_type=TradeType.SELL, amount=sell.amount, price=sell.entry_price)
+        assert host.mm_runtime_order_ready(resident.connector, sell_order)
+        controller.executors_info *= 2
+        assert not host.mm_runtime_order_ready(resident.connector, sell_order)
+        controller.executors_info = controller.executors_info[:1]
+        cash = dict(ccy='USDT', eq='', availEq='', availBal='40', frozenBal='60')
+        venue._update_balance_from_details(cash)
+        assert not host.mm_runtime_order_ready(resident.connector, sell_order)
+        venue._api_request = AsyncMock(return_value={'code': '0', 'data': [{'details': [
+            {**cash, 'uTime': '999000'}, dict(ccy='LIFE', eq='', availEq='', availBal='1000', frozenBal='0')]}]})
+        await venue._update_balances()
+        assert host.mm_runtime_order_ready(resident.connector, sell_order)
+        venue._update_balance_from_details(dict(ccy='USDT', eq='', availEq='', availBal='40', frozenBal='10', uTime='1001000'))
+        assert not host.mm_runtime_order_ready(resident.connector, sell_order)
+        # An older balance or an unacknowledged entry cannot prove the reservation is reflected.
+        venue._update_balance_from_details(dict(ccy='USDT', eq='', availEq='', availBal='40', frozenBal='60', uTime='999000'))
+        assert not host.mm_runtime_order_ready(resident.connector, sell_order)
+        venue._update_balance_from_details(dict(ccy='USDT', eq='', availEq='', availBal='40', frozenBal='60', uTime='1001000'))
+        resident.order.exchange_order_id = None
+        assert not host.mm_runtime_order_ready(resident.connector, sell_order)
+        assert host.mm_readiness_reason == 'insufficient_collateral'
+    finally:
+        await venue._web_assistants_factory.close()

@@ -271,27 +271,41 @@ class ServiceHost:
                 f"policy={controller.processed_data.get('spread_policy')}")
 
     def mm_runtime_order_ready(self, connector, order):
-        from hummingbot.core.data_type.common import PositionAction
-        from hummingbot.core.order_submission_guard import current_executor_scope
+        from hummingbot.core.data_type.common import OrderType, PositionAction
+        from hummingbot.core.order_submission_guard import (
+            QuoteRefreshRequired,
+            current_executor_scope,
+            current_quote_level,
+        )
         self.owner.mm_order_readiness_reason = None
         strategy = self.hb.trading_core.strategy
         if getattr(strategy, 'mm_drawdown_checkpoint_pending', False) is True:
             self.owner.mm_order_readiness_reason = 'drawdown_checkpoint_pending'
             return False
-        controller = next((value for value in self._mm_controllers()
+        controllers = self._mm_controllers()
+        controller = next((value for value in controllers
                            if (value.config.connector_name, value.config.trading_pair) == (connector.name, order.trading_pair)), None)
         if controller is None:
             self.owner.mm_order_readiness_reason = 'controllers_unavailable'
             return False
+        level_id = current_quote_level()
+        if getattr(order, 'order_type', None) == OrderType.LIMIT_MAKER and level_id is not None:
+            rule = connector.trading_rules.get(order.trading_pair)
+            if rule is None or order.amount > rule.max_order_size:
+                raise QuoteRefreshRequired('order_size_rejected')
+            if (order.position != PositionAction.CLOSE
+                    and controller.entry_tick_occupied(connector, level_id, order.trade_type, order.price,
+                                                       order_id=order.client_order_id)):
+                raise QuoteRefreshRequired('level_price_occupied')
         if order.position == PositionAction.CLOSE:
             if (getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) != 'close_first'
                     or not controller.reduction_order_valid(order, current_executor_scope())):
                 self.mm_readiness_reason = getattr(controller, '_reduction_rejection', None) or 'reduction_quote_rejected'
                 self.owner.mm_order_readiness_reason = self.mm_readiness_reason
                 return False
-        return self.mm_runtime_ready(opening=order.position != PositionAction.CLOSE)
+        return self.mm_runtime_ready(opening=order.position != PositionAction.CLOSE, controllers=controllers)
 
-    def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False):
+    def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False, controllers=None):
         self.mm_readiness_reason = None
 
         def waiting(reason):
@@ -312,7 +326,8 @@ class ServiceHost:
                 if strategy is None or not strategy.mm_drawdown_ready():
                     status = strategy.mm_drawdown_status() if strategy is not None else {}
                     return waiting(status.get("reason_code") or "drawdown_report_unavailable")
-            controllers = self._mm_controllers()
+            if controllers is None:
+                controllers = self._mm_controllers()
             if not controllers:
                 return waiting("controllers_unavailable")
             for controller in controllers:
@@ -355,7 +370,14 @@ class ServiceHost:
                         config = executor.config
                         if config.connector_name != "okx" or config.side.name == "BUY":
                             pending_quote += config.amount * config.entry_price / config.leverage
-            if pending_quote <= self._mm_available_quote(controllers):
+            available = self._mm_available_quote(controllers)
+            if pending_quote <= available:
+                return True
+            # The catalogue has one Spot market on this shared OKX account.
+            # Its acknowledged frozen quote covers only the matching pending BUYs.
+            spot = next((controller for controller in controllers
+                         if controller.config.connector_name == 'okx' and controller.executors_info), None)
+            if spot is not None and pending_quote - spot.frozen_spot_buy_quote() <= available:
                 return True
             if not opening and any(getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first'
                                    and controller.reduction_ready() for controller in controllers):
@@ -1209,8 +1231,7 @@ class ServiceHost:
             self.mm_session = None
         mm_identity = (self.mm_session.id, self.mm_session.generation) if self.mm_session else None
         self.owner.mm_ready_check = self.mm_runtime_ready if self.mm_session else None
-        self.owner.mm_order_ready_check = (self.mm_runtime_order_ready if self.mm_session and any(
-            config.inventory_reduction.mode == 'close_first' for config in self.mm_session.catalogue.markets.values()) else None)
+        self.owner.mm_order_ready_check = self.mm_runtime_order_ready if self.mm_session else None
         self.owner.mm_quote_check = (self.mm_quote_valid if self.mm_session and any(
             config.spread_policy.enabled for config in self.mm_session.catalogue.markets.values()) else None)
         version = row["control_version"]

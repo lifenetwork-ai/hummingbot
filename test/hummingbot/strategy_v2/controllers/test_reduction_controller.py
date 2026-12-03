@@ -103,6 +103,13 @@ def effect(config):
     return getattr(config, 'position_action', PositionAction.OPEN)
 
 
+def test_managed_close_caps_size_in_base_before_calculating_profitability():
+    controller, connector, _ = maker('1', '0')
+    connector.trading_rules['BTC-USDT'].max_order_size = D('.02')
+    close = controller.get_executor_config('sell_0', D(101), D('.1'))
+    assert close.position_action == PositionAction.CLOSE and close.amount == D('.02')
+
+
 @pytest.mark.parametrize('long,short,effects', [
     ('0', '0', [PositionAction.OPEN, PositionAction.OPEN]),
     ('1', '0', [PositionAction.OPEN, PositionAction.CLOSE]),

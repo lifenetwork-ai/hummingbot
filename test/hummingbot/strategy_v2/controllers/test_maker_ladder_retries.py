@@ -1,12 +1,17 @@
 from decimal import ROUND_DOWN, Decimal
-from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import controller_actions, setup_lifecycle
+from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import (
+    controller_actions,
+    fill,
+    seed_lifecycle,
+    setup_lifecycle,
+)
 
 import pytest
 
 from hummingbot.connector import okx_order_status
 from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
-from hummingbot.core.data_type.in_flight_order import OrderState
-from hummingbot.core.event.events import MarketOrderFailureEvent
+from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+from hummingbot.core.event.events import MarketEvent, MarketOrderFailureEvent
 from hummingbot.strategy_v2.models.base import RunnableStatus
 
 
@@ -137,13 +142,95 @@ async def test_guard_wait_retires_unsent_maker_until_a_fresh_controller_proposal
 
 
 @pytest.mark.asyncio
-async def test_older_managed_maker_config_retires_on_explicit_price_limit(monkeypatch):
+@pytest.mark.parametrize('reason', ['exchange_price_limit', 'level_price_occupied', 'order_size_rejected'])
+async def test_older_managed_maker_config_retires_on_explicit_quote_rejection(monkeypatch, reason):
     state, _ = await ladder(monkeypatch, TradeType.BUY)
     executor = state.executor
     executor.config = executor.config.model_copy(update={'use_configured_entry_price': False})
     state.order.exchange_order_id, state.order.current_state = None, OrderState.FAILED
     executor.process_order_failed_event(None, state.connector, MarketOrderFailureEvent(
-        1000, state.order.client_order_id, OrderType.LIMIT_MAKER, 'exchange_price_limit', 'QuoteRefreshRequired'))
+        1000, state.order.client_order_id, OrderType.LIMIT_MAKER, reason, 'QuoteRefreshRequired'))
     await executor.control_task()
     assert executor.status == RunnableStatus.TERMINATED
     state.strategy.buy.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('connector_name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('terminal,event', [(OrderState.CANCELED, MarketEvent.OrderCancelled),
+                                            (OrderState.FAILED, MarketEvent.OrderFailure)])
+async def test_partial_entry_keeps_fill_without_resubmitting_full_size(monkeypatch, side, connector_name, terminal, event):
+    from test.hummingbot.strategy_v2.executors.test_terminal_position_checkpoint import publish_before_tracker_expiry
+
+    state = await setup_lifecycle(monkeypatch, connector_name, side, runtime_config_managed=True, mm_session_id='session', mm_generation=1)
+    executor, order = state.executor, state.order
+    assert order.amount == 600 and fill(order, 'trade-one', '200')
+    order.current_state = OrderState.PARTIALLY_FILLED
+    update = OrderUpdate(order.trading_pair, 1002, terminal, order.client_order_id, order.exchange_order_id)
+    callback = executor.process_order_canceled_event if terminal == OrderState.CANCELED else executor.process_order_failed_event
+    publish_before_tracker_expiry(executor, order, update, event, callback)
+    assert executor.status == RunnableStatus.SHUTTING_DOWN
+    await executor.control_task()
+    assert executor.status == RunnableStatus.TERMINATED
+    state.strategy.buy.assert_not_called()
+    state.strategy.sell.assert_not_called()
+    held, = executor.get_custom_info()['held_position_orders']
+    assert held['client_order_id'] == order.client_order_id and Decimal(held['executed_amount_base']) == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side,kind', [(TradeType.BUY, PriceType.BestBid), (TradeType.SELL, PriceType.BestAsk)])
+async def test_rolling_inner_quote_waits_for_occupied_peer_tick(monkeypatch, side, kind):
+    state, books = await ladder(monkeypatch, side)
+    controller = state.controller
+    inner, outer = [prepare(controller, side, index) for index in (0, 1)]
+    resident = seed_lifecycle(monkeypatch, controller, outer)
+    resident.connector.in_flight_orders = {resident.order.client_order_id: resident.order}
+    controller.executors_info = [resident.executor.executor_info]
+    books[kind] = outer.entry_price
+    assert inner.level_id not in {a.executor_config.level_id for a in controller.create_actions_proposal()}
+    assert controller.prepare_entry_order(inner) is None
+    books[kind] = inner.entry_price
+    assert controller.prepare_entry_order(inner).entry_price == inner.entry_price
+
+
+@pytest.mark.asyncio
+async def test_submit_rechecks_peer_tick_until_native_cancel_confirmation(monkeypatch):
+    from copy import copy
+    from test.hummingbot.cli.test_mm_service import setup_host
+
+    from hummingbot.core.order_submission_guard import QuoteRefreshRequired, session_order_scope
+
+    state, _ = await ladder(monkeypatch, TradeType.BUY)
+    inner = prepare(state.controller, TradeType.BUY, 0)
+    resident = seed_lifecycle(monkeypatch, state.controller, inner)
+    candidate = copy(resident.order)
+    candidate.client_order_id = 'replacement'
+    candidate.current_state = OrderState.PENDING_CREATE
+    candidate.exchange_order_id = None
+    resident.order.current_state = OrderState.PENDING_CANCEL
+    resident.connector.name = 'okx'
+    resident.connector.in_flight_orders = {o.client_order_id: o for o in (candidate, resident.order)}
+    host, _, _ = await setup_host()
+    monkeypatch.setattr(host, '_mm_controllers', lambda: [state.controller])
+    monkeypatch.setattr(host, 'mm_runtime_ready', lambda **kwargs: True)
+    with session_order_scope('session', 1, level_id=inner.level_id):
+        with pytest.raises(QuoteRefreshRequired, match='level_price_occupied'):
+            host.mm_runtime_order_ready(resident.connector, candidate)
+        resident.order.current_state = OrderState.CANCELED
+        assert host.mm_runtime_order_ready(resident.connector, candidate)
+        resident.connector.trading_rules[candidate.trading_pair].max_order_size = candidate.amount / 2
+        with pytest.raises(QuoteRefreshRequired, match='order_size_rejected'):
+            host.mm_runtime_order_ready(resident.connector, candidate)
+
+
+@pytest.mark.asyncio
+async def test_entry_requantizes_using_the_latest_limit_size_before_send(monkeypatch):
+    state, _ = await ladder(monkeypatch, TradeType.BUY)
+    controller, rule = state.controller, state.connector.trading_rules['LIFE-USDT']
+    quote = prepare(controller, TradeType.BUY, 0)
+    assert quote.amount > 10
+    rule.max_order_size = Decimal(10)
+    assert controller.prepare_entry_order(quote).amount == 10
+    assert prepare(controller, TradeType.BUY, 0).amount == 10

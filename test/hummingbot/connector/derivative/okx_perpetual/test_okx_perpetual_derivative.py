@@ -603,6 +603,7 @@ class OkxPerpetualDerivativeTests(
         return TradingRule(
             trading_pair=self.trading_pair,
             min_order_size=Decimal(self.trading_rules_request_mock_response["data"][0]["minSz"]),
+            max_order_size=Decimal(self.trading_rules_request_mock_response["data"][0]["maxLmtSz"]),
             min_price_increment=Decimal(self.trading_rules_request_mock_response["data"][0]["tickSz"]),
             min_base_amount_increment=Decimal(self.trading_rules_request_mock_response["data"][0]["lotSz"]),
         )

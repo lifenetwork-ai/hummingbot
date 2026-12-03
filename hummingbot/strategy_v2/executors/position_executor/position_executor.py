@@ -517,9 +517,11 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
-        if self._restored_pending_entry is not None:
+        if (self._restored_pending_entry is not None
+                or self.config.mm_session_id is not None
+                and any(tracked.executed_amount_base > 0 for tracked in self._failed_orders)):
             self.early_stop(keep_position=True)
-            return  # A terminal callback must never reopen a restored uncertain ID.
+            return  # A late fill on a retired attempt still belongs to this position.
         if (not self._entry_quote_prepared and self._open_order is None and not self._failed_orders
                 and self.config.mm_session_id is not None and self.config.use_configured_entry_price):
             controllers = getattr(self._strategy, 'controllers', {})
@@ -802,14 +804,15 @@ class PositionExecutor(ExecutorBase):
             managed_maker = self._is_managed_maker_entry
             self._retain_managed_terminal_order(self._open_order)
             order = self._open_order.order
-            retire = (managed_maker and self.status == RunnableStatus.RUNNING and order is not None
-                      and order.exchange_order_id and order.is_cancelled and order.executed_amount_base == 0)
+            retire = (self.status == RunnableStatus.RUNNING and order is not None and order.is_cancelled
+                      and (managed_maker and order.exchange_order_id
+                           or self.config.mm_session_id is not None and order.executed_amount_base > 0))
             self._failed_orders.append(self._open_order)
             self._open_order = None
             if retire:
                 self.early_stop(keep_position=True)
-                self.logger().debug('Confirmed zero-filled maker entry canceled; retiring executor_id=%s order_id=%s',
-                                    self.config.id, event.order_id)
+                self.logger().debug('Maker entry canceled; retiring executor_id=%s order_id=%s executed_base=%s',
+                                    self.config.id, event.order_id, order.executed_amount_base)
             elif self._restored_pending_entry is not None:
                 self.early_stop(keep_position=True)
         if self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id:
@@ -824,27 +827,33 @@ class PositionExecutor(ExecutorBase):
         """
         self._notify_shutdown_order_change(event.order_id)
         if self._open_order and event.order_id == self._open_order.order_id:
-            from hummingbot.core.order_submission_guard import proved_zero_fill_rejection
+            from hummingbot.core.order_submission_guard import MAKER_REPRICE_REASONS, proved_zero_fill_rejection
 
-            rejection = ('exchange_price_limit' if event.error_type == 'QuoteRefreshRequired'
-                         and event.error_message == 'exchange_price_limit' else event.error_type)
+            rejection = (event.error_message if event.error_type == 'QuoteRefreshRequired'
+                         and event.error_message in MAKER_REPRICE_REASONS else event.error_type)
             observe_spot_quote_executor(self.config, 'rejected', event.order_id, reason=rejection)
-            session_closed = (event.error_type == 'SessionSubmissionBlocked'
-                              and getattr(self.config, 'mm_session_id', None) is not None
+            managed = getattr(self.config, 'mm_session_id', None) is not None
+            session_closed = (event.error_type == 'SessionSubmissionBlocked' and managed
                               and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
             rejected = self._open_order
             self._retain_managed_terminal_order(rejected)
             self._failed_orders.append(rejected)
             self._open_order = None
+            if managed and rejected.executed_amount_base > 0:
+                if self.status == RunnableStatus.RUNNING:
+                    self.early_stop(keep_position=True)
+                self.logger().info('Holding partial entry after order failure: order_id=%s executed_base=%s',
+                                   event.order_id, rejected.executed_amount_base)
+                return
             # A configured entry cannot fix a fresh spread rejection by retrying
             # its immutable price. Reuse normal shutdown/held-fill bookkeeping;
             # only the controller may build a replacement from current policy.
-            managed_price_limit = (rejection == 'exchange_price_limit' and self.config.mm_session_id is not None
-                                   and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
-            reprice = (event.error_type == "QuoteRefreshRequired" and (self.config.use_configured_entry_price or managed_price_limit)
+            managed_reprice = (rejection in MAKER_REPRICE_REASONS and managed
+                               and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
+            reprice = (event.error_type == "QuoteRefreshRequired" and (self.config.use_configured_entry_price or managed_reprice)
                        and self.status == RunnableStatus.RUNNING)
             controller_wait = event.error_type in ('PositionCheckpointOrderWait', 'MarketDataOrderWait')
-            outflow_wait = (event.error_type in ("SpotOutflowBlocked", "SpotOutflowPending") and self.config.mm_session_id is not None
+            outflow_wait = (event.error_type in ("SpotOutflowBlocked", "SpotOutflowPending") and managed
                             and self.config.connector_name == 'okx' and self.config.side == TradeType.BUY
                             and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
             if (reprice and self._is_managed_maker_entry

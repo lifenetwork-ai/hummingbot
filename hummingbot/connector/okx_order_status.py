@@ -1,13 +1,26 @@
-"""Shared OKX order-status decoding for the existing lost-order lifecycle."""
+"""Shared OKX order limits, submission responses and retry eligibility."""
 import json
+from decimal import Decimal
 from time import monotonic
 
 from cachetools import TTLCache
+
+from hummingbot.connector.trading_rule import s_decimal_max
 
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
 _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
 REVIEWED_ORDER_REJECTION_CODES = _EXPIRED_ORDER_CODES | _PRICE_LIMIT_ORDER_CODES
 PRICE_LIMIT_RETRY_SECONDS = 5
+
+
+def max_limit_order_size(instrument, contract_size=Decimal(1)):
+    size = instrument.get('maxLmtSz')
+    if size in (None, ''):
+        return s_decimal_max
+    size = Decimal(size)
+    if not size.is_finite() or size < 0:
+        raise ValueError('Invalid OKX maximum limit order size')
+    return size * contract_size
 
 
 def remember_rejected_price(connector, pair, side, price):

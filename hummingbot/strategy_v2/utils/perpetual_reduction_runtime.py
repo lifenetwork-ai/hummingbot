@@ -360,7 +360,9 @@ class PerpetualReductionMixin:
                 self._reduction_wait('reduction_waiting_for_public_book', side)
                 return None
             budget = price * amount
-            quantity = connector.quantize_order_amount(self.config.trading_pair, min(amount, decision.available))
+            rule = connector.trading_rules[self.config.trading_pair]
+            quantity = connector.quantize_order_amount(self.config.trading_pair, min(amount, decision.available,
+                                                                                     getattr(rule, 'max_order_size', amount)))
             if quantity <= 0:
                 self._reduction_wait('reduction_dust', side)
                 return None

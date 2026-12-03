@@ -44,7 +44,8 @@ def closing_quote(monkeypatch, side=TradeType.SELL):
     return orchestrator, executor, order, recorder
 
 
-@pytest.mark.parametrize('reason', ['QuoteRefreshRequired', 'MarketReadinessBlocked', 'SessionSubmissionBlocked', 'SubmissionBlocked'])
+@pytest.mark.parametrize('reason', ['QuoteRefreshRequired', 'MarketReadinessBlocked', 'MarketDataOrderWait', 'PositionCheckpointOrderWait',
+                                    'SessionSubmissionBlocked', 'SubmissionBlocked'])
 def test_managed_close_retires_a_locally_blocked_identity_instead_of_retrying_stale_authority(monkeypatch, reason):
     _, executor, order, _ = closing_quote(monkeypatch)
     executor._order.order = None  # A failed admission has no creation callback.

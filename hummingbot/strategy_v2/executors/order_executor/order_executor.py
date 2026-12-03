@@ -458,7 +458,8 @@ class OrderExecutor(ExecutorBase):
                 self._failed_orders.append(self._order)
             self._order = None
             if managed_close and event.error_type in (
-                    'QuoteRefreshRequired', 'MarketReadinessBlocked', 'MarketDataOrderWait', 'SessionSubmissionBlocked', 'SubmissionBlocked'):
+                    'QuoteRefreshRequired', 'MarketReadinessBlocked', 'MarketDataOrderWait', 'PositionCheckpointOrderWait',
+                    'SessionSubmissionBlocked', 'SubmissionBlocked'):
                 self.logger().info('Managed closing quote retired after local admission changed: reason=%s', event.error_type)
                 self.early_stop(keep_position=True)
                 return
