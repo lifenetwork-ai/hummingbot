@@ -103,6 +103,22 @@ def seed_failed_replacement(store, identity, *, fault=None):
         db.execute(update(BotState).values(mm_session=current, recovery_state=incident))
 
 
+@pytest.mark.parametrize('desired_state', [None, 'running'])
+def test_legacy_config_cannot_replace_session_with_unreviewed_sell(recovering, monkeypatch, desired_state):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identity = seed_uncertain(store, sell_last=True, lost_receipt=True)
+    before = store.state.read()
+    assert not before['recovery_state'].get('halt')
+    with pytest.raises(ControlConflict) as blocked:
+        store.state.control(expected_version=before['control_version'], config_file_path='other.yml',
+                            config_type='v2-script', desired_state=desired_state)
+    assert blocked.value.code == 'recovery_required'
+    assert store.state.read()['mm_session'] == before['mm_session']
+    assert store.operation_snapshot({'uncertain_order_id': identity})['uncertain_order']['side'] == 'SELL'
+
+
 @pytest.mark.parametrize('fault', [None, 'missing_stop', 'different_predecessor', 'replacement_activated', 'ambiguous_receipt'])
 def test_failed_replacement_only_reviews_the_previous_stopped_sessions_rejected_sell(recovering, monkeypatch, fault):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')

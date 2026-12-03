@@ -33,6 +33,7 @@ async def setup_host():
     host.mm_session = session
     host.applied_version = 1
     host.owner = MagicMock(generation=1, owner_uuid="owner")
+    host.owner.order_write_scope.side_effect = nullcontext
     host.owner.listing_bootstrap = None
     host.owner.observe_state = AsyncMock(side_effect=host.owner.check_owner)
     host.owner.observe_halt = AsyncMock(return_value=False)
@@ -167,6 +168,80 @@ async def test_observer_rechecks_admission_when_the_controller_guard_recovers(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('expires', [True, False], ids=['held-until-expiry', 'queued-writers-drain'])
+async def test_busy_recorder_defers_promotion_but_can_reject_expired_switch(expires):
+    from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS
+    from hummingbot.core.submission_admission import SubmissionAdmission
+
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    original = host.mm_session
+    receipt = dict(version=1, session_id=original.id, generation=original.generation,
+                   queued_at=1001, target={'id': 'replacement', 'generation': 0})
+    row['recovery_state']['mm_profile_switch'] = receipt
+    gate = SubmissionAdmission()
+    host.owner.order_write_scope.side_effect = lambda: gate
+    host.owner.has_pending_risk = False
+    host.profile_switch = SimpleNamespace(identity=('replacement', 0), task=asyncio.get_running_loop().create_future(),
+                                          ready=True, guards_ready=True, automatic=False, promoted=False, close=AsyncMock())
+    host.profile_switch.task.set_result(None)
+    if not expires:
+        async def next_writer():
+            async with gate:
+                await asyncio.sleep(0)
+
+        async with gate:
+            peer = asyncio.create_task(next_writer())
+            promotion = asyncio.create_task(host.observe_profile_switch(row))
+            await asyncio.sleep(0)
+            assert not promotion.done()
+            host.store.finish_profile_switch.assert_not_called()
+
+        def promote(**fields):
+            assert peer.done() and gate.locked() and fields['error'] is None
+            return True
+
+        host.store.finish_profile_switch.side_effect = promote
+        await asyncio.wait_for(asyncio.gather(peer, promotion), 2)
+        assert host.profile_switch.promoted and not gate.locked()
+        return
+    host.store.finish_profile_switch.return_value = False
+    async with gate:
+        assert await asyncio.wait_for(host.observe_profile_switch(row), 1) is row
+        host.store.finish_profile_switch.assert_not_called()
+        row['database_now'] += PROFILE_SWITCH_PREPARE_SECONDS
+        await asyncio.wait_for(host.observe_profile_switch(row), 1)
+        assert gate.locked()
+        assert host.store.finish_profile_switch.call_args.kwargs['error'] == 'profile_preparation_unavailable'
+        assert host.profile_switch is None
+    assert await host._wait_profile_cleanup()
+    assert host.mm_session is original
+
+
+@pytest.mark.asyncio
+async def test_cold_random_rollover_preserves_saved_step_before_controller_startup():
+    host, _, _ = await setup_host()
+    session = MMSession.create(host.mm_session.catalogue, MMSessionRequest(
+        market_mode='spot', selection='random', step_duration_seconds=15, duration_seconds=600),
+        rng=SimpleNamespace(choice=lambda pool: 'sideways'))
+    config, = session.catalogue.controller_configs('sideways', 'spot', None)
+    session.ready(now=1000, anchors={config.id: {'life': '.1', 'sources': {}}})
+    key = f'{config.connector_name}|{config.trading_pair}'
+    row = dict(config_type='mm-session', desired_state='running', control_version=1, database_now=1016,
+               recovery_state={'volatility_defense': {'pauses': {key: {}}}}, mm_session=session.model_dump(mode='json'))
+    host.owner.observe_state = AsyncMock(return_value=row)
+    host.hb.trading_core.strategy = None
+    host.applied_version = None
+    host._update_mm_session = AsyncMock(side_effect=AssertionError('drew a new step before restoring the pause'))
+    host.stop_core = AsyncMock(return_value=False)
+    with pytest.raises(RuntimeError, match='Service cleanup did not complete'):
+        await host.observe_once()
+    host.stop_core.assert_awaited_once_with()
+    host._update_mm_session.assert_not_awaited()
+    assert host.mm_session == session
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('stop_while_preparing', [False, True])
 async def test_profile_preparation_leaves_current_controller_admitted_until_promotion(stop_while_preparing):
     host, controllers, provider = await setup_host()
@@ -175,7 +250,6 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
     host.running = True
     host.applied_mm_identity = (old.id, old.generation)
     host.owner.allow_new_orders = True
-    host.owner.order_write_scope.side_effect = nullcontext
     for controller in controllers.values():
         controller.admit_session(old.id, old.generation)
     next_session = MMSession.create(old.catalogue, MMSessionRequest(
@@ -865,7 +939,6 @@ async def test_stopped_observer_discards_profile_request_left_by_credential_clea
     row['mm_session']['status'] = 'stopped'
     row['recovery_state']['mm_profile_switch'] = {'target': {'id': 'superseded', 'generation': 0},
                                                   'version': 0, 'session_id': host.mm_session.id, 'generation': 0}
-    host.owner.order_write_scope.side_effect = nullcontext
 
     def discard(**kwargs):
         row['recovery_state'].pop('mm_profile_switch')

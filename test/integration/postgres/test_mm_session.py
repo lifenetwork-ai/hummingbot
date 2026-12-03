@@ -86,7 +86,7 @@ def test_continued_random_steps_preserve_anchors_and_record_each_boundary(sessio
         owner.release()
 
 
-@pytest.mark.parametrize("fault", ["cancel", "unlock_while_waiting", "disconnect_before_update"])
+@pytest.mark.parametrize("fault", ["cancel", "unlock_while_waiting", "disconnect_before_update", "pause_before_commit"])
 def test_random_rollover_drains_worker_and_checks_advisory_lock_after_wait(sessions, fault):
     from hummingbot.cli.service import ServiceHost
 
@@ -102,6 +102,7 @@ def test_random_rollover_drains_worker_and_checks_advisory_lock_after_wait(sessi
                  session_id=receipt["session_id"], generation=0)
     host = SimpleNamespace(engine=store.engine, store=store, owner=owner)
     workers = []
+    pause = threading.Event()
     loop_thread = threading.get_ident()
 
     def capture(connection, cursor, statement, parameters, context, executemany):
@@ -111,13 +112,15 @@ def test_random_rollover_drains_worker_and_checks_advisory_lock_after_wait(sessi
         elif fault == "disconnect_before_update" and statement.startswith("UPDATE bot_state SET mm_session="):
             with store.engine.begin() as observer:
                 assert observer.scalar(text("SELECT pg_terminate_backend(:pid, 1000)"), {"pid": owner.backend_pid})
+        elif fault == "pause_before_commit" and statement.startswith("UPDATE bot_state SET mm_session="):
+            pause.set()
 
     async def rollover(current):
         with store.engine.begin() as locker:
             locker.execute(text("SELECT bot_id FROM bot_state FOR UPDATE"))
             task = asyncio.create_task(ServiceHost._update_mm_session(
-                host, **scope, change=lambda session, _: session.advance(now=current.step_expires_at + .001,
-                                                                         rng=None, repeat=True)))
+                host, **scope, rollover_pending=pause.is_set, change=lambda session, _: session.advance(
+                    now=current.step_expires_at + .001, rng=None, repeat=True)))
             try:
                 async with asyncio.timeout(3):
                     while not task.done() and not (workers and locker.scalar(
@@ -133,7 +136,8 @@ def test_random_rollover_drains_worker_and_checks_advisory_lock_after_wait(sessi
                         assert not task.done()
             finally:
                 locker.commit()
-                with pytest.raises(asyncio.CancelledError if fault == "cancel" else OwnershipLost):
+                expected = {"cancel": asyncio.CancelledError, "pause_before_commit": ControlConflict}.get(fault, OwnershipLost)
+                with pytest.raises(expected):
                     await task
 
     try:
@@ -145,6 +149,7 @@ def test_random_rollover_drains_worker_and_checks_advisory_lock_after_wait(sessi
         finally:
             event.remove(store.engine, "before_cursor_execute", capture)
         assert len(workers) == 1
+        assert pause.is_set() == (fault == "pause_before_commit")
         saved = store.read()
         assert (saved["owner_uuid"], saved["owner_generation"]) == (owner.owner_uuid, owner.generation)
         assert saved["mm_session"]["step_index"] == int(fault == "cancel")

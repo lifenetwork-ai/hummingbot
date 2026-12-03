@@ -181,26 +181,36 @@ class BotStateStore:
                                      .with_for_update()).mappings().first()
             if row is None:
                 raise ControlConflict("Control version changed; read status and submit the intended command again.")
-            if (row["recovery_state"] or {}).get("credential_operation"):
+            recovery = row['recovery_state'] or {}
+            if recovery.get("credential_operation"):
                 raise ControlConflict("Wait for the connection operation to complete", code="credential_operation_in_progress")
-            if (row["recovery_state"] or {}).get("recovery_operation"):
+            if recovery.get("recovery_operation"):
                 raise ControlConflict("Wait for the recovery operation", code="recovery_operation_in_progress")
-            if desired_state == 'running' and ((row['recovery_state'] or {}).get('automatic_recovery') or {}).get('phase') in (
-                    'reconciling', 'bootstrapping_recovery', 'waiting_for_readiness'):
+            reconciling = (recovery.get('automatic_recovery') or {}).get('phase') in (
+                'reconciling', 'bootstrapping_recovery', 'waiting_for_readiness')
+            if desired_state == 'running' and reconciling:
                 raise ControlConflict('Wait for exchange order reconciliation', code='automatic_recovery_in_progress')
+            if config_file_path is not None and row['mm_session']:
+                # Scoped recovery needs the original session. Read pending intents
+                # after locking its control row, including on a cold CLI process.
+                pending = text("SELECT EXISTS (SELECT 1 FROM orders WHERE creation_pending AND config_file_path = :config)")
+                if (reconciling or any(recovery.get(key) for key in ('halt', 'shutdown_incomplete', 'pending_mutations'))
+                        or connection.scalar(pending, {'config': row['config_file_path']})):
+                    raise ControlConflict('Wait for pending orders or complete Recovery before replacing the current MM configuration.',
+                                          code='recovery_required')
             if desired_state == "running" and config_file_path is None:
                 if row["config_file_path"] is None:
                     raise ControlConflict("A deployed configuration must be selected before starting.")
-            bound = (row["recovery_state"] or {}).get("strategy_checkpoints", {}).get("life_mm_profiles.yaml", {}).get("mm_drawdown_policy")
+            bound = recovery.get("strategy_checkpoints", {}).get("life_mm_profiles.yaml", {}).get("mm_drawdown_policy")
             if bound is not None and desired_state != "stopped":
                 raise ControlConflict("Armed MM drawdown requires admin MM commands; policy/scope changes need operator review.")
-            if any((row["recovery_state"] or {}).get(key) for key in ("spot_outflow", "listing_bootstrap")) and desired_state != "stopped":
+            if any(recovery.get(key) for key in ("spot_outflow", "listing_bootstrap")) and desired_state != "stopped":
                 raise ControlConflict("Armed spot_outflow requires admin MM commands and its bound policy.")
-            if ((row['recovery_state'] or {}).get('volatility_defense') or {}).get('pauses') and desired_state != 'stopped':
+            if (recovery.get('volatility_defense') or {}).get('pauses') and desired_state != 'stopped':
                 raise ControlConflict('Active volatility pauses require admin MM commands and their bound YAML policy.',
                                       code='volatility_pause_policy_bound')
-            if (row["recovery_state"] or {}).get('mm_profile_switch'):
-                values["recovery_state"] = self._discard_profile_switch(connection, row["recovery_state"])
+            if recovery.get('mm_profile_switch'):
+                values["recovery_state"] = self._discard_profile_switch(connection, recovery)
             if config_file_path is not None:
                 # An explicit legacy YAML selection replaces the MM intent.
                 # Its former session must not keep future admin starts blocked.
@@ -555,7 +565,7 @@ class BotStateStore:
             return not error
 
     def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change,
-                          risk_change=None, advisory_lock=None, halt_pending=None):
+                          risk_change=None, advisory_lock=None, halt_pending=None, rollover_pending=None):
         from hummingbot.core.mm_session import MMSession
         with self.engine.begin() as connection:
             locked = select(BotState.mm_session, BotState.recovery_state).where(
@@ -579,6 +589,9 @@ class BotStateStore:
             activating = session.status in ("preparing", "running")
             if activating and ((row["recovery_state"] or {}).get("halt") or (halt_pending is not None and halt_pending())):
                 raise ControlConflict("Recovery HALT blocks session activation or a new draw")
+            rolling = activating and session.step_index != row['mm_session'].get('step_index', 0)
+            if rolling and session.has_volatility_pause(row['recovery_state'] or {}):
+                raise ControlConflict('Wait for volatility recovery before advancing the Random step.', code='volatility_pause_active')
             values = {"mm_session": session.model_dump(mode="json")}
             if risk_change is not None:
                 from copy import deepcopy
@@ -596,4 +609,7 @@ class BotStateStore:
                 raise ControlConflict("MM session advisory lock was lost")
             if activating and halt_pending is not None and halt_pending():
                 raise ControlConflict("Recovery HALT blocks session activation or a new draw")
+            if rolling and rollover_pending is not None and rollover_pending():
+                # A controller may have observed the breach while this transaction held the row.
+                raise ControlConflict('The current controller is still initializing or recovering.')
             return session

@@ -12,6 +12,7 @@ import typer
 from hummingbot.cli import bot
 from hummingbot.cli.commands._common import one_type
 from hummingbot.cli.output import ExitCode, echo, fail, render_kv
+from hummingbot.core.control_errors import ControlConflict
 
 
 def import_config(
@@ -38,7 +39,10 @@ def import_config(
     except Exception as e:
         fail(f"invalid config {file}: {e}", ExitCode.CONFIG_ERROR)
 
-    bot.write_loaded(file, stype)
+    try:
+        bot.write_loaded(file, stype)
+    except ControlConflict as error:
+        fail(str(error), ExitCode.CONFIG_ERROR)
     strategy = data.get("strategy") or data.get("controller_name") or data.get("script_file_name") or ""
     echo(render_kv({"file": file, "type": stype, "strategy": strategy, "next": "hbot start"},
                    title=f"imported {file}"))

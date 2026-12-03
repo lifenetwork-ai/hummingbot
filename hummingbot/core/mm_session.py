@@ -175,6 +175,18 @@ class MMSession(BaseModel):
         self.anchors = json.loads(json.dumps(anchors))
         self.status = "running"
 
+    def has_volatility_pause(self, recovery):
+        checkpoint = recovery.get('volatility_defense')
+        if checkpoint is None:
+            return False
+        if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get('pauses'), dict):
+            # Restore the original controller so its checkpoint validation can report the fault.
+            return True
+        pauses = checkpoint['pauses']
+        return bool(pauses) and any(
+            f'{config.connector_name}|{config.trading_pair}' in pauses
+            for market, config in self.catalogue.markets.items() if self.request.market_mode in (market, 'both'))
+
     def advance(self, *, now, rng, repeat=False):
         if self.status in ("stopping", "stopped", "expired") or self.started_at is None:
             return False

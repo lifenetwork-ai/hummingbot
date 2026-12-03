@@ -1889,8 +1889,18 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         assert not live()
         docker('stop', '--time', '15', bot)
         bot, port = self.start('volatility-defense-restart', auto_migrate=False)
-        poll(lambda: len(states()) == 2 and all(row.get('state') == 'paused' for row in states().values()),
-             description='clean cold start restores pause despite static fallback')
+
+        def restored_pause():
+            row = self.state()
+            status = row['status'] or {}
+            if (status.get('identity') or {}).get('revision') != 'volatility-defense-restart':
+                return False
+            assert row['mm_session'] == paused_session and not row['recovery_state'].get('halt'), 'Cold restart lost the paused Random step'
+            markets = status.get('mm_markets', [])
+            return (status.get('running') and len(markets) == 2 and
+                    all(((market.get('spread_policy') or {}).get('defense') or {}).get('state') == 'paused' for market in markets))
+
+        poll(restored_pause, description='new owner restores both pauses on the original expired Random step')
         assert len(self.ledger()['accepted']) == accepted
         self.mm_command(port, 'stop')
         state = self.state()

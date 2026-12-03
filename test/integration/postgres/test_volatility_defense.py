@@ -453,19 +453,74 @@ def test_control_api_cannot_remove_paused_policy(owned):
     assert owned.store.read()['control_version'] == 2
 
 
+def demo_defense_catalogue(owned):
+    from test.hummingbot.client.config.test_mm_profiles import DEMO_CATALOGUE
+
+    from hummingbot.client.config.mm_profiles import MMProfilesConfig
+    raw = owned.loop.run_until_complete(MMProfilesConfig.load(DEMO_CATALOGUE)).model_dump(mode='json')
+    raw['markets']['spot']['spread_policy']['volatility'].update(min_multiplier='1', defense=defense_policy()['volatility']['defense'])
+    return raw
+
+
+@pytest.mark.parametrize('market_mode, repeat', [('both', False), ('spot', True), ('perpetual', False)])
+def test_random_draw_rechecks_committed_pause_and_allows_overall_expiry(owned, market_mode, repeat):
+    from hummingbot.client.config.mm_profiles import MMProfilesConfig
+    from hummingbot.core.control_errors import ControlConflict
+    from hummingbot.core.mm_session import MMSessionRequest
+
+    catalogue = MMProfilesConfig.model_validate(demo_defense_catalogue(owned))
+    version = owned.store.control(expected_version=1, desired_state='stopped')
+    request = MMSessionRequest(market_mode=market_mode, selection='random', profile_ids=['sideways', 'follow_market'],
+                               duration_seconds=600, step_duration_seconds=60)
+    started = owned.store.request_mm_session(action='start', expected_version=version, catalogue=catalogue, request=request,
+                                             rng=SimpleNamespace(choice=lambda pool: 'sideways'))
+    version, session_id = started['control_version'], started['session_id']
+    update = dict(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation, version=version,
+                  session_id=session_id, generation=0, advisory_lock=owned.owner._advisory_lock_exists())
+    anchors = {c.id: {'life': '100', 'sources': {ref.pair: '100' for ref in c.references}}
+               for c in catalogue.controller_configs('sideways', market_mode, None)}
+    original = owned.store.update_mm_session(**update, change=lambda session, now: session.ready(now=now - 65, anchors=anchors))
+    owned.loop.run_until_complete(owned.owner.prepare(version, 'life_mm_profiles.yaml'))
+    config, = catalogue.controller_configs('sideways', 'spot', None)
+    item, _ = make_controller(config.model_copy(update={'mm_session_id': session_id, 'mm_generation': 0}))
+    checkpoints(owned, item)
+    item._spread_policy.defense.state = 'paused'
+    assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
+
+    def draw(session, now):
+        session.advance(now=now, rng=SimpleNamespace(choice=lambda pool: 'follow_market'), repeat=repeat)
+
+    if market_mode == 'perpetual':
+        drawn = owned.store.update_mm_session(**update, change=draw)
+        assert (drawn.step_index, drawn.profile_id) == (1, 'follow_market')
+        return
+    with pytest.raises(ControlConflict) as blocked:
+        owned.store.update_mm_session(**update, change=draw)
+    assert blocked.value.code == 'volatility_pause_active'
+    saved = owned.store.read()
+    assert saved['mm_session'] == original.model_dump(mode='json')
+    assert not saved['recovery_state'].get('halt')
+    assert not original.permits(session_id=session_id, generation=0, now=saved['database_now'])
+    if repeat:
+        item._spread_policy.defense.state = 'reduced'
+        assert owned.loop.run_until_complete(item.sync_volatility_checkpoint())
+        resumed = owned.store.update_mm_session(**update, change=draw)
+        assert (resumed.step_index, resumed.generation, resumed.profile_id) == (1, 0, 'sideways')
+    else:
+        expired = owned.store.update_mm_session(**update, change=lambda session, now: session.advance(now=session.expires_at, rng=None))
+        assert expired.status == 'expired' and owned.store.read()['desired_state'] == 'stopped'
+
+
 @pytest.mark.parametrize('profile, market_mode, selection', [
     ('follow_market', 'spot', 'fixed'), ('sideways', 'both', 'random'), ('sideways', 'perpetual', 'fixed')])
 def test_start_restores_paused_profile_ladder_after_stop(owned, monkeypatch, profile, market_mode, selection):
-    from test.hummingbot.client.config.test_mm_profiles import DEMO_CATALOGUE
-
     from hummingbot.client.config.mm_profiles import MMProfilesConfig
     from hummingbot.core.control_errors import ControlConflict
     from hummingbot.core.mm_session import MMSessionRequest
     from hummingbot.model.admin_store import AdminStore
 
-    raw = owned.loop.run_until_complete(MMProfilesConfig.load(DEMO_CATALOGUE)).model_dump(mode='json')
+    raw = demo_defense_catalogue(owned)
     volatility = raw['markets']['spot']['spread_policy']['volatility']
-    volatility.update(min_multiplier='1', defense=defense_policy()['volatility']['defense'])
     catalogue = MMProfilesConfig.model_validate(raw)
     admin = AdminStore(owned.store)
     version = owned.store.control(expected_version=1, desired_state='stopped')

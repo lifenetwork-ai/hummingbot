@@ -29,6 +29,7 @@ from hummingbot.core.reporting import verified_account_identity
 
 # Leave time to drain already-dispatched I/O before declaring the observer stalled.
 STOP_OBSERVER_WAIT_SECONDS = 20
+OBSERVER_INTERVAL_SECONDS = 0.5
 
 
 class ShutdownDeadline:
@@ -951,7 +952,16 @@ class ServiceHost:
                 deadline = min(deadline, expiry)
             if float(row['database_now']) < deadline - 1:
                 return row
-        async with self.owner.order_write_scope():
+        async with AsyncExitStack() as writes:
+            if not error:
+                # Join the normal recorder queue for at most one observer interval.
+                # Once granted, keep the fence until the database worker drains.
+                try:
+                    async with asyncio.timeout(OBSERVER_INTERVAL_SECONDS):
+                        await writes.enter_async_context(self.owner.order_write_scope())
+                except TimeoutError:
+                    return row
+            # Rejecting a receipt leaves the old session's send authority intact.
             if self.stop.is_set():
                 return row
             self.owner.require_owner_connection()
@@ -991,7 +1001,7 @@ class ServiceHost:
                 or not self._profile_cleanup_finished()):
             return
         lead = min(PROFILE_SWITCH_PREPARE_SECONDS, session.request.step_duration_seconds / 2)
-        if 0 < step_end - float(row['database_now']) <= lead:
+        if 0 < step_end - float(row['database_now']) <= lead and not session.has_volatility_pause(recovery):
             target = session.model_copy(deep=True)
             if target.advance(now=nextafter(step_end, inf), rng=rng) and target.status == 'preparing':
                 if (len(session.request.profile_ids) > 1 and target.profile_id == session.profile_id
@@ -1142,7 +1152,8 @@ class ServiceHost:
                     and self.mm_session.step_expires_at is not None
                     and float(row["database_now"]) >= self.mm_session.step_expires_at
                     and (not (row["recovery_state"] or {}).get("halt") or session_expired)
-                    and (session_expired or not self.mm_startup_pending())):
+                    and (session_expired or not (self.mm_session.has_volatility_pause(row['recovery_state'] or {})
+                                                 or self.mm_startup_pending()))):
                 recovery = row['recovery_state'] or {}
                 can_prepare_handoff = (self.running and not self.stop.is_set()
                                        and row['control_version'] == self.applied_version
@@ -1159,7 +1170,8 @@ class ServiceHost:
                     self.mm_session = await self._update_mm_session(
                         owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=row["control_version"],
                         session_id=self.mm_session.id, generation=self.mm_session.generation,
-                        change=lambda session, now: advance(session, now, rng, prepared, repeat=repeat))
+                        change=lambda session, now: advance(session, now, rng, prepared, repeat=repeat),
+                        rollover_pending=lambda: self.owner.has_pending_risk or self.mm_startup_pending())
                 except ControlConflict:
                     return
                 self.random_repeat = None
@@ -1749,7 +1761,7 @@ class ServiceHost:
                 startup = self.start_task
                 if startup is not None and startup is not noticed_startup:
                     triggers.add(startup)
-                done, _ = await asyncio.wait(triggers, timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(triggers, timeout=OBSERVER_INTERVAL_SECONDS, return_when=asyncio.FIRST_COMPLETED)
                 if startup in done:
                     noticed_startup = startup  # A recovery branch may defer consuming it.
                 if woken in done:

@@ -157,6 +157,24 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                 eventually(observed_stopped_halt)
             assert call(port, '/recovery')[1]['check_available'] is halted_review
             assert call(port, path)[1]['check_available']
+            if rollover_halt:
+                import typer
+
+                from hummingbot.cli import bot, strategy_configs
+                from hummingbot.cli.commands.import_cmd import import_config
+                from hummingbot.cli.output import ExitCode
+                with monkeypatch.context() as cli:
+                    cli.setattr(bot, 'postgres_mode', lambda: True)
+                    cli.setattr(bot, 'state_store', lambda: state)
+                    cli.setitem(strategy_configs.TYPE_DIRS, 'v2-script', tmp_path)
+                    (tmp_path / 'other.yml').write_text('script_file_name: v2_with_controllers.py\n')
+                    before = state.read()
+                    with pytest.raises(typer.Exit) as rejected:
+                        import_config('other.yml', False, True, False)
+                    assert rejected.value.exit_code == ExitCode.CONFIG_ERROR
+                    after = state.read()
+                    for key in ('control_version', 'config_file_path', 'mm_session', 'desired_state'):
+                        assert after[key] == before[key]
             if batch:
                 assert not call(port, '/recovery?uncertain_order_id=' + reviewed_ids[0])[1]['check_available']
                 status, _ = call(port, '/recovery/check', key='duplicate', body={
