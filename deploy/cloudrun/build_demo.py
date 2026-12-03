@@ -17,6 +17,22 @@ RUNTIME_KEY = "io.hummingbot.runtime-inputs"
 PLATFORM = "linux/amd64"
 
 
+def runtime_recipe(dockerfile):
+    # The Dockerfile keeps all dependencies of cloudrun-runtime before that target.
+    recipe = []
+    in_runtime = False
+    for line in dockerfile.splitlines(keepends=True):
+        words = line.lower().split()
+        if words[:1] == [b"from"]:
+            if in_runtime:
+                break
+            in_runtime = words[-2:] == [b"as", b"cloudrun-runtime"]
+        recipe.append(line)
+    if not in_runtime:
+        raise ValueError("Missing cloudrun-runtime stage in Dockerfile")
+    return b"".join(recipe)
+
+
 def input_key(inputs):
     # Git checkouts assign new mtimes. Paths, modes, links and contents are
     # the build inputs that must agree across disposable Cloud Build workers.
@@ -30,7 +46,10 @@ def input_key(inputs):
         if stat.S_ISLNK(mode):
             content = os.readlink(path)
         elif stat.S_ISREG(mode) and not (relative.parts[0] == "hummingbot" and path.name == "__init__.py"):
-            content = hashlib.sha256(path.read_bytes()).hexdigest()
+            data = path.read_bytes()
+            if relative == Path("Dockerfile"):
+                data = runtime_recipe(data)
+            content = hashlib.sha256(data).hexdigest()
         entries.append((relative.as_posix(), mode, content))
     return hashlib.sha256(json.dumps([PLATFORM, entries]).encode()).hexdigest()
 
@@ -64,7 +83,8 @@ def publish(image, metadata):
             subprocess.run(["docker", "buildx", "build", "--platform", PLATFORM, "--target", "cloudrun-runtime",
                             "--build-arg", "BUILD_JOBS=8", "--annotation", f"manifest:{RUNTIME_KEY}={key}",
                             "--provenance=false", "--sbom=false", "--metadata-file", str(runtime_metadata),
-                            "--output", f"type=image,name={image}:runtime,push=true,oci-mediatypes=true", "."], check=True)
+                            "--output", f"type=image,name={image},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true",
+                            "."], check=True)
             digest = json.loads(runtime_metadata.read_text())["containerimage.digest"]
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValueError("Invalid native runtime manifest digest")
@@ -73,6 +93,7 @@ def publish(image, metadata):
         subprocess.run(["docker", "buildx", "bake", "-f", "deploy/cloudrun/docker-bake.hcl", "--push",
                         "--provenance=false", "--sbom=false", "--metadata-file", str(metadata), "demo"],
                        env={**os.environ, "HBOT_RUNTIME": runtime}, check=True)
+        return digest
 
 
 class PromotionState:
@@ -140,7 +161,7 @@ def build_finished(project, location, build):
     return status in {"SUCCESS", "FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED"}
 
 
-def deploy_and_tag(project, region, image, digest):
+def deploy_and_tag(project, region, image, digest, runtime_digest):
     reference = f"{image}@{digest}"
     flags = [f"--region={region}", f"--project={project}"]
     result = subprocess.run(["gcloud", "run", "services", "update", "hummingbot-demo",
@@ -150,12 +171,14 @@ def deploy_and_tag(project, region, image, digest):
                         f"--filter=spec.containers.image={reference}", "--limit=1", "--sort-by=~metadata.creationTimestamp",
                         "--format=yaml(metadata.name,status.conditions)"])
         result.check_returncode()
-    subprocess.run(["gcloud", "artifacts", "docker", "tags", "add", reference, f"{image}:latest",
-                    f"--project={project}", "--quiet"], check=True)
+    for tag, manifest in (("runtime", runtime_digest), ("latest", digest)):
+        subprocess.run(["gcloud", "artifacts", "docker", "tags", "add", f"{image}@{manifest}", f"{image}:{tag}",
+                        f"--project={project}", "--quiet"], check=True)
 
 
-def promote(state, *, project, region, build_location, build_id, commit, image, digest):
-    if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+def promote(state, *, project, region, build_location, build_id, commit, image, digest, runtime_digest):
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or not all(
+            re.fullmatch(r"sha256:[0-9a-f]{64}", value) for value in (digest, runtime_digest)):
         raise ValueError("Invalid Demo commit or image digest")
     owner = f"{build_location}/{build_id}"
     while True:
@@ -172,7 +195,7 @@ def promote(state, *, project, region, build_location, build_id, commit, image, 
             break
     try:
         print(f"Deploying {image}@{digest} from {commit}", flush=True)
-        deploy_and_tag(project, region, image, digest)
+        deploy_and_tag(project, region, image, digest, runtime_digest)
     finally:
         # Keep the selected commit even on failure. A retry or descendant may
         # finish promotion, but an older job cannot roll the service back.
@@ -183,13 +206,18 @@ def promote(state, *, project, region, build_location, build_id, commit, image, 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("build", "promote"), default="build", nargs="?")
+    metadata = Path("demo-build.json")
+    runtime_file = Path("demo-runtime.digest")
     if parser.parse_args().action == "build":
-        publish(os.environ["HBOT_IMAGE"], Path("demo-build.json"))
+        runtime_digest = publish(os.environ["HBOT_IMAGE"], metadata)
+        runtime_file.write_text(runtime_digest)
     else:
         project, region = os.environ["HBOT_PROJECT"], os.environ["HBOT_REGION"]
         promote(PromotionState(project, region), project=project, region=region,
                 build_location=os.environ["HBOT_BUILD_LOCATION"], build_id=os.environ["HBOT_BUILD_ID"],
-                commit=os.environ["HBOT_COMMIT"], image=os.environ["HBOT_IMAGE"], digest=Path("demo-build.digest").read_text().strip())
+                commit=os.environ["HBOT_COMMIT"], image=os.environ["HBOT_IMAGE"],
+                digest=json.loads(metadata.read_text())["demo"]["containerimage.digest"],
+                runtime_digest=runtime_file.read_text().strip())
 
 
 if __name__ == "__main__":

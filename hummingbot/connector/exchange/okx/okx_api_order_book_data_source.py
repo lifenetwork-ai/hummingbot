@@ -229,26 +229,18 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
             return False
 
         ws = self._ws_assistant
+        attempted = False
         try:
             symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-
-            trade_payload = {
-                "op": "subscribe",
-                "args": [{"channel": "trades", "instId": symbol}]
-            }
-            subscribe_trade_request: WSJSONRequest = WSJSONRequest(payload=trade_payload)
-
-            orderbook_payload = {
-                "op": "subscribe",
-                "args": [{"channel": "books", "instId": symbol}]
-            }
-            subscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=orderbook_payload)
-
-            for request in (subscribe_trade_request, subscribe_orderbook_request):
+            for channel in ("trades", "books"):
                 async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
                     if ws is not self._ws_assistant or not self._subscriptions_ready.is_set():
                         return False
-                    await ws.send(request)
+                    # A cancelled write can already have reached the venue.
+                    attempted = True
+                    await ws.send(WSJSONRequest(payload={
+                        "op": "subscribe", "args": [{"channel": channel, "instId": symbol}]
+                    }))
             if ws is not self._ws_assistant or not self._subscriptions_ready.is_set():
                 return False
 
@@ -261,6 +253,22 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         except Exception:
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
+        finally:
+            if attempted and trading_pair not in self._trading_pairs and ws is self._ws_assistant:
+                try:
+                    async with asyncio.timeout(self._DYNAMIC_SUBSCRIPTION_READY_TIMEOUT):
+                        await self._send_pair_unsubscribe(ws, symbol)
+                except (Exception, asyncio.CancelledError) as error:
+                    # Reconnect with the tracked pairs if this socket cannot release its partial subscription.
+                    self.logger().warning("Closing the OKX public socket after incomplete unsubscribe for %s", trading_pair)
+                    await ws.disconnect()
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
+
+    async def _send_pair_unsubscribe(self, ws: WSAssistant, symbol: str):
+        args = [{"channel": channel, "instId": symbol} for channel in ("trades", "books")]
+        async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
+            await ws.send(WSJSONRequest(payload={"op": "unsubscribe", "args": args}))
 
     async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -270,7 +278,8 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         :param trading_pair: the trading pair to unsubscribe from
         :return: True if unsubscription was successful, False otherwise
         """
-        if self._ws_assistant is None:
+        ws = self._ws_assistant
+        if ws is None:
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: WebSocket not connected"
             )
@@ -279,18 +288,9 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         try:
             symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
 
-            unsubscribe_payload = {
-                "op": "unsubscribe",
-                "args": [
-                    {"channel": "trades", "instId": symbol},
-                    {"channel": "books", "instId": symbol}
-                ]
-            }
-            unsubscribe_request: WSJSONRequest = WSJSONRequest(payload=unsubscribe_payload)
-
-            async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
-                await self._ws_assistant.send(unsubscribe_request)
-
+            await self._send_pair_unsubscribe(ws, symbol)
+            if ws is not self._ws_assistant:
+                return False
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from {trading_pair} order book and trade channels")
             return True

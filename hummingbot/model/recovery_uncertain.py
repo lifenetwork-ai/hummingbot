@@ -184,8 +184,9 @@ def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, r
              and deadline - created <= 60_000)
     session = state['mm_session'] or {}
     if session.get('status') == 'expired':
+        # Expiry stops the current session. A retained BUY still needs its original session's send window below.
         expires = session.get('expires_at')
-        _require(state['desired_state'] == 'stopped' and context['session'][0] == session.get('id')
+        _require(state['desired_state'] == 'stopped' and isinstance(session.get('id'), str) and session['id']
                  and type(expires) in (int, float) and decimal(expires) * 1000 <= now)
     else:
         _require(session.get('status') == 'stopped')

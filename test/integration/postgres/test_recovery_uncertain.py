@@ -148,7 +148,8 @@ def test_mm_start_preserves_review_or_initializes_supported_buy_recovery(recover
 
 @pytest.mark.parametrize('history', ['closed_scope', 'legacy_events', 'legacy_missing_stop', 'unlinked', 'outside_window',
                                      'legacy_session_without_events', 'expired'])
-def test_cold_buy_review_follows_only_the_original_closed_session(recovering, monkeypatch, history):
+@pytest.mark.parametrize('successor_expires', [False, True], ids=['operator-stop', 'natural-expiry'])
+def test_cold_buy_review_follows_only_the_original_closed_session(recovering, monkeypatch, history, successor_expires):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
     store, owner = recovering
@@ -177,13 +178,20 @@ def test_cold_buy_review_follows_only_the_original_closed_session(recovering, mo
     for version in (0, 2):
         started = store.state.request_mm_session(action='start', expected_version=version, catalogue=catalogue, request=request)
         scope = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, session_id=started['session_id'])
+        expires = successor_expires and version == 2
         store.state.update_mm_session(**scope, version=version + 1, generation=0, change=lambda s, now: s.ready(
-            now=now, anchors={'life_spot': {'life': '0.1', 'sources': {}}}))
+            now=now - request.duration_seconds if expires else now, anchors={'life_spot': {'life': '0.1', 'sources': {}}}))
         with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
             store.operation_snapshot(payload)
-        stopped = store.state.request_mm_session(action='stop', expected_version=version + 1, current_session_id=scope['session_id'])
-        store.state.update_mm_session(**scope, version=version + 2, generation=stopped['generation'],
-                                      change=lambda s, _: setattr(s, 'status', 'stopped'))
+        if expires:
+            store.state.update_mm_session(**scope, version=version + 1, generation=0,
+                                          change=lambda s, now: s.advance(now=now, rng=Random(0)))
+            row = store.state.read()
+            assert (row['mm_session']['status'], row['desired_state'], row['control_version']) == ('expired', 'stopped', version + 1)
+        else:
+            stopped = store.state.request_mm_session(action='stop', expected_version=version + 1, current_session_id=scope['session_id'])
+            store.state.update_mm_session(**scope, version=version + 2, generation=stopped['generation'],
+                                          change=lambda s, _: setattr(s, 'status', 'stopped'))
     with store.engine.begin() as db:
         if history in ('legacy_events', 'legacy_missing_stop'):
             db.execute(text("UPDATE mm_events SET payload = payload - 'previous_closed_session' WHERE event_type='session_created'"))

@@ -9,6 +9,24 @@ from scripts import test_e2e_offline as runner
 from scripts.merge_offline_e2e import merge_shard_results
 
 
+def test_host_test_runners_are_outside_the_demo_image_and_trigger():
+    includes = (runner.ROOT / "deploy/cloudrun/trigger-includes.txt").read_text().splitlines()
+    # These are the Docker build-context exclusions passed to the trigger as ignoredFiles.
+    ignores = [line[1:] for line in (runner.ROOT / ".dockerignore").read_text().splitlines()
+               if line.startswith("/scripts/")]
+
+    def ignored(path):
+        return any(fnmatchcase(path, rule) for rule in ignores)
+
+    scripts = runner.ROOT / "scripts"
+    host_tools = [path.relative_to(runner.ROOT).as_posix() for pattern in ("test_*.py", "mm_load_*.py")
+                  for path in scripts.glob(pattern)]
+    assert "scripts/test_mm_oom.py" in host_tools
+    assert all(ignored(path) for path in [*host_tools, "scripts/test_future_tool.py", "scripts/analyze_mm_load_trace.py"])
+    strategy = "scripts/v2_with_controllers.py"
+    assert not ignored(strategy) and any(fnmatchcase(strategy, rule) for rule in includes)
+
+
 def test_host_scenarios_are_importable_outside_demo_build_inputs():
     includes = (runner.ROOT / "deploy/cloudrun/trigger-includes.txt").read_text().splitlines()
     sources = sorted((runner.ROOT / "test/e2e/offline/scenarios").glob("mm_*.py"))

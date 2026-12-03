@@ -162,7 +162,11 @@ try:
         body = json.load(response) if response.headers.get_content_type() == 'application/json' else response.read().decode()
         print(json.dumps([response.status, body]))
 except HTTPError as error:
-    print(json.dumps([error.code, json.load(error)]))
+    if error.headers.get_content_type() == 'application/json':
+        body = json.load(error)
+    else:
+        body = error.read(512).decode(errors='replace')
+    print(json.dumps([error.code, body]))
 except (URLError, TimeoutError):
     print('[null,null]')
 """
@@ -229,7 +233,8 @@ class Harness:
         return body
 
     def control(self, **data):
-        assert http(self.exchange_port, "/control", data)[0] == 200
+        status, body = http(self.exchange_port, "/control", data)
+        assert status == 200, f"Simulator /control {list(data)} returned {status} with {body!r}"
 
     def setup(self):
         docker("network", "create", "--internal", self.network)
@@ -1195,6 +1200,31 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         assert code == 200 and stored["id"] == check["id"] and stored["report"] == report
         self.metrics["reconciliation_attempts"] = attempt
 
+    def fill_mm_buys(self):
+        markets = ("LIFE-USDT", "LIFE-USDT-SWAP")
+        pending = list(markets)
+
+        def fill_live_buys():
+            buys = {}
+            for order in self.ledger()["orders"]:
+                if order["side"] == "buy" and order["state"] == "live":
+                    buys.setdefault(order["instId"], order)
+            if not set(pending).issubset(buys) or buys.keys() - markets:
+                return False
+            for instrument in pending.copy():
+                order = buys[instrument]
+                fill = {"clOrdId": order["clOrdId"], "amount": order["sz"], "fee": "0.01"}
+                status, body = http(self.exchange_port, "/control", {"fill": fill, "duplicate": True})
+                if status == 409 and isinstance(body, dict) and body.get("error") == "order_not_fillable":
+                    # The venue rejected this fill before applying it. Select a fresh quote on the next ledger read.
+                    return False
+                assert status == 200, (
+                    f"Simulator fill for {instrument} {order['clOrdId']} returned {status} with {body!r}")
+                pending.remove(instrument)
+            return True
+
+        poll(fill_live_buys, description="fill one live BUY on each market after readiness recovery")
+
     def mm_scenario(self, *, matrix=True):
         print("Offline E2E: LIFE admin three scenarios x spot/perpetual/both", flush=True)
         self.env.update(ADMIN_API_ENABLED="true", ADMIN_BASIC_AUTH_ENABLED="true", ADMIN_API_USERNAME="operator", ADMIN_API_PASSWORD="offline-admin", FUNDING_SYNC_INTERVAL_SECONDS="5")
@@ -1278,14 +1308,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         self.wait_running(port)
         assert self.state()["mm_session"]["expires_at"] == session["expires_at"]
         # Observe real recorder fees and shared wallet via FE, then both position holds.
-
-        def live_buys():
-            buys = [order for order in self.ledger()["orders"] if order["side"] == "buy" and order["state"] == "live"]
-            return buys if {item["instId"] for item in buys} == {"LIFE-USDT", "LIFE-USDT-SWAP"} else None
-        buys = poll(live_buys, description="both markets recreate quotes after readiness recovery")
-        for order in (next(item for item in buys if item["instId"] == "LIFE-USDT"),
-                      next(item for item in buys if item["instId"] == "LIFE-USDT-SWAP")):
-            self.control(fill={"clOrdId": order["clOrdId"], "amount": order["sz"], "fee": "0.01"}, duplicate=True)
+        self.fill_mm_buys()
         poll(lambda: self.sql("SELECT count(*) FROM trade_fills") == "2", description="MM separate market deduplicated fills")
         for market in ("spot", "perpetual"):
             fills = self.admin(port, "/fills?market=" + market)[1]["items"]

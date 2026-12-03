@@ -31,7 +31,7 @@ COPY --parents setup.py hummingbot/**/*.pyx hummingbot/**/*.pxd \
 
 # Cloud Build fingerprints this small tree before deciding whether to compile.
 FROM native-sources AS runtime-inputs
-COPY --parents hummingbot/**/__init__.py Dockerfile .dockerignore setup/environment.yml setup/pip_packages.txt \
+COPY --parents hummingbot/**/__init__.py Dockerfile setup/environment.yml setup/pip_packages.txt \
     deploy/cloudrun/package_runtime.py /
 
 FROM ${CLOUDRUN_BASE_IMAGE} AS package-markers
@@ -44,6 +44,38 @@ COPY --from=native-sources / ./
 COPY --from=package-markers /markers/ ./
 ARG BUILD_JOBS=2
 RUN HBOT_BUILD_JOBS=${BUILD_JOBS} python3 setup.py build_ext --build-lib /extensions -j ${BUILD_JOBS}
+
+# Keep the compiled runtime and its inputs above the application stage for build_demo.py.
+# Reuse the compiled dependency versions while excluding build/test toolchains.
+# Pruning in a separate stage ensures discarded files never enter runtime layers.
+FROM dependencies AS cloudrun-artifacts
+COPY deploy/cloudrun/package_runtime.py /tmp/package_runtime.py
+RUN /opt/conda/envs/hummingbot/bin/python /tmp/package_runtime.py \
+        --prefix /opt/conda/envs/hummingbot --application /home/hummingbot && \
+    ln -sf /home/hummingbot/bin/hbot /opt/conda/envs/hummingbot/bin/hbot
+
+# Same Debian/glibc family as the pinned compiler image, without base Conda.
+# Only reviewed non-secret deployment assets and the application environment ship.
+FROM ${CLOUDRUN_BASE_IMAGE} AS cloudrun-runtime
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates libusb-1.0-0 && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /home/hummingbot
+RUN mkdir -p conf/connectors conf/strategies conf/controllers conf/scripts logs data certs
+COPY --link --from=cloudrun-artifacts /opt/conda/envs/hummingbot/ /opt/conda/envs/hummingbot/
+COPY --link --from=cloudrun-artifacts /home/hummingbot/cloudrun-runtime-packages.json ./
+COPY --link --from=native /extensions/ /home/hummingbot/
+ENV INSTALLATION_TYPE=docker \
+    PATH=/opt/conda/envs/hummingbot/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NUMBA_CACHE_DIR=/tmp/numba \
+    HOME=/tmp/hummingbot
+USER 10001:10001
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+ENTRYPOINT []
+CMD ["python", "-m", "hummingbot.cli.service"]
 
 FROM scratch AS application
 COPY bin/ /bin/
@@ -109,37 +141,6 @@ SHELL [ "/bin/bash", "-lc" ]
 # Set the default command to run when starting the container
 
 CMD conda activate hummingbot && ./bin/hummingbot_quickstart.py 2>> ./logs/errors.log
-
-# Reuse the compiled dependency versions while excluding build/test toolchains.
-# Pruning in a separate stage ensures discarded files never enter runtime layers.
-FROM dependencies AS cloudrun-artifacts
-COPY deploy/cloudrun/package_runtime.py /tmp/package_runtime.py
-RUN /opt/conda/envs/hummingbot/bin/python /tmp/package_runtime.py \
-        --prefix /opt/conda/envs/hummingbot --application /home/hummingbot && \
-    ln -sf /home/hummingbot/bin/hbot /opt/conda/envs/hummingbot/bin/hbot
-
-# Same Debian/glibc family as the pinned compiler image, without base Conda.
-# Only reviewed non-secret deployment assets and the application environment ship.
-FROM ${CLOUDRUN_BASE_IMAGE} AS cloudrun-runtime
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates libusb-1.0-0 && \
-    rm -rf /var/lib/apt/lists/*
-WORKDIR /home/hummingbot
-RUN mkdir -p conf/connectors conf/strategies conf/controllers conf/scripts logs data certs
-COPY --link --from=cloudrun-artifacts /opt/conda/envs/hummingbot/ /opt/conda/envs/hummingbot/
-COPY --link --from=cloudrun-artifacts /home/hummingbot/cloudrun-runtime-packages.json ./
-COPY --link --from=native /extensions/ /home/hummingbot/
-ENV INSTALLATION_TYPE=docker \
-    PATH=/opt/conda/envs/hummingbot/bin:$PATH \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    NUMBA_CACHE_DIR=/tmp/numba \
-    HOME=/tmp/hummingbot
-USER 10001:10001
-EXPOSE 8080
-STOPSIGNAL SIGTERM
-ENTRYPOINT []
-CMD ["python", "-m", "hummingbot.cli.service"]
 
 FROM ${RUNTIME_IMAGE} AS cloudrun
 COPY --link --from=application / /home/hummingbot/

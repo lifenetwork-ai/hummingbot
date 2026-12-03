@@ -11,6 +11,7 @@ from string import Template
 import pytest
 import yaml
 
+from deploy.cloudrun import build_demo
 from deploy.cloudrun.build_demo import RUNTIME_KEY, input_key, matching_runtime
 from deploy.cloudrun.preview_legacy_images import candidates
 
@@ -20,6 +21,7 @@ def test_cloud_build_passes_bake_digest_to_slim_deployer(tmp_path, deploy_exit):
     config = Path(__file__).resolve().parents[3] / "deploy/cloudrun/cloudbuild.yaml"
     steps = {step["id"]: step for step in yaml.safe_load(config.read_text())["steps"]}
     digest = "sha256:" + "a" * 64
+    runtime_digest = "sha256:" + "c" * 64
     metadata = {"containerimage.digest": digest, "containerimage.config.digest": "sha256:" + "b" * 64}
     # Stand in for a completed Bake without starting a real build or deployment.
     (tmp_path / "demo-build.json").write_text(json.dumps({"demo": metadata}))
@@ -29,7 +31,7 @@ def test_cloud_build_passes_bake_digest_to_slim_deployer(tmp_path, deploy_exit):
         "from unittest.mock import Mock\n"
         "import subprocess\n"
         "from deploy.cloudrun import build_demo\n"
-        "build_demo.publish = Mock()\n"
+        f"build_demo.publish = Mock(return_value={runtime_digest!r})\n"
         "storage = Mock()\n"
         "storage.read.return_value = ('0', {})\n"
         "storage.replace.side_effect = ['1', '2']\n"
@@ -57,11 +59,51 @@ def test_cloud_build_passes_bake_digest_to_slim_deployer(tmp_path, deploy_exit):
     assert result.returncode == deploy_exit, result.stderr
     calls = (tmp_path / "calls").read_text().splitlines()
     assert f"--image=registry/demo@{digest}" in calls[0].split()
-    assert len(calls) == 2
     if deploy_exit:
+        assert len(calls) == 2
         assert f"--filter=spec.containers.image=registry/demo@{digest}" in calls[1].split()
     else:
-        assert calls[1].split()[:6] == ["artifacts", "docker", "tags", "add", f"registry/demo@{digest}", "registry/demo:latest"]
+        assert [call.split()[:6] for call in calls[1:]] == [
+            ["artifacts", "docker", "tags", "add", f"registry/demo@{runtime_digest}", "registry/demo:runtime"],
+            ["artifacts", "docker", "tags", "add", f"registry/demo@{digest}", "registry/demo:latest"],
+        ]
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_build_pins_native_candidate_without_moving_the_selected_cache(tmp_path, monkeypatch, warm):
+    image = "registry/demo"
+    digest = "sha256:" + "d" * 64
+    exports = []
+
+    def docker(args, **kwargs):
+        if "runtime-inputs" in args:
+            Path(args[args.index("--output") + 1].split("dest=")[1]).mkdir()
+        elif "cloudrun-runtime" in args:
+            exports.append(set(args[args.index("--output") + 1].split(",")))
+            Path(args[args.index("--metadata-file") + 1]).write_text(json.dumps({"containerimage.digest": digest}))
+        else:
+            assert "bake" in args and kwargs["env"]["HBOT_RUNTIME"] == f"{image}@{digest}"
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(build_demo, "matching_runtime", lambda image, key: digest if warm else None)
+    monkeypatch.setattr(subprocess, "run", docker)
+    built = build_demo.publish(image, tmp_path / "demo.json")
+    assert len(exports) == int(not warm)
+    if exports:
+        assert {f"name={image}", "push-by-digest=true", "push=true"} <= exports[0]
+    assert built == digest
+
+
+def test_native_key_tracks_runtime_recipe_but_survives_application_label_edits(tmp_path):
+    source = (Path(__file__).resolve().parents[3] / "Dockerfile").read_text()
+    recipe = tmp_path / "Dockerfile"
+    recipe.write_text(source)
+    original = input_key(tmp_path)
+    for stage, changes_key in (("cloudrun", False), ("release", False), ("cloudrun-runtime", True),
+                               ("dependencies", True), ("native", True), ("cloudrun-artifacts", True)):
+        header = next(line for line in source.splitlines() if line.endswith(f" AS {stage}"))
+        recipe.write_text(source.replace(header + "\n", header + '\nLABEL probe="changed"\n', 1))
+        assert (input_key(tmp_path) != original) is changes_key, stage
 
 
 def test_runtime_key_survives_checkout_timestamps_and_detects_changed_native_inputs(tmp_path):

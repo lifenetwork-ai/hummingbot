@@ -95,17 +95,19 @@ def history(tmp_path, monkeypatch):
 
 def promote(state, commit):
     build_demo.promote(state, project="project", region="region", build_location="global", build_id=commit[:12],
-                       commit=commit, image="registry/demo", digest="sha256:" + commit[:32] * 2)
+                       commit=commit, image="registry/demo", digest="sha256:" + commit[:32] * 2,
+                       runtime_digest="sha256:" + commit[-32:] * 2)
 
 
 def test_older_build_finishing_last_cannot_deploy_or_retag(history, monkeypatch):
     state = MemoryPromotionState()
     promoted = []
-    monkeypatch.setattr(build_demo, "deploy_and_tag", lambda project, region, image, digest: promoted.append(digest))
+    monkeypatch.setattr(build_demo, "deploy_and_tag", lambda project, region, image, digest, runtime_digest:
+                        promoted.append((digest, runtime_digest)))
     older, newer = history
     promote(state, newer)
     promote(state, older)
-    assert promoted == ["sha256:" + newer[:32] * 2]
+    assert promoted == [("sha256:" + newer[:32] * 2, "sha256:" + newer[-32:] * 2)]
     assert state.data == dict(commit=newer, owner=None)
 
 
@@ -115,12 +117,12 @@ def test_newer_build_waits_through_both_deploy_and_tag(history, monkeypatch):
     older, newer = history
     actions = []
 
-    def activate(project, region, image, digest):
+    def activate(project, region, image, digest, runtime_digest):
         actions.append(("deploy", digest))
         if digest.endswith(older[:32]):
             deploying.set()
             assert finish_older.wait(5)
-        actions.append(("tag", digest))
+        actions.extend([("runtime", runtime_digest), ("latest", digest)])
 
     def build_finished(project, location, build):
         assert build == older[:12]
@@ -140,7 +142,8 @@ def test_newer_build_waits_through_both_deploy_and_tag(history, monkeypatch):
             finish_older.set()
         first.result(timeout=5)
         second.result(timeout=10)
-    assert actions == [(action, "sha256:" + commit[:32] * 2) for commit in history for action in ("deploy", "tag")]
+    assert actions == [(action, "sha256:" + checksum * 2) for commit in history
+                       for action, checksum in (("deploy", commit[:32]), ("runtime", commit[-32:]), ("latest", commit[:32]))]
 
 
 def test_failed_or_interrupted_promotion_can_be_retried(history, monkeypatch):
@@ -158,9 +161,9 @@ def test_failed_or_interrupted_promotion_can_be_retried(history, monkeypatch):
     assert state.data == dict(commit=newer, owner=None)
     promote(state, older)
     retried = []
-    monkeypatch.setattr(build_demo, "deploy_and_tag", lambda *args: retried.append(args[-1]))
+    monkeypatch.setattr(build_demo, "deploy_and_tag", lambda *args: retried.append(args[-2:]))
     promote(state, newer)
-    assert retried == ["sha256:" + newer[:32] * 2]
+    assert retried == [("sha256:" + newer[:32] * 2, "sha256:" + newer[-32:] * 2)]
 
 
 def test_losing_the_conditional_claim_rechecks_the_new_winner(history, monkeypatch):

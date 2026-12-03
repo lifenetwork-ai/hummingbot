@@ -20,10 +20,11 @@
 !**/.env.example
 **/__pycache__
 **/*.so
-/scripts/test_postgres.py
-/scripts/test_e2e_offline.py
+/scripts/test_*.py
+/scripts/mm_load_*.py
+/scripts/analyze_mm_load_trace.py
+/scripts/mm_activity_analysis.py
+/scripts/benchmark_admin_serialization.py
+/scripts/replay_mm_executor_reports.py
 /scripts/merge_offline_e2e.py
-/scripts/test_service_supervision.py
-/scripts/test_mm_production_control.py
-/scripts/test_mm_process_isolation.py
 /scripts/review_cloudrun.py

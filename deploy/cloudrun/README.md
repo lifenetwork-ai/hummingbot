@@ -11,9 +11,10 @@ configuration, logging, verification and deployment.
 
 ## Demo Cloud Build
 
-Each build uploads the candidate Demo image by digest. The deploy step selects a
+Each build uploads its candidate images by digest. The deploy step selects a
 commit in Git history order, updates Cloud Run with the selected digest, waits for
-the update to succeed, then moves `hummingbot-demo:latest` to that digest. The
+the update to succeed, then tags its native base as `hummingbot-demo:runtime` and
+the deployed image as `hummingbot-demo:latest` under the same promotion lock. The
 build log and image metadata record the commit SHA. For a long-lived rollback,
 retain a tag on the digest of the revision serving traffic. [Cloud Build configuration](cloudbuild.yaml)
 
@@ -29,17 +30,16 @@ push a revert commit to `dev`. Keep this object when cleaning the
 staging bucket. The build service account needs to read and replace the object
 and read build status. [Cloud Storage request preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions)
 
-The first build publishes a compiled Linux amd64 image as `hummingbot-demo:runtime`.
-Later builds read its manifest and reuse that exact digest when the Dockerfile,
-dependency files, packaging code and native sources match. A change to one of
-those inputs replaces the runtime tag. Package marker paths participate in the
-native build. Edits to their Python contents, strategies or profiles only update
-the application image. Both moving tags leave their previous digests
-eligible for the repository's existing untagged retention rules when no other tag
-points to them.
+Builds read the selected Linux amd64 runtime manifest and reuse its digest when
+the native Dockerfile stages, dependency files, packaging code, native sources
+and package marker paths match. Application labels, strategies, profiles and the
+Python contents of package markers can change independently. Both moving tags
+leave their previous digests eligible for the repository's existing untagged
+retention rules when no other tag points to them.
 
 Push application or image changes to `dev` to build and deploy Demo. Edits
-confined to `test/e2e/offline/scenarios/` run in CI and skip the Demo build. The
+confined to `test/e2e/offline/scenarios/`, `scripts/test_*.py` or the host load-test
+helpers run in CI and skip the Demo build. The
 `hummingbot-demo` trigger reads `deploy/cloudrun/cloudbuild.yaml` from the pushed
 commit. To switch an existing inline trigger after the file reaches `dev`, or to
 update its path filters when image inputs change, run this from the repository

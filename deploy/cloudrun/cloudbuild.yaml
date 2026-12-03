@@ -11,8 +11,6 @@ steps:
         : "$${HBOT_COMMIT:?Missing triggering commit}"
         docker buildx create --name hbot --driver docker-container --use
         python3 deploy/cloudrun/build_demo.py
-        python3 -c 'import json, sys; print(json.load(sys.stdin)["demo"]["containerimage.digest"])' \
-          < demo-build.json > demo-build.digest
   - id: deploy
     name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     entrypoint: bash

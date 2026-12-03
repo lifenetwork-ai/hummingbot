@@ -10,6 +10,62 @@ from hummingbot.data_feed.market_data_provider import MarketDataProvider
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("blocked_channel", "unsubscribe_fails"), [
+    ("trades", False), ("books", False), ("books", True),
+], ids=["first-write-already-received", "between-channels", "rollback-write-fails"])
+async def test_cancelled_spot_reference_subscription_releases_channels_already_sent(blocked_channel, unsubscribe_fails):
+    pair = "BTC-USDT"
+    connector = OkxExchange(okx_api_key="", okx_secret_key="", okx_passphrase="",
+                            trading_pairs=["LIFE-USDT"], trading_required=False)
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value=pair)
+    tracker = connector.order_book_tracker
+    tracker._order_books_initialized.set()
+    source = tracker.data_source
+    channels = set()
+    writing = asyncio.Event()
+
+    async def send(request):
+        for channel in request.payload["args"]:
+            assert channel["instId"] == pair
+            if request.payload["op"] == "unsubscribe":
+                if unsubscribe_fails:
+                    raise ConnectionError("socket write failed")
+                channels.discard(channel["channel"])
+            elif channel["channel"] == blocked_channel:
+                if blocked_channel == "trades":
+                    channels.add("trades")
+                writing.set()
+                await asyncio.Future()
+            else:
+                channels.add(channel["channel"])
+
+    socket = AsyncMock()
+    socket.send.side_effect = send
+    socket.disconnect.side_effect = channels.clear
+    source._ws_assistant = socket
+    source._subscriptions_ready.set()
+    provider = MarketDataProvider({"okx": connector})
+    owner = object()
+    task = asyncio.create_task(provider.acquire_order_books("okx", [pair], owner))
+    try:
+        await asyncio.wait_for(writing.wait(), 3)
+        assert channels == {"trades"}
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await provider.release_order_books("okx", [pair], owner)
+        assert not channels
+        assert socket.disconnect.await_count == int(unsubscribe_fails)
+        assert ("okx", pair) not in provider._reference_book_owned
+        assert connector.trading_pairs == ["LIFE-USDT"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        provider.stop()
+        await provider.wait_closed()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("public_only", [False, True])
 async def test_reference_basket_reuses_target_book_and_releases_only_its_own_subscription(public_only):
     target_book = object()
