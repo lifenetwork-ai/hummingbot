@@ -11,13 +11,15 @@ steps:
         : "$${HBOT_COMMIT:?Missing triggering commit}"
         docker buildx create --name hbot --driver docker-container --use
         python3 deploy/cloudrun/build_demo.py
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["demo"]["containerimage.digest"])' \
+          < demo-build.json > demo-build.digest
   - id: deploy
     name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     entrypoint: bash
     args:
       - -ceu
       - |
-        digest=$$(python3 -c 'import json; print(json.load(open("/workspace/demo-build.json"))["demo"]["containerimage.digest"])')
+        IFS= read -r digest < demo-build.digest
         echo "Deploying $$HBOT_IMAGE@$$digest from $COMMIT_SHA"
         gcloud run services update hummingbot-demo --image="$$HBOT_IMAGE@$$digest" \
           --region=${_REGION} --project=$PROJECT_ID --quiet && exit 0

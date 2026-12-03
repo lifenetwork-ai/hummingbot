@@ -24,16 +24,24 @@ publish the application image. Both moving tags leave their previous digests
 eligible for the repository's existing untagged retention rules when no other tag
 points to them.
 
-Once these files are on `dev`, switch the existing trigger to the versioned
-configuration from the repository root. This also limits builds to files used by
-the image or pipeline. Reapply the path filters when the image's inputs change.
+Push application or image changes to `dev` to build and deploy Demo. The
+`hummingbot-demo` trigger reads `deploy/cloudrun/cloudbuild.yaml` from the pushed
+commit. To switch an existing inline trigger after the file reaches `dev`, or to
+update its path filters when image inputs change, run this from the repository
+root. The export retains the trigger ID, GitHub branch and service account.
 
 ```sh
-gcloud builds triggers update github cd9ba3f5-9d29-4418-be82-b7df0861f7ed \
-  --project=lifeai-438107 --region=global \
-  --build-config=deploy/cloudrun/cloudbuild.yaml \
-  --included-files="$(paste -sd, deploy/cloudrun/trigger-includes.txt)" \
-  --ignored-files="$(sed -n 's|^/scripts/|scripts/|p' .dockerignore | paste -sd, -)"
+trigger_dir=$(mktemp -d)
+gcloud builds triggers describe cd9ba3f5-9d29-4418-be82-b7df0861f7ed \
+  --project=lifeai-438107 --region=global --format=json > "$trigger_dir/before.json" &&
+jq -e --rawfile includes deploy/cloudrun/trigger-includes.txt --rawfile ignores .dockerignore '
+  del(.build)
+  | .filename = "deploy/cloudrun/cloudbuild.yaml"
+  | .includedFiles = ($includes | split("\n") | map(select(length > 0)))
+  | .ignoredFiles = ($ignores | split("\n") | map(select(startswith("/scripts/")) | ltrimstr("/")))
+' "$trigger_dir/before.json" > "$trigger_dir/trigger.json" &&
+gcloud builds triggers import --project=lifeai-438107 --region=global \
+  --source="$trigger_dir/trigger.json"
 ```
 
 Verify the first build records the native runtime digest, the Demo digest and
