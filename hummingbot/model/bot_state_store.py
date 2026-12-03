@@ -22,6 +22,18 @@ _CHECKPOINT_FIELDS = frozenset((_COVERAGE_BUCKETS, '_coverage_history', '_overvi
 _CHECKPOINT_REF = '_liquidity_checkpoint_ref'
 _PACKED_HISTORY = 'history_zlib_v1'
 
+# A new session would invalidate the stopped session's order review. Only a
+# pending BUY with supported cold recovery can keep its reserved exposure across Start.
+_MM_START_REQUIRES_ORDER_REVIEW = """CASE WHEN b.desired_state = 'stopped' AND b.mm_session->>'status' IN ('stopped', 'expired')
+    THEN EXISTS (SELECT 1 FROM public.orders o JOIN public.submission_attempts a ON a.order_id = o.id
+                 WHERE o.config_file_path = b.config_file_path AND o.market = 'okx' AND o.creation_pending
+                   AND o.exchange_order_id IS NULL AND a.state = 'uncertain' AND (o.last_status = 'PendingSell' OR
+                       (o.last_status = 'PendingBuy' AND NOT COALESCE(
+                           b.recovery_state #> '{automatic_recovery,cold_recovery_supported}' = 'true'::jsonb AND
+                           b.recovery_state #>> '{automatic_recovery,phase}' IN ('bootstrapping_recovery', 'settled_stopped'),
+                           false))))
+    ELSE false END"""
+
 
 def _serialize_checkpoint(checkpoint, serialize, *, pack):
     payload = serialize(checkpoint)
@@ -100,6 +112,7 @@ class BotStateStore:
                    "'recovery_operation_pending', COALESCE(jsonb_typeof(recovery_state->'recovery_operation')='object', false), "
                    "'pending_mutations', COALESCE(recovery_state->'pending_mutations', '[]'::jsonb) "
                    "NOT IN ('[]'::jsonb, '{}'::jsonb, 'null'::jsonb), "
+                   f"'start_requires_order_review', {_MM_START_REQUIRES_ORDER_REVIEW}, "
                    "'automatic_recovery', recovery_state->'automatic_recovery', "
                    "'profile_switch_pending', jsonb_typeof(recovery_state->'mm_profile_switch')='object') AS recovery_summary, "
                    "CASE WHEN jsonb_typeof(mm_session)='object' "
@@ -416,16 +429,26 @@ class BotStateStore:
             row = connection.execute(select(BotState).where(BotState.bot_id == self.bot_id).with_for_update()).mappings().first()
             if row is None or row["control_version"] != expected_version:
                 raise ControlConflict("Control version changed", code="control_version_changed")
-            if (row["recovery_state"] or {}).get("credential_operation"):
+            recovery = row["recovery_state"] or {}
+            if recovery.get("credential_operation"):
                 raise ControlConflict("Wait for the connection operation to complete", code="credential_operation_in_progress")
-            if (row["recovery_state"] or {}).get("recovery_operation"):
+            if recovery.get("recovery_operation"):
                 raise ControlConflict("Wait for the recovery operation", code="recovery_operation_in_progress")
-            automatic_phase = ((row['recovery_state'] or {}).get('automatic_recovery') or {}).get('phase')
+            if action != 'stop' and recovery.get("halt"):
+                raise ControlConflict("Recovery HALT must be resolved before starting another session", code="recovery_required")
+            if action != 'stop' and recovery.get('pending_mutations'):
+                raise ControlConflict('Wait for the pending account change before starting or switching sessions.',
+                                      code='recovery_required')
+            if action == 'start' and row['desired_state'] == 'stopped' and row['mm_session'] and connection.scalar(text(
+                    f'SELECT {_MM_START_REQUIRES_ORDER_REVIEW} FROM public.bot_state b WHERE b.bot_id=:bot_id'),
+                    {'bot_id': self.bot_id}):
+                raise ControlConflict('Review the uncertain order in its original session before starting another.',
+                                      code='recovery_required')
+            automatic_phase = (recovery.get('automatic_recovery') or {}).get('phase')
             if (action != 'stop' and automatic_phase in ('reconciling', 'bootstrapping_recovery', 'waiting_for_readiness')
                     and not (action == 'start' and row['desired_state'] == 'stopped' and automatic_phase == 'bootstrapping_recovery')):
                 raise ControlConflict('Wait for exchange order reconciliation', code='automatic_recovery_in_progress')
             current = MMSession.model_validate(row["mm_session"]) if row["mm_session"] else None
-            recovery = row["recovery_state"] or {}
             if action != 'stop' and recovery.get('mm_profile_switch'):
                 raise ControlConflict('Wait for the requested profile to finish preparing', code='profile_switch_in_progress')
             if action == "start":
@@ -433,15 +456,13 @@ class BotStateStore:
                     raise ControlConflict("An active strategy/session must be stopped or explicitly switched", code="session_active")
             elif current is None or current.id != current_session_id:
                 raise ControlConflict("Current MM session identity changed", code="session_changed")
-            if action != "stop" and (row["recovery_state"] or {}).get("halt"):
-                raise ControlConflict("Recovery HALT must be resolved before starting another session", code="recovery_required")
-            bound = (row["recovery_state"] or {}).get("strategy_checkpoints", {}).get("life_mm_profiles.yaml", {}).get("mm_drawdown_policy")
+            bound = recovery.get("strategy_checkpoints", {}).get("life_mm_profiles.yaml", {}).get("mm_drawdown_policy")
             if action != "stop" and bound is not None and bound != catalogue.drawdown_policy():
                 raise ControlConflict("Drawdown policy/scope is already bound; operator-reviewed maintenance is required to change it", code="drawdown_policy_bound")
-            bootstrap = (row["recovery_state"] or {}).get("listing_bootstrap")
+            bootstrap = recovery.get("listing_bootstrap")
             if action != "stop" and bootstrap is not None and bootstrap.get("policies") != catalogue.bootstrap_policies():
                 raise ControlConflict("listing_bootstrap policy is already bound; operator-reviewed maintenance is required", code="bootstrap_policy_bound")
-            outflow = (row["recovery_state"] or {}).get("spot_outflow")
+            outflow = recovery.get("spot_outflow")
             if action != "stop" and outflow is not None and outflow.get("policy") != catalogue.outflow_policy():
                 raise ControlConflict("spot_outflow policy is already bound; operator-reviewed maintenance is required to change it", code="outflow_policy_bound")
             if action == "stop":

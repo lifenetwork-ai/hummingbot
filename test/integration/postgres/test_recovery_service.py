@@ -208,6 +208,19 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             assert check['verification']['orders_checked'] == uncertain_count + 2 * int(pending_fills)
             assert call(port, path)[1]['reset_available']
             assert all(call(port, '/orders/' + identity)[1]['order']['creation_pending'] for identity in reviewed_ids)
+            if sell_last and not halted_review:
+                original = state.read()
+                code, status = call(port, '/status')
+                assert code == 200
+                assert status['actions']['start']['reason_code'] == 'recovery_required'
+                assert status['operator']['next_action'] == 'contact_support'
+                code, rejected = call(port, '/commands', key='start-before-reset', body=dict(
+                    action='start', expected_version=original['control_version'], market_mode='spot',
+                    selection='fixed', profile_id='sideways', duration_seconds=60))
+                assert code == 409 and rejected['code'] == 'recovery_required', rejected
+                after = state.read()
+                assert (after['control_version'], after['mm_session']) == (original['control_version'], original['mm_session'])
+                assert call(port, path)[1]['reset_available']
         payload = dict(**expected, check_id=check['id'], confirmation_token='0' * 32)
         code, rejected = call(port, '/recovery/reset', key='tampered', body=payload)
         assert code == 409 and rejected['code'] == 'recovery_confirmation_invalid'

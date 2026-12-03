@@ -43,23 +43,39 @@ def _matches_stopped_session(db, state, original, created, deadline, *, scope=No
         return False
     # Stop advances the generation without changing the step. A restart can
     # also skip elapsed steps, so look up the original activated generation.
-    step = db.scalar(select(MMEvent.payload).where(
-        MMEvent.bot_id == state['bot_id'], MMEvent.session_id == session_id, MMEvent.event_type == 'step_started',
-        MMEvent.generation == generation).order_by(MMEvent.id.desc()).limit(1))
-    if not step or step.get('status') != 'running' or step.get('started_at') != started:
+    events = select(MMEvent.id, MMEvent.new_profile, MMEvent.payload).where(
+        MMEvent.bot_id == state['bot_id'], MMEvent.session_id == session_id, MMEvent.generation == generation)
+    activation = db.execute(events.where(MMEvent.event_type == 'step_started').order_by(MMEvent.id.desc()).limit(1)).first()
+    if activation is None or activation.payload.get('status') != 'running' or activation.payload.get('started_at') != started:
         return False
-    index, ended_at = step.get('step_index'), step.get('step_expires_at')
+    index, ended_at = activation.payload.get('step_index'), activation.payload.get('step_expires_at')
     start_ms = decimal(started) * 1000
     if request.get('selection') == 'fixed':
         return (generation == 0 and last_step == index == 0 and created >= start_ms
                 and (ended_at is None or type(ended_at) in (int, float) and deadline <= decimal(ended_at) * 1000))
     if request.get('selection') != 'random' or type(seconds) is not int or seconds <= 0:
         return False
-    if type(index) is not int or not 0 <= index <= last_step or type(ended_at) not in (int, float):
+    if type(index) is not int or type(ended_at) not in (int, float) or created < start_ms:
         return False
     step_ms = seconds * 1000
-    return (start_ms + index * step_ms <= created
-            and deadline <= min(decimal(ended_at) * 1000, start_ms + (index + 1) * step_ms))
+    send_step = int((created - start_ms) // step_ms)
+    if not 0 <= index <= send_step <= last_step:
+        return False
+    if send_step != index:
+        # A repeated profile keeps its generation. Only the recorded running
+        # transition for the actual send step can extend the activation window.
+        if not activation.new_profile:
+            return False
+        repeat = db.execute(events.where(
+            MMEvent.event_type == 'step_changed', MMEvent.id > activation.id,
+            MMEvent.old_profile == activation.new_profile, MMEvent.new_profile == activation.new_profile,
+            MMEvent.payload.contains(dict(step_index=send_step, status='running')),
+        ).order_by(MMEvent.id.desc()).limit(1)).first()
+        if repeat is None or type(repeat.payload.get('step_index')) is not int or repeat.payload.get('started_at') != started:
+            return False
+        ended_at = repeat.payload.get('step_expires_at')
+    return (type(ended_at) in (int, float)
+            and deadline <= min(decimal(ended_at) * 1000, start_ms + (send_step + 1) * step_ms))
 
 
 def _previous_stopped_session(db, state, original, deadline):

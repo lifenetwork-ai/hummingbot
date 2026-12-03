@@ -119,6 +119,33 @@ def test_legacy_config_cannot_replace_session_with_unreviewed_sell(recovering, m
     assert store.operation_snapshot({'uncertain_order_id': identity})['uncertain_order']['side'] == 'SELL'
 
 
+@pytest.mark.parametrize('sell, phase, cold_supported, can_start', [
+    (True, 'bootstrapping_recovery', True, False), (False, 'settled_stopped', False, False),
+    (False, 'idle', True, False), (False, 'settled_stopped', True, True), (False, 'bootstrapping_recovery', True, True),
+])
+def test_mm_start_preserves_review_or_initializes_supported_buy_recovery(recovering, sell, phase, cold_supported, can_start):
+    store, _ = recovering
+    identity = seed_uncertain(store, sell_last=sell)
+    with store.engine.begin() as db:
+        recovery = db.scalar(select(BotState.recovery_state))
+        recovery['automatic_recovery'] = dict(phase=phase, cold_recovery_supported=cold_supported)
+        db.execute(update(BotState).values(recovery_state=recovery))
+    before = store.state.read()
+    session = MMSession.model_validate(before['mm_session'])
+    fields = dict(action='start', expected_version=before['control_version'], catalogue=session.catalogue, request=session.request)
+    if not can_start:
+        with pytest.raises(ControlConflict) as rejected:
+            store.state.request_mm_session(**fields)
+        assert rejected.value.code == 'recovery_required'
+        assert store.state.read()['mm_session'] == before['mm_session']
+    else:
+        receipt = store.state.request_mm_session(**fields)
+        assert receipt['session_id'] != session.id
+        assert store.state.read()['recovery_state']['automatic_recovery'] == recovery['automatic_recovery']
+    with store.engine.connect() as db:
+        assert db.scalar(select(Order.creation_pending).where(Order.id == identity))
+
+
 @pytest.mark.parametrize('fault', [None, 'missing_stop', 'different_predecessor', 'replacement_activated', 'ambiguous_receipt'])
 def test_failed_replacement_only_reviews_the_previous_stopped_sessions_rejected_sell(recovering, monkeypatch, fault):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
@@ -248,6 +275,48 @@ def test_uncertain_batch_from_earlier_random_step_requires_its_original_send_win
     else:
         snapshot = store.operation_snapshot({'uncertain_order_ids': identities})
         assert [item['id'] for item in snapshot['uncertain_orders']] == identities
+
+
+@pytest.mark.parametrize('fault', [None, 'missing_start', 'missing_repeat', 'preparing', 'changed_profile', 'crosses_boundary'])
+def test_uncertain_order_in_a_continued_random_step_needs_its_own_send_window(recovering, monkeypatch, fault):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identity = seed_uncertain(store, sell_last=True, lost_receipt=True)
+    with store.engine.begin() as db:
+        previous = db.scalar(select(BotState.mm_session))
+        created = db.scalar(select(Order.creation_timestamp).where(Order.id == identity)) / 1000
+        request = MMSessionRequest(market_mode='spot', selection='random', profile_ids=['follow_market', 'sideways'],
+                                   duration_seconds=600, step_duration_seconds=30)
+        session = MMSession.create(MMProfilesConfig.model_validate(previous['catalogue']), request,
+                                   session_id=previous['id'], rng=Random(1))
+        start = created - (59 if fault == 'crosses_boundary' else 32)
+        configs = session.catalogue.controller_configs(session.profile_id, 'spot', None)
+        anchors = {c.id: {'life': '0.1', 'sources': {r.pair: '1' for r in c.references}} for c in configs}
+        initial = session.model_dump(mode='json')
+        session.ready(now=start, anchors=anchors)
+        active = session.model_dump(mode='json')
+        if fault != 'missing_start':
+            record_transition(db, store.bot_id, initial, active, 0)
+        for index in (1, 2):
+            assert session.advance(now=start + 30 * index + .01, rng=None, repeat=True)
+            repeated = session.model_dump(mode='json')
+            recorded = repeated
+            if index == 1 and fault == 'preparing':
+                recorded = {**repeated, 'status': 'preparing'}
+            if index == 1 and fault == 'changed_profile':
+                recorded = {**repeated, 'profile_id': 'different'}
+            if index != 1 or fault != 'missing_repeat':
+                record_transition(db, store.bot_id, active, recorded, 0)
+            active = repeated
+        stopped = {**active, 'status': 'stopped', 'generation': session.generation + 1}
+        record_transition(db, store.bot_id, active, stopped, 0)
+        db.execute(update(BotState).values(mm_session=stopped))
+    if fault:
+        with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+            store.operation_snapshot({'uncertain_order_id': identity})
+    else:
+        assert store.operation_snapshot({'uncertain_order_id': identity})['uncertain_order']['id'] == identity
 
 
 @pytest.mark.parametrize('fault', ['wrong_id', 'changed_ack', 'changed_payload', 'missing_checkpoint', 'active_runtime',

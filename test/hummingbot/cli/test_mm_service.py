@@ -219,6 +219,37 @@ async def test_busy_recorder_defers_promotion_but_can_reject_expired_switch(expi
 
 
 @pytest.mark.asyncio
+async def test_random_rollover_retries_a_busy_recorder_before_dispatch(monkeypatch):
+    from hummingbot.connector.markets_recorder import MarketsRecorder
+    from hummingbot.core.control_errors import ControlConflict
+    from hummingbot.core.submission_admission import SubmissionAdmission
+
+    host, _, _ = await setup_host()
+    gate = SubmissionAdmission()
+    recorder = SimpleNamespace(sql_manager=SimpleNamespace(engine=host.engine), order_writes=gate)
+    monkeypatch.setattr(MarketsRecorder, '_shared_instance', recorder)
+    monkeypatch.setattr('hummingbot.cli.service.OBSERVER_INTERVAL_SECONDS', .05)
+
+    async def rollover():
+        return await host._update_mm_session(rollover_pending=lambda: False)
+
+    async with gate:
+        with pytest.raises(ControlConflict):
+            await asyncio.wait_for(rollover(), 2)
+        host.store.update_mm_session.assert_not_called()
+        assert gate.locked()
+
+    def commit(**fields):
+        assert gate.locked()
+        return host.mm_session
+
+    host.store.update_mm_session.side_effect = commit
+    assert await asyncio.wait_for(rollover(), 2) is host.mm_session
+    host.store.update_mm_session.assert_called_once()
+    assert not gate.locked()
+
+
+@pytest.mark.asyncio
 async def test_cold_random_rollover_preserves_saved_step_before_controller_startup():
     host, _, _ = await setup_host()
     session = MMSession.create(host.mm_session.catalogue, MMSessionRequest(

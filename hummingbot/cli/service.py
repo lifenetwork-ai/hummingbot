@@ -32,6 +32,16 @@ STOP_OBSERVER_WAIT_SECONDS = 20
 OBSERVER_INTERVAL_SECONDS = 0.5
 
 
+async def _acquire_observer_write(stack, scope):
+    """Yield the observation turn if queued. A granted fence lasts until the worker drains."""
+    try:
+        async with asyncio.timeout(OBSERVER_INTERVAL_SECONDS):
+            await stack.enter_async_context(scope)
+    except TimeoutError:
+        return False
+    return True
+
+
 class ShutdownDeadline:
     """Independent process deadline, including synchronous DB/cleanup work."""
 
@@ -523,14 +533,17 @@ class ServiceHost:
         return True
 
     async def _update_mm_session(self, *, bootstrap=None, **fields):
-        from contextlib import nullcontext
-
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.control_errors import ControlConflict
 
         recorder = MarketsRecorder._shared_instance
-        matches = recorder is not None and recorder.sql_manager.engine is self.engine
-        async with recorder.order_writes.write('session_update') if matches else nullcontext():
+        async with AsyncExitStack() as writes:
+            if recorder is not None and recorder.sql_manager.engine is self.engine:
+                scope = recorder.order_writes.write('session_update')
+                if fields.get('rollover_pending') is None:
+                    await writes.enter_async_context(scope)
+                elif not await _acquire_observer_write(writes, scope):
+                    raise ControlConflict('The recorder is busy. Retry rollover on the next observation.')
             self.owner.require_owner_connection()
             write = partial(self.store.update_mm_session, **fields, advisory_lock=self.owner._advisory_lock_exists(),
                             halt_pending=lambda: self.owner.has_pending_halt,
@@ -953,14 +966,8 @@ class ServiceHost:
             if float(row['database_now']) < deadline - 1:
                 return row
         async with AsyncExitStack() as writes:
-            if not error:
-                # Join the normal recorder queue for at most one observer interval.
-                # Once granted, keep the fence until the database worker drains.
-                try:
-                    async with asyncio.timeout(OBSERVER_INTERVAL_SECONDS):
-                        await writes.enter_async_context(self.owner.order_write_scope())
-                except TimeoutError:
-                    return row
+            if not error and not await _acquire_observer_write(writes, self.owner.order_write_scope()):
+                return row
             # Rejecting a receipt leaves the old session's send authority intact.
             if self.stop.is_set():
                 return row

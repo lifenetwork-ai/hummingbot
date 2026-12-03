@@ -33,6 +33,8 @@ def operator_view(row, process):
     halted = bool(recovery.get("halted")) or snapshot.get("phase") == "halted"
     cause = halt_cause({**recovery, 'halted': halted})
     pending = bool(recovery.get("pending_mutations"))
+    order_review = recovery.get('start_requires_order_review') is True
+    order_review_detail = 'Review the pending spot order in its original session before starting another session.'
     connection_pending = bool(recovery.get("credential_operation_pending"))
     recovery_pending = bool(recovery.get("recovery_operation_pending"))
     automatic = recovery.get('automatic_recovery') or snapshot.get('automatic_recovery') or {}
@@ -50,7 +52,7 @@ def operator_view(row, process):
         common = "credential_operation_in_progress"
     elif checkpoint_reason:
         common = checkpoint_reason
-    elif halted or pending:
+    elif halted or pending or order_review:
         common = "recovery_required"
     elif automatic_pending:
         common = 'automatic_recovery_in_progress'
@@ -92,6 +94,8 @@ def operator_view(row, process):
             label, detail = cause['label'], cause['detail']
     elif mismatch:
         state, label, detail, next_action = "needs_attention", "Deployment review needed", "The responding service and trading owner use different environments.", "contact_support"
+    elif order_review:
+        state, label, detail, next_action = 'needs_attention', 'Order verification needed', order_review_detail, 'contact_support'
     elif automatic_attention:
         state, label, detail, next_action = ('needs_attention', 'Order verification needs review',
                                              'The exchange outcome is still unconfirmed. New orders remain paused; contact support. Do not resubmit or reset the pending order.', 'contact_support')
@@ -179,10 +183,11 @@ def operator_view(row, process):
                                  "observation_stale" if observation_old else None),
                 operator=dict(state=state, label=label, detail=detail, next_action=next_action), actions=actions,
                 recovery=dict(halted=halted, cause=cause, pending_mutations=pending, next_action="wait" if recovery_pending or shutdown_pending else
-                              "contact_support" if halted or pending or checkpoint_reason or automatic_attention else "wait" if automatic_pending else "none",
+                              "contact_support" if halted or pending or order_review or checkpoint_reason or automatic_attention else "wait" if automatic_pending else "none",
                               detail="Saved risk information needs technical review." if checkpoint_reason else
                               'Shutdown is protected by a temporary fence. Wait for owner recovery; do not reset the fence.' if shutdown_pending else
-                              cause['detail'] if cause else "Contact support before restarting trading." if halted or pending or automatic_attention else
+                              cause['detail'] if cause else order_review_detail if order_review else
+                              "Contact support before restarting trading." if halted or pending or automatic_attention else
                               'Exchange order reconciliation is in progress. New submissions are paused.' if automatic_pending else 'No recovery block is recorded.'),
                 session_configuration_url=f"/api/v1/admin/sessions/{session['id']}/configuration" if session.get("id") else None,
                 markets=markets, drawdown=drawdown)

@@ -1634,7 +1634,10 @@ and `operator_required` where present. After five minutes without resolution the
 operator flag requests investigation; it does not discard the reservation or
 prove absence. Start/Switch during an active running reconciliation return
 `automatic_recovery_in_progress`; follow the returned action availability.
-An explicit Start from stopped may initialize a pending cold proof, never bypass it.
+An explicit Start from stopped can initialize supported cold recovery for a pending Spot BUY.
+When a stopped session retains an uncertain Spot SELL awaiting its exchange order ID, or a Spot BUY
+that requires manual review, `actions.start` reports `recovery_required` and Start returns HTTP 409.
+Use the original session for the scoped Check and Reset before starting a new session.
 When active reconciliation has `operator_required=true`, the operator panel returns
 `needs_attention` / `contact_support`, including during bootstrap. Keep Stop
 available and follow action availability; `halted=false` still means no manual

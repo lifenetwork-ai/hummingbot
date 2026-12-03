@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hummingbot import data_path, prefix_path
+from hummingbot.core.control_errors import ControlConflict
 
 _postgres_store = None
 
@@ -274,7 +275,8 @@ def write_loaded(file: str, stype: str) -> None:
         if row["desired_state"] == "running":
             if (row["config_file_path"], row["config_type"]) == (file, stype):
                 return
-            raise RuntimeError("Stop the bot before importing another configuration, or use start --replace.")
+            raise ControlConflict("Stop the bot before importing another configuration, or use start --replace.",
+                                  code="session_active")
         store.control(expected_version=row["control_version"], config_file_path=file, config_type=stype)
         return
     _atomic_write(_loaded_file(), json.dumps({"file": file, "type": stype}, indent=2))

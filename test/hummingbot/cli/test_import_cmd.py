@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
+import pytest
 import typer
 
 from hummingbot.cli import bot, strategy_configs as sc
@@ -14,6 +15,23 @@ from hummingbot.cli.output import ExitCode
 
 def run_import(file, v1=False, v2=False, controller=False):
     return import_config(file=file, v1=v1, v2=v2, controller=controller)
+
+
+def test_import_while_running_preserves_the_loaded_config(tmp_path, monkeypatch, capsys):
+    store = MagicMock()
+    store.read.return_value = dict(desired_state='running', config_file_path='current.yml', config_type='v2-script')
+    monkeypatch.setattr(bot, 'postgres_mode', lambda: True)
+    monkeypatch.setattr(bot, 'state_store', lambda: store)
+    monkeypatch.setitem(sc.TYPE_DIRS, 'v2-script', tmp_path)
+    for name in ('current.yml', 'other.yml'):
+        (tmp_path / name).write_text('script_file_name: simple_pmm.py\n')
+
+    run_import('current.yml', v2=True)
+    with pytest.raises(typer.Exit) as rejected:
+        run_import('other.yml', v2=True)
+    assert rejected.value.exit_code == ExitCode.CONFIG_ERROR
+    assert 'Stop the bot before importing' in capsys.readouterr().err
+    store.control.assert_not_called()
 
 
 class ImportConfigTest(unittest.TestCase):

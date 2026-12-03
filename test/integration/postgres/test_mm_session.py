@@ -437,6 +437,39 @@ def test_start_and_switch_never_clear_recovery_halt(sessions):
     assert store.read()["recovery_state"]["halt"] is True
 
 
+@pytest.mark.parametrize('action, market', [('start', 'spot'), ('switch', 'spot'), ('switch', 'both')])
+def test_mm_commands_wait_for_account_mutation(sessions, action, market):
+    store, catalogue = sessions
+    admin = AdminStore(store)
+    request = MMSessionRequest(market_mode='spot', profile_id='sideways', duration_seconds=60)
+    payload = dict(action=action, expected_version=0)
+    if action == 'switch':
+        original = store.request_mm_session(action='start', expected_version=0, catalogue=catalogue, request=request)
+        payload.update(expected_version=1, session_id=original['session_id'])
+        with store.engine.begin() as db:
+            db.execute(text("UPDATE bot_state SET mm_session=jsonb_set(mm_session, '{status}', '\"running\"')"))
+    with store.engine.begin() as db:
+        db.execute(text("""UPDATE bot_state SET recovery_state='{"pending_mutations":["in-flight"]}'"""))
+    before = store.read()
+    target = request.model_copy(update={'market_mode': market})
+    with pytest.raises(ControlConflict) as blocked:
+        admin.command('change-profile', payload, catalogue=catalogue, request=target)
+    assert blocked.value.code == 'recovery_required'
+    after = store.read()
+    for key in ('control_version', 'mm_session', 'recovery_state'):
+        assert after[key] == before[key]
+
+    if market == 'both':
+        stop = admin.command('stop', {**payload, 'action': 'stop'}, catalogue=catalogue)
+        assert stop['effective_version'] == 2
+        assert store.read()['recovery_state']['pending_mutations'] == ['in-flight']
+    else:
+        with store.engine.begin() as db:
+            db.execute(text("UPDATE bot_state SET recovery_state=recovery_state - 'pending_mutations'"))
+        receipt = admin.command('change-profile', payload, catalogue=catalogue, request=target)
+        assert receipt['effective_version'] == before['control_version'] + 1
+
+
 def test_concurrent_starts_have_exactly_one_control_winner(sessions):
     store, catalogue = sessions
     request = MMSessionRequest(market_mode="spot", profile_id="sideways", duration_seconds=60)
