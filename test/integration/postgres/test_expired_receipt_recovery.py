@@ -3,6 +3,7 @@ import asyncio
 import threading
 import time
 from copy import deepcopy
+from decimal import Decimal
 from test.integration.postgres.test_automatic_recovery import (
     managed_native as managed_native_fixture,
     owned as owned_fixture,
@@ -272,10 +273,14 @@ def test_native_transport_expiry_never_enters_unknown_outcome_recovery(owned, co
     (False, '51137', TradeType.BUY),
     (False, '51138', TradeType.SELL),
 ])
-def test_native_price_rejection_settles_without_pausing_trading(owned, perpetual, code, side):
+def test_native_price_rejection_settles_without_pausing_trading(owned, perpetual, code, side, monkeypatch):
+    from hummingbot.connector import okx_order_status
+    from hummingbot.core.data_type.common import OrderType, PositionAction
+    from hummingbot.core.order_submission_guard import QuoteRefreshRequired, session_order_scope
     from hummingbot.model.admin_access import AdminAuditEvent
     from hummingbot.model.trade_fill import TradeFill
 
+    monkeypatch.setattr(okx_order_status, 'monotonic', lambda: 1000)
     fixture = managed_native_fixture.__wrapped__(owned, expiry_code=code, perpetual=perpetual, side=side)
     context, exchange, _, transport = next(fixture)
     try:
@@ -293,6 +298,14 @@ def test_native_price_rejection_settles_without_pausing_trading(owned, perpetual
             assert db.query(TradeFill).count() == 0
             audit = db.query(AdminAuditEvent).filter_by(action='automatic_recovery_order_rejected').one()
             assert audit.reason_code == 'exchange_price_limit'
+        # A different native identity at the same tick must stop before HTTP,
+        # even if its controller already prepared it before the first reply.
+        extra = {'position_action': PositionAction.OPEN} if perpetual else {}
+        with session_order_scope('mm-auto', 0), patch.object(exchange, '_on_order_failure', wraps=exchange._on_order_failure) as failure:
+            context.loop.run_until_complete(exchange._create_order(
+                side, 'same-tick', 'BTC-USDT', Decimal('.1'), OrderType.LIMIT_MAKER, Decimal('100.09'), **extra))
+        reason = failure.call_args.kwargs['exception']
+        assert isinstance(reason, QuoteRefreshRequired) and str(reason) == 'exchange_price_limit'
         assert transport.call.await_count == 1
     finally:
         fixture.close()

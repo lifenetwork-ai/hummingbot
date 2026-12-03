@@ -826,7 +826,9 @@ class PositionExecutor(ExecutorBase):
         if self._open_order and event.order_id == self._open_order.order_id:
             from hummingbot.core.order_submission_guard import proved_zero_fill_rejection
 
-            observe_spot_quote_executor(self.config, 'rejected', event.order_id, reason=event.error_type)
+            rejection = ('exchange_price_limit' if event.error_type == 'QuoteRefreshRequired'
+                         and event.error_message == 'exchange_price_limit' else event.error_type)
+            observe_spot_quote_executor(self.config, 'rejected', event.order_id, reason=rejection)
             session_closed = (event.error_type == 'SessionSubmissionBlocked'
                               and getattr(self.config, 'mm_session_id', None) is not None
                               and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
@@ -837,9 +839,11 @@ class PositionExecutor(ExecutorBase):
             # A configured entry cannot fix a fresh spread rejection by retrying
             # its immutable price. Reuse normal shutdown/held-fill bookkeeping;
             # only the controller may build a replacement from current policy.
-            reprice = (event.error_type == "QuoteRefreshRequired" and self.config.use_configured_entry_price
+            managed_price_limit = (rejection == 'exchange_price_limit' and self.config.mm_session_id is not None
+                                   and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
+            reprice = (event.error_type == "QuoteRefreshRequired" and (self.config.use_configured_entry_price or managed_price_limit)
                        and self.status == RunnableStatus.RUNNING)
-            checkpoint_wait = event.error_type == 'PositionCheckpointOrderWait'
+            controller_wait = event.error_type in ('PositionCheckpointOrderWait', 'MarketDataOrderWait')
             outflow_wait = (event.error_type in ("SpotOutflowBlocked", "SpotOutflowPending") and self.config.mm_session_id is not None
                             and self.config.connector_name == 'okx' and self.config.side == TradeType.BUY
                             and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
@@ -849,14 +853,14 @@ class PositionExecutor(ExecutorBase):
                     and all(proved_zero_fill_rejection(tracked.order) for tracked in self._failed_orders)):
                 self.close_type = CloseType.EARLY_STOP
                 self.stop(immediate_report=True)
-            elif reprice or (outflow_wait or session_closed or checkpoint_wait) and self.status == RunnableStatus.RUNNING:
+            elif reprice or (outflow_wait or session_closed or controller_wait) and self.status == RunnableStatus.RUNNING:
                 # An unchanged cap or retired session cannot be repaired with a
                 # new local identity. Drain/hold native effects normally; only
                 # fresh controller/session admission can authorize a replacement.
                 self.early_stop(keep_position=True)
-            self._log_order_failure("Open", event, reprice=reprice or checkpoint_wait, outflow_wait=outflow_wait,
+            self._log_order_failure("Open", event, reprice=reprice or controller_wait, outflow_wait=outflow_wait,
                                     session_closed=session_closed)
-            if not (outflow_wait or session_closed or checkpoint_wait):
+            if not (outflow_wait or session_closed or controller_wait):
                 self._current_retries += 1
         elif self._close_order and event.order_id == self._close_order.order_id:
             self._retain_managed_terminal_order(self._close_order)

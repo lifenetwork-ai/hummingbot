@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from controllers.market_making.life_mm import LifeMMConfig, LifeMMController
+from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, PositionMode, PositionSide, TradeType
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_row import OrderBookRow
@@ -31,8 +32,12 @@ def make_controller(config):
     provider.get_connector_with_fallback.return_value.order_books = {
         pair: SimpleNamespace(snapshot_uid=1000, last_diff_uid=1000) for pair in prices
     }
-    provider.get_connector_with_fallback.return_value.trading_rules = dict.fromkeys(prices, object())
     connector = provider.get_connector_with_fallback.return_value
+    connector.trading_rules = {pair: TradingRule(pair) for pair in prices}
+    if config.runtime_config_managed:
+        connector.get_order_price_quantum.return_value = Decimal('0.00000001')
+        connector.quantize_order_price.side_effect = lambda pair, value: value
+        connector.quantize_order_amount.side_effect = lambda pair, value: value
     connector._set_position_mode_lock = asyncio.Lock()
     connector._fetch_account_position_mode = AsyncMock(return_value=PositionMode.ONEWAY)
     connector.account_positions = {}

@@ -495,24 +495,30 @@ async def test_verified_checkpoint_has_time_to_finalize_after_a_long_scan(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('action', ['recovery_check', 'recovery_reset'])
-@pytest.mark.parametrize('fault', ['one_timeout', 'repeated_timeout', 'user_cancel', 'lost_connection', 'database_error'])
+@pytest.mark.parametrize('fault', ['one_timeout', 'repeated_timeout', 'one_io_timeout', 'repeated_io_timeout',
+                                   'user_cancel', 'lost_connection', 'database_error'])
 async def test_only_transient_snapshot_timeout_retries_before_proof(monkeypatch, action, fault):
+    from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
+
     instance, store = coordinator(monkeypatch, action=action)
     snapshot = store.snapshot.return_value
     original = RuntimeError('CANARY-private-snapshot-error')
     original.pgcode = 'XX000' if fault == 'database_error' else '57014'
     original.diag = SimpleNamespace(message_primary='canceling statement due to user request' if fault == 'user_cancel'
                                     else 'canceling statement due to statement timeout')
-    error = OperationalError('CANARY', {}, original, connection_invalidated=fault == 'lost_connection')
-    store.operation_snapshot.side_effect = [error, snapshot if fault == 'one_timeout' else error]
+    if fault.endswith('io_timeout'):
+        original = DatabaseIOTimeout('CANARY-private-response-timeout')
+    error = OperationalError('CANARY', {}, original, connection_invalidated=fault == 'lost_connection' or fault.endswith('io_timeout'))
+    succeeds = fault in ('one_timeout', 'one_io_timeout')
+    store.operation_snapshot.side_effect = [error, snapshot if succeeds else error]
     final = getattr(store, 'finish_check' if action == 'recovery_check' else 'finish_reset')
     try:
         await instance.run('op')
-        assert store.operation_snapshot.call_count == (2 if fault in ('one_timeout', 'repeated_timeout') else 1)
+        assert store.operation_snapshot.call_count == (2 if fault.endswith('timeout') else 1)
         store.defer_proof.assert_not_called()
         assert not instance.host.running and not instance.host.owner.allow_new_orders
         assert 'CANARY' not in str(instance.host.log.mock_calls)
-        if fault == 'one_timeout':
+        if succeeds:
             module.verify_exchange.assert_awaited_once()
             final.assert_called_once()
             store.fail.assert_not_called()
@@ -526,8 +532,10 @@ async def test_only_transient_snapshot_timeout_retries_before_proof(monkeypatch,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', ['partial', 'timeout', 'network', 'commit_ack', 'invalid_evidence', 'final_commit'])
+@pytest.mark.parametrize('fault', ['partial', 'timeout', 'network', 'commit_ack', 'invalid_evidence', 'final_commit', 'final_io_timeout'])
 async def test_segmented_worker_retries_only_read_evidence_and_never_financial_finalization(monkeypatch, fault):
+    from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
+
     instance, store = coordinator(monkeypatch, action='recovery_reset')
     store.snapshot.return_value['mode'] = 'verified_checkpoint'
     cases = dict(timeout=TimeoutError(), network=OSError('CANARY-secret'),
@@ -538,6 +546,8 @@ async def test_segmented_worker_retries_only_read_evidence_and_never_financial_f
         verifier.side_effect = cases[fault]
     if fault == 'final_commit':
         store.finish_reset.side_effect = OperationalError('CANARY', {}, Exception())
+    if fault == 'final_io_timeout':
+        store.finish_reset.side_effect = OperationalError('CANARY', {}, DatabaseIOTimeout(), connection_invalidated=True)
     monkeypatch.setattr(module, 'verify_segment', verifier)
     try:
         await instance.run('op')
@@ -550,7 +560,10 @@ async def test_segmented_worker_retries_only_read_evidence_and_never_financial_f
         else:
             store.defer_proof.assert_not_called()
             store.fail.assert_called_once()
-        if fault != 'final_commit':
+        if fault in ('final_commit', 'final_io_timeout'):
+            store.finish_reset.assert_called_once()
+            assert store.operation_snapshot.call_count == 1
+        else:
             store.finish_reset.assert_not_called()
         assert instance.host.halt_requested and not instance.host.running
         assert not instance.host.owner.allow_new_orders

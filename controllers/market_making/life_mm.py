@@ -11,6 +11,7 @@ from async_timeout import timeout
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from controllers.market_making import pmm_simple
+from hummingbot.connector.okx_order_status import price_recently_rejected
 from hummingbot.core.data_type.common import OrderType, PositionMode, PositionSide, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
@@ -1555,16 +1556,21 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def get_executor_config(self, level_id, price, amount):
         if self.reduction_enabled:
             return self._make_reduction_config(level_id, price, amount)
+        if self.config.runtime_config_managed and self.config.mm_session_id:
+            return self._maker_entry_config(level_id, price, amount)
         return self._get_open_executor_config(level_id, price, amount)
 
-    def _get_open_executor_config(self, level_id, price, amount):
+    def _get_open_executor_config(self, level_id, price, amount, *, prepared=False):
         side = self.get_trade_type_from_level_id(level_id)
         if side == TradeType.SELL and self._inventory_sell_floor is not None and level_id != self._inventory_sell_floor[0]:
             observe_spot_quote_controller(self.config, 'wait', level_id=level_id, reason='inventory_sell_floor_priority')
             return None
-        if self.config.inventory_skew.enabled or self.config.spread_policy.enabled:
+        if prepared or self.config.inventory_skew.enabled or self.config.spread_policy.enabled:
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-            price, raw_amount, amount = self._rounded_open_entry(connector, side, price, amount)
+            if prepared:
+                raw_amount, amount = amount, connector.quantize_order_amount(self.config.trading_pair, amount)
+            else:
+                price, raw_amount, amount = self._rounded_open_entry(connector, side, price, amount)
             rule = connector.trading_rules[self.config.trading_pair]
             if amount > raw_amount or not self._meets_order_minimum(rule, price, amount):
                 reason = 'order_size_rejected'
@@ -1586,16 +1592,94 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return None
         return super().get_executor_config(level_id, price, amount).model_copy(update={
             "mm_session_id": self.config.mm_session_id, "mm_generation": self.config.mm_generation,
-            "use_configured_entry_price": self.config.spread_policy.enabled
+            "use_configured_entry_price": prepared or self.config.spread_policy.enabled
             or (side == TradeType.SELL and self._inventory_sell_floor is not None)
             or (self._bootstrap is not None and not self._bootstrap.market_qualified)})
 
-    def _passive_entry_price(self, side, price):
-        self._fresh_price(self.config.connector_name, self.config.trading_pair)
+    def _passive_entry_price(self, side, price, *, level_id=None, verify_book=True):
+        if verify_book:
+            self._fresh_price(self.config.connector_name, self.config.trading_pair)
         kind = PriceType.BestBid if side == TradeType.BUY else PriceType.BestAsk
         maker = Decimal(str(self.market_data_provider.get_price_by_type(
             self.config.connector_name, self.config.trading_pair, kind)))
-        return min(price, maker) if side == TradeType.BUY else max(price, maker)
+        if not maker.is_finite() or maker <= 0:
+            raise ValueError('market_price_unavailable')
+        bound = min if side == TradeType.BUY else max
+        if level_id is None or (side == TradeType.SELL and self._inventory_sell_floor is not None):
+            return bound(price, maker)
+
+        if self.config.spread_policy.enabled:
+            spreads = self._effective_spreads[0 if side == TradeType.BUY else 1]
+            multiplier = Decimal(1)
+        else:
+            spreads = self.config.buy_spreads if side == TradeType.BUY else self.config.sell_spreads
+            multiplier = Decimal(self.processed_data['spread_multiplier'])
+        if len(spreads) < 2:
+            return bound(price, maker)
+        # Anchor the nearest level at the passive book. Move its peers by
+        # their configured spread differences, with one venue tick minimum.
+        index = int(self.get_level_from_level_id(level_id))
+        ranked = sorted((Decimal(str(spread)) * multiplier, i) for i, spread in enumerate(spreads))
+        reference = self.processed_data['reference_price']
+        direction = -1 if side == TradeType.BUY else 1
+        previous = ranked[0][0]
+        anchor = bound(reference * (1 + direction * previous), maker)
+        connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+        tick = connector.get_order_price_quantum(self.config.trading_pair, price)
+        if not tick.is_finite() or tick <= 0:
+            raise ValueError('market_price_unavailable')
+        for rank, (spread, i) in enumerate(ranked):
+            if rank:
+                anchor += direction * max(tick, reference * (spread - previous))
+            if i == index:
+                return bound(price, anchor)
+            previous = spread
+        raise ValueError('invalid quote level')
+
+    def _price_limit_wait(self, connector, level_id, side, price):
+        if price_recently_rejected(connector, self.config.trading_pair, side, price):
+            self._quote_reason('exchange_price_limit', side, level_id=level_id)
+            return True
+        return False
+
+    def _maker_entry_config(self, level_id, price, amount, *, original=None):
+        side = self.get_trade_type_from_level_id(level_id)
+        connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+        managed = self.config.runtime_config_managed and self.config.mm_session_id is not None
+        model_price, model_amount = price, amount
+        public_book = self._bootstrap is None or self._bootstrap.market_qualified
+        try:
+            if public_book and (original is None or original.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER):
+                price = self._passive_entry_price(side, price, level_id=level_id if managed else None,
+                                                  verify_book=original is not None)
+            if managed:
+                price = self._rounded_entry_price(connector, side, price, round_sell_up=public_book)
+        except (ValueError, ArithmeticError, EnvironmentError, KeyError, TypeError):
+            self._quote_reason('market_price_unavailable', side, level_id=level_id)
+            return None
+        if not self.quote_price_valid(price) or price <= 0:
+            self._quote_reason('quote_price_rejected', side, level_id=level_id)
+            return None
+        if self._price_limit_wait(connector, level_id, side, price):
+            return None
+        with localcontext() as context:
+            context.rounding = ROUND_DOWN
+            if price > model_price:
+                amount = model_amount * model_price / price
+            if original is not None:
+                queued_amount = original.amount
+                if price > original.entry_price:
+                    queued_amount = original.amount * original.entry_price / price
+                amount = min(amount, queued_amount)
+        fresh = self._get_open_executor_config(level_id, price, amount, prepared=managed)
+        if fresh is None:
+            return None
+        cost = fresh.amount * fresh.entry_price
+        if (fresh.amount > amount or cost > model_price * model_amount
+                or original is not None and cost > original.entry_price * original.amount):
+            self._quote_reason('allocation_limit', side, level_id=level_id)
+            return None
+        return fresh
 
     def prepare_entry_order(self, original):
         """Refresh a queued first entry before any order identity/intent exists.
@@ -1614,25 +1698,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if not self.processed_data.get('ready') or not self.market_data_provider.ready or not self.exposure_within_caps():
             return None
         price, amount = self.get_price_and_amount(original.level_id)
-        with localcontext() as context:
-            context.rounding = ROUND_DOWN
-            quote_budget = min(original.amount * original.entry_price, price * amount)
-        if (original.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER
-                and (self._bootstrap is None or self._bootstrap.market_qualified)):
-            # Preserve the upstream executor's passive-price bound, but freeze
-            # it here before identity/intent creation instead of changing a
-            # configured order at the transport boundary. Empty-book bootstrap
-            # retains its explicit seed policy.
-            try:
-                price = self._passive_entry_price(original.side, price)
-            except (ValueError, ArithmeticError, EnvironmentError, KeyError, TypeError):
-                self._quote_reason('market_price_unavailable', original.side)
-                return None
-        with localcontext() as context:
-            context.rounding = ROUND_DOWN
-            amount = min(amount, original.amount, quote_budget / price)
-        fresh = self.get_executor_config(original.level_id, price, amount)
-        if (fresh is None or fresh.amount > original.amount
-                or fresh.amount * fresh.entry_price > quote_budget):
+        fresh = self._maker_entry_config(original.level_id, price, amount, original=original)
+        if fresh is None:
             return None
         return original.model_copy(update={'entry_price': fresh.entry_price, 'amount': fresh.amount})

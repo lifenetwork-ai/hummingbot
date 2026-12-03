@@ -1,9 +1,13 @@
 """Reviewed clean checkpoints must not replay a lifetime of financial history."""
 import asyncio
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import event, func, select, update
@@ -234,6 +238,80 @@ def test_checkpoint_review_confirm_preserves_all_ledger_rows_and_remaining_costs
         db.execute(update(RuntimeCheckpoint).values(payload={**payload, 'recovery_anchor': {
             **payload['recovery_anchor'], 'verified_at_ms': payload['recovery_anchor']['verified_at_ms'] + 1}}))
     assert store.snapshot().get('mode') != 'verified_checkpoint'
+
+
+def test_checkpoint_reset_replay_returns_receipt_before_reading_history(recovering, monkeypatch):
+    from hummingbot.core.admin_identity import AccessDenied, Principal
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'check')
+    row = store.claim(owner)
+    store.finish_check(owner, row, store.snapshot(), [], dict(verified=True, scope='verified_checkpoint'), blockers=[])
+    token = store.get(row['id'])['result']['confirmation_token']
+    payload = dict(expected_version=0, check_id=row['id'], confirmation_token=token)
+    # Both first requests have missed the key and finished their ledger read
+    # before either gets the authority row lock.
+    original_snapshot = store.operation_snapshot
+    read_barrier = threading.Barrier(2, timeout=5)
+
+    def concurrent_snapshot(*args):
+        snapshot = original_snapshot(*args)
+        read_barrier.wait()
+        return snapshot
+
+    monkeypatch.setattr(store, 'operation_snapshot', concurrent_snapshot)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        receipts = list(pool.map(lambda req: store.request('recovery_reset', 'reset', payload, ADMIN, req), ['first', 'second']))
+    receipt, second = receipts
+    assert second['id'] == receipt['id']
+    monkeypatch.setattr(store, 'operation_snapshot', lambda *args: pytest.fail('replayed command scanned the ledger'))
+    assert store.request('recovery_reset', 'reset', payload, ADMIN, 'retry')['id'] == receipt['id']
+    with pytest.raises(ControlConflict) as conflict:
+        store.request('recovery_reset', 'reset', {**payload, 'expected_version': 1}, ADMIN, 'different')
+    assert conflict.value.code == 'idempotency_key_reused'
+    with pytest.raises(AccessDenied):
+        store.request('recovery_reset', 'reset', payload, Principal('reader', 'basic', 'read'), 'read-only')
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_snapshot_rechecks_owner_and_reopens_discarded_postgres_connection(recovering, monkeypatch):
+    from hummingbot.cli.recovery_runtime import RecoveryCoordinator
+    from hummingbot.model import checkpoint_recovery
+    from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    receipt = store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'req')
+    host = SimpleNamespace(store=store.state, owner=owner, running=False, start_task=None, managed_credentials=None,
+                           hb=SimpleNamespace(trading_core=SimpleNamespace(strategy=None, _is_running=False,
+                                              connector_manager=SimpleNamespace(connectors={}))), log=MagicMock())
+    coordinator = RecoveryCoordinator(host)
+    owner_check = AsyncMock(wraps=owner._read_owner_async)
+    monkeypatch.setattr(owner, '_read_owner_async', owner_check)
+    original = checkpoint_recovery._stream_ledger_hash
+    sessions = []
+
+    def delay_first_read(connection):
+        sessions.append(connection.connection.driver_connection.get_backend_pid())
+        if len(sessions) == 1:
+            with bootstrap_io_budget(connection, time.monotonic() + .15):
+                connection.exec_driver_sql('SELECT pg_sleep(1)')
+        owner_check.assert_any_await(identity_only=True)
+        return original(connection)
+
+    monkeypatch.setattr(checkpoint_recovery, '_stream_ledger_hash', delay_first_read)
+    try:
+        await coordinator.run(receipt['id'])
+    finally:
+        await coordinator.close()
+    assert len(sessions) == len(set(sessions)) == 2
+    assert store.get(receipt['id'])['error'] == 'recovery_credentials_unavailable'
+    assert owner.check_owner()['recovery_state']['halt']
 
 
 @pytest.mark.parametrize('mutation', ['old_order', 'binding', 'risk', 'checkpoint'])

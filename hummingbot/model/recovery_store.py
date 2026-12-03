@@ -198,6 +198,15 @@ class RecoveryStore:
             _conflict('recovery_state_changed')
         return check
 
+    def _existing_request(self, connection, key, digest):
+        prior = connection.execute(select(AdminCommand).where(
+            AdminCommand.bot_id == self.bot_id, AdminCommand.idempotency_key == key)).mappings().first()
+        if prior is None:
+            return None
+        if prior['request_hash'] != digest:
+            _conflict('idempotency_key_reused')
+        return dict(prior)
+
     def request(self, action, key, payload, principal, request_id):
         if action not in ACTIONS or not isinstance(key, str) or not 1 <= len(key) <= 128 or any(not 33 <= ord(c) <= 126 for c in key):
             raise ValueError('Invalid recovery request or Idempotency-Key')
@@ -209,6 +218,10 @@ class RecoveryStore:
         digest = hashlib.sha256(json.dumps(dict(action=action, payload=payload), sort_keys=True).encode()).hexdigest()
         with self.engine.begin() as connection:
             actor = self.access.authorize(connection, principal, 'admin')
+            if action == 'recovery_reset':
+                prior = self._existing_request(connection, key, digest)
+                if prior is not None:
+                    return prior
             # A request only queues work. Stream the large checkpoint ledger
             # before locking the publication/authority row. Reset finalization
             # independently revalidates under financial-table locks; accepting
@@ -222,12 +235,10 @@ class RecoveryStore:
                 except RecoveryBlocked as error:
                     preparation_error = error.code
             state = self._state(connection, lock=True)
-            prior = connection.execute(select(AdminCommand).where(AdminCommand.bot_id == self.bot_id,
-                                                                  AdminCommand.idempotency_key == key)).mappings().first()
-            if prior:
-                if prior['request_hash'] != digest:
-                    _conflict('idempotency_key_reused')
-                return dict(prior)
+            # Another caller can commit the same key during checkpoint preparation.
+            prior = self._existing_request(connection, key, digest)
+            if prior is not None:
+                return prior
             if state['control_version'] != payload['expected_version']:
                 _conflict('control_version_changed')
             if not isinstance(state['recovery_state'], dict):

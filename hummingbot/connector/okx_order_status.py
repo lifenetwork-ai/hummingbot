@@ -1,9 +1,25 @@
 """Shared OKX order-status decoding for the existing lost-order lifecycle."""
 import json
+from time import monotonic
+
+from cachetools import TTLCache
 
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
 _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
 REVIEWED_ORDER_REJECTION_CODES = _EXPIRED_ORDER_CODES | _PRICE_LIMIT_ORDER_CODES
+PRICE_LIMIT_RETRY_SECONDS = 5
+
+
+def remember_rejected_price(connector, pair, side, price):
+    prices = getattr(connector, '_okx_rejected_prices', None)
+    if not isinstance(prices, TTLCache):
+        prices = connector._okx_rejected_prices = TTLCache(maxsize=256, ttl=PRICE_LIMIT_RETRY_SECONDS, timer=monotonic)
+    prices[pair, side, price] = True
+
+
+def price_recently_rejected(connector, pair, side, price):
+    prices = getattr(connector, '_okx_rejected_prices', None)
+    return isinstance(prices, TTLCache) and (pair, side, price) in prices
 
 
 class OKXOrderNotFoundError(IOError):

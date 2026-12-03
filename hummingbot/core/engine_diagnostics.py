@@ -80,7 +80,9 @@ _QUOTE_WARNING_INTERVAL_NS = 30_000_000_000
 _QUOTE_SIDES = ('buy', 'sell')
 _QUOTE_REJECTION_CODES = {
     'QuoteRefreshRequired': 'quote_refresh_required',
+    'exchange_price_limit': 'exchange_price_limit',
     'MarketReadinessBlocked': 'market_readiness_blocked',
+    'MarketDataOrderWait': 'market_readiness_blocked',
     'SpotOutflowBlocked': 'spot_outflow_limit',
     'SpotOutflowPending': 'spot_outflow_pending',
     'SessionSubmissionBlocked': 'session_submission_blocked',

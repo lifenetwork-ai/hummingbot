@@ -325,6 +325,28 @@ def test_pre_identity_refresh_only_shrinks_and_cannot_flip_close_into_open():
     assert controller.prepare_reduction_quote(original) is None
 
 
+@pytest.mark.parametrize('long,action', [('1', PositionAction.CLOSE), ('0', PositionAction.OPEN)])
+def test_perpetual_price_limit_waits_on_the_rejected_tick_at_proposal_and_send(long, action):
+    from hummingbot.connector.okx_order_status import remember_rejected_price
+    from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import quote_price
+
+    controller, connector, _ = maker(long, '0')
+    controller.update_reference = lambda: None
+    controller._fresh_price = lambda *args: D('100')
+    level = 'sell_0'
+    original = controller.get_executor_config(level, *controller.get_price_and_amount(level))
+    original.controller_id = controller.config.id
+    assert effect(original) == action
+    remember_rejected_price(connector, 'BTC-USDT', TradeType.SELL, quote_price(original))
+    assert controller.get_executor_config(level, *controller.get_price_and_amount(level)) is None
+    assert controller.prepare_reduction_quote(original) is None
+    assert {a.executor_config.side for a in controller.create_actions_proposal()} == {TradeType.BUY}
+    controller.market_data_provider.get_price_by_type.side_effect = lambda *args: D('101.02')
+    updated = controller.prepare_reduction_quote(original)
+    assert updated is not None and effect(updated) == action and quote_price(updated) == D('101.02')
+    assert updated.amount <= original.amount and updated.amount * quote_price(updated) <= original.amount * quote_price(original)
+
+
 @pytest.mark.parametrize('remaining', ['.001', '.002'])
 def test_small_close_rounds_price_before_spending_the_level_budget(remaining):
     controller, _, _ = maker(remaining, '0')

@@ -19,6 +19,11 @@ from sqlalchemy import Text, case, column, func, select, text, update, values
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 
+from hummingbot.connector.okx_order_status import (
+    OKXPriceLimitOrderRejection,
+    price_recently_rejected,
+    remember_rejected_price,
+)
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.engine_diagnostics import (
@@ -28,12 +33,15 @@ from hummingbot.core.engine_diagnostics import (
     trace_runtime,
 )
 from hummingbot.core.halt_diagnostics import is_risk_halt, record_halt
+from hummingbot.core.mm_readiness import MARKET_DATA_WAITS
 from hummingbot.core.operational_warnings import OperationalWarnings
 from hummingbot.core.order_submission_guard import (
     SUPPORTED_CONNECTORS,
     IntentAdmissionBusy,
+    MarketDataOrderWait,
     MarketReadinessBlocked,
     PositionCheckpointOrderWait,
+    QuoteRefreshRequired,
     SessionSubmissionBlocked,
     SubmissionBlocked,
 )
@@ -1262,7 +1270,7 @@ class BotOwnership:
             except Exception:
                 await self._require_recovery_async('An exchange-rejected order could not be resolved durably.')
                 return True
-            self._finish_exchange_rejection(order)
+            self._finish_exchange_rejection(connector, order, exception)
             if cancelled is not None:
                 raise cancelled
             return False
@@ -1310,7 +1318,9 @@ class BotOwnership:
                 and order.client_order_id in self.sent_intents and not order.exchange_order_id
                 and not order.executed_amount_base and not order.order_fills)
 
-    def _finish_exchange_rejection(self, order):
+    def _finish_exchange_rejection(self, connector, order, rejection):
+        if order.order_type == OrderType.LIMIT_MAKER and isinstance(rejection, OKXPriceLimitOrderRejection):
+            remember_rejected_price(connector, order.trading_pair, order.trade_type, order.price)
         self.exchange_rejections[order.client_order_id] = order
         self.sent_intents.discard(order.client_order_id)
         self._release_unsent_admission(order.client_order_id)
@@ -1324,7 +1334,7 @@ class BotOwnership:
                 from hummingbot.connector.markets_recorder import MarketsRecorder
                 recorder = MarketsRecorder._shared_instance
                 recorder.reject_unsent_order(connector, order.client_order_id, require_existing=True, rejection_reason=exception.reason_code)
-                self._finish_exchange_rejection(order)
+                self._finish_exchange_rejection(connector, order, exception)
             except Exception:
                 self.require_recovery("An exchange-rejected order could not be resolved durably.")
             return order.client_order_id in self.sent_intents
@@ -2007,19 +2017,26 @@ class BotOwnership:
         self.mm_order_readiness_reason = None
         ready = (self.mm_order_ready_check(connector, order) if self.mm_order_ready_check is not None
                  and connector is not None and order is not None else self.mm_ready_check())
+        unsent_maker = (submission and getattr(order, 'order_type', None) == OrderType.LIMIT_MAKER
+                        and getattr(order, 'is_pending_create', False) and not order.exchange_order_id
+                        and order.client_order_id not in self.sent_intents)
         if not ready:
             reason = getattr(self, 'mm_order_readiness_reason', None)
             if submission and reason == 'drawdown_checkpoint_pending':
                 raise PositionCheckpointOrderWait(reason)
-            if (submission and reason in ('position_checkpoint_pending', 'position_checkpoint_waiting')
-                    and getattr(connector, 'name', None) == 'okx' and order is not None
-                    and order.order_type == OrderType.LIMIT_MAKER and order.trade_type == TradeType.SELL
-                    and order.is_pending_create and not order.exchange_order_id
-                    and order.client_order_id not in self.sent_intents):
+            if (unsent_maker and reason in ('position_checkpoint_pending', 'position_checkpoint_waiting')
+                    and getattr(connector, 'name', None) == 'okx' and order.trade_type == TradeType.SELL):
                 raise PositionCheckpointOrderWait(reason)
             detail = (' reason=' + reason if isinstance(reason, str) and 0 < len(reason) <= 80
                       and reason.isascii() and all(c.islower() or c.isdigit() or c == '_' for c in reason) else '')
-            raise MarketReadinessBlocked("MM markets/data/exposure are not jointly ready." + detail)
+            message = "MM markets/data/exposure are not jointly ready." + detail
+            if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
+                raise MarketDataOrderWait(message)
+            raise MarketReadinessBlocked(message)
+        if unsent_maker and price_recently_rejected(connector, order.trading_pair, order.trade_type, order.price):
+            # A sibling may have received a rejection while this quote waited
+            # between preparation and the post-throttle native send gate.
+            raise QuoteRefreshRequired('exchange_price_limit')
 
     async def finish_account_mutation(self, token, response):
         payload = await asyncio.wait_for(response.json(), timeout=5)

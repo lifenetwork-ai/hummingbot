@@ -10,7 +10,7 @@ RESTRICTIONS = {
     'spot_outflow_blocked': 'policy', 'volatility_paused': 'guard',
     'reference_deviation': 'guard', 'reference_out_of_bounds': 'guard',
     'quote_out_of_bounds': 'guard', 'sideways_breakout': 'guard',
-    'guard_recovering': 'guard',
+    'guard_recovering': 'guard', 'exchange_price_limit': 'guard',
     'spread_policy_rejected': 'guard', 'quote_price_rejected': 'guard',
     'reduction_price_not_profitable': 'guard', 'reduction_price_rejected': 'guard',
     'bootstrap_not_started': 'bootstrap', 'bootstrap_expired': 'bootstrap',

@@ -57,6 +57,10 @@ class MarketReadinessBlocked(SubmissionBlocked):
     """Required market/data/exposure readiness currently prevents submission."""
 
 
+class MarketDataOrderWait(MarketReadinessBlocked):
+    """An unsent managed maker quote needs fresh controller admission."""
+
+
 class PositionCheckpointOrderWait(MarketReadinessBlocked):
     """An unsent Spot maker SELL is waiting for a fresh position checkpoint."""
 
@@ -91,6 +95,7 @@ def submission_block_log_context(error_type, error_message=None):
     return {
         "SessionSubmissionBlocked": (logging.INFO, "session_submission_closed"),
         "MarketReadinessBlocked": (logging.WARNING, "market_not_ready"),
+        "MarketDataOrderWait": (logging.WARNING, "market_not_ready"),
         "PositionCheckpointOrderWait": (logging.WARNING, "position_checkpoint_order_wait"),
         "IntentAdmissionBusy": (logging.WARNING, "intent_admission_busy"),
         "SpotOutflowBlocked": (logging.WARNING, "spot_outflow_limit"),

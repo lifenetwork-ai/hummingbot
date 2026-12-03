@@ -330,13 +330,15 @@ class PerpetualReductionMixin:
             return 'inventory_limit'
         return None
 
-    def _make_reduction_config(self, level_id, price, amount, *, reservation_id=None, opening_exposure=None, opening_caps=None):
+    def _make_reduction_config(self, level_id, price, amount, *, original=None, opening_exposure=None, opening_caps=None):
         side = self.get_trade_type_from_level_id(level_id)
         try:
             view = self._reduction_view()
-            decision = view.decide(side, reservation_id=reservation_id)
+            decision = view.decide(side, reservation_id=original.id if original is not None else None)
             if decision.reason:
                 self._reduction_wait(decision.reason, side)
+                return None
+            if original is not None and decision.effect != quote_effect(original):
                 return None
             if decision.effect == PositionAction.OPEN:
                 if opening_exposure is not None:
@@ -350,7 +352,7 @@ class PerpetualReductionMixin:
                     if amount <= 0:
                         self._quote_reason('inventory_limit', side)
                         return None
-                return self._get_open_executor_config(level_id, price, amount)
+                return self._maker_entry_config(level_id, price, amount, original=original)
             fee = self._closing_fee()
             basis = view.short if side == TradeType.BUY else view.long
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
@@ -393,6 +395,8 @@ class PerpetualReductionMixin:
             baseline = self._get_open_executor_config(level_id, price, quantity)
             if baseline is None or not basis.covers(baseline.entry_price, baseline.amount, fee):
                 self._reduction_wait('reduction_price_not_profitable', side)
+                return None
+            if self._price_limit_wait(connector, level_id, side, baseline.entry_price):
                 return None
             return OrderExecutorConfig(id=baseline.id, timestamp=baseline.timestamp, controller_id=self.config.id,
                                        connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
@@ -540,20 +544,17 @@ class PerpetualReductionMixin:
                 self._quote_reason(reason, original.side)
                 return None
             price, amount = self.get_price_and_amount(original.level_id)
-            self._fresh_price(self.config.connector_name, self.config.trading_pair)
-            kind = PriceType.BestBid if original.side == TradeType.BUY else PriceType.BestAsk
-            maker = Decimal(str(self.market_data_provider.get_price_by_type(self.config.connector_name, self.config.trading_pair, kind)))
-            if not maker.is_finite() or maker <= 0:
-                return None
-            price = min(price, maker) if original.side == TradeType.BUY else max(price, maker)
             if quote_effect(original) == PositionAction.CLOSE:
                 connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+                price = self._passive_entry_price(original.side, price)
                 price = self._reduction_maker_price(connector, original.side, price)
-            budget = min(original.amount * quote_price(original), price * amount)
-            with localcontext() as context:
-                context.rounding = ROUND_DOWN
-                amount = min(amount, original.amount, budget / price)
-            fresh = self._make_reduction_config(original.level_id, price, amount, reservation_id=original.id)
+                budget = min(original.amount * quote_price(original), price * amount)
+                with localcontext() as context:
+                    context.rounding = ROUND_DOWN
+                    amount = min(amount, original.amount, budget / price)
+            else:
+                budget = original.amount * quote_price(original)
+            fresh = self._make_reduction_config(original.level_id, price, amount, original=original)
             if (fresh is None or fresh.type != original.type or quote_effect(fresh) != quote_effect(original)
                     or fresh.amount > original.amount or fresh.amount * quote_price(fresh) > budget):
                 return None

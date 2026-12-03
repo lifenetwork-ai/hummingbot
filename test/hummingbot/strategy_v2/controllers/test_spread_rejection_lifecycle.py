@@ -106,7 +106,9 @@ def test_policy_evaluation_error_is_not_a_refresh_instruction():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('already_stopping', [False, True])
-async def test_refresh_keeps_prior_fills_and_pending_orders_and_does_not_override_stop(monkeypatch, already_stopping):
+@pytest.mark.parametrize('reason,kind', [
+    ('spread_policy_quote_rejected', 'QuoteRefreshRequired'), ('guard_recovering', 'MarketDataOrderWait')])
+async def test_refresh_keeps_prior_fills_and_pending_orders_and_does_not_override_stop(monkeypatch, already_stopping, reason, kind):
     state = await setup_lifecycle(monkeypatch, 'okx_perpetual', TradeType.BUY)
     executor, order = state.executor, state.order
     executor.config = executor.config.model_copy(update={'use_configured_entry_price': True})
@@ -122,7 +124,7 @@ async def test_refresh_keeps_prior_fills_and_pending_orders_and_does_not_overrid
     if already_stopping:
         executor.early_stop(keep_position=False)
     executor.process_order_failed_event(0, state.connector, MarketOrderFailureEvent(
-        1001, 'unsent-retry', OrderType.LIMIT_MAKER, 'spread_policy_quote_rejected', 'QuoteRefreshRequired'))
+        1001, 'unsent-retry', OrderType.LIMIT_MAKER, reason, kind))
     assert executor.status == RunnableStatus.SHUTTING_DOWN
     assert executor.close_type == (CloseType.EARLY_STOP if already_stopping else CloseType.POSITION_HOLD)
     assert not any(isinstance(action, CreateExecutorAction) and action.executor_config.side == TradeType.BUY

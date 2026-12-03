@@ -16,6 +16,7 @@ REASONS = {
     'inventory_skew_sell_below_minimum': 'The Spot SELL size after inventory skew is below the exchange minimum.',
     'order_size_rejected': 'The rounded order did not pass size or allocation checks.',
     'quote_price_rejected': 'The proposed price does not pass the configured price checks.',
+    'exchange_price_limit': 'OKX rejected this price. Quoting resumes on a new tick or when the retry interval expires.',
     'spread_policy_rejected': 'The proposed order does not pass the configured spread checks.',
     'spread_policy_unavailable': 'Required spread information is unavailable.',
     'volatility_paused': 'Volatility exceeded the configured limit. Wait for fresh data and automatic recovery; do not restart to bypass it.',

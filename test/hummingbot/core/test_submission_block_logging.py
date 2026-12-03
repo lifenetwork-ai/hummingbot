@@ -168,6 +168,27 @@ def test_mm_authority_distinguishes_waiting_from_missing_wiring(scope, permits, 
     assert type(error.value).__name__ == expected
 
 
+@pytest.mark.parametrize('reason,sent,expected', [
+    ('guard_recovering', False, guard.MarketDataOrderWait), ('guard_recovering', True, guard.MarketReadinessBlocked),
+    ('volatility_checkpoint_pending', False, guard.MarketReadinessBlocked), ('exposure_limit', False, guard.MarketReadinessBlocked)])
+def test_market_data_wait_is_scoped_to_unsent_makers_and_market_conditions(monkeypatch, reason, sent, expected):
+    owner = owner_with_row()
+    monkeypatch.setattr('hummingbot.core.mm_session.session_permits', lambda *args, **kwargs: True)
+    order = SimpleNamespace(client_order_id='id', order_type=OrderType.LIMIT_MAKER, trade_type=TradeType.BUY,
+                            is_pending_create=True, exchange_order_id=None)
+    if sent:
+        owner.sent_intents.add(order.client_order_id)
+
+    def unready():
+        owner.mm_order_readiness_reason = reason
+        return False
+
+    owner.mm_ready_check = unready
+    with pytest.raises(guard.MarketReadinessBlocked) as error:
+        owner._check_mm_authority({'config_type': 'mm-session', 'mm_session': {}, 'database_now': 1}, ('session', 0), order=order)
+    assert type(error.value) is expected
+
+
 @pytest.mark.parametrize('cls', [guard.SessionSubmissionBlocked, guard.MarketReadinessBlocked, guard.QuoteRefreshRequired,
                                  guard.SpotOutflowBlocked, guard.SubmissionBlocked, OwnershipLost])
 def test_failure_event_preserves_block_type_reason_and_failed_state(cls):

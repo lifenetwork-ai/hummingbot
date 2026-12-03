@@ -16,6 +16,7 @@ from hummingbot.core.recovery_terminal import verify_terminal_orders
 from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES, verify_segment
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.checkpoint_recovery import CHECKPOINT_READ_SECONDS
+from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 from hummingbot.model.recovery_store import RecoveryStore
 
 CHECKPOINT_FINALIZATION_SECONDS = CHECKPOINT_READ_SECONDS + 15
@@ -186,13 +187,17 @@ class RecoveryCoordinator:
             try:
                 snapshot = await self.call(self.store.operation_snapshot, row['payload'])
             except SQLAlchemyError as error:
-                if not retryable_statement_timeout(error):
+                io_timeout = isinstance(error, DBAPIError) and isinstance(error.orig, DatabaseIOTimeout)
+                if not io_timeout and not retryable_statement_timeout(error):
                     raise
-                # The read transaction has rolled back before exchange proof.
                 await owner._read_owner_async(identity_only=True)
+                if io_timeout:
+                    # The driver discarded the first connection. Give the new
+                    # read and its subsequent proof one full operation budget.
+                    deadline.reschedule(asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS)
                 host.log.warning('PostgreSQL timed out reading the recovery snapshot; retrying once',
                                  extra={'event': 'recovery_snapshot_retry', 'operation_id': row['id'],
-                                        'reason_code': 'statement_timeout'})
+                                        'reason_code': 'postgres_io_timeout' if io_timeout else 'statement_timeout'})
                 snapshot = await self.call(self.store.operation_snapshot, row['payload'])
         single = snapshot.get('uncertain_order')
         uncertain = snapshot.get('uncertain_orders') or ([single] if single else [])
