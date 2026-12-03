@@ -6,7 +6,7 @@ from test.integration.postgres.test_recovery_store import ADMIN, recovering as _
 from test.integration.postgres.test_recovery_terminal_metadata import seed_terminal_work
 
 import pytest
-from sqlalchemy import null, select, update
+from sqlalchemy import null, select, text, update
 
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core.admin_identity import AccessDenied, Principal
@@ -16,7 +16,7 @@ from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.market_state import MarketState
-from hummingbot.model.mm_event import record_transition
+from hummingbot.model.mm_event import MMEvent, record_transition
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.runtime_journal import RuntimeCheckpoint, RuntimeJournal, SubmissionAttempt, digest
@@ -144,6 +144,66 @@ def test_mm_start_preserves_review_or_initializes_supported_buy_recovery(recover
         assert store.state.read()['recovery_state']['automatic_recovery'] == recovery['automatic_recovery']
     with store.engine.connect() as db:
         assert db.scalar(select(Order.creation_pending).where(Order.id == identity))
+
+
+@pytest.mark.parametrize('history', ['closed_scope', 'legacy_events', 'legacy_missing_stop', 'unlinked', 'outside_window',
+                                     'legacy_session_without_events', 'expired'])
+def test_cold_buy_review_follows_only_the_original_closed_session(recovering, monkeypatch, history):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    identity = seed_uncertain(store)
+    payload = {'uncertain_order_id': identity}
+    with store.engine.begin() as db:
+        original = db.scalar(select(BotState.mm_session))
+        send_time = db.scalar(select(Order.creation_timestamp).where(Order.id == identity)) / 1000
+        running = {**original, 'status': 'running', 'started_at': send_time - 1,
+                   'step_expires_at': send_time + (2 if history == 'outside_window' else 60)}
+        closed = {**running, 'status': 'stopped', 'generation': 1}
+        if history == 'expired':
+            closed.update(status='expired', expires_at=running['step_expires_at'])
+        if history == 'legacy_session_without_events':
+            closed = original  # The legacy row itself is the only evidence of the terminal generation.
+        else:
+            record_transition(db, store.bot_id, None, original, 0)
+            record_transition(db, store.bot_id, {**running, 'status': 'preparing'}, running, 0)
+            record_transition(db, store.bot_id, running, closed, 0)
+        recovery = db.scalar(select(BotState.recovery_state))
+        recovery['automatic_recovery']['cold_recovery_supported'] = True
+        db.execute(update(BotState).values(recovery_state=recovery, mm_session=closed))
+
+    catalogue = MMProfilesConfig.model_validate(original['catalogue'])
+    request = MMSessionRequest(market_mode='spot', profile_id='sideways', duration_seconds=600)
+    for version in (0, 2):
+        started = store.state.request_mm_session(action='start', expected_version=version, catalogue=catalogue, request=request)
+        scope = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, session_id=started['session_id'])
+        store.state.update_mm_session(**scope, version=version + 1, generation=0, change=lambda s, now: s.ready(
+            now=now, anchors={'life_spot': {'life': '0.1', 'sources': {}}}))
+        with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+            store.operation_snapshot(payload)
+        stopped = store.state.request_mm_session(action='stop', expected_version=version + 1, current_session_id=scope['session_id'])
+        store.state.update_mm_session(**scope, version=version + 2, generation=stopped['generation'],
+                                      change=lambda s, _: setattr(s, 'status', 'stopped'))
+    with store.engine.begin() as db:
+        if history in ('legacy_events', 'legacy_missing_stop'):
+            db.execute(text("UPDATE mm_events SET payload = payload - 'previous_closed_session' WHERE event_type='session_created'"))
+        if history == 'legacy_missing_stop':
+            db.execute(MMEvent.__table__.delete().where(MMEvent.session_id == original['id'], MMEvent.event_type == 'session_stopped'))
+        if history == 'unlinked':
+            db.execute(update(MMEvent).where(MMEvent.session_id == scope['session_id'], MMEvent.event_type == 'session_created')
+                       .values(payload=MMEvent.payload.concat({'previous_session_id': 'another-session'})))
+    if history in ('legacy_missing_stop', 'unlinked', 'outside_window'):
+        with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+            store.operation_snapshot(payload)
+    else:
+        assert store.operation_snapshot(payload)['uncertain_order']['id'] == identity
+    if history == 'closed_scope':
+        from hummingbot.model import recovery_uncertain
+
+        monkeypatch.setattr(recovery_uncertain, 'ORDER_HISTORY_AGE_MS', 0)
+        monkeypatch.setattr(recovery_uncertain, '_buy_session_successor', lambda *args: pytest.fail('Expired history was scanned'))
+        with pytest.raises(RecoveryBlocked, match='recovery_history_window_exceeded'):
+            store.operation_snapshot(payload)
 
 
 @pytest.mark.parametrize('fault', [None, 'missing_stop', 'different_predecessor', 'replacement_activated', 'ambiguous_receipt'])

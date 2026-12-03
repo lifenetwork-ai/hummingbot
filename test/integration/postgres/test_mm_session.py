@@ -86,6 +86,71 @@ def test_continued_random_steps_preserve_anchors_and_record_each_boundary(sessio
         owner.release()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["switch", "rollover", "rollover_pending_account"])
+async def test_session_observer_retries_the_same_transition_after_contention(sessions, operation):
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+
+    store, catalogue = sessions
+    request = MMSessionRequest(market_mode="spot", selection="random", duration_seconds=3600,
+                               profile_ids=["follow_market", "sideways"], step_duration_seconds=60)
+    original = store.request_mm_session(action="start", expected_version=0, catalogue=catalogue, request=request,
+                                        rng=SimpleNamespace(choice=lambda _: "sideways"))
+    owner = BotOwnership(store.engine, store.bot_id)
+    assert owner.try_acquire()
+    try:
+        scope = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=1,
+                     session_id=original["session_id"], generation=0)
+        session = store.update_mm_session(**scope, change=lambda s, now: s.ready(
+            now=now, anchors={"life_spot": {"life": "0.1", "sources": {}}}))
+        host = ServiceHost(RuntimeSettings.from_environment({"DATABASE_URL": "postgresql://unused/test"}), asyncio.Event(), MagicMock())
+        host.owner, host.store, host.engine = owner, store, store.engine
+        if operation == "switch":
+            target = store.request_mm_session(action="switch", current_session_id=session.id, expected_version=1,
+                                              catalogue=catalogue, request=request, prepare_switch=True)
+            ready = asyncio.get_running_loop().create_future()
+            ready.set_result(None)
+            preparation = SimpleNamespace(identity=(target["session_id"], 0), task=ready, ready=True, guards_ready=True,
+                                          promoted=False, automatic=False)
+            host.profile_switch = preparation
+            row = await owner.observe_state()
+            with store.engine.begin() as locker:
+                locker.execute(text("SELECT bot_id FROM bot_state FOR UPDATE"))
+                assert await host.observe_profile_switch(row) is row
+            assert host.profile_switch is preparation and not preparation.promoted
+            assert store.read()["mm_session"]["id"] == session.id
+            promoted = await host.observe_profile_switch(await owner.observe_state())
+            assert promoted["mm_session"]["id"] == target["session_id"] and preparation.promoted
+            assert len(session_events(store, session.id, event_type="session_switched")["items"]) == 1
+            return
+
+        async def advance():
+            return await host._update_mm_session(**scope, rollover_pending=lambda: False, change=lambda s, _: s.advance(
+                now=session.step_expires_at + .01, rng=None, repeat=True))
+
+        if operation == "rollover":
+            with store.engine.begin() as locker:
+                locker.execute(text("SELECT bot_id FROM bot_state FOR UPDATE"))
+                with pytest.raises(ControlConflict):
+                    await advance()
+        else:
+            # An account POST was recorded after the observer's read but before the scheduled draw got the row lock.
+            with store.engine.begin() as db:
+                db.execute(text("""UPDATE bot_state SET recovery_state = recovery_state ||
+                                   '{"pending_mutations":[{"token":"pending","path":"/api/v5/account/set-position-mode"}]}'::jsonb"""))
+            with pytest.raises(ControlConflict):
+                await advance()
+            with store.engine.begin() as db:
+                db.execute(text("UPDATE bot_state SET recovery_state = recovery_state - 'pending_mutations'"))
+        assert store.read()["mm_session"]["step_index"] == 0
+        assert not session_events(store, session.id, event_type="step_changed")["items"]
+        assert (await advance()).step_index == 1
+        assert len(session_events(store, session.id, event_type="step_changed")["items"]) == 1
+    finally:
+        owner.release()
+
+
 @pytest.mark.parametrize("fault", ["cancel", "unlock_while_waiting", "disconnect_before_update", "pause_before_commit"])
 def test_random_rollover_drains_worker_and_checks_advisory_lock_after_wait(sessions, fault):
     from hummingbot.cli.service import ServiceHost

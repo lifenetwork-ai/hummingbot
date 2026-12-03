@@ -611,6 +611,9 @@ class BotStateStore:
             if activating and ((row["recovery_state"] or {}).get("halt") or (halt_pending is not None and halt_pending())):
                 raise ControlConflict("Recovery HALT blocks session activation or a new draw")
             rolling = activating and session.step_index != row['mm_session'].get('step_index', 0)
+            if rolling and (row['recovery_state'] or {}).get('pending_mutations'):
+                raise ControlConflict('Wait for the pending account change before advancing the Random step.',
+                                      code='recovery_required')
             if rolling and session.has_volatility_pause(row['recovery_state'] or {}):
                 raise ControlConflict('Wait for volatility recovery before advancing the Random step.', code='volatility_pause_active')
             values = {"mm_session": session.model_dump(mode="json")}

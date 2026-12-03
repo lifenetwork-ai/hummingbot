@@ -42,6 +42,23 @@ async def _acquire_observer_write(stack, scope):
     return True
 
 
+async def _drain_mm_session_write(write):
+    """Return None on a rolled-back lock conflict, keeping cancellation tied to the actual DB worker."""
+    from sqlalchemy.exc import OperationalError
+
+    from hummingbot.connector.markets_recorder import MarketsRecorder
+
+    def try_write():
+        try:
+            return write()
+        except OperationalError as error:
+            if error.connection_invalidated or getattr(error.orig, 'pgcode', None) != '55P03':
+                raise
+            return None
+
+    return await MarketsRecorder._drain_order_write(try_write)
+
+
 class ShutdownDeadline:
     """Independent process deadline, including synchronous DB/cleanup work."""
 
@@ -540,21 +557,21 @@ class ServiceHost:
         async with AsyncExitStack() as writes:
             if recorder is not None and recorder.sql_manager.engine is self.engine:
                 scope = recorder.order_writes.write('session_update')
-                if fields.get('rollover_pending') is None:
-                    await writes.enter_async_context(scope)
-                elif not await _acquire_observer_write(writes, scope):
-                    raise ControlConflict('The recorder is busy. Retry rollover on the next observation.')
+                if not await _acquire_observer_write(writes, scope):
+                    raise ControlConflict('The recorder is busy. Retry the session update on the next observation.')
             self.owner.require_owner_connection()
             write = partial(self.store.update_mm_session, **fields, advisory_lock=self.owner._advisory_lock_exists(),
                             halt_pending=lambda: self.owner.has_pending_halt,
                             risk_change=bootstrap.prepare_start_admission() if bootstrap is not None else None)
             try:
-                session, cancelled = await MarketsRecorder._drain_order_write(write)
+                session, cancelled = await _drain_mm_session_write(write)
             except ControlConflict:
                 await self.owner.observe_state(identity_only=True)
                 raise
             if cancelled is not None:
                 raise cancelled
+            if session is None:
+                raise ControlConflict('The session row is busy. Retry on the next observation.')
             return session
 
     def configure_logging(self):
@@ -912,7 +929,6 @@ class ServiceHost:
             wake_observer=None if automatic else self._observer_wakeup.set)
 
     async def observe_profile_switch(self, row):
-        from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS, MMSession
 
         recovery = row['recovery_state'] or {}
@@ -976,7 +992,7 @@ class ServiceHost:
                 # Keep the prepared target until the market pause is durable
                 # and the switch transaction can compare its effective policy.
                 return row
-            promoted, cancelled = await MarketsRecorder._drain_order_write(partial(
+            promoted, cancelled = await _drain_mm_session_write(partial(
                 self.store.finish_profile_switch, owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
                 target_id=target_id, error=error, advisory_lock=self.owner._advisory_lock_exists(),
                 halt_pending=lambda: self.owner.has_pending_risk))
@@ -984,6 +1000,8 @@ class ServiceHost:
             preparation.promoted = True
         if cancelled is not None:
             raise cancelled
+        if promoted is None:
+            return row  # The transaction rolled back. Keep the receipt and its prepared market data.
         if not promoted and preparation is not None:
             self._retire_profile_switch()
         return await self.owner.observe_state()
@@ -1152,16 +1170,17 @@ class ServiceHost:
             self.mm_session = self._validated_mm_session(row["mm_session"])
             rng = SystemRandom()
             self.prepare_next_random_profile(row, self.mm_session, rng)
+            recovery = row['recovery_state'] or {}
             session_expired = (self.mm_session.expires_at is not None
                                and float(row['database_now']) >= self.mm_session.expires_at)
             if (row["desired_state"] == "running"
                     and self.mm_session.status in ("preparing", "running")
                     and self.mm_session.step_expires_at is not None
                     and float(row["database_now"]) >= self.mm_session.step_expires_at
-                    and (not (row["recovery_state"] or {}).get("halt") or session_expired)
-                    and (session_expired or not (self.mm_session.has_volatility_pause(row['recovery_state'] or {})
+                    and (not recovery.get('halt') or session_expired)
+                    and (session_expired or not (recovery.get('pending_mutations')
+                                                 or self.mm_session.has_volatility_pause(recovery)
                                                  or self.mm_startup_pending()))):
-                recovery = row['recovery_state'] or {}
                 can_prepare_handoff = (self.running and not self.stop.is_set()
                                        and row['control_version'] == self.applied_version
                                        and (self.mm_session.id, self.mm_session.generation) == self.applied_mm_identity
@@ -1285,11 +1304,6 @@ class ServiceHost:
                     self.start_task = asyncio.create_task(self.start_strategy(row))
                 else:
                     self.phase = "stopped"
-                    if self.mm_session is not None and self.mm_session.status == "stopping":
-                        self.mm_session = await self._update_mm_session(
-                            owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=version,
-                            session_id=self.mm_session.id, generation=self.mm_session.generation,
-                            change=lambda session, now: setattr(session, "status", "stopped"))
             except Exception as error:
                 if keep_market_data and not await self.stop_core():
                     raise RuntimeError('Prepared market cleanup did not complete.') from error
@@ -1303,6 +1317,16 @@ class ServiceHost:
                 self.availability.fail("configuration", "configuration_unavailable", error, operator=True)
                 self.phase, self.error = "halted", type(error).__name__
                 self.log.error("Configuration bootstrap failed type=%s version=%s", self.error, version)
+        if (self.phase == "stopped" and row["desired_state"] == "stopped"
+                and self.mm_session is not None and self.mm_session.status == "stopping"):
+            # Cleanup already completed. Retry just its durable transition before acknowledging Stop.
+            try:
+                self.mm_session = await self._update_mm_session(
+                    owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=version,
+                    session_id=self.mm_session.id, generation=self.mm_session.generation,
+                    change=lambda session, now: setattr(session, "status", "stopped"))
+            except ControlConflict:
+                return
         if self.start_task is not None and self.start_task.done():
             success = not self.start_task.cancelled() and self.start_task.exception() is None and self.start_task.result()
             self.start_task = None

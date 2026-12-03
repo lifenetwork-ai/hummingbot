@@ -34,7 +34,8 @@ async def test_halt_blocks_random_rollover_when_unlimited_session_has_no_overall
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode,pending,should_advance', [
-    ('until_stopped', True, False), ('until_stopped', False, True), ('timed', True, True)])
+    ('until_stopped', 'startup', False), ('until_stopped', 'account', False), ('until_stopped', None, True),
+    ('timed', 'startup', True), ('timed', 'account', True)])
 async def test_random_rollover_waits_for_startup_reconciliation_but_overall_expiry_does_not(monkeypatch, mode, pending, should_advance):
     import asyncio
 
@@ -51,9 +52,10 @@ async def test_random_rollover_waits_for_startup_reconciliation_but_overall_expi
     service.owner.observe_state = AsyncMock(side_effect=service.owner.check_owner)
     service.owner.observe_halt = AsyncMock(return_value=False)
     service.applied_version, service.applied_mm_identity = 1, (session.id, session.generation)
-    service.start_task = asyncio.create_task(asyncio.Event().wait() if pending else asyncio.sleep(0))
-    if not pending:
-        await service.start_task
+    if pending == 'account':
+        row['recovery_state']['pending_mutations'] = [{'token': 'unacknowledged', 'path': '/api/v5/account/set-position-mode'}]
+    startup = asyncio.create_task(asyncio.Event().wait()) if pending == 'startup' else None
+    service.start_task = startup
     service.store.update_mm_session.side_effect = ControlConflict('End test after observing the scheduled advance')
     service.publish_status = AsyncMock()
     service.poll_reconciliation = AsyncMock()
@@ -67,8 +69,9 @@ async def test_random_rollover_waits_for_startup_reconciliation_but_overall_expi
         service.owner.require_recovery.assert_not_called()
         assert not session.permits(session_id=session.id, generation=0, now=1601)
     finally:
-        service.start_task.cancel()
-        await asyncio.gather(service.start_task, return_exceptions=True)
+        if startup is not None:
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
 
 
 def test_random_rollover_also_waits_for_controller_account_and_reference_initialization():

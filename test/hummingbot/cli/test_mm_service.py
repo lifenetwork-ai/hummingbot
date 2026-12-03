@@ -219,32 +219,42 @@ async def test_busy_recorder_defers_promotion_but_can_reject_expired_switch(expi
 
 
 @pytest.mark.asyncio
-async def test_random_rollover_retries_a_busy_recorder_before_dispatch(monkeypatch):
+@pytest.mark.parametrize('admission', [False, True], ids=['rollover', 'opening'])
+async def test_session_observer_retries_a_busy_recorder_before_dispatch(monkeypatch, admission):
     from hummingbot.connector.markets_recorder import MarketsRecorder
     from hummingbot.core.control_errors import ControlConflict
     from hummingbot.core.submission_admission import SubmissionAdmission
 
-    host, _, _ = await setup_host()
+    host, controllers, _ = await setup_host()
     gate = SubmissionAdmission()
     recorder = SimpleNamespace(sql_manager=SimpleNamespace(engine=host.engine), order_writes=gate)
     monkeypatch.setattr(MarketsRecorder, '_shared_instance', recorder)
     monkeypatch.setattr('hummingbot.cli.service.OBSERVER_INTERVAL_SECONDS', .05)
 
-    async def rollover():
+    async def observe():
+        if admission:
+            return await host.admit_mm_session()
         return await host._update_mm_session(rollover_pending=lambda: False)
 
     async with gate:
         with pytest.raises(ControlConflict):
-            await asyncio.wait_for(rollover(), 2)
+            await asyncio.wait_for(observe(), 2)
         host.store.update_mm_session.assert_not_called()
+        assert not any(controller._session_admitted for controller in controllers.values())
         assert gate.locked()
 
     def commit(**fields):
         assert gate.locked()
+        if admission:
+            fields['change'](host.mm_session, 1000)
         return host.mm_session
 
     host.store.update_mm_session.side_effect = commit
-    assert await asyncio.wait_for(rollover(), 2) is host.mm_session
+    result = await asyncio.wait_for(observe(), 2)
+    if admission:
+        assert result is True and all(controller._session_admitted for controller in controllers.values())
+    else:
+        assert result is host.mm_session
     host.store.update_mm_session.assert_called_once()
     assert not gate.locked()
 
@@ -944,6 +954,22 @@ async def test_failed_db_admission_keeps_all_quotes_blocked():
     assert all(not controller._session_admitted for controller in controllers.values())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pgcode,invalidated', [('55P03', True), ('57014', False)])
+async def test_admission_propagates_db_errors_with_unverified_retry_outcome(pgcode, invalidated):
+    from sqlalchemy.exc import OperationalError
+
+    host, controllers, _ = await setup_host()
+    cause = Exception('database operation failed')
+    cause.pgcode = pgcode
+    error = OperationalError(None, None, cause, connection_invalidated=invalidated)
+    host.store.update_mm_session.side_effect = error
+    with pytest.raises(OperationalError) as raised:
+        await host.admit_mm_session()
+    assert raised.value is error
+    assert all(not controller._session_admitted for controller in controllers.values())
+
+
 def running_row(host, controllers, now):
     host.mm_session.ready(now=1000, anchors={key: controller.reference_state() for key, controller in controllers.items()})
     host.applied_mm_identity = (host.mm_session.id, host.mm_session.generation)
@@ -960,6 +986,30 @@ def running_row(host, controllers, now):
     host.hb.trading_core.trade_fill_db = SimpleNamespace(persistence_healthy=True)
     host.hb.trading_core._strategy_running = True
     return row
+
+
+@pytest.mark.asyncio
+async def test_stop_retries_only_its_terminal_write_before_acknowledging():
+    from hummingbot.core.control_errors import ControlConflict
+
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    row.update(desired_state='stopped', control_version=2)
+    row['mm_session'].update(status='stopping', generation=1)
+    host.stop_core = AsyncMock(return_value=True)
+    host.publish_status = AsyncMock()
+    stopped = MMSession.model_validate({**row['mm_session'], 'status': 'stopped'})
+    host._update_mm_session = AsyncMock(side_effect=[ControlConflict('recorder busy'), stopped])
+
+    await host.observe_once()
+    host.stop_core.assert_awaited_once()
+    host.publish_status.assert_not_awaited()
+    assert host.mm_session.status == 'stopping'
+    await host.observe_once()
+    host.stop_core.assert_awaited_once()
+    host.validate_selection.assert_awaited_once()
+    assert host.mm_session is stopped and host._update_mm_session.await_count == 2
+    host.publish_status.assert_awaited_once_with(2)
 
 
 @pytest.mark.asyncio

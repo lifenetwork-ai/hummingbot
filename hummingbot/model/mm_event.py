@@ -71,10 +71,15 @@ def record_transition(connection, bot_id, previous, current, version, *, source=
         if previous and previous["status"] in ("preparing", "running", "stopping"):
             append_event(connection, bot_id=bot_id, session=previous, previous=previous, event_type="session_switched",
                          version=version, source=source, principal=principal, payload=dict(next_session_id=current["id"]))
+        payload = dict(configuration={key: current[key] for key in ("catalogue", "request", "config_hash")},
+                       previous_session_id=previous["id"] if previous else None)
+        if previous and previous["status"] in ("stopped", "expired"):
+            # Keep the send-window evidence from the locked row, including sessions predating transition history.
+            scope = {key: previous.get(key) for key in ("id", "generation", "status", "step_index", "started_at", "expires_at")}
+            scope["request"] = {key: previous["request"].get(key) for key in ("selection", "step_duration_seconds")}
+            payload["previous_closed_session"] = scope
         append_event(connection, bot_id=bot_id, session=current, event_type="session_created", version=version,
-                     source=source, principal=principal, identity="configuration",
-                     payload=dict(configuration={key: current[key] for key in ("catalogue", "request", "config_hash")},
-                                  previous_session_id=previous["id"] if previous else None))
+                     source=source, principal=principal, identity="configuration", payload=payload)
         return
     kind = None
     if current["status"] in ("stopping", "stopped", "expired") and current["status"] != previous["status"]:

@@ -1,5 +1,5 @@
 """Local proof and atomic retirement of reviewed, expired OKX Spot orders."""
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from hummingbot.connector.okx_order_status import OKXPriceLimitOrderRejection, order_rejection_reason
 from hummingbot.core.automatic_recovery import eligible
@@ -27,12 +27,17 @@ def _require(condition):
         raise RecoveryBlocked('recovery_uncertain_order_scope')
 
 
-def _matches_stopped_session(db, state, original, created, deadline, *, scope=None):
+def _matches_session_window(db, bot_id, scope, original, created, deadline):
     session_id, generation = original
-    scope = (state['mm_session'] or {}) if scope is None else scope
     current = scope.get('generation')
-    if (scope.get('status') != 'stopped' or scope.get('id') != session_id or not session_id
-            or type(generation) is not int or type(current) is not int or not 0 <= generation <= current):
+    if (scope.get('id') != session_id or not session_id or type(generation) is not int
+            or type(current) is not int or not 0 <= generation <= current):
+        return False
+    if scope.get('status') == 'expired':
+        expires = scope.get('expires_at')
+        if type(expires) not in (int, float) or deadline > decimal(expires) * 1000:
+            return False
+    elif scope.get('status') != 'stopped':
         return False
     if generation == current:
         return True
@@ -44,7 +49,7 @@ def _matches_stopped_session(db, state, original, created, deadline, *, scope=No
     # Stop advances the generation without changing the step. A restart can
     # also skip elapsed steps, so look up the original activated generation.
     events = select(MMEvent.id, MMEvent.new_profile, MMEvent.payload).where(
-        MMEvent.bot_id == state['bot_id'], MMEvent.session_id == session_id, MMEvent.generation == generation)
+        MMEvent.bot_id == bot_id, MMEvent.session_id == session_id, MMEvent.generation == generation)
     activation = db.execute(events.where(MMEvent.event_type == 'step_started').order_by(MMEvent.id.desc()).limit(1)).first()
     if activation is None or activation.payload.get('status') != 'running' or activation.payload.get('started_at') != started:
         return False
@@ -78,22 +83,45 @@ def _matches_stopped_session(db, state, original, created, deadline, *, scope=No
             and deadline <= min(decimal(ended_at) * 1000, start_ms + (send_step + 1) * step_ms))
 
 
-def _previous_stopped_session(db, state, original, deadline):
-    session_id, generation = original
-    current_id = state['mm_session']['id']
-    _require(session_id != current_id and type(generation) is int)
+def _buy_session_successor(db, bot_id, current_id, original_id, created):
+    # Follow only this bot's recorded parent links after the send. Decreasing event IDs also bound broken cycles.
+    creations = select(MMEvent.id, MMEvent.payload['previous_session_id'].as_string().label('previous_id')).where(
+        MMEvent.bot_id == bot_id, MMEvent.event_type == 'session_created', MMEvent.created_at >= func.to_timestamp(created / 1000))
+    lineage = creations.where(MMEvent.session_id == current_id).cte('session_lineage', recursive=True)
+    lineage = lineage.union_all(creations.join(lineage, MMEvent.session_id == lineage.c.previous_id).where(
+        MMEvent.id < lineage.c.id, lineage.c.previous_id != original_id))
+    return db.execute(select(MMEvent.id, MMEvent.payload['previous_closed_session'].label('scope')).join(
+        lineage, lineage.c.id == MMEvent.id).where(lineage.c.previous_id == original_id)).one_or_none()
 
-    def event(session, kind):
+
+def _previous_stopped_session(db, state, original, created_ms, deadline, *, failed_start):
+    session_id, generation = original
+    current = state['mm_session']
+    _require(state['desired_state'] == 'stopped' and isinstance(session_id, str) and session_id
+             and session_id != current['id'] and type(generation) is int)
+
+    def event(session, *kinds):
         return db.execute(select(MMEvent.id, MMEvent.generation, MMEvent.payload, MMEvent.created_at).where(
-            MMEvent.bot_id == state['bot_id'], MMEvent.session_id == session, MMEvent.event_type == kind
+            MMEvent.bot_id == state['bot_id'], MMEvent.session_id == session, MMEvent.event_type.in_(kinds)
         ).order_by(MMEvent.id.desc()).limit(1)).one_or_none()
 
-    replacement = event(current_id, 'session_created')
-    _require(replacement is not None and replacement.payload.get('previous_session_id') == session_id
-             and event(current_id, 'step_started') is None)
-    created, stopped = event(session_id, 'session_created'), event(session_id, 'session_stopped')
+    if failed_start:
+        replacement = event(current['id'], 'session_created')
+        _require(replacement is not None and replacement.payload.get('previous_session_id') == session_id
+                 and event(current['id'], 'step_started') is None)
+        stopped = event(session_id, 'session_stopped')
+        latest_send = deadline
+    else:
+        replacement = _buy_session_successor(db, state['bot_id'], current['id'], session_id, created_ms)
+        _require(replacement is not None)
+        if replacement.scope is not None:
+            return replacement.scope
+        # Older Starts only recorded the parent ID. Prove its closure from the original events.
+        stopped = event(session_id, 'session_stopped', 'session_expired')
+        latest_send = created_ms
+    created = event(session_id, 'session_created')
     _require(created is not None and stopped is not None and created.id < stopped.id < replacement.id
-             and 0 <= generation < stopped.generation and deadline <= int(stopped.created_at.timestamp() * 1000))
+             and 0 <= generation < stopped.generation and latest_send <= int(stopped.created_at.timestamp() * 1000))
     return {**stopped.payload, 'id': session_id, 'generation': stopped.generation,
             'request': created.payload['configuration']['request']}
 
@@ -152,15 +180,19 @@ def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, r
     _require(type(deadline) is int and anchor['verified_at_ms'] < created <= deadline
              and created <= order['last_update_timestamp'] <= now
              and deadline - created <= 60_000)
-    session = None
-    if failed_start:
-        _require(side == 'SELL' and price_rejected)
-        session = _previous_stopped_session(db, state, context['session'], deadline)
-    _require(_matches_stopped_session(db, state, context['session'], created, deadline, scope=session))
-    if now - deadline < SETTLEMENT_GRACE_MS:
-        raise RecoveryBlocked('recovery_uncertain_order_wait')
+    session = state['mm_session'] or {}
+    _require(session.get('status') == 'stopped')
     if now - created >= ORDER_HISTORY_AGE_MS:
         raise RecoveryBlocked('recovery_history_window_exceeded')
+    if failed_start or context['session'][0] != session.get('id'):
+        if failed_start:
+            _require(side == 'SELL' and price_rejected)
+        else:
+            _require(side == 'BUY' and not state['recovery_state'].get('halt'))
+        session = _previous_stopped_session(db, state, context['session'], created, deadline, failed_start=failed_start)
+    _require(_matches_session_window(db, state['bot_id'], session, context['session'], created, deadline))
+    if now - deadline < SETTLEMENT_GRACE_MS:
+        raise RecoveryBlocked('recovery_uncertain_order_wait')
     amount, price = decimal(order['amount']), decimal(order['price'])
     pair = order['symbol']
     _require(amount > 0 and price > 0 and pair == f"{order['base_asset']}-{order['quote_asset']}")
