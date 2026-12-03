@@ -437,7 +437,7 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
             self._perpetual_trading.remove_trading_pair(trading_pair)
             return False
 
-    async def remove_trading_pair(self, trading_pair: str) -> bool:
+    async def remove_trading_pair(self, trading_pair: str, *, require_unsubscribe: bool = False) -> bool:
         """
         Dynamically removes a trading pair from the perpetual connector.
         Overrides ExchangePyBase to also clean up funding info.
@@ -447,10 +447,11 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
         """
         try:
             # Step 1: Call parent to handle order book removal
-            success = await super().remove_trading_pair(trading_pair)
+            success = await super().remove_trading_pair(trading_pair, require_unsubscribe=require_unsubscribe)
             if not success:
                 self.logger().warning(f"Failed to remove {trading_pair} from order book tracker")
-                # Continue with cleanup anyway
+                if require_unsubscribe:
+                    return False
 
             # Step 2: Clean up perpetual-specific data (funding info, trading pairs list)
             self._perpetual_trading.remove_trading_pair(trading_pair)

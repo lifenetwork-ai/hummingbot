@@ -76,7 +76,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
             unsubscribe.assert_not_awaited()
             self.assertEqual(subscribe.await_count, 2)
             await self.provider.release_reference_books_for(new_strategy)
-            unsubscribe.assert_awaited_once_with(name, "BTC-USDT")
+            unsubscribe.assert_awaited_once_with(name, "BTC-USDT", require_unsubscribe=True)
             await self.provider.release_reference_books_for(other)
 
     async def test_public_okx_reference_start_uses_snapshot_and_subscription_events(self):
@@ -137,7 +137,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
             self.assertEqual(results, [{btc: True, eth: True}, {btc: True}])
             self.assertEqual(initialize.await_count, 2)
             await provider.release_reference_books_for(first)
-            remove.assert_awaited_once_with(name, eth)
+            remove.assert_awaited_once_with(name, eth, require_unsubscribe=True)
             await provider.release_reference_books_for(second)
             self.assertEqual(remove.await_count, 2)
 

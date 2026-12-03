@@ -1,9 +1,8 @@
 """Partial native closes and targeted PostgreSQL failures on isolated test data."""
 import json
 from decimal import Decimal
-
-from scripts.mm_managed_environment import financial_digest
-from scripts.mm_managed_lifecycle import (
+from test.e2e.offline.scenarios.mm_managed_environment import financial_digest
+from test.e2e.offline.scenarios.mm_managed_lifecycle import (
     audit,
     disconnect,
     initialize,
@@ -13,6 +12,7 @@ from scripts.mm_managed_lifecycle import (
     spot_digest,
     verify_cleanup,
 )
+
 from scripts.test_e2e_offline import docker, http, poll
 
 

@@ -76,7 +76,7 @@ def rollover(harness):
 
 
 def disconnect(harness):
-    from scripts.mm_managed_lifecycle import initialize, operation, slot
+    from test.e2e.offline.scenarios.mm_managed_lifecycle import initialize, operation, slot
 
     path, original = configure(harness)
     bot, port = initialize(harness, cpus=2, memory_mib=1024)

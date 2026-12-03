@@ -457,8 +457,9 @@ assert not list(Path('/home/hummingbot').rglob('*.sqlite'))
         separate Start. No intent/fill/tracker is deleted or marked terminal here.
         Startup must prove, persist and cancel the old orders before admitting new ones.
         """
+        from test.e2e.offline.scenarios.mm_legacy_recovery_fixture import review
+
         from hummingbot.connector.okx_environment import OKXEnvironment
-        from scripts.mm_legacy_recovery_fixture import review
         row = self.state()
         assert row['config_type'] == 'v1-strategy' and row['config_file_path'] == 'pmm.yml'
         assert row['status']['phase'] == 'halted' and not row['status']['engine']['strategy_running']
@@ -2273,8 +2274,9 @@ def main():
                   "image_size_bytes": metadata["Size"], "image_size_budget_bytes": 1536 * 1024 * 1024,
                   "architecture": "amd64", "config_sha256": hashlib.sha256((assets / "pmm.yml").read_bytes()).hexdigest(),
                   "fixture_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(assets.iterdir())}}
-        result['harness_source_sha256'] = {name: hashlib.sha256((ROOT / 'scripts' / name).read_bytes()).hexdigest()
-                                           for name in ('test_e2e_offline.py', 'mm_managed_environment.py', 'mm_managed_lifecycle.py', 'mm_cleanup_faults.py', 'mm_quote_refresh_checks.py', 'mm_feed_recovery_checks.py', 'mm_post_only_checks.py', 'mm_submission_uncertainty_checks.py', 'mm_scoped_fault_checks.py', 'test_mm_oom.py', 'mm_legacy_recovery_fixture.py', 'mm_reduction_checks.py', 'mm_startup_checks.py', 'mm_pending_terminal_checks.py')}
+        harness_sources = [Path(__file__), ROOT / 'scripts/test_mm_oom.py',
+                           *sorted((ROOT / 'test/e2e/offline/scenarios').glob('*.py'))]
+        result['harness_source_sha256'] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in harness_sources}
         if args.shard is not None:
             result['scenario_shard'] = list(args.shard)
             if previous_image is not None:
@@ -2300,11 +2302,11 @@ def main():
                     elif scenario == "schema":
                         harness.schema_scenario()
                     elif scenario == "managed-environment":
-                        from scripts.mm_managed_environment import managed_environment_scenario
+                        from test.e2e.offline.scenarios.mm_managed_environment import managed_environment_scenario
                         managed_environment_scenario(harness)
                     elif scenario in CLEANUP_FAULT_SCENARIOS:
-                        from scripts.mm_cleanup_faults import database_scenario, partial_scenario
-                        from scripts.mm_managed_lifecycle import safe_logs
+                        from test.e2e.offline.scenarios.mm_cleanup_faults import database_scenario, partial_scenario
+                        from test.e2e.offline.scenarios.mm_managed_lifecycle import safe_logs
                         if scenario.startswith('managed-close-partial-'):
                             partial_scenario(harness, 'canceled' if 'cancel' in scenario else 'live',
                                              crash=scenario.endswith('-crash'))
@@ -2314,7 +2316,7 @@ def main():
                             if container not in (harness.pg, harness.simulator):
                                 safe_logs(harness, container)
                     elif scenario in MANAGED_SCENARIOS:
-                        from scripts.mm_managed_lifecycle import (
+                        from test.e2e.offline.scenarios.mm_managed_lifecycle import (
                             crash_scenario,
                             repair_scenario,
                             rotation_scenario,
@@ -2347,41 +2349,49 @@ def main():
                     elif scenario == "drawdown":
                         harness.drawdown_scenario()
                     elif scenario == "startup-latency":
-                        from scripts.mm_startup_checks import scenario as startup_latency
+                        from test.e2e.offline.scenarios.mm_startup_checks import scenario as startup_latency
                         startup_latency(harness)
                     elif scenario in SCOPED_FAULT_SCENARIOS:
-                        from scripts.mm_scoped_fault_checks import scenario as scoped_fault
+                        from test.e2e.offline.scenarios.mm_scoped_fault_checks import scenario as scoped_fault
                         scoped_fault(harness, scenario)
                     elif scenario == "scoped-positive":
-                        from scripts.mm_submission_uncertainty_checks import scoped_positive_scenario
+                        from test.e2e.offline.scenarios.mm_submission_uncertainty_checks import scoped_positive_scenario
                         scoped_positive_scenario(harness)
                     elif scenario == "scoped-uncertainty":
-                        from scripts.mm_submission_uncertainty_checks import scoped_scenario
+                        from test.e2e.offline.scenarios.mm_submission_uncertainty_checks import scoped_scenario
                         scoped_scenario(harness)
                     elif scenario == "automatic-recovery":
-                        from scripts.mm_submission_uncertainty_checks import positive_scenario
+                        from test.e2e.offline.scenarios.mm_submission_uncertainty_checks import positive_scenario
                         positive_scenario(harness)
                     elif scenario == 'pending-terminal-ws':
-                        from scripts.mm_pending_terminal_checks import scenario as pending_terminal_scenario
+                        from test.e2e.offline.scenarios.mm_pending_terminal_checks import (
+                            scenario as pending_terminal_scenario,
+                        )
                         pending_terminal_scenario(harness)
                     elif scenario in REDUCTION_SCENARIOS:
-                        from scripts.mm_reduction_checks import scenario as reduction_scenario
+                        from test.e2e.offline.scenarios.mm_reduction_checks import scenario as reduction_scenario
                         reduction_scenario(harness, scenario.rsplit('-', 1)[1], previous_image=previous_image)
                     elif scenario == "submission-uncertainty":
-                        from scripts.mm_submission_uncertainty_checks import scenario as submission_uncertainty
+                        from test.e2e.offline.scenarios.mm_submission_uncertainty_checks import (
+                            scenario as submission_uncertainty,
+                        )
                         submission_uncertainty(harness)
                     elif scenario == "maker-entry":
-                        from scripts.mm_post_only_checks import scenario as maker_entry_scenario
+                        from test.e2e.offline.scenarios.mm_post_only_checks import scenario as maker_entry_scenario
                         maker_entry_scenario(harness)
                     elif scenario == "feed-recovery":
-                        from scripts.mm_feed_recovery_checks import scenario as feed_recovery_scenario
+                        from test.e2e.offline.scenarios.mm_feed_recovery_checks import (
+                            scenario as feed_recovery_scenario,
+                        )
                         feed_recovery_scenario(harness)
                     elif scenario == "spread-policy":
                         harness.spread_policy_scenario()
                     elif scenario == 'volatility-defense':
                         harness.volatility_defense_scenario()
                     elif scenario == 'rolling-refresh':
-                        from scripts.mm_quote_refresh_checks import scenario as rolling_refresh_scenario
+                        from test.e2e.offline.scenarios.mm_quote_refresh_checks import (
+                            scenario as rolling_refresh_scenario,
+                        )
                         rolling_refresh_scenario(harness)
                     elif scenario == 'profile-switch':
                         harness.profile_switch_scenario()

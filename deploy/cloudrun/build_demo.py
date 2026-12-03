@@ -1,4 +1,5 @@
-"""Publish the Demo image from the native runtime matching this checkout."""
+"""Build the Demo image and promote its digest in Git history order."""
+import argparse
 import hashlib
 import json
 import os
@@ -6,7 +7,11 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
 RUNTIME_KEY = "io.hummingbot.runtime-inputs"
 PLATFORM = "linux/amd64"
@@ -17,13 +22,16 @@ def input_key(inputs):
     # the build inputs that must agree across disposable Cloud Build workers.
     entries = []
     for path in sorted(inputs.rglob("*")):
+        relative = path.relative_to(inputs)
         mode = path.lstat().st_mode
         content = ""
+        # Cython uses the location of package markers. Their Python code
+        # ships in the application layer and is not compiled by build_ext.
         if stat.S_ISLNK(mode):
             content = os.readlink(path)
-        elif stat.S_ISREG(mode):
+        elif stat.S_ISREG(mode) and not (relative.parts[0] == "hummingbot" and path.name == "__init__.py"):
             content = hashlib.sha256(path.read_bytes()).hexdigest()
-        entries.append((path.relative_to(inputs).as_posix(), mode, content))
+        entries.append((relative.as_posix(), mode, content))
     return hashlib.sha256(json.dumps([PLATFORM, entries]).encode()).hexdigest()
 
 
@@ -67,5 +75,125 @@ def publish(image, metadata):
                        env={**os.environ, "HBOT_RUNTIME": runtime}, check=True)
 
 
+class PromotionState:
+    """One generation-checked object in the existing Cloud Build staging bucket."""
+
+    def __init__(self, project, region):
+        bucket = f"{project}_cloudbuild"
+        name = f"hummingbot-demo/{region}/promotion.json"
+        self.read_url = f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{quote(name, safe='')}?alt=media"
+        self.write_url = f"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?" + urlencode(
+            {"uploadType": "media", "name": name})
+        token = subprocess.check_output(["gcloud", "auth", "print-access-token", "--quiet"], text=True).strip()
+        self.headers = {"Authorization": f"Bearer {token}"}
+
+    def read(self):
+        try:
+            with urlopen(Request(self.read_url, headers=self.headers), timeout=30) as response:
+                return response.headers["x-goog-generation"], json.load(response)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            return "0", {}
+
+    def replace(self, generation, commit, owner):
+        data = json.dumps({"commit": commit, "owner": owner}).encode()
+        request = Request(f"{self.write_url}&ifGenerationMatch={int(generation)}", data=data,
+                          headers={**self.headers, "Content-Type": "application/json"})
+        try:
+            with urlopen(request, timeout=30) as response:
+                return json.load(response)["generation"]
+        except HTTPError as error:
+            if error.code != 412:
+                raise
+            return None
+
+
+def follows(previous, commit):
+    if previous == commit:
+        return True
+    if not re.fullmatch(r"[0-9a-f]{40}", previous):
+        raise ValueError("Invalid commit in the Demo promotion state")
+    git = ["git", "-c", f"safe.directory={Path.cwd()}"]
+    # A shallow triggering checkout still has the parent headers of its tip.
+    headers = subprocess.check_output([*git, "cat-file", "-p", commit]).partition(b"\n\n")[0]
+    if f"parent {previous}".encode() in headers.splitlines():
+        return True
+    shallow = subprocess.check_output([*git, "rev-parse", "--is-shallow-repository"], text=True).strip() == "true"
+    if shallow or subprocess.run([*git, "cat-file", "-e", previous], stderr=subprocess.DEVNULL).returncode:
+        fetch = [*git, "fetch", "--quiet", "--no-tags", "--filter=tree:0"]
+        if shallow:
+            fetch.append("--unshallow")
+        subprocess.run([*fetch, "origin", previous, commit], check=True)
+    for ancestor, descendant in ((previous, commit), (commit, previous)):
+        result = subprocess.run([*git, "merge-base", "--is-ancestor", ancestor, descendant])
+        if result.returncode == 0:
+            return ancestor == previous
+        if result.returncode != 1:
+            result.check_returncode()
+    raise ValueError("Automatic promotion requires a descendant of the selected Demo commit")
+
+
+def build_finished(project, location, build):
+    status = subprocess.check_output(["gcloud", "builds", "describe", build, f"--project={project}",
+                                      f"--region={location}", "--format=value(status)"], text=True).strip()
+    return status in {"SUCCESS", "FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED"}
+
+
+def deploy_and_tag(project, region, image, digest):
+    reference = f"{image}@{digest}"
+    flags = [f"--region={region}", f"--project={project}"]
+    result = subprocess.run(["gcloud", "run", "services", "update", "hummingbot-demo",
+                             f"--image={reference}", *flags, "--quiet"])
+    if result.returncode:
+        subprocess.run(["gcloud", "run", "revisions", "list", "--service=hummingbot-demo", *flags,
+                        f"--filter=spec.containers.image={reference}", "--limit=1", "--sort-by=~metadata.creationTimestamp",
+                        "--format=yaml(metadata.name,status.conditions)"])
+        result.check_returncode()
+    subprocess.run(["gcloud", "artifacts", "docker", "tags", "add", reference, f"{image}:latest",
+                    f"--project={project}", "--quiet"], check=True)
+
+
+def promote(state, *, project, region, build_location, build_id, commit, image, digest):
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("Invalid Demo commit or image digest")
+    owner = f"{build_location}/{build_id}"
+    while True:
+        generation, current = state.read()
+        if generation != "0" and not follows(current["commit"], commit):
+            print(f"Skipping {commit} because Demo already selected its descendant {current['commit']}", flush=True)
+            return
+        holder = current.get("owner")
+        if holder and holder != owner and not build_finished(project, *holder.split("/", 1)):
+            time.sleep(2)
+            continue
+        claimed = state.replace(generation, commit, owner)
+        if claimed is not None:
+            break
+    try:
+        print(f"Deploying {image}@{digest} from {commit}", flush=True)
+        deploy_and_tag(project, region, image, digest)
+    finally:
+        # Keep the selected commit even on failure. A retry or descendant may
+        # finish promotion, but an older job cannot roll the service back.
+        if state.replace(claimed, commit, None) is None:
+            raise RuntimeError("Demo promotion ownership changed unexpectedly")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("build", "promote"), default="build", nargs="?")
+    if parser.parse_args().action == "build":
+        publish(os.environ["HBOT_IMAGE"], Path("demo-build.json"))
+    else:
+        project, region = os.environ["HBOT_PROJECT"], os.environ["HBOT_REGION"]
+        promote(PromotionState(project, region), project=project, region=region,
+                build_location=os.environ["HBOT_BUILD_LOCATION"], build_id=os.environ["HBOT_BUILD_ID"],
+                commit=os.environ["HBOT_COMMIT"], image=os.environ["HBOT_IMAGE"], digest=Path("demo-build.digest").read_text().strip())
+
+
 if __name__ == "__main__":
-    publish(os.environ["HBOT_IMAGE"], Path("demo-build.json"))
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode) from error

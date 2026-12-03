@@ -35,7 +35,9 @@ def _matches_session_window(db, bot_id, scope, original, created, deadline):
         return False
     if scope.get('status') == 'expired':
         expires = scope.get('expires_at')
-        if type(expires) not in (int, float) or deadline > decimal(expires) * 1000:
+        # Expiration advances the generation. The earlier activation must
+        # independently cover the send, including its transport deadline.
+        if generation == current or type(expires) not in (int, float) or deadline > decimal(expires) * 1000:
             return False
     elif scope.get('status') != 'stopped':
         return False
@@ -181,7 +183,12 @@ def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, r
              and created <= order['last_update_timestamp'] <= now
              and deadline - created <= 60_000)
     session = state['mm_session'] or {}
-    _require(session.get('status') == 'stopped')
+    if session.get('status') == 'expired':
+        expires = session.get('expires_at')
+        _require(state['desired_state'] == 'stopped' and context['session'][0] == session.get('id')
+                 and type(expires) in (int, float) and decimal(expires) * 1000 <= now)
+    else:
+        _require(session.get('status') == 'stopped')
     if now - created >= ORDER_HISTORY_AGE_MS:
         raise RecoveryBlocked('recovery_history_window_exceeded')
     if failed_start or context['session'][0] != session.get('id'):

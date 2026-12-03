@@ -33,5 +33,5 @@ target "demo" {
   platforms  = ["linux/amd64"]
   contexts   = { hbot-base = "target:application" }
   args       = { BOT_IMAGE = "hbot-base" }
-  tags       = ["${HBOT_IMAGE}:latest"]
+  output     = ["type=image,name=${HBOT_IMAGE},push-by-digest=true,name-canonical=true"]
 }

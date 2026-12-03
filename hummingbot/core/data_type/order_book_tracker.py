@@ -467,7 +467,13 @@ class OrderBookTracker:
                 self._tracking_tasks.pop(trading_pair, None)
             return False
 
-    async def remove_trading_pair(self, trading_pair: str) -> bool:
+    async def _unsubscribe_pair(self, trading_pair: str) -> bool:
+        success = await self._data_source.unsubscribe_from_trading_pair(trading_pair)
+        if not success:
+            self.logger().warning(f"Failed to unsubscribe from {trading_pair} WebSocket channels")
+        return success
+
+    async def remove_trading_pair(self, trading_pair: str, *, require_unsubscribe: bool = False) -> bool:
         """
         Dynamically removes a trading pair from the order book tracker.
 
@@ -477,15 +483,20 @@ class OrderBookTracker:
         3. Cleans up all data structures
 
         :param trading_pair: the trading pair to remove (e.g., "SOL-USDT")
+        :param require_unsubscribe: keep tracking until the WebSocket unsubscribe succeeds
         :return: True if successfully removed, False otherwise
         """
         # Check if we're tracking this pair
-        if trading_pair not in self._order_books:
+        if trading_pair not in self._order_books and not (require_unsubscribe and trading_pair in self._trading_pairs):
             self.logger().warning(f"Trading pair {trading_pair} is not being tracked")
             return False
 
         try:
             self.logger().info(f"Removing trading pair {trading_pair} from order book tracker...")
+
+            # A new reference consumer can reuse this book after a failed release.
+            if require_unsubscribe and not await self._unsubscribe_pair(trading_pair):
+                return False
 
             # Step 1: Cancel the tracking task
             if trading_pair in self._tracking_tasks:
@@ -497,10 +508,8 @@ class OrderBookTracker:
                 self._tracking_tasks.pop(trading_pair, None)
 
             # Step 2: Unsubscribe from WebSocket channels
-            unsubscribe_success = await self._data_source.unsubscribe_from_trading_pair(trading_pair)
-            if not unsubscribe_success:
-                self.logger().warning(f"Failed to unsubscribe from {trading_pair} WebSocket channels")
-                # Continue with cleanup anyway
+            if not require_unsubscribe:
+                await self._unsubscribe_pair(trading_pair)
 
             # Step 3: Clean up data structures
             self._order_books.pop(trading_pair, None)

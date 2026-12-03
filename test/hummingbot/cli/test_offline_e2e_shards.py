@@ -1,9 +1,24 @@
 from collections import Counter
+from fnmatch import fnmatchcase
+from importlib import import_module
+from pathlib import Path
 
 import pytest
 
 from scripts import test_e2e_offline as runner
 from scripts.merge_offline_e2e import merge_shard_results
+
+
+def test_host_scenarios_are_importable_outside_demo_build_inputs():
+    includes = (runner.ROOT / "deploy/cloudrun/trigger-includes.txt").read_text().splitlines()
+    sources = sorted((runner.ROOT / "test/e2e/offline/scenarios").glob("mm_*.py"))
+    assert {"mm_feed_recovery_checks", "mm_submission_uncertainty_checks", "mm_reduction_checks"} <= {
+        path.stem for path in sources}
+    for path in sources:
+        module = import_module("test.e2e.offline.scenarios." + path.stem)
+        assert Path(module.__file__) == path
+        assert not any(fnmatchcase(path.relative_to(runner.ROOT).as_posix(), pattern) for pattern in includes)
+        assert not (runner.ROOT / "scripts" / path.name).exists()
 
 
 @pytest.fixture(params=[False, True], ids=['current-only', 'with-predecessor'])

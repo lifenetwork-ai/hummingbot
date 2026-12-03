@@ -16,18 +16,17 @@ steps:
   - id: deploy
     name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     entrypoint: bash
+    env:
+      - HBOT_PROJECT=$PROJECT_ID
+      - HBOT_REGION=${_REGION}
+      - HBOT_BUILD_LOCATION=$LOCATION
+      - HBOT_BUILD_ID=$BUILD_ID
+      - HBOT_COMMIT=$COMMIT_SHA
     args:
       - -ceu
       - |
-        IFS= read -r digest < demo-build.digest
-        echo "Deploying $$HBOT_IMAGE@$$digest from $COMMIT_SHA"
-        gcloud run services update hummingbot-demo --image="$$HBOT_IMAGE@$$digest" \
-          --region=${_REGION} --project=$PROJECT_ID --quiet && exit 0
-        status=$$?
-        gcloud run revisions list --service=hummingbot-demo --region=${_REGION} --project=$PROJECT_ID \
-          --filter="spec.containers.image=$$HBOT_IMAGE@$$digest" --limit=1 --sort-by='~metadata.creationTimestamp' \
-          --format='yaml(metadata.name,status.conditions)' || true
-        exit "$$status"
+        python="$$(gcloud info --format='value(basic.python_location)')"
+        exec "$$python" deploy/cloudrun/build_demo.py promote
 substitutions:
   _REGION: asia-southeast1
 options:

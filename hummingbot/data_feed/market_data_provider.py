@@ -53,6 +53,7 @@ class MarketDataProvider:
         self._reference_book_users = {}
         self._reference_book_owned = set()
         self._reference_book_locks = {}
+        self._reference_release_tasks = {}
         self._reference_protected_pairs = {name: set(connector.trading_pairs or [])
                                            for name, connector in connectors.items()}
         self.conn_settings = AllConnectorSettings.get_connector_settings()
@@ -76,6 +77,10 @@ class MarketDataProvider:
             self._retain_stopping_task(safe_ensure_future(connector.stop_network()))
         self._non_trading_connectors.clear()
         self._non_trading_connectors_started.clear()
+        for task in self._reference_release_tasks.values():
+            task.cancel()
+            self._retain_stopping_task(task)
+        self._reference_release_tasks.clear()
         self._reference_book_users.clear()
         self._reference_book_owned.clear()
         self._reference_book_locks.clear()
@@ -553,16 +558,21 @@ class MarketDataProvider:
             key = (connector_name, pair)
             async with self._reference_book_lock(connector_name, pair):
                 users = self._reference_book_users.setdefault(key, set())
-                if not users:
-                    connector = self.get_connector_with_fallback(connector_name)
-                    protected = self._reference_protected_pairs.setdefault(
-                        connector_name, set(connector.trading_pairs or []))
-                    if pair not in protected:
-                        self._reference_book_owned.add(key)
-                    if not await self.initialize_order_book(connector_name, pair):
-                        return False
-                users.add(consumer)
-                return True
+                try:
+                    if not users:
+                        connector = self.get_connector_with_fallback(connector_name)
+                        protected = self._reference_protected_pairs.setdefault(
+                            connector_name, set(connector.trading_pairs or []))
+                        if pair not in protected:
+                            self._reference_book_owned.add(key)
+                        if not await self.initialize_order_book(connector_name, pair):
+                            return False
+                    users.add(consumer)
+                    return True
+                finally:
+                    if not users:
+                        # A subscription can succeed before its initial snapshot fails.
+                        self._schedule_reference_release(key)
         pairs = list(dict.fromkeys(trading_pairs))
         return dict(zip(pairs, await asyncio.gather(*(acquire(pair) for pair in pairs))))
 
@@ -574,10 +584,48 @@ class MarketDataProvider:
                 users = self._reference_book_users.get(key, set())
                 users.discard(consumer)
                 if not users and key in self._reference_book_owned:
-                    if await self.remove_order_book(connector_name, pair):
-                        self._reference_book_owned.discard(key)
-                        self._reference_book_users.pop(key, None)
+                    try:
+                        await self._remove_unused_reference_book(key)
+                    finally:
+                        self._schedule_reference_release(key)
         await asyncio.gather(*(release(pair) for pair in dict.fromkeys(trading_pairs)))
+
+    def _schedule_reference_release(self, key):
+        if key in self._reference_book_owned and key not in self._reference_release_tasks:
+            self._reference_release_tasks[key] = asyncio.create_task(self._retry_reference_release(key))
+
+    async def _remove_unused_reference_book(self, key):
+        name, pair = key
+        try:
+            if not await self.remove_order_book(name, pair, require_unsubscribe=True):
+                # A failed acquisition may never have registered the pair.
+                connector = self.get_connector_with_fallback(name)
+                tracker = getattr(connector, 'order_book_tracker', None)
+                if pair in (connector.trading_pairs or ()) or (tracker is not None and pair in tracker.order_books):
+                    return
+        except Exception:
+            self.logger().warning("Will retry releasing the %s reference book on %s", pair, name, exc_info=True)
+            return
+        self._reference_book_owned.discard(key)
+        self._reference_book_users.pop(key, None)
+        retry = self._reference_release_tasks.pop(key, None)
+        if retry is not None and retry is not asyncio.current_task():
+            retry.cancel()
+            self._retain_stopping_task(retry)
+
+    async def _retry_reference_release(self, key):
+        delay = 1
+        try:
+            while key in self._reference_book_owned:
+                await asyncio.sleep(delay)
+                async with self._reference_book_lock(*key):
+                    if self._reference_book_users.get(key) or key not in self._reference_book_owned:
+                        return
+                    await self._remove_unused_reference_book(key)
+                delay = min(2 * delay, 30)
+        finally:
+            if self._reference_release_tasks.get(key) is asyncio.current_task():
+                del self._reference_release_tasks[key]
 
     async def release_reference_books_for(self, consumer):
         for (name, pair), users in tuple(self._reference_book_users.items()):
@@ -593,7 +641,7 @@ class MarketDataProvider:
                 retained.append(key)
         return retained
 
-    async def remove_order_book(self, connector_name: str, trading_pair: str) -> bool:
+    async def remove_order_book(self, connector_name: str, trading_pair: str, *, require_unsubscribe: bool = False) -> bool:
         """
         Removes order book tracking for a trading pair from the specified connector.
         This unsubscribes from the WebSocket channel and stops tracking the pair.
@@ -609,7 +657,10 @@ class MarketDataProvider:
             self.logger().warning(f"Connector {connector_name} does not have order_book_tracker")
             return False
 
-        # Remove trading pair via connector method
+        if require_unsubscribe:
+            from hummingbot.connector.exchange_py_base import ExchangePyBase
+            if isinstance(connector, ExchangePyBase):
+                return await connector.remove_trading_pair(trading_pair, require_unsubscribe=True)
         return await connector.remove_trading_pair(trading_pair)
 
     async def remove_order_books(self, connector_name: str, trading_pairs: List[str]) -> Dict[str, bool]:

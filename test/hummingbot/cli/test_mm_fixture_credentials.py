@@ -29,7 +29,7 @@ def test_dual_market_fixture_is_fully_configured_before_start(tmp_path, module, 
 
     harness.start = start
     with pytest.raises(StartBoundary):
-        import_module('scripts.' + module).scenario(harness)
+        import_module('test.e2e.offline.scenarios.' + module).scenario(harness)
     assert path.read_text() == original
     if environment == 'demo':
         assert 'HBOT_OKX_PERPETUAL_API_KEY' not in harness.env

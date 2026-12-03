@@ -1,8 +1,11 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 
 
@@ -60,7 +63,108 @@ async def test_shared_reference_is_removed_only_after_its_last_consumer():
     await provider.release_order_books("okx", ["BTC-USDT"], first)
     provider.remove_order_book.assert_not_awaited()
     await provider.release_order_books("okx", ["BTC-USDT"], second)
-    provider.remove_order_book.assert_awaited_once_with("okx", "BTC-USDT")
+    provider.remove_order_book.assert_awaited_once_with("okx", "BTC-USDT", require_unsubscribe=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reacquire", [False, True])
+async def test_last_reference_release_retries_without_a_consumer_and_spares_new_users(reacquire):
+    pair = "BTC-USDT"
+    books = {pair: object()}
+    removed = asyncio.Event()
+    calls = []
+
+    async def unsubscribe(trading_pair):
+        calls.append(trading_pair)
+        if len(calls) == 1:
+            return False
+        del books[trading_pair]
+        removed.set()
+        return True
+
+    connector = SimpleNamespace(trading_pairs=["LIFE-USDT"], order_book_tracker=SimpleNamespace(order_books=books),
+                                remove_trading_pair=unsubscribe)
+    provider = MarketDataProvider({"okx": connector})
+    old, new = object(), object()
+    try:
+        assert (await provider.acquire_order_books("okx", [pair], old))[pair]
+        await provider.release_reference_books_for(old)
+        if reacquire:
+            retry = provider._reference_release_tasks["okx", pair]
+            assert (await provider.acquire_order_books("okx", [pair], new))[pair]
+            await provider.release_order_books("okx", [pair], old)
+            await asyncio.wait_for(retry, 3)
+            assert calls == [pair] and pair in books
+            await provider.release_reference_books_for(new)
+        await asyncio.wait_for(removed.wait(), 3)
+        assert calls == [pair, pair]
+        assert ("okx", pair) not in provider._reference_book_owned
+    finally:
+        provider.stop()
+        await provider.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connector_type", [OkxExchange, OkxPerpetualDerivative])
+async def test_okx_reference_cleanup_retries_failed_websocket_send(connector_type):
+    pair = "BTC-USDT"
+    credentials = dict(okx_api_key="", okx_secret_key="", okx_passphrase="") if connector_type is OkxExchange else {}
+    connector = connector_type(trading_pairs=["LIFE-USDT"], trading_required=False, **credentials)
+    name = connector.name
+    provider = MarketDataProvider({name: connector})
+    tracker = connector.order_book_tracker
+    connector.trading_pairs.append(pair)
+    tracker.order_books[pair] = object()
+    unsubscribe = tracker.data_source.unsubscribe_from_trading_pair = AsyncMock(side_effect=[False, True])
+    owner = object()
+    try:
+        assert (await provider.acquire_order_books(name, [pair], owner))[pair]
+        await provider.release_reference_books_for(owner)
+        assert pair in tracker.order_books
+        await asyncio.wait_for(provider._reference_release_tasks[name, pair], 3)
+        assert unsubscribe.await_count == 2
+        assert pair not in tracker.order_books and pair not in connector.trading_pairs
+    finally:
+        provider.stop()
+        await provider.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_provider_shutdown_drains_pending_reference_release():
+    pair = "BTC-USDT"
+    connector = SimpleNamespace(trading_pairs=["LIFE-USDT"], order_book_tracker=SimpleNamespace(order_books={pair: object()}),
+                                remove_trading_pair=AsyncMock(return_value=False))
+    provider = MarketDataProvider({"okx": connector})
+    owner = object()
+    assert (await provider.acquire_order_books("okx", [pair], owner))[pair]
+    await provider.release_reference_books_for(owner)
+    retry = provider._reference_release_tasks["okx", pair]
+    provider.stop()
+    await provider.wait_closed()
+    assert retry.cancelled()
+    assert not provider._reference_release_tasks
+
+
+@pytest.mark.asyncio
+async def test_failed_first_snapshot_releases_a_partially_subscribed_pair():
+    pair = "BTC-USDT"
+    connector = SimpleNamespace(trading_pairs=["LIFE-USDT"], order_book_tracker=SimpleNamespace(order_books={}))
+
+    async def subscribe(_name, trading_pair):
+        connector.trading_pairs.append(trading_pair)
+        return False
+
+    provider = MarketDataProvider({"okx": connector})
+    provider.initialize_order_book = subscribe
+    connector.remove_trading_pair = AsyncMock(return_value=True)
+    try:
+        assert not (await provider.acquire_order_books("okx", [pair], object()))[pair]
+        await asyncio.wait_for(provider._reference_release_tasks["okx", pair], 3)
+        connector.remove_trading_pair.assert_awaited_once_with(pair)
+        assert ("okx", pair) not in provider._reference_book_owned
+    finally:
+        provider.stop()
+        await provider.wait_closed()
 
 
 @pytest.mark.asyncio

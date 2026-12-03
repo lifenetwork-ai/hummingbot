@@ -3,8 +3,10 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from string import Template
 
 import pytest
 import yaml
@@ -23,28 +25,43 @@ def test_cloud_build_passes_bake_digest_to_slim_deployer(tmp_path, deploy_exit):
     (tmp_path / "demo-build.json").write_text(json.dumps({"demo": metadata}))
     build_script = tmp_path / "deploy/cloudrun/build_demo.py"
     build_script.parent.mkdir(parents=True)
-    build_script.touch()
+    build_script.write_text(
+        "from unittest.mock import Mock\n"
+        "import subprocess\n"
+        "from deploy.cloudrun import build_demo\n"
+        "build_demo.publish = Mock()\n"
+        "storage = Mock()\n"
+        "storage.read.return_value = ('0', {})\n"
+        "storage.replace.side_effect = ['1', '2']\n"
+        "build_demo.PromotionState = Mock(return_value=storage)\n"
+        "try:\n    build_demo.main()\n"
+        "except subprocess.CalledProcessError as error:\n    raise SystemExit(error.returncode)\n")
     (tmp_path / "docker").symlink_to(shutil.which("true"))
     gcloud = tmp_path / "gcloud"
-    gcloud.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> calls\n'
+    gcloud.write_text('#!/bin/sh\nif [ "$1" = info ]; then echo "$SDK_PYTHON"; exit 0; fi\n'
+                      'printf "%s\\n" "$*" >> calls\n'
                       'if [ "$2" = services ]; then exit "$UPDATE_EXIT"; fi\n')
     gcloud.chmod(0o755)
-    env = dict(os.environ, HBOT_COMMIT="abc", COMMIT_SHA="abc", HBOT_IMAGE="registry/demo",
-               PROJECT_ID="test", _REGION="test", UPDATE_EXIT=str(deploy_exit))
+    env = dict(os.environ, COMMIT_SHA="e" * 40, BRANCH_NAME="dev", BUILD_ID="job", LOCATION="global", HBOT_IMAGE="registry/demo",
+               PROJECT_ID="test", _REGION="test", UPDATE_EXIT=str(deploy_exit), SDK_PYTHON=sys.executable,
+               PYTHONPATH=str(config.parents[2]))
     bash = shutil.which("bash")
 
     def run_step(name, path):
         args = [arg.replace("$$", "$") for arg in steps[name]["args"]]
-        return subprocess.run([bash, *args], cwd=tmp_path, env={**env, "PATH": path}, capture_output=True, text=True)
+        step_env = dict(Template(item).substitute(env).split("=", 1) for item in steps[name]["env"])
+        return subprocess.run([bash, *args], cwd=tmp_path, env={**env, **step_env, "PATH": path}, capture_output=True, text=True)
 
     run_step("build", str(tmp_path) + os.pathsep + env["PATH"]).check_returncode()
     result = run_step("deploy", str(tmp_path))
     assert result.returncode == deploy_exit, result.stderr
     calls = (tmp_path / "calls").read_text().splitlines()
     assert f"--image=registry/demo@{digest}" in calls[0].split()
-    assert len(calls) == (2 if deploy_exit else 1)
+    assert len(calls) == 2
     if deploy_exit:
         assert f"--filter=spec.containers.image=registry/demo@{digest}" in calls[1].split()
+    else:
+        assert calls[1].split()[:6] == ["artifacts", "docker", "tags", "add", f"registry/demo@{digest}", "registry/demo:latest"]
 
 
 def test_runtime_key_survives_checkout_timestamps_and_detects_changed_native_inputs(tmp_path):
@@ -58,6 +75,22 @@ def test_runtime_key_survives_checkout_timestamps_and_detects_changed_native_inp
     source.write_bytes(b"v1")
     source.rename(tmp_path / "other.pyx")
     assert input_key(tmp_path) != original
+
+
+def test_native_cache_uses_package_marker_paths_and_native_source_contents(tmp_path):
+    package = tmp_path / "hummingbot" / "client"
+    package.mkdir(parents=True)
+    marker = package / "__init__.py"
+    without_marker = input_key(tmp_path)
+    marker.write_text("from .command import Command\n")
+    original = input_key(tmp_path)
+    marker.write_text("# Only the Python application imports this module.\n")
+    assert input_key(tmp_path) == original != without_marker
+    header = package / "extension.pxd"
+    header.touch()
+    with_header = input_key(tmp_path)
+    header.write_text("cdef int quantity\n")
+    assert input_key(tmp_path) != with_header
 
 
 def test_matching_runtime_pins_the_manifest_that_carried_the_key(monkeypatch):

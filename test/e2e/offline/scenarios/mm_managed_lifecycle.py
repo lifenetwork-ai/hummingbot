@@ -2,14 +2,14 @@
 import json
 from decimal import Decimal
 from test.e2e.offline.exchange import FIXTURE_KEYS
-
-from scripts.mm_managed_environment import (
+from test.e2e.offline.scenarios.mm_managed_environment import (
     LOCAL_KEK,
     connection_status,
     credential_digest,
     financial_digest,
     private_requests,
 )
+
 from scripts.test_e2e_offline import docker, http, poll
 
 

@@ -839,6 +839,32 @@ class OrderBookTrackerDynamicPairTests(IsolatedAsyncioWrapperTestCase):
         self.assertTrue(result)
         self.assertNotIn(pair_to_remove, tracker._order_books)
 
+    async def test_reference_removal_retries_websocket_before_retiring_tracking(self):
+        tracker = self._create_tracker()
+        pair = self.trading_pairs[0]
+        book = tracker._order_books[pair] = OrderBook()
+        task = tracker._tracking_tasks[pair] = asyncio.create_task(asyncio.Event().wait())
+        self.data_source.unsubscribe_from_trading_pair = AsyncMock(side_effect=[False, True])
+        try:
+            self.assertFalse(await tracker.remove_trading_pair(pair, require_unsubscribe=True))
+            self.assertIs(book, tracker._order_books[pair])
+            self.assertFalse(task.done())
+            self.assertTrue(await tracker.remove_trading_pair(pair, require_unsubscribe=True))
+            self.assertTrue(task.cancelled())
+            self.assertNotIn(pair, tracker._trading_pairs)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_subscribed_reference_can_be_removed_after_its_initial_snapshot_failed(self):
+        tracker = self._create_tracker()
+        pair = self.trading_pairs[0]
+        self.assertNotIn(pair, tracker.order_books)
+        self.data_source.unsubscribe_from_trading_pair = AsyncMock(return_value=True)
+        self.assertTrue(await tracker.remove_trading_pair(pair, require_unsubscribe=True))
+        self.data_source.unsubscribe_from_trading_pair.assert_awaited_once_with(pair)
+        self.assertNotIn(pair, tracker._trading_pairs)
+
     async def test_remove_trading_pair_raises_cancel_exception(self):
         """Test that CancelledError is properly propagated during removal."""
         tracker = self._create_tracker()

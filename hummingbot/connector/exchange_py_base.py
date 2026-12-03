@@ -845,7 +845,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         """
         return await self.order_book_tracker.add_trading_pair(trading_pair)
 
-    async def remove_trading_pair(self, trading_pair: str) -> bool:
+    async def remove_trading_pair(self, trading_pair: str, *, require_unsubscribe: bool = False) -> bool:
         """
         Dynamically removes a trading pair from the connector.
         This method handles order book unsubscription and cleanup.
@@ -856,7 +856,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         :param trading_pair: the trading pair to remove (e.g., "BTC-USDT")
         :return: True if successfully removed, False otherwise
         """
-        return await self.order_book_tracker.remove_trading_pair(trading_pair)
+        return await self.order_book_tracker.remove_trading_pair(trading_pair, require_unsubscribe=require_unsubscribe)
 
     # === loops and sync related methods ===
     #

@@ -1,4 +1,5 @@
 from decimal import Decimal
+from test.e2e.offline.scenarios import mm_cleanup_faults as faults
 from test.integration.postgres.test_cleanup_fill_checkpoint import prepare
 from test.integration.postgres.test_credential_disconnect import disconnect, loaded
 from test.integration.postgres.test_credential_store import managed as managed_fixture
@@ -10,7 +11,6 @@ from sqlalchemy.exc import DBAPIError
 
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.event.events import MarketEvent
-from scripts import mm_cleanup_faults as faults
 
 managed = managed_fixture
 recording = recording_fixture

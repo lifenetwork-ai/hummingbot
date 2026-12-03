@@ -206,6 +206,57 @@ def test_cold_buy_review_follows_only_the_original_closed_session(recovering, mo
             store.operation_snapshot(payload)
 
 
+def expire_uncertain_session(store, identity, remaining):
+    """Seed the same activation and expiration history an owner would write, atomically."""
+    with store.engine.begin() as db:
+        row = db.execute(select(BotState.mm_session, BotState.control_version)).one()
+        session = MMSession.model_validate({**row.mm_session, 'status': 'preparing'})
+        created = db.scalar(select(Order.creation_timestamp).where(Order.id == identity)) / 1000
+        expiry = created + remaining
+        configs = session.catalogue.controller_configs(session.profile_id, 'spot', None, references=session.request.references)
+        anchors = {cfg.id: {'life': '0.1', 'sources': {ref.pair: '100' for ref in cfg.references}} for cfg in configs}
+        preparing = session.model_dump(mode='json')
+        session.ready(now=expiry - session.request.duration_seconds, anchors=anchors)
+        running = session.model_dump(mode='json')
+        session.advance(now=expiry, rng=Random(1))
+        expired = session.model_dump(mode='json')
+        assert expired['status'] == 'expired'
+        record_transition(db, store.state.bot_id, preparing, running, row.control_version)
+        record_transition(db, store.state.bot_id, running, expired, row.control_version)
+        db.execute(update(BotState).values(mm_session=expired, desired_state='stopped'))
+
+
+@pytest.mark.parametrize('window', ['valid', 'deadline_after_expiry', 'missing_activation', 'terminal_generation',
+                                    'foreign_session', 'future_expiry'])
+def test_current_expired_session_reviews_only_a_proven_original_sell(recovering, monkeypatch, window):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identity = seed_uncertain(store, sell_last=True)
+    row = store.state.read()
+    session = MMSession.model_validate(row['mm_session'])
+    # The stored transport deadline is five seconds after creation.
+    expire_uncertain_session(store, identity, remaining=2 if window == 'deadline_after_expiry' else 10)
+    expired = store.state.read()
+    assert expired['desired_state'] == 'stopped' and expired['mm_session']['status'] == 'expired'
+    with pytest.raises(ControlConflict, match='original session'):
+        store.state.request_mm_session(action='start', expected_version=row['control_version'],
+                                       catalogue=session.catalogue, request=session.request)
+    with store.engine.begin() as db:
+        if window == 'missing_activation':
+            db.execute(MMEvent.__table__.delete().where(MMEvent.event_type == 'step_started'))
+        elif window in ('terminal_generation', 'foreign_session', 'future_expiry'):
+            fields = {'terminal_generation': {'generation': session.generation}, 'foreign_session': {'id': 'other-session'},
+                      'future_expiry': {'expires_at': expired['mm_session']['expires_at'] + 86400}}
+            db.execute(update(BotState).values(mm_session={**expired['mm_session'], **fields[window]}))
+    if window == 'valid':
+        candidate = store.operation_snapshot({'uncertain_order_id': identity})['uncertain_order']
+        assert (candidate['id'], candidate['side']) == (identity, 'SELL')
+    else:
+        with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+            store.operation_snapshot({'uncertain_order_id': identity})
+
+
 @pytest.mark.parametrize('fault', [None, 'missing_stop', 'different_predecessor', 'replacement_activated', 'ambiguous_receipt'])
 def test_failed_replacement_only_reviews_the_previous_stopped_sessions_rejected_sell(recovering, monkeypatch, fault):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')

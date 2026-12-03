@@ -24,18 +24,24 @@ COPY setup/pip_packages.txt /tmp/pip_packages.txt
 RUN python3 -m pip install --no-deps -r /tmp/pip_packages.txt && \
     rm /tmp/pip_packages.txt
 
-# Cython uses package markers to determine extension module names.
-FROM scratch AS native-inputs
-COPY --parents setup.py hummingbot/**/__init__.py hummingbot/**/*.pyx hummingbot/**/*.pxd \
+# Cython compiles these sources and uses package marker paths to name the modules.
+FROM scratch AS native-sources
+COPY --parents setup.py hummingbot/**/*.pyx hummingbot/**/*.pxd \
     hummingbot/**/*.pxi hummingbot/core/cpp/* /
 
 # Cloud Build fingerprints this small tree before deciding whether to compile.
-FROM native-inputs AS runtime-inputs
-COPY --parents Dockerfile .dockerignore setup/environment.yml setup/pip_packages.txt \
-    deploy/cloudrun/build_demo.py deploy/cloudrun/package_runtime.py /
+FROM native-sources AS runtime-inputs
+COPY --parents hummingbot/**/__init__.py Dockerfile .dockerignore setup/environment.yml setup/pip_packages.txt \
+    deploy/cloudrun/package_runtime.py /
+
+FROM ${CLOUDRUN_BASE_IMAGE} AS package-markers
+WORKDIR /markers
+COPY --parents hummingbot/**/__init__.py ./
+RUN find hummingbot -type f -name __init__.py -exec truncate -s 0 {} +
 
 FROM dependencies AS native
-COPY --from=native-inputs / ./
+COPY --from=native-sources / ./
+COPY --from=package-markers /markers/ ./
 ARG BUILD_JOBS=2
 RUN HBOT_BUILD_JOBS=${BUILD_JOBS} python3 setup.py build_ext --build-lib /extensions -j ${BUILD_JOBS}
 

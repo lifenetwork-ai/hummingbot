@@ -1,9 +1,8 @@
 """A failed isolated fixture cannot change the following packaged scenarios."""
+from test.e2e.offline.scenarios import mm_quote_refresh_checks
 from types import SimpleNamespace
 
 import pytest
-
-from scripts import mm_quote_refresh_checks
 
 
 @pytest.mark.parametrize('failed', [False, True])

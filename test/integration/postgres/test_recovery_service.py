@@ -14,7 +14,7 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
 
 
 @pytest.mark.parametrize(
-    'checkpoint_history,terminal_metadata,uncertain_count,pending_fills,sell_last,rollover_halt,price_rejected,failed_start,'
+    'checkpoint_history,terminal_metadata,uncertain_count,pending_fills,sell_last,rollover_terminal,price_rejected,failed_start,'
     'lost_buy_receipt,gateway_timeout',
     [
         (False, False, 0, False, False, False, False, False, False, False),
@@ -25,7 +25,8 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
         (True, False, 2, False, False, False, False, False, False, False),
         (True, False, 1, False, True, False, False, False, False, False),
         (True, False, 2, False, True, False, False, False, False, False),
-        pytest.param(True, False, 1, False, True, True, False, False, False, False, id='halted-spot-sell-rollover'),
+        pytest.param(True, False, 1, False, True, 'stopped', False, False, False, False, id='halted-spot-sell-rollover'),
+        pytest.param(True, False, 1, False, True, 'expired', False, False, False, False, id='halted-expired-spot-sell'),
         pytest.param(True, False, 1, False, True, False, True, False, False, False, id='spot-sell-price-limit'),
         pytest.param(True, False, 1, False, True, False, True, True, False, False, id='halted-price-limit-after-failed-start'),
         pytest.param(True, False, 1, False, False, False, False, False, True, False, id='spot-buy-lost-receipt'),
@@ -35,10 +36,11 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
 )
 def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         pg_engine, tmp_path, monkeypatch, checkpoint_history, terminal_metadata, uncertain_count, pending_fills, sell_last,
-        rollover_halt, price_rejected, failed_start, lost_buy_receipt, gateway_timeout):
+        rollover_terminal, price_rejected, failed_start, lost_buy_receipt, gateway_timeout):
     uncertain = bool(uncertain_count)
     batch = uncertain_count > 1
     deferred_fills = pending_fills and uncertain
+    rollover_halt = bool(rollover_terminal)
     halted_review = rollover_halt or failed_start
     terminal_count = (1 if pending_fills else 5) if terminal_metadata else 0
     native_orders, native_fills = {}, []
@@ -112,6 +114,9 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                     fills_path.write_text(json.dumps(native_fills))
                     orders_path.write_text(json.dumps(native_orders))
                 if rollover_halt:
+                    if rollover_terminal == 'expired':
+                        from test.integration.postgres.test_recovery_uncertain import expire_uncertain_session
+                        expire_uncertain_session(RecoveryStore(state), seeded, remaining=10)
                     incident = dict(halt=True, halt_kind='manual', runtime_active=True, shutdown_incomplete=True,
                                     reason='Strategy initialization/reconciliation failed; inspect sanitized logs.',
                                     halt_diagnostic={'reason_code': 'exchange_reconciliation_incomplete'},
@@ -151,7 +156,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                     observed = status.get('mm_session') or {}
                     session = row['mm_session']
                     return (status.get('phase') == 'halted' and status.get('running') is False
-                            and observed.get('status') == 'stopped'
+                            and observed.get('status') == (rollover_terminal or 'stopped')
                             and (observed.get('id'), observed.get('generation')) == (session['id'], session['generation']))
 
                 eventually(observed_stopped_halt)

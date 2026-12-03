@@ -1,6 +1,7 @@
 """A legacy test operator cannot waive identity, fills or original fee evidence."""
 from copy import deepcopy
 from decimal import Decimal
+from test.e2e.offline.scenarios.mm_legacy_recovery_fixture import review
 
 import pytest
 
@@ -8,7 +9,6 @@ from hummingbot.connector.exchange.okx.okx_utils import DEFAULT_FEES
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.model.runtime_journal import digest
-from scripts.mm_legacy_recovery_fixture import review
 
 
 def proof():

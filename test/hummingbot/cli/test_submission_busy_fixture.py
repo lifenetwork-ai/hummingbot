@@ -27,7 +27,9 @@ async def test_busy_fault_is_http429_without_venue_acceptance_and_can_be_disable
 
 @pytest.mark.parametrize('get_arrives,owner_changes', [(True, False), (False, False), (True, True)])
 def test_busy_scenario_waits_for_worker_get_after_reconciling_publication(monkeypatch, get_arrives, owner_changes):
-    from scripts import mm_submission_uncertainty_checks as checks, test_e2e_offline as runner
+    from test.e2e.offline.scenarios import mm_submission_uncertainty_checks as checks
+
+    from scripts import test_e2e_offline as runner
 
     state = dict(owner_uuid='same-owner', owner_generation=1, desired_state='running',
                  recovery_state=dict(automatic_recovery=dict(phase='reconciling')))

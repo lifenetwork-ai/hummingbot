@@ -64,7 +64,8 @@ def supports_halted_order_review(state, identities):
     session = state.get('mm_session') or {}
     status = state.get('status') or {}
     if (len(identities) != 1 or state.get('config_type') != 'mm-session'
-            or state.get('desired_state') != 'stopped' or not isinstance(session, dict) or session.get('status') != 'stopped'
+            or state.get('desired_state') != 'stopped' or not isinstance(session, dict)
+            or session.get('status') not in ('stopped', 'expired')
             or not isinstance(recovery, dict)
             or not isinstance(status, dict) or status.get('running') is not False
             or status.get('phase') not in ('halted', 'recovery_checking', 'recovering')
