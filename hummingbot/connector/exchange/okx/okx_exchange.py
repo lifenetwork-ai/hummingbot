@@ -13,7 +13,7 @@ from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.okx_account_observations import (
     BalanceSnapshot,
     apply_balance_detail,
-    record_account_equity,
+    apply_private_account_update,
     refresh_account_balances,
 )
 from hummingbot.connector.okx_order_status import (
@@ -39,6 +39,7 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 class OkxExchange(ExchangePyBase):
 
     web_utils = web_utils
+    requires_explicit_order_not_found = True
 
     def __init__(self,
                  okx_api_key: str,
@@ -71,6 +72,7 @@ class OkxExchange(ExchangePyBase):
         self.frozen_quote_observation = None
         self.account_balance_update_event = asyncio.Event()
         self._balance_confirmation_requested_ns = 0
+        self._balance_confirmation_pending = False
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     @property
@@ -292,13 +294,20 @@ class OkxExchange(ExchangePyBase):
         return float(ticker_data["last"])
 
     def request_fill_confirmation(self, fill_received_ns):
-        """Coalesce ambiguous same-ms fills onto the native poll, even during an older read."""
+        """Read immediately for a new fill, then retry at the short cadence while proof is missing."""
+        self._balance_confirmation_pending = True
         if fill_received_ns > self._balance_confirmation_requested_ns:
             self._balance_confirmation_requested_ns = fill_received_ns
             self._poll_notifier.set()
 
+    def _get_poll_interval(self, timestamp: float) -> float:
+        if self._balance_confirmation_pending:
+            return self.SHORT_POLL_INTERVAL
+        return super()._get_poll_interval(timestamp)
+
     async def _update_balances(self):
         async with self._balance_read_lock:
+            self._balance_confirmation_pending = False
             await refresh_account_balances(self, self._api_request(
                 path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))
 
@@ -466,9 +475,7 @@ class OkxExchange(ExchangePyBase):
 
                 elif channel == CONSTANTS.OKX_WS_ACCOUNT_CHANNEL:
                     for data in stream_message.get("data", []):
-                        record_account_equity(self, data)
-                        for details in data.get("details", []):
-                            self._update_balance_from_details(balance_details=details)
+                        apply_private_account_update(self, data)
 
             except asyncio.CancelledError:
                 raise

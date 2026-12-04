@@ -14,6 +14,32 @@ from hummingbot.model.trade_fill import TradeFill
 managed_native, owned = _managed_native, _owned
 
 
+def test_active_order_survives_intermittent_status_read_failures(managed_native):
+    context, exchange, recorder, transport = managed_native
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    identity = 'auto-order'
+    live = dict(code='0', data=[dict(
+        clOrdId=identity, ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+        px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')])
+    with patch.object(exchange, '_request_order_update', AsyncMock(return_value=live)) as status, \
+            patch.object(exchange, '_request_order_fills', AsyncMock(return_value=dict(code='0', data=[]))):
+        context.loop.run_until_complete(context.owner.automatic_recovery.step(core, force=True))
+        order = exchange.in_flight_orders[identity]
+        assert order.current_state == OrderState.OPEN and identity not in context.owner.sent_intents
+        with context.manager.get_new_session() as db:
+            before = db.get(Order, identity).last_status
+        for error in (TimeoutError(), OSError('gateway unavailable'), {'code': '50011', 'data': []},
+                      {'code': '0', 'data': []}):
+            status.side_effect = [error, live]
+            context.loop.run_until_complete(exchange._update_order_status())
+            assert not exchange._order_tracker._order_not_found_records.get(identity)
+            context.loop.run_until_complete(exchange._update_order_status())
+        assert order.current_state == OrderState.OPEN and identity not in exchange._order_tracker.lost_orders
+        with context.manager.get_new_session() as db:
+            assert db.get(Order, identity).last_status == before
+        assert transport.call.await_count == 1
+
+
 @pytest.mark.parametrize('outcome', ['zero_cancel', 'partial_cancel', 'filled', 'missing_fill', 'not_found'])
 def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_order(managed_native, outcome):
     context, exchange, recorder, transport = managed_native

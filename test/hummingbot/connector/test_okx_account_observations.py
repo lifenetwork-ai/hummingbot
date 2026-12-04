@@ -45,6 +45,33 @@ async def private_account_update(connector, payload):
 
 
 @pytest.mark.asyncio
+async def test_undated_private_cash_cannot_roll_back_an_ordered_wallet(connector):
+    await read_wallet(connector, 2200, cash('LIFE', 90, 2200))
+    for account_ms in ('2100', '2200'):
+        await private_account_update(connector, dict(uTime=account_ms, details=[cash('LIFE', 10, '')]))
+        assert connector.get_balance('LIFE') == connector.get_available_balance('LIFE') == 90
+        assert connector.balance_observation_times['LIFE'] == (2200, 2200)
+    await read_wallet(connector, 2200, cash('LIFE', 10, ''))
+    assert connector.get_balance('LIFE') == 90
+    assert connector.balance_observation_times['LIFE'] == (2200, 2200)
+    await private_account_update(connector, dict(details=[cash('LIFE', 10, '')]))
+    assert connector.get_balance('LIFE') == 90
+    assert connector.balance_observation_times['LIFE'] == (2200, None)
+
+    # A genuinely later envelope can update the displayed cash. Only a dated
+    # currency row can confirm a fill, and earlier frames cannot undo it.
+    await private_account_update(connector, dict(uTime='2300', details=[cash('LIFE', 110, '')]))
+    assert connector.get_balance('LIFE') == 110
+    assert connector.balance_observation_times['LIFE'][1] is None
+    await private_account_update(connector, dict(uTime='2250', details=[cash('LIFE', 10, 2250)]))
+    assert connector.get_balance('LIFE') == 110
+    await read_wallet(connector, 2400, cash('LIFE', 100, 2275))
+    assert connector.get_balance('LIFE') == 100
+    assert connector.balance_observation_times['LIFE'] == (2275, 2275)
+    assert connector.balance_snapshot.confirmed_times['LIFE'] == 2275
+
+
+@pytest.mark.asyncio
 async def test_full_wallet_can_restore_a_currency_changed_in_the_millisecond_of_omission(connector):
     await read_wallet(connector, 1200, cash('USDT', 100, 1200))
     btc = cash('BTC', '.5', 1200)

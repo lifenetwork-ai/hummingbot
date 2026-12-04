@@ -20,6 +20,7 @@ from hummingbot.core.event.events import BuyOrderCreatedEvent, OrderCancelledEve
 
 
 class OkxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests):
+    expected_not_found_count_after_http_error = 0
 
     @classmethod
     def setUpClass(cls) -> None:

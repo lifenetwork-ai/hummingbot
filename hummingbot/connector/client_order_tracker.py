@@ -220,6 +220,15 @@ class ClientOrderTracker:
         return found_order
 
     def process_order_update(self, order_update: OrderUpdate):
+        identity = order_update.client_order_id
+        if (identity in self._order_not_found_records
+                and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
+            order = self._in_flight_orders.get(identity)
+            exchange_id = order_update.exchange_order_id
+            if (order is not None and order.trading_pair == order_update.trading_pair and exchange_id
+                    and order.exchange_order_id in (None, exchange_id)):
+                # Record the positive read before the next poll can count another absence.
+                self._order_not_found_records.pop(identity, None)
         return safe_ensure_future(self._process_order_update(order_update))
 
     def process_trade_update(self, trade_update: TradeUpdate):

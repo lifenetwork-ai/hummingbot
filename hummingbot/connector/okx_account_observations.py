@@ -153,25 +153,54 @@ def _merge_balance_snapshot(connector, details, before, snapshot_ms, started_ns)
     _notify_balance_update(connector)
 
 
-def apply_balance_detail(connector, details, *, snapshot_ms=None, require_match=False):
+def apply_private_account_update(connector, account):
+    event_ms = venue_update_ms(account)
+    record_account_equity(connector, account)
+    for detail in account.get('details', []):
+        apply_balance_detail(connector, detail, event_ms=event_ms)
+
+
+def apply_balance_detail(connector, details, *, snapshot_ms=None, event_ms=None, require_match=False):
     """Publish engine balances and cash evidence from the same accepted currency row."""
-    if details['eq'] and details['availEq']:
-        total, available = Decimal(details['eq']), Decimal(details['availEq'])
-    else:
-        available = Decimal(details['availBal'])
-        total = available + Decimal(details['frozenBal'])
     asset = details['ccy']
     native_ms = venue_update_ms(details)
     previous_ms, _ = connector.balance_observation_times.get(asset, (None, None))
     if previous_ms is not None and native_ms is not None and native_ms < previous_ms:
         return False
     snapshot = connector.balance_snapshot
+    previous = connector.account_balance_observations.get(asset, {})
+    # An envelope can order undated cash, but cannot attest to the time of a
+    # currency change. Keep the last native currency time independent of it.
+    undated_through = previous.get('undated_frame_ms', 0)
+    if native_ms is None:
+        if event_ms is not None and event_ms < connector._account_update_ms:
+            return False
+        undated_through = max(undated_through, previous_ms or 0, snapshot.venue_ms)
+    if undated_through:
+        observed_ms = snapshot_ms or native_ms or event_ms or 0
+        if not observed_ms and previous:
+            # Retain the last ordered amounts, but this unorderable receipt can
+            # no longer prove a fill or frozen collateral. Mark it for concurrent REST reads.
+            connector.account_balance_observations[asset] = previous.copy()
+            connector.balance_observation_times[asset] = (previous_ms, None)
+            if asset == 'USDT':
+                connector.frozen_quote_observation = None
+            _notify_balance_update(connector)
+            return False
+        if (observed_ms < undated_through or
+                observed_ms == undated_through and (native_ms is None or snapshot_ms is None)):
+            return False
     if asset not in connector.account_balance_observations:
         absent_through = max(previous_ms or 0, snapshot.venue_ms)
         present_at = native_ms if native_ms is not None else snapshot_ms
         if absent_through and (present_at is None or present_at < absent_through or
                                present_at == absent_through and (snapshot_ms or 0) <= absent_through):
             return False
+    if details['eq'] and details['availEq']:
+        total, available = Decimal(details['eq']), Decimal(details['availEq'])
+    else:
+        available = Decimal(details['availBal'])
+        total = available + Decimal(details['frozenBal'])
     observation = {
         "cash_balance": optional_decimal(details.get("cashBal")),
         "available_cash": optional_decimal(details.get("availBal")),
@@ -183,7 +212,6 @@ def apply_balance_detail(connector, details, *, snapshot_ms=None, require_match=
     frozen_observation = (frozen, native_ms) if frozen is not None and native_ms else None
     signed_tie = native_ms is not None and native_ms == snapshot.confirmed_times.get(asset) == previous_ms
     if require_match or (snapshot_ms is None and signed_tie):
-        previous = connector.account_balance_observations.get(asset, {})
         if (any(previous.get(key) != value for key, value in observation.items())
                 or connector._account_balances.get(asset) != total
                 or connector._account_available_balances.get(asset) != available
@@ -195,6 +223,8 @@ def apply_balance_detail(connector, details, *, snapshot_ms=None, require_match=
         connector.frozen_quote_observation = frozen_observation
     connector._account_balances[asset] = total
     connector._account_available_balances[asset] = available
+    if native_ms is None and (snapshot_ms or event_ms):
+        observation['undated_frame_ms'] = snapshot_ms or event_ms
     connector.account_balance_observations[asset] = dict(observation, observed_at=time.time(), source='okx_account_balance')
     _notify_balance_update(connector)
     return True

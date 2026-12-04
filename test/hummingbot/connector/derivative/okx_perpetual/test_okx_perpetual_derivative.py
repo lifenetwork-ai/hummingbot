@@ -647,14 +647,12 @@ class OkxPerpetualDerivativeTests(
         return f"{base_token}-{quote_token}-SWAP"
 
     def create_exchange_instance(self):
-        exchange = OkxPerpetualDerivative(
+        return OkxPerpetualDerivative(
             okx_perpetual_api_key=self.api_key,
             okx_perpetual_secret_key=self.api_secret,
             okx_perpetual_passphrase=self.passphrase,
             trading_pairs=[self.trading_pair],
         )
-        exchange._last_trade_history_timestamp = self.latest_trade_hist_timestamp
-        return exchange
 
     def _simulate_contract_sizes_initialized(self):
         self.exchange._contract_sizes = {
@@ -812,10 +810,6 @@ class OkxPerpetualDerivativeTests(
             self.target_funding_payment_timestamp, tz='UTC'
         ).strftime('%Y-%m-%dT%H:%M:%SZ')
         return datetime_str
-
-    @property
-    def latest_trade_hist_timestamp(self) -> int:
-        return 1234
 
     def validate_auth_credentials_present(self, request_call: RequestCall):
         request_headers = request_call.kwargs["headers"]
@@ -1306,6 +1300,47 @@ class OkxPerpetualDerivativeTests(
             ]
         }
 
+    async def test_history_cursor_is_independent_for_each_pair_and_survives_an_empty_page(self):
+        btc, eth = 'BTC-USDT', 'ETH-USDT'
+        venue = OkxPerpetualDerivative(trading_pairs=[btc, eth], trading_required=False)
+        pages = {btc: [OSError('temporarily unavailable'), [{'ts': '1010123'}], [], [{'ts': '1010002'}]],
+                 eth: [[{'ts': '1040456'}], [], [], []]}
+        starts = {btc: [], eth: []}
+
+        async def read(*, trading_pair, params, **kwargs):
+            starts[trading_pair].append(params.get('begin'))
+            page = pages[trading_pair].pop(0)
+            if isinstance(page, Exception):
+                raise page
+            return {'code': '0', 'data': [row for row in page if int(row['ts']) >= params.get('begin', 0)]}
+
+        venue._api_get = read
+        venue._process_trade_event_message = AsyncMock()
+        for _ in range(4):
+            await venue._update_trade_history()
+        self.assertEqual([None, None, 1010000, 1010000], starts[btc])
+        self.assertEqual([None, 1040000, 1040000, 1040000], starts[eth])
+        applied = [call.args[0]['ts'] for call in venue._process_trade_event_message.await_args_list]
+        self.assertEqual(['1040456', '1010123', '1010002'], applied)
+        self.assertEqual(1010123, venue._last_trade_history_ms[btc])
+
+    async def test_history_cursor_waits_for_the_whole_page_to_be_applied(self):
+        venue = self.exchange
+        first_page = {'code': '0', 'data': [{'ts': '1010123'}]}
+        second_page = {'code': '0', 'data': [{'ts': '1020345'}, {'ts': '1030456'}]}
+        venue._api_get = AsyncMock(side_effect=[first_page, second_page, second_page])
+        venue._process_trade_event_message = AsyncMock(side_effect=[None, None, OSError('write failed'), None, None])
+
+        await venue._update_trade_history()
+        with self.assertRaises(OSError):
+            await venue._update_trade_history()
+        self.assertEqual(1010123, venue._last_trade_history_ms[self.trading_pair])
+        await venue._update_trade_history()
+
+        starts = [call.kwargs['params'].get('begin') for call in venue._api_get.await_args_list]
+        self.assertEqual([None, 1010000, 1010000], starts)
+        self.assertEqual(1030456, venue._last_trade_history_ms[self.trading_pair])
+
     @aioresponses()
     def test_update_trade_history(self, mock_api):
         amount = Decimal("100")
@@ -1320,24 +1355,14 @@ class OkxPerpetualDerivativeTests(
         )
         response = self._order_fills_request_full_fill_mock_response(self.exchange.in_flight_orders["11"])
         url = web_utils.get_rest_url_for_endpoint(CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.ENDPOINT])
-        url = f"{url}?instId={self.exchange_trading_pair}&limit=100"
-        regex_url = re.compile(f"^{url}")
-        mock_api.get(regex_url, body=json.dumps(response))
+        regex_url = re.compile(re.escape(url) + r"\?.*")
+        mock_api.get(regex_url, body=json.dumps(response), repeat=True)
         asyncio.get_event_loop().run_until_complete(self.exchange._update_trade_history())
-        # Assert that self._trading_pairs is not empty
-        self.assertNotEqual(len(self.exchange._trading_pairs), 0, "No trading pairs fetched")
-
-        # Assert that each parsed response is a dictionary
-        for data in response["data"]:
-            self.assertIsInstance(data, dict, "Parsed response is not a dictionary")
-
-            # Assert that each parsed response has 'ts', 'tradeId', 'fillSz', and 'fillPx' keys
-            self.assertTrue(all(key in data for key in ["ts", "tradeId", "fillSz", "fillPx"]),
-                            "Parsed response does not contain expected keys")
-
-            # Assert that amount is not None and is a Decimal
-            self.assertIsNotNone(amount, "Amount is None")
-            self.assertIsInstance(amount, Decimal, "Amount is not a Decimal")
+        asyncio.get_event_loop().run_until_complete(self.exchange._update_trade_history())
+        order = self.exchange.in_flight_orders["11"]
+        self.assertEqual({self.expected_fill_trade_id}, set(order.order_fills))
+        self.assertEqual(amount, order.executed_amount_base)
+        self.assertEqual(int(response["data"][0]["ts"]), self.exchange._last_trade_history_ms[self.trading_pair])
 
     def trade_event_for_full_fill_websocket_update(self, order: InFlightOrder):
         return {}
@@ -2429,7 +2454,7 @@ class OkxPerpetualDerivativeTests(
         self.assertFalse(order.is_filled)
         self.assertFalse(order.is_done)
 
-        self.assertEqual(1, self.exchange._order_tracker._order_not_found_records[order.client_order_id])
+        self.assertEqual(0, self.exchange._order_tracker._order_not_found_records[order.client_order_id])
 
     @aioresponses()
     def test_create_order_to_close_short_position(self, mock_api):

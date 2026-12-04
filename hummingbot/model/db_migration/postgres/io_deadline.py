@@ -5,6 +5,7 @@ On a callback exception Psycopg discards the physical session (green_panic);
 closing it from the callback itself would re-enter the held connection lock.
 """
 import logging
+import math
 import select
 import time
 from contextlib import contextmanager
@@ -18,6 +19,18 @@ from hummingbot.core.engine_diagnostics import trace_runtime
 
 RUNTIME_IO_SECONDS = 3.0
 CONNECT_IO_SECONDS = 5.0
+
+
+def _wait_for_socket(fd, state, timeout):
+    # poll() accepts high-numbered descriptors and needs no extra kernel
+    # descriptor for a single socket. Windows uses Winsock select().
+    if hasattr(select, 'poll'):
+        waiter = select.poll()
+        waiter.register(fd, select.POLLIN if state == POLL_READ else select.POLLOUT)
+        return bool(waiter.poll(math.ceil(timeout * 1000)))
+    if state == POLL_READ:
+        return bool(select.select([fd], [], [], timeout)[0])
+    return bool(select.select([], [fd], [], timeout)[1])
 
 
 def response_timeout(reason):
@@ -87,12 +100,9 @@ def bounded_wait(conn):
                 return
             raise response_timeout('poll_incomplete')
         try:
-            if state == POLL_READ:
-                ready = select.select([conn.fileno()], [], [], remaining)[0]
-            elif state == POLL_WRITE:
-                ready = select.select([], [conn.fileno()], [], remaining)[1]
-            else:
+            if state not in (POLL_READ, POLL_WRITE):
                 raise OperationalError('Unexpected PostgreSQL I/O polling state.')
+            ready = _wait_for_socket(conn.fileno(), state, remaining)
         except InterruptedError:
             continue
         if not ready:

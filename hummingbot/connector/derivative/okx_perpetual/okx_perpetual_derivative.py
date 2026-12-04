@@ -22,8 +22,8 @@ from hummingbot.connector.okx_account_observations import (
     BalanceSnapshot,
     PositionConfirmation,
     apply_balance_detail,
+    apply_private_account_update,
     optional_decimal,
-    record_account_equity,
     refresh_account_balances,
     venue_update_ms,
 )
@@ -56,6 +56,7 @@ s_decimal_0 = Decimal(0)
 class OkxPerpetualDerivative(PerpetualDerivativePyBase):
 
     web_utils = web_utils
+    requires_explicit_order_not_found = True
 
     def __init__(
         self,
@@ -82,7 +83,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             raise ValueError("AWS domain supports only the global live environment")
         self._domain = domain if domain == CONSTANTS.AWS_DOMAIN else self.okx_environment.perpetual_domain
         self.trading_environment = self.okx_environment.mode
-        self._last_trade_history_timestamp = None
+        self._last_trade_history_ms: Dict[str, int] = {}
         self._contract_sizes = {}
         self.account_balance_observations = {}
         self.balance_observation_times = {}
@@ -629,7 +630,8 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         """Coalesce a position read on the existing native account poll."""
         pending = self._position_refresh_notifier.is_set()
         self._position_refresh_notifier.set()
-        self._poll_notifier.set()
+        if self._active_poll_notifier is not self._poll_notifier:
+            self._poll_notifier.set()
         return not pending
 
     def request_fill_confirmation(self, fill_received_ns):
@@ -641,6 +643,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         # A slow history/status read must not hold position freshness hostage.
         # Keep one native poll and one position reader; a request during that
         # read remains set for the next iteration. Other account reads run once.
+        notifier = self._poll_notifier
         updates = [asyncio.create_task(operation()) for operation in (
             self._update_trade_history, self._update_order_status, self._update_balances)]
         account = asyncio.gather(*updates)
@@ -670,22 +673,26 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             for task in children:
                 task.cancel()
             await asyncio.gather(*children, return_exceptions=True)
+            # A request during cleanup still needs a reader on the next poll.
+            if self._position_refresh_notifier.is_set():
+                notifier.set()
 
     async def _update_trade_history(self):
         """
         Calls REST API to get trade history (order fills)
         """
 
+        pairs = tuple(self._trading_pairs)
         trade_history_tasks = []
-
-        for trading_pair in self._trading_pairs:
+        for trading_pair in pairs:
             exchange_symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
             body_params = {
                 "instId": exchange_symbol,
                 "limit": 100,
             }
-            if self._last_trade_history_timestamp:
-                body_params["begin"] = int(int(self._last_trade_history_timestamp) * 1e3)
+            if trading_pair in self._last_trade_history_ms:
+                # Preserve the overlap for late fills within the same second.
+                body_params["begin"] = self._last_trade_history_ms[trading_pair] // 1000 * 1000
 
             trade_history_tasks.append(
                 asyncio.create_task(self._api_get(
@@ -696,26 +703,27 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                 ))
             )
 
-        raw_responses: List[Dict[str, Any]] = await safe_gather(*trade_history_tasks, return_exceptions=True)
+        raw_responses = await safe_gather(*trade_history_tasks, return_exceptions=True)
 
-        # Initial parsing of responses. Joining all the responses
-        parsed_history_resps: List[Dict[str, Any]] = []
-        for trading_pair, resp in zip(self._trading_pairs, raw_responses):
-            if not isinstance(resp, Exception):
-                timestamps = [int(trade["ts"]) * 1e-3 for trade in resp["data"]]
-                self._last_trade_history_timestamp = max(timestamps) if timestamps else None
-                entries = resp["data"]
-                if entries:
-                    parsed_history_resps.extend(entries)
-            else:
+        for trading_pair, resp in zip(pairs, raw_responses):
+            if isinstance(resp, asyncio.CancelledError):
+                raise resp
+            if isinstance(resp, Exception):
                 self.logger().network(
-                    f"Error fetching status update for {trading_pair}: {resp}.",
-                    app_warning_msg=f"Failed to fetch status update for {trading_pair}."
+                    f"Error fetching fill history for {trading_pair}: {resp}.",
+                    app_warning_msg=f"Failed to fetch fill history for {trading_pair}."
                 )
-
-        # Trade updates must be handled before any order status updates.
-        for trade in parsed_history_resps:
-            await self._process_trade_event_message(trade)
+                continue
+            if resp.get("code") != CONSTANTS.RET_CODE_OK:
+                self.logger().warning(f"OKX rejected the fill history request for {trading_pair}.")
+                continue
+            entries = resp["data"]
+            if entries:
+                latest = 0
+                for trade in entries:
+                    latest = max(latest, int(trade["ts"]))
+                    await self._process_trade_event_message(trade)
+                self._last_trade_history_ms[trading_pair] = max(latest, self._last_trade_history_ms.get(trading_pair, 0))
 
     async def _update_positions(self):
         # Startup/recovery callers share the same native reader as polling.
@@ -1030,9 +1038,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         Updates account balances.
         :param wallet_msg: The account balance update message payload
         """
-        record_account_equity(self, wallet_msg)
-        for balance_detail in wallet_msg["details"]:
-            self._update_balance_from_details(balance_details=balance_detail)
+        apply_private_account_update(self, wallet_msg)
 
     async def _make_trading_rules_request(self) -> Any:
         params = {"instType": "SWAP"}

@@ -1,4 +1,6 @@
 """Driver deadlines do not slide forward as partial data or signals arrive."""
+import os
+import socket
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -24,15 +26,34 @@ def managed(monkeypatch):
     return Connection
 
 
+@pytest.mark.parametrize('state', [POLL_READ, POLL_WRITE])
+def test_postgres_wait_accepts_high_numbered_socket(managed, state):
+    fcntl = pytest.importorskip('fcntl')
+    resource = pytest.importorskip('resource')
+    if 0 < resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1050:
+        pytest.skip('Process descriptor limit is too low for a high-numbered socket')
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        fd = fcntl.fcntl(reader.fileno(), fcntl.F_DUPFD, 1050)
+        try:
+            writer.sendall(b'x')
+            connection = managed([state, POLL_OK])
+            connection.fileno = lambda: fd
+            io_deadline.bounded_wait(connection)
+            assert connection.poll.call_count == 2
+        finally:
+            os.close(fd)
+
+
 def test_partial_read_progress_cannot_extend_operation_deadline(managed, monkeypatch, caplog):
     connection = managed([POLL_READ] * 4)
     clock = iter([100, 101, 102.5, 103.1])
     monkeypatch.setattr(io_deadline.time, 'monotonic', lambda: next(clock))
-    wait = MagicMock(return_value=([17], [], []))
-    monkeypatch.setattr(io_deadline.select, 'select', wait)
+    wait = MagicMock(return_value=True)
+    monkeypatch.setattr(io_deadline, '_wait_for_socket', wait)
     with pytest.raises(io_deadline.DatabaseIOTimeout):
         io_deadline.bounded_wait(connection)
-    assert [call.args[3] for call in wait.call_args_list] == [2, .5]
+    assert [call.args[2] for call in wait.call_args_list] == [2, .5]
     assert connection.poll.call_count == 4
     # Psycopg closes on callback failure; never re-enter its held mutex here.
     connection.close.assert_not_called()
@@ -48,7 +69,7 @@ def test_completed_reply_survives_worker_pause_before_socket_wait(managed, monke
     clock = iter([100, (absolute_deadline or 103) + .1])
     monkeypatch.setattr(io_deadline, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
     wait = MagicMock()
-    monkeypatch.setattr(io_deadline.select, 'select', wait)
+    monkeypatch.setattr(io_deadline, '_wait_for_socket', wait)
     io_deadline.bounded_wait(connection)
     assert connection.poll.call_count == 2
     wait.assert_not_called()
@@ -59,7 +80,7 @@ def test_expired_write_does_not_advance_or_wait(managed, monkeypatch):
     clock = iter([100, 103.1])
     monkeypatch.setattr(io_deadline, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
     wait = MagicMock()
-    monkeypatch.setattr(io_deadline.select, 'select', wait)
+    monkeypatch.setattr(io_deadline, '_wait_for_socket', wait)
     with pytest.raises(io_deadline.DatabaseIOTimeout):
         io_deadline.bounded_wait(connection)
     assert connection.poll.call_count == 1
@@ -68,7 +89,7 @@ def test_expired_write_does_not_advance_or_wait(managed, monkeypatch):
 
 def test_idle_socket_deadline_does_not_spin_poll(managed, monkeypatch, caplog):
     connection = managed([POLL_READ])
-    monkeypatch.setattr(io_deadline.select, 'select', MagicMock(return_value=([], [], [])))
+    monkeypatch.setattr(io_deadline, '_wait_for_socket', MagicMock(return_value=False))
     with pytest.raises(io_deadline.DatabaseIOTimeout):
         io_deadline.bounded_wait(connection)
     assert connection.poll.call_count == 1
@@ -77,11 +98,10 @@ def test_idle_socket_deadline_does_not_spin_poll(managed, monkeypatch, caplog):
 
 def test_ready_write_then_read_keeps_connection_open(managed, monkeypatch):
     connection = managed([POLL_WRITE, POLL_READ, POLL_OK])
-    wait = MagicMock(side_effect=[([], [17], []), ([17], [], [])])
-    monkeypatch.setattr(io_deadline.select, 'select', wait)
+    wait = MagicMock(return_value=True)
+    monkeypatch.setattr(io_deadline, '_wait_for_socket', wait)
     io_deadline.bounded_wait(connection)
-    assert wait.call_args_list[0].args[:3] == ([], [17], [])
-    assert wait.call_args_list[1].args[:3] == ([17], [], [])
+    assert [call.args[:2] for call in wait.call_args_list] == [(17, POLL_WRITE), (17, POLL_READ)]
     connection.close.assert_not_called()
 
 
@@ -90,7 +110,7 @@ def test_signal_interruption_does_not_reset_deadline(managed, monkeypatch):
     clock = iter([100, 100.5, 103.1])
     monkeypatch.setattr(io_deadline.time, 'monotonic', lambda: next(clock))
     wait = MagicMock(side_effect=InterruptedError)
-    monkeypatch.setattr(io_deadline.select, 'select', wait)
+    monkeypatch.setattr(io_deadline, '_wait_for_socket', wait)
     with pytest.raises(io_deadline.DatabaseIOTimeout):
         io_deadline.bounded_wait(connection)
     assert wait.call_count == 1

@@ -41,6 +41,7 @@ class AbstractExchangeConnectorTests:
 
         client_order_id_prefix = "1"
         exchange_order_id_prefix = "2"
+        expected_not_found_count_after_http_error = 1
 
         @property
         def exchange_trading_pair(self) -> str:
@@ -1230,7 +1231,8 @@ class AbstractExchangeConnectorTests:
             self.assertFalse(order.is_filled)
             self.assertFalse(order.is_done)
 
-            self.assertEqual(1, self.exchange._order_tracker._order_not_found_records[order.client_order_id])
+            self.assertEqual(self.expected_not_found_count_after_http_error,
+                             self.exchange._order_tracker._order_not_found_records[order.client_order_id])
 
         @aioresponses()
         async def test_update_order_status_when_order_has_not_changed_and_one_partial_fill(self, mock_api):

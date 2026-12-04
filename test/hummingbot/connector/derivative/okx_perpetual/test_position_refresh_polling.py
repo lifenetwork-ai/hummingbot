@@ -9,6 +9,83 @@ from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative impo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('during', ['time_sync', 'positions'])
+async def test_position_refresh_during_native_poll_only_repeats_the_required_read(during):
+    connector = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
+    entered, release = asyncio.Event(), asyncio.Event()
+    completed = asyncio.Queue()
+
+    async def pause():
+        entered.set()
+        await release.wait()
+
+    connector._update_time_synchronizer = AsyncMock(side_effect=pause if during == 'time_sync' else None)
+    connector._update_positions = AsyncMock(side_effect=pause if during == 'positions' else None)
+    connector._update_trade_history = AsyncMock()
+    connector._update_balances = AsyncMock()
+    connector._update_order_status = AsyncMock()
+    fetch = connector._status_polling_loop_fetch_updates
+
+    async def observe_poll():
+        await fetch()
+        completed.put_nowait(None)
+
+    connector._status_polling_loop_fetch_updates = observe_poll
+    task = asyncio.create_task(connector._status_polling_loop())
+    try:
+        connector._poll_notifier.set()
+        await asyncio.wait_for(entered.wait(), 1)
+        assert connector.request_position_refresh()
+        release.set()
+        await asyncio.wait_for(completed.get(), 1)
+        connector._update_time_synchronizer.assert_awaited_once()
+        connector._update_order_status.assert_awaited_once()
+        connector._update_balances.assert_awaited_once()
+        connector._update_trade_history.assert_awaited_once()
+        assert connector._update_positions.await_count == (2 if during == 'positions' else 1)
+        assert connector.request_position_refresh()  # Idle worker still wakes.
+        await asyncio.wait_for(completed.get(), 1)
+        assert connector._update_balances.await_count == 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_canceled_poll_cannot_clear_the_active_poll_after_a_network_restart():
+    connector = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
+    entered = asyncio.Queue()
+    release_old = asyncio.Event()
+
+    async def sync():
+        entered.put_nowait(None)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release_old.wait()
+
+    connector._update_time_synchronizer = sync
+    old = connector._status_polling_task = asyncio.create_task(connector._status_polling_loop())
+    tasks = [old]
+    try:
+        connector._poll_notifier.set()
+        await asyncio.wait_for(entered.get(), 1)
+        await connector.stop_network()
+        tasks.append(asyncio.create_task(connector._status_polling_loop()))
+        connector._poll_notifier.set()
+        await asyncio.wait_for(entered.get(), 1)
+        release_old.set()
+        await asyncio.gather(old, return_exceptions=True)
+        assert connector.request_position_refresh()
+        assert not connector._poll_notifier.is_set()
+    finally:
+        release_old.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_position_request_is_served_while_the_same_account_poll_waits_for_history():
     controller, _, _ = maker('1', '0')
     connector = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)

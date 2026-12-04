@@ -7,6 +7,7 @@ from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import
     seed_lifecycle,
     setup_lifecycle,
 )
+from types import SimpleNamespace
 
 import pytest
 
@@ -299,6 +300,38 @@ async def test_perpetual_send_gate_reserves_partial_until_cross_position_catches
         replacement.order.amount = replacement.executor.config.amount = Decimal(500)
         controller.executors_info = [replacement.executor.executor_info]
         assert host.mm_runtime_order_ready(connector, replacement.order)
+
+
+@pytest.mark.asyncio
+async def test_spot_handoff_retries_stale_signed_wallet_on_healthy_stream(monkeypatch):
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
+    state = await setup_lifecycle(monkeypatch, 'okx', TradeType.BUY)
+    controller, executor, order = state.controller, state.executor, state.order
+    wallet = OkxExchange('', '', '', trading_pairs=['LIFE-USDT'], trading_required=False)
+    controller.market_data_provider.get_connector_with_fallback.return_value = wallet
+    now = 1001  # One second after a five-second poll boundary.
+    controller.market_data_provider.time.side_effect = lambda: now
+    monkeypatch.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: now)
+    wallet._user_stream_tracker = SimpleNamespace(last_recv_time=now)
+    wallet.tick(now)
+    wallet._poll_notifier.clear()
+    assert fill(order, '21', str(order.amount))
+    order.current_state = OrderState.FILLED
+    controller.executors_info = [executor.executor_info]
+    assert not controller._completed_entry_actions()
+    assert wallet._poll_notifier.is_set()
+    wallet._poll_notifier.clear()
+    await read_wallet(wallet, 1000999, cash('LIFE', 1000, 1000999), cash('USDT', 10000, 1000999))
+    for now in range(1002, 1006):
+        assert not controller._completed_entry_actions()
+        assert not wallet._poll_notifier.is_set()
+        wallet.tick(now)
+    assert wallet._poll_notifier.is_set()
+    wallet._poll_notifier.clear()
+    await read_wallet(wallet, 1001000, cash('LIFE', 1600, 1001000), cash('USDT', 9940, 1001000))
+    assert [action.executor_id for action in controller._completed_entry_actions()] == [executor.config.id]
+    assert wallet._get_poll_interval(now) == wallet.LONG_POLL_INTERVAL
 
 
 @pytest.mark.asyncio

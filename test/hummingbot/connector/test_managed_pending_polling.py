@@ -38,6 +38,23 @@ def track(exchange, *, managed=True, state=OrderState.PENDING_CANCEL, proof_pend
     return order
 
 
+async def test_only_consecutive_explicit_absence_counts_towards_lost_order(connector):
+    order = track(connector, managed=False, state=OrderState.OPEN)
+    absent = {'code': '51603', 'data': []}
+    live = {'code': '0', 'data': [dict(state='live', ordId=order.exchange_order_id, uTime='125000')]}
+    connector._request_order_update = AsyncMock(side_effect=[absent, TimeoutError(), live, absent])
+    for expected_count in (1, 1, 0, 1):
+        await connector._update_orders()
+        await asyncio.sleep(0)
+        assert connector._order_tracker._order_not_found_records.get(order.client_order_id, 0) == expected_count
+    assert order.current_state == OrderState.OPEN
+    connector._request_order_update.side_effect = None
+    connector._request_order_update.return_value = absent
+    for _ in range(connector._order_tracker.lost_order_count_limit):
+        await connector._update_orders()
+    assert order.client_order_id in connector._order_tracker.lost_orders
+
+
 @pytest.mark.parametrize('proof_pending', [False, True])
 async def test_live_stream_with_missing_terminal_evidence_polls_within_five_seconds(connector, proof_pending):
     # An unrelated WS message is fresh; the particular order event never arrives.

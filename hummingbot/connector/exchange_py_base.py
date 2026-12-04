@@ -44,6 +44,8 @@ class ExchangePyBase(ExchangeBase, ABC):
     TRADING_RULES_INTERVAL = 30 * MINUTE
     TRADING_FEES_INTERVAL = TWELVE_HOURS
     TICK_INTERVAL_LIMIT = 60.0
+    # Enable for venues that distinguish an absent order from a failed status read.
+    requires_explicit_order_not_found = False
 
     def __init__(self,
                  balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None,
@@ -67,6 +69,7 @@ class ExchangePyBase(ExchangeBase, ABC):
             rate_limits=self.rate_limits_rules,
             limits_share_percentage=rate_limits_share_pct)
         self._poll_notifier = asyncio.Event()
+        self._active_poll_notifier: Optional[asyncio.Event] = None
 
         # init Auth and Api factory
         self._auth: AuthBase = self.authenticator
@@ -917,11 +920,13 @@ class ExchangePyBase(ExchangeBase, ABC):
         Executes when the _poll_notifier event is enabled by the `tick` function.
         """
         while True:
+            notifier = self._poll_notifier
             try:
-                await self._poll_notifier.wait()
+                await notifier.wait()
                 # Consume before awaiting I/O: requests during this poll must
                 # remain set for one serial follow-up, not be overwritten.
-                self._poll_notifier.clear()
+                notifier.clear()
+                self._active_poll_notifier = notifier
                 await self._update_time_synchronizer()
 
                 # the following method is implementation-specific
@@ -938,8 +943,12 @@ class ExchangePyBase(ExchangeBase, ABC):
                     exc_info=True,
                     app_warning_msg=f"Could not fetch account updates from {self.name_cap}. "
                                     "Check API key and network connection.")
-                self._poll_notifier.set()  # Preserve the existing retry after a failed poll.
+                notifier.set()  # Preserve the existing retry after a failed poll.
                 await self._sleep(0.5)
+            finally:
+                # stop_network replaces the notifier while the old task unwinds.
+                if self._active_poll_notifier is notifier:
+                    self._active_poll_notifier = None
 
     async def _update_time_synchronizer(self, pass_on_non_cancelled_error: bool = False):
         try:
@@ -1112,21 +1121,13 @@ class ExchangePyBase(ExchangeBase, ABC):
                 )
 
     async def _handle_update_error_for_active_order(self, order: InFlightOrder, error: Exception):
-        try:
+        if isinstance(error, asyncio.CancelledError):
             raise error
-        except asyncio.TimeoutError:
-            self.logger().debug(
-                f"Tracked order {order.client_order_id} does not have an exchange id. "
-                f"Attempting fetch in next polling interval."
-            )
-            await self._order_tracker.process_order_not_found(order.client_order_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception as request_error:
-            self.logger().warning(
-                f"Error fetching status update for the active order {order.client_order_id}: {request_error}.",
-            )
-            self.logger().debug(f"Order {order.client_order_id} not found counter: {self._order_tracker._order_not_found_records.get(order.client_order_id, 0)}")
+        if isinstance(error, asyncio.TimeoutError):
+            self.logger().debug(f"Timed out fetching status for order {order.client_order_id}. Retrying on the next poll.")
+        else:
+            self.logger().warning(f"Error fetching status update for the active order {order.client_order_id}: {error}.")
+        if not self.requires_explicit_order_not_found or self._is_order_not_found_during_status_update_error(error):
             await self._order_tracker.process_order_not_found(order.client_order_id)
 
     async def _handle_update_error_for_lost_order(self, order: InFlightOrder, error: Exception):
