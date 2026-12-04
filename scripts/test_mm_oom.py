@@ -45,6 +45,21 @@ done
     return out
 
 
+def start_process_observer(harness, bot, expected_pids):
+    # The observer shares the bot's PID namespace but has its own resource limits.
+    # Emulated amd64 tools on Docker Desktop also need writable temporary storage.
+    observer = harness.prefix + '-oom-observer'
+    docker('run', '-d', '--name', observer, '--pid', 'container:' + bot,
+           '--network', 'none', '--user', '10001:10001', '--read-only',
+           '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=1m',
+           '--memory', '32m', '--memory-swap', '32m', '--cpus', '.1',
+           '--entrypoint', 'sh', 'postgres:14-alpine', '-c', 'while :; do sleep 3600; done')
+    harness.containers.append(observer)
+    observed = children(observer)
+    assert set(expected_pids) == {'engine', 'api'} and observed == expected_pids, (expected_pids, observed)
+    return observer
+
+
 def memory_events(bot):
     return {k: int(v) for k, v in (line.split() for line in docker(
         'exec', bot, 'cat', '/sys/fs/cgroup/memory.events').stdout.splitlines())}
@@ -134,17 +149,8 @@ def run_case(image, scenario, directory, memory_mib):
             before, pids = h.state(), children(bot)
             observer = bot
             if scenario not in ('container', 'container-mm'):
-                # Independent observation must not allocate inside the cgroup
-                # being exhausted. Share only this fixture's PID namespace;
-                # retain separate hard memory/CPU limits and no network access.
-                observer = h.prefix + '-oom-observer'
-                docker('run', '-d', '--name', observer, '--pid', 'container:' + bot,
-                       '--network', 'none', '--user', '10001:10001', '--read-only',
-                       '--memory', '32m', '--memory-swap', '32m', '--cpus', '.1',
-                       '--entrypoint', 'sh', 'postgres:14-alpine', '-c', 'while :; do sleep 3600; done')
-                h.containers.append(observer)
+                observer = start_process_observer(h, bot, pids)
                 proof['independent_process_observer'] = dict(memory_bytes=32 * 1024**2, cpus=.1, network='none')
-                assert children(observer) == pids
             initial_start = json.loads(docker('inspect', bot).stdout)[0]['State']['StartedAt']
             counters = memory_events(bot)
             if scenario != 'container':

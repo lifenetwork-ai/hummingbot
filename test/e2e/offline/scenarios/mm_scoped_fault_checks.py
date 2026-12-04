@@ -130,6 +130,7 @@ def oom(harness):
         kernel_oom_proven,
         memory_events,
         release,
+        start_process_observer,
         stop_after_oom,
     )
 
@@ -146,12 +147,7 @@ def oom(harness):
          timeout=30, description='one partial native SELL fill and original fee committed before OOM')
     fills = exact_fills(harness)
     pids, counters = children(bot), memory_events(bot)
-    observer = harness.prefix + '-oom-observer'
-    docker('run', '-d', '--name', observer, '--pid', 'container:' + bot, '--network', 'none', '--user', '10001:10001',
-           '--read-only', '--memory', '32m', '--memory-swap', '32m', '--cpus', '.1', '--entrypoint', 'sh',
-           'postgres:14-alpine', '-c', 'while :; do sleep 3600; done')
-    harness.containers.append(observer)
-    assert children(observer) == pids
+    observer = start_process_observer(harness, bot, pids)
     started = json.loads(docker('inspect', bot).stdout)[0]['State']['StartedAt']
     arm(bot, 'engine', 'now')
     marker = release(bot, 'engine')

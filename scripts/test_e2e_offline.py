@@ -1096,7 +1096,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
             dict(connector_name='okx_perpetual', trading_pair='LIFE-USDT', amount='1', side=side)
             for side in (1, 2)]
         path.write_text(yaml.safe_dump(profiles))
-        self.control(initial_positions=[dict(instId='LIFE-USDT-SWAP', posSide=side, pos='100',
+        self.control(initial_positions=[dict(instId='LIFE-USDT-SWAP', posSide=side, mgnMode='cross', pos='100',
                                              avgPx='0.1', notionalUsd='10', lever='1', upl='0')
                                         for side in ('long', 'short')])
         self.env.update(ADMIN_API_ENABLED='true', ADMIN_BASIC_AUTH_ENABLED="true", ADMIN_API_USERNAME='operator', ADMIN_API_PASSWORD='offline-admin')
