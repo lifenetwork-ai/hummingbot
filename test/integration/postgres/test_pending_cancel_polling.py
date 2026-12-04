@@ -101,9 +101,11 @@ def test_acknowledged_spot_checks_exact_terminal_history_on_explicit_absence(
             install_guard(context.owner)
 
 
-def test_fully_filled_order_cannot_be_reopened_by_an_older_inflight_poll(acknowledged_spot):
+@pytest.mark.parametrize('proved,stale_state', [('filled', 'live'), ('filled', 'canceled'), ('canceled', 'filled')])
+def test_proved_terminal_order_survives_an_older_inflight_poll(acknowledged_spot, proved, stale_state):
     context, exchange, _, order, live = acknowledged_spot
     tracker = exchange._order_tracker
+    expected = OrderState.FILLED if proved == 'filled' else OrderState.CANCELED
 
     async def replay():
         entered, release = asyncio.Event(), asyncio.Event()
@@ -111,27 +113,32 @@ def test_fully_filled_order_cannot_be_reopened_by_an_older_inflight_poll(acknowl
         async def delayed(order):
             entered.set()
             await release.wait()
-            return {'code': '0', 'data': [live]}
+            return {'code': '0', 'data': [dict(live, state=stale_state, accFillSz='.1' if stale_state == 'filled' else '0')]}
 
         exchange._request_order_update.side_effect = delayed
         stale = asyncio.create_task(exchange._request_order_status(order))
         try:
             await entered.wait()
-            bill = spot_bill(1, '.1')
-            await tracker.apply_trade_update(exchange._trade_update_from_fill(order, bill))
-            filled = dict(live, state='filled', accFillSz='.1', uTime=bill['ts'])
-            await tracker.process_order_update(exchange._order_update_from_data(order, filled))
-            assert order.current_state is OrderState.FILLED and order.client_order_id not in exchange.in_flight_orders
+            terminal = dict(live, state=proved, uTime='1700000010001')
+            if proved == 'filled':
+                bill = spot_bill(1, '.1')
+                await tracker.apply_trade_update(exchange._trade_update_from_fill(order, bill))
+                terminal['accFillSz'] = '.1'
+            await tracker.process_order_update(exchange._order_update_from_data(order, terminal))
+            assert order.current_state is expected and order.client_order_id not in exchange.in_flight_orders
         finally:
             release.set()
             old_status = await stale
         await tracker.process_order_update(old_status)
+        await tracker.process_order_update(old_status._replace(new_state=OrderState.FAILED))
+        restored = type(order).from_json(order.to_json())
+        assert tracker._late_order_update(restored, old_status)
 
     context.loop.run_until_complete(replay())
-    assert tracker.fetch_cached_order(order.client_order_id).current_state is OrderState.FILLED
+    assert tracker.fetch_cached_order(order.client_order_id).current_state is expected
     with context.manager.get_new_session() as db:
-        assert db.get(Order, order.client_order_id).last_status == 'BuyOrderCompleted'
-        assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == 1
+        assert db.get(Order, order.client_order_id).last_status == ('BuyOrderCompleted' if proved == 'filled' else 'OrderCancelled')
+        assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == int(proved == 'filled')
 
 
 def test_history_fill_waits_for_receipts_and_can_be_projected_after_owner_loss(acknowledged_spot, monkeypatch):
@@ -226,7 +233,7 @@ def test_live_fill_receipts_survive_until_positive_terminal_status(managed_nativ
                   px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
     bills = []
 
-    async def read_fills(order, *, after=None, limit=100):
+    async def read_fills(order, *, after=None, limit=100, archive=False):
         rows = [bill for bill in reversed(bills) if after is None or int(bill['billId']) < int(after)]
         return dict(code='0', data=rows[:int(limit)])
 

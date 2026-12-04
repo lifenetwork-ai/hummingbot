@@ -70,9 +70,9 @@ def optional_decimal(value):
         return None
 
 
-def venue_update_ms(details):
-    value = str(details.get('uTime', ''))
-    if value.isascii() and value.isdigit():
+def venue_update_ms(details, field='uTime'):
+    value = str(details.get(field, ''))
+    if len(value) <= 19 and value.isascii() and value.isdigit():
         return int(value) or None
     return None
 

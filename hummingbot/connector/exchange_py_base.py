@@ -37,6 +37,8 @@ from hummingbot.logger import HummingbotLogger
 
 
 class ExchangePyBase(ExchangeBase, ABC):
+    poll_notifier_class = asyncio.Event
+    uses_exchange_ack_timestamp = False
     _logger = None
 
     SHORT_POLL_INTERVAL = 5.0
@@ -68,7 +70,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         self._throttler = AsyncThrottler(
             rate_limits=self.rate_limits_rules,
             limits_share_percentage=rate_limits_share_pct)
-        self._poll_notifier = asyncio.Event()
+        self._poll_notifier = self.poll_notifier_class()
         self._active_poll_notifier: Optional[asyncio.Event] = None
 
         # init Auth and Api factory
@@ -533,12 +535,20 @@ class ExchangePyBase(ExchangeBase, ABC):
             **kwargs,
         )
 
-        order_update: OrderUpdate = OrderUpdate(
+        evidence = None
+        if self.uses_exchange_ack_timestamp:
+            if update_timestamp:
+                evidence = {'venue_update_ms': round(update_timestamp * 1000)}
+            else:
+                update_timestamp = self.current_timestamp  # Retain the ACK, even when its venue time is unavailable.
+
+        order_update = OrderUpdate(
             client_order_id=order.client_order_id,
             exchange_order_id=str(exchange_order_id),
             trading_pair=order.trading_pair,
             update_timestamp=update_timestamp,
             new_state=OrderState.OPEN,
+            misc_updates=evidence,
         )
         from hummingbot.connector.markets_recorder import MarketsRecorder
         if MarketsRecorder.service_recorder_for(self) is not None:
@@ -819,7 +829,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         # Resets timestamps and events for status_polling_loop
         self._last_poll_timestamp = 0
         self._last_timestamp = 0
-        self._poll_notifier = asyncio.Event()
+        self._poll_notifier = self.poll_notifier_class()
 
         self.order_book_tracker.stop()
         if self._status_polling_task is not None:
@@ -928,14 +938,8 @@ class ExchangePyBase(ExchangeBase, ABC):
                 await notifier.wait()
                 # Consume before awaiting I/O: requests during this poll must
                 # remain set for one serial follow-up, not be overwritten.
-                notifier.clear()
                 self._active_poll_notifier = notifier
-                await self._update_time_synchronizer()
-
-                # the following method is implementation-specific
-                await self._status_polling_loop_fetch_updates()
-
-                self._last_poll_timestamp = self.current_timestamp
+                await self._run_status_poll(notifier)
             except asyncio.CancelledError:
                 raise
             except NotImplementedError:
@@ -952,6 +956,12 @@ class ExchangePyBase(ExchangeBase, ABC):
                 # stop_network replaces the notifier while the old task unwinds.
                 if self._active_poll_notifier is notifier:
                     self._active_poll_notifier = None
+
+    async def _run_status_poll(self, notifier):
+        notifier.clear()
+        await self._update_time_synchronizer()
+        await self._status_polling_loop_fetch_updates()
+        self._last_poll_timestamp = self.current_timestamp
 
     async def _update_time_synchronizer(self, pass_on_non_cancelled_error: bool = False):
         try:

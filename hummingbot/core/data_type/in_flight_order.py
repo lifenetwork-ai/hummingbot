@@ -119,6 +119,7 @@ class InFlightOrder:
 
         self.last_update_timestamp: float = creation_timestamp
         self._has_exchange_update = False
+        self.last_venue_update_ms = 0
 
         self.order_fills: Dict[str, TradeUpdate] = {}  # Dict[trade_id, TradeUpdate]
         self.last_fill_received_ns = 0  # Process-local fence for account reads after a fill.
@@ -249,12 +250,20 @@ class InFlightOrder:
         saved_time = float(data.get("last_update_timestamp", order.creation_timestamp))
         order.last_update_timestamp = saved_time
         order._has_exchange_update = not order.is_pending_create or saved_time != order.creation_timestamp
+        saved_venue_ms = data.get("last_venue_update_ms")
+        if type(saved_venue_ms) is int and saved_venue_ms > 0:
+            order.last_venue_update_ms = saved_venue_ms
         if order.order_fills:
             order.last_fill_received_ns = monotonic_ns()
             # Older checkpoints may have stored the last bill read from newest-first history.
-            order.last_update_timestamp = max(saved_time, max(trade.fill_timestamp for trade in order.order_fills.values()))
+            last_fill_time = max(trade.fill_timestamp for trade in order.order_fills.values())
+            order.last_update_timestamp = max(saved_time, last_fill_time)
             order._has_exchange_update = True
+            if order.last_venue_update_ms:
+                order.last_venue_update_ms = max(order.last_venue_update_ms, round(last_fill_time * 1000))
 
+        if data.get('managed_terminal_proved') is True and order.current_state in (OrderState.CANCELED, OrderState.FILLED):
+            order._managed_terminal_proved = True
         order.check_filled_condition()
         order.check_processed_by_exchange_condition()
 
@@ -282,6 +291,10 @@ class InFlightOrder:
             "last_update_timestamp": self.last_update_timestamp,
             "order_fills": {key: fill.to_json() for key, fill in self.order_fills.items()},
         }
+        if getattr(self, '_managed_terminal_proved', False) is True and self.current_state in (OrderState.CANCELED, OrderState.FILLED):
+            result['managed_terminal_proved'] = True
+        if self.last_venue_update_ms:
+            result["last_venue_update_ms"] = self.last_venue_update_ms
         if include_fee_totals:
             result['cumulative_fee_paid_base'] = float(self.cumulative_fee_paid(self.base_asset))
             result['cumulative_fee_paid_quote'] = float(self.cumulative_fee_paid(self.quote_asset))
@@ -336,6 +349,15 @@ class InFlightOrder:
             self.logger().exception(f"Error calculating fee paid in {token}.")
         return total_fee_in_token
 
+    def observe_venue_update(self, update: OrderUpdate):
+        """Only a correlated exchange clock can establish frozen-collateral coverage."""
+        evidence = update.misc_updates
+        if not evidence or not self.exchange_order_id or self.exchange_order_id != update.exchange_order_id:
+            return
+        stamp = evidence.get('venue_update_ms')
+        if type(stamp) is int and stamp > self.last_venue_update_ms:
+            self.last_venue_update_ms = stamp
+
     def update_with_order_update(self, order_update: OrderUpdate) -> bool:
         """
         Updates the in flight order with an order update (from REST API or WS API)
@@ -349,6 +371,8 @@ class InFlightOrder:
 
         if self.exchange_order_id is None and order_update.exchange_order_id is not None:
             self.update_exchange_order_id(order_update.exchange_order_id)
+
+        self.observe_venue_update(order_update)
 
         # A resting or partially filled order can still have a cancellation in
         # flight. Only terminal venue evidence resolves the managed cancel.
@@ -383,6 +407,8 @@ class InFlightOrder:
         self.executed_amount_base += trade_update.fill_base_amount
         self.executed_amount_quote += trade_update.fill_quote_amount
 
+        if self.last_venue_update_ms:
+            self.last_venue_update_ms = max(self.last_venue_update_ms, round(trade_update.fill_timestamp * 1000))
         self._record_exchange_time(trade_update.fill_timestamp)
         self.check_filled_condition()
 

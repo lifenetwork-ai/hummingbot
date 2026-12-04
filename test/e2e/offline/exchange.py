@@ -511,7 +511,7 @@ class Exchange:
                     self.cancel_pending_visibility[identity] -= 1
                     self.cancel_pending_visibility_served += 1
             return self.ok(rows)
-        if path == "/api/v5/trade/fills":
+        if path in ("/api/v5/trade/fills", "/api/v5/trade/fills-history"):
             if self.terminal_read_delay_seconds:
                 order = next((row for row in self.orders.values() if row['ordId'] == request.query.get('ordId')), None)
                 await self._delay_terminal_read(order, observed)
@@ -595,7 +595,7 @@ class Exchange:
                         self.quote_activity.terminal(client_id, 'canceled')
                     await self.broadcast(self.event(order))
                     await self.release.wait()
-                    return self.ok([dict(clOrdId=client_id, ordId=order['ordId'], sCode='0', sMsg='')])
+                    return self.ok([dict(clOrdId=client_id, ordId=order['ordId'], sCode='0', sMsg='', ts=order['cTime'])])
             if market_close:
                 if self.cleanup_status_not_found_reads:
                     self.cleanup_hidden_status_reads[client_id] = self.cleanup_status_not_found_reads
@@ -624,7 +624,7 @@ class Exchange:
                 await self.broadcast(self.event(order))
             await self.release.wait()
             await self.broadcast(self.event(order))
-            return self.ok([{"clOrdId": client_id, "ordId": order["ordId"], "sCode": "0", "sMsg": ""}])
+            return self.ok([{"clOrdId": client_id, "ordId": order["ordId"], "sCode": "0", "sMsg": "", "ts": order["cTime"]}])
         if path in ("/api/v5/trade/cancel-order", "/api/v5/trade/cancel-batch-orders"):
             received_ns = time.monotonic_ns()
             activity = self.quote_activity

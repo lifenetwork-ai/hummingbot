@@ -31,7 +31,7 @@ from hummingbot.model.runtime_journal import (
 MAX_ATTEMPTS = 64
 MAX_RECOVERY_WORKERS = 3
 PAGE_SIZE = 100
-MAX_FILL_PAGES = 10
+MAX_ORDER_PROOF_PAGES = 10
 MANUAL_PROOFS = frozenset({'recovery_order_identity_mismatch', 'recovery_position_side_mismatch',
                           'recovery_fill_identity_mismatch', 'recovery_fill_conflict', 'recovery_fill_fee_invalid',
                            'recovery_account_binding_changed', 'recovery_position_application_conflict'})
@@ -116,19 +116,34 @@ def decode_order_evidence(connector, order, actual):
 
 
 async def read_spot_terminal_history(connector, order):
-    response = await connector._request_recovery_order_history(order)
-    if not isinstance(response, dict):
-        raise IOError('recovery_order_history_unavailable')
-    rows = response.get('data')
-    if (str(response.get('code')) != '0' or not isinstance(rows, list) or len(rows) > PAGE_SIZE
-            or any(not isinstance(row, dict) for row in rows)):
-        raise IOError('recovery_order_history_unavailable')
-    matches = [row for row in rows if row.get('clOrdId') == order.client_order_id]
-    if not matches:
+    actual = after = None
+    for _ in range(MAX_ORDER_PROOF_PAGES):
+        response = await connector._request_recovery_order_history(order, **({'after': after} if after else {}))
+        rows = response.get('data') if isinstance(response, dict) else None
+        if (not isinstance(rows, list) or str(response.get('code')) != '0' or len(rows) > PAGE_SIZE
+                or any(not isinstance(row, dict) for row in rows)):
+            raise IOError('recovery_order_history_unavailable')
+        cursor = int(after) if after else None
+        for row in rows:
+            if after or len(rows) == PAGE_SIZE:
+                order_id = str(row.get('ordId') or '')
+                if not 0 < len(order_id) <= 64 or not order_id.isascii() or not order_id.isdecimal():
+                    raise IOError('recovery_order_history_cursor_invalid')
+                value = int(order_id)
+                if value <= 0 or cursor is not None and value >= cursor:
+                    raise IOError('recovery_order_history_cursor_invalid')
+                cursor = value
+            if row.get('clOrdId') == order.client_order_id:
+                if actual is not None:
+                    raise SubmissionBlocked('recovery_order_identity_mismatch')
+                actual = row
+        if len(rows) < PAGE_SIZE:
+            break
+        after = str(cursor)
+    else:
+        raise IOError('recovery_order_history_scope_incomplete')
+    if actual is None:
         raise OKXOrderNotFoundError('No positive order evidence in the bounded OKX history read')
-    if len(matches) != 1:
-        raise SubmissionBlocked('recovery_order_identity_mismatch')
-    actual = matches[0]
     try:
         created_ms, updated_ms = int(actual['cTime']), int(actual['uTime'])
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -164,9 +179,11 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
     # The identity is positive evidence; the tracker still receives state only
     # after complete trade proof. This also enables the native fills endpoint.
     order.update_exchange_order_id(str(first['ordId']))
+    # Select once so all pages cover the same window, including long-lived orders.
+    archive = time.time() - order.creation_timestamp >= 2 * 86400
     after, observed = None, {}
-    for _ in range(MAX_FILL_PAGES):
-        response = await connector._request_order_fills(order, after=after, limit=PAGE_SIZE)
+    for _ in range(MAX_ORDER_PROOF_PAGES):
+        response = await connector._request_order_fills(order, after=after, limit=PAGE_SIZE, archive=archive)
         if str(response.get('code')) != '0' or not isinstance(response.get('data'), list):
             raise IOError('recovery_fills_unavailable')
         page = response['data']
@@ -201,8 +218,10 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
         raise IOError('recovery_order_history_changed')
     if str(first['ordId']) != str(last['ordId']) or sum((t.fill_base_amount for t in observed.values()), Decimal(0)) != filled:
         raise IOError('recovery_fill_coverage_incomplete')
-    return (OrderUpdate(order.trading_pair, int(last['uTime']) / 1000, state,
-                        order.client_order_id, order.exchange_order_id, {'venue_order': last}), list(observed.values()))
+    updated_ms = int(last['uTime'])
+    update = OrderUpdate(order.trading_pair, updated_ms / 1000, state, order.client_order_id, order.exchange_order_id,
+                         {'venue_order': last, 'venue_update_ms': updated_ms})
+    return update, list(observed.values())
 
 
 def durable_fills(connection, identity, trades, *, missing_ok=False):

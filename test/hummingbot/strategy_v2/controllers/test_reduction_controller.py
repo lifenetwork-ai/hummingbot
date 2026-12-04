@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from hummingbot.connector.okx_account_poll import OKXAccountPoll
 from hummingbot.connector.okx_reduction_fee import FeeObservation
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
@@ -60,8 +61,7 @@ def maker(long='0', short='0', *, levels=1, **updates):
     connector.name, connector.position_mode = 'okx_perpetual', PositionMode.HEDGE
     connector.post_only_close_cancel_ms.return_value = None
     from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
-    connector._poll_notifier = asyncio.Event()
-    connector._position_refresh_notifier = asyncio.Event()
+    connector._poll_notifier = OKXAccountPoll()
     connector.request_position_refresh.side_effect = lambda: OkxPerpetualDerivative.request_position_refresh(connector)
     connector.position_snapshot_times = {'BTC-USDT': 1000}
     connector.position_absence_times = {('BTC-USDT', side): 1000
@@ -533,7 +533,7 @@ async def test_fee_worker_failure_clears_authority_and_stop_joins_the_worker(mon
 
 def test_healthy_ws_does_not_leave_an_absent_hedge_leg_waiting_for_the_120_second_rest_cycle():
     controller, connector, _ = maker('1', '0')
-    connector._poll_notifier = asyncio.Event()
+    connector._poll_notifier = OKXAccountPoll()
     controller.market_data_provider.time.return_value = 1011
     connector.position_observations['long']['observed_at'] = 1011
     # A fresh LONG WS update says nothing about the absent SHORT leg. The full
@@ -557,7 +557,7 @@ def test_healthy_ws_does_not_leave_an_absent_hedge_leg_waiting_for_the_120_secon
 @pytest.mark.asyncio
 async def test_position_refresh_worker_is_joined_on_stop_without_calling_rest_itself():
     controller, connector, _ = maker('1', '0')
-    connector._poll_notifier = asyncio.Event()
+    connector._poll_notifier = OKXAccountPoll()
     controller.market_data_provider.time.return_value = 1006
     task = controller._reduction_position_task = asyncio.create_task(controller.poll_reduction_positions())
     await asyncio.wait_for(connector._poll_notifier.wait(), timeout=1)

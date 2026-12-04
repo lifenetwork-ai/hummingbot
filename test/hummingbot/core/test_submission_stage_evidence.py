@@ -513,7 +513,7 @@ async def test_native_admission_and_place_are_separate_and_place_does_not_confir
         now[0] += 40_000_000
         return '123', 12
 
-    actor = SimpleNamespace(_place_order=place, _order_tracker=Mock())
+    actor = SimpleNamespace(_place_order=place, _order_tracker=Mock(), uses_exchange_ack_timestamp=False)
     assert await ExchangePyBase._place_order_and_process_update(actor, order) == '123'
     spans = tracer.snapshot()['submission_recent']
     assert [(r['operation'], r['duration_ms']) for r in spans] == [

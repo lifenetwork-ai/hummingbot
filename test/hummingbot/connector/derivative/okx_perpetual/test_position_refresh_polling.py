@@ -26,8 +26,8 @@ async def test_position_refresh_during_native_poll_only_repeats_the_required_rea
     connector._update_order_status = AsyncMock()
     fetch = connector._status_polling_loop_fetch_updates
 
-    async def observe_poll():
-        await fetch()
+    async def observe_poll(**kwargs):
+        await fetch(**kwargs)
         completed.put_nowait(None)
 
     connector._status_polling_loop_fetch_updates = observe_poll
@@ -45,7 +45,8 @@ async def test_position_refresh_during_native_poll_only_repeats_the_required_rea
         assert connector._update_positions.await_count == (2 if during == 'positions' else 1)
         assert connector.request_position_refresh()  # Idle worker still wakes.
         await asyncio.wait_for(completed.get(), 1)
-        assert connector._update_balances.await_count == 2
+        connector._update_balances.assert_awaited_once()
+        assert connector._update_positions.await_count == (3 if during == 'positions' else 2)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -149,7 +150,7 @@ async def test_requests_during_a_position_read_coalesce_into_one_serial_followup
         release.set()
         await asyncio.wait_for(task, 1)
         assert reads == 2 and peak == 1 and active == 0
-        assert not connector._position_refresh_notifier.is_set()
+        assert not connector._poll_notifier.refresh.is_set()
         for method in ('_update_trade_history', '_update_order_status', '_update_balances'):
             getattr(connector, method).assert_awaited_once()
     finally:
@@ -201,3 +202,38 @@ async def test_failed_or_cancelled_poll_drains_all_native_readers(failure):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_spot_post_fill_balance_can_refresh_while_order_status_waits():
+    import time
+
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
+    connector = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    balances = asyncio.Queue()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def signed(*args, **kwargs):
+        balances.put_nowait(1)
+        return {'code': '0', 'data': [{'uTime': '1700000001000', 'details': []}]}
+
+    async def status():
+        entered.set()
+        await release.wait()
+
+    connector._api_request = signed
+    connector._update_order_status = status
+    connector._update_time_synchronizer = AsyncMock()
+    connector._poll_notifier.set()
+    task = asyncio.create_task(connector._status_polling_loop())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(balances.get(), 2)
+        connector.request_fill_confirmation(time.monotonic_ns())
+        await asyncio.wait_for(balances.get(), 1)
+        assert not release.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await connector._web_assistants_factory.close()

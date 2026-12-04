@@ -125,8 +125,9 @@ async def test_fill_uses_execution_time_with_legacy_fallback(connector, transpor
     if transport == 'rest':
         trade = connector._parse_trade_update(row, order) if perp else connector._trade_update_from_fill(order, row)
     else:
-        connector._order_tracker = SimpleNamespace(all_fillable_orders={'entry': order}, all_updatable_orders={},
-                                                   apply_trade_update=AsyncMock())
+        connector._order_tracker.start_tracking_order(order)
+        connector._order_tracker.stop_tracking_order(order.client_order_id)
+        connector._order_tracker.apply_trade_update = AsyncMock()
         if perp:
             await connector._process_order_event_message(row)
         else:

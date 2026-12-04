@@ -1419,7 +1419,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 continue
             order = self._acknowledged_entry(connector, config, identities)
             if (order is None or order.order_type != OrderType.LIMIT_MAKER
-                    or not 0 < order.last_update_timestamp <= int(updated) * 1e-3):
+                    or not 0 < order.last_venue_update_ms <= int(updated)):
                 continue
             if config.connector_name == 'okx_perpetual' and (
                     order.position != PositionAction.OPEN or order.leverage != config.leverage

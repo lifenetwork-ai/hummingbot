@@ -16,7 +16,9 @@ from hummingbot.connector.okx_account_observations import (
     apply_balance_detail,
     apply_private_account_update,
     refresh_account_balances,
+    venue_update_ms,
 )
+from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.connector.okx_order_status import (
     REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
@@ -25,6 +27,7 @@ from hummingbot.connector.okx_order_status import (
     fill_timestamp,
     max_limit_order_size,
     order_status_data,
+    order_update_evidence,
 )
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
@@ -38,10 +41,11 @@ from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 
-class OkxExchange(ExchangePyBase):
+class OkxExchange(OKXAccountPolling, ExchangePyBase):
 
     web_utils = web_utils
     requires_explicit_order_not_found = True
+    uses_exchange_ack_timestamp = True
 
     def __init__(self,
                  okx_api_key: str,
@@ -73,8 +77,8 @@ class OkxExchange(ExchangePyBase):
         self._account_equity_version = (0, None)
         self.frozen_quote_observation = None
         self.account_balance_update_event = asyncio.Event()
-        self._balance_confirmation_requested_ns = 0
-        self._balance_confirmation_pending = False
+        self._last_confirmation_requested_ns = 0
+        self._fill_confirmation_pending = False
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     @property
@@ -243,7 +247,8 @@ class OkxExchange(ExchangePyBase):
             if str(data["sCode"]) in REVIEWED_ORDER_REJECTION_CODES:
                 check_order_submission(exchange_order_id, order_id)
             raise IOError(f"Error submitting order {order_id}: {data['sMsg']}")
-        return str(data["ordId"]), self.current_timestamp
+        stamp = venue_update_ms(data, "ts") if data.get("clOrdId") == order_id else None
+        return str(data["ordId"]), (stamp or 0) / 1000
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         """
@@ -295,21 +300,13 @@ class OkxExchange(ExchangePyBase):
         ticker_data, *_ = resp_json["data"]
         return float(ticker_data["last"])
 
-    def request_fill_confirmation(self, fill_received_ns):
-        """Read immediately for a new fill, then retry at the short cadence while proof is missing."""
-        self._balance_confirmation_pending = True
-        if fill_received_ns > self._balance_confirmation_requested_ns:
-            self._balance_confirmation_requested_ns = fill_received_ns
-            self._poll_notifier.set()
-
-    def _get_poll_interval(self, timestamp: float) -> float:
-        if self._balance_confirmation_pending:
-            return self.SHORT_POLL_INTERVAL
-        return super()._get_poll_interval(timestamp)
+    async def _status_polling_loop_fetch_updates(self, *, confirmation_only=False):
+        other_reads = () if confirmation_only else (self._update_order_status,)
+        await self._poll_notifier.read(self._update_all_balances, *other_reads)
 
     async def _update_balances(self):
         async with self._balance_read_lock:
-            self._balance_confirmation_pending = False
+            self._fill_confirmation_pending = False
             await refresh_account_balances(self, self._api_request(
                 path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))
 
@@ -364,19 +361,19 @@ class OkxExchange(ExchangePyBase):
             is_auth_required=True,
             limit_id=CONSTANTS.OKX_ORDER_DETAILS_LIMIT_ID)
 
-    async def _request_recovery_order_history(self, order: InFlightOrder) -> Dict[str, Any]:
+    async def _request_recovery_order_history(self, order: InFlightOrder, *, after=None) -> Dict[str, Any]:
         created_ms = int(order.creation_timestamp * 1000)
         return await self._api_get(
             path_url=CONSTANTS.OKX_ORDER_HISTORY_PATH,
             params={"instType": "SPOT", "instId": await self.exchange_symbol_associated_to_pair(order.trading_pair),
                     "ordType": "post_only", "begin": str(max(0, created_ms - 60000)),
-                    "end": str(created_ms + 60000), "limit": "100"},
+                    "end": str(created_ms + 60000), "limit": "100", **({"after": after} if after is not None else {})},
             is_auth_required=True)
 
-    async def _request_order_fills(self, order: InFlightOrder, *, after=None, limit=None) -> Dict[str, Any]:
+    async def _request_order_fills(self, order: InFlightOrder, *, after=None, limit=None, archive=False) -> Dict[str, Any]:
         return await self._api_request(
             method=RESTMethod.GET,
-            path_url=CONSTANTS.OKX_TRADE_FILLS_PATH,
+            path_url=CONSTANTS.OKX_TRADE_FILLS_HISTORY_PATH if archive else CONSTANTS.OKX_TRADE_FILLS_PATH,
             params={
                 "instType": "SPOT",
                 "instId": await self.exchange_symbol_associated_to_pair(order.trading_pair),
@@ -423,7 +420,7 @@ class OkxExchange(ExchangePyBase):
             order_data = await read_spot_terminal_history(self, tracked_order)
             decode_order_evidence(self, tracked_order, order_data)
             update = self._order_update_from_data(tracked_order, order_data)
-            return update._replace(misc_updates={'venue_order': order_data, 'spot_terminal_history': True})
+            return update._replace(misc_updates={**(update.misc_updates or {}), 'venue_order': order_data, 'spot_terminal_history': True})
         return self._order_update_from_data(tracked_order, order_data)
 
     def _order_update_from_data(self, tracked_order: InFlightOrder, order_data) -> OrderUpdate:
@@ -436,7 +433,7 @@ class OkxExchange(ExchangePyBase):
             trading_pair=tracked_order.trading_pair,
             update_timestamp=int(order_data["uTime"]) * 1e-3,
             new_state=new_state,
-            misc_updates={'venue_order': order_data} if getattr(tracked_order, '_managed_recovery_order', False) else None,
+            misc_updates=order_update_evidence(tracked_order, order_data),
         )
         return order_update
 
@@ -451,8 +448,8 @@ class OkxExchange(ExchangePyBase):
                         order_status = CONSTANTS.ORDER_STATE[data["state"]]
                         client_order_id = data["clOrdId"]
                         trade_id = data["tradeId"]
-                        fillable_order = self._order_tracker.all_fillable_orders.get(client_order_id)
-                        updatable_order = self._order_tracker.all_updatable_orders.get(client_order_id)
+                        fillable_order = self._order_tracker.fetch_fillable_order(client_order_id)
+                        updatable_order = self._order_tracker.fetch_updatable_order(client_order_id)
 
                         if (fillable_order is not None
                                 and order_status in [OrderState.PARTIALLY_FILLED, OrderState.FILLED]
@@ -483,7 +480,7 @@ class OkxExchange(ExchangePyBase):
                                 new_state=order_status,
                                 client_order_id=updatable_order.client_order_id,
                                 exchange_order_id=str(data["ordId"]),
-                                misc_updates={'venue_order': data} if getattr(updatable_order, '_managed_recovery_order', False) else None,
+                                misc_updates=order_update_evidence(updatable_order, data),
                             )
                             self._order_tracker.process_order_update(order_update=order_update)
 

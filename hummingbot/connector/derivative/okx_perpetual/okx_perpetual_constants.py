@@ -131,6 +131,7 @@ REST_QUERY_ACTIVE_ORDER = {METHOD: GET,
                            ENDPOINT: REST_PLACE_ACTIVE_ORDER[ENDPOINT]}
 REST_USER_TRADE_RECORDS = {METHOD: GET,
                            ENDPOINT: f"/api/{REST_API_VERSION}/trade/fills"}
+REST_USER_TRADE_HISTORY = f"/api/{REST_API_VERSION}/trade/fills-history"
 REST_BILLS_DETAILS = {METHOD: GET,
                       ENDPOINT: f"/api/{REST_API_VERSION}/account/bills"}
 REST_BILLS_ARCHIVE = {METHOD: GET, ENDPOINT: f"/api/{REST_API_VERSION}/account/bills-archive"}

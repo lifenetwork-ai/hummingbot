@@ -1206,6 +1206,10 @@ async def test_acknowledged_spot_buy_does_not_charge_frozen_quote_twice(monkeypa
     host.hb.trading_core.strategy.controllers = {cid: controller}
     venue = OkxExchange('', '', '', trading_pairs=['LIFE-USDT'], trading_required=False)
     try:
+        # Only an authenticated native observation dates the collateral of a restored quote.
+        update = venue._order_update_from_data(resident.order, dict(
+            clOrdId=resident.order.client_order_id, ordId=resident.order.exchange_order_id, state='live', uTime='1000000'))
+        resident.order.update_with_order_update(update)
         for asset, available, frozen in [('USDT', '40', '60'), ('LIFE', '1000', '0')]:
             venue._update_balance_from_details(dict(ccy=asset, eq='', availEq='', availBal=available, frozenBal=frozen, uTime='1001000'))
         resident.connector.get_balance.side_effect = venue.get_balance
@@ -1254,7 +1258,8 @@ async def test_acknowledged_spot_buy_does_not_charge_frozen_quote_twice(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeypatch):
+@pytest.mark.parametrize('ack_ms', ['1000300', None, 'invalid'])
+async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeypatch, ack_ms):
     from dataclasses import replace
     from test.hummingbot.strategy_v2.controllers.test_reduction_controller import maker
 
@@ -1290,13 +1295,38 @@ async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeyp
     state[0] = replace(state[0], executors=tuple(rows))
     fields = dict(ccy='USDT', eq='100', availEq='40.6', frozenBal='59.4', uTime='1001000')
     try:
+        venue._set_current_timestamp(1000)
+        venue._contract_sizes['BTC-USDT'] = Decimal('.001')
+        acknowledged = orders[0]
+        acknowledged.current_state = OrderState.PENDING_CREATE
+        venue._order_tracker.start_tracking_order(acknowledged)
+        row = dict(clOrdId='buy_0', ordId='venue-1', sCode='0')
+        if ack_ms is not None:
+            row['ts'] = ack_ms
+        venue._api_post = AsyncMock(return_value={'code': '0', 'data': [row]})
+        # Drive the native POST and await the same tracker task as managed sends.
+        tasks = []
+        submit = venue._order_tracker.process_order_update
+
+        def capture(update):
+            tasks.append(submit(update))
+            return tasks[-1]
+
+        monkeypatch.setattr(venue._order_tracker, 'process_order_update', capture)
+        await venue._place_order_and_process_update(acknowledged, position_action=PositionAction.OPEN)
+        await asyncio.gather(*tasks)
         with session_order_scope(host.mm_session.id, host.mm_session.generation, level_id='buy_1'):
+            venue._update_balance_from_details({**fields, 'ordFrozen': '59.4', 'uTime': '1000100'})
+            assert not host.mm_runtime_order_ready(connector, orders[1])
+            venue._update_balance_from_details({**fields, 'ordFrozen': '59.4'})
+            assert host.mm_runtime_order_ready(connector, orders[1]) == (ack_ms == '1000300')
+            await venue._process_order_event_message(dict(state='live', clOrdId='buy_0', ordId='venue-1', side='buy',
+                                                          posSide='long', uTime='1000300'))
+            await asyncio.gather(*tasks)
+            assert host.mm_runtime_order_ready(connector, orders[1])
             venue._update_balance_from_details(fields)
             assert not host.mm_runtime_order_ready(connector, orders[1])
             venue._update_balance_from_details({**fields, 'ordFrozen': '59.4'})
-            assert host.mm_runtime_order_ready(connector, orders[1])
-            venue._contract_sizes['BTC-USDT'] = Decimal('.001')
-            venue._order_tracker.start_tracking_order(orders[0])
             bills = [dict(tradeId=str(i), billId=str(i), ordId='venue-1', posSide='long', fillSz='1',
                           fillPx='99', fee='-.001', feeCcy='USDT', ts=str(stamp))
                      for i, stamp in [(2, 1003000), (1, 1001000)]]
@@ -1305,7 +1335,10 @@ async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeyp
             orders[0].update_with_order_update(OrderUpdate('BTC-USDT', 1001, OrderState.PARTIALLY_FILLED, 'buy_0'))
             assert orders[0].last_update_timestamp == 1003
             legacy = {**orders[0].to_json(), 'last_update_timestamp': 1001}
-            assert InFlightOrder.from_json(legacy).last_update_timestamp == 1003
+            assert InFlightOrder.from_json(legacy).last_venue_update_ms == 1003000
+            del legacy['last_venue_update_ms']
+            restored = InFlightOrder.from_json(legacy)
+            assert restored.last_update_timestamp == 1003 and restored.last_venue_update_ms == 0
             assert not host.mm_runtime_order_ready(connector, orders[1])
             venue._update_balance_from_details({**fields, 'ordFrozen': '59.4', 'uTime': '1003000'})
             assert host.mm_runtime_order_ready(connector, orders[1])

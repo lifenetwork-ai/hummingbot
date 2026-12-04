@@ -5,6 +5,7 @@ from time import monotonic
 
 from cachetools import TTLCache
 
+from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.trading_rule import s_decimal_max
 
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
@@ -38,6 +39,15 @@ async def fill_pages(request_page, *, order_id=None):
         if len(rows) < FILL_PAGE_SIZE:
             return
         after = str(rows[-1]['billId'])
+
+
+def order_update_evidence(order, row):
+    evidence = {'venue_order': row} if getattr(order, '_managed_recovery_order', False) else {}
+    if row.get('clOrdId') == order.client_order_id:
+        stamp = venue_update_ms(row)
+        if stamp:
+            evidence['venue_update_ms'] = stamp
+    return evidence or None
 
 
 def fill_timestamp(row, fallback):

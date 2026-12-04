@@ -1,5 +1,6 @@
 """Venue proof uses native Spot/contract conversions and exact original fees."""
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from decimal import Decimal
@@ -225,3 +226,106 @@ async def test_older_rest_snapshot_cannot_regress_a_newer_native_terminal_state(
     order.order_fills['not-visible-yet'] = trades[0]
     with pytest.raises(IOError, match='Newer'):
         proof_covers_local(order, OrderUpdate('BTC-USDT', 1700000001, OrderState.OPEN, 'client', 'venue'), trades)
+
+
+@pytest.mark.asyncio
+async def test_spot_history_finds_exact_order_on_the_second_page(monkeypatch):
+    from hummingbot.core import order_submission_guard
+
+    connector, order, status, _ = venue(False)
+    order.current_state = OrderState.OPEN
+    order._managed_recovery_order = True
+    order.update_exchange_order_id('700')
+    connector._order_tracker.start_tracking_order(order)
+    monkeypatch.setattr(order_submission_guard, 'acknowledged_managed_order', lambda current: current is order)
+    connector._request_order_update = AsyncMock(return_value={'code': '51603', 'data': []})
+    match = dict(status, ordId='700', cTime='1700000000000', tdMode='cash')
+    other = [dict(match, clOrdId=f'other-{i}', ordId=str(801 - i)) for i in range(100)]
+    pages = []
+
+    async def history(*, params, **kwargs):
+        pages.append(dict(params))
+        return {'code': '0', 'data': [match] if params.get('after') == other[-1]['ordId'] else other}
+
+    connector._api_get = history
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT')
+    update = await connector._request_order_status(order)
+    assert update.new_state is OrderState.FILLED
+    assert pages == [pages[0], {**pages[0], 'after': other[-1]['ordId']}]
+    assert 'after' not in pages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('days,route', [(1, 'fills'), (4, 'fills-history')])
+async def test_order_age_selects_a_scoped_fill_endpoint(perpetual, days, route):
+    connector, order, status, fill = venue(perpetual)
+    age = int(time.time() - days * 86400)
+    order.creation_timestamp = age
+    status['uTime'] = str((age + 1) * 1000)
+    fill['ts'] = status['uTime']
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value=status['instId'])
+    paths = []
+
+    async def transport(*, path_url, params, is_auth_required, **kwargs):
+        assert is_auth_required and params['ordId'] == 'venue' and params['instId'] == status['instId']
+        assert params['instType'] == ('SWAP' if perpetual else 'SPOT')
+        if route == 'fills-history':
+            assert 'clOrdId' not in params
+        paths.append(path_url)
+        return {'code': '0', 'data': [fill] if path_url == f'/api/v5/trade/{route}' else []}
+
+    if perpetual:
+        connector._api_get = transport
+    else:
+        connector._api_request = transport
+    connector._request_order_fills = type(connector)._request_order_fills.__get__(connector)
+    await read_order_proof(connector, order, spot_history=True)
+    assert paths == [f'/api/v5/trade/{route}']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['replayed-page', 'ambiguous-client-id', 'no-cursor', 'scope-limit', 'bad-response'])
+async def test_spot_history_requires_complete_unambiguous_pagination(monkeypatch, case):
+    from hummingbot.core import automatic_recovery
+
+    connector, order, status, _ = venue(False)
+    match = dict(status, cTime='1700000000000', tdMode='cash', ordId='800')
+    page = [dict(match, clOrdId=f'other-{i}', ordId=str(800 - i)) for i in range(100)]
+    page[0] = match
+    next_page = [dict(match, ordId='700')]
+    expected = 'recovery_order_identity_mismatch'
+    if case == 'replayed-page':
+        next_page, expected = page, 'recovery_order_history_cursor_invalid'
+    elif case == 'no-cursor':
+        page[-1]['ordId'], expected = '', 'recovery_order_history_cursor_invalid'
+    elif case == 'scope-limit':
+        monkeypatch.setattr(automatic_recovery, 'MAX_ORDER_PROOF_PAGES', 1)
+        expected = 'recovery_order_history_scope_incomplete'
+    elif case == 'bad-response':
+        expected = 'recovery_order_history_unavailable'
+    connector._request_recovery_order_history = AsyncMock(side_effect=[
+        {'code': '0', 'data': page}, {'code': '50013' if case == 'bad-response' else '0', 'data': next_page}])
+    with pytest.raises((IOError, SubmissionBlocked), match=expected):
+        await automatic_recovery.read_spot_terminal_history(connector, order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('swap', [False, True])
+@pytest.mark.parametrize('timestamp,ack_client,expected', [('1000300', 'client', 1000.3),
+                                                           (None, 'client', 0), ('bad', 'client', 0),
+                                                           ('1000300', 'other', 0)])
+async def test_native_ack_separates_accepted_order_id_from_collateral_time(swap, timestamp, ack_client, expected):
+    connector, order, _, _ = venue(swap)
+    connector._set_current_timestamp(1000)
+    row = {'sCode': '0', 'ordId': '123', 'clOrdId': ack_client, 'ts': timestamp}
+    transport = AsyncMock(return_value={'code': '0', 'data': [row]})
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP' if swap else 'BTC-USDT')
+    if swap:
+        connector._api_post = transport
+    else:
+        connector._api_request = transport
+    result = await connector._place_order(order.client_order_id, order.trading_pair, order.amount, order.trade_type,
+                                          order.order_type, order.price, position_action=PositionAction.OPEN)
+    assert result == ('123', expected)
+    transport.assert_awaited_once()

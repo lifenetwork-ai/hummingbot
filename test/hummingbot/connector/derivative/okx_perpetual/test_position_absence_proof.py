@@ -498,7 +498,8 @@ async def test_net_position_event_invalidates_both_hedge_absence_proofs():
     assert not connector.position_absence_times
     with pytest.raises(ValueError, match='reduction_position_unavailable'):
         controller._reduction_venue()
-    assert controller.request_reduction_position_refresh()
+    assert connector._poll_notifier.refresh.is_set()
+    assert not controller.request_reduction_position_refresh()  # The conflict already requested the signed read.
 
 
 @pytest.mark.asyncio
@@ -599,6 +600,7 @@ async def test_same_fill_can_retry_positions_while_a_native_history_read_is_busy
     for name in ('_update_order_status', '_update_balances', '_update_time_synchronizer'):
         monkeypatch.setattr(connector, name, AsyncMock())
     assert not controller._entry_account_covers_fill(executor, 1081, received, 21)
+    connector._poll_notifier.set()  # A regular poll is also due.
     poll = asyncio.create_task(connector._status_polling_loop())
     try:
         assert await asyncio.wait_for(reads.get(), 2) == 20
@@ -667,7 +669,135 @@ async def test_failed_ws_application_cannot_reuse_a_fresh_old_position_observati
         assert ('BTC-USDT', PositionSide.SHORT) in connector.position_absence_times
         with pytest.raises(ValueError, match='reduction_position_unavailable'):
             controller._reduction_venue()
-        assert controller.request_reduction_position_refresh()
+        assert connector._poll_notifier.refresh.is_set()
+        assert not controller.request_reduction_position_refresh()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_invalid_eth_preserves_btc_close_from_same_private_frame():
+    _, connector = configured()
+    btc = dict(position(amount='2'), uTime='1000')
+    await read_positions(connector, btc)
+    connector.trading_pairs.append('ETH-USDT')
+    eth = dict(position(amount='3'), instId='ETH-USDT-SWAP', uTime='1100')
+    closed = dict(btc, pos='0', uTime='1200')
+
+    async def feed():
+        yield {'arg': {'channel': 'positions'}, 'data': [eth, closed]}
+
+    connector._iter_user_event_queue = feed
+    connector._sleep = AsyncMock()
+    await connector._user_stream_event_listener()
+    connector._sleep.assert_not_awaited()
+    assert not connector.account_positions
+
+
+@pytest.mark.asyncio
+async def test_pre_conflict_hedge_messages_cannot_reinstate_stale_authority():
+    ctl, connector = configured()
+    rows = [dict(position('long', '2'), uTime='1000', tradeId='30'),
+            dict(position('short', '1'), uTime='1000', tradeId='31')]
+    await read_positions(connector, *rows)
+    assert ctl._reduction_venue() == (Decimal('.2'), Decimal('.1'))
+    await connector._process_account_position_event(dict(position('net', '0'), uTime='2000'))
+    with pytest.raises(ValueError):
+        ctl._reduction_venue()
+    for row in rows:
+        await connector._process_account_position_event(dict(row))
+    with pytest.raises(ValueError):
+        ctl._reduction_venue()
+    await read_positions(connector, *rows)
+    assert ctl._reduction_venue() == (Decimal('.2'), Decimal('.1'))
+
+
+@pytest.mark.asyncio
+async def test_history_page_exact_lookups_skip_cached_order_traversal():
+    from cachetools import TTLCache
+
+    _, connector = configured()
+
+    class CountRows(TTLCache):
+        visited = 0
+
+        def items(self):
+            for row in super().items():
+                self.visited += 1
+                yield row
+
+    cache = CountRows(maxsize=1000, ttl=60)
+    for i in range(1000):
+        cache[str(i)] = object()
+    connector._order_tracker._cached_orders = cache
+    bills = [dict(billId=str(1000 - i), tradeId=str(1000 - i), ts='1700000000100', clOrdId='')
+             for i in range(100)]
+    connector._api_get = AsyncMock(side_effect=[dict(code='0', data=bills), dict(code='0', data=[])])
+    await connector._update_pair_trade_history('BTC-USDT')
+    assert cache.visited == 0
+
+
+@pytest.mark.asyncio
+async def test_idle_fill_confirmation_only_reads_positions_until_general_poll_is_due(monkeypatch):
+    _, connector = configured()
+    now = 1081
+    connector._user_stream_tracker = SimpleNamespace(last_recv_time=now)
+    connector.tick(now)
+    connector._poll_notifier.clear()
+    for name in ('_update_balances', '_update_order_status', '_update_trade_history', '_update_time_synchronizer'):
+        monkeypatch.setattr(connector, name, AsyncMock())
+    reads = asyncio.Queue()
+
+    async def positions():
+        connector._fill_confirmation_pending = False
+        reads.put_nowait(None)
+
+    connector._update_positions = positions
+    fill = time.monotonic_ns()
+    poll = asyncio.create_task(connector._status_polling_loop())
+    try:
+        for now in (1081, 1085, 1090, 1095):
+            connector._user_stream_tracker.last_recv_time = now
+            connector.request_fill_confirmation(fill)
+            connector.tick(now)
+            await asyncio.wait_for(reads.get(), 1)
+        for other in (connector._update_balances, connector._update_order_status,
+                      connector._update_trade_history, connector._update_time_synchronizer):
+            other.assert_not_awaited()
+        connector._user_stream_tracker.last_recv_time = 1200
+        connector.request_fill_confirmation(fill)
+        connector.tick(1200)
+        await asyncio.wait_for(reads.get(), 1)
+        connector._update_trade_history.assert_awaited_once()
+        connector._update_order_status.assert_awaited_once()
+        connector._update_balances.assert_awaited_once()
+        connector._update_time_synchronizer.assert_awaited_once()
+    finally:
+        poll.cancel()
+        await asyncio.gather(poll, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_close_during_hedge_revalidation_fences_stale_signed_and_replayed_private_positions():
+    controller, connector = configured()
+    initial = dict(position(), uTime='1000')
+    await read_positions(connector, initial)
+    await connector._process_account_position_event(dict(position('net', '0'), uTime='2000'))
+    closed = dict(initial, pos='0', uTime='2500')
+
+    async def delayed(**kwargs):
+        await connector._process_account_position_event(closed)
+        return {'code': '0', 'data': [initial]}
+
+    connector._api_get = delayed
+    await connector._update_positions()
+    with pytest.raises(ValueError):
+        controller._reduction_venue()
+    await read_positions(connector, initial)
+    with pytest.raises(ValueError):
+        controller._reduction_venue()
+    await read_positions(connector)
+    assert controller._reduction_venue() == (0, 0)
+    await connector._process_account_position_event(dict(position('short', '3'), uTime='1900'))
+    assert controller._reduction_venue() == (0, 0)

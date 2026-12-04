@@ -4,7 +4,7 @@ import time
 from decimal import Decimal
 from functools import partial
 from time import monotonic_ns
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 from bidict import bidict
 
@@ -28,6 +28,7 @@ from hummingbot.connector.okx_account_observations import (
     refresh_account_balances,
     venue_update_ms,
 )
+from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
     REVIEWED_ORDER_REJECTION_CODES,
@@ -37,6 +38,7 @@ from hummingbot.connector.okx_order_status import (
     fill_timestamp,
     max_limit_order_size,
     order_status_data,
+    order_update_evidence,
 )
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
 from hummingbot.connector.trading_rule import TradingRule
@@ -56,10 +58,17 @@ s_decimal_NaN = Decimal("nan")
 s_decimal_0 = Decimal(0)
 
 
-class OkxPerpetualDerivative(PerpetualDerivativePyBase):
+class HedgeModeObservation(NamedTuple):
+    """Fence reads crossing a mode conflict and pushes older than the conflicting update."""
+    venue_ms: int
+    awaiting_snapshot: bool
+
+
+class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     web_utils = web_utils
     requires_explicit_order_not_found = True
+    uses_exchange_ack_timestamp = True
 
     def __init__(
         self,
@@ -104,11 +113,10 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         self.position_update_ms = {}
         self._position_trade_ids = {}
         self.position_fill_confirmations = {}
-        self._position_confirmation_requested_ns = 0
-        self._position_confirmation_pending = False
+        self._last_confirmation_requested_ns = 0
+        self._fill_confirmation_pending = False
         self._post_only_close_cancel_ms = {}
         self._position_read_lock = asyncio.Lock()
-        self._position_refresh_notifier = asyncio.Event()
 
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -348,7 +356,8 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             if str(data["sCode"]) in REVIEWED_ORDER_REJECTION_CODES:
                 check_order_submission(exchange_order_id, order_id)
             raise IOError(f"Error submitting order {order_id}: {data['sMsg']}")
-        return str(data["ordId"]), self.current_timestamp
+        stamp = venue_update_ms(data, "ts") if data.get("clOrdId") == order_id else None
+        return str(data["ordId"]), (stamp or 0) / 1000
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         data = {"instId": await self.exchange_symbol_associated_to_pair(tracked_order.trading_pair)}
@@ -487,23 +496,23 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
     async def _update_trading_fees(self):
         pass
 
-    async def _request_order_fills(self, order: InFlightOrder, *, after=None, limit=None) -> Dict[str, Any]:
+    async def _request_order_fills(self, order: InFlightOrder, *, after=None, limit=None, archive=False) -> Dict[str, Any]:
         exchange_symbol = await self.exchange_symbol_associated_to_pair(trading_pair=order.trading_pair)
         body_params = {
             "instType": "SWAP",
             "ordId": order.exchange_order_id,
-            "clOrdId": order.client_order_id,
             "instId": exchange_symbol,
             **({"after": after} if after is not None else {}),
             **({"limit": str(limit)} if limit is not None else {}),
         }
-        res = await self._api_get(
-            path_url=CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.ENDPOINT],
+        if not archive:
+            body_params["clOrdId"] = order.client_order_id
+        return await self._api_get(
+            path_url=CONSTANTS.REST_USER_TRADE_HISTORY if archive else CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.ENDPOINT],
             params=body_params,
             is_auth_required=True,
             trading_pair=order.trading_pair,
         )
-        return res
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         trade_updates = []
@@ -558,7 +567,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             trading_pair=tracked_order.trading_pair,
             update_timestamp=int(order_data["uTime"]) / 1000,
             new_state=new_state,
-            misc_updates={'venue_order': order_data} if getattr(tracked_order, '_managed_recovery_order', False) else None,
+            misc_updates=order_update_evidence(tracked_order, order_data),
         )
         return order_update
 
@@ -610,7 +619,12 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                     continue
                 if endpoint == CONSTANTS.WS_POSITIONS_CHANNEL:
                     for position_msg in payload:
-                        await self._process_account_position_event(position_msg)
+                        if not isinstance(position_msg, dict):
+                            continue
+                        try:
+                            await self._process_account_position_event(position_msg)
+                        except (KeyError, TypeError, ValueError, ArithmeticError, OSError) as error:
+                            self.logger().warning(f"Invalid position update for {position_msg.get('instId')}: {error}")
                 elif endpoint == CONSTANTS.WS_ORDERS_CHANNEL:
                     for order_msg in payload:
                         await self._process_order_event_message(order_msg)
@@ -627,69 +641,12 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                 await self._sleep(5.0)
 
     def request_position_refresh(self):
-        """Coalesce a position read on the existing native account poll."""
-        pending = self._position_refresh_notifier.is_set()
-        self._position_refresh_notifier.set()
-        if self._active_poll_notifier is not self._poll_notifier:
-            self._poll_notifier.set()
-        return not pending
+        """Coalesce a signed position read on the native poll worker."""
+        return self._poll_notifier.request_refresh(active=self._active_poll_notifier is self._poll_notifier)
 
-    def request_fill_confirmation(self, fill_received_ns):
-        self._position_confirmation_pending = True
-        if fill_received_ns > self._position_confirmation_requested_ns:
-            self._position_confirmation_requested_ns = fill_received_ns
-            self.request_position_refresh()
-
-    def _get_poll_interval(self, timestamp: float) -> float:
-        if self._position_confirmation_pending:
-            return self.SHORT_POLL_INTERVAL
-        return super()._get_poll_interval(timestamp)
-
-    def _notify_status_poll(self, timestamp: float):
-        if self._position_confirmation_pending and self._active_poll_notifier is self._poll_notifier:
-            self._position_refresh_notifier.set()
-            account_interval = super()._get_poll_interval(timestamp)
-            if int(timestamp / account_interval) == int(self._last_timestamp / account_interval):
-                return  # Only the position reader is due.
-        super()._notify_status_poll(timestamp)
-
-    async def _status_polling_loop_fetch_updates(self):
-        # A slow history/status read must not hold position freshness hostage.
-        # Keep one native poll and one position reader; a request during that
-        # read remains set for the next iteration. Other account reads run once.
-        notifier = self._poll_notifier
-        updates = [asyncio.create_task(operation()) for operation in (
-            self._update_trade_history, self._update_order_status, self._update_balances)]
-        account = asyncio.gather(*updates)
-        position = requested = None
-        try:
-            while True:
-                self._position_refresh_notifier.clear()
-                position = asyncio.create_task(self._update_positions())
-                await asyncio.wait((account, position), return_when=asyncio.FIRST_COMPLETED)
-                if account.done():
-                    await account  # Propagate failures without stranding a position read.
-                await position
-                if self._position_refresh_notifier.is_set():
-                    continue
-                if account.done():
-                    return
-                requested = asyncio.create_task(self._position_refresh_notifier.wait())
-                await asyncio.wait((account, requested), return_when=asyncio.FIRST_COMPLETED)
-                requested.cancel()
-                await asyncio.gather(requested, return_exceptions=True)
-                if account.done():
-                    await account
-                    if not self._position_refresh_notifier.is_set():
-                        return
-        finally:
-            children = updates + [account] + [task for task in (position, requested) if task is not None]
-            for task in children:
-                task.cancel()
-            await asyncio.gather(*children, return_exceptions=True)
-            # A request during cleanup still needs a reader on the next poll.
-            if self._position_refresh_notifier.is_set():
-                notifier.set()
+    async def _status_polling_loop_fetch_updates(self, *, confirmation_only=False):
+        other_reads = () if confirmation_only else (self._update_trade_history, self._update_order_status, self._update_balances)
+        await self._poll_notifier.read(self._update_positions, *other_reads)
 
     async def _update_trade_history(self):
         results = await safe_gather(*(self._update_pair_trade_history(pair) for pair in tuple(self._trading_pairs)),
@@ -733,7 +690,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         # An older REST response must not arrive after a newer one and renew
         # its obsolete absence evidence.
         async with self._position_read_lock:
-            self._position_confirmation_pending = False
+            self._fill_confirmation_pending = False
             await self._read_positions()
 
     async def _read_positions(self):
@@ -758,6 +715,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             if not isinstance(resp, dict) or resp.get("code") not in (None, CONSTANTS.RET_CODE_OK):
                 self.logger().error(f"Error fetching positions for {trading_pair}")
                 continue
+            mode_observation = mode_versions.get(trading_pair)
             result = resp.get("data")
             if not isinstance(result, (dict, list)):
                 continue
@@ -768,8 +726,15 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                 for row in rows:
                     if not isinstance(row, dict) or row.get('instId') != symbol:
                         raise ValueError("Unexpected instrument in position snapshot")
+                    if self.position_mode == PositionMode.HEDGE and row.get('posSide') == 'net':
+                        self._invalidate_position_mode(trading_pair, row)
+                        raise ValueError("Net position in hedge mode")
                     side, position = self._parse_position(trading_pair, row)
                     positions.append((row, side, self._position_key(trading_pair, side, row), position))
+                if mode_observation and mode_observation.awaiting_snapshot and (
+                        not complete or any(not self._accept_position_time(key, row, complete=True)
+                                            for row, _, key, _ in positions)):
+                    continue
                 if complete and self.position_mode == PositionMode.HEDGE:
                     self._observe_position_absence(trading_pair, positions, key_versions)
             except (KeyError, ValueError, TypeError, ArithmeticError) as error:
@@ -795,7 +760,15 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                     self.position_observations.pop(key, None)
                     self.position_fill_confirmations.pop(key, None)
                     self._position_key_versions[key] = object()
+            if mode_observation and mode_observation.awaiting_snapshot:
+                self._position_mode_versions[trading_pair] = mode_observation._replace(awaiting_snapshot=False)
             self.position_snapshot_times[trading_pair] = time.time()
+
+    def _invalidate_position_mode(self, pair, row):
+        previous = self._position_mode_versions.get(pair)
+        floor = max(venue_update_ms(row) or 0, previous.venue_ms if previous else 0)
+        self._position_mode_versions[pair] = HedgeModeObservation(floor, awaiting_snapshot=True)
+        self._invalidate_position_evidence(pair)
 
     def _invalidate_position_evidence(self, pair, versions=None):
         self.position_snapshot_times.pop(pair, None)
@@ -959,18 +932,37 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             ex_trading_pair = position_msg["instId"]
             trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=ex_trading_pair)
             side = position_msg.get('posSide')
-            if self.position_mode == PositionMode.HEDGE and side not in ('long', 'short'):
-                # A net update cannot date either hedge leg. Only a read started
-                # after this event can re-establish the pair's full snapshot.
-                self._position_mode_versions[trading_pair] = object()
-                self._invalidate_position_evidence(trading_pair)
-                return
+            mode_observation = self._position_mode_versions.get(trading_pair)
+            if self.position_mode == PositionMode.HEDGE:
+                if side not in ('long', 'short'):
+                    if not mode_observation or not mode_observation.awaiting_snapshot:
+                        self.request_position_refresh()
+                    self._invalidate_position_mode(trading_pair, position_msg)
+                    return
+                if mode_observation:
+                    stamp = venue_update_ms(position_msg)
+                    if mode_observation.venue_ms and (stamp is None or stamp <= mode_observation.venue_ms):
+                        return  # A pre-conflict push cannot reopen an absent leg after revalidation.
+                    if mode_observation.awaiting_snapshot:
+                        # A hedge push can fence an older REST result, but cannot itself re-establish hedge mode.
+                        leg = PositionSide.LONG if side == 'long' else PositionSide.SHORT
+                        key = self._position_key(trading_pair, leg, position_msg)
+                        if self._accept_position_time(key, position_msg, complete=True):
+                            self._record_position_time(key, position_msg)
+                            self._position_mode_versions[trading_pair] = HedgeModeObservation(mode_observation.venue_ms, True)
+                            self.request_position_refresh()
+                        return
             changed = ((PositionSide.LONG if side == 'long' else PositionSide.SHORT,)
                        if self.position_mode == PositionMode.HEDGE
                        else (PositionSide.LONG, PositionSide.SHORT))
             keys = {leg: self._position_key(trading_pair, leg, position_msg) for leg in changed}
-            if any(not self._accept_position_time(key, position_msg) for key in keys.values()):
-                return
+            try:
+                if any(not self._accept_position_time(key, position_msg) for key in keys.values()):
+                    return
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                self._invalidate_position_evidence(trading_pair)
+                self.request_position_refresh()
+                raise
             self._position_event_versions[trading_pair] = self._position_event_versions.get(trading_pair, 0) + 1
             version = object()
             for leg, pos_key in keys.items():
@@ -991,7 +983,13 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                 if (self._position_mode_versions.get(trading_pair) is not mode_version
                         or any(self._position_key_versions[key] is not version for key in keys.values())):
                     return
-            position_side, position = self._parse_position(trading_pair, position_msg)
+            try:
+                position_side, position = self._parse_position(trading_pair, position_msg)
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                for key in keys.values():
+                    self.position_fill_confirmations.pop(key, None)
+                self.request_position_refresh()
+                raise
             self._apply_position(trading_pair, position_side, keys[position_side], position_msg, position)
 
     async def _process_trade_event_message(self, trade_msg: Dict[str, Any]):
@@ -1002,7 +1000,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         """
 
         client_order_id = str(trade_msg["clOrdId"])
-        fillable_order = self._order_tracker.all_fillable_orders.get(client_order_id)
+        fillable_order = self._order_tracker.fetch_fillable_order(client_order_id)
 
         if fillable_order is not None:
             trade_update = self._parse_trade_update(trade_msg=trade_msg, tracked_order=fillable_order)
@@ -1024,7 +1022,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         fill_fee_currency = order_msg.get("fillFeeCcy")
         fill_fee = -Decimal(order_msg.get("fillFee", "0"))
 
-        fillable_order = self._order_tracker.all_fillable_orders.get(client_order_id)
+        fillable_order = self._order_tracker.fetch_fillable_order(client_order_id)
         if fillable_order is not None and order_status in [OrderState.PARTIALLY_FILLED, OrderState.FILLED]:
             fill_base_amount = abs(self._format_size_to_amount(fillable_order.trading_pair, (Decimal(str(order_msg["fillSz"])))))
             fee = TradeFeeBase.new_perpetual_fee(
@@ -1046,16 +1044,16 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             )
             await self._order_tracker.apply_trade_update(trade_update)
 
-        updatable_order = self._order_tracker.all_updatable_orders.get(client_order_id)
+        updatable_order = self._order_tracker.fetch_updatable_order(client_order_id)
         if updatable_order is not None:
             self._observe_post_only_close_cancel(updatable_order, order_msg)
             new_order_update: OrderUpdate = OrderUpdate(
                 trading_pair=updatable_order.trading_pair,
-                update_timestamp=self.current_timestamp,
+                update_timestamp=(venue_update_ms(order_msg) or 0) / 1000,
                 new_state=order_status,
                 client_order_id=client_order_id,
                 exchange_order_id=order_msg["ordId"],
-                misc_updates={'venue_order': order_msg} if getattr(updatable_order, '_managed_recovery_order', False) else None,
+                misc_updates=order_update_evidence(updatable_order, order_msg),
             )
             self._order_tracker.process_order_update(new_order_update)
 

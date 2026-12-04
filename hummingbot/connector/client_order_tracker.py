@@ -239,7 +239,7 @@ class ClientOrderTracker:
 
     def process_trade_update(self, trade_update: TradeUpdate):
         client_order_id: str = trade_update.client_order_id
-        tracked_order: Optional[InFlightOrder] = self.all_fillable_orders.get(client_order_id)
+        tracked_order: Optional[InFlightOrder] = self.fetch_fillable_order(client_order_id)
 
         if tracked_order:
             previous_executed_amount_base: Decimal = tracked_order.executed_amount_base
@@ -264,15 +264,18 @@ class ClientOrderTracker:
             return
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(update.client_order_id):
-                order = self._fillable_order(update.client_order_id)
+                order = self.fetch_fillable_order(update.client_order_id)
                 if order is None or update.trade_id in order.order_fills:
                     return
                 async with recorder.native_order_lock(self._connector, owner, operation='fill'):
                     await self._apply_recorded_trade_update(recorder, update)
 
-    def _fillable_order(self, identity):
+    def fetch_fillable_order(self, identity: str) -> Optional[InFlightOrder]:
         # Same precedence as all_fillable_orders, without copying the three trackers.
         return self._lost_orders.get(identity) or self.fetch_order(client_order_id=identity)
+
+    def fetch_updatable_order(self, identity: str) -> Optional[InFlightOrder]:
+        return self._lost_orders.get(identity) or self._in_flight_orders.get(identity)
 
     def _order_event_lock(self, identity):
         lock = self._order_event_locks.get(identity)
@@ -281,7 +284,7 @@ class ClientOrderTracker:
         return lock
 
     async def _apply_recorded_trade_update(self, recorder, update):
-        order = self._fillable_order(update.client_order_id)
+        order = self.fetch_fillable_order(update.client_order_id)
         if order is None or update.trade_id in order.order_fills:
             return False
         # Stage a copy without changing execution totals or notifying live
@@ -337,7 +340,7 @@ class ClientOrderTracker:
             await self.persist_proved_trade(recorder, order, updates[0])
             return
 
-        native = self.all_fillable_orders.get(order.client_order_id)
+        native = self.fetch_fillable_order(order.client_order_id)
         staged = None
         if native is not None:
             staged = copy(native)
@@ -498,6 +501,7 @@ class ClientOrderTracker:
                 # follow the normal ordered path.
                 if (proved_fills is None and order.current_state is update.new_state
                         and (update.exchange_order_id is None or update.exchange_order_id == order.exchange_order_id)):
+                    order.observe_venue_update(update)
                     return
                 retry_open = update.new_state is OrderState.OPEN and order.is_pending_create
 
@@ -555,7 +559,7 @@ class ClientOrderTracker:
             return True
         return (getattr(order, '_managed_terminal_proved', False) is True
                 and order.current_state in (OrderState.CANCELED, OrderState.FILLED)
-                and update.new_state not in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED))
+                and update.new_state != order.current_state)
 
     def _apply_order_update(self, order, update):
         previous_state = order.current_state

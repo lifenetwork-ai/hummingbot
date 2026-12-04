@@ -260,6 +260,10 @@ def _build_private_general_rate_limits() -> List[RateLimit]:
             time_interval=CONSTANTS.TWO_SECONDS,
         ),
         RateLimit(
+            limit_id=get_rest_api_limit_id_for_endpoint(CONSTANTS.GET, CONSTANTS.REST_USER_TRADE_HISTORY),
+            limit=10, time_interval=CONSTANTS.TWO_SECONDS,
+        ),
+        RateLimit(
             limit_id=get_rest_api_limit_id_for_endpoint(method=CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.METHOD],
                                                         endpoint=CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.ENDPOINT]),
             limit=CONSTANTS.RATE_LIMIT_USER_TRADE_RECORDS,

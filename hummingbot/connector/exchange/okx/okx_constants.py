@@ -60,6 +60,7 @@ OKX_BATCH_ORDER_CANCEL_PATH = '/api/v5/trade/cancel-batch-orders'
 OKX_BALANCE_PATH = '/api/v5/account/balance'
 OKX_ACCOUNT_CONFIG_PATH = '/api/v5/account/config'
 OKX_TRADE_FILLS_PATH = "/api/v5/trade/fills"
+OKX_TRADE_FILLS_HISTORY_PATH = "/api/v5/trade/fills-history"
 
 # WebSocket channels
 OKX_WS_ACCOUNT_CHANNEL = "account"
@@ -113,5 +114,6 @@ RATE_LIMITS = [
     RateLimit(limit_id=OKX_BATCH_ORDER_CANCEL_PATH, limit=300, time_interval=2),
     RateLimit(limit_id=OKX_BALANCE_PATH, limit=10, time_interval=2),
     RateLimit(limit_id=OKX_ACCOUNT_CONFIG_PATH, limit=5, time_interval=2),
+    RateLimit(limit_id=OKX_TRADE_FILLS_HISTORY_PATH, limit=10, time_interval=2),
     RateLimit(limit_id=OKX_TRADE_FILLS_PATH, limit=60, time_interval=2),
 ]

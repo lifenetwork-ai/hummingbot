@@ -267,7 +267,14 @@ class ClientOrderTrackerUnitTest(unittest.TestCase):
         self.tracker._cached_orders[active.client_order_id] = cached
         with patch.object(ClientOrderTracker, "all_orders", new_callable=PropertyMock,
                           side_effect=AssertionError("Exact lookup must not assemble a snapshot")):
-            self.assertIs(cached, self.tracker.fetch_order(active.client_order_id, active.exchange_order_id))
+            identity = active.client_order_id
+            self.assertIs(cached, self.tracker.fetch_order(identity, active.exchange_order_id))
+            self.assertIs(cached, self.tracker.fetch_fillable_order(identity))
+            self.assertIs(active, self.tracker.fetch_updatable_order(identity))
+            lost = self.tracker._lost_orders[identity] = make_order("lost-exchange-id")
+            self.assertIs(lost, self.tracker.fetch_fillable_order(identity))
+            self.assertIs(lost, self.tracker.fetch_updatable_order(identity))
+            self.tracker._lost_orders.clear()
             self.tracker._cached_orders.clear()
             self.assertIs(active, self.tracker.fetch_order(active.client_order_id))
             self.assertIsNone(self.tracker.fetch_order("missing-client-id"))

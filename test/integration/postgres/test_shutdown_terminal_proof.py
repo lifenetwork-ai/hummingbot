@@ -321,7 +321,11 @@ def test_terminal_proof_prefetches_fills_and_reloads_a_page_behind_status(owned,
         nonlocal statuses
         statuses += 1
         if statuses == 1:
-            await first_page.wait()
+            # Only the overlap of the two venue reads is under test here.
+            try:
+                await asyncio.wait_for(first_page.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                pytest.fail("The fill prefetch did not start while the first status read was waiting")
             if fills_changed:
                 state['accFillSz'] = '3'
                 fills.append(dict(fills[0], tradeId='2', billId='2', fillSz='1'))
@@ -335,7 +339,7 @@ def test_terminal_proof_prefetches_fills_and_reloads_a_page_behind_status(owned,
     owned.market._request_order_update.side_effect = status
     owned.market._request_order_fills.side_effect = trades
     proof = (guard.refresh_canceled_order(owned.market, order) if shutdown else guard.reconcile_terminal())
-    assert owned.loop.run_until_complete(asyncio.wait_for(proof, timeout=1))
+    assert owned.loop.run_until_complete(proof)
     assert requests.count('status') == 2
     assert requests.count('fills') == 1 + int(fills_changed)
     assert order.executed_amount_base == (3 if fills_changed else 2)
