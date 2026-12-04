@@ -11,6 +11,7 @@ from hummingbot.connector.exchange.okx.okx_auth import OkxAuth
 from hummingbot.connector.exchange_base import s_decimal_NaN
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.okx_account_observations import (
+    BalanceSnapshot,
     apply_balance_detail,
     record_account_equity,
     refresh_account_balances,
@@ -63,9 +64,9 @@ class OkxExchange(ExchangePyBase):
         self.account_balance_observations = {}
         self.balance_observation_times = {}
         self._balance_read_lock = asyncio.Lock()
-        self._balance_snapshot_ms = 0
+        self.balance_snapshot = BalanceSnapshot()
         self._account_update_ms = 0
-        self._account_equity_version = 0
+        self._account_equity_version = (0, None)
         self.frozen_quote_observation = None
         self.account_balance_update_event = asyncio.Event()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
@@ -293,8 +294,8 @@ class OkxExchange(ExchangePyBase):
             await refresh_account_balances(self, self._api_request(
                 path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))
 
-    def _update_balance_from_details(self, balance_details: Dict[str, Any], *, requested_ms: Optional[int] = None):
-        apply_balance_detail(self, balance_details, requested_ms)
+    def _update_balance_from_details(self, balance_details: Dict[str, Any]):
+        apply_balance_detail(self, balance_details)
 
     async def _update_trading_rules(self):
         # This has to be reimplemented because the request requires an extra parameter

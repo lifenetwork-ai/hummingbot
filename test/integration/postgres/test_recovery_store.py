@@ -2,7 +2,7 @@ import asyncio
 from copy import deepcopy
 from test.hummingbot.core.test_recovery import drawdown_checkpoint
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import select, text
@@ -108,7 +108,9 @@ def test_check_idempotency_and_confirmed_reset_leave_stopped_with_audit(recoveri
     request = store.request('recovery_reset', 'reset', payload, ADMIN, 'reset-request')
     claimed = store.claim(owner); snap = store.snapshot()
     assert fingerprint(snap) == check['result']['_private']['fingerprint']
-    assert store.finish_reset(owner, claimed, snap, [], dict(verified=True))
+    with patch.object(store, 'operation_snapshot', wraps=store.operation_snapshot) as read_ledger:
+        assert store.finish_reset(owner, claimed, snap, [], dict(verified=True))
+        read_ledger.assert_called_once()
     state = owner.check_owner()
     assert state['desired_state'] == 'stopped' and not state['recovery_state'].get('halt')
     assert 'halt_diagnostic' not in state['recovery_state']

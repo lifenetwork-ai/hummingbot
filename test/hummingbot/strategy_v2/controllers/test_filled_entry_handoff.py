@@ -29,6 +29,7 @@ def account_observed(state, side, *, at=1002, initial=(1000, 0)):
     state.connector.account_balance_observations = {
         asset: dict(cash_balance=amount, observed_at=at)
         for asset, amount in [('LIFE', long), ('USDT', Decimal('10000'))]}
+    state.connector.position_update_ms = {key: int(at * 1000) for key in state.connector.account_positions}
     state.connector.position_observations = {key: dict(observed_at=at)
                                              for key in state.connector.account_positions}
 

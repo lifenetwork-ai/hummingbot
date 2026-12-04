@@ -903,6 +903,7 @@ class Exchange:
                 if not closing:
                     position["avgPx"] = str((previous * Decimal(position["avgPx"]) + amount * Decimal(order["px"])) / (previous + amount))
                 position["pos"] = str(previous - amount if closing else previous + amount)
+                position["uTime"] = fill["ts"]
                 self.mark_positions()
             account = self.fixtures["balances"]["data"][0]
             account["uTime"] = fill["ts"]

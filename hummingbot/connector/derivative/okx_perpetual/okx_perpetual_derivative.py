@@ -18,9 +18,12 @@ from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_user_stream_dat
 )
 from hummingbot.connector.derivative.position import Position
 from hummingbot.connector.okx_account_observations import (
+    BalanceSnapshot,
     apply_balance_detail,
+    optional_decimal,
     record_account_equity,
     refresh_account_balances,
+    venue_update_ms,
 )
 from hummingbot.connector.okx_order_status import (
     REVIEWED_ORDER_REJECTION_CODES,
@@ -81,15 +84,16 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         self.account_balance_observations = {}
         self.balance_observation_times = {}
         self._balance_read_lock = asyncio.Lock()
-        self._balance_snapshot_ms = 0
+        self.balance_snapshot = BalanceSnapshot()
         self._account_update_ms = 0
-        self._account_equity_version = 0
+        self._account_equity_version = (0, None)
         self.frozen_quote_observation = None
         self.position_observations = {}
         self.position_snapshot_times = {}
         self.position_absence_times = {}
         self._position_event_versions = {}
         self._position_leg_event_versions = {}
+        self.position_update_ms = {}
         self._post_only_close_cancel_ms = {}
         self._position_read_lock = asyncio.Lock()
         self._position_refresh_notifier = asyncio.Event()
@@ -417,8 +421,8 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             await refresh_account_balances(self, self._api_get(
                 path_url=CONSTANTS.REST_GET_WALLET_BALANCE[CONSTANTS.ENDPOINT], is_auth_required=True))
 
-    def _update_balance_from_details(self, balance_details: Dict[str, Any], *, requested_ms: Optional[int] = None):
-        apply_balance_detail(self, balance_details, requested_ms)
+    def _update_balance_from_details(self, balance_details: Dict[str, Any]):
+        apply_balance_detail(self, balance_details)
 
     async def _update_trading_rules(self):
         # This has to be reimplemented because the request requires an extra parameter
@@ -734,74 +738,78 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
 
         raw_responses: List[Dict[str, Any]] = await safe_gather(*position_tasks, return_exceptions=True)
 
-        # Initial parsing of responses. Joining all the responses
-        parsed_resps: List[Dict[str, Any]] = []
-        successful_pairs = set()
         for resp, trading_pair in zip(raw_responses, self._trading_pairs):
-            self._observe_position_absence(trading_pair, symbols[trading_pair], resp, leg_versions)
-            if self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]:
-                continue
-            if not isinstance(resp, Exception) and resp.get("code") in (None, CONSTANTS.RET_CODE_OK):
-                result = resp["data"]
-                if result:
-                    position_entries = result if isinstance(result, list) else [result]
-                    parsed_resps.extend(position_entries)
-                if resp.get("code") == CONSTANTS.RET_CODE_OK and isinstance(result, list):
-                    successful_pairs.add(trading_pair)
-            else:
+            if not isinstance(resp, dict) or resp.get("code") not in (None, CONSTANTS.RET_CODE_OK):
                 self.logger().error(f"Error fetching positions for {trading_pair}")
-
-        observed_keys = set()
-        for data in parsed_resps:
-            ex_trading_pair = data["instId"]
-            hb_trading_pair = await self.trading_pair_associated_to_exchange_symbol(ex_trading_pair)
-            if self._position_event_versions.get(hb_trading_pair, 0) != versions.get(hb_trading_pair):
                 continue
-            position_side = self.get_position_side(data)
-            unrealized_pnl = Decimal(data["upl"]) if bool(data["upl"]) else Decimal(str(0.0))
-            entry_price = Decimal(data["avgPx"]) if bool(data["avgPx"]) else Decimal(str(0.0))
-            amount = self.get_position_amount(data, hb_trading_pair)
-            leverage = Decimal(data["lever"]) if bool(data["lever"]) else Decimal(str(0.0))
-            pos_key = self._perpetual_trading.position_key(hb_trading_pair, position_side)
-            observed_keys.add(pos_key)
-            if amount != s_decimal_0:
-                position = Position(
-                    trading_pair=hb_trading_pair,
-                    position_side=position_side,
-                    unrealized_pnl=unrealized_pnl,
-                    entry_price=entry_price,
-                    amount=amount * (Decimal("-1.0") if position_side == PositionSide.SHORT else Decimal("1.0")),
-                    leverage=leverage,
-                )
-                self._perpetual_trading.set_position(pos_key, position)
-            else:
-                self._perpetual_trading.remove_position(pos_key)
+            symbol = symbols[trading_pair]
+            result = resp["data"]
+            rows = result if isinstance(result, list) else [result] if result else []
+            if any(row['instId'] != symbol for row in rows):
+                continue
+            self._observe_position_absence(trading_pair, symbol, resp, leg_versions)
+            raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
+            observed_keys = set()
+            for row in rows:
+                side = self.get_position_side(row)
+                key = self._perpetual_trading.position_key(trading_pair, side)
+                observed_keys.add(key)
+                stamp = venue_update_ms(row)
+                row_raced = raced
+                if raced and self.position_mode == PositionMode.HEDGE and row.get('posSide') in ('long', 'short'):
+                    leg = (trading_pair, side)
+                    row_raced = self._position_leg_event_versions.get(leg, 0) != leg_versions[leg]
+                if self._accept_position_time(key, stamp, raced=row_raced):
+                    self._apply_position(trading_pair, side, key, row, stamp)
 
-        # Only a successful full response proves an omitted leg is now flat.
-        # Retain exposure on failed or incomplete reads.
-        successful_pairs = {pair for pair in successful_pairs if self._position_event_versions.get(pair, 0) == versions[pair]}
-        for key, position in list(self.account_positions.items()):
-            if position.trading_pair in successful_pairs and key not in observed_keys:
-                self._perpetual_trading.remove_position(key)
-                self.position_observations.pop(key, None)
-        for pair in successful_pairs:
-            self.position_snapshot_times[pair] = time.time()
-        for data in parsed_resps:
-            pair = await self.trading_pair_associated_to_exchange_symbol(data["instId"])
-            if self._position_event_versions.get(pair, 0) == versions.get(pair):
-                self._record_position_observation(pair, data)
+            # A pair-wide snapshot requires an uninterrupted full read.
+            if raced or resp.get("code") != CONSTANTS.RET_CODE_OK or not isinstance(result, list):
+                continue
+            for key, position in list(self.account_positions.items()):
+                if position.trading_pair == trading_pair and key not in observed_keys:
+                    self._perpetual_trading.remove_position(key)
+                    self.position_observations.pop(key, None)
+            self.position_snapshot_times[trading_pair] = time.time()
+
+    def _accept_position_time(self, key, stamp, *, raced=False, flat=False):
+        previous = self.position_update_ms.get(key)
+        if previous is None:
+            return not raced
+        if stamp == previous:
+            # A replay at the last known time cannot reopen a leg omitted by a full read.
+            return not raced and (flat or key in self.account_positions)
+        return stamp is not None and stamp > previous
+
+    def _apply_position(self, pair, side, key, data, stamp):
+        amount = self.get_position_amount(data, pair)
+        pnl = Decimal(data['upl'] or '0')
+        price = Decimal(data['avgPx'] or '0')
+        leverage = Decimal(data['lever'] or '0')
+        if amount:
+            position = Position(trading_pair=pair, position_side=side, unrealized_pnl=pnl, entry_price=price,
+                                amount=-amount if side == PositionSide.SHORT else amount, leverage=leverage)
+            self._perpetual_trading.set_position(key, position)
+            self.position_absence_times.pop((pair, side), None)
+            self.position_observations[key] = {
+                "observed_at": time.time(), "margin_mode": data.get("mgnMode") or None,
+                "margin": optional_decimal(data.get("margin")), "liquidation_price": optional_decimal(data.get("liqPx")),
+            }
+        else:
+            self._perpetual_trading.remove_position(key)
+            self.position_observations.pop(key, None)
+        if stamp is not None:
+            self.position_update_ms[key] = stamp  # Keep the native close time after the leg is removed.
 
     def _observe_position_absence(self, pair, symbol, response, versions):
         """Full REST proof for an unchanged absent hedge leg only.
 
-        A LONG WS update still fences the entire old REST position application.
-        It cannot invalidate the response's independent proof of absent SHORT,
-        unless SHORT itself changed. Never advance the full-pair snapshot here.
+        A LONG WS update cannot invalidate independent proof of absent SHORT.
+        Only the full-read caller can advance the whole pair's snapshot time.
         """
         if (self.position_mode != PositionMode.HEDGE or not isinstance(response, dict)
                 or response.get('code') != CONSTANTS.RET_CODE_OK or not isinstance(response.get('data'), list)):
             return
-        present, seen = set(), set()
+        present, seen, stale = set(), set(), set()
         try:
             for row in response['data']:
                 if (not isinstance(row, dict) or row.get('instId') != symbol or row.get('mgnMode') != 'cross'
@@ -812,31 +820,27 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                 if not amount.is_finite() or any(not Decimal(str(row[key] or '0')).is_finite()
                                                  for key in ('avgPx', 'lever', 'upl')):
                     return
+                side = self.get_position_side(row)
+                key = self._perpetual_trading.position_key(pair, side)
+                if not self._accept_position_time(key, venue_update_ms(row), flat=not amount):
+                    stale.add(side)
                 if amount:
-                    present.add(PositionSide.LONG if row['posSide'] == 'long' else PositionSide.SHORT)
+                    present.add(side)
         except (KeyError, ValueError, TypeError, ArithmeticError):
             return
         now = time.time()
         for side in (PositionSide.LONG, PositionSide.SHORT):
             key = (pair, side)
-            if self._position_leg_event_versions.get(key, 0) != versions[key]:
+            if side in stale or self._position_leg_event_versions.get(key, 0) != versions[key]:
                 continue
             if side in present:
                 self.position_absence_times.pop(key, None)
             else:
                 self.position_absence_times[key] = now
-
-    def _record_position_observation(self, pair, data):
-        from hummingbot.connector.okx_account_observations import optional_decimal
-        key = self._perpetual_trading.position_key(pair, self.get_position_side(data))
-        if key not in self.account_positions:
-            self.position_observations.pop(key, None)
-            return
-        self.position_observations[key] = {
-            "observed_at": time.time(), "margin_mode": data.get("mgnMode") or None,
-            "margin": optional_decimal(data.get("margin")),
-            "liquidation_price": optional_decimal(data.get("liqPx")),
-        }
+                position_key = self._perpetual_trading.position_key(pair, side)
+                if position_key in self.account_positions:
+                    self._perpetual_trading.remove_position(position_key)
+                    self.position_observations.pop(position_key, None)
 
     @staticmethod
     def get_position_side(position_msg: Dict[str, Any]) -> PositionSide:
@@ -870,44 +874,36 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         if bool(position_msg.get("instId")):
             ex_trading_pair = position_msg["instId"]
             trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=ex_trading_pair)
-            self._position_event_versions[trading_pair] = self._position_event_versions.get(trading_pair, 0) + 1
             side = position_msg.get('posSide')
             changed = ((PositionSide.LONG if side == 'long' else PositionSide.SHORT,)
                        if self.position_mode == PositionMode.HEDGE and side in ('long', 'short')
                        else (PositionSide.LONG, PositionSide.SHORT))
-            for leg in changed:
+            stamp = venue_update_ms(position_msg)
+            keys = {leg: self._perpetual_trading.position_key(trading_pair, leg) for leg in changed}
+            if any(not self._accept_position_time(key, stamp) for key in keys.values()):
+                return
+            version = self._position_event_versions.get(trading_pair, 0) + 1
+            self._position_event_versions[trading_pair] = version
+            for leg, pos_key in keys.items():
                 key = (trading_pair, leg)
-                self._position_leg_event_versions[key] = self._position_leg_event_versions.get(key, 0) + 1
+                self._position_leg_event_versions[key] = version
                 self.position_absence_times.pop(key, None)
                 # Failed/cancelled parsing must not leave old metadata looking
                 # current after this leg's version has changed. Retain exposure;
                 # only a valid application below can publish a fresh observation.
-                self.position_observations.pop(self._perpetual_trading.position_key(trading_pair, leg), None)
+                self.position_observations.pop(pos_key, None)
+                if stamp is not None:
+                    self.position_update_ms[pos_key] = stamp
             # OKX's symbol shortcut does not initialize instrument metadata.
             # Retain this event on the existing await/lock until cold metadata
             # is available. Record its version first to fence older REST reads.
             if trading_pair not in self._contract_sizes and Decimal(position_msg["pos"]) != 0:
                 await self.trading_pair_symbol_map()
+                if any(self._position_leg_event_versions[trading_pair, leg] != version
+                       or self.position_update_ms.get(key) != stamp for leg, key in keys.items()):
+                    return
             position_side = self.get_position_side(position_msg)
-            entry_price = Decimal(position_msg["avgPx"]) if bool(position_msg["avgPx"]) else Decimal("0")
-            amount = self.get_position_amount(position_msg, trading_pair)
-            leverage = Decimal(position_msg["lever"]) if bool(position_msg["lever"]) else Decimal("0")
-            unrealized_pnl = Decimal(position_msg["upl"]) if bool(position_msg["upl"]) else Decimal("0")
-            pos_key = self._perpetual_trading.position_key(trading_pair, position_side)
-            if amount != s_decimal_0:
-                position = Position(
-                    trading_pair=trading_pair,
-                    position_side=position_side,
-                    unrealized_pnl=unrealized_pnl,
-                    entry_price=entry_price,
-                    amount=amount * (Decimal("-1.0") if position_side == PositionSide.SHORT else Decimal("1.0")),
-                    leverage=leverage,
-                )
-                self._perpetual_trading.set_position(pos_key, position)
-            else:
-                self._perpetual_trading.remove_position(pos_key)
-            self._record_position_observation(trading_pair, position_msg)
-            # safe_ensure_future(self._update_balances())
+            self._apply_position(trading_pair, position_side, keys[position_side], position_msg, stamp)
 
     async def _process_trade_event_message(self, trade_msg: Dict[str, Any]):
         """

@@ -3,13 +3,14 @@ import asyncio
 import time
 from decimal import Decimal
 from test.hummingbot.strategy_v2.controllers.test_reduction_controller import maker
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from bidict import bidict
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
-from hummingbot.core.data_type.common import PositionMode, PositionSide
+from hummingbot.core.data_type.common import PositionMode, PositionSide, TradeType
 
 
 def configured():
@@ -27,6 +28,120 @@ def configured():
 def position(side='long', amount='2'):
     return dict(instId='BTC-USDT-SWAP', posSide=side, pos=amount, avgPx='100',
                 lever='1', upl='0', mgnMode='cross')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('delayed', ['ws', 'rest'])
+async def test_older_position_cannot_reduce_close_capacity_or_revive_a_closed_leg(delayed):
+    controller, connector = configured()
+    newest = dict(position(amount='8'), uTime='1200')
+    older = dict(position(amount='2'), uTime='1100')
+
+    async def apply(row, transport):
+        if transport == 'ws':
+            await connector._process_account_position_event(row)
+        else:
+            connector._api_get = AsyncMock(return_value={'code': '0', 'data': [row]})
+            await connector._update_positions()
+
+    await apply(newest, 'rest')
+    if delayed == 'rest':
+        await apply(newest, 'ws')
+    observed = dict(connector.position_observations)
+    await apply(older, delayed)
+    assert controller._reduction_view().decide(TradeType.SELL).available == Decimal('.8')
+    assert connector.position_observations == observed
+    await apply(dict(position(amount='0'), uTime='1300'), 'rest')
+    await apply(newest, delayed)
+    assert controller._reduction_venue() == (0, 0)
+    await apply(dict(older, uTime='1400'), delayed)
+    assert controller._reduction_venue() == (Decimal('.2'), 0)
+
+
+@pytest.mark.asyncio
+async def test_newer_dated_rest_leg_can_follow_inflight_private_update():
+    controller, connector = configured()
+
+    async def read(**kwargs):
+        await connector._process_account_position_event(dict(position(amount='2'), uTime='1100'))
+        return {'code': '0', 'data': [dict(position(amount='8'), uTime='1200')]}
+
+    connector._api_get = AsyncMock(side_effect=read)
+    await connector._update_positions()
+    assert controller._reduction_view().decide(TradeType.SELL).available == Decimal('.8')
+
+
+@pytest.mark.asyncio
+async def test_rest_can_update_an_independent_hedge_leg_while_private_long_advances():
+    controller, connector = configured()
+
+    async def read(**kwargs):
+        await connector._process_account_position_event(dict(position(amount='8'), uTime='1300'))
+        return {'code': '0', 'data': [dict(position(amount='2'), uTime='1200'),
+                                      dict(position('short', '4'), uTime='1200')]}
+
+    connector._api_get = AsyncMock(side_effect=read)
+    await connector._update_positions()
+    assert controller._reduction_venue() == (Decimal('.8'), Decimal('.4'))
+
+    async def read_without_short(**kwargs):
+        await connector._process_account_position_event(dict(position(amount='8'), uTime='1400'))
+        return {'code': '0', 'data': [dict(position(amount='2'), uTime='1200')]}
+
+    connector._api_get = AsyncMock(side_effect=read_without_short)
+    await connector._update_positions()
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
+@pytest.mark.asyncio
+async def test_full_omission_rejects_replayed_open_leg_until_a_newer_update():
+    controller, connector = configured()
+    row = dict(position(amount='8'), uTime='1200')
+    await connector._process_account_position_event(row)
+    connector._api_get = AsyncMock(return_value={'code': '0', 'data': []})
+    await connector._update_positions()
+    absence = dict(connector.position_absence_times)
+    await connector._process_account_position_event(row)
+    assert connector.position_absence_times == absence
+    assert controller._reduction_venue() == (0, 0)
+    await connector._process_account_position_event(dict(row, uTime='1201'))
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
+@pytest.mark.asyncio
+async def test_malformed_newer_private_leg_cannot_be_confirmed_by_inflight_older_rest():
+    controller, connector = configured()
+    row = dict(position(amount='8'), uTime='1100')
+    await connector._process_account_position_event(row)
+
+    async def read(**kwargs):
+        with pytest.raises(ValueError):
+            await connector._process_account_position_event(dict(row, pos='NaN', uTime='1400'))
+        return {'code': '0', 'data': [dict(row, pos='2', uTime='1200')]}
+
+    connector._api_get = AsyncMock(side_effect=read)
+    await connector._update_positions()
+    assert next(iter(connector.account_positions.values())).amount == Decimal('.8')
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await connector._process_account_position_event(dict(row, pos='2', uTime='1500'))
+    assert controller._reduction_venue() == (Decimal('.2'), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stamp', [None, '1000'])
+async def test_perpetual_fill_handoff_waits_for_the_exchange_position_time(stamp):
+    controller, connector = configured()
+    fill_at = time.time() - 1
+    executor = SimpleNamespace(config=SimpleNamespace(side=TradeType.BUY))
+    row = position()
+    if stamp:
+        row['uTime'] = stamp
+    connector._api_get = AsyncMock(return_value={'code': '0', 'data': [row]})
+    await connector._update_positions()
+    assert not controller._entry_account_covers_fill(executor, fill_at)
+    await connector._process_account_position_event(dict(row, uTime=str(int(fill_at * 1000) + 1)))
+    assert controller._entry_account_covers_fill(executor, fill_at)
 
 
 @pytest.mark.asyncio

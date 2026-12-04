@@ -5,7 +5,20 @@ without changing the connector's trading balance semantics or valuing positions.
 """
 import asyncio
 import time
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+
+
+@dataclass(frozen=True)
+class BalanceSnapshot:
+    venue_ms: int = 0
+    observed_at: float | None = None
+    currencies: frozenset[str] = frozenset()
+
+    def confirms_zero(self, asset, fill_at, now, max_age):
+        return (asset not in self.currencies and self.observed_at is not None
+                and fill_at <= self.venue_ms * 1e-3 and fill_at <= self.observed_at <= now
+                and now - self.observed_at <= max_age)
 
 
 def account_identity(connectors):
@@ -46,7 +59,7 @@ def optional_decimal(value):
         return None
 
 
-def balance_update_ms(details):
+def venue_update_ms(details):
     value = str(details.get('uTime', ''))
     if value.isascii() and value.isdigit():
         return int(value) or None
@@ -55,7 +68,6 @@ def balance_update_ms(details):
 
 async def refresh_account_balances(connector, request):
     """Merge a full REST response with any private updates received during the read."""
-    requested_ms = time.time_ns() // 1_000_000
     observations = connector.account_balance_observations
     before = {asset: observations.get(asset) for asset in observations.keys() | connector._account_balances.keys()
               | connector._account_available_balances.keys()}
@@ -63,62 +75,88 @@ async def refresh_account_balances(connector, request):
     response = await request
     if response['code'] != '0':
         raise IOError(response['msg'])
-    account = response['data'][0]
-    snapshot_ms = balance_update_ms(account)
-    if snapshot_ms is None or snapshot_ms >= connector._account_update_ms:
-        _merge_balance_snapshot(connector, account['details'], before, requested_ms, snapshot_ms)
+    accounts = response['data']
+    if (not isinstance(accounts, list) or len(accounts) != 1 or not isinstance(accounts[0], dict)
+            or not isinstance(accounts[0].get('details'), list)):
+        raise ValueError('Incomplete OKX account balance snapshot')
+    account = accounts[0]
+    snapshot_ms = venue_update_ms(account)
+    if snapshot_ms is None or snapshot_ms >= connector.balance_snapshot.venue_ms:
+        _merge_balance_snapshot(connector, account['details'], before, snapshot_ms)
+        if snapshot_ms is not None:
+            connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
     if connector._trading_required:
         await observe_account_identity(connector)
-    if connector._account_equity_version == equity_version:
+    _, latest_ms = connector._account_equity_version
+    if (connector._account_equity_version == equity_version
+            or snapshot_ms is not None and latest_ms is not None and snapshot_ms > latest_ms):
         record_account_equity(connector, account)
 
 
-def _merge_balance_snapshot(connector, details, before, requested_ms, snapshot_ms):
+def _merge_balance_snapshot(connector, details, before, snapshot_ms):
     observations = connector.account_balance_observations
-    present = set()
+    newer_account = snapshot_ms is not None and connector._account_update_ms > snapshot_ms
+
+    def private_may_be_newer(asset):
+        return (observations.get(asset) is not before.get(asset)
+                or newer_account and (asset in before or asset in observations))
+
+    present = frozenset(row['ccy'] for row in details)
+    if len(present) != len(details) or not all(isinstance(asset, str) and asset for asset in present):
+        raise ValueError('Invalid currencies in OKX account balance snapshot')
     for detail in details:
         asset = detail['ccy']
-        present.add(asset)
-        if observations.get(asset) is not before.get(asset):
-            native_ms = balance_update_ms(detail)
-            current_ms, confirmed_ms = connector.balance_observation_times[asset]
-            if native_ms is None or current_ms is None or confirmed_ms is None or native_ms <= current_ms:
+        if private_may_be_newer(asset):
+            native_ms = venue_update_ms(detail)
+            _, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
+            if native_ms is None or confirmed_ms is None or native_ms <= confirmed_ms:
                 continue
-        connector._update_balance_from_details(detail, requested_ms=requested_ms)
-    for asset in before.keys() - present:
-        asset_ms, _ = connector.balance_observation_times.get(asset, (None, None))
-        if observations.get(asset) is before[asset] and (snapshot_ms is None or asset_ms is None or asset_ms <= snapshot_ms):
-            connector._account_balances.pop(asset, None)
-            connector._account_available_balances.pop(asset, None)
-            observations.pop(asset, None)
+        apply_balance_detail(connector, detail, snapshot_ms=snapshot_ms)
+    for asset in (before.keys() | observations.keys()) - present:
+        asset_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
+        if private_may_be_newer(asset):
+            if snapshot_ms is None or confirmed_ms is None or confirmed_ms >= snapshot_ms:
+                continue
+        if snapshot_ms is not None and asset_ms is not None and asset_ms > snapshot_ms:
+            continue
+        connector._account_balances.pop(asset, None)
+        connector._account_available_balances.pop(asset, None)
+        observations.pop(asset, None)
+        if snapshot_ms is None and asset_ms is not None:
+            # An undated response can remove the row but cannot disprove a later private update.
+            connector.balance_observation_times[asset] = (asset_ms, None)
+        else:
             connector.balance_observation_times.pop(asset, None)
-            if asset == 'USDT':
-                connector.frozen_quote_observation = None
-    connector._balance_snapshot_ms = requested_ms
+        if asset == 'USDT':
+            connector.frozen_quote_observation = None
+    connector.balance_snapshot = BalanceSnapshot(snapshot_ms or connector.balance_snapshot.venue_ms,
+                                                 time.time() if snapshot_ms is not None else None, present)
+    _notify_balance_update(connector)
 
 
-def apply_balance_detail(connector, details, requested_ms):
+def apply_balance_detail(connector, details, *, snapshot_ms=None):
     if details['eq'] and details['availEq']:
         total, available = Decimal(details['eq']), Decimal(details['availEq'])
     else:
         available = Decimal(details['availBal'])
         total = available + Decimal(details['frozenBal'])
-    if record_balance_details(connector, details, requested_ms=requested_ms):
+    if record_balance_details(connector, details, snapshot_ms=snapshot_ms):
         connector._account_balances[details['ccy']] = total
         connector._account_available_balances[details['ccy']] = available
 
 
-def record_balance_details(connector, details, *, requested_ms=None):
+def record_balance_details(connector, details, *, snapshot_ms=None):
     """Record cash and its confirmation time only when this update is current."""
     asset = details['ccy']
-    native_ms = balance_update_ms(details)
-    previous_ms, previous_confirmation = connector.balance_observation_times.get(asset, (None, None))
-    if native_ms is not None:
-        if previous_ms is not None and native_ms < previous_ms:
+    native_ms = venue_update_ms(details)
+    previous_ms, _ = connector.balance_observation_times.get(asset, (None, None))
+    if previous_ms is not None and native_ms is not None and native_ms < previous_ms:
+        return False
+    if asset not in connector.account_balance_observations:
+        absent_through = max(previous_ms or 0, connector.balance_snapshot.venue_ms)
+        present_at = native_ms if native_ms is not None else snapshot_ms
+        if absent_through and (present_at is None or present_at <= absent_through):
             return False
-        if (requested_ms is None and asset not in connector.account_balance_observations
-                and native_ms < connector._balance_snapshot_ms):
-            return False  # A later full snapshot already confirmed this asset was absent.
     observation = {
         "cash_balance": optional_decimal(details.get("cashBal")),
         "available_cash": optional_decimal(details.get("availBal")),
@@ -127,34 +165,31 @@ def record_balance_details(connector, details, *, requested_ms=None):
     }
     frozen_field = 'ordFrozen' if connector.name == 'okx_perpetual' else 'frozenBal'
     frozen = optional_decimal(details.get(frozen_field)) if asset == 'USDT' else None
-    prior_frozen = connector.frozen_quote_observation
-    same_freeze = (prior_frozen[0] if prior_frozen else None) == frozen
-    prior = connector.account_balance_observations.get(asset, {})
-    confirmed_ms = max(native_ms or 0, requested_ms or 0) or None
-    if (native_ms is not None and native_ms == previous_ms and previous_confirmation
-            and all(prior.get(key) == value for key, value in observation.items())
-            and (asset != 'USDT' or same_freeze)):
-        # An unchanged private heartbeat cannot undo a later REST confirmation.
-        confirmed_ms = max(confirmed_ms, previous_confirmation)
-    connector.balance_observation_times[asset] = (native_ms or previous_ms, confirmed_ms)
+    # Receipt time measures freshness. Only the currency's venue update can cover a fill or an order.
+    connector.balance_observation_times[asset] = (native_ms or previous_ms, native_ms)
     if asset == 'USDT':
-        connector.frozen_quote_observation = (frozen, confirmed_ms) if frozen is not None and confirmed_ms else None
+        connector.frozen_quote_observation = (frozen, native_ms) if frozen is not None and native_ms else None
     connector.account_balance_observations[asset] = dict(observation, observed_at=time.time(), source='okx_account_balance')
+    _notify_balance_update(connector)
+    return True
+
+
+def _notify_balance_update(connector):
     event = getattr(connector, 'account_balance_update_event', None)
     if isinstance(event, asyncio.Event):
         event.set()  # Progress only; consumers must independently validate cash/freshness.
-    return True
 
 
 def record_account_equity(connector, payload):
     """Read totalEq from the existing REST/WS payload; no requests or balance changes."""
-    native_ms = balance_update_ms(payload)
+    native_ms = venue_update_ms(payload)
     if native_ms is not None:
         if native_ms < getattr(connector, '_account_update_ms', 0):
             return
         connector._account_update_ms = native_ms
     value = optional_decimal(payload.get('totalEq'))
-    connector._account_equity_version = getattr(connector, '_account_equity_version', 0) + 1
+    version, _ = getattr(connector, '_account_equity_version', (0, None))
+    connector._account_equity_version = version + 1, native_ms
     connector.account_equity_observation = None if value is None else dict(
         total_equity_usd=value, observed_at=time.time(), account_id=getattr(connector, 'account_uid', None),
         environment=getattr(connector, 'trading_environment', None),

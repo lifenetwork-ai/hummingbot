@@ -479,8 +479,8 @@ class RecoveryStore:
             confirmed_at = row['created_at'] if prepared is not None and verification.get('segmented') else None
             check = self._checked_preview(connection, payload, state, current_snapshot=prepared, actor=actor,
                                           confirmed_at=confirmed_at)
-            current = self.operation_snapshot(payload, connection) if prepared is None else prepared
-            if (not verification.get('verified') or fingerprint({**current, 'state': state}) != fingerprint(snapshot)
+            # _checked_preview just verified the current ledger against this digest under the state lock.
+            if (not verification.get('verified') or check['result']['_private']['fingerprint'] != fingerprint(snapshot)
                     or plan != check['result']['proposed_changes']
                     or fill_ids(snapshot) != (check['result'].get('verification') or {}).get('pending_fill_ids', [])):
                 _conflict('recovery_state_changed')

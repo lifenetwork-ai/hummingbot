@@ -11,6 +11,7 @@ from async_timeout import timeout
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from controllers.market_making import pmm_simple
+from hummingbot.connector.okx_account_observations import BalanceSnapshot
 from hummingbot.connector.okx_order_status import price_recently_rejected
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -1042,9 +1043,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         if self.config.connector_name == 'okx':
             observations = connector.account_balance_observations
+            if not isinstance(observations, dict):
+                return False
             times = getattr(connector, 'balance_observation_times', None)
-            for asset in self.config.trading_pair.split('-'):
-                observation = observations.get(asset) if isinstance(observations, dict) else None
+            base, quote = self.config.trading_pair.split('-')
+            for asset, spending_side in ((base, TradeType.SELL), (quote, TradeType.BUY)):
+                observation = observations.get(asset)
+                if observation is None and getattr(getattr(executor, 'config', None), 'side', None) == spending_side:
+                    snapshot = getattr(connector, 'balance_snapshot', None)
+                    if isinstance(snapshot, BalanceSnapshot) and snapshot.confirms_zero(
+                            asset, fill_at, now, self.config.max_data_age_seconds):
+                        continue
                 if not fresh(observation):
                     return False
                 if isinstance(times, dict):
@@ -1059,7 +1068,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         keys = [key for key, position in connector.account_positions.items()
                 if position.trading_pair == self.config.trading_pair and position.position_side == side]
         observations = connector.position_observations
-        return len(keys) == 1 and isinstance(observations, dict) and fresh(observations.get(keys[0]))
+        if len(keys) != 1 or not isinstance(observations, dict) or not fresh(observations.get(keys[0])):
+            return False
+        native_ms = connector.position_update_ms.get(keys[0])
+        return type(native_ms) is int and fill_at <= native_ms * 1e-3
 
     def _resting_quote_amount(self, executor):
         # Only quote validity uses the acknowledged remainder. Account exposure

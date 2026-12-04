@@ -1,8 +1,8 @@
 from decimal import ROUND_DOWN, Decimal
+from test.hummingbot.connector.test_okx_account_observations import cash, read_wallet
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import (
     controller_actions,
     fill,
-    observe_account,
     seed_lifecycle,
     setup_lifecycle,
 )
@@ -196,6 +196,7 @@ async def test_partial_entry_keeps_fill_without_resubmitting_full_size(monkeypat
 async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeypatch):
     from test.hummingbot.cli.test_mm_service import setup_host
 
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
     from hummingbot.core.order_submission_guard import session_order_scope
 
     host, _, _ = await setup_host()
@@ -208,9 +209,15 @@ async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeyp
     executor.config.controller_id = cid
     connector.name = 'okx'
     controller.market_data_provider.time.return_value = 1002
-    connector.account_balance_observations = {
-        'LIFE': dict(cash_balance=Decimal(1000), observed_at=1000),
-        'USDT': dict(cash_balance=Decimal(10000), observed_at=1000)}
+    venue = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    monkeypatch.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: 1002)
+    connector.account_balance_observations = venue.account_balance_observations
+    connector.balance_observation_times = venue.balance_observation_times
+    connector.get_balance.side_effect = venue.get_balance
+    connector.get_available_balance.side_effect = venue.get_available_balance
+    original = [cash('LIFE', 1000, 1000000), cash('USDT', 10000, 1000000)]
+    for detail in original:
+        venue._update_balance_from_details(detail)
     host.hb.trading_core.strategy.controllers = {cid: controller}
     assert fill(state.order, 'partial', '200')
     state.order.current_state = OrderState.CANCELED
@@ -225,10 +232,13 @@ async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeyp
     with session_order_scope(host.mm_session.id, host.mm_session.generation, level_id='buy_0'):
         assert not host.mm_runtime_order_ready(connector, replacement.order)
         assert host.mm_readiness_reason == 'exposure_limit'
-        observe_account(connector, 'okx', (1200, 0))
-        connector.account_balance_observations['LIFE']['cash_balance'] = Decimal(1200)
-        for observation in connector.account_balance_observations.values():
-            observation['observed_at'] = 1002
+        # A later REST call can replay the old cash, even when another currency advanced the account clock.
+        for account_ms in (1000000, 1002000):
+            await read_wallet(venue, account_ms, *original)
+            await executor.control_task()
+            assert executor.status == RunnableStatus.SHUTTING_DOWN
+            assert not host.mm_runtime_order_ready(connector, replacement.order)
+        await read_wallet(venue, 1002000, cash('LIFE', 1200, 1002000), cash('USDT', 9980, 1002000))
         await executor.control_task()
         assert executor.status == RunnableStatus.TERMINATED
         controller.executors_info = [replacement.executor.executor_info]
@@ -236,6 +246,37 @@ async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeyp
         replacement.order.amount = replacement.executor.config.amount = Decimal(500)
         controller.executors_info = [replacement.executor.executor_info]
         assert host.mm_runtime_order_ready(connector, replacement.order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_full_fill_releases_level_when_complete_wallet_proves_spent_asset_zero(monkeypatch, side):
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
+    state = await setup_lifecycle(monkeypatch, 'okx', side, initial=(600, 0), runtime_config_managed=True,
+                                  mm_session_id='session', mm_generation=1)
+    controller, executor, order = state.controller, state.executor, state.order
+    executor.config.controller_id = controller.config.id
+    venue = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    controller.market_data_provider.get_connector_with_fallback.return_value = venue
+    controller.market_data_provider.time.return_value = 1002
+    monkeypatch.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: 1002)
+    spent, credited = ('USDT', 'LIFE') if side == TradeType.BUY else ('LIFE', 'USDT')
+    assert fill(order, 'fully-filled', str(order.amount))
+    order.current_state = OrderState.FILLED
+    controller.executors_info = [executor.executor_info]
+    # An incremental update, an undated full response and a pre-fill snapshot cannot prove zero.
+    venue._update_balance_from_details(cash(credited, 600, 1002000))
+    assert controller._completed_entry_actions() == []
+    for stamp in ('', 1000000):
+        await read_wallet(venue, stamp, cash(credited, 600, 1002000))
+        assert controller._completed_entry_actions() == []
+    await read_wallet(venue, 1002000, cash(credited, 600, 1002000))
+    assert spent not in venue.account_balance_observations
+    action, = controller._completed_entry_actions()
+    state.orchestrator.execute_actions([action])
+    await executor.control_task()
+    assert executor.status == RunnableStatus.TERMINATED
 
 
 @pytest.mark.asyncio
