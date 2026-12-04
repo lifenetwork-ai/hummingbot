@@ -1560,6 +1560,8 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         assert self.state()["mm_session"]["anchors"] == session["anchors"]
         assert self.state()["mm_session"]["expires_at"] == session["expires_at"]
         self.terminate(first)
+        recovery = self.state()["recovery_state"]
+        assert not recovery.get("halt"), f"Clean drawdown shutdown retained HALT: {recovery.get('reason')}"
         second, port = self.start("drawdown-clean-restart", auto_migrate=False)
         self.wait_running(port)
         poll(lambda: risk().get("ready"), description="clean restart restores peak and read-only retained feed")

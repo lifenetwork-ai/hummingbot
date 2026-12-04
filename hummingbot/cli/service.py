@@ -1406,8 +1406,13 @@ class ServiceHost:
                 if not automatic.isolated or self.phase == 'running':
                     self.phase = 'reconciling_orders'
             recorder_healthy = core.trade_fill_db is not None and core.trade_fill_db.persistence_healthy
-            if (not recorder_healthy or not core._strategy_running
-                    or (not self.owner.allow_new_orders and not automatic_active)):
+            trading_healthy = recorder_healthy and core._strategy_running
+            if trading_healthy and getattr(self.owner, 'shutdown_requested', False) is True:
+                # begin_shutdown() can close admission while this observation is awaiting.
+                # close() owns the final checkpoint and status publication.
+                self.phase = "stopping"
+                return
+            if not trading_healthy or (not self.owner.allow_new_orders and not automatic_active):
                 self.log.warning("Trading health failed recorder_healthy=%s strategy_running=%s admission_open=%s reconciling=%s",
                                  recorder_healthy, core._strategy_running, self.owner.allow_new_orders, automatic_active,
                                  extra={"event": "trading_health_failed"})
