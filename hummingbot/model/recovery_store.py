@@ -50,8 +50,12 @@ class RecoveryStore:
         self.access = AdminAccessStore(self.engine, self.bot_id)
 
     def _state(self, connection, *, lock=False):
-        statement = select(BotState, func.clock_timestamp().label('database_now')).where(BotState.bot_id == self.bot_id)
-        return dict(connection.execute(statement.with_for_update() if lock else statement).mappings().one())
+        statement = select(BotState).where(BotState.bot_id == self.bot_id)
+        if lock:
+            # PostgreSQL can evaluate a SELECT expression before FOR UPDATE finishes waiting.
+            locked = statement.with_for_update().cte('locked_recovery_state').prefix_with('MATERIALIZED', dialect='postgresql')
+            statement = select(locked)
+        return dict(connection.execute(statement.add_columns(func.clock_timestamp().label('database_now'))).mappings().one())
 
     def snapshot(self, connection=None, *, uncertain_ids=()):
         if connection is None:

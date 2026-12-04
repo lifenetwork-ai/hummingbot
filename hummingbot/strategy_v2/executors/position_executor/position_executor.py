@@ -64,6 +64,7 @@ class PositionExecutor(ExecutorBase):
 
         self._total_executed_amount_backup: Decimal = Decimal("0")
         self._shutdown_orders_changed = asyncio.Event()
+        self._waiting_for_entry_balance = False
         self._restored_pending_entry = None
 
     def bind_pending_entry(self, order):
@@ -346,7 +347,7 @@ class PositionExecutor(ExecutorBase):
                 and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
 
     async def _wait_for_control_tick(self):
-        if not self._is_managed_maker_entry:
+        if not self._is_managed_maker_entry and not self._waiting_for_entry_balance:
             return await super()._wait_for_control_tick()
         if self.terminated.is_set():
             return
@@ -374,15 +375,11 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
-        restored = self._restored_pending_entry
-        if restored is not None and restored.executed_amount_base:
-            controller = getattr(self._strategy, 'controllers', {}).get(self.config.controller_id)
-            check = getattr(type(controller), '_entry_account_covers_fill', None)
-            stamps = [trade.fill_timestamp for trade in restored.order_fills.values()]
-            if not stamps or check is None or not check(controller, self.executor_info, max(stamps)):
-                return  # No capacity release before the account covers the known debit/credit.
         self.close_timestamp = self._strategy.current_timestamp
         if self.all_orders_completed():
+            self._waiting_for_entry_balance = not self._entry_balance_ready_for_shutdown()
+            if self._waiting_for_entry_balance:
+                return
             if self.close_type == CloseType.POSITION_HOLD:
                 self._held_position_orders = self._collect_held_position_orders()
                 if len(self._held_position_orders) == 0:
@@ -399,6 +396,28 @@ class PositionExecutor(ExecutorBase):
             return
         if self.status != RunnableStatus.TERMINATED:
             await self._sleep(5.0)
+
+    def _entry_balance_ready_for_shutdown(self):
+        # A terminal partial still owns its level until cash covers the debit/credit.
+        restored = self._restored_pending_entry
+        if restored is not None and restored.executed_amount_base:
+            entries = [restored]
+        elif self.config.connector_name == 'okx' and self.config.mm_session_id and self.close_type == CloseType.POSITION_HOLD:
+            entries = [tracked.order for tracked in (*self._failed_orders, self._open_order)
+                       if tracked and tracked.order and tracked.order.trade_type == self.config.side
+                       and tracked.executed_amount_base > 0]
+        else:
+            return True
+        if not entries:
+            return True
+        controller = getattr(self._strategy, 'controllers', {}).get(self.config.controller_id)
+        if restored is None and getattr(controller, '_session_admitted', False) is not True:
+            return True  # The revoked controller cannot grant another entry.
+        covers = getattr(controller, '_entry_account_covers_fill', None)
+        if not callable(covers) or any(not order.order_fills for order in entries):
+            return False
+        last_fill = max(fill.fill_timestamp for order in entries for fill in order.order_fills.values())
+        return covers(self, last_fill) is True
 
     async def _wait_for_shutdown_orders(self):
         """Keep the existing retry deadline; terminal callbacks can end idle waiting.

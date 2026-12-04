@@ -8,7 +8,7 @@ from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Optional, Tuple
 
 from hummingbot.connector.okx_reduction_fee import FEE_POLL_SECONDS, FeeObservation, read_reduction_fee
-from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.order_submission_guard import recovery_side_permitted
 from hummingbot.strategy_v2.executors.data_types import ExecutorConfigBase
@@ -360,6 +360,9 @@ class PerpetualReductionMixin:
                 self._reduction_wait('reduction_waiting_for_public_book', side)
                 return None
             budget = price * amount
+            if original is not None:
+                budget = min(budget, original.amount * quote_price(original))
+                amount = min(amount, original.amount)
             rule = connector.trading_rules[self.config.trading_pair]
             quantity = connector.quantize_order_amount(self.config.trading_pair, min(amount, decision.available,
                                                                                      getattr(rule, 'max_order_size', amount)))
@@ -368,16 +371,9 @@ class PerpetualReductionMixin:
                 return None
             tick = connector.get_order_price_quantum(self.config.trading_pair, price)
             boundary = basis.closing_price(quantity, fee, tick)
-            price = min(price, boundary) if side == TradeType.BUY else max(price, boundary)
-            kind = PriceType.BestBid if side == TradeType.BUY else PriceType.BestAsk
-            maker = Decimal(str(self.market_data_provider.get_price_by_type(
-                self.config.connector_name, self.config.trading_pair, kind)))
-            if not maker.is_finite() or maker <= 0:
-                raise ValueError('reduction_price_not_profitable')
-            # Use the same resident passive bound as pre-identity preparation.
-            # Delaying this until then can make even one remaining lot exceed
-            # the artificially smaller queued notional on every fresh attempt.
-            price = min(price, maker) if side == TradeType.BUY else max(price, maker)
+            model_price = price
+            price = self._passive_entry_price(side, model_price, level_id=level_id,
+                                              verify_book=original is not None, breakeven=boundary)
             # Spend the level's original allocation at the actual maker tick.
             # Passing an unaligned small close to the OPEN builder would shrink
             # it against quantity * raw_price, inventing a smaller budget and
@@ -389,14 +385,19 @@ class PerpetualReductionMixin:
             if quantity <= 0:
                 self._reduction_wait('reduction_dust', side)
                 return None
-            boundary = basis.closing_price(quantity, fee, connector.get_order_price_quantum(self.config.trading_pair, price))
-            price = min(price, boundary) if side == TradeType.BUY else max(price, boundary)
+            final_boundary = basis.closing_price(quantity, fee, connector.get_order_price_quantum(self.config.trading_pair, price))
+            if final_boundary != boundary:
+                price = self._reduction_maker_price(connector, side, self._passive_entry_price(
+                    side, model_price, level_id=level_id, verify_book=False, breakeven=final_boundary))
             if quantity * price > budget or not self.quote_price_valid(price):
                 self._reduction_wait('reduction_price_not_profitable', side)
                 return None
             baseline = self._get_open_executor_config(level_id, price, quantity)
             if baseline is None or not basis.covers(baseline.entry_price, baseline.amount, fee):
                 self._reduction_wait('reduction_price_not_profitable', side)
+                return None
+            if self.entry_tick_occupied(connector, level_id, side, baseline.entry_price):
+                self._quote_reason('level_price_occupied', side, level_id=level_id)
                 return None
             if self._price_limit_wait(connector, level_id, side, baseline.entry_price):
                 return None
@@ -546,16 +547,7 @@ class PerpetualReductionMixin:
                 self._quote_reason(reason, original.side)
                 return None
             price, amount = self.get_price_and_amount(original.level_id)
-            if quote_effect(original) == PositionAction.CLOSE:
-                connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-                price = self._passive_entry_price(original.side, price)
-                price = self._reduction_maker_price(connector, original.side, price)
-                budget = min(original.amount * quote_price(original), price * amount)
-                with localcontext() as context:
-                    context.rounding = ROUND_DOWN
-                    amount = min(amount, original.amount, budget / price)
-            else:
-                budget = original.amount * quote_price(original)
+            budget = original.amount * quote_price(original)
             fresh = self._make_reduction_config(original.level_id, price, amount, original=original)
             if (fresh is None or fresh.type != original.type or quote_effect(fresh) != quote_effect(original)
                     or fresh.amount > original.amount or fresh.amount * quote_price(fresh) > budget):

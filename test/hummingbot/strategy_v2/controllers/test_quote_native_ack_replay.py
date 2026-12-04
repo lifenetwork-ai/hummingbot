@@ -7,12 +7,11 @@ import asyncio
 import json
 import logging
 from decimal import Decimal
-from test.hummingbot.strategy_v2.controllers.test_filled_entry_handoff import account_observed
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import seed_lifecycle
 from test.hummingbot.strategy_v2.controllers.test_inventory_skew_percent import btc_edge_controller
 from test.hummingbot.strategy_v2.controllers.test_quote_progress_replay import complete, replay
 from types import MethodType, SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from bidict import bidict
@@ -66,9 +65,6 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
             native._trading_rules[pair] = state.connector.trading_rules[pair]
             native.get_fee = state.connector.get_fee
             price = Decimal('63816.75')
-            original_cash = {asset: cell['cash_balance']
-                             for asset, cell in state.connector.account_balance_observations.items()}
-            native.account_balance_observations = state.connector.account_balance_observations
         else:
             native._trading_rules[pair] = TradingRule(pair, min_order_size=Decimal('.01'), min_price_increment=Decimal('.0001'),
                                                       min_base_amount_increment=Decimal('.01'))
@@ -76,8 +72,18 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
             price = Decimal('.1')
         native.get_price_by_type = MagicMock(return_value=price)
         native.get_price = MagicMock(return_value=price)
-        native.get_balance = MagicMock(side_effect=state.connector.get_balance.side_effect)
-        native.get_available_balance = MagicMock(side_effect=state.connector.get_available_balance.side_effect)
+        base, quote = pair.split('-')
+        original_cash = {asset: state.connector.get_balance(asset) for asset in (base, quote)}
+
+        def wallet(cash, timestamp):
+            with patch('hummingbot.connector.okx_account_observations.time') as receipt:
+                receipt.time.return_value = timestamp
+                for asset, amount in cash.items():
+                    native._update_balance_from_details(dict(
+                        ccy=asset, cashBal=str(amount), availBal=str(amount), eq=str(amount), availEq=str(amount),
+                        frozenBal='0', uTime=str(timestamp * 1000)))
+
+        wallet(original_cash, 1000)
         native._user_stream_tracker = SimpleNamespace(last_recv_time=1003)
         native.account_positions = {}  # Shared external-account fixture also handles hedge connectors.
         for executor in state.orchestrator.active_executors[state.controller.config.id]:
@@ -115,14 +121,8 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
             assert len(requests) == 1
 
         def observe_cash():
-            if btc_edge:
-                cash = {**original_cash, 'BTC': original_cash['BTC'] - state.order.amount,
-                        'USDT': original_cash['USDT'] + state.order.amount * state.order.price}
-                native.account_balance_observations = {
-                    asset: dict(cash_balance=amount, observed_at=1002) for asset, amount in cash.items()}
-                native.get_balance.side_effect = native.get_available_balance.side_effect = cash.__getitem__
-            else:
-                account_observed(state, side, initial=(2000, 0))
+            change = state.order.amount if side == TradeType.BUY else -state.order.amount
+            wallet({base: original_cash[base] + change, quote: original_cash[quote] - change * state.order.price}, 1002)
             timings['cash_ready'] = clock()
 
         def order_created(event):
@@ -153,7 +153,7 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
         from test.integration.postgres.test_ownership import Throttler
         rest = RESTAssistant(SimpleNamespace(call=transport), Throttler(), auth=native.authenticator)
         monkeypatch.setattr(native._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest))
-        account_task = asyncio.create_task(state.strategy._watch_spot_account_progress(native, state.account_event))
+        account_task = asyncio.create_task(state.strategy._watch_spot_account_progress(native, native.account_balance_update_event))
         try:
             starting_quotes = own_quotes(native, pair, max_orders=16)
             if account_first:
@@ -170,7 +170,6 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
                                           monitoring=True, warning_seconds=20)
                 assert activity['sides'][side.name]['diagnosis']['stage'] == 'executor_activity'
                 observe_cash()
-                state.account_event.set()
             try:
                 await asyncio.wait_for(entered.wait(), REPLAY_TIMEOUT)
             except asyncio.TimeoutError:

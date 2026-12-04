@@ -1,3 +1,4 @@
+import asyncio
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
@@ -17,6 +18,68 @@ async def connector(request):
 
 def detail(currency="USDT"):
     return dict(ccy=currency, cashBal="100", availBal="60", frozenBal="40", eq="120", availEq="80", uTime="1700000000000")
+
+
+async def private_account_update(connector, payload):
+    if isinstance(connector, OkxPerpetualDerivative):
+        connector._process_wallet_event_message(payload)
+    else:
+        async def stream():
+            yield dict(arg=dict(channel='account'), data=[payload])
+        connector._iter_user_event_queue = stream
+        await connector._user_stream_event_listener()
+
+
+@pytest.mark.asyncio
+async def test_private_balance_wins_over_inflight_older_rest_snapshot_and_omissions(connector):
+    started, release = asyncio.Event(), asyncio.Event()
+    original = {**detail(), 'availEq': '100', 'frozenBal': '0'}
+    connector._update_balance_from_details(original)
+    connector._update_balance_from_details(detail('BTC'))
+
+    async def read(**kwargs):
+        started.set()
+        await release.wait()
+        return dict(code='0', data=[dict(totalEq='100', details=[original])])
+
+    connector._api_get = connector._api_request = read
+    task = asyncio.create_task(connector._update_balances())
+    try:
+        await started.wait()
+        newer = {**original, 'availEq': '40', 'frozenBal': '60', 'uTime': '1700000001000'}
+        await private_account_update(connector, dict(totalEq='95', details=[newer, {**newer, 'ccy': 'LIFE'}]))
+    finally:
+        release.set()
+        await task
+    assert connector.get_available_balance('USDT') == 40
+    assert connector.account_equity_observation['total_equity_usd'] == 95
+    assert set(connector.account_balance_observations) == {'USDT', 'LIFE'}
+    connector._update_balance_from_details(original)
+    assert connector.get_available_balance('USDT') == 40
+    connector._api_get = connector._api_request = AsyncMock(return_value=dict(code='0', data=[dict(details=[newer])]))
+    await connector._update_balances()
+    assert set(connector.account_balance_observations) == {'USDT'}
+    confirmed = connector.balance_observation_times['USDT']
+    connector._update_balance_from_details(newer)
+    assert connector.balance_observation_times['USDT'] == confirmed
+    connector._update_balance_from_details({**newer, 'ccy': 'LIFE'})
+    assert 'LIFE' not in connector.account_balance_observations
+
+
+@pytest.mark.asyncio
+async def test_older_account_snapshot_cannot_remove_new_cash_or_restore_stale_equity(connector):
+    current = {**detail(), 'uTime': '1700000001000'}
+    await private_account_update(connector, dict(
+        uTime=current['uTime'], totalEq='95', details=[current, {**current, 'ccy': 'LIFE'}]))
+    older = dict(uTime=detail()['uTime'], totalEq='140', details=[detail()])
+    connector._api_get = connector._api_request = AsyncMock(return_value=dict(code='0', data=[older]))
+    await connector._update_balances()
+    assert set(connector.account_balance_observations) == {'USDT', 'LIFE'}
+    assert connector.account_equity_observation['total_equity_usd'] == 95
+
+    await private_account_update(connector, dict(uTime='1700000002000', details=[]))
+    await private_account_update(connector, older)
+    assert connector.account_equity_observation is None
 
 
 @pytest.mark.asyncio
@@ -79,22 +142,9 @@ async def test_rest_balance_records_whole_account_usd_without_an_extra_request(c
 
 @pytest.mark.asyncio
 async def test_ws_balance_records_current_total_and_clears_absent_equity(connector):
-    import asyncio
-
-    async def apply(payload):
-        if isinstance(connector, OkxPerpetualDerivative):
-            connector._process_wallet_event_message(payload)
-        else:
-            async def stream():
-                yield dict(arg=dict(channel='account'), data=[payload])
-                raise asyncio.CancelledError
-            connector._iter_user_event_queue = stream
-            with pytest.raises(asyncio.CancelledError):
-                await connector._user_stream_event_listener()
-
     connector.account_uid = 'account-17'
-    await apply(dict(totalEq='900.125', details=[detail()]))
+    await private_account_update(connector, dict(totalEq='900.125', details=[detail()]))
     assert connector.account_equity_observation['total_equity_usd'] == Decimal('900.125')
     assert connector.get_balance('USDT') == Decimal('120')
-    await apply(dict(details=[detail()]))
+    await private_account_update(connector, dict(details=[detail()]))
     assert connector.account_equity_observation is None

@@ -25,6 +25,14 @@ def owned(base_owned):
     return base_owned
 
 
+def observe_cash(exchange, asset, amount, observed_at, *, native_ms=None):
+    with patch('hummingbot.connector.okx_account_observations.time') as clock:
+        clock.time.return_value = observed_at
+        exchange._update_balance_from_details(dict(
+            ccy=asset, cashBal=amount, eq=amount, availEq=amount, availBal=amount, frozenBal='0',
+            uTime=str(int(observed_at * 1000) if native_ms is None else native_ms)))
+
+
 def isolate(context, exchange, recorder):
     from hummingbot.connector.markets_recorder import MarketsRecorder
     MarketsRecorder._shared_instance = recorder
@@ -36,7 +44,7 @@ def isolate(context, exchange, recorder):
     assert context.owner.automatic_recovery.pause('auto-order')
     # Admission compares this synthetic snapshot to the PostgreSQL clock.
     observed_at = float(context.owner.check_owner()['database_now'])
-    exchange.account_balance_observations['BTC'] = {'cash_balance': Decimal('.5'), 'observed_at': observed_at}
+    observe_cash(exchange, 'BTC', '.5', observed_at)
 
 
 def test_busy_order_keeps_reservation_and_does_not_close_all_admission(managed_native):
@@ -472,7 +480,10 @@ def test_restored_partial_cancel_waits_for_account_then_holds_original_fee_once(
                                                           exchange._order_tracker.fetch_order('auto-order'))
         await executor.control_task()
         assert not executor.is_closed  # USDT account observation has not covered the execution.
-        exchange.account_balance_observations['USDT'] = {'cash_balance': Decimal('100'), 'observed_at': time.time()}
+        observe_cash(exchange, 'USDT', '104.01', time.time(), native_ms=int(trade['ts']) - 1)
+        await executor.control_task()
+        assert not executor.is_closed
+        observe_cash(exchange, 'USDT', '100', time.time())
         await executor.control_task()
         assert executor.is_closed
         core.strategy.executor_orchestrator._update_positions_from_done_executors()

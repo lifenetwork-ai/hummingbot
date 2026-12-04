@@ -12,7 +12,6 @@ from controllers.market_making.life_mm import LifeMMController
 from hummingbot.client.config.client_config_map import ClientConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
-from hummingbot.connector.okx_account_observations import record_balance_details
 from hummingbot.core import engine_diagnostics
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -53,8 +52,9 @@ async def entry_account(monkeypatch):
     strategy.update_executors_info = MagicMock(wraps=strategy.update_executors_info)
     monkeypatch.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: 3)
 
-    def observe(asset, value='100'):
-        record_balance_details(exchange, dict(ccy=asset, cashBal=value, availBal=value, eq=value, availEq=value))
+    def observe(asset, value='100', *, updated_ms='3000'):
+        exchange._update_balance_from_details(dict(ccy=asset, cashBal=value, availBal='100', frozenBal='0',
+                                                   eq='100', availEq='100', uTime=updated_ms))
 
     try:
         yield SimpleNamespace(strategy=strategy, controller=controller, executor=executor, order=order,
@@ -87,6 +87,9 @@ async def test_account_after_completion_republishes_only_after_both_cash_assets_
     await asyncio.sleep(.07)
     assert not state.controller.executors_update_event.is_set()
     state.strategy.update_executors_info.assert_not_called()
+    # Recently delivered cash from before the fill still cannot release this level.
+    state.observe('USDT', updated_ms='1999')
+    assert not state.controller._entry_account_covers_fill(state.executor, 2)
     state.observe('USDT')
     await asyncio.wait_for(state.controller.executors_update_event.wait(), .3)
     state.strategy.update_executors_info.assert_called_once()

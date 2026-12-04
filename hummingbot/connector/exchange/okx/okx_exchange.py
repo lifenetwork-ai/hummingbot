@@ -1,5 +1,4 @@
 import asyncio
-import time
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -11,6 +10,11 @@ from hummingbot.connector.exchange.okx.okx_api_user_stream_data_source import Ok
 from hummingbot.connector.exchange.okx.okx_auth import OkxAuth
 from hummingbot.connector.exchange_base import s_decimal_NaN
 from hummingbot.connector.exchange_py_base import ExchangePyBase
+from hummingbot.connector.okx_account_observations import (
+    apply_balance_detail,
+    record_account_equity,
+    refresh_account_balances,
+)
 from hummingbot.connector.okx_order_status import (
     REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
@@ -57,6 +61,11 @@ class OkxExchange(ExchangePyBase):
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
         self.account_balance_observations = {}
+        self.balance_observation_times = {}
+        self._balance_read_lock = asyncio.Lock()
+        self._balance_snapshot_ms = 0
+        self._account_update_ms = 0
+        self._account_equity_version = 0
         self.frozen_quote_observation = None
         self.account_balance_update_event = asyncio.Event()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
@@ -280,51 +289,12 @@ class OkxExchange(ExchangePyBase):
         return float(ticker_data["last"])
 
     async def _update_balances(self):
-        requested_ms = time.time_ns() // 1_000_000
-        msg = await self._api_request(
-            path_url=CONSTANTS.OKX_BALANCE_PATH,
-            is_auth_required=True)
-
-        if msg['code'] == '0':
-            balances = msg['data'][0]['details']
-        else:
-            raise Exception(msg['msg'])
-
-        self._account_available_balances.clear()
-        self._account_balances.clear()
-        self.account_balance_observations.clear()
-        self.frozen_quote_observation = None
-
-        for balance in balances:
-            self._update_balance_from_details(balance_details=balance, requested_ms=requested_ms)
-        if self._trading_required:
-            from hummingbot.connector.okx_account_observations import observe_account_identity
-            await observe_account_identity(self)
-        from hummingbot.connector.okx_account_observations import record_account_equity
-        record_account_equity(self, msg['data'][0])
+        async with self._balance_read_lock:
+            await refresh_account_balances(self, self._api_request(
+                path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))
 
     def _update_balance_from_details(self, balance_details: Dict[str, Any], *, requested_ms: Optional[int] = None):
-        equity_text = balance_details["eq"]
-        available_equity_text = balance_details["availEq"]
-
-        if equity_text and available_equity_text:
-            total = Decimal(equity_text)
-            available = Decimal(available_equity_text)
-        else:
-            available = Decimal(balance_details["availBal"])
-            total = available + Decimal(balance_details["frozenBal"])
-        self._account_balances[balance_details["ccy"]] = total
-        self._account_available_balances[balance_details["ccy"]] = available
-        from hummingbot.connector.okx_account_observations import optional_decimal, record_balance_details
-        record_balance_details(self, balance_details)
-        if balance_details["ccy"] == "USDT":
-            frozen = optional_decimal(balance_details.get("frozenBal"))
-            # uTime dates the last balance change. A later REST read can confirm
-            # the same hold even when the freeze preceded our local order ACK.
-            updated_ms = optional_decimal(balance_details.get("uTime"))
-            if requested_ms is not None:
-                updated_ms = max(updated_ms or 0, requested_ms)
-            self.frozen_quote_observation = (frozen, updated_ms) if frozen is not None and updated_ms is not None else None
+        apply_balance_detail(self, balance_details, requested_ms)
 
     async def _update_trading_rules(self):
         # This has to be reimplemented because the request requires an extra parameter
@@ -487,7 +457,6 @@ class OkxExchange(ExchangePyBase):
 
                 elif channel == CONSTANTS.OKX_WS_ACCOUNT_CHANNEL:
                     for data in stream_message.get("data", []):
-                        from hummingbot.connector.okx_account_observations import record_account_equity
                         record_account_equity(self, data)
                         for details in data.get("details", []):
                             self._update_balance_from_details(balance_details=details)

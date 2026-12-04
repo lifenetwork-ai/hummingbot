@@ -293,9 +293,8 @@ class ServiceHost:
             rule = connector.trading_rules.get(order.trading_pair)
             if rule is None or order.amount > rule.max_order_size:
                 raise QuoteRefreshRequired('order_size_rejected')
-            if (order.position != PositionAction.CLOSE
-                    and controller.entry_tick_occupied(connector, level_id, order.trade_type, order.price,
-                                                       order_id=order.client_order_id)):
+            if controller.entry_tick_occupied(connector, level_id, order.trade_type, order.price,
+                                              order_id=order.client_order_id):
                 raise QuoteRefreshRequired('level_price_occupied')
         if order.position == PositionAction.CLOSE:
             if (getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) != 'close_first'
@@ -350,19 +349,21 @@ class ServiceHost:
                             or not controller.reduction_ready()):
                         return waiting("exposure_limit")
             pending_quote = Decimal("0")
+            reduction_states = {}
             for controller in controllers:
                 if getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first':
                     from hummingbot.core.data_type.common import PositionAction
                     from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import quote_effect, quote_price
                     state = controller._reduction_runtime()
-                    closing = [config for config in controller._reduction_configs(state)
-                               if quote_effect(config) == PositionAction.CLOSE]
+                    reduction_states[controller.config.id] = state
+                    configs = controller._reduction_configs(state)
+                    closing = [config for config in configs if quote_effect(config) == PositionAction.CLOSE]
                     if closing:
                         fee = controller._closing_fee()
                         pending_quote += sum((config.amount * quote_price(config) * fee.rate + fee.flat_quote
                                               for config in closing), Decimal(0))
                     pending_quote += sum((config.amount * quote_price(config) / config.leverage
-                                          for config in controller._reduction_configs(state)
+                                          for config in configs
                                           if quote_effect(config) != PositionAction.CLOSE), Decimal(0))
                     continue
                 for executor in controller.executors_info:
@@ -373,11 +374,12 @@ class ServiceHost:
             available = self._mm_available_quote(controllers)
             if pending_quote <= available:
                 return True
-            # The catalogue has one Spot market on this shared OKX account.
-            # Its acknowledged frozen quote covers only the matching pending BUYs.
-            spot = next((controller for controller in controllers
-                         if controller.config.connector_name == 'okx' and controller.executors_info), None)
-            if spot is not None and pending_quote - spot.frozen_spot_buy_quote() <= available:
+            # The adapters observe the same USDT pool. Limit their combined
+            # credit to the smallest observation contributing working orders.
+            credits = [controller.frozen_opening_collateral(reduction_states.get(controller.config.id))
+                       for controller in controllers if controller.executors_info or controller.config.id in reduction_states]
+            ceilings = [frozen for credit, frozen in credits if credit > 0]
+            if ceilings and pending_quote - min(sum(credit for credit, _ in credits), min(ceilings)) <= available:
                 return True
             if not opening and any(getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first'
                                    and controller.reduction_ready() for controller in controllers):

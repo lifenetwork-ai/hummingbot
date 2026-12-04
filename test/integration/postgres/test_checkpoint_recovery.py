@@ -467,6 +467,37 @@ def test_ineligible_reset_rejected_before_hashing_checkpoint(recovering, monkeyp
         assert conflict.value.code == code
 
 
+def test_reset_rejects_proof_expiring_while_waiting_for_state_lock(recovering, monkeypatch):
+    from hummingbot.model.admin_command import AdminCommand
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_checkpoint(store, orders=3, fills=1)
+    store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'check')
+    row = store.claim(owner)
+    store.finish_check(owner, row, store.snapshot(), [], dict(verified=True, scope='verified_checkpoint'), blockers=[])
+    report = store.get(row['id'])['result']
+    payload = dict(check_id=row['id'], expected_version=0, confirmation_token=report['confirmation_token'])
+    with ThreadPoolExecutor(1) as pool:
+        with store.engine.begin() as blocker:
+            blocker.execute(select(BotState.bot_id).with_for_update())
+            reset = pool.submit(store.request, 'recovery_reset', 'reset', payload, ADMIN, 'reset')
+            deadline = time.monotonic() + 10
+            while not blocker.exec_driver_sql(
+                    'SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))').scalar():
+                assert not reset.done() and time.monotonic() < deadline, 'reset did not reach the state row lock'
+                time.sleep(.005)
+            # Place expiry between the observed lock wait and its release without a wall-clock sleep.
+            expiry = blocker.scalar(select(func.clock_timestamp()))
+            blocker.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(
+                result={**report, 'expires_at': expiry.isoformat()}))
+        with pytest.raises(ControlConflict) as conflict:
+            reset.result()
+        assert conflict.value.code == 'recovery_proof_expired'
+    assert owner.check_owner()['recovery_state']['halt']
+
+
 def test_reset_rechecks_control_version_after_ledger_scan(recovering, monkeypatch):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')

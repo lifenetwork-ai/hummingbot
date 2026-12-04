@@ -1,5 +1,6 @@
 """Close-first quotes use owned checkpoints, fresh venue state and shared capacity."""
 import asyncio
+from dataclasses import replace
 from decimal import ROUND_DOWN, Decimal
 from test.hummingbot.client.config.test_mm_reduction_configuration import GUARDS, POLICY
 from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration, make_controller
@@ -10,7 +11,7 @@ import pytest
 
 from hummingbot.connector.okx_reduction_fee import FeeObservation
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
@@ -88,7 +89,7 @@ def maker(long='0', short='0', *, levels=1, **updates):
     controller._reduction_clock = lambda: 50
     controller._reduction_fee_observation = FeeObservation(ClosingFeeBound(D('.001'), D(0)), 50)
     controller._account_ready = True
-    controller.admit_session('session', 0)
+    controller.admit_session(controller.config.mm_session_id, controller.config.mm_generation)
     controller.processed_data = dict(ready=True, reference_price=D('100'), spread_multiplier=D('1'))
     controller._effective_spreads = ([D('.01')] * levels, [D('.01')] * levels)
     # These tests isolate reduction admission; the existing guard tests retain
@@ -108,6 +109,68 @@ def test_managed_close_caps_size_in_base_before_calculating_profitability():
     connector.trading_rules['BTC-USDT'].max_order_size = D('.02')
     close = controller.get_executor_config('sell_0', D(101), D('.1'))
     assert close.position_action == PositionAction.CLOSE and close.amount == D('.02')
+
+
+def test_one_lot_close_retains_its_approved_breakeven_notional_at_preparation():
+    controller, _, state = maker('.001', '0')
+    state[0] = replace(state[0], long=HedgeCostBasis(TradeType.BUY, D('.001'), D('.102'), D('.0001')))
+    controller.update_reference = lambda: None
+    controller._fresh_price = lambda *args: D(100)
+    original = controller.get_executor_config('sell_0', *controller.get_price_and_amount('sell_0'))
+    assert (original.price, original.amount) == (D('102.21'), D('.001'))
+    assert controller.prepare_reduction_quote(original) == original
+    # A higher basis cannot exceed the already approved order notional.
+    state[0] = replace(state[0], long=HedgeCostBasis(TradeType.BUY, D('.001'), D('.103'), D('.0001')))
+    assert controller.prepare_reduction_quote(original) is None
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_close_ladder_keeps_distinct_passive_and_breakeven_ticks_through_prepare(side):
+    spreads = [D('.002'), D('.004'), D('.006')]
+    controller, _, state = maker('2', '2', levels=3, max_gross_base='10',
+                                 buy_spreads=spreads, sell_spreads=spreads)
+    controller._effective_spreads = (spreads, spreads)
+    leg = HedgeCostBasis(TradeType.SELL, D('2'), D('197'), D('0')) if side == TradeType.BUY else (
+        HedgeCostBasis(TradeType.BUY, D('2'), D('203'), D('0')))
+    state[0] = replace(state[0], **{'short' if side == TradeType.BUY else 'long': leg})
+    controller.market_data_provider.get_price_by_type.side_effect = lambda name, pair, kind: {
+        PriceType.BestBid: D('99'), PriceType.BestAsk: D('101')}.get(kind, D('100'))
+    controller.update_reference = lambda: None
+    controller._fresh_price = lambda *args: D(100)
+    levels = [a.executor_config for a in controller.create_actions_proposal() if a.executor_config.side == side]
+    assert len(levels) == 3 and all(config.position_action == PositionAction.CLOSE for config in levels)
+    direction = 1 if side == TradeType.SELL else -1
+    for inner, outer in zip(levels, levels[1:]):
+        assert direction * (outer.price - inner.price) >= D('.20')
+    assert [controller.prepare_reduction_quote(config) for config in levels] == levels
+
+
+@pytest.mark.asyncio
+async def test_native_close_waits_for_peer_to_release_its_tick(monkeypatch):
+    from test.hummingbot.cli.test_mm_service import setup_host
+
+    from hummingbot.core.order_submission_guard import QuoteRefreshRequired, session_order_scope
+
+    controller, connector, state = maker('2', '0', levels=2)
+    close = controller.get_executor_config('sell_1', *controller.get_price_and_amount('sell_1'))
+
+    def native(identity, status):
+        return InFlightOrder(identity, close.trading_pair, OrderType.LIMIT_MAKER, close.side, close.amount,
+                             1000, close.price, initial_state=status, position=PositionAction.CLOSE)
+
+    own = native('own', OrderState.PENDING_CREATE)
+    peer = native('peer', OrderState.PENDING_CANCEL)
+    connector.in_flight_orders = {order.client_order_id: order for order in (own, peer)}
+    state[0] = replace(state[0], executors=(
+        ExecutorQuoteState(close, RunnableStatus.RUNNING, False, ('own',), (own,)),))
+    host, _, _ = await setup_host()
+    monkeypatch.setattr(host, '_mm_controllers', lambda: [controller])
+    with session_order_scope('session', 0, executor=close.model_dump(mode='json'), level_id=close.level_id):
+        with pytest.raises(QuoteRefreshRequired, match='level_price_occupied'):
+            host.mm_runtime_order_ready(connector, own)
+        peer.current_state = OrderState.CANCELED
+        assert not controller.entry_tick_occupied(connector, close.level_id, close.side, close.price, order_id='own')
+        assert controller.reduction_order_valid(own, close.model_dump(mode='json'))
 
 
 @pytest.mark.parametrize('long,short,effects', [

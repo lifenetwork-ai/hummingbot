@@ -904,19 +904,23 @@ class Exchange:
                     position["avgPx"] = str((previous * Decimal(position["avgPx"]) + amount * Decimal(order["px"])) / (previous + amount))
                 position["pos"] = str(previous - amount if closing else previous + amount)
                 self.mark_positions()
-            for details in self.fixtures["balances"]["data"][0]["details"]:
+            account = self.fixtures["balances"]["data"][0]
+            account["uTime"] = fill["ts"]
+            for details in account["details"]:
                 if perpetual:
-                    delta = -Decimal(spec["fee"]) if details["ccy"] == "USDT" else Decimal("0")
-                    details["cashBal"] = details["availBal"] = details["eq"] = details["availEq"] = str(Decimal(details["eq"]) + delta)
-                    continue
-                if details["ccy"] == order["instId"].split("-")[0]:
+                    if details["ccy"] != "USDT":
+                        continue
+                    delta = -Decimal(spec["fee"])
+                elif details["ccy"] == order["instId"].split("-")[0]:
                     delta = amount if order["side"] == "buy" else -amount
                 elif details["ccy"] == "USDT":
                     quote = amount * Decimal(order["px"])
                     delta = (-quote if order["side"] == "buy" else quote) - Decimal(spec["fee"])
                 else:
-                    delta = Decimal("0")
-                details["cashBal"] = details["availBal"] = details["eq"] = details["availEq"] = str(Decimal(details["eq"]) + delta)
+                    continue
+                if delta:
+                    details["cashBal"] = details["availBal"] = details["eq"] = details["availEq"] = str(Decimal(details["eq"]) + delta)
+                    details["uTime"] = fill["ts"]
             message = self.event(order, fill)
             await self.broadcast(message)
             if perpetual:

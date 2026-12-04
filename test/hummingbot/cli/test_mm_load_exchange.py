@@ -67,6 +67,23 @@ async def test_cancel_can_reproducibly_fill_once_before_its_terminal_ack():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('instrument,changed', [('LIFE-USDT', {'LIFE', 'USDT'}), ('LIFE-USDT-SWAP', {'USDT'})])
+async def test_private_fill_dates_only_changed_currency_balances(instrument, changed):
+    details = [dict(ccy=asset, eq='100', uTime='1') for asset in ('LIFE', 'BTC', 'USDT')]
+    exchange = Exchange(fixtures=dict(order_event=dict(arg=dict(channel='orders'), data=[{}]),
+                                      balances=dict(data=[dict(uTime='1', details=details)])))
+    exchange.orders['one'] = dict(instId=instrument, clOrdId='one', ordId='1', state='live', posSide='long',
+                                  accFillSz='0', sz='1', side='buy', px='0.1')
+    response = await exchange.control({'fill': dict(clOrdId='one', amount='0.5', fee='0.001')})
+    assert response.status == 200
+    fill, = exchange.fills
+    account, = exchange.fixtures['balances']['data']
+    assert account['uTime'] == fill['ts']
+    assert {row['ccy']: row['uTime'] for row in account['details']} == {
+        asset: fill['ts'] if asset in changed else '1' for asset in ('LIFE', 'BTC', 'USDT')}
+
+
+@pytest.mark.asyncio
 async def test_perpetual_fill_snapshot_is_not_changed_by_a_later_cancel_during_publication():
     fixtures = dict(order_event={"arg": {"channel": "orders"}, "data": [{}]}, balances={"data": [{"details": []}]})
     with patch("test.e2e.offline.exchange.Path.read_text", return_value=json.dumps(fixtures)):

@@ -10,6 +10,7 @@ from test.integration.postgres.test_scoped_uncertain_recovery import (
     clone_pending,
     isolate,
     managed_native as managed_native_fixture,
+    observe_cash,
     owned as owned_fixture,
 )
 from types import SimpleNamespace
@@ -146,7 +147,7 @@ def test_late_ws_fill_and_duplicate_rest_fill_release_only_the_proved_order(mana
         assert set(recovery.quarantined) == {'still-unknown'}
         assert Decimal(recovery.status['reserved_base']['BTC']) == Decimal('.1')
         exchange._order_tracker.process_trade_update(trade)  # Duplicate private delivery after REST.
-        exchange.account_balance_observations['USDT'] = {'cash_balance': Decimal('100'), 'observed_at': time.time()}
+        observe_cash(exchange, 'USDT', '100', time.time())
         for executor in list(core.strategy.executor_orchestrator.active_executors['maker']):
             await executor.control_task()
         for _ in range(2):

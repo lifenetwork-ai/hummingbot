@@ -831,6 +831,9 @@ class StrategyV2Base(StrategyPyBase):
                 scope = (getattr(config, 'mm_session_id', None), getattr(config, 'mm_generation', None))
                 queued = False
                 for executor in self.executor_orchestrator.active_executors.get(identity, []):
+                    if (getattr(executor, '_waiting_for_entry_balance', False) is True
+                            and (executor.config.mm_session_id, executor.config.mm_generation) == scope):
+                        executor._shutdown_orders_changed.set()
                     if (not executor.is_active or getattr(executor, '_is_managed_maker_entry', False) is not True
                             or (executor.config.mm_session_id, executor.config.mm_generation) != scope
                             or executor.config.id in getattr(controller, '_stops_requested', ())):

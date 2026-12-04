@@ -136,7 +136,7 @@ async def test_cancel_terminal_then_new_ack_are_required_before_retiring_peer(mo
     controller.executors_info = [executor.executor_info, state.peer.executor_info]
     actions = controller.executors_to_refresh()
     assert len(actions) == 1 and actions[0].executor_id == state.peer.config.id
-    assert controller._acknowledged_refresh_entry(executor.executor_info) is order
+    assert controller._acknowledged_entry(state.connector, config, executor.executor_info.custom_info['order_ids']) is order
     state.strategy.buy.assert_not_called()
     state.strategy.sell.assert_not_called()
 

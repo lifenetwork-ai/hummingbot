@@ -2,6 +2,7 @@ from decimal import ROUND_DOWN, Decimal
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import (
     controller_actions,
     fill,
+    observe_account,
     seed_lifecycle,
     setup_lifecycle,
 )
@@ -11,7 +12,7 @@ import pytest
 from hummingbot.connector import okx_order_status
 from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
-from hummingbot.core.event.events import MarketEvent, MarketOrderFailureEvent
+from hummingbot.core.event.events import MarketEvent, MarketOrderFailureEvent, OrderCancelledEvent
 from hummingbot.strategy_v2.models.base import RunnableStatus
 
 
@@ -165,18 +166,76 @@ async def test_partial_entry_keeps_fill_without_resubmitting_full_size(monkeypat
 
     state = await setup_lifecycle(monkeypatch, connector_name, side, runtime_config_managed=True, mm_session_id='session', mm_generation=1)
     executor, order = state.executor, state.order
+    executor.config.controller_id = state.controller.config.id
     assert order.amount == 600 and fill(order, 'trade-one', '200')
     order.current_state = OrderState.PARTIALLY_FILLED
     update = OrderUpdate(order.trading_pair, 1002, terminal, order.client_order_id, order.exchange_order_id)
     callback = executor.process_order_canceled_event if terminal == OrderState.CANCELED else executor.process_order_failed_event
     publish_before_tracker_expiry(executor, order, update, event, callback)
     assert executor.status == RunnableStatus.SHUTTING_DOWN
+    if connector_name == 'okx':
+        state.controller.market_data_provider.time.return_value = 1002
+        state.connector.account_balance_observations = {
+            'LIFE': dict(observed_at=1000, cash_balance=Decimal(1000)),
+            'USDT': dict(observed_at=1000, cash_balance=Decimal(1000))}
+        await executor.control_task()
+        assert executor.status == RunnableStatus.SHUTTING_DOWN
+        state.controller.executors_info = [executor.executor_info]
+        assert executor.config.level_id not in {a.executor_config.level_id for a in state.controller.create_actions_proposal()}
+        for observation in state.connector.account_balance_observations.values():
+            observation['observed_at'] = 1002
     await executor.control_task()
     assert executor.status == RunnableStatus.TERMINATED
     state.strategy.buy.assert_not_called()
     state.strategy.sell.assert_not_called()
     held, = executor.get_custom_info()['held_position_orders']
     assert held['client_order_id'] == order.client_order_id and Decimal(held['executed_amount_base']) == 200
+
+
+@pytest.mark.asyncio
+async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeypatch):
+    from test.hummingbot.cli.test_mm_service import setup_host
+
+    from hummingbot.core.order_submission_guard import session_order_scope
+
+    host, _, _ = await setup_host()
+    host.mm_session.request.market_mode = 'spot'
+    cid, = host.mm_session.catalogue.controller_ids(host.mm_session.profile_id, 'spot')
+    state = await setup_lifecycle(monkeypatch, 'okx', TradeType.BUY, id=cid, runtime_config_managed=True,
+                                  mm_session_id=host.mm_session.id, mm_generation=host.mm_session.generation,
+                                  max_base_inventory='1700', total_amount_quote='120')
+    controller, connector, executor = state.controller, state.connector, state.executor
+    executor.config.controller_id = cid
+    connector.name = 'okx'
+    controller.market_data_provider.time.return_value = 1002
+    connector.account_balance_observations = {
+        'LIFE': dict(cash_balance=Decimal(1000), observed_at=1000),
+        'USDT': dict(cash_balance=Decimal(10000), observed_at=1000)}
+    host.hb.trading_core.strategy.controllers = {cid: controller}
+    assert fill(state.order, 'partial', '200')
+    state.order.current_state = OrderState.CANCELED
+    executor.process_order_canceled_event(None, connector, OrderCancelledEvent(1002, state.order.client_order_id))
+    await executor.control_task()
+    # Even a replacement already in the send queue would take actual inventory to 1,806.
+    replacement = seed_lifecycle(monkeypatch, controller, executor.config.model_copy(update={'amount': Decimal(606)}))
+    replacement.order.client_order_id = replacement.executor._open_order.order_id = 'replacement'
+    replacement.order.current_state, replacement.order.exchange_order_id = OrderState.PENDING_CREATE, None
+    connector.in_flight_orders = {'replacement': replacement.order}
+    controller.executors_info = [executor.executor_info, replacement.executor.executor_info]
+    with session_order_scope(host.mm_session.id, host.mm_session.generation, level_id='buy_0'):
+        assert not host.mm_runtime_order_ready(connector, replacement.order)
+        assert host.mm_readiness_reason == 'exposure_limit'
+        observe_account(connector, 'okx', (1200, 0))
+        connector.account_balance_observations['LIFE']['cash_balance'] = Decimal(1200)
+        for observation in connector.account_balance_observations.values():
+            observation['observed_at'] = 1002
+        await executor.control_task()
+        assert executor.status == RunnableStatus.TERMINATED
+        controller.executors_info = [replacement.executor.executor_info]
+        assert not host.mm_runtime_order_ready(connector, replacement.order)
+        replacement.order.amount = replacement.executor.config.amount = Decimal(500)
+        controller.executors_info = [replacement.executor.executor_info]
+        assert host.mm_runtime_order_ready(connector, replacement.order)
 
 
 @pytest.mark.asyncio

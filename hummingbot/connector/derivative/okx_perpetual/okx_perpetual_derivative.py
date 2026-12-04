@@ -17,6 +17,11 @@ from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_user_stream_dat
     OkxPerpetualUserStreamDataSource,
 )
 from hummingbot.connector.derivative.position import Position
+from hummingbot.connector.okx_account_observations import (
+    apply_balance_detail,
+    record_account_equity,
+    refresh_account_balances,
+)
 from hummingbot.connector.okx_order_status import (
     REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
@@ -74,6 +79,12 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         self._last_trade_history_timestamp = None
         self._contract_sizes = {}
         self.account_balance_observations = {}
+        self.balance_observation_times = {}
+        self._balance_read_lock = asyncio.Lock()
+        self._balance_snapshot_ms = 0
+        self._account_update_ms = 0
+        self._account_equity_version = 0
+        self.frozen_quote_observation = None
         self.position_observations = {}
         self.position_snapshot_times = {}
         self.position_absence_times = {}
@@ -402,45 +413,12 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         return prices
 
     async def _update_balances(self):
-        """
-        Calls REST API to update total and available balances
-        """
-        wallet_balance: Dict[str, Dict[str, Any]] = await self._api_get(
-            path_url=CONSTANTS.REST_GET_WALLET_BALANCE[CONSTANTS.ENDPOINT],
-            is_auth_required=True,
-        )
+        async with self._balance_read_lock:
+            await refresh_account_balances(self, self._api_get(
+                path_url=CONSTANTS.REST_GET_WALLET_BALANCE[CONSTANTS.ENDPOINT], is_auth_required=True))
 
-        if wallet_balance['code'] == CONSTANTS.RET_CODE_OK:
-            balances = wallet_balance['data'][0]['details']
-        else:
-            raise Exception(wallet_balance['msg'])
-
-        self._account_available_balances.clear()
-        self._account_balances.clear()
-        self.account_balance_observations.clear()
-
-        for balance in balances:
-            self._update_balance_from_details(balance_details=balance)
-        if self._trading_required:
-            from hummingbot.connector.okx_account_observations import observe_account_identity
-            await observe_account_identity(self)
-        from hummingbot.connector.okx_account_observations import record_account_equity
-        record_account_equity(self, wallet_balance['data'][0])
-
-    def _update_balance_from_details(self, balance_details: Dict[str, Any]):
-        equity_text = balance_details["eq"]
-        available_equity_text = balance_details["availEq"]
-
-        if equity_text and available_equity_text:
-            total = Decimal(equity_text)
-            available = Decimal(available_equity_text)
-        else:
-            available = Decimal(balance_details["availBal"])
-            total = available + Decimal(balance_details["frozenBal"])
-        self._account_balances[balance_details["ccy"]] = total
-        self._account_available_balances[balance_details["ccy"]] = available
-        from hummingbot.connector.okx_account_observations import record_balance_details
-        record_balance_details(self, balance_details)
+    def _update_balance_from_details(self, balance_details: Dict[str, Any], *, requested_ms: Optional[int] = None):
+        apply_balance_detail(self, balance_details, requested_ms)
 
     async def _update_trading_rules(self):
         # This has to be reimplemented because the request requires an extra parameter
@@ -1001,7 +979,6 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         Updates account balances.
         :param wallet_msg: The account balance update message payload
         """
-        from hummingbot.connector.okx_account_observations import record_account_equity
         record_account_equity(self, wallet_msg)
         for balance_detail in wallet_msg["details"]:
             self._update_balance_from_details(balance_details=balance_detail)

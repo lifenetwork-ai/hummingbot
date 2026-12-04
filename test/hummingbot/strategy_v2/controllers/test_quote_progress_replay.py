@@ -267,10 +267,18 @@ async def test_full_loop_reserves_canceling_quote_until_ack_including_late_fill(
             assert fill(state.order, 'late-fill', partial)
             assert not fill(state.order, 'late-fill', partial)
             state.order.current_state = OrderState.PARTIALLY_FILLED
-            observe_account(state.connector, 'okx', (Decimal('2000') + amount * (
-                1 if side == TradeType.BUY else -1), 0))
         state.order.current_state = OrderState.CANCELED
         state.executor.process_order_canceled_event(None, None, SimpleNamespace(order_id=state.order.client_order_id))
+        if amount:
+            await eventually(lambda: state.executor._waiting_for_entry_balance)
+            assert not state.creates
+            balance = Decimal('2000') + (amount if side == TradeType.BUY else -amount)
+            observe_account(state.connector, 'okx', (balance, 0))
+            state.controller.market_data_provider.time.return_value = state.strategy.current_timestamp = 1002
+            state.connector.account_balance_observations = {
+                'LIFE': dict(cash_balance=balance, observed_at=1002),
+                'USDT': dict(cash_balance=Decimal('10000'), observed_at=1002)}
+            state.account_event.set()
         await asyncio.wait_for(state.created.wait(), .5)
         assert len(state.creates) == 1 and state.creates[0].executor_config.side == side
         holds = state.orchestrator.positions_held[state.controller.config.id]

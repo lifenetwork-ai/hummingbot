@@ -889,6 +889,25 @@ async def test_collateral_readiness_wait_reports_its_actual_reason():
 
 
 @pytest.mark.asyncio
+async def test_spot_and_perpetual_cannot_both_spend_the_same_frozen_usdt(monkeypatch):
+    from hummingbot.core.data_type.common import TradeType
+
+    host, controllers, _ = await setup_host()
+    for controller in controllers.values():
+        config = SimpleNamespace(connector_name=controller.config.connector_name, side=TradeType.BUY,
+                                 amount=Decimal(1), entry_price=Decimal(60), leverage=1)
+        controller.executors_info = [SimpleNamespace(config=config, is_active=True, is_trading=False,
+                                                     status=None)]
+        monkeypatch.setattr(controller, 'exposure_within_caps', lambda: True)
+        monkeypatch.setattr(controller, 'frozen_opening_collateral', lambda state: (Decimal(50), Decimal(50)))
+    monkeypatch.setattr(host, '_mm_available_quote', lambda items: Decimal(60))
+    assert not host.mm_runtime_ready(opening=True)
+    assert host.mm_readiness_reason == 'insufficient_collateral'
+    monkeypatch.setattr(host, '_mm_available_quote', lambda items: Decimal(70))
+    assert host.mm_runtime_ready(opening=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["position_checkpoint_pending", "position_checkpoint_waiting"])
 async def test_position_checkpoint_pauses_order_admission_without_drawdown_policy(reason):
     host, controllers, _ = await setup_host()
@@ -1177,7 +1196,7 @@ async def test_acknowledged_spot_buy_does_not_charge_frozen_quote_twice(monkeypa
     setup = await setup_lifecycle(monkeypatch, 'okx', TradeType.BUY, id=cid, runtime_config_managed=True,
                                   mm_session_id=host.mm_session.id, mm_generation=host.mm_session.generation, total_amount_quote='120')
     controller = setup.controller
-    config = setup.executor.config.model_copy(update={'entry_price': Decimal('.1'), 'amount': Decimal(600)})
+    config = setup.executor.config.model_copy(update={'controller_id': cid, 'entry_price': Decimal('.1'), 'amount': Decimal(600)})
     resident = seed_lifecycle(monkeypatch, controller, config)
     resident.connector.name = 'okx'
     resident.connector.in_flight_orders = {resident.order.client_order_id: resident.order}
@@ -1208,7 +1227,7 @@ async def test_acknowledged_spot_buy_does_not_charge_frozen_quote_twice(monkeypa
         venue._update_balance_from_details(cash)
         assert not host.mm_runtime_order_ready(resident.connector, sell_order)
         venue._api_request = AsyncMock(return_value={'code': '0', 'data': [{'details': [
-            {**cash, 'uTime': '999000'}, dict(ccy='LIFE', eq='', availEq='', availBal='1000', frozenBal='0')]}]})
+            {**cash, 'uTime': '1001000'}, dict(ccy='LIFE', eq='', availEq='', availBal='1000', frozenBal='0')]}]})
         await venue._update_balances()
         assert host.mm_runtime_order_ready(resident.connector, sell_order)
         venue._update_balance_from_details(dict(ccy='USDT', eq='', availEq='', availBal='40', frozenBal='10', uTime='1001000'))
@@ -1217,8 +1236,67 @@ async def test_acknowledged_spot_buy_does_not_charge_frozen_quote_twice(monkeypa
         venue._update_balance_from_details(dict(ccy='USDT', eq='', availEq='', availBal='40', frozenBal='60', uTime='999000'))
         assert not host.mm_runtime_order_ready(resident.connector, sell_order)
         venue._update_balance_from_details(dict(ccy='USDT', eq='', availEq='', availBal='40', frozenBal='60', uTime='1001000'))
+        # Use the native decoder on a millisecond that does not round-trip via str(float).
+        timestamp = 1796342400008
+        resident.order.current_state = OrderState.PENDING_CREATE
+        update = venue._order_update_from_data(resident.order, dict(
+            clOrdId=resident.order.client_order_id, ordId=resident.order.exchange_order_id, state='live', uTime=str(timestamp)))
+        assert resident.order.update_with_order_update(update)
+        venue._update_balance_from_details({**cash, 'uTime': str(timestamp - 1)})
+        assert not host.mm_runtime_order_ready(resident.connector, sell_order)
+        venue._update_balance_from_details({**cash, 'uTime': str(timestamp)})
+        assert host.mm_runtime_order_ready(resident.connector, sell_order)
         resident.order.exchange_order_id = None
         assert not host.mm_runtime_order_ready(resident.connector, sell_order)
         assert host.mm_readiness_reason == 'insufficient_collateral'
+    finally:
+        await venue._web_assistants_factory.close()
+
+
+@pytest.mark.asyncio
+async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeypatch):
+    from dataclasses import replace
+    from test.hummingbot.strategy_v2.controllers.test_reduction_controller import maker
+
+    from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+    from hummingbot.core.data_type.common import OrderType
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+    from hummingbot.core.order_submission_guard import session_order_scope
+    from hummingbot.strategy_v2.models.base import RunnableStatus
+    from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import ExecutorQuoteState
+
+    host, _, _ = await setup_host()
+    host.mm_session.request.market_mode = 'perpetual'
+    cid, = host.mm_session.catalogue.controller_ids(host.mm_session.profile_id, 'perpetual')
+    controller, connector, state = maker('0', '0', levels=2, total_amount_quote='200', id=cid,
+                                         mm_session_id=host.mm_session.id, mm_generation=host.mm_session.generation, leverage=1)
+    controller.update_reference = lambda: None
+    host.hb.trading_core.strategy.controllers = {cid: controller}
+    venue = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
+    connector.get_available_balance.side_effect = venue.get_available_balance
+    monkeypatch.setattr(type(connector), 'frozen_quote_observation',
+                        PropertyMock(side_effect=lambda: getattr(venue, 'frozen_quote_observation', None)), raising=False)
+    orders, rows = [], []
+    for level, price, size, status, native_id in [('buy_0', '99', '.6', OrderState.OPEN, 'venue-1'),
+                                                  ('buy_1', '98', '.1', OrderState.PENDING_CREATE, None)]:
+        config = controller.get_executor_config(level, Decimal(price), Decimal(size))
+        config.controller_id = cid
+        order = InFlightOrder(client_order_id=level, trading_pair=config.trading_pair, trade_type=config.side,
+                              order_type=OrderType.LIMIT_MAKER, creation_timestamp=1000, exchange_order_id=native_id,
+                              initial_state=status, price=config.entry_price, amount=config.amount, position=PositionAction.OPEN)
+        orders.append(order)
+        rows.append(ExecutorQuoteState(config, RunnableStatus.RUNNING, False, (level,), (order,)))
+    connector.in_flight_orders = {order.client_order_id: order for order in orders}
+    state[0] = replace(state[0], executors=tuple(rows))
+    fields = dict(ccy='USDT', eq='100', availEq='40.6', frozenBal='59.4', uTime='1001000')
+    try:
+        with session_order_scope(host.mm_session.id, host.mm_session.generation, level_id='buy_1'):
+            venue._update_balance_from_details(fields)
+            assert not host.mm_runtime_order_ready(connector, orders[1])
+            venue._update_balance_from_details({**fields, 'ordFrozen': '59.4'})
+            assert host.mm_runtime_order_ready(connector, orders[1])
+            orders[0].exchange_order_id = None
+            assert not host.mm_runtime_order_ready(connector, orders[1])
+            assert host.mm_readiness_reason == 'insufficient_collateral'
     finally:
         await venue._web_assistants_factory.close()
