@@ -179,6 +179,11 @@ def managed_terminal_order(order):
     return postgres_requested() and _guard is not None and getattr(order, '_managed_recovery_order', False) is True
 
 
+def acknowledged_managed_order(order):
+    return (managed_terminal_order(order) and bool(order.exchange_order_id)
+            and not order.is_pending_create and not unresolved_submission(order.client_order_id))
+
+
 def recovery_side_permitted(connector_name, side):
     """Proposal filtering only; both durable send gates remain authoritative."""
     if not postgres_requested() or _guard is None or getattr(_guard, 'scoped_recovery_enabled', False) is not True:

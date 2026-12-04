@@ -3,7 +3,7 @@ import asyncio
 from decimal import Decimal
 from test.integration.postgres.test_automatic_recovery import managed_native as _managed_native, owned as _owned
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 
@@ -12,6 +12,208 @@ from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
 managed_native, owned = _managed_native, _owned
+
+
+@pytest.fixture
+def acknowledged_spot(managed_native, monkeypatch):
+    context, exchange, recorder, transport = managed_native
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    live = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                tdMode='cash', px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+    monkeypatch.setattr(exchange, '_request_order_update', AsyncMock(return_value={'code': '0', 'data': [live]}))
+    monkeypatch.setattr(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []}))
+    context.loop.run_until_complete(context.owner.automatic_recovery.step(core, force=True))
+    order = exchange.in_flight_orders['auto-order']
+    assert order.current_state is OrderState.OPEN
+    assert context.owner.automatic_recovery._attempt(order.client_order_id)['state'] == 'acknowledged'
+    yield context, exchange, core, order, live
+    assert transport.call.await_count == 1
+
+
+def spot_bill(index, size='.0001'):
+    return dict(tradeId=str(index), billId=str(20000 + index), ordId='venue-auto', clOrdId='auto-order',
+                instId='BTC-USDT', side='buy', fillSz=size, fillPx='100', fee='-.001', feeCcy='USDT',
+                ts=str(1700000010000 + index))
+
+
+def test_live_poll_cannot_use_history_for_an_unacknowledged_order(managed_native, monkeypatch):
+    context, exchange, _, _ = managed_native
+    order = exchange.in_flight_orders['auto-order']
+    order.update_exchange_order_id('unproved')
+    monkeypatch.setattr(exchange, '_request_order_update', AsyncMock(return_value={'code': '51603', 'data': []}))
+    history = AsyncMock()
+    monkeypatch.setattr(exchange, '_request_recovery_order_history', history)
+    context.loop.run_until_complete(exchange._update_orders())
+    history.assert_not_awaited()
+    with context.manager.get_new_session() as db:
+        assert db.get(Order, order.client_order_id).creation_pending
+
+
+@pytest.mark.parametrize('cold', [False, True], ids=['live', 'restart'])
+@pytest.mark.parametrize('wrong_id', [False, True], ids=['matched', 'wrong-exchange-id'])
+def test_acknowledged_spot_checks_exact_terminal_history_on_explicit_absence(
+        acknowledged_spot, monkeypatch, cold, wrong_id):
+    from hummingbot.connector.client_order_tracker import ClientOrderTracker
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.order_submission_guard import SubmissionBlocked, install_guard
+
+    context, exchange, core, order, live = acknowledged_spot
+    run = context.loop.run_until_complete
+    terminal = dict(live, state='canceled', cTime=str(int(order.creation_timestamp * 1000)),
+                    ordId='unrelated' if wrong_id else order.exchange_order_id)
+    exchange._request_order_update.return_value = {'code': '51603', 'data': []}
+    history = AsyncMock(return_value={'code': '0', 'data': [terminal]})
+    monkeypatch.setattr(exchange, '_request_recovery_order_history', history)
+
+    async def poll():
+        update = await exchange._request_order_status(order)
+        await exchange._order_tracker.process_order_update(update)
+
+    successor = None
+    try:
+        if cold:
+            context.owner.release()
+            successor = BotOwnership(context.engine, 'hummingbot')
+            assert successor.try_acquire()
+            install_guard(successor)
+            run(successor.prepare(1, 'test.yml'))
+            successor.connectors = {'okx': exchange}
+            monkeypatch.setattr(exchange, '_order_tracker', ClientOrderTracker(exchange))
+            monkeypatch.setattr(successor.automatic_recovery, 'note_bootstrap_wait',
+                                AsyncMock(side_effect=AssertionError('Matched history must not wait for another poll')))
+            operation = successor.automatic_recovery.restore(core)
+        else:
+            operation = poll()
+        if wrong_id:
+            with pytest.raises(SubmissionBlocked, match='recovery_order_identity_mismatch'):
+                run(operation)
+        else:
+            run(operation)
+        assert history.await_count > 0
+        with context.manager.get_new_session() as db:
+            saved = db.get(Order, order.client_order_id)
+            assert saved.exchange_order_id == live['ordId']
+            assert saved.last_status == ('BuyOrderCreated' if wrong_id else 'OrderCancelled')
+            assert db.query(TradeFill).count() == 0
+    finally:
+        if successor is not None:
+            successor.release()
+            install_guard(context.owner)
+
+
+def test_fully_filled_order_cannot_be_reopened_by_an_older_inflight_poll(acknowledged_spot):
+    context, exchange, _, order, live = acknowledged_spot
+    tracker = exchange._order_tracker
+
+    async def replay():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(order):
+            entered.set()
+            await release.wait()
+            return {'code': '0', 'data': [live]}
+
+        exchange._request_order_update.side_effect = delayed
+        stale = asyncio.create_task(exchange._request_order_status(order))
+        try:
+            await entered.wait()
+            bill = spot_bill(1, '.1')
+            await tracker.apply_trade_update(exchange._trade_update_from_fill(order, bill))
+            filled = dict(live, state='filled', accFillSz='.1', uTime=bill['ts'])
+            await tracker.process_order_update(exchange._order_update_from_data(order, filled))
+            assert order.current_state is OrderState.FILLED and order.client_order_id not in exchange.in_flight_orders
+        finally:
+            release.set()
+            old_status = await stale
+        await tracker.process_order_update(old_status)
+
+    context.loop.run_until_complete(replay())
+    assert tracker.fetch_cached_order(order.client_order_id).current_state is OrderState.FILLED
+    with context.manager.get_new_session() as db:
+        assert db.get(Order, order.client_order_id).last_status == 'BuyOrderCompleted'
+        assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == 1
+
+
+def test_history_fill_waits_for_receipts_and_can_be_projected_after_owner_loss(acknowledged_spot, monkeypatch):
+    from test.integration.postgres.test_automatic_recovery import orchestrator
+
+    from hummingbot.connector.client_order_tracker import ClientOrderTracker
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.order_submission_guard import install_guard
+    from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+    from hummingbot.model.runtime_journal import RuntimeJournal
+
+    context, exchange, core, order, live = acknowledged_spot
+    run = context.loop.run_until_complete
+    monkeypatch.setattr(RateOracle.get_instance(), '_prices', {'BTC-USDT': Decimal('100')})
+    bill = spot_bill(1, '.1')
+    terminal = dict(live, state='filled', accFillSz='.1', cTime=str(int(order.creation_timestamp * 1000)), uTime=bill['ts'])
+    exchange._request_order_update.return_value = {'code': '51603', 'data': []}
+    history = AsyncMock(return_value={'code': '0', 'data': [terminal]})
+    monkeypatch.setattr(exchange, '_request_recovery_order_history', history)
+
+    async def poll():
+        update = await exchange._request_order_status(order)
+        await exchange._order_tracker.process_order_update(update)
+
+    history.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        run(poll())
+    assert order.is_open and exchange._order_tracker.needs_short_status_poll()
+    history.side_effect = None
+    run(poll())
+    assert order.is_open and order._terminal_proof_pending
+    exchange._request_order_fills.return_value = {'code': '0', 'data': [bill]}
+    run(poll())
+    assert order.current_state is OrderState.FILLED
+
+    context.owner.release()
+    successor = BotOwnership(context.engine, 'hummingbot')
+    try:
+        assert successor.try_acquire()
+        install_guard(successor)
+        run(successor.prepare(1, 'test.yml'))
+        successor.connectors = {'okx': exchange}
+        core.strategy = SimpleNamespace(executor_orchestrator=orchestrator())
+        monkeypatch.setattr(exchange, '_order_tracker', ClientOrderTracker(exchange))
+        monkeypatch.setattr(successor.automatic_recovery, 'note_bootstrap_wait',
+                            AsyncMock(side_effect=AssertionError('Complete historical proof must settle')))
+        run(successor.automatic_recovery.restore(core))
+        run(successor.automatic_recovery.project(core))
+        run(successor.automatic_recovery.project(core))
+        position, = core.markets_recorder.get_all_positions()
+        assert (position.amount, position.cum_fees_quote) == (Decimal('.1'), Decimal('.001'))
+        with context.manager.get_new_session() as db:
+            assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == 1
+            assert db.query(RuntimeJournal).filter_by(kind='hold', applied=True).count() == 1
+            assert db.query(RuntimeJournal).filter_by(kind='fill', order_id=order.client_order_id, applied=False).count() == 0
+    finally:
+        successor.release()
+        install_guard(context.owner)
+
+
+def test_partial_fill_pages_commit_and_replay_without_duplicate_writes(acknowledged_spot, monkeypatch):
+    context, exchange, core, order, _ = acknowledged_spot
+    bills = [spot_bill(i) for i in range(101, 0, -1)]
+    second_page = {'code': '50011', 'data': []}
+
+    async def page(order, *, after=None, limit=100):
+        return {'code': '0', 'data': bills[:100]} if after is None else second_page
+
+    monkeypatch.setattr(exchange, '_request_order_fills', page)
+    recorder = core.markets_recorder
+    writer = Mock(wraps=recorder.native_order_lock)
+    monkeypatch.setattr(recorder, 'native_order_lock', writer)
+    for response, expected_new, expected_total in [(None, 100, 100), (None, 0, 100),
+                                                   ({'code': '0', 'data': bills[100:]}, 1, 101), (None, 0, 101)]:
+        if response is not None:
+            second_page = response
+        writer.reset_mock()
+        context.loop.run_until_complete(exchange._update_orders_fills([order]))
+        with context.manager.get_new_session() as db:
+            assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == expected_total
+        assert order.executed_amount_base == Decimal('.0001') * expected_total
+        assert writer.call_count == expected_new
 
 
 @pytest.mark.parametrize('missing_status', [True, False], ids=['new-fills-during-absence', 'paged-live-fills'])
@@ -29,7 +231,8 @@ def test_live_fill_receipts_survive_until_positive_terminal_status(managed_nativ
         return dict(code='0', data=rows[:int(limit)])
 
     status = AsyncMock(return_value=dict(code='0', data=[native]))
-    with patch.object(exchange, '_request_order_update', status), patch.object(exchange, '_request_order_fills', read_fills):
+    with patch.object(exchange, '_request_order_update', status), patch.object(exchange, '_request_order_fills', read_fills), \
+            patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []})):
         run(context.owner.automatic_recovery.step(core, force=True))
         order = exchange.in_flight_orders[identity]
         assert order.current_state == OrderState.OPEN
@@ -112,6 +315,7 @@ def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_ord
     fills = []
     identity = context.owner.owner_uuid, context.owner.generation, context.owner.backend_pid
     with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=lambda *a, **k: {'code': '0', 'data': [dict(status)]})), \
+            patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []})), \
             patch.object(exchange, '_request_order_fills', AsyncMock(side_effect=lambda *a, **k: {'code': '0', 'data': list(fills)})):
         context.loop.run_until_complete(context.owner.automatic_recovery.step(core, force=True))
         order = exchange.in_flight_orders['auto-order']

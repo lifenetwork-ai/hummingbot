@@ -99,6 +99,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         self.position_snapshot_times = {}
         self.position_absence_times = {}
         self._position_event_versions = {}
+        self._position_mode_versions = {}
         self._position_key_versions = {}
         self.position_update_ms = {}
         self._position_trade_ids = {}
@@ -506,17 +507,15 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         trade_updates = []
-
-        if order.exchange_order_id is not None:
-            try:
-                pages = fill_pages(partial(self._request_order_fills, order=order), order_id=order.exchange_order_id)
-                async for page in pages:
-                    trade_updates.extend(self._parse_trade_update(row, order) for row in page)
-            except IOError as ex:
-                if not self._is_request_exception_related_to_time_synchronizer(request_exception=ex):
-                    raise
-
+        async for page in self._trade_update_pages(order):
+            trade_updates.extend(page)
         return trade_updates
+
+    async def _trade_update_pages(self, order: InFlightOrder):
+        if order.exchange_order_id is not None:
+            pages = fill_pages(partial(self._request_order_fills, order=order), order_id=order.exchange_order_id)
+            async for page in pages:
+                yield [self._parse_trade_update(row, order) for row in page]
 
     def _parse_trade_update(self, trade_msg: Dict, tracked_order: InFlightOrder) -> TradeUpdate:
         trade_id: str = str(trade_msg["tradeId"])
@@ -646,6 +645,14 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             return self.SHORT_POLL_INTERVAL
         return super()._get_poll_interval(timestamp)
 
+    def _notify_status_poll(self, timestamp: float):
+        if self._position_confirmation_pending and self._active_poll_notifier is self._poll_notifier:
+            self._position_refresh_notifier.set()
+            account_interval = super()._get_poll_interval(timestamp)
+            if int(timestamp / account_interval) == int(self._last_timestamp / account_interval):
+                return  # Only the position reader is due.
+        super()._notify_status_poll(timestamp)
+
     async def _status_polling_loop_fetch_updates(self):
         # A slow history/status read must not hold position freshness hostage.
         # Keep one native poll and one position reader; a request during that
@@ -735,6 +742,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         """
         pairs = tuple(self._trading_pairs)
         versions = {pair: self._position_event_versions.get(pair, 0) for pair in pairs}
+        mode_versions = self._position_mode_versions.copy()
         key_versions = self._position_key_versions.copy()
         started_ns = monotonic_ns()
         symbols = {pair: await self.exchange_symbol_associated_to_pair(pair) for pair in pairs}
@@ -744,26 +752,39 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
 
         active_pairs = set(self._trading_pairs)
         for (trading_pair, symbol), resp in zip(symbols.items(), responses):
-            if trading_pair not in active_pairs:
+            if (trading_pair not in active_pairs
+                    or self._position_mode_versions.get(trading_pair) is not mode_versions.get(trading_pair)):
                 continue
             if not isinstance(resp, dict) or resp.get("code") not in (None, CONSTANTS.RET_CODE_OK):
                 self.logger().error(f"Error fetching positions for {trading_pair}")
                 continue
-            result = resp["data"]
-            rows = result if isinstance(result, list) else [result] if result else []
-            if any(row['instId'] != symbol for row in rows):
+            result = resp.get("data")
+            if not isinstance(result, (dict, list)):
                 continue
-            self._observe_position_absence(trading_pair, symbol, resp, key_versions)
-            raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
+            rows = result if isinstance(result, list) else [result] if result else []
             complete = resp.get("code") == CONSTANTS.RET_CODE_OK and isinstance(result, list)
+            try:
+                positions = []
+                for row in rows:
+                    if not isinstance(row, dict) or row.get('instId') != symbol:
+                        raise ValueError("Unexpected instrument in position snapshot")
+                    side, position = self._parse_position(trading_pair, row)
+                    positions.append((row, side, self._position_key(trading_pair, side, row), position))
+                if complete and self.position_mode == PositionMode.HEDGE:
+                    self._observe_position_absence(trading_pair, positions, key_versions)
+            except (KeyError, ValueError, TypeError, ArithmeticError) as error:
+                # Quantities and absence must come from the same complete pair response.
+                self._invalidate_position_evidence(trading_pair, key_versions)
+                self.logger().warning(f"Invalid position snapshot for {trading_pair}: {error}")
+                continue
+            raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
             observed_keys = set()
-            for row in rows:
-                side = self.get_position_side(row)
-                key = self._position_key(trading_pair, side, row)
+            for row, side, key, position in positions:
                 observed_keys.add(key)
                 row_raced = self._position_key_versions.get(key) != key_versions.get(key)
                 if self._accept_position_time(key, row, raced=row_raced, complete=complete):
-                    self._apply_position(trading_pair, side, key, row, started_ns if complete and not row_raced else 0)
+                    self._apply_position(trading_pair, side, key, row, position,
+                                         started_ns if complete and not row_raced else 0)
 
             # A pair-wide snapshot requires an uninterrupted full read.
             if raced or not complete:
@@ -775,6 +796,20 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                     self.position_fill_confirmations.pop(key, None)
                     self._position_key_versions[key] = object()
             self.position_snapshot_times[trading_pair] = time.time()
+
+    def _invalidate_position_evidence(self, pair, versions=None):
+        self.position_snapshot_times.pop(pair, None)
+        keys = {key for key, position in self.account_positions.items() if position.trading_pair == pair}
+        for side in (PositionSide.LONG, PositionSide.SHORT):
+            key = self._perpetual_trading.position_key(pair, side)
+            keys.add(key)
+            if versions is None or self._position_key_versions.get(key) == versions.get(key):
+                self.position_absence_times.pop((pair, side), None)
+        for key in keys:
+            if versions is None or self._position_key_versions.get(key) == versions.get(key):
+                self.position_observations.pop(key, None)
+                self.position_fill_confirmations.pop(key, None)
+                self._position_key_versions[key] = object()
 
     def _position_key(self, pair, side, row):
         key = self._perpetual_trading.position_key(pair, side)
@@ -817,14 +852,25 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         if trade_id is not None:
             self._position_trade_ids[key] = trade_id
 
-    def _apply_position(self, pair, side, key, data, read_started_ns=0):
+    def _parse_position(self, pair, data):
+        native_side = data.get('posSide')
+        if (native_side not in ('long', 'short', 'net')
+                or native_side == 'net' and self.position_mode == PositionMode.HEDGE):
+            raise ValueError("Position side conflicts with the configured mode")
+        side = self.get_position_side(data)
         amount = self.get_position_amount(data, pair)
         pnl = Decimal(data['upl'] or '0')
         price = Decimal(data['avgPx'] or '0')
         leverage = Decimal(data['lever'] or '0')
-        if amount:
-            position = Position(trading_pair=pair, position_side=side, unrealized_pnl=pnl, entry_price=price,
-                                amount=-amount if side == PositionSide.SHORT else amount, leverage=leverage)
+        if not all(value.is_finite() for value in (pnl, price, leverage)):
+            raise ValueError("Non-finite position values")
+        if not amount:
+            return side, None
+        return side, Position(trading_pair=pair, position_side=side, unrealized_pnl=pnl, entry_price=price,
+                              amount=-amount if side == PositionSide.SHORT else amount, leverage=leverage)
+
+    def _apply_position(self, pair, side, key, data, position, read_started_ns=0):
+        if position is not None:
             stamp, trade_id = venue_update_ms(data), self._position_trade_id(data)
             previous = self.position_fill_confirmations.get(key)
             current = self.account_positions.get(key)
@@ -846,38 +892,23 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         self._record_position_time(key, data)  # Retain the native close even after removing the quantity.
         self._position_key_versions[key] = object()
 
-    def _observe_position_absence(self, pair, symbol, response, versions):
+    def _observe_position_absence(self, pair, positions, versions):
         """Full REST proof for an unchanged absent hedge leg only.
 
         A LONG WS update cannot invalidate independent proof of absent SHORT.
         Only the full-read caller can advance the whole pair's snapshot time.
         """
-        if (self.position_mode != PositionMode.HEDGE or not isinstance(response, dict)
-                or response.get('code') != CONSTANTS.RET_CODE_OK or not isinstance(response.get('data'), list)):
-            return
         present, seen, stale = set(), set(), set()
-        try:
-            for row in response['data']:
-                if not isinstance(row, dict) or row.get('instId') != symbol:
-                    return
-                if row.get('mgnMode') == 'isolated' and row.get('posId'):
-                    continue  # An identified isolated position says nothing about either cross leg.
-                if (row.get('mgnMode') != 'cross'
-                        or row.get('posSide') not in ('long', 'short') or row['posSide'] in seen):
-                    return
-                seen.add(row['posSide'])
-                amount = Decimal(str(row['pos']))
-                if not amount.is_finite() or any(not Decimal(str(row[key] or '0')).is_finite()
-                                                 for key in ('avgPx', 'lever', 'upl')):
-                    return
-                side = self.get_position_side(row)
-                key = self._perpetual_trading.position_key(pair, side)
-                if not self._accept_position_time(key, row, complete=True):
-                    stale.add(side)
-                if amount:
-                    present.add(side)
-        except (KeyError, ValueError, TypeError, ArithmeticError):
-            return
+        for row, side, key, position in positions:
+            if row.get('mgnMode') == 'isolated' and row.get('posId'):
+                continue  # An identified isolated position says nothing about either cross leg.
+            if row.get('mgnMode') != 'cross' or side in seen:
+                raise ValueError("Ambiguous hedge legs in position snapshot")
+            seen.add(side)
+            if not self._accept_position_time(key, row, complete=True):
+                stale.add(side)
+            if position is not None:
+                present.add(side)
         now = time.time()
         for side in (PositionSide.LONG, PositionSide.SHORT):
             key = (pair, side)
@@ -888,7 +919,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                 self.position_absence_times.pop(key, None)
             else:
                 self.position_absence_times[key] = now
-                if side.name.lower() not in seen:
+                if side not in seen:
                     self._position_key_versions[position_key] = object()
                 if position_key in self.account_positions:
                     self._perpetual_trading.remove_position(position_key)
@@ -928,8 +959,14 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             ex_trading_pair = position_msg["instId"]
             trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=ex_trading_pair)
             side = position_msg.get('posSide')
+            if self.position_mode == PositionMode.HEDGE and side not in ('long', 'short'):
+                # A net update cannot date either hedge leg. Only a read started
+                # after this event can re-establish the pair's full snapshot.
+                self._position_mode_versions[trading_pair] = object()
+                self._invalidate_position_evidence(trading_pair)
+                return
             changed = ((PositionSide.LONG if side == 'long' else PositionSide.SHORT,)
-                       if self.position_mode == PositionMode.HEDGE and side in ('long', 'short')
+                       if self.position_mode == PositionMode.HEDGE
                        else (PositionSide.LONG, PositionSide.SHORT))
             keys = {leg: self._position_key(trading_pair, leg, position_msg) for leg in changed}
             if any(not self._accept_position_time(key, position_msg) for key in keys.values()):
@@ -949,11 +986,13 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             # Retain this event on the existing await/lock until cold metadata
             # is available. Record its version first to fence older REST reads.
             if trading_pair not in self._contract_sizes and Decimal(position_msg["pos"]) != 0:
+                mode_version = self._position_mode_versions.get(trading_pair)
                 await self.trading_pair_symbol_map()
-                if any(self._position_key_versions[key] is not version for key in keys.values()):
+                if (self._position_mode_versions.get(trading_pair) is not mode_version
+                        or any(self._position_key_versions[key] is not version for key in keys.values())):
                     return
-            position_side = self.get_position_side(position_msg)
-            self._apply_position(trading_pair, position_side, keys[position_side], position_msg)
+            position_side, position = self._parse_position(trading_pair, position_msg)
+            self._apply_position(trading_pair, position_side, keys[position_side], position_msg, position)
 
     async def _process_trade_event_message(self, trade_msg: Dict[str, Any]):
         """

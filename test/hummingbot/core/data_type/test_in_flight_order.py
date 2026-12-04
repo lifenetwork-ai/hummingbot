@@ -296,6 +296,12 @@ class InFlightOrderPyUnitTests(unittest.TestCase):
         self.assertEqual(trade_update, order_from_json.order_fills["1"])
         self.assertEqual(1640001113.0, order_from_json.last_update_timestamp)
 
+        order_json["last_update_timestamp"] = "1640001111.0"
+        order_json["order_fills"]["1"]["fill_timestamp"] = "1640001112.125"
+        restored = InFlightOrder.from_json(order_json)
+        self.assertEqual(1640001112.125, restored.last_update_timestamp)
+        self.assertEqual(1640001112.125, restored.order_fills["1"].fill_timestamp)
+
     def test_from_json_does_not_fail_when_order_fills_not_present(self):
         order_json = {
             "client_order_id": self.client_order_id,

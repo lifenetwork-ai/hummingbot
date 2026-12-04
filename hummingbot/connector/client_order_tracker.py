@@ -263,9 +263,16 @@ class ClientOrderTracker:
             self.process_trade_update(update)
             return
         with recorder.native_order_activity() as owner:
-            async with (self._order_event_lock(update.client_order_id),
-                        recorder.native_order_lock(self._connector, owner, operation='fill')):
-                await self._apply_recorded_trade_update(recorder, update)
+            async with self._order_event_lock(update.client_order_id):
+                order = self._fillable_order(update.client_order_id)
+                if order is None or update.trade_id in order.order_fills:
+                    return
+                async with recorder.native_order_lock(self._connector, owner, operation='fill'):
+                    await self._apply_recorded_trade_update(recorder, update)
+
+    def _fillable_order(self, identity):
+        # Same precedence as all_fillable_orders, without copying the three trackers.
+        return self._lost_orders.get(identity) or self.fetch_order(client_order_id=identity)
 
     def _order_event_lock(self, identity):
         lock = self._order_event_locks.get(identity)
@@ -274,8 +281,8 @@ class ClientOrderTracker:
         return lock
 
     async def _apply_recorded_trade_update(self, recorder, update):
-        order = self.all_fillable_orders.get(update.client_order_id)
-        if order is None:
+        order = self._fillable_order(update.client_order_id)
+        if order is None or update.trade_id in order.order_fills:
             return False
         # Stage a copy without changing execution totals or notifying live
         # waiters until the matching fill and tracker checkpoint commit.
@@ -437,7 +444,7 @@ class ClientOrderTracker:
                 verify_terminal_update,
             )
             if (order_update.new_state in (OrderState.CANCELED, OrderState.FILLED)
-                    and not tracked_order.is_done and managed_terminal_order(tracked_order)):
+                    and tracked_order.is_open and managed_terminal_order(tracked_order)):
                 if getattr(tracked_order, '_terminal_proof_active', False):
                     return  # The in-flight read revalidates the latest complete outcome.
                 tracked_order._terminal_proof_active = True

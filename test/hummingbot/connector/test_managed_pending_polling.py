@@ -137,6 +137,22 @@ async def test_order_fill_poll_reads_older_bills_for_both_markets(connector):
     assert sum(update.fill_base_amount for update in updates) == Decimal('.0201')
     assert cursors == [None, '20102', '20002']
 
+    async def broken_page(order, *, after=None, limit=100):
+        if after is not None:
+            raise IOError('second page unavailable')
+        return await page(order, limit=limit)
+
+    connector._request_order_fills = broken_page
+    with pytest.raises(IOError, match='second page'):
+        await connector._all_trade_updates_for_order(order)
+    await connector._update_orders_fills([order])
+    assert set(order.order_fills) == {str(i) for i in range(102, 202)}
+    assert order.current_state is OrderState.OPEN
+
+    connector._request_order_fills = AsyncMock(side_effect=IOError('OKX {"code":"50113"}'))
+    with pytest.raises(IOError, match='50113'):
+        await connector._all_trade_updates_for_order(order)
+
 
 @pytest.mark.asyncio
 async def test_poll_request_arriving_during_a_read_is_not_discarded(connector):

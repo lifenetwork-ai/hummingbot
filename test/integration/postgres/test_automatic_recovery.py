@@ -1276,7 +1276,7 @@ def test_terminal_proofs_bound_concurrent_venue_reads(managed_native):
     started, release = asyncio.Event(), asyncio.Event()
     active, peak = 0, 0
 
-    async def proof(connector, order):
+    async def proof(connector, order, **options):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)

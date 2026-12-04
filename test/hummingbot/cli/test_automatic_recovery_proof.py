@@ -86,7 +86,8 @@ async def test_resume_keeps_recovery_active_until_fenced_commit(interruption):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['filled', 'canceled', 'absent', 'duplicate', 'wrong_price', 'incomplete_fills', 'changed'])
+@pytest.mark.parametrize('case', ['filled', 'canceled', 'absent', 'duplicate', 'wrong_price', 'missing_time',
+                                  'unavailable', 'incomplete_fills', 'changed'])
 async def test_unknown_spot_send_requires_positive_terminal_history_and_fills(case):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 
@@ -100,13 +101,16 @@ async def test_unknown_spot_send_requires_positive_terminal_history_and_fills(ca
         connector._request_order_fills.side_effect = None
     elif case == 'wrong_price':
         row['px'] = '101'
+    elif case == 'missing_time':
+        del row['cTime']
     elif case == 'incomplete_fills':
         fill['fillSz'] = '.04'
     elif case == 'changed':
         second.update(state='canceled')
     rows = [] if case == 'absent' else [row, row] if case == 'duplicate' else [row]
     connector._request_order_update.side_effect = OKXOrderNotFoundError('51603')
-    connector._request_recovery_order_history = AsyncMock(side_effect=[{'code': '0', 'data': rows},
+    first = None if case == 'unavailable' else {'code': '0', 'data': rows}
+    connector._request_recovery_order_history = AsyncMock(side_effect=[first,
                                                                        {'code': '0', 'data': [second]}])
     if case in ('filled', 'canceled'):
         proof, trades = await read_order_proof(connector, order, spot_history=True)
@@ -115,12 +119,47 @@ async def test_unknown_spot_send_requires_positive_terminal_history_and_fills(ca
         assert len(trades) == (0 if case == 'canceled' else 1)
         assert connector._request_recovery_order_history.await_count == 2
     else:
-        with pytest.raises((IOError if case in ('absent', 'incomplete_fills', 'changed') else SubmissionBlocked)):
+        with pytest.raises(IOError if case in ('absent', 'unavailable', 'incomplete_fills', 'changed') else SubmissionBlocked):
             await read_order_proof(connector, order, spot_history=True)
-        if case in ('absent', 'duplicate', 'wrong_price'):
+        if case in ('absent', 'duplicate', 'wrong_price', 'missing_time', 'unavailable'):
             connector._request_order_fills.assert_not_awaited()
             assert order.exchange_order_id is None
     assert not order.order_fills
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state_changes', [False, True])
+async def test_acknowledged_spot_poll_rechecks_history_once_after_the_fill_read(monkeypatch, state_changes):
+    from hummingbot.core import order_submission_guard as guard
+
+    connector, order, status, fill = venue(False)
+    order.current_state = OrderState.OPEN
+    order._managed_recovery_order = True
+    order.update_exchange_order_id(status['ordId'])
+    connector._order_tracker.start_tracking_order(order)
+    monkeypatch.setattr(guard, 'acknowledged_managed_order', lambda current: current is order)
+    row = dict(status, cTime='1700000000000', tdMode='cash')
+    connector._request_order_update = AsyncMock(return_value={'code': '51603', 'data': []})
+    connector._request_recovery_order_history = AsyncMock(side_effect=lambda *_: {'code': '0', 'data': [dict(row)]})
+
+    async def fills(*args, **kwargs):
+        if state_changes:
+            row['state'] = 'canceled'
+        return {'code': '0', 'data': [fill]}
+
+    connector._request_order_fills = AsyncMock(side_effect=fills)
+    update = await connector._request_order_status(order)
+    assert update.misc_updates['spot_terminal_history'] is True
+    proof = read_order_proof(connector, order, spot_history=True, first_spot_history=update.misc_updates['venue_order'])
+    if state_changes:
+        with pytest.raises(IOError, match='recovery_order_history_changed'):
+            await proof
+    else:
+        terminal, trades = await proof
+        assert terminal.new_state is OrderState.FILLED and [trade.trade_id for trade in trades] == [fill['tradeId']]
+    connector._request_order_fills.assert_awaited_once()
+    assert connector._request_recovery_order_history.await_count == connector._request_order_update.await_count == 2
+    assert order.current_state is OrderState.OPEN and not order.order_fills
 
 
 @pytest.mark.asyncio

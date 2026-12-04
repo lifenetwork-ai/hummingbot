@@ -265,8 +265,11 @@ class ExchangePyBase(ExchangeBase, ABC):
         last_tick = int(self._last_timestamp / poll_interval)
         current_tick = int(timestamp / poll_interval)
         if current_tick > last_tick:
-            self._poll_notifier.set()
+            self._notify_status_poll(timestamp)
         self._last_timestamp = timestamp
+
+    def _notify_status_poll(self, timestamp: float):
+        self._poll_notifier.set()
 
     # === Orders placing ===
 
@@ -1109,9 +1112,9 @@ class ExchangePyBase(ExchangeBase, ABC):
     async def _update_orders_fills(self, orders: List[InFlightOrder]):
         for order in orders:
             try:
-                trade_updates = await self._all_trade_updates_for_order(order=order)
-                for trade_update in trade_updates:
-                    await self._order_tracker.apply_trade_update(trade_update)
+                async for page in self._trade_update_pages(order):
+                    for trade_update in page:
+                        await self._order_tracker.apply_trade_update(trade_update)
             except asyncio.CancelledError:
                 raise
             except Exception as request_error:
@@ -1119,6 +1122,9 @@ class ExchangePyBase(ExchangeBase, ABC):
                     f"Failed to fetch trade updates for order {order.client_order_id}. Error: {request_error}",
                     exc_info=request_error,
                 )
+
+    async def _trade_update_pages(self, order: InFlightOrder):
+        yield await self._all_trade_updates_for_order(order=order)
 
     async def _handle_update_error_for_active_order(self, order: InFlightOrder, error: Exception):
         if isinstance(error, asyncio.CancelledError):

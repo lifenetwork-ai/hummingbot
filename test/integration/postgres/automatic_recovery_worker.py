@@ -8,7 +8,7 @@ from test.integration.postgres.test_ownership import owned
 import pytest
 
 from hummingbot.client.config.runtime_config import RuntimeSettings
-from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.model.db_migration.postgres.connection import create_postgres_engine
 from hummingbot.model.runtime_journal import held_order_snapshot
 
@@ -34,9 +34,12 @@ def main():
                                                              ts='1700000001000'))
 
         async def fill():
-            exchange._order_tracker.process_trade_update(trade)
-            await exchange._order_tracker.process_order_update(OrderUpdate('BTC-USDT', 1700000001,
-                                                                           OrderState.FILLED, 'auto-order', 'venue-auto'))
+            await exchange._order_tracker.apply_trade_update(trade)
+            terminal = dict(clOrdId=order.client_order_id, ordId=order.exchange_order_id, instId=order.trading_pair,
+                            side='buy', ordType='post_only', state='filled', px='100', sz='.1',
+                            accFillSz='.1', uTime='1700000001000')
+            await exchange._order_tracker.process_order_update(exchange._order_update_from_data(order, terminal))
+            assert order.current_state is OrderState.FILLED
         context.loop.run_until_complete(fill())
         if stage == 'hold':
             info = executor_info('auto')

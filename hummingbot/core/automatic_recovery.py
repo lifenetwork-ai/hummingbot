@@ -115,8 +115,10 @@ def decode_order_evidence(connector, order, actual):
     return state, filled
 
 
-async def _spot_terminal_history(connector, order):
+async def read_spot_terminal_history(connector, order):
     response = await connector._request_recovery_order_history(order)
+    if not isinstance(response, dict):
+        raise IOError('recovery_order_history_unavailable')
     rows = response.get('data')
     if (str(response.get('code')) != '0' or not isinstance(rows, list) or len(rows) > PAGE_SIZE
             or any(not isinstance(row, dict) for row in rows)):
@@ -127,30 +129,38 @@ async def _spot_terminal_history(connector, order):
     if len(matches) != 1:
         raise SubmissionBlocked('recovery_order_identity_mismatch')
     actual = matches[0]
+    try:
+        created_ms, updated_ms = int(actual['cTime']), int(actual['uTime'])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise SubmissionBlocked('recovery_order_identity_mismatch') from None
     if (actual.get('tdMode') != 'cash' or actual.get('state') not in ('filled', 'canceled')
-            or abs(int(actual['cTime']) - int(order.creation_timestamp * 1000)) > 60000
-            or int(actual['uTime']) < int(actual['cTime'])):
+            or abs(created_ms - int(order.creation_timestamp * 1000)) > 60000 or updated_ms < created_ms):
         raise SubmissionBlocked('recovery_order_identity_mismatch')
     return actual
 
 
-async def read_order_proof(connector, order, *, spot_history=False):
+async def read_order_proof(connector, order, *, spot_history=False, first_spot_history=None):
     """Use native authenticated reads/parsers; validate identity and full fills."""
-    history_used = False
+    can_use_history = spot_history and connector.name == 'okx'
+    history_used = can_use_history and first_spot_history is not None
 
     async def status():
         nonlocal history_used
         try:
             actual = order_status_data(await connector._request_order_update(order))
         except OKXOrderNotFoundError:
-            if not spot_history or connector.name != 'okx':
+            if not can_use_history:
                 raise
-            actual = await _spot_terminal_history(connector, order)
+            actual = await read_spot_terminal_history(connector, order)
             history_used = True
         state, filled = decode_order_evidence(connector, order, actual)
         return actual, state, filled
 
-    first, first_state, first_filled = await status()
+    if not history_used:
+        first, first_state, first_filled = await status()
+    else:
+        first = first_spot_history
+        first_state, first_filled = decode_order_evidence(connector, order, first)
     # The identity is positive evidence; the tracker still receives state only
     # after complete trade proof. This also enables the native fills endpoint.
     order.update_exchange_order_id(str(first['ordId']))
@@ -488,10 +498,13 @@ class AutomaticOrderRecovery:
                                                                              RuntimeJournal.applied.is_(False)).distinct().limit(MAX_ATTEMPTS + 1)).scalars())
             if len(ids) > MAX_ATTEMPTS:
                 raise SubmissionBlocked('automatic_recovery_scope_limit')
-            rows = session.execute(select(SubmissionAttempt).where(SubmissionAttempt.order_id.in_(ids))).scalars().all()
-            if {row.order_id for row in rows} != ids or any(not eligible(row.context) for row in rows):
+            rows = session.execute(select(SubmissionAttempt, Order.exchange_order_id)
+                                   .outerjoin(Order, (Order.id == SubmissionAttempt.order_id) & Order.creation_pending.is_(False))
+                                   .where(SubmissionAttempt.order_id.in_(ids))).all()
+            if {row.order_id for row, _ in rows} != ids or any(not eligible(row.context) for row, _ in rows):
                 raise SubmissionBlocked('automatic_recovery_context_missing')
-            return [dict(order_id=row.order_id, state=row.state, context=row.context, receipt=row.receipt) for row in rows]
+            return [dict(order_id=row.order_id, state=row.state, context=row.context, receipt=row.receipt,
+                         exchange_order_id=exchange_id) for row, exchange_id in rows]
 
     def _read_bootstrap(self, core, config_file_path):
         from hummingbot.model.runtime_journal import RuntimeCheckpoint
@@ -509,6 +522,11 @@ class AutomaticOrderRecovery:
         if order is None:
             order = InFlightOrder.from_json(attempt['context']['order'])
             connector._order_tracker.start_tracking_order(order)
+        exchange_id = attempt.get('exchange_order_id')
+        if attempt['state'] in ('acknowledged', 'terminal') and exchange_id:
+            if order.exchange_order_id not in (None, exchange_id):
+                raise SubmissionBlocked('recovery_order_identity_mismatch')
+            order.update_exchange_order_id(exchange_id)
         self.owner.active_intents.add(order.client_order_id)
         self.owner.sent_intents.add(order.client_order_id)
         self.owner.intent_scopes[order.client_order_id] = tuple(attempt['context']['session'])
@@ -597,8 +615,10 @@ class AutomaticOrderRecovery:
             raise cancelled
 
     async def _merge(self, core, connector, attempt, order):
-        spot_history = (attempt['state'] == 'uncertain' and connector.name == 'okx'
-                        and (self.isolated or (self.owner.scoped_recovery_enabled is True and order.trade_type.name == 'SELL')))
+        spot_history = connector.name == 'okx' and (
+            (attempt['state'] in ('acknowledged', 'terminal') and bool(attempt.get('exchange_order_id')))
+            or (attempt['state'] == 'uncertain'
+                and (self.isolated or (self.owner.scoped_recovery_enabled is True and order.trade_type.name == 'SELL'))))
         status, trades = await asyncio.wait_for(read_order_proof(connector, order, spot_history=spot_history), timeout=10)
         await self.owner._read_owner_async(identity_only=True)
         bindings = await self._read_recovery_storage(self._bindings)
@@ -669,6 +689,7 @@ class AutomaticOrderRecovery:
     async def terminal_update(self, connector, order, update):
         """A cancel ACK is not terminal; complete private evidence stays fast."""
         from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.core.order_submission_guard import acknowledged_managed_order
         recorder = MarketsRecorder._shared_instance
         task = asyncio.current_task()
         self.owner.terminal_tasks.add(task)
@@ -676,8 +697,10 @@ class AutomaticOrderRecovery:
             async with self.terminal_slots:
                 self.owner.require_owner_connection()
                 self._require_terminal_recorder(recorder)
-                raw = deepcopy((update.misc_updates or {}).get('venue_order'))
-                if isinstance(raw, dict):
+                evidence = update.misc_updates or {}
+                from_history = evidence.get('spot_terminal_history') is True
+                raw = deepcopy(evidence.get('venue_order'))
+                if isinstance(raw, dict) and not from_history:
                     try:
                         state, filled = decode_order_evidence(connector, order, raw)
                     except (KeyError, ValueError, ArithmeticError):
@@ -694,7 +717,9 @@ class AutomaticOrderRecovery:
                             order._managed_terminal_proved = True
                             return update
                 await self._terminal_fence(recorder)
-                proof, trades = await asyncio.wait_for(read_order_proof(connector, order), timeout=10)
+                proof, trades = await asyncio.wait_for(read_order_proof(
+                    connector, order, spot_history=connector.name == 'okx' and acknowledged_managed_order(order),
+                    first_spot_history=raw if from_history else None), timeout=10)
                 async with self.owner.order_write_scope():
                     await self._terminal_fence(recorder)
                     proof_covers_local(order, proof, trades)
@@ -825,8 +850,9 @@ class AutomaticOrderRecovery:
         pending = (select(RuntimeJournal.order_id, oldest)
                    .where(RuntimeJournal.kind == 'fill', RuntimeJournal.applied.is_(False))
                    .group_by(RuntimeJournal.order_id).order_by(oldest).limit(MAX_ATTEMPTS + 1).subquery())
-        statement = (select(pending.c.order_id.label('journal_order_id'), SubmissionAttempt)
+        statement = (select(pending.c.order_id.label('journal_order_id'), SubmissionAttempt, Order.exchange_order_id)
                      .outerjoin(SubmissionAttempt, SubmissionAttempt.order_id == pending.c.order_id)
+                     .outerjoin(Order, (Order.id == pending.c.order_id) & Order.creation_pending.is_(False))
                      .order_by(pending.c.oldest))
         with self.owner.engine.connect() as connection:
             rows = connection.execute(statement).mappings().all()

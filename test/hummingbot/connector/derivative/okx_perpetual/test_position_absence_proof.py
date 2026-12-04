@@ -502,6 +502,120 @@ async def test_net_position_event_invalidates_both_hedge_absence_proofs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('transport', ['rest', 'ws'])
+async def test_net_row_cannot_replace_a_hedge_position_or_authorize_a_close(transport):
+    controller, connector = configured()
+    hedge = dict(position(amount='2'), uTime='1100')
+    await read_positions(connector, hedge)
+    assert controller._reduction_venue() == (Decimal('.2'), 0)
+    net = dict(hedge, posSide='net', pos='8', uTime='1200')
+    if transport == 'rest':
+        await read_positions(connector, net)
+    else:
+        await connector._process_account_position_event(net)
+    assert [p.amount for p in connector.account_positions.values()] == [Decimal('.2')]
+    assert not connector.position_absence_times and not connector.position_fill_confirmations
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_view().decide(TradeType.SELL)
+    await read_positions(connector, dict(hedge, pos='3', uTime='1300'))
+    assert controller._reduction_venue() == (Decimal('.3'), 0)
+
+
+@pytest.mark.asyncio
+async def test_only_a_new_hedge_read_can_reaffirm_unchanged_positions_after_a_net_push():
+    controller, connector = configured()
+    hedge = dict(position(amount='2'), uTime='1100')
+    await read_positions(connector, hedge)
+
+    async def old_read(**kwargs):
+        await connector._process_account_position_event(dict(hedge, posSide='net', pos='8', uTime='1300'))
+        return {'code': '0', 'data': [dict(hedge, pos='3', uTime='1200')]}
+
+    connector._api_get = old_read
+    await connector._update_positions()
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, hedge)
+    assert controller._reduction_venue() == (Decimal('.2'), 0)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_signed_hedge_snapshot_cannot_reuse_previous_absence():
+    controller, connector = configured()
+    hedge = position(amount='2')
+    await read_positions(connector, hedge)
+    await read_positions(connector, hedge, dict(hedge, pos='8'))
+    assert [p.amount for p in connector.account_positions.values()] == [Decimal('.2')]
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('missing_first', [True, False])
+async def test_missing_contract_size_does_not_discard_another_markets_snapshot(missing_first):
+    controller, connector = configured()
+    await read_positions(connector, dict(position(), uTime='1000'))
+    connector.trading_pairs.insert(0 if missing_first else 1, 'ETH-USDT')
+
+    async def snapshots(*, params, **kwargs):
+        return {'code': '0', 'data': [dict(position(amount='7'), instId=params['instId'], uTime='1200')]}
+
+    connector._api_get = snapshots
+    await connector._update_positions()
+    assert controller._reduction_venue() == (Decimal('.7'), 0)
+    assert 'ETH-USDT' not in connector.position_snapshot_times
+    assert ('ETH-USDT', PositionSide.SHORT) not in connector.position_absence_times
+    connector._contract_sizes['ETH-USDT'] = Decimal('.01')
+    await connector._update_positions()
+    assert {p.trading_pair: p.amount for p in connector.account_positions.values()} == {
+        'BTC-USDT': Decimal('.7'), 'ETH-USDT': Decimal('.07')}
+
+
+@pytest.mark.asyncio
+async def test_same_fill_can_retry_positions_while_a_native_history_read_is_busy(monkeypatch):
+    controller, connector = configured()
+    now = 1081
+    monkeypatch.setattr(time, 'time', lambda: now)
+    controller.market_data_provider.time.side_effect = lambda: now
+    connector._user_stream_tracker = SimpleNamespace(last_recv_time=now)
+    connector.tick(now)
+    connector._poll_notifier.clear()
+    received = time.monotonic_ns()
+    executor = SimpleNamespace(config=SimpleNamespace(side=TradeType.BUY))
+    release = asyncio.Event()
+    reads = asyncio.Queue()
+    connector._api_get = AsyncMock(side_effect=[
+        {'code': '0', 'data': [dict(position(), uTime='1080999', tradeId='20')]},
+        {'code': '0', 'data': [dict(position(amount='3'), uTime='1081000', tradeId='21')]}])
+    update_positions = connector._update_positions
+
+    async def observe_read():
+        await update_positions()
+        key = connector._perpetual_trading.position_key('BTC-USDT', PositionSide.LONG)
+        reads.put_nowait(connector.position_fill_confirmations[key].trade_id)
+
+    monkeypatch.setattr(connector, '_update_positions', observe_read)
+    connector._update_trade_history = AsyncMock(side_effect=release.wait)
+    for name in ('_update_order_status', '_update_balances', '_update_time_synchronizer'):
+        monkeypatch.setattr(connector, name, AsyncMock())
+    assert not controller._entry_account_covers_fill(executor, 1081, received, 21)
+    poll = asyncio.create_task(connector._status_polling_loop())
+    try:
+        assert await asyncio.wait_for(reads.get(), 2) == 20
+        for now in range(1082, 1086):
+            assert not controller._entry_account_covers_fill(executor, 1081, received, 21)
+            connector.tick(now)
+        assert await asyncio.wait_for(reads.get(), 2) == 21
+        assert controller._entry_account_covers_fill(executor, 1081, received, 21)
+        connector._update_trade_history.assert_awaited_once()
+        assert not connector._poll_notifier.is_set()
+        assert not release.is_set()
+    finally:
+        poll.cancel()
+        await asyncio.gather(poll, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_rest_read_releases_serialization_without_publishing_absence():
     controller, connector = configured()
     entered, canceled = asyncio.Event(), asyncio.Event()

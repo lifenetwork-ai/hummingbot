@@ -387,13 +387,15 @@ class OkxExchange(ExchangePyBase):
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         trade_updates = []
+        async for page in self._trade_update_pages(order):
+            trade_updates.extend(page)
+        return trade_updates
 
+    async def _trade_update_pages(self, order: InFlightOrder):
         if order.exchange_order_id is not None:
             pages = fill_pages(partial(self._request_order_fills, order=order), order_id=order.exchange_order_id)
             async for page in pages:
-                trade_updates.extend(self._trade_update_from_fill(order, row) for row in page)
-
-        return trade_updates
+                yield [self._trade_update_from_fill(order, row) for row in page]
 
     def _trade_update_from_fill(self, order: InFlightOrder, fill_data) -> TradeUpdate:
         fee = TradeFeeBase.new_spot_fee(
@@ -408,8 +410,20 @@ class OkxExchange(ExchangePyBase):
             fill_price=Decimal(fill_data["fillPx"]), fill_timestamp=fill_timestamp(fill_data, 'ts'))
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
-        updated_order_data = await self._request_order_update(order=tracked_order)
-        order_data = order_status_data(updated_order_data)
+        try:
+            order_data = order_status_data(await self._request_order_update(order=tracked_order))
+        except OKXOrderNotFoundError:
+            from hummingbot.core.order_submission_guard import acknowledged_managed_order
+            if not acknowledged_managed_order(tracked_order):
+                raise
+            from hummingbot.core.automatic_recovery import decode_order_evidence, read_spot_terminal_history
+            if self._order_tracker.fetch_tracked_order(tracked_order.client_order_id) is tracked_order:
+                # Keep polling promptly even when the history request itself is unavailable.
+                await self._order_tracker.process_order_not_found(tracked_order.client_order_id)
+            order_data = await read_spot_terminal_history(self, tracked_order)
+            decode_order_evidence(self, tracked_order, order_data)
+            update = self._order_update_from_data(tracked_order, order_data)
+            return update._replace(misc_updates={'venue_order': order_data, 'spot_terminal_history': True})
         return self._order_update_from_data(tracked_order, order_data)
 
     def _order_update_from_data(self, tracked_order: InFlightOrder, order_data) -> OrderUpdate:

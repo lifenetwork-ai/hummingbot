@@ -1260,7 +1260,7 @@ async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeyp
 
     from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
     from hummingbot.core.data_type.common import OrderType
-    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
     from hummingbot.core.order_submission_guard import session_order_scope
     from hummingbot.strategy_v2.models.base import RunnableStatus
     from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import ExecutorQuoteState
@@ -1294,6 +1294,20 @@ async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeyp
             venue._update_balance_from_details(fields)
             assert not host.mm_runtime_order_ready(connector, orders[1])
             venue._update_balance_from_details({**fields, 'ordFrozen': '59.4'})
+            assert host.mm_runtime_order_ready(connector, orders[1])
+            venue._contract_sizes['BTC-USDT'] = Decimal('.001')
+            venue._order_tracker.start_tracking_order(orders[0])
+            bills = [dict(tradeId=str(i), billId=str(i), ordId='venue-1', posSide='long', fillSz='1',
+                          fillPx='99', fee='-.001', feeCcy='USDT', ts=str(stamp))
+                     for i, stamp in [(2, 1003000), (1, 1001000)]]
+            venue._request_order_fills = AsyncMock(return_value={'code': '0', 'data': bills})
+            await venue._update_orders_fills([orders[0]])
+            orders[0].update_with_order_update(OrderUpdate('BTC-USDT', 1001, OrderState.PARTIALLY_FILLED, 'buy_0'))
+            assert orders[0].last_update_timestamp == 1003
+            legacy = {**orders[0].to_json(), 'last_update_timestamp': 1001}
+            assert InFlightOrder.from_json(legacy).last_update_timestamp == 1003
+            assert not host.mm_runtime_order_ready(connector, orders[1])
+            venue._update_balance_from_details({**fields, 'ordFrozen': '59.4', 'uTime': '1003000'})
             assert host.mm_runtime_order_ready(connector, orders[1])
             orders[0].exchange_order_id = None
             assert not host.mm_runtime_order_ready(connector, orders[1])

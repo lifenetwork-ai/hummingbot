@@ -65,7 +65,7 @@ class TradeUpdate(NamedTuple):
             client_order_id=data["client_order_id"],
             exchange_order_id=data["exchange_order_id"],
             trading_pair=data["trading_pair"],
-            fill_timestamp=data["fill_timestamp"],
+            fill_timestamp=float(data["fill_timestamp"]),
             fill_price=Decimal(data["fill_price"]),
             fill_base_amount=Decimal(data["fill_base_amount"]),
             fill_quote_amount=Decimal(data["fill_quote_amount"]),
@@ -118,6 +118,7 @@ class InFlightOrder:
         self.executed_amount_quote = s_decimal_0
 
         self.last_update_timestamp: float = creation_timestamp
+        self._has_exchange_update = False
 
         self.order_fills: Dict[str, TradeUpdate] = {}  # Dict[trade_id, TradeUpdate]
         self.last_fill_received_ns = 0  # Process-local fence for account reads after a fill.
@@ -238,16 +239,21 @@ class InFlightOrder:
             initial_state=OrderState(int(data["last_state"])),
             leverage=int(data["leverage"]),
             position=PositionAction(data["position"]),
-            creation_timestamp=data.get("creation_timestamp", -1)
+            creation_timestamp=float(data.get("creation_timestamp", -1))
         )
         order.executed_amount_base = Decimal(data["executed_amount_base"])
         order.executed_amount_quote = Decimal(data["executed_amount_quote"])
         order.order_fills.update({key: TradeUpdate.from_json(value)
                                   for key, value
                                   in data.get("order_fills", {}).items()})
+        saved_time = float(data.get("last_update_timestamp", order.creation_timestamp))
+        order.last_update_timestamp = saved_time
+        order._has_exchange_update = not order.is_pending_create or saved_time != order.creation_timestamp
         if order.order_fills:
             order.last_fill_received_ns = monotonic_ns()
-        order.last_update_timestamp = data.get("last_update_timestamp", order.creation_timestamp)
+            # Older checkpoints may have stored the last bill read from newest-first history.
+            order.last_update_timestamp = max(saved_time, max(trade.fill_timestamp for trade in order.order_fills.values()))
+            order._has_exchange_update = True
 
         order.check_filled_condition()
         order.check_processed_by_exchange_condition()
@@ -355,7 +361,7 @@ class InFlightOrder:
         updated: bool = prev_data != (self.exchange_order_id, self.current_state)
 
         if updated:
-            self.last_update_timestamp = order_update.update_timestamp
+            self._record_exchange_time(order_update.update_timestamp)
 
         return updated
 
@@ -377,10 +383,17 @@ class InFlightOrder:
         self.executed_amount_base += trade_update.fill_base_amount
         self.executed_amount_quote += trade_update.fill_quote_amount
 
-        self.last_update_timestamp = trade_update.fill_timestamp
+        self._record_exchange_time(trade_update.fill_timestamp)
         self.check_filled_condition()
 
         return True
+
+    def _record_exchange_time(self, timestamp: float):
+        # Creation uses the local clock. Once venue data arrives, old REST
+        # responses and older fill pages cannot move the venue clock backwards.
+        timestamp = float(timestamp)
+        self.last_update_timestamp = max(self.last_update_timestamp, timestamp) if self._has_exchange_update else timestamp
+        self._has_exchange_update = True
 
     def check_filled_condition(self):
         if (abs(self.amount) - self.executed_amount_base).quantize(Decimal('1e-8')) <= 0:
