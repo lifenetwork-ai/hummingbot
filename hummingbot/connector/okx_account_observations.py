@@ -5,8 +5,16 @@ without changing the connector's trading balance semantics or valuing positions.
 """
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from time import monotonic_ns
+from typing import NamedTuple
+
+
+class PositionConfirmation(NamedTuple):
+    venue_ms: int | None
+    trade_id: int | None
+    read_started_ns: int
 
 
 @dataclass(frozen=True)
@@ -14,10 +22,13 @@ class BalanceSnapshot:
     venue_ms: int = 0
     observed_at: float | None = None
     currencies: frozenset[str] = frozenset()
+    read_started_ns: int = 0
+    confirmed_times: dict[str, int] = field(default_factory=dict)
 
-    def confirms_zero(self, asset, fill_at, now, max_age):
+    def confirms_zero(self, asset, fill_ms, now, max_age, received_ns):
         return (asset not in self.currencies and self.observed_at is not None
-                and fill_at <= self.venue_ms * 1e-3 and fill_at <= self.observed_at <= now
+                and (fill_ms < self.venue_ms or fill_ms == self.venue_ms and 0 < received_ns < self.read_started_ns)
+                and fill_ms / 1000 <= self.observed_at <= now
                 and now - self.observed_at <= max_age)
 
 
@@ -72,6 +83,7 @@ async def refresh_account_balances(connector, request):
     before = {asset: observations.get(asset) for asset in observations.keys() | connector._account_balances.keys()
               | connector._account_available_balances.keys()}
     equity_version = connector._account_equity_version
+    started_ns = monotonic_ns()
     response = await request
     if response['code'] != '0':
         raise IOError(response['msg'])
@@ -82,7 +94,7 @@ async def refresh_account_balances(connector, request):
     account = accounts[0]
     snapshot_ms = venue_update_ms(account)
     if snapshot_ms is None or snapshot_ms >= connector.balance_snapshot.venue_ms:
-        _merge_balance_snapshot(connector, account['details'], before, snapshot_ms)
+        _merge_balance_snapshot(connector, account['details'], before, snapshot_ms, started_ns)
         if snapshot_ms is not None:
             connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
     if connector._trading_required:
@@ -93,7 +105,7 @@ async def refresh_account_balances(connector, request):
         record_account_equity(connector, account)
 
 
-def _merge_balance_snapshot(connector, details, before, snapshot_ms):
+def _merge_balance_snapshot(connector, details, before, snapshot_ms, started_ns):
     observations = connector.account_balance_observations
     newer_account = snapshot_ms is not None and connector._account_update_ms > snapshot_ms
 
@@ -104,14 +116,20 @@ def _merge_balance_snapshot(connector, details, before, snapshot_ms):
     present = frozenset(row['ccy'] for row in details)
     if len(present) != len(details) or not all(isinstance(asset, str) and asset for asset in present):
         raise ValueError('Invalid currencies in OKX account balance snapshot')
+    confirmed = {}
     for detail in details:
         asset = detail['ccy']
+        require_match = False
         if private_may_be_newer(asset):
             native_ms = venue_update_ms(detail)
             _, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
-            if native_ms is None or confirmed_ms is None or native_ms <= confirmed_ms:
+            if native_ms is None or confirmed_ms is None or native_ms < confirmed_ms:
                 continue
-        apply_balance_detail(connector, detail, snapshot_ms=snapshot_ms)
+            require_match = native_ms == confirmed_ms
+        if apply_balance_detail(connector, detail, snapshot_ms=snapshot_ms, require_match=require_match):
+            _, native_ms = connector.balance_observation_times[asset]
+            if native_ms is not None and snapshot_ms is not None and native_ms <= snapshot_ms:
+                confirmed[asset] = native_ms
     for asset in (before.keys() | observations.keys()) - present:
         asset_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
         if private_may_be_newer(asset):
@@ -130,32 +148,29 @@ def _merge_balance_snapshot(connector, details, before, snapshot_ms):
         if asset == 'USDT':
             connector.frozen_quote_observation = None
     connector.balance_snapshot = BalanceSnapshot(snapshot_ms or connector.balance_snapshot.venue_ms,
-                                                 time.time() if snapshot_ms is not None else None, present)
+                                                 time.time() if snapshot_ms is not None else None, present,
+                                                 started_ns, confirmed)
     _notify_balance_update(connector)
 
 
-def apply_balance_detail(connector, details, *, snapshot_ms=None):
+def apply_balance_detail(connector, details, *, snapshot_ms=None, require_match=False):
+    """Publish engine balances and cash evidence from the same accepted currency row."""
     if details['eq'] and details['availEq']:
         total, available = Decimal(details['eq']), Decimal(details['availEq'])
     else:
         available = Decimal(details['availBal'])
         total = available + Decimal(details['frozenBal'])
-    if record_balance_details(connector, details, snapshot_ms=snapshot_ms):
-        connector._account_balances[details['ccy']] = total
-        connector._account_available_balances[details['ccy']] = available
-
-
-def record_balance_details(connector, details, *, snapshot_ms=None):
-    """Record cash and its confirmation time only when this update is current."""
     asset = details['ccy']
     native_ms = venue_update_ms(details)
     previous_ms, _ = connector.balance_observation_times.get(asset, (None, None))
     if previous_ms is not None and native_ms is not None and native_ms < previous_ms:
         return False
+    snapshot = connector.balance_snapshot
     if asset not in connector.account_balance_observations:
-        absent_through = max(previous_ms or 0, connector.balance_snapshot.venue_ms)
+        absent_through = max(previous_ms or 0, snapshot.venue_ms)
         present_at = native_ms if native_ms is not None else snapshot_ms
-        if absent_through and (present_at is None or present_at <= absent_through):
+        if absent_through and (present_at is None or present_at < absent_through or
+                               present_at == absent_through and (snapshot_ms or 0) <= absent_through):
             return False
     observation = {
         "cash_balance": optional_decimal(details.get("cashBal")),
@@ -165,10 +180,21 @@ def record_balance_details(connector, details, *, snapshot_ms=None):
     }
     frozen_field = 'ordFrozen' if connector.name == 'okx_perpetual' else 'frozenBal'
     frozen = optional_decimal(details.get(frozen_field)) if asset == 'USDT' else None
+    frozen_observation = (frozen, native_ms) if frozen is not None and native_ms else None
+    signed_tie = native_ms is not None and native_ms == snapshot.confirmed_times.get(asset) == previous_ms
+    if require_match or (snapshot_ms is None and signed_tie):
+        previous = connector.account_balance_observations.get(asset, {})
+        if (any(previous.get(key) != value for key, value in observation.items())
+                or connector._account_balances.get(asset) != total
+                or connector._account_available_balances.get(asset) != available
+                or (asset == 'USDT' and frozen_observation != connector.frozen_quote_observation)):
+            return False  # Conflicting same-ms values need another ordered observation.
     # Receipt time measures freshness. Only the currency's venue update can cover a fill or an order.
     connector.balance_observation_times[asset] = (native_ms or previous_ms, native_ms)
     if asset == 'USDT':
-        connector.frozen_quote_observation = (frozen, native_ms) if frozen is not None and native_ms else None
+        connector.frozen_quote_observation = frozen_observation
+    connector._account_balances[asset] = total
+    connector._account_available_balances[asset] = available
     connector.account_balance_observations[asset] = dict(observation, observed_at=time.time(), source='okx_account_balance')
     _notify_balance_update(connector)
     return True

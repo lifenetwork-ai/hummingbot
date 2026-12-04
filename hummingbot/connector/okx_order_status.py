@@ -13,6 +13,14 @@ REVIEWED_ORDER_REJECTION_CODES = _EXPIRED_ORDER_CODES | _PRICE_LIMIT_ORDER_CODES
 PRICE_LIMIT_RETRY_SECONDS = 5
 
 
+def fill_timestamp(row, fallback):
+    """OKX reports match time separately from the order update or fill record time."""
+    stamp = row.get('fillTime')
+    if stamp in (None, '', '0', 0):
+        stamp = row[fallback]
+    return int(stamp) / 1000
+
+
 def max_limit_order_size(instrument, contract_size=Decimal(1)):
     size = instrument.get('maxLmtSz')
     if size in (None, ''):

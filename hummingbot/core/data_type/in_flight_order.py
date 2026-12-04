@@ -4,6 +4,7 @@ import logging
 import math
 from decimal import Decimal
 from enum import Enum
+from time import monotonic_ns
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from async_timeout import timeout
@@ -119,6 +120,7 @@ class InFlightOrder:
         self.last_update_timestamp: float = creation_timestamp
 
         self.order_fills: Dict[str, TradeUpdate] = {}  # Dict[trade_id, TradeUpdate]
+        self.last_fill_received_ns = 0  # Process-local fence for account reads after a fill.
 
         self.exchange_order_id_update_event = asyncio.Event()
         if self.exchange_order_id:
@@ -243,6 +245,8 @@ class InFlightOrder:
         order.order_fills.update({key: TradeUpdate.from_json(value)
                                   for key, value
                                   in data.get("order_fills", {}).items()})
+        if order.order_fills:
+            order.last_fill_received_ns = monotonic_ns()
         order.last_update_timestamp = data.get("last_update_timestamp", order.creation_timestamp)
 
         order.check_filled_condition()
@@ -363,6 +367,7 @@ class InFlightOrder:
             return False
 
         self.order_fills[trade_id] = trade_update
+        self.last_fill_received_ns = monotonic_ns()
 
         self.executed_amount_base += trade_update.fill_base_amount
         self.executed_amount_quote += trade_update.fill_quote_amount

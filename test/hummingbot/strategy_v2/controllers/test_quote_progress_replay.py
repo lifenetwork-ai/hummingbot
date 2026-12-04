@@ -278,6 +278,7 @@ async def test_full_loop_reserves_canceling_quote_until_ack_including_late_fill(
             state.connector.account_balance_observations = {
                 'LIFE': dict(cash_balance=balance, observed_at=1002),
                 'USDT': dict(cash_balance=Decimal('10000'), observed_at=1002)}
+            state.connector.balance_observation_times = {'LIFE': (1002000, 1002000), 'USDT': (1002000, 1002000)}
             state.account_event.set()
         await asyncio.wait_for(state.created.wait(), .5)
         assert len(state.creates) == 1 and state.creates[0].executor_config.side == side
@@ -302,8 +303,8 @@ async def test_late_account_after_session_revocation_cannot_reopen_quote(monkeyp
         control_task = state.controller.control_task
         executor_id = state.executor.config.id
 
-        def observe_coverage(executor, fill_at):
-            covered = covers_fill(executor, fill_at)
+        def observe_coverage(executor, *fill):
+            covered = covers_fill(executor, *fill)
             if executor.config.id == executor_id and not covered:
                 waiting_for_account.set()
             return covered

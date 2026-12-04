@@ -1,3 +1,4 @@
+import asyncio
 from decimal import ROUND_DOWN, Decimal
 from test.hummingbot.connector.test_okx_account_observations import cash, read_wallet
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import (
@@ -173,17 +174,21 @@ async def test_partial_entry_keeps_fill_without_resubmitting_full_size(monkeypat
     callback = executor.process_order_canceled_event if terminal == OrderState.CANCELED else executor.process_order_failed_event
     publish_before_tracker_expiry(executor, order, update, event, callback)
     assert executor.status == RunnableStatus.SHUTTING_DOWN
+    state.controller.market_data_provider.time.return_value = 1002
     if connector_name == 'okx':
-        state.controller.market_data_provider.time.return_value = 1002
         state.connector.account_balance_observations = {
             'LIFE': dict(observed_at=1000, cash_balance=Decimal(1000)),
             'USDT': dict(observed_at=1000, cash_balance=Decimal(1000))}
-        await executor.control_task()
-        assert executor.status == RunnableStatus.SHUTTING_DOWN
-        state.controller.executors_info = [executor.executor_info]
-        assert executor.config.level_id not in {a.executor_config.level_id for a in state.controller.create_actions_proposal()}
-        for observation in state.connector.account_balance_observations.values():
-            observation['observed_at'] = 1002
+    else:
+        state.connector.position_observations = {
+            key: dict(observed_at=1000, margin_mode='cross') for key in state.connector.account_positions}
+        state.connector.position_update_ms = {key: 1000000 for key in state.connector.account_positions}
+    await executor.control_task()
+    assert executor.status == RunnableStatus.SHUTTING_DOWN
+    state.controller.executors_info = [executor.executor_info]
+    assert executor.config.level_id not in {a.executor_config.level_id for a in state.controller.create_actions_proposal()}
+    from test.hummingbot.strategy_v2.controllers.test_filled_entry_handoff import account_observed
+    account_observed(state, side)
     await executor.control_task()
     assert executor.status == RunnableStatus.TERMINATED
     state.strategy.buy.assert_not_called()
@@ -193,7 +198,8 @@ async def test_partial_entry_keeps_fill_without_resubmitting_full_size(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeypatch):
+@pytest.mark.parametrize('original_ms', [1000000, 1001000], ids=['older', 'same-ms-before-fill'])
+async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeypatch, original_ms):
     from test.hummingbot.cli.test_mm_service import setup_host
 
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
@@ -215,7 +221,7 @@ async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeyp
     connector.balance_observation_times = venue.balance_observation_times
     connector.get_balance.side_effect = venue.get_balance
     connector.get_available_balance.side_effect = venue.get_available_balance
-    original = [cash('LIFE', 1000, 1000000), cash('USDT', 10000, 1000000)]
+    original = [cash('LIFE', 1000, original_ms), cash('USDT', 10000, original_ms)]
     for detail in original:
         venue._update_balance_from_details(detail)
     host.hb.trading_core.strategy.controllers = {cid: controller}
@@ -234,7 +240,7 @@ async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeyp
         assert host.mm_readiness_reason == 'exposure_limit'
         # A later REST call can replay the old cash, even when another currency advanced the account clock.
         for account_ms in (1000000, 1002000):
-            await read_wallet(venue, account_ms, *original)
+            await read_wallet(venue, account_ms, cash('LIFE', 1000, 1000000), cash('USDT', 10000, 1000000))
             await executor.control_task()
             assert executor.status == RunnableStatus.SHUTTING_DOWN
             assert not host.mm_runtime_order_ready(connector, replacement.order)
@@ -246,6 +252,111 @@ async def test_stale_cash_after_partial_buy_cannot_pass_native_send_gate(monkeyp
         replacement.order.amount = replacement.executor.config.amount = Decimal(500)
         controller.executors_info = [replacement.executor.executor_info]
         assert host.mm_runtime_order_ready(connector, replacement.order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_perpetual_send_gate_reserves_partial_until_cross_position_catches_up(monkeypatch, side):
+    from test.hummingbot.cli.test_mm_service import setup_host
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import observe_account
+
+    from hummingbot.core.order_submission_guard import session_order_scope
+
+    host, _, _ = await setup_host()
+    host.mm_session.request.market_mode = 'perpetual'
+    cid, = host.mm_session.catalogue.controller_ids(host.mm_session.profile_id, 'perpetual')
+    initial = (1000, 0) if side == TradeType.BUY else (0, 1000)
+    state = await setup_lifecycle(monkeypatch, 'okx_perpetual', side, initial, id=cid, runtime_config_managed=True,
+                                  mm_session_id=host.mm_session.id, mm_generation=host.mm_session.generation,
+                                  max_long_base='1700', max_short_base='1700', total_amount_quote='120')
+    controller, connector, old = state.controller, state.connector, state.executor
+    connector.name = 'okx_perpetual'
+    old.config.controller_id = cid
+    host.hb.trading_core.strategy.controllers = {cid: controller}
+    controller.market_data_provider.time.return_value = 1002
+    leg = 'long' if side == TradeType.BUY else 'short'
+    connector.position_observations = {leg: dict(observed_at=1002, margin_mode='cross')}
+    connector.position_update_ms = {leg: 1000000}
+    assert fill(state.order, '20', '200')
+    state.order.current_state = OrderState.CANCELED
+    old.process_order_canceled_event(None, connector, OrderCancelledEvent(1002, state.order.client_order_id))
+    replacement = seed_lifecycle(monkeypatch, controller, old.config.model_copy(update={'amount': Decimal(606)}))
+    replacement.order.client_order_id = replacement.executor._open_order.order_id = 'replacement'
+    replacement.order.current_state, replacement.order.exchange_order_id = OrderState.PENDING_CREATE, None
+    connector.in_flight_orders = {'replacement': replacement.order}
+    with session_order_scope(host.mm_session.id, host.mm_session.generation, level_id=old.config.level_id):
+        await old.control_task()
+        controller.executors_info = [old.executor_info, replacement.executor.executor_info]
+        assert not host.mm_runtime_order_ready(connector, replacement.order)
+        assert host.mm_readiness_reason == 'exposure_limit'
+        assert old.status == RunnableStatus.SHUTTING_DOWN
+        observe_account(connector, connector.name, (1200, 0) if side == TradeType.BUY else (0, 1200))
+        connector.position_update_ms[leg] = 1002000
+        await old.control_task()
+        assert old.status == RunnableStatus.TERMINATED
+        controller.executors_info = [replacement.executor.executor_info]
+        assert not host.mm_runtime_order_ready(connector, replacement.order)
+        replacement.order.amount = replacement.executor.config.amount = Decimal(500)
+        controller.executors_info = [replacement.executor.executor_info]
+        assert host.mm_runtime_order_ready(connector, replacement.order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('partial', [True, False], ids=['partial-cancel', 'full'])
+async def test_same_ms_spot_fill_waits_for_a_read_started_after_the_fill(monkeypatch, partial):
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
+    state = await setup_lifecycle(monkeypatch, 'okx', TradeType.BUY, runtime_config_managed=True,
+                                  mm_session_id='session', mm_generation=1)
+    controller, executor, order = state.controller, state.executor, state.order
+    executor.config.controller_id = controller.config.id
+    wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    controller.market_data_provider.get_connector_with_fallback.return_value = wallet
+    controller.market_data_provider.time.return_value = 1002
+    monkeypatch.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: 1002)
+    stamp = 1001000
+    original = [cash('LIFE', 1000, stamp), cash('USDT', 10000, stamp)]
+    await read_wallet(wallet, stamp, *original)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pending_read(**kwargs):
+        started.set()
+        await release.wait()
+        return dict(code='0', data=[dict(uTime=str(stamp), details=original)])
+
+    wallet._api_request = pending_read
+    pending = asyncio.create_task(wallet._update_balances())
+
+    async def ready():
+        if partial:
+            await executor.control_task()
+            return executor.status == RunnableStatus.TERMINATED
+        controller.executors_info = [executor.executor_info]
+        return bool(controller._completed_entry_actions())
+
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        amount = Decimal(200) if partial else order.amount
+        assert fill(order, '21', str(amount))
+        order.current_state = OrderState.CANCELED if partial else OrderState.FILLED
+        if partial:
+            executor.process_order_canceled_event(None, wallet, OrderCancelledEvent(1002, order.client_order_id))
+        assert not await ready()
+        assert wallet._poll_notifier.is_set()
+        wallet._poll_notifier.clear()
+        release.set()
+        await asyncio.wait_for(pending, 1)
+        assert not await ready()
+        assert not wallet._poll_notifier.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+    await read_wallet(wallet, stamp, cash('LIFE', 1000 + amount, stamp), cash('USDT', 10000 - amount * order.price, stamp))
+    # A delayed private row cannot overwrite this full read at the same venue time.
+    for row in original:
+        wallet._update_balance_from_details(row)
+    assert wallet.get_balance('LIFE') == 1000 + amount
+    assert await ready()
 
 
 @pytest.mark.asyncio

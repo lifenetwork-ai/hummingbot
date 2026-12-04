@@ -1,5 +1,6 @@
 import asyncio
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -8,6 +9,7 @@ import pytest_asyncio
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.core.data_type.common import TradeType
 
 
 @pytest_asyncio.fixture(params=["spot", "perpetual"])
@@ -40,6 +42,74 @@ async def private_account_update(connector, payload):
             yield dict(arg=dict(channel='account'), data=[payload])
         connector._iter_user_event_queue = stream
         await connector._user_stream_event_listener()
+
+
+@pytest.mark.asyncio
+async def test_full_wallet_can_restore_a_currency_changed_in_the_millisecond_of_omission(connector):
+    await read_wallet(connector, 1200, cash('USDT', 100, 1200))
+    btc = cash('BTC', '.5', 1200)
+    await private_account_update(connector, dict(uTime='1200', details=[btc]))
+    assert connector.get_balance('BTC') == 0
+    await read_wallet(connector, 1200, btc)
+    assert connector.get_balance('BTC') == 0
+    await read_wallet(connector, 1300, btc, cash('USDT', 90, 1300))
+    assert connector.get_balance('BTC') == Decimal('.5')
+    # An old private replay at this timestamp cannot undo the confirmed full read.
+    await private_account_update(connector, dict(uTime='1200', details=[cash('BTC', 0, 1200)]))
+    assert connector.get_balance('BTC') == Decimal('.5')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rest_amount', ['2', '1'], ids=['agrees', 'conflicts'])
+async def test_signed_wallet_confirms_only_agreeing_private_changes_at_the_same_time(connector, rest_amount):
+    async def read(**kwargs):
+        await private_account_update(connector, dict(uTime='1200', details=[cash('BTC', 2, 1200)]))
+        return dict(code='0', data=[dict(uTime='1300', details=[cash('BTC', rest_amount, 1200)])])
+
+    connector._api_get = connector._api_request = AsyncMock(side_effect=read)
+    await connector._update_balances()
+    assert connector.get_balance('BTC') == Decimal(2)
+    assert connector.balance_snapshot.confirmed_times == ({'BTC': 1200} if rest_amount == '2' else {})
+
+
+@pytest.mark.asyncio
+async def test_same_ms_private_replay_cannot_change_frozen_base_after_a_signed_read(connector):
+    row = dict(cash('BTC', '.5', 1200), eq='', availEq='', frozenBal='.3')
+    await read_wallet(connector, 1300, row)
+    await private_account_update(connector, dict(uTime='1200', details=[dict(row, frozenBal='0')]))
+    assert connector.get_balance('BTC') == Decimal('.8')
+    assert connector.get_available_balance('BTC') == Decimal('.5')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('transport', ['rest', 'ws'])
+@pytest.mark.parametrize('fill_time', ['1001000', None, '', '0'])
+async def test_fill_uses_execution_time_with_legacy_fallback(connector, transport, fill_time):
+    perp = isinstance(connector, OkxPerpetualDerivative)
+    order = SimpleNamespace(client_order_id='entry', exchange_order_id='1', trading_pair='BTC-USDT',
+                            trade_type=TradeType.BUY)
+    row = dict(clOrdId='entry', ordId='1', tradeId='7', posSide='long', side='buy', state='filled',
+               fillPx='100', fillSz='1', fillFee='-0.01', fillFeeCcy='USDT', fee='-0.01', feeCcy='USDT',
+               fillTime=fill_time, uTime='1001005', ts='1001008')
+    if fill_time is None:
+        del row['fillTime']
+    if perp:
+        connector._contract_sizes[order.trading_pair] = Decimal('.1')
+    if transport == 'rest':
+        trade = connector._parse_trade_update(row, order) if perp else connector._trade_update_from_fill(order, row)
+    else:
+        connector._order_tracker = SimpleNamespace(all_fillable_orders={'entry': order}, all_updatable_orders={},
+                                                   apply_trade_update=AsyncMock())
+        if perp:
+            await connector._process_order_event_message(row)
+        else:
+            async def stream():
+                yield dict(arg=dict(channel='orders'), data=[row])
+            connector._iter_user_event_queue = stream
+            await connector._user_stream_event_listener()
+        trade = connector._order_tracker.apply_trade_update.await_args.args[0]
+    expected_ms = 1001000 if fill_time == '1001000' else int(row['ts' if transport == 'rest' else 'uTime'])
+    assert round(trade.fill_timestamp * 1000) == expected_ms
 
 
 @pytest.mark.asyncio

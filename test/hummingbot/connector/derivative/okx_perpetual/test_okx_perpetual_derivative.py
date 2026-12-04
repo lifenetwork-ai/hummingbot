@@ -1406,7 +1406,7 @@ class OkxPerpetualDerivativeTests(
                     "liqPx": "2352.8496681818233",
                     "markPx": "2353.849",
                     "margin": "0.0003896645377994",
-                    "mgnMode": "isolated",
+                    "mgnMode": "cross",  # The order opened by this fixture uses cross margin.
                     "mgnRatio": "11.731726509588816",
                     "mmr": "0.0000311811092368",
                     "notionalUsd": f"{order.amount * order.price}",

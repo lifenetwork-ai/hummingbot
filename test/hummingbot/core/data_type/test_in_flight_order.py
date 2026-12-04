@@ -16,7 +16,8 @@ class InFlightOrderPyUnitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.ev_loop = asyncio.get_event_loop()
+        cls.ev_loop = asyncio.new_event_loop()
+        cls.addClassCleanup(cls.ev_loop.close)
 
         cls.base_asset = "COINALPHA"
         cls.quote_asset = "HBOT"
@@ -632,7 +633,14 @@ class InFlightOrderPyUnitTests(unittest.TestCase):
         self.assertIn(trade_update.trade_id, order.order_fills)
 
         # Ignores duplicate trade update
+        received_ns = order.last_fill_received_ns
+        self.assertGreater(received_ns, 0)
         self.assertFalse(order.update_with_trade_update(trade_update))
+        self.assertEqual(received_ns, order.last_fill_received_ns)
+        snapshot = order.to_json()
+        self.assertNotIn("last_fill_received_ns", snapshot)
+        with patch("hummingbot.core.data_type.in_flight_order.monotonic_ns", return_value=99):
+            self.assertEqual(99, InFlightOrder.from_json(snapshot).last_fill_received_ns)
 
     def test_update_with_trade_update_multiple_trade_updates(self):
         order: InFlightOrder = InFlightOrder(

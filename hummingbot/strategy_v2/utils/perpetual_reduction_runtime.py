@@ -204,7 +204,7 @@ class PerpetualReductionMixin:
     def _reduction_configs(self, state):
         return [row.config for row in state.executors if not row.applied] + list(self._reduction_queued.values())
 
-    def _reduction_venue(self):
+    def _reduction_venue(self, *, include_isolated=False):
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         if connector.position_mode != PositionMode.HEDGE:
             raise ValueError('reduction_position_unavailable')
@@ -216,23 +216,29 @@ class PerpetualReductionMixin:
 
         amounts = []
         for leg in (PositionSide.LONG, PositionSide.SHORT):
-            rows = [(key, value) for key, value in connector.account_positions.items()
-                    if value.trading_pair == self.config.trading_pair and value.position_side == leg]
-            if len(rows) > 1:
-                raise ValueError('reduction_position_unavailable')
-            if not rows:
-                if not fresh(connector.position_absence_times.get((self.config.trading_pair, leg))):
+            cross, isolated = None, ZERO
+            for key, position in connector.account_positions.items():
+                if position.trading_pair != self.config.trading_pair or position.position_side != leg:
+                    continue
+                observation = connector.position_observations.get(key)
+                if not isinstance(observation, dict):
                     raise ValueError('reduction_position_unavailable')
-                amounts.append(ZERO)
-                continue
-            key, position = rows[0]
-            observation = connector.position_observations.get(key)
-            if (not isinstance(observation, dict) or observation.get('margin_mode') != 'cross'
-                    or not fresh(observation.get('observed_at')) or not position.amount.is_finite()
-                    or (leg == PositionSide.LONG and position.amount < 0)
-                    or (leg == PositionSide.SHORT and position.amount > 0)):
+                mode = observation.get('margin_mode')
+                if mode == 'isolated' and not include_isolated:
+                    continue  # A cross CLOSE can use only its own margin mode.
+                if (mode not in ('cross', 'isolated') or not fresh(observation.get('observed_at'))
+                        or not position.amount.is_finite() or (leg == PositionSide.LONG and position.amount < 0)
+                        or (leg == PositionSide.SHORT and position.amount > 0)):
+                    raise ValueError('reduction_position_unavailable')
+                if mode == 'isolated':
+                    isolated += abs(position.amount)
+                elif cross is None:
+                    cross = abs(position.amount)
+                else:
+                    raise ValueError('reduction_position_unavailable')
+            if cross is None and not fresh(connector.position_absence_times.get((self.config.trading_pair, leg))):
                 raise ValueError('reduction_position_unavailable')
-            amounts.append(abs(position.amount))
+            amounts.append((cross or ZERO) + isolated)
         return tuple(amounts)
 
     def _reduction_view(self, state=None):
@@ -245,7 +251,7 @@ class PerpetualReductionMixin:
 
     def _reduction_exposure(self):
         state = self._reduction_runtime()
-        long, short = self._reduction_venue()
+        long, short = self._reduction_venue(include_isolated=True)
         for config in self._reduction_configs(state):
             if quote_effect(config) == PositionAction.OPEN:
                 if config.side == TradeType.BUY:

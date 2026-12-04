@@ -2,7 +2,7 @@ import asyncio
 import logging
 import math
 from decimal import Decimal
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
@@ -23,6 +23,12 @@ from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
+
+
+class EntryFillEvidence(NamedTuple):
+    timestamp: float
+    received_ns: int
+    trade_id: Optional[int]
 
 
 class PositionExecutor(ExecutorBase):
@@ -398,11 +404,12 @@ class PositionExecutor(ExecutorBase):
             await self._sleep(5.0)
 
     def _entry_balance_ready_for_shutdown(self):
-        # A terminal partial still owns its level until cash covers the debit/credit.
+        # Keep a terminal partial reserved until the wallet or hedge leg covers it.
         restored = self._restored_pending_entry
         if restored is not None and restored.executed_amount_base:
             entries = [restored]
-        elif self.config.connector_name == 'okx' and self.config.mm_session_id and self.close_type == CloseType.POSITION_HOLD:
+        elif (self.config.connector_name in ('okx', 'okx_perpetual') and self.config.mm_session_id
+              and self.close_type == CloseType.POSITION_HOLD):
             entries = [tracked.order for tracked in (*self._failed_orders, self._open_order)
                        if tracked and tracked.order and tracked.order.trade_type == self.config.side
                        and tracked.executed_amount_base > 0]
@@ -414,10 +421,8 @@ class PositionExecutor(ExecutorBase):
         if restored is None and getattr(controller, '_session_admitted', False) is not True:
             return True  # The revoked controller cannot grant another entry.
         covers = getattr(controller, '_entry_account_covers_fill', None)
-        if not callable(covers) or any(not order.order_fills for order in entries):
-            return False
-        last_fill = max(fill.fill_timestamp for order in entries for fill in order.order_fills.values())
-        return covers(self, last_fill) is True
+        evidence = self._entry_fill_evidence(entries)
+        return callable(covers) and evidence is not None and covers(self, *evidence) is True
 
     async def _wait_for_shutdown_orders(self):
         """Keep the existing retry deadline; terminal callbacks can end idle waiting.
@@ -933,22 +938,38 @@ class PositionExecutor(ExecutorBase):
                    "scope": "executor", "error_type": event.error_type},
         )
 
-    def _completed_entry_fill_timestamp(self):
+    @staticmethod
+    def _entry_fill_evidence(orders):
+        stamps, ids = [], []
+        for order in orders:
+            if not order.order_fills:
+                return None
+            for trade in order.order_fills.values():
+                stamp = trade.fill_timestamp
+                if type(stamp) not in (float, int) or not math.isfinite(stamp) or stamp <= 0:
+                    return None
+                stamps.append(stamp)
+                identity = str(trade.trade_id)
+                ids.append(int(identity) if identity.isascii() and identity.isdecimal() else 0)
+        return EntryFillEvidence(max(stamps), max(order.last_fill_received_ns for order in orders),
+                                 max(ids) if all(ids) else None)
+
+    def _completed_entry_fill(self):
         order = self._open_order.order if self._open_order else None
         if (order is None or not order.exchange_order_id
                 or not isinstance(order.amount, Decimal) or not isinstance(order.executed_amount_base, Decimal)
                 or not order.amount.is_finite() or not order.executed_amount_base.is_finite()
                 or not 0 < order.amount == order.executed_amount_base or not order.is_filled):
             return None
-        stamps = [trade.fill_timestamp for trade in order.order_fills.values()]
-        if not stamps or any(not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or not math.isfinite(stamp) or stamp <= 0
-                             for stamp in stamps):
-            return None
-        return max(stamps)
+        return self._entry_fill_evidence((order,))
+
+    def _completed_entry_fill_timestamp(self):
+        fill = self._completed_entry_fill()
+        return fill.timestamp if fill is not None else None
 
     def get_custom_info(self) -> Dict:
         unfilled_managed = not self.filled_amount and (self.config.mm_session_id is not None or self.config.use_configured_entry_price)
-        entry_fill_at = self._completed_entry_fill_timestamp()
+        fill = self._completed_entry_fill()
         return {
             "level_id": self.config.level_id,
             "current_position_average_price": None if unfilled_managed else self.entry_price,
@@ -957,8 +978,9 @@ class PositionExecutor(ExecutorBase):
             "max_retries": self._max_retries,
             "close_price": None if unfilled_managed else self.close_price,
             "open_order_last_update": self._open_order.last_update_timestamp if self._open_order else None,
-            "entry_order_filled": entry_fill_at is not None,
-            "entry_order_last_fill_timestamp": entry_fill_at,
+            "entry_order_filled": fill is not None,
+            "entry_order_last_fill_timestamp": fill.timestamp if fill else None,
+            **({"entry_fill_received_ns": fill.received_ns, "entry_fill_trade_id": fill.trade_id} if fill else {}),
             "order_ids": [order.order_id for order in [self._open_order, self._close_order, self._take_profit_limit_order] if order],
             "held_position_orders": self._held_position_orders,
         }

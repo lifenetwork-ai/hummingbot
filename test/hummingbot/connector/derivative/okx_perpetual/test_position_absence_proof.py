@@ -30,6 +30,141 @@ def position(side='long', amount='2'):
                 lever='1', upl='0', mgnMode='cross')
 
 
+async def read_positions(connector, *rows):
+    connector._api_get = AsyncMock(return_value={'code': '0', 'data': list(rows)})
+    await connector._update_positions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('isolated_first', [False, True])
+async def test_cross_and_isolated_positions_share_neither_quantity_nor_fill_evidence(isolated_first):
+    controller, connector = configured()
+    fill_ms = int(time.time() * 1000) - 100
+    cross = dict(position(amount='8'), posId='101', ccy='USDT', uTime=str(fill_ms - 1))
+    isolated = dict(position(amount='2'), posId='102', ccy='USDT', mgnMode='isolated', uTime=str(fill_ms + 1))
+    executor = SimpleNamespace(config=SimpleNamespace(side=TradeType.BUY))
+    await read_positions(connector, cross)
+    await connector._process_account_position_event(isolated)
+    rows = (isolated, cross) if isolated_first else (cross, isolated)
+    await read_positions(connector, *rows)
+    assert {connector.position_observations[key]['margin_mode']: value.amount
+            for key, value in connector.account_positions.items()} == {'cross': Decimal('.8'), 'isolated': Decimal('.2')}
+    assert not controller._entry_account_covers_fill(executor, fill_ms / 1000)
+    assert controller._reduction_view().decide(TradeType.SELL).available == Decimal('.8')
+    assert controller._exposure() == (Decimal('1'), 0)
+    isolated_key = next(key for key, value in connector.position_observations.items() if value['margin_mode'] == 'isolated')
+    connector.position_observations[isolated_key]['observed_at'] -= 60
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._exposure()
+    assert controller._reduction_view().decide(TradeType.SELL).available == Decimal('.8')
+    await connector._process_account_position_event(dict(isolated, pos='0', uTime=str(fill_ms + 3)))
+    await connector._process_account_position_event(dict(cross, uTime=str(fill_ms + 2)))
+    assert controller._entry_account_covers_fill(executor, fill_ms / 1000)
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
+@pytest.mark.asyncio
+async def test_only_a_matching_or_newer_trade_id_can_confirm_a_tied_cross_fill():
+    controller, connector = configured()
+    stamp = int(time.time() * 1000) - 100
+    executor = SimpleNamespace(config=SimpleNamespace(side=TradeType.BUY))
+    position_before = dict(position(), posId='101', tradeId='19', uTime=str(stamp))
+    await read_positions(connector, position_before)
+    received = time.monotonic_ns()
+    assert not controller._entry_account_covers_fill(executor, stamp / 1000, received, 20)
+    await read_positions(connector, position_before)
+    assert not controller._entry_account_covers_fill(executor, stamp / 1000, received, 20)
+    await connector._process_account_position_event(dict(position_before, pos='3', tradeId='20'))
+    assert controller._entry_account_covers_fill(executor, stamp / 1000, received, 20)
+
+
+@pytest.mark.asyncio
+async def test_position_without_native_trade_id_can_resolve_a_tie_on_a_post_fill_read():
+    controller, connector = configured()
+    stamp = int(time.time() * 1000) - 100
+    executor = SimpleNamespace(config=SimpleNamespace(side=TradeType.BUY))
+    before = dict(position(), uTime=str(stamp))
+    await read_positions(connector, before)
+    received = time.monotonic_ns()
+    assert not controller._entry_account_covers_fill(executor, stamp / 1000, received, 20)
+    await read_positions(connector, dict(before, pos='3'))
+    assert controller._entry_account_covers_fill(executor, stamp / 1000, received, 20)
+    await connector._process_account_position_event(dict(before, pos='3'))
+    assert controller._entry_account_covers_fill(executor, stamp / 1000, received, 20)
+
+
+@pytest.mark.asyncio
+async def test_signed_position_without_trade_id_does_not_inherit_a_previous_trade():
+    controller, connector = configured()
+    stamp = int(time.time() * 1000) - 100
+    executor = SimpleNamespace(config=SimpleNamespace(side=TradeType.BUY))
+    await read_positions(connector, dict(position(), tradeId='19', uTime=str(stamp - 1)))
+    received = time.monotonic_ns()
+    await read_positions(connector, dict(position(amount='3'), uTime=str(stamp)))
+    assert controller._entry_account_covers_fill(executor, stamp / 1000, received, 20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('absent', [False, True], ids=['changed', 'absent'])
+async def test_signed_read_fences_a_private_position_waiting_for_contract_size(absent):
+    controller, connector = configured()
+    connector._contract_sizes.clear()
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def metadata():
+        waiting.set()
+        await release.wait()
+
+    connector.trading_pair_symbol_map = metadata
+    old = dict(position(amount='8'), uTime='1200')
+    pending = asyncio.create_task(connector._process_account_position_event(old))
+    try:
+        await asyncio.wait_for(waiting.wait(), 1)
+        connector._contract_sizes['BTC-USDT'] = Decimal('.1')
+        rows = [] if absent else [dict(old, pos='3', tradeId='21')]
+        await read_positions(connector, *rows)
+        release.set()
+        await asyncio.wait_for(pending, 1)
+        assert controller._reduction_venue() == (Decimal(0) if absent else Decimal('.3'), 0)
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('update', ['ws', 'rest'])
+async def test_same_millisecond_close_and_reopen_order_by_native_trade_id(update):
+    controller, connector = configured()
+    opened = dict(position(amount='8'), posId='101', tradeId='19', uTime='1199')
+    flat = dict(opened, pos='0', tradeId='20', uTime='1200')
+    reopened = dict(opened, tradeId='21', uTime='1200')
+    await read_positions(connector, opened)
+    await read_positions(connector, flat)
+    apply = connector._process_account_position_event if update == 'ws' else lambda row: read_positions(connector, row)
+    await apply(dict(opened, uTime='1200'))
+    assert controller._reduction_venue() == (0, 0)
+    await apply(reopened)
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+    await apply(flat)
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
+@pytest.mark.asyncio
+async def test_same_millisecond_reopen_without_trade_ids_requires_a_signed_position_read():
+    controller, connector = configured()
+    before = dict(position(amount='8'), uTime='1199')
+    flat = dict(before, pos='0', uTime='1200')
+    reopened = dict(before, uTime='1200')
+    await read_positions(connector, before)
+    await read_positions(connector, flat)
+    await connector._process_account_position_event(reopened)
+    assert controller._reduction_venue() == (0, 0)
+    await read_positions(connector, reopened)
+    await connector._process_account_position_event(flat)
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('delayed', ['ws', 'rest'])
 async def test_older_position_cannot_reduce_close_capacity_or_revive_a_closed_leg(delayed):

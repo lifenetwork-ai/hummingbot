@@ -11,7 +11,7 @@ from async_timeout import timeout
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from controllers.market_making import pmm_simple
-from hummingbot.connector.okx_account_observations import BalanceSnapshot
+from hummingbot.connector.okx_account_observations import BalanceSnapshot, PositionConfirmation
 from hummingbot.connector.okx_order_status import price_recently_rejected
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -1018,7 +1018,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if any(getattr(barriers, field) is not None for field in ('stop_loss', 'take_profit', 'time_limit', 'trailing_stop')):
                 continue
             stamp = info.get('entry_order_last_fill_timestamp')
-            if not self._entry_account_covers_fill(executor, stamp):
+            if not self._entry_account_covers_fill(executor, stamp, info.get('entry_fill_received_ns', 0),
+                                                   info.get('entry_fill_trade_id')):
                 observe_spot_quote_entry_stage(executor, 'account_wait_at_ns')
                 continue
             observe_spot_quote_entry_stage(executor, 'account_ready_at_ns')
@@ -1030,7 +1031,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                 extra={'event': 'mm_entry_handoff', 'reason_code': 'entry_filled', 'scope': 'controller'})
         return actions
 
-    def _entry_account_covers_fill(self, executor, fill_at):
+    def _entry_account_covers_fill(self, executor, fill_at, received_ns=0, trade_id=None):
         now = self.market_data_provider.time()
 
         def fresh(observation):
@@ -1040,38 +1041,71 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
         if not isinstance(fill_at, (float, int)) or isinstance(fill_at, bool) or not math.isfinite(fill_at) or fill_at <= 0:
             return False
+        if type(received_ns) is not int:
+            received_ns = 0
+        fill_ms = fill_at * 1000
+        nearest = round(fill_ms)
+        if abs(fill_ms - nearest) <= math.ulp(fill_ms):
+            fill_ms = nearest  # Both historical float encodings of an OKX millisecond compare equally.
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+
+        def wait_for_read():
+            request = getattr(connector, 'request_fill_confirmation', None)
+            if received_ns > 0 and callable(request):
+                request(received_ns)
+            return False
+
         if self.config.connector_name == 'okx':
             observations = connector.account_balance_observations
             if not isinstance(observations, dict):
                 return False
             times = getattr(connector, 'balance_observation_times', None)
+            if not isinstance(times, dict):
+                return wait_for_read()
+            snapshot = getattr(connector, 'balance_snapshot', None)
             base, quote = self.config.trading_pair.split('-')
             for asset, spending_side in ((base, TradeType.SELL), (quote, TradeType.BUY)):
                 observation = observations.get(asset)
                 if observation is None and getattr(getattr(executor, 'config', None), 'side', None) == spending_side:
-                    snapshot = getattr(connector, 'balance_snapshot', None)
                     if isinstance(snapshot, BalanceSnapshot) and snapshot.confirms_zero(
-                            asset, fill_at, now, self.config.max_data_age_seconds):
+                            asset, fill_ms, now, self.config.max_data_age_seconds, received_ns):
                         continue
+                    if isinstance(snapshot, BalanceSnapshot) and fill_ms == snapshot.venue_ms:
+                        return wait_for_read()
                 if not fresh(observation):
-                    return False
-                if isinstance(times, dict):
-                    _, confirmed_ms = times.get(asset, (None, None))
-                    if confirmed_ms is None or fill_at > confirmed_ms * 1e-3:
-                        return False
+                    return wait_for_read()
+                _, confirmed_ms = times.get(asset, (None, None))
+                if confirmed_ms is None or fill_ms > confirmed_ms:
+                    return wait_for_read()
+                if confirmed_ms == fill_ms and not (
+                        isinstance(snapshot, BalanceSnapshot) and 0 < received_ns < snapshot.read_started_ns
+                        and snapshot.confirmed_times.get(asset) == fill_ms):
+                    return wait_for_read()
                 cash = observation.get('cash_balance')
                 if not isinstance(cash, Decimal) or not cash.is_finite() or cash < 0:
                     return False
             return True
         side = PositionSide.LONG if executor.config.side == TradeType.BUY else PositionSide.SHORT
-        keys = [key for key, position in connector.account_positions.items()
-                if position.trading_pair == self.config.trading_pair and position.position_side == side]
         observations = connector.position_observations
-        if len(keys) != 1 or not isinstance(observations, dict) or not fresh(observations.get(keys[0])):
+        if not isinstance(observations, dict):
             return False
-        native_ms = connector.position_update_ms.get(keys[0])
-        return type(native_ms) is int and fill_at <= native_ms * 1e-3
+        keys = [key for key, position in connector.account_positions.items()
+                if position.trading_pair == self.config.trading_pair and position.position_side == side
+                and observations.get(key, {}).get('margin_mode') == 'cross']
+        if len(keys) != 1 or not fresh(observations[keys[0]]):
+            return wait_for_read()
+        key = keys[0]
+        native_ms = connector.position_update_ms.get(key)
+        if type(native_ms) is not int or native_ms < fill_ms:
+            return wait_for_read()
+        confirmation = connector.position_fill_confirmations.get(key)
+        if isinstance(confirmation, PositionConfirmation) and type(trade_id) is int and confirmation.trade_id is not None:
+            return confirmation.trade_id >= trade_id or wait_for_read()
+        if native_ms > fill_ms:
+            return True
+        if isinstance(confirmation, PositionConfirmation) and 0 < received_ns < confirmation.read_started_ns:
+            return True
+        return wait_for_read()
 
     def _resting_quote_amount(self, executor):
         # Only quote validity uses the acknowledged remainder. Account exposure

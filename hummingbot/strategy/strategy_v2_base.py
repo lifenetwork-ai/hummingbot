@@ -838,17 +838,17 @@ class StrategyV2Base(StrategyPyBase):
                             or (executor.config.mm_session_id, executor.config.mm_generation) != scope
                             or executor.config.id in getattr(controller, '_stops_requested', ())):
                         continue
-                    stamp = executor._completed_entry_fill_timestamp()
+                    fill = executor._completed_entry_fill()
                     try:
-                        covered = stamp is not None and covers(executor, stamp)
+                        covered = fill is not None and covers(executor, *fill)
                     except (ValueError, ArithmeticError, AttributeError, TypeError):
                         covered = False
                     if covered:
                         native = getattr(executor, '_open_order', None)
                         if native is not None:
                             observe_spot_quote_handoff(executor.config, 'account_ready_at_ns', native.order_id)
-                        covered_entries[executor] = stamp
-                        if not queued and reported.get(executor) != stamp:
+                        covered_entries[executor] = fill
+                        if not queued and reported.get(executor) != fill:
                             self.notify_executor_entry_filled(executor)
                             queued = True  # One report publishes the whole current controller.
             # Retain only current covered entries: bounded by native residents,

@@ -20,17 +20,19 @@ def account_observed(state, side, *, at=1002, initial=(1000, 0)):
     name = state.controller.config.connector_name
     long, short = map(Decimal, initial)
     if name == 'okx':
-        long += state.order.amount * (1 if side == TradeType.BUY else -1)
+        long += state.order.executed_amount_base * (1 if side == TradeType.BUY else -1)
     elif side == TradeType.BUY:
-        long += state.order.amount
+        long += state.order.executed_amount_base
     else:
-        short += state.order.amount
+        short += state.order.executed_amount_base
     observe_account(state.connector, name, (long, short))
     state.connector.account_balance_observations = {
         asset: dict(cash_balance=amount, observed_at=at)
         for asset, amount in [('LIFE', long), ('USDT', Decimal('10000'))]}
+    state.connector.balance_observation_times = {asset: (int(at * 1000), int(at * 1000))
+                                                 for asset in state.connector.account_balance_observations}
     state.connector.position_update_ms = {key: int(at * 1000) for key in state.connector.account_positions}
-    state.connector.position_observations = {key: dict(observed_at=at)
+    state.connector.position_observations = {key: dict(observed_at=at, margin_mode='cross')
                                              for key in state.connector.account_positions}
 
 
@@ -76,7 +78,7 @@ async def test_full_entry_handoff_does_not_wait_sixty_seconds_or_lose_fees(monke
 @pytest.mark.parametrize('connector_name', ['okx', 'okx_perpetual'])
 @pytest.mark.parametrize('case', [
     'unfilled', 'partial', 'terminal_without_fills', 'nearly_full', 'no_exchange_id',
-    'account_missing', 'account_before_fill', 'account_future', 'account_stale',
+    'account_missing', 'missing_venue_clock', 'account_before_fill', 'account_future', 'account_stale',
     'account_nan', 'account_bool_time', 'invalid_fill_time', 'bool_fill_time',
 ])
 async def test_incomplete_fill_or_unconfirmed_account_keeps_the_old_level(monkeypatch, connector_name, case):
@@ -94,6 +96,9 @@ async def test_incomplete_fill_or_unconfirmed_account_keeps_the_old_level(monkey
     if case == 'account_missing':
         state.connector.account_balance_observations = {}
         state.connector.position_observations = {}
+    if case == 'missing_venue_clock':
+        state.connector.balance_observation_times = None
+        state.connector.position_update_ms = {}
     if case in ('account_nan', 'account_bool_time'):
         stamp = float('nan') if case == 'account_nan' else True
         for observation in state.connector.account_balance_observations.values():
@@ -192,6 +197,8 @@ async def test_both_spot_sell_levels_filled_resume_before_refresh_and_merge_each
     state.connector.account_balance_observations = {
         asset: dict(cash_balance=Decimal(amount), observed_at=1002)
         for asset, amount in [('LIFE', '4800'), ('USDT', '10000')]}
+    state.connector.balance_observation_times = {asset: (1002000, 1002000)
+                                                 for asset in state.connector.account_balance_observations}
     controller.market_data_provider.time.return_value = state.strategy.current_timestamp = 1003
     controller.executors_info = [actor.executor_info for actor in executors]
     actions = controller.determine_executor_actions()

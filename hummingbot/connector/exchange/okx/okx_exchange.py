@@ -20,6 +20,7 @@ from hummingbot.connector.okx_order_status import (
     REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
     check_order_submission,
+    fill_timestamp,
     max_limit_order_size,
     order_status_data,
 )
@@ -69,6 +70,7 @@ class OkxExchange(ExchangePyBase):
         self._account_equity_version = (0, None)
         self.frozen_quote_observation = None
         self.account_balance_update_event = asyncio.Event()
+        self._balance_confirmation_requested_ns = 0
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     @property
@@ -289,6 +291,12 @@ class OkxExchange(ExchangePyBase):
         ticker_data, *_ = resp_json["data"]
         return float(ticker_data["last"])
 
+    def request_fill_confirmation(self, fill_received_ns):
+        """Coalesce ambiguous same-ms fills onto the native poll, even during an older read."""
+        if fill_received_ns > self._balance_confirmation_requested_ns:
+            self._balance_confirmation_requested_ns = fill_received_ns
+            self._poll_notifier.set()
+
     async def _update_balances(self):
         async with self._balance_read_lock:
             await refresh_account_balances(self, self._api_request(
@@ -388,7 +396,7 @@ class OkxExchange(ExchangePyBase):
             exchange_order_id=str(fill_data["ordId"]), trading_pair=order.trading_pair, fee=fee,
             fill_base_amount=Decimal(fill_data["fillSz"]),
             fill_quote_amount=Decimal(fill_data["fillSz"]) * Decimal(fill_data["fillPx"]),
-            fill_price=Decimal(fill_data["fillPx"]), fill_timestamp=int(fill_data["ts"]) * 1e-3)
+            fill_price=Decimal(fill_data["fillPx"]), fill_timestamp=fill_timestamp(fill_data, 'ts'))
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         updated_order_data = await self._request_order_update(order=tracked_order)
@@ -441,7 +449,7 @@ class OkxExchange(ExchangePyBase):
                                 fill_base_amount=Decimal(data["fillSz"]),
                                 fill_quote_amount=Decimal(data["fillSz"]) * Decimal(data["fillPx"]),
                                 fill_price=Decimal(data["fillPx"]),
-                                fill_timestamp=int(data["uTime"]) * 1e-3,
+                                fill_timestamp=fill_timestamp(data, 'uTime'),
                             )
                             await self._order_tracker.apply_trade_update(trade_update)
 
