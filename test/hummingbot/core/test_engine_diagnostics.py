@@ -95,31 +95,63 @@ def test_shutdown_timeout_retains_completed_current_phases_despite_sql_churn(mon
     assert diagnostic.active_shutdown_stages() == []
 
 
+def test_stall_threshold_uses_last_heartbeat_and_timer_overdue_uses_its_due_time():
+    beat = 1_000_000_000
+    due = beat + 50_019_000  # The next 50 ms timer was armed 19 microseconds after the heartbeat.
+    now = beat + 249_999_999
+    records = []
+    tracer = EngineDiagnostics(emit=records.append, clock=lambda: now)
+    tracer._started = True
+    tracer.loop_thread_id = threading.get_ident()
+    tracer._beat_ns = beat
+    tracer._heartbeat_due_ns = due
+    tracer.watch_once()
+    assert not records
+
+    now += 1
+    tracer.watch_once()
+    stall, = records
+    assert stall['event'] == 'engine_loop_stall'
+    assert stall['heartbeat_gap_ms'] == 250
+    assert stall['heartbeat_timer'] == {'due_ns': due, 'overdue_ms': 199.981}
+
+
 @pytest.mark.asyncio
 async def test_real_loop_stall_has_stage_and_sanitized_stack_then_tears_down():
     records = []
-    tracer = EngineDiagnostics(emit=records.append)
+    loop = asyncio.get_running_loop()
+    stall_seen, recovery_seen = threading.Event(), asyncio.Event()
+
+    def emit(record):
+        records.append(record)
+        if record['event'] == 'engine_loop_stall':
+            stall_seen.set()
+        elif record['event'] == 'engine_loop_recovered':
+            loop.call_soon_threadsafe(recovery_seen.set)
+
+    tracer = EngineDiagnostics(emit=emit)
     private_value = 'never-copy-this-local-or-exception'
-    await tracer.start()
+    assert await tracer.start()
     try:
         assert tracer._record_full_gc in gc.callbacks
-        await asyncio.sleep(.06)
+        await asyncio.sleep(0)  # Let the heartbeat task arm its first timer.
         with tracer.span('owner.read', entity=private_value):
-            time.sleep(.4)
-        await asyncio.sleep(.15)
+            assert stall_seen.wait(5), 'Watchdog did not capture the blocked event loop'
+        await asyncio.wait_for(recovery_seen.wait(), 5)
     finally:
         await tracer.close()
-    stalls = [r for r in records if r['event'] == 'engine_loop_stall']
-    assert stalls and stalls[0]['heartbeat_gap_ms'] >= 250
-    assert any(s['operation'] == 'owner.read' for s in stalls[0]['active'])
-    assert any(s['stack'] for s in stalls[0]['stacks'])
-    stall_timer = stalls[0]['heartbeat_timer']
-    assert stalls[0]['heartbeat_ns'] < stall_timer['due_ns'] < stalls[0]['at_ns']
-    assert stall_timer['overdue_ms'] >= 200
+    stall = next(r for r in records if r['event'] == 'engine_loop_stall')
+    assert stall['heartbeat_gap_ms'] >= 250
+    assert any(s['operation'] == 'owner.read' for s in stall['active'])
+    assert any(s['stack'] for s in stall['stacks'])
+    stall_timer = stall['heartbeat_timer']
+    assert stall['heartbeat_ns'] < stall_timer['due_ns'] < stall['at_ns']
+    assert stall_timer['overdue_ms'] == round((stall['at_ns'] - stall_timer['due_ns']) / 1e6, 3)
     recovered = next(r for r in records if r['event'] == 'engine_loop_recovered')
     recovered_timer = recovered['heartbeat_timer']
     assert recovered_timer['due_ns'] == stall_timer['due_ns']
-    assert stalls[0]['at_ns'] < recovered_timer['callback_ns'] <= recovered['heartbeat_ns']
+    assert stall['at_ns'] < recovered_timer['callback_ns'] <= recovered['heartbeat_ns']
+    assert recovered_timer['overdue_ms'] == round((recovered_timer['callback_ns'] - stall_timer['due_ns']) / 1e6, 3)
     assert recovered_timer['overdue_ms'] >= stall_timer['overdue_ms']
     assert not any(r['event'] == 'engine_heartbeat_late' for r in records)
     assert private_value not in json.dumps(records)

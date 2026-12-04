@@ -25,7 +25,7 @@ def managed(monkeypatch):
 
 
 def test_partial_read_progress_cannot_extend_operation_deadline(managed, monkeypatch, caplog):
-    connection = managed([POLL_READ, POLL_READ, POLL_READ])
+    connection = managed([POLL_READ] * 4)
     clock = iter([100, 101, 102.5, 103.1])
     monkeypatch.setattr(io_deadline.time, 'monotonic', lambda: next(clock))
     wait = MagicMock(return_value=([17], [], []))
@@ -33,18 +33,46 @@ def test_partial_read_progress_cannot_extend_operation_deadline(managed, monkeyp
     with pytest.raises(io_deadline.DatabaseIOTimeout):
         io_deadline.bounded_wait(connection)
     assert [call.args[3] for call in wait.call_args_list] == [2, .5]
+    assert connection.poll.call_count == 4
     # Psycopg closes on callback failure; never re-enter its held mutex here.
     connection.close.assert_not_called()
     assert len(caplog.records) == 1 and caplog.records[0].event == 'postgres_io_timeout'
+    assert caplog.records[0].reason_code == 'poll_incomplete'
     assert 'private-dsn' not in caplog.text
 
 
-def test_idle_socket_deadline_does_not_spin_poll(managed, monkeypatch):
+@pytest.mark.parametrize('absolute_deadline', [None, 100.5], ids=['runtime', 'shorter-budget'])
+def test_completed_reply_survives_worker_pause_before_socket_wait(managed, monkeypatch, absolute_deadline):
+    connection = managed([POLL_READ, POLL_OK])
+    connection.io_deadline = absolute_deadline
+    clock = iter([100, (absolute_deadline or 103) + .1])
+    monkeypatch.setattr(io_deadline, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
+    wait = MagicMock()
+    monkeypatch.setattr(io_deadline.select, 'select', wait)
+    io_deadline.bounded_wait(connection)
+    assert connection.poll.call_count == 2
+    wait.assert_not_called()
+
+
+def test_expired_write_does_not_advance_or_wait(managed, monkeypatch):
+    connection = managed([POLL_WRITE])
+    clock = iter([100, 103.1])
+    monkeypatch.setattr(io_deadline, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
+    wait = MagicMock()
+    monkeypatch.setattr(io_deadline.select, 'select', wait)
+    with pytest.raises(io_deadline.DatabaseIOTimeout):
+        io_deadline.bounded_wait(connection)
+    assert connection.poll.call_count == 1
+    wait.assert_not_called()
+
+
+def test_idle_socket_deadline_does_not_spin_poll(managed, monkeypatch, caplog):
     connection = managed([POLL_READ])
     monkeypatch.setattr(io_deadline.select, 'select', MagicMock(return_value=([], [], [])))
     with pytest.raises(io_deadline.DatabaseIOTimeout):
         io_deadline.bounded_wait(connection)
     assert connection.poll.call_count == 1
+    assert caplog.records[0].reason_code == 'socket_not_ready'
 
 
 def test_ready_write_then_read_keeps_connection_open(managed, monkeypatch):
@@ -58,7 +86,7 @@ def test_ready_write_then_read_keeps_connection_open(managed, monkeypatch):
 
 
 def test_signal_interruption_does_not_reset_deadline(managed, monkeypatch):
-    connection = managed([POLL_READ, POLL_READ])
+    connection = managed([POLL_READ] * 3)
     clock = iter([100, 100.5, 103.1])
     monkeypatch.setattr(io_deadline.time, 'monotonic', lambda: next(clock))
     wait = MagicMock(side_effect=InterruptedError)

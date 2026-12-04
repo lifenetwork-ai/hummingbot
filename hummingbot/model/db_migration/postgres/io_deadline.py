@@ -20,9 +20,10 @@ RUNTIME_IO_SECONDS = 3.0
 CONNECT_IO_SECONDS = 5.0
 
 
-def response_timeout():
+def response_timeout(reason):
     message = 'PostgreSQL response deadline exceeded; session discarded.'
-    logging.getLogger(__name__).warning(message, extra={'event': 'postgres_io_timeout'})
+    logging.getLogger(__name__).warning('%s (%s)', message, reason,
+                                        extra={'event': 'postgres_io_timeout', 'reason_code': reason})
     return DatabaseIOTimeout(message)
 
 
@@ -79,7 +80,12 @@ def bounded_wait(conn):
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise response_timeout()
+            # The worker may have been descheduled since poll() requested a
+            # read. Consume an already complete reply without another socket
+            # wait. Partial replies and writes get no extra time.
+            if state == POLL_READ and conn.poll() == POLL_OK:
+                return
+            raise response_timeout('poll_incomplete')
         try:
             if state == POLL_READ:
                 ready = select.select([conn.fileno()], [], [], remaining)[0]
@@ -90,7 +96,7 @@ def bounded_wait(conn):
         except InterruptedError:
             continue
         if not ready:
-            raise response_timeout()
+            raise response_timeout('socket_not_ready')
 
 
 def install_io_deadline():
