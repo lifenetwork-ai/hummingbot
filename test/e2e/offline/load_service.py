@@ -123,10 +123,10 @@ if os.environ.get('HBOT_PENDING_POLL_DIAGNOSTICS') == '1' and process_role == 'e
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 
     def account_counter(original):
-        async def measured(self):
-            if pending_with_fresh_stream(self, self.current_timestamp):
+        async def measured(self, *, confirmation_only=False):
+            if not confirmation_only and pending_with_fresh_stream(self, self.current_timestamp):
                 totals['pending_fresh_ws_account_reads.' + self.name] += 1
-            return await original(self)
+            return await original(self, confirmation_only=confirmation_only)
         return measured
 
     for pending_connector in (OkxExchange, OkxPerpetualDerivative):

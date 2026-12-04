@@ -31,6 +31,10 @@ class TimeSynchronizer:
         return cls._logger
 
     @property
+    def has_time_offset(self) -> bool:
+        return bool(self._time_offset_ms)
+
+    @property
     def time_offset_ms(self) -> float:
         if not self._time_offset_ms:
             offset = (self._time() - self._current_seconds_counter()) * 1e3

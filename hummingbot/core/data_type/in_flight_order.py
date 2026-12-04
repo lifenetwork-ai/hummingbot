@@ -356,6 +356,10 @@ class InFlightOrder:
             return
         stamp = evidence.get('venue_update_ms')
         if type(stamp) is int and stamp > self.last_venue_update_ms:
+            if not self.last_venue_update_ms and self.order_fills:
+                # A late first ACK must cover the same fills as a restored order.
+                latest_fill = max(fill.fill_timestamp for fill in self.order_fills.values())
+                stamp = max(stamp, round(latest_fill * 1000))
             self.last_venue_update_ms = stamp
 
     def update_with_order_update(self, order_update: OrderUpdate) -> bool:

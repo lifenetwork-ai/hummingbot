@@ -4,7 +4,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from decimal import Decimal
-from test.integration.postgres.test_ownership import assistant, owned as owned_fixture
+from test.integration.postgres.test_ownership import accept_native_order, assistant, owned as owned_fixture
 from test.integration.postgres.test_spot_outflow import setup
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -170,6 +170,7 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
 
     rest, transport = assistant(CheckpointThrottle())
     rest._auth = exchange.authenticator
+    transport.call.side_effect = accept_native_order
     if outcome == 'ready':
         # Drive this case by publication even if CI pauses the loop while we inspect the pending intent.
         monkeypatch.setattr(bot_ownership, 'POSITION_CHECKPOINT_ORDER_RECHECK_SECONDS', float('inf'))
@@ -228,7 +229,7 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
         # A polling timeout cancels the event wait. Only a notification returns from it.
         assert woke_on_checkpoint.is_set(), 'The SELL must wake on the published checkpoint.'
         assert not owned.store.read()['recovery_state'].get('halt')
-        assert exchange.in_flight_orders[identities[0]].exchange_order_id == 'exchange-1'
+        assert exchange.in_flight_orders[identities[0]].exchange_order_id == 'venue-' + identities[0]
     elif stage == 'after_throttle':
         with owned.manager.get_new_session() as db:
             attempt = db.query(SubmissionAttempt).one()

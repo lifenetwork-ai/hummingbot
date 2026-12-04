@@ -16,12 +16,11 @@ from hummingbot.connector.okx_account_observations import (
     apply_balance_detail,
     apply_private_account_update,
     refresh_account_balances,
-    venue_update_ms,
 )
 from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.connector.okx_order_status import (
-    REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
+    apply_order_event,
     check_order_submission,
     fill_pages,
     fill_timestamp,
@@ -32,7 +31,7 @@ from hummingbot.connector.okx_order_status import (
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
@@ -235,20 +234,14 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             # Specify that the order quantity for market orders is denominated in base currency
             data["tgtCcy"] = "base_ccy"
 
-        exchange_order_id = await self._api_request(
+        response = await self._api_request(
             path_url=CONSTANTS.OKX_PLACE_ORDER_PATH,
             method=RESTMethod.POST,
             data=data,
             is_auth_required=True,
             limit_id=CONSTANTS.OKX_PLACE_ORDER_PATH,
         )
-        data = exchange_order_id["data"][0]
-        if data["sCode"] != "0":
-            if str(data["sCode"]) in REVIEWED_ORDER_REJECTION_CODES:
-                check_order_submission(exchange_order_id, order_id)
-            raise IOError(f"Error submitting order {order_id}: {data['sMsg']}")
-        stamp = venue_update_ms(data, "ts") if data.get("clOrdId") == order_id else None
-        return str(data["ordId"]), (stamp or 0) / 1000
+        return check_order_submission(response, order_id)
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         """
@@ -302,7 +295,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
 
     async def _status_polling_loop_fetch_updates(self, *, confirmation_only=False):
         other_reads = () if confirmation_only else (self._update_order_status,)
-        await self._poll_notifier.read(self._update_all_balances, *other_reads)
+        await self._read_account_updates(self._update_all_balances, *other_reads)
 
     async def _update_balances(self):
         async with self._balance_read_lock:
@@ -361,10 +354,10 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             is_auth_required=True,
             limit_id=CONSTANTS.OKX_ORDER_DETAILS_LIMIT_ID)
 
-    async def _request_recovery_order_history(self, order: InFlightOrder, *, after=None) -> Dict[str, Any]:
+    async def _request_recovery_order_history(self, order: InFlightOrder, *, after=None, archive=False) -> Dict[str, Any]:
         created_ms = int(order.creation_timestamp * 1000)
         return await self._api_get(
-            path_url=CONSTANTS.OKX_ORDER_HISTORY_PATH,
+            path_url=CONSTANTS.OKX_ORDER_HISTORY_ARCHIVE_PATH if archive else CONSTANTS.OKX_ORDER_HISTORY_PATH,
             params={"instType": "SPOT", "instId": await self.exchange_symbol_associated_to_pair(order.trading_pair),
                     "ordType": "post_only", "begin": str(max(0, created_ms - 60000)),
                     "end": str(created_ms + 60000), "limit": "100", **({"after": after} if after is not None else {})},
@@ -408,7 +401,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         try:
-            order_data = order_status_data(await self._request_order_update(order=tracked_order))
+            order_data = order_status_data(await self._request_order_update(order=tracked_order), tracked_order)
         except OKXOrderNotFoundError:
             from hummingbot.core.order_submission_guard import acknowledged_managed_order
             if not acknowledged_managed_order(tracked_order):
@@ -445,44 +438,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
 
                 if channel == CONSTANTS.OKX_WS_ORDERS_CHANNEL:
                     for data in stream_message.get("data", []):
-                        order_status = CONSTANTS.ORDER_STATE[data["state"]]
-                        client_order_id = data["clOrdId"]
-                        trade_id = data["tradeId"]
-                        fillable_order = self._order_tracker.fetch_fillable_order(client_order_id)
-                        updatable_order = self._order_tracker.fetch_updatable_order(client_order_id)
-
-                        if (fillable_order is not None
-                                and order_status in [OrderState.PARTIALLY_FILLED, OrderState.FILLED]
-                                and trade_id):
-                            fee = TradeFeeBase.new_spot_fee(
-                                fee_schema=self.trade_fee_schema(),
-                                trade_type=fillable_order.trade_type,
-                                percent_token=data["fillFeeCcy"],
-                                flat_fees=[TokenAmount(amount=-Decimal(data["fillFee"]), token=data["fillFeeCcy"])]
-                            )
-                            trade_update = TradeUpdate(
-                                trade_id=str(trade_id),
-                                client_order_id=fillable_order.client_order_id,
-                                exchange_order_id=str(data["ordId"]),
-                                trading_pair=fillable_order.trading_pair,
-                                fee=fee,
-                                fill_base_amount=Decimal(data["fillSz"]),
-                                fill_quote_amount=Decimal(data["fillSz"]) * Decimal(data["fillPx"]),
-                                fill_price=Decimal(data["fillPx"]),
-                                fill_timestamp=fill_timestamp(data, 'uTime'),
-                            )
-                            await self._order_tracker.apply_trade_update(trade_update)
-
-                        if updatable_order is not None:
-                            order_update = OrderUpdate(
-                                trading_pair=updatable_order.trading_pair,
-                                update_timestamp=int(data["uTime"]) * 1e-3,
-                                new_state=order_status,
-                                client_order_id=updatable_order.client_order_id,
-                                exchange_order_id=str(data["ordId"]),
-                                misc_updates=order_update_evidence(updatable_order, data),
-                            )
-                            self._order_tracker.process_order_update(order_update=order_update)
+                        await apply_order_event(self, data, CONSTANTS.ORDER_STATE, self._trade_update_from_fill)
 
                 elif channel == CONSTANTS.OKX_WS_ACCOUNT_CHANNEL:
                     for data in stream_message.get("data", []):

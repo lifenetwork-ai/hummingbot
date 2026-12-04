@@ -4,7 +4,7 @@ import json
 import threading
 import time
 from decimal import Decimal
-from test.integration.postgres.test_ownership import assistant, owned as owned_fixture
+from test.integration.postgres.test_ownership import accept_native_order, assistant, owned as owned_fixture
 from test.integration.postgres.test_performance import report
 from test.integration.postgres.test_spot_outflow import setup
 from types import SimpleNamespace
@@ -54,20 +54,37 @@ def native(owned, request):
     session, _ = setup(context, max_net_outflow_quote=getattr(request, 'param', '1000'))
     rest, transport = assistant()
     rest._auth = exchange.authenticator
-
-    async def reply(request):
-        data = json.loads(request.data)
-        response = MagicMock(status=200)
-        response.json = AsyncMock(return_value={'code': '0', 'data': [dict(ordId='venue-' + data['clOrdId'], sCode='0')]})
-        return response
-
-    transport.call.side_effect = reply
+    transport.call.side_effect = accept_native_order
     try:
         with patch.object(exchange._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)):
             yield SimpleNamespace(**vars(context), session=session, transport=transport)
     finally:
         recorder.stop()
         owned.loop.run_until_complete(exchange._web_assistants_factory.close())
+
+
+@pytest.mark.parametrize('echo,venue_id', [('different', '927'), ('requested', ''), ('requested', None)])
+def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
+    async def reply(request):
+        assert json.loads(request.data)['clOrdId'] == 'requested'
+        response = MagicMock(status=200)
+        response.json = AsyncMock(return_value={'code': '0', 'data': [dict(clOrdId=echo, ordId=venue_id, sCode='0')]})
+        return response
+
+    native.transport.call.side_effect = reply
+
+    async def submit():
+        with session_order_scope(native.session.id, native.session.generation):
+            await native.market._create_order(TradeType.BUY, 'requested', 'LIFE-USDT', Decimal('5'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+
+    native.loop.run_until_complete(submit())
+    native.transport.call.assert_awaited_once()
+    assert native.market.in_flight_orders['requested'].current_state is OrderState.PENDING_CREATE
+    with native.manager.get_new_session() as db:
+        order = db.get(Order, 'requested')
+        assert order.creation_pending and order.exchange_order_id is None
+        assert db.get(SubmissionAttempt, 'requested').state in ('possibly_sent', 'uncertain')
 
 
 @pytest.mark.parametrize(('after_probe', 'final_state'), [

@@ -111,8 +111,8 @@ async def test_unknown_spot_send_requires_positive_terminal_history_and_fills(ca
     rows = [] if case == 'absent' else [row, row] if case == 'duplicate' else [row]
     connector._request_order_update.side_effect = OKXOrderNotFoundError('51603')
     first = None if case == 'unavailable' else {'code': '0', 'data': rows}
-    connector._request_recovery_order_history = AsyncMock(side_effect=[first,
-                                                                       {'code': '0', 'data': [second]}])
+    connector._request_recovery_order_history = AsyncMock(side_effect=[
+        first, {'code': '0', 'data': [] if case == 'absent' else [second]}])
     if case in ('filled', 'canceled'):
         proof, trades = await read_order_proof(connector, order, spot_history=True)
         assert proof.new_state == (OrderState.CANCELED if case == 'canceled' else OrderState.FILLED)
@@ -311,21 +311,100 @@ async def test_spot_history_requires_complete_unambiguous_pagination(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('recent_cancel', [False, True])
+async def test_old_spot_order_checks_available_history_and_verifies_fills(recent_cancel):
+    connector, order, status, fill = venue(False)
+    order.creation_timestamp = int(time.time()) - 8 * 86400
+    created_ms = int(order.creation_timestamp * 1000)
+    status.update(tdMode='cash', cTime=str(created_ms), uTime=str(created_ms + 1000))
+    fill['ts'] = status['uTime']
+    if recent_cancel:
+        status.update(state='canceled', accFillSz='0', uTime=str(int(time.time() * 1000)))
+        connector._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    connector._request_order_update = AsyncMock(return_value={'code': '51603', 'data': []})
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value=status['instId'])
+    routes = []
+
+    async def history(*, path_url, params, is_auth_required, **kwargs):
+        assert is_auth_required and params['instId'] == status['instId'] and params['ordType'] == 'post_only'
+        assert int(params['begin']) <= created_ms <= int(params['end'])
+        route = path_url.rsplit('/', 1)[-1]
+        routes.append(route)
+        found = route == ('orders-history' if recent_cancel else 'orders-history-archive')
+        return {'code': '0', 'data': [status] if found else []}
+
+    connector._api_get = history
+    terminal, trades = await read_order_proof(connector, order, spot_history=True)
+    assert terminal.new_state is (OrderState.CANCELED if recent_cancel else OrderState.FILLED)
+    assert [trade.trade_id for trade in trades] == ([] if recent_cancel else [fill['tradeId']])
+    assert routes == (['orders-history'] if recent_cancel else ['orders-history', 'orders-history-archive']) * 2
+
+
+@pytest.mark.asyncio
+async def test_spot_archive_starts_its_own_pagination_after_complete_recent_history():
+    from hummingbot.core.automatic_recovery import read_spot_terminal_history
+
+    connector, order, status, _ = venue(False)
+    stamp = str(int(order.creation_timestamp * 1000))
+    match = dict(status, ordId='700', tdMode='cash', cTime=stamp, uTime=stamp)
+    calls = []
+
+    async def history(order, *, after=None, archive=False):
+        calls.append((archive, after))
+        if after:
+            rows = [match] if archive else []
+        else:
+            start = 800 if archive else 200
+            rows = [dict(clOrdId='external', ordId=str(start - i)) for i in range(100)]
+        return {'code': '0', 'data': rows}
+
+    connector._request_recovery_order_history = history
+    assert await read_spot_terminal_history(connector, order) == match
+    assert calls == [(False, None), (False, '101'), (True, None), (True, '701')]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('swap', [False, True])
-@pytest.mark.parametrize('timestamp,ack_client,expected', [('1000300', 'client', 1000.3),
-                                                           (None, 'client', 0), ('bad', 'client', 0),
-                                                           ('1000300', 'other', 0)])
-async def test_native_ack_separates_accepted_order_id_from_collateral_time(swap, timestamp, ack_client, expected):
+@pytest.mark.parametrize('known,echo,native_id,accepted', [
+    (None, 'other', 'venue', False), (None, '', 'venue', False), (None, 'client', None, False),
+    ('venue', 'client', 'other', False), ('venue', 'other', 'venue', False), ('venue', '', 'venue', True)])
+async def test_poll_after_submission_requires_matching_order_identity(swap, known, echo, native_id, accepted):
+    connector, order, status, _ = venue(swap)
+    if known:
+        order.update_exchange_order_id(known)
+    status.update(clOrdId=echo, ordId=native_id, state='live')
+    connector._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    if accepted:
+        update = await connector._request_order_status(order)
+        assert update.new_state is OrderState.OPEN and update.exchange_order_id == known
+        assert not (update.misc_updates or {}).get('venue_update_ms')
+    else:
+        with pytest.raises(IOError):
+            await connector._request_order_status(order)
+    assert order.exchange_order_id == known
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('swap', [False, True])
+@pytest.mark.parametrize('timestamp,ack_client,native_id,expected', [
+    ('1000300', 'client', '123', 1000.3), (None, 'client', '123', 0), ('bad', 'client', '123', 0),
+    ('1000300', 'other', '123', None), ('1000300', None, '123', None),
+    ('1000300', 'client', '', None), ('1000300', 'client', None, None)])
+async def test_native_ack_separates_accepted_order_id_from_collateral_time(swap, timestamp, ack_client, native_id, expected):
     connector, order, _, _ = venue(swap)
     connector._set_current_timestamp(1000)
-    row = {'sCode': '0', 'ordId': '123', 'clOrdId': ack_client, 'ts': timestamp}
+    row = {'sCode': '0', 'ordId': native_id, 'clOrdId': ack_client, 'ts': timestamp}
     transport = AsyncMock(return_value={'code': '0', 'data': [row]})
     connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP' if swap else 'BTC-USDT')
     if swap:
         connector._api_post = transport
     else:
         connector._api_request = transport
-    result = await connector._place_order(order.client_order_id, order.trading_pair, order.amount, order.trade_type,
-                                          order.order_type, order.price, position_action=PositionAction.OPEN)
-    assert result == ('123', expected)
+    place = connector._place_order(order.client_order_id, order.trading_pair, order.amount, order.trade_type,
+                                   order.order_type, order.price, position_action=PositionAction.OPEN)
+    if expected is None:
+        with pytest.raises(IOError):
+            await place
+    else:
+        assert await place == ('123', expected)
     transport.assert_awaited_once()

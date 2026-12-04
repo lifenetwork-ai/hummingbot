@@ -31,8 +31,8 @@ from hummingbot.connector.okx_account_observations import (
 from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
-    REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
+    apply_order_event,
     check_order_submission,
     fill_pages,
     fill_timestamp,
@@ -45,7 +45,7 @@ from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
@@ -62,6 +62,7 @@ class HedgeModeObservation(NamedTuple):
     """Fence reads crossing a mode conflict and pushes older than the conflicting update."""
     venue_ms: int
     awaiting_snapshot: bool
+    conflict: tuple
 
 
 class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
@@ -342,7 +343,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         else:
             data["posSide"] = "net"
 
-        exchange_order_id = await self._api_post(
+        response = await self._api_post(
             path_url=CONSTANTS.REST_PLACE_ACTIVE_ORDER[CONSTANTS.ENDPOINT],
             data=data,
             is_auth_required=True,
@@ -351,13 +352,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             **kwargs,
         )
 
-        data = exchange_order_id["data"][0]
-        if data["sCode"] != "0":
-            if str(data["sCode"]) in REVIEWED_ORDER_REJECTION_CODES:
-                check_order_submission(exchange_order_id, order_id)
-            raise IOError(f"Error submitting order {order_id}: {data['sMsg']}")
-        stamp = venue_update_ms(data, "ts") if data.get("clOrdId") == order_id else None
-        return str(data["ordId"]), (stamp or 0) / 1000
+        return check_order_submission(response, order_id)
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         data = {"instId": await self.exchange_symbol_associated_to_pair(tracked_order.trading_pair)}
@@ -526,13 +521,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             async for page in pages:
                 yield [self._parse_trade_update(row, order) for row in page]
 
-    def _parse_trade_update(self, trade_msg: Dict, tracked_order: InFlightOrder) -> TradeUpdate:
+    def _parse_trade_update(self, trade_msg: Dict, tracked_order: InFlightOrder, *, position_action=None) -> TradeUpdate:
         trade_id: str = str(trade_msg["tradeId"])
-        position_side = trade_msg["posSide"]
-        position_action = (PositionAction.OPEN
-                           if (tracked_order.trade_type is TradeType.BUY and position_side == "long"
-                               or tracked_order.trade_type is TradeType.SELL and position_side == "short")
-                           else PositionAction.CLOSE)
+        if position_action is None:
+            position_side = trade_msg["posSide"]
+            position_action = (PositionAction.OPEN
+                               if (tracked_order.trade_type is TradeType.BUY and position_side == "long"
+                                   or tracked_order.trade_type is TradeType.SELL and position_side == "short")
+                               else PositionAction.CLOSE)
         fill_base_amount = abs(self._format_size_to_amount(tracked_order.trading_pair, (Decimal(str(trade_msg["fillSz"])))))
 
         fee = TradeFeeBase.new_perpetual_fee(
@@ -558,7 +554,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         updated_order_data = await self._request_order_update(order=tracked_order)
 
-        order_data = order_status_data(updated_order_data)
+        order_data = order_status_data(updated_order_data, tracked_order)
         new_state = CONSTANTS.ORDER_STATE[order_data["state"]]
 
         order_update = OrderUpdate(
@@ -646,7 +642,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     async def _status_polling_loop_fetch_updates(self, *, confirmation_only=False):
         other_reads = () if confirmation_only else (self._update_trade_history, self._update_order_status, self._update_balances)
-        await self._poll_notifier.read(self._update_positions, *other_reads)
+        await self._read_account_updates(self._update_positions, *other_reads)
 
     async def _update_trade_history(self):
         results = await safe_gather(*(self._update_pair_trade_history(pair) for pair in tuple(self._trading_pairs)),
@@ -764,11 +760,20 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 self._position_mode_versions[trading_pair] = mode_observation._replace(awaiting_snapshot=False)
             self.position_snapshot_times[trading_pair] = time.time()
 
-    def _invalidate_position_mode(self, pair, row):
+    def _invalidate_position_mode(self, pair, row, *, from_stream=False):
         previous = self._position_mode_versions.get(pair)
-        floor = max(venue_update_ms(row) or 0, previous.venue_ms if previous else 0)
-        self._position_mode_versions[pair] = HedgeModeObservation(floor, awaiting_snapshot=True)
+        stamp = venue_update_ms(row) or 0
+        conflict = tuple(row.get(field) for field in ('posSide', 'posId', 'mgnMode', 'ccy', 'pos', 'tradeId'))
+        if previous and stamp < previous.venue_ms:
+            if from_stream and stamp:
+                return
+            stamp, conflict = previous.venue_ms, previous.conflict
+        elif from_stream and previous and stamp and stamp == previous.venue_ms and conflict == previous.conflict:
+            return
+        self._position_mode_versions[pair] = HedgeModeObservation(stamp, True, conflict)
         self._invalidate_position_evidence(pair)
+        if from_stream:
+            self.request_position_refresh()
 
     def _invalidate_position_evidence(self, pair, versions=None):
         self.position_snapshot_times.pop(pair, None)
@@ -935,9 +940,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             mode_observation = self._position_mode_versions.get(trading_pair)
             if self.position_mode == PositionMode.HEDGE:
                 if side not in ('long', 'short'):
-                    if not mode_observation or not mode_observation.awaiting_snapshot:
-                        self.request_position_refresh()
-                    self._invalidate_position_mode(trading_pair, position_msg)
+                    self._invalidate_position_mode(trading_pair, position_msg, from_stream=True)
                     return
                 if mode_observation:
                     stamp = venue_update_ms(position_msg)
@@ -949,7 +952,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                         key = self._position_key(trading_pair, leg, position_msg)
                         if self._accept_position_time(key, position_msg, complete=True):
                             self._record_position_time(key, position_msg)
-                            self._position_mode_versions[trading_pair] = HedgeModeObservation(mode_observation.venue_ms, True)
+                            self._position_mode_versions[trading_pair] = mode_observation._replace()
                             self.request_position_refresh()
                         return
             changed = ((PositionSide.LONG if side == 'long' else PositionSide.SHORT,)
@@ -1007,55 +1010,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             await self._order_tracker.apply_trade_update(trade_update)
 
     async def _process_order_event_message(self, order_msg: Dict[str, Any]):
-        """
-        Updates in-flight order and triggers cancellation or failure event if needed.
-        :param order_msg: The order event message payload
-        """
-        client_order_id = order_msg["clOrdId"]
-        order_status = CONSTANTS.ORDER_STATE[order_msg["state"]]
-        trade_type = TradeType.BUY if order_msg["side"] == "buy" else TradeType.SELL
-        position_side = PositionSide.LONG if order_msg["posSide"] == "long" else PositionSide.SHORT
-        position_action = (PositionAction.OPEN
-                           if (trade_type == TradeType.BUY and position_side == PositionSide.LONG) or
-                              (trade_type == TradeType.SELL and position_side == PositionSide.SHORT)
-                           else PositionAction.CLOSE)
-        fill_fee_currency = order_msg.get("fillFeeCcy")
-        fill_fee = -Decimal(order_msg.get("fillFee", "0"))
+        await apply_order_event(self, order_msg, CONSTANTS.ORDER_STATE, self._trade_update_from_order_event,
+                                self._observe_post_only_close_cancel)
 
-        fillable_order = self._order_tracker.fetch_fillable_order(client_order_id)
-        if fillable_order is not None and order_status in [OrderState.PARTIALLY_FILLED, OrderState.FILLED]:
-            fill_base_amount = abs(self._format_size_to_amount(fillable_order.trading_pair, (Decimal(str(order_msg["fillSz"])))))
-            fee = TradeFeeBase.new_perpetual_fee(
-                fee_schema=self.trade_fee_schema(),
-                position_action=position_action,
-                percent_token=fill_fee_currency,
-                flat_fees=[TokenAmount(amount=fill_fee, token=fill_fee_currency)]
-            )
-            trade_update = TradeUpdate(
-                trade_id=str(order_msg["tradeId"]),
-                client_order_id=fillable_order.client_order_id,
-                exchange_order_id=str(order_msg["ordId"]),
-                trading_pair=fillable_order.trading_pair,
-                fee=fee,
-                fill_base_amount=fill_base_amount,
-                fill_quote_amount=fill_base_amount * Decimal(order_msg["fillPx"]),
-                fill_price=Decimal(order_msg["fillPx"]),
-                fill_timestamp=fill_timestamp(order_msg, 'uTime'),
-            )
-            await self._order_tracker.apply_trade_update(trade_update)
-
-        updatable_order = self._order_tracker.fetch_updatable_order(client_order_id)
-        if updatable_order is not None:
-            self._observe_post_only_close_cancel(updatable_order, order_msg)
-            new_order_update: OrderUpdate = OrderUpdate(
-                trading_pair=updatable_order.trading_pair,
-                update_timestamp=(venue_update_ms(order_msg) or 0) / 1000,
-                new_state=order_status,
-                client_order_id=client_order_id,
-                exchange_order_id=order_msg["ordId"],
-                misc_updates=order_update_evidence(updatable_order, order_msg),
-            )
-            self._order_tracker.process_order_update(new_order_update)
+    def _trade_update_from_order_event(self, order, fill):
+        if fill["side"] != order.trade_type.name.lower() or fill["posSide"] not in ("long", "short", "net"):
+            raise ValueError("Conflicting execution side")
+        position_action = PositionAction.OPEN if (fill["side"] == "buy") == (fill["posSide"] == "long") else PositionAction.CLOSE
+        return self._parse_trade_update(fill, order, position_action=position_action)
 
     def _process_wallet_event_message(self, wallet_msg: Dict[str, Any]):
         """

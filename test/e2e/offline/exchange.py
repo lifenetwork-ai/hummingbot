@@ -487,10 +487,14 @@ class Exchange:
                 rows.append(dict(instId=symbol, last=str(price), askPx=str(price * Decimal('1.01')),
                                  bidPx=str(price * Decimal('.99')), ts=millis()))
             return self.ok(rows)
-        if path == "/api/v5/trade/orders-history" and method == "GET":
+        if path in ("/api/v5/trade/orders-history", "/api/v5/trade/orders-history-archive") and method == "GET":
+            archive = path.endswith("-archive")
+            oldest_update_ms = int(millis()) - (90 if archive else 7) * 86400000
             rows = [
                 order for order in self.orders.values()
                 if order['state'] in ('filled', 'canceled')
+                and int(order['uTime']) >= oldest_update_ms
+                and (not archive or Decimal(order['accFillSz']) > 0)
                 and all(not request.query.get(key) or request.query[key] == order.get(key)
                         for key in ('instId', 'ordType'))
                 and (not request.query.get('instType')

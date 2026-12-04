@@ -141,6 +141,71 @@ async def test_fill_uses_execution_time_with_legacy_fallback(connector, transpor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('invalid_field, invalid_value', [
+    ('clOrdId', 'external'), ('fillFee', 'invalid'), ('fillFee', 'NaN'), ('fillPx', 'Infinity'), ('ordId', 'foreign')])
+async def test_order_frame_delivers_valid_fill_after_bad_row(connector, invalid_field, invalid_value):
+    tracker = connector._order_tracker
+    for identity in ('entry', 'other'):
+        tracker.start_tracking_order(SimpleNamespace(client_order_id=identity, exchange_order_id=identity,
+                                                     trading_pair='BTC-USDT', trade_type=TradeType.BUY))
+    tracker.apply_trade_update = AsyncMock()
+    tracker.process_order_update = Mock()
+    if isinstance(connector, OkxPerpetualDerivative):
+        connector._contract_sizes['BTC-USDT'] = Decimal('.1')
+    good = dict(clOrdId='entry', ordId='entry', tradeId='7', posSide='long', side='buy', state='partially_filled',
+                fillPx='100', fillSz='1', fillFee='-.01', fillFeeCcy='USDT', fillTime='1001000', uTime='1001010')
+    bad = dict(good, clOrdId='other', ordId='other')
+    bad[invalid_field] = invalid_value
+    if invalid_field == 'clOrdId':
+        del bad['tradeId']
+
+    async def stream():
+        yield dict(arg=dict(channel='orders'), data=[bad, good])
+
+    connector._iter_user_event_queue = stream
+    connector._sleep = AsyncMock()
+    await connector._user_stream_event_listener()
+    tracker.apply_trade_update.assert_awaited_once()
+    assert tracker.apply_trade_update.await_args.args[0].trade_id == '7'
+    connector._sleep.assert_not_awaited()
+    assert connector._poll_notifier.full_poll is (invalid_field != 'clOrdId')
+
+
+@pytest.mark.asyncio
+async def test_warm_account_poll_confirms_new_fill_while_clock_is_blocked(connector, monkeypatch):
+    clock_started, release_clock = asyncio.Event(), asyncio.Event()
+    reads = asyncio.Queue()
+
+    async def clock():
+        clock_started.set()
+        await release_clock.wait()
+
+    async def confirm():
+        reads.put_nowait(None)
+
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    monkeypatch.setattr(connector, '_update_time_synchronizer', clock)
+    method = '_update_positions' if isinstance(connector, OkxPerpetualDerivative) else '_update_all_balances'
+    monkeypatch.setattr(connector, method, confirm)
+    for name in ('_update_order_status', '_update_trade_history', '_update_balances'):
+        if hasattr(connector, name):
+            monkeypatch.setattr(connector, name, AsyncMock())
+    task = asyncio.create_task(connector._status_polling_loop())
+    try:
+        connector._poll_notifier.set()
+        await asyncio.wait_for(clock_started.wait(), 2)
+        await asyncio.wait_for(reads.get(), 2)
+        connector.request_fill_confirmation(42)
+        await asyncio.wait_for(reads.get(), 2)
+        connector._update_order_status.assert_awaited_once()
+        assert not release_clock.is_set()
+    finally:
+        release_clock.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('during_read', [False, True])
 async def test_full_snapshot_omission_orders_private_cash_by_venue_time(connector, monkeypatch, during_read):
     monkeypatch.setattr(okx_account_observations, 'time', Mock(time=lambda: 1.25, time_ns=lambda: 1_000_000_000))

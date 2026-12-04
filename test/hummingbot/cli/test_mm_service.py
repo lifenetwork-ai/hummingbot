@@ -1258,8 +1258,9 @@ async def test_acknowledged_spot_buy_does_not_charge_frozen_quote_twice(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('ack_ms', ['1000300', None, 'invalid'])
-async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeypatch, ack_ms):
+@pytest.mark.parametrize('ack_ms,fill_first', [('1000300', False), (None, False), ('invalid', False),
+                                               pytest.param('1000300', True, id='fill-before-ack')])
+async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeypatch, ack_ms, fill_first):
     from dataclasses import replace
     from test.hummingbot.strategy_v2.controllers.test_reduction_controller import maker
 
@@ -1313,13 +1314,23 @@ async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeyp
             return tasks[-1]
 
         monkeypatch.setattr(venue._order_tracker, 'process_order_update', capture)
+        if fill_first:
+            await venue._process_trade_event_message(dict(clOrdId='buy_0', ordId='venue-1', tradeId='3',
+                                                          posSide='long', fillSz='1', fillPx='99',
+                                                          fee='0', feeCcy='USDT', ts='1001500'))
+            assert acknowledged.last_venue_update_ms == 0  # A fill alone does not prove the ACK.
         await venue._place_order_and_process_update(acknowledged, position_action=PositionAction.OPEN)
         await asyncio.gather(*tasks)
         with session_order_scope(host.mm_session.id, host.mm_session.generation, level_id='buy_1'):
             venue._update_balance_from_details({**fields, 'ordFrozen': '59.4', 'uTime': '1000100'})
             assert not host.mm_runtime_order_ready(connector, orders[1])
             venue._update_balance_from_details({**fields, 'ordFrozen': '59.4'})
-            assert host.mm_runtime_order_ready(connector, orders[1]) == (ack_ms == '1000300')
+            assert host.mm_runtime_order_ready(connector, orders[1]) == (ack_ms == '1000300' and not fill_first)
+            if fill_first:
+                restored = InFlightOrder.from_json(acknowledged.to_json())
+                assert acknowledged.last_venue_update_ms == restored.last_venue_update_ms == 1001500
+                fields['uTime'] = '1001500'
+                venue._update_balance_from_details({**fields, 'ordFrozen': '59.4'})
             await venue._process_order_event_message(dict(state='live', clOrdId='buy_0', ordId='venue-1', side='buy',
                                                           posSide='long', uTime='1000300'))
             await asyncio.gather(*tasks)

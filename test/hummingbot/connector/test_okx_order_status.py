@@ -7,7 +7,21 @@ import pytest
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
-from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, fill_pages, order_status_data
+from hummingbot.connector.okx_order_status import (
+    OKXOrderNotFoundError,
+    check_order_submission,
+    fill_pages,
+    order_status_data,
+)
+
+
+@pytest.mark.parametrize('code,rows', [
+    ('1', [{'sCode': '0'}]), (None, [{'sCode': '0'}]), ('0', [{'sCode': '0'}] * 2),
+    ('0', [{}]), ('0', []), ('0', [None]), ('0', [{'sCode': '0', 'ordId': ' '}])])
+def test_single_order_ack_requires_one_successful_result(code, rows):
+    data = [dict({'clOrdId': 'order', 'ordId': '123'}, **row) if row is not None else row for row in rows]
+    with pytest.raises(IOError):
+        check_order_submission({'code': code, 'data': data}, 'order')
 
 
 @pytest.mark.asyncio

@@ -116,16 +116,33 @@ def decode_order_evidence(connector, order, actual):
 
 
 async def read_spot_terminal_history(connector, order):
-    actual = after = None
+    actual = await _find_spot_history_order(connector, order)
+    if actual is None and time.time() - order.creation_timestamp >= 7 * 86400 - 60:
+        actual = await _find_spot_history_order(connector, order, archive=True)
+    if actual is None:
+        raise OKXOrderNotFoundError('No positive order evidence in the bounded OKX history read')
+    try:
+        created_ms, updated_ms = int(actual['cTime']), int(actual['uTime'])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise SubmissionBlocked('recovery_order_identity_mismatch') from None
+    if (actual.get('tdMode') != 'cash' or actual.get('state') not in ('filled', 'canceled')
+            or abs(created_ms - int(order.creation_timestamp * 1000)) > 60000 or updated_ms < created_ms):
+        raise SubmissionBlocked('recovery_order_identity_mismatch')
+    return actual
+
+
+async def _find_spot_history_order(connector, order, *, archive=False):
+    actual = None
+    options = {'archive': True} if archive else {}
     for _ in range(MAX_ORDER_PROOF_PAGES):
-        response = await connector._request_recovery_order_history(order, **({'after': after} if after else {}))
+        response = await connector._request_recovery_order_history(order, **options)
         rows = response.get('data') if isinstance(response, dict) else None
         if (not isinstance(rows, list) or str(response.get('code')) != '0' or len(rows) > PAGE_SIZE
                 or any(not isinstance(row, dict) for row in rows)):
             raise IOError('recovery_order_history_unavailable')
-        cursor = int(after) if after else None
+        cursor = int(options['after']) if 'after' in options else None
         for row in rows:
-            if after or len(rows) == PAGE_SIZE:
+            if cursor is not None or len(rows) == PAGE_SIZE:
                 order_id = str(row.get('ordId') or '')
                 if not 0 < len(order_id) <= 64 or not order_id.isascii() or not order_id.isdecimal():
                     raise IOError('recovery_order_history_cursor_invalid')
@@ -138,20 +155,9 @@ async def read_spot_terminal_history(connector, order):
                     raise SubmissionBlocked('recovery_order_identity_mismatch')
                 actual = row
         if len(rows) < PAGE_SIZE:
-            break
-        after = str(cursor)
-    else:
-        raise IOError('recovery_order_history_scope_incomplete')
-    if actual is None:
-        raise OKXOrderNotFoundError('No positive order evidence in the bounded OKX history read')
-    try:
-        created_ms, updated_ms = int(actual['cTime']), int(actual['uTime'])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        raise SubmissionBlocked('recovery_order_identity_mismatch') from None
-    if (actual.get('tdMode') != 'cash' or actual.get('state') not in ('filled', 'canceled')
-            or abs(created_ms - int(order.creation_timestamp * 1000)) > 60000 or updated_ms < created_ms):
-        raise SubmissionBlocked('recovery_order_identity_mismatch')
-    return actual
+            return actual
+        options['after'] = str(cursor)
+    raise IOError('recovery_order_history_scope_incomplete')
 
 
 async def read_order_proof(connector, order, *, spot_history=False, first_spot_history=None):

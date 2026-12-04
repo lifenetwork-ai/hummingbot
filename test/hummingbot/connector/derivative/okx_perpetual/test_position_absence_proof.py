@@ -541,6 +541,36 @@ async def test_only_a_new_hedge_read_can_reaffirm_unchanged_positions_after_a_ne
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('repeat_ms, repeat_size, expected_reads', [
+    ('1200', '8', 1), ('1100', '8', 1), ('1400', '8', 2), ('1200', '9', 2), (None, '8', 2)])
+async def test_net_replay_does_not_strand_hedge_revalidation(repeat_ms, repeat_size, expected_reads):
+    ctl, connector = configured()
+    hedge = dict(position(amount='3'), uTime='1300')
+    net = dict(position('net', '8'), uTime='1200')
+    await connector._process_account_position_event(net)
+    reads = 0
+
+    async def signed(**kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            await connector._process_account_position_event(dict(net, uTime=repeat_ms, pos=repeat_size))
+        return {'code': '0', 'data': [hedge]}
+
+    connector._api_get = signed
+    await connector._status_polling_loop_fetch_updates(confirmation_only=True)
+    assert reads == expected_reads
+    assert ctl._reduction_venue() == (Decimal('.3'), 0)
+    await connector._process_account_position_event(dict(net, uTime=repeat_ms or '1200', pos=repeat_size))
+    assert ctl._reduction_venue() == (Decimal('.3'), 0)
+    assert not connector._poll_notifier.refresh.is_set()
+    await connector._process_account_position_event(dict(net, uTime='1500'))
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        ctl._reduction_venue()
+    assert connector._poll_notifier.refresh.is_set()
+
+
+@pytest.mark.asyncio
 async def test_ambiguous_signed_hedge_snapshot_cannot_reuse_previous_absence():
     controller, connector = configured()
     hedge = position(amount='2')

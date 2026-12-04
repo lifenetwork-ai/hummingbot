@@ -605,10 +605,18 @@ class Throttler:
 def assistant(throttler=None):
     response = MagicMock()
     response.status = 200
-    response.json = AsyncMock(return_value={"code": "0", "data": [{"ordId": "exchange-1", "sCode": "0"}]})
+    response.json = AsyncMock(return_value={"code": "0", "data": [{"clOrdId": "order-1", "ordId": "exchange-1", "sCode": "0"}]})
     connection = MagicMock()
     connection.call = AsyncMock(return_value=response)
     return RESTAssistant(connection, throttler or Throttler()), connection
+
+
+async def accept_native_order(request):
+    client_id = json.loads(request.data)["clOrdId"]
+    response = MagicMock(status=200)
+    response.json = AsyncMock(return_value={"code": "0", "data": [
+        {"clOrdId": client_id, "ordId": "venue-" + client_id, "sCode": "0"}]})
+    return response
 
 
 async def send(rest, path=ORDER_PATH):

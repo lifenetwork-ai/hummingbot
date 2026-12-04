@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from decimal import Decimal
+from test.hummingbot.connector.utilities.okx_order_creation import OKXOrderCreationMock
 from typing import Any, Callable, List, Optional, Tuple
 from unittest.mock import patch
 
@@ -19,7 +20,7 @@ from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.core.event.events import BuyOrderCreatedEvent, OrderCancelledEvent, OrderType, TradeType
 
 
-class OkxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests):
+class OkxExchangeTests(OKXOrderCreationMock, AbstractExchangeConnectorTests.ExchangeConnectorTests):
     expected_not_found_count_after_http_error = 0
 
     @classmethod
@@ -267,22 +268,6 @@ class OkxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests):
         return response
 
     @property
-    def order_creation_request_successful_mock_response(self):
-        return {
-            "code": "0",
-            "msg": "",
-            "data": [
-                {
-                    "clOrdId": "oktswap6",
-                    "ordId": self.expected_exchange_order_id,
-                    "tag": "",
-                    "sCode": "0",
-                    "sMsg": ""
-                }
-            ]
-        }
-
-    @property
     def balance_request_mock_response_for_base_and_quote(self):
         return {
             "code": "0",
@@ -521,7 +506,9 @@ class OkxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests):
 
         async def request(*, method, path_url, params, is_auth_required, limit_id=None):
             assert is_auth_required and method.name == 'GET'
-            async with throttler.execute_task(limit_id or path_url):
+            context = throttler.execute_task(limit_id or path_url)
+            self.assertTrue(context.within_capacity(), f"No read capacity for {path_url}")
+            async with context:
                 reads.append(path_url)
                 return {'code': '0', 'data': []}
 
@@ -529,11 +516,18 @@ class OkxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests):
             for _ in range(place_limit.limit):
                 async with throttler.execute_task(CONSTANTS.OKX_PLACE_ORDER_PATH):
                     pass
+            self.assertFalse(throttler.execute_task(CONSTANTS.OKX_PLACE_ORDER_PATH).within_capacity())
             await asyncio.gather(*(self.exchange._request_order_update(order) for _ in range(40)),
                                  BotOwnership._open_orders(self.exchange))
 
-        with patch.object(self.exchange, '_api_request', side_effect=request):
-            self.async_run_with_timeout(exercise())
+        # Keep every request in the same venue quota window, including on a busy runner.
+        with (
+            patch('hummingbot.core.api_throttler.async_request_context_base.time') as clock,
+            patch('hummingbot.core.api_throttler.async_throttler.time', clock),
+            patch.object(self.exchange, '_api_request', side_effect=request),
+        ):
+            clock.time.return_value = order.creation_timestamp
+            self.async_run_with_timeout(exercise(), timeout=10)
 
         self.assertEqual(place_limit.limit, 20)
         self.assertEqual(reads.count('/api/v5/trade/order'), 40)
@@ -1343,11 +1337,7 @@ class OkxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests):
 
         url = self.order_creation_url
 
-        creation_response = self.order_creation_request_successful_mock_response
-
-        mock_api.post(url,
-                      body=json.dumps(creation_response),
-                      callback=lambda *args, **kwargs: request_sent_event.set())
+        self.configure_successful_order_creation(mock_api, url, request_sent_event)
 
         order_id = self.place_buy_order(order_type=OrderType.MARKET)
         self.async_run_with_timeout(request_sent_event.wait())

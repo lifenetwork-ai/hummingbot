@@ -112,6 +112,10 @@ class AbstractExchangeConnectorTests:
         def order_creation_request_successful_mock_response(self):
             raise NotImplementedError
 
+        def configure_successful_order_creation(self, mock_api, url, request_sent_event):
+            mock_api.post(url, body=json.dumps(self.order_creation_request_successful_mock_response),
+                          callback=lambda *args, **kwargs: request_sent_event.set())
+
         @property
         @abstractmethod
         def balance_request_mock_response_for_base_and_quote(self):
@@ -666,11 +670,7 @@ class AbstractExchangeConnectorTests:
 
             url = self.order_creation_url
 
-            creation_response = self.order_creation_request_successful_mock_response
-
-            mock_api.post(url,
-                          body=json.dumps(creation_response),
-                          callback=lambda *args, **kwargs: request_sent_event.set())
+            self.configure_successful_order_creation(mock_api, url, request_sent_event)
 
             order_id = self.place_buy_order()
             await (request_sent_event.wait())
@@ -707,11 +707,7 @@ class AbstractExchangeConnectorTests:
             self.exchange._set_current_timestamp(1640780000)
 
             url = self.order_creation_url
-            creation_response = self.order_creation_request_successful_mock_response
-
-            mock_api.post(url,
-                          body=json.dumps(creation_response),
-                          callback=lambda *args, **kwargs: request_sent_event.set())
+            self.configure_successful_order_creation(mock_api, url, request_sent_event)
 
             order_id = self.place_sell_order()
             await (request_sent_event.wait())

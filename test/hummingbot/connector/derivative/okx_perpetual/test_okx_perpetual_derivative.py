@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from decimal import Decimal
+from test.hummingbot.connector.utilities.okx_order_creation import OKXOrderCreationMock
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Any, Callable, List, Optional, Tuple
 from unittest.mock import AsyncMock, patch
@@ -32,6 +33,7 @@ from hummingbot.core.event.events import (
 
 
 class OkxPerpetualDerivativeTests(
+    OKXOrderCreationMock,
     AbstractPerpetualDerivativeTests.PerpetualDerivativeTests,
     IsolatedAsyncioWrapperTestCase,
 ):
@@ -403,22 +405,6 @@ class OkxPerpetualDerivativeTests(
             "data": [
                 {
                     "ts": "1597026383085"
-                }
-            ]
-        }
-
-    @property
-    def order_creation_request_successful_mock_response(self):
-        return {
-            "code": "0",
-            "msg": "",
-            "data": [
-                {
-                    "clOrdId": "oktswap6",
-                    "ordId": self.expected_exchange_order_id,
-                    "tag": "",
-                    "sCode": "0",
-                    "sMsg": ""
                 }
             ]
         }
@@ -2483,11 +2469,7 @@ class OkxPerpetualDerivativeTests(
 
         url = self.order_creation_url
 
-        creation_response = self.order_creation_request_successful_mock_response
-
-        mock_api.post(url,
-                      body=json.dumps(creation_response),
-                      callback=lambda *args, **kwargs: request_sent_event.set())
+        self.configure_successful_order_creation(mock_api, url, request_sent_event)
         leverage = 4
         self.exchange._perpetual_trading.set_leverage(self.trading_pair, leverage)
         order_id = self.place_buy_order(position_action=PositionAction.CLOSE)
@@ -2530,11 +2512,7 @@ class OkxPerpetualDerivativeTests(
         self.exchange._set_current_timestamp(1640780000)
 
         url = self.order_creation_url
-        creation_response = self.order_creation_request_successful_mock_response
-
-        mock_api.post(url,
-                      body=json.dumps(creation_response),
-                      callback=lambda *args, **kwargs: request_sent_event.set())
+        self.configure_successful_order_creation(mock_api, url, request_sent_event)
         leverage = 5
         self.exchange._perpetual_trading.set_leverage(self.trading_pair, leverage)
         order_id = self.place_sell_order(position_action=PositionAction.CLOSE)
@@ -2577,11 +2555,7 @@ class OkxPerpetualDerivativeTests(
 
         url = self.order_creation_url
 
-        creation_response = self.order_creation_request_successful_mock_response
-
-        mock_api.post(url,
-                      body=json.dumps(creation_response),
-                      callback=lambda *args, **kwargs: request_sent_event.set())
+        self.configure_successful_order_creation(mock_api, url, request_sent_event)
 
         leverage = 2
         self.exchange._perpetual_trading.set_leverage(self.trading_pair, leverage)
@@ -2664,11 +2638,7 @@ class OkxPerpetualDerivativeTests(
         self.exchange._set_current_timestamp(1640780000)
 
         url = self.order_creation_url
-        creation_response = self.order_creation_request_successful_mock_response
-
-        mock_api.post(url,
-                      body=json.dumps(creation_response),
-                      callback=lambda *args, **kwargs: request_sent_event.set())
+        self.configure_successful_order_creation(mock_api, url, request_sent_event)
         leverage = 3
         self.exchange._perpetual_trading.set_leverage(self.trading_pair, leverage)
         order_id = self.place_sell_order()

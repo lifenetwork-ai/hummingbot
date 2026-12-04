@@ -140,14 +140,15 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
 
         async def transport(request):
             assert request.url.endswith('/api/v5/trade/order')
-            requests.append(json.loads(request.data))
+            payload = json.loads(request.data)
+            requests.append(payload)
             timings['send'] = clock()
             entered.set()
             await ack.wait()
             timings['response'] = clock()
             response = MagicMock(status=200)
             response.json = AsyncMock(return_value={
-                'code': '0', 'data': [dict(ordId='replacement-venue', sCode='0')]})
+                'code': '0', 'data': [dict(clOrdId=payload['clOrdId'], ordId='replacement-venue', sCode='0')]})
             return response
 
         from test.integration.postgres.test_ownership import Throttler

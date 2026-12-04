@@ -7,10 +7,10 @@ from cachetools import TTLCache
 
 from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.trading_rule import s_decimal_max
+from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
 _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
-REVIEWED_ORDER_REJECTION_CODES = _EXPIRED_ORDER_CODES | _PRICE_LIMIT_ORDER_CODES
 PRICE_LIMIT_RETRY_SECONDS = 5
 FILL_PAGE_SIZE = 100
 
@@ -48,6 +48,68 @@ def order_update_evidence(order, row):
         if stamp:
             evidence['venue_update_ms'] = stamp
     return evidence or None
+
+
+def _valid_native_id(value):
+    return isinstance(value, str) and bool(value) and value.strip() == value
+
+
+def _matches_tracked_order(row, order):
+    native_id, echo = row.get('ordId'), row.get('clOrdId')
+    if not _valid_native_id(native_id):
+        return False
+    if order.exchange_order_id:
+        return native_id == order.exchange_order_id and echo in (None, '', order.client_order_id)
+    return echo == order.client_order_id
+
+
+async def apply_order_event(connector, row, states, parse_fill, observe_cancel=None):
+    """Handle one private orders row. A bad row must not drop its siblings."""
+    if not isinstance(row, dict):
+        connector._poll_notifier.set()
+        return
+    identity = row.get("clOrdId")
+    if not isinstance(identity, str) or not identity:
+        return
+    tracker = connector._order_tracker
+    fillable = tracker.fetch_fillable_order(identity)
+    updatable = tracker.fetch_updatable_order(identity)
+    if fillable is None and updatable is None:
+        return
+    trade = update = None
+    try:
+        if not _matches_tracked_order(row, updatable or fillable):
+            raise ValueError("Conflicting or missing native order ID")
+        state = states[row["state"]]
+        if fillable is not None and state in (OrderState.PARTIALLY_FILLED, OrderState.FILLED):
+            if row.get("tradeId"):
+                # The orders channel reports the fee for this execution separately from cumulative fees.
+                fill = dict(row, fee=row["fillFee"], feeCcy=row["fillFeeCcy"], ts=row.get("uTime"))
+                trade = parse_fill(fillable, fill)
+                if (not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0
+                        or not trade.fill_price.is_finite() or trade.fill_price <= 0 or trade.fill_timestamp <= 0
+                        or not fill['feeCcy'] or not trade.fee.flat_fees[0].amount.is_finite()):
+                    raise ValueError("Invalid execution amounts or fee")
+            else:
+                connector._poll_notifier.set()  # Fetch the missing execution from signed history.
+        if updatable is not None:
+            stamp = venue_update_ms(row)
+            if stamp is None:
+                connector._poll_notifier.set()
+            else:
+                update = OrderUpdate(trading_pair=updatable.trading_pair, update_timestamp=stamp / 1000,
+                                     new_state=state, client_order_id=identity, exchange_order_id=row['ordId'],
+                                     misc_updates=order_update_evidence(updatable, row))
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        connector.logger().warning("Invalid OKX order update for %s. Requesting signed reconciliation.", identity)
+        connector._poll_notifier.set()
+        return
+    if trade is not None:
+        await tracker.apply_trade_update(trade)
+    if update is not None:
+        if observe_cancel is not None:
+            observe_cancel(updatable, row)
+        tracker.process_order_update(update)
 
 
 def fill_timestamp(row, fallback):
@@ -111,21 +173,25 @@ class OKXPriceLimitOrderRejection(OKXOrderRejection):
 
 
 def check_order_submission(response, client_order_id):
-    """Classify only reviewed rejection codes with unambiguous order identity."""
-    if isinstance(response, dict) and str(response.get("code")) in ("0", "1"):
-        rows = response.get("data")
-        if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
-            row = rows[0]
-            if row.get("clOrdId") == client_order_id and row.get("ordId") == "":
-                code = str(row.get("sCode"))
-                if code in _EXPIRED_ORDER_CODES:
-                    raise OKXExpiredOrderRejection(client_order_id, code)
-                if code in _PRICE_LIMIT_ORDER_CODES:
-                    raise OKXPriceLimitOrderRejection(client_order_id, code)
-    raise IOError("OKX order submission failed or returned an ambiguous response.")
+    """Return a correlated ACK or raise, preserving explicit pre-admission rejections."""
+    rows = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise IOError("Malformed OKX order submission response.")
+    row = rows[0]
+    if row.get("clOrdId") != client_order_id:
+        raise IOError("OKX order submission returned a different client order ID.")
+    envelope, code, native_id = str(response.get("code")), str(row.get("sCode")), row.get("ordId")
+    if envelope == "0" and code == "0" and _valid_native_id(native_id):
+        return native_id, (venue_update_ms(row, "ts") or 0) / 1000
+    if envelope in ("0", "1") and native_id == "":
+        if code in _EXPIRED_ORDER_CODES:
+            raise OKXExpiredOrderRejection(client_order_id, code)
+        if code in _PRICE_LIMIT_ORDER_CODES:
+            raise OKXPriceLimitOrderRejection(client_order_id, code)
+    raise IOError(f"Unconfirmed OKX order submission (code={envelope}, sCode={code}).")
 
 
-def order_status_data(response):
+def order_status_data(response, tracked_order=None):
     if not isinstance(response, dict):
         raise IOError("Malformed OKX order-status response.")
     code, rows = str(response.get("code")), response.get("data")
@@ -137,6 +203,8 @@ def order_status_data(response):
         raise IOError("OKX order-status request failed: " + json.dumps({"code": code}, separators=(",", ":")))
     if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
         raise IOError("Malformed OKX order-status data.")
+    if tracked_order is not None and not _matches_tracked_order(rows[0], tracked_order):
+        raise IOError("OKX order status does not match the requested order.")
     return rows[0]
 
 

@@ -88,8 +88,20 @@ class OKXAccountPolling:
         super()._notify_status_poll(timestamp)
 
     async def _run_status_poll(self, notifier):
-        if notifier.full_poll:
-            await super()._run_status_poll(notifier)
+        full = notifier.full_poll
+        notifier.clear()
+        if full:
+            await self._status_polling_loop_fetch_updates()
+            self._last_poll_timestamp = self.current_timestamp
         else:
-            notifier.clear()
             await self._status_polling_loop_fetch_updates(confirmation_only=True)
+
+    async def _read_account_updates(self, confirm, *other_reads):
+        notifier = self._poll_notifier
+        if other_reads and self._active_poll_notifier is notifier:
+            if self._time_synchronizer.has_time_offset:
+                other_reads += (self._update_time_synchronizer,)
+            else:
+                # The first authenticated reads need a synchronized clock.
+                await self._update_time_synchronizer()
+        await notifier.read(confirm, *other_reads)

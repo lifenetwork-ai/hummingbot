@@ -27,7 +27,11 @@ async def test_okx_limit_size_is_checked_in_venue_units_before_submission(monkey
         venue._initialize_trading_pair_symbols_from_exchange_info(metadata)
         rule, = await venue._format_trading_rules(metadata)
         venue._trading_rules[pair] = rule
-        capture = AsyncMock(return_value=dict(code='0', data=[dict(sCode='0', ordId='123')]))
+
+        def acknowledge(data, **kwargs):
+            return dict(code='0', data=[dict(clOrdId=data['clOrdId'], sCode='0', ordId='123')])
+
+        capture = AsyncMock(side_effect=acknowledge)
         if perpetual:
             monkeypatch.setattr(venue, '_api_post', capture)
         else:
