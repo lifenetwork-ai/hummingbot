@@ -1341,6 +1341,24 @@ class OkxPerpetualDerivativeTests(
         self.assertEqual([None, 1010000, 1010000], starts)
         self.assertEqual(1030456, venue._last_trade_history_ms[self.trading_pair])
 
+    async def test_history_cursor_survives_failed_older_page_and_retries_the_whole_window(self):
+        venue = self.exchange
+        venue._last_trade_history_ms[self.trading_pair] = 1010123
+        rows = [dict(ts=str(1020000 + i), billId=str(i)) for i in range(101, 0, -1)]
+        first = dict(code='0', data=rows[:100])
+        venue._api_get = AsyncMock(side_effect=[first, dict(code='50011', data=[]),
+                                                first, dict(code='0', data=rows[100:])])
+        venue._process_trade_event_message = AsyncMock()
+        await venue._update_trade_history()
+        self.assertEqual(1010123, venue._last_trade_history_ms[self.trading_pair])
+        await venue._update_trade_history()
+        self.assertEqual({row['billId'] for row in rows}, {
+            call.args[0]['billId'] for call in venue._process_trade_event_message.await_args_list})
+        self.assertEqual(1020101, venue._last_trade_history_ms[self.trading_pair])
+        params = [call.kwargs['params'] for call in venue._api_get.await_args_list]
+        self.assertEqual([None, '2', None, '2'], [query.get('after') for query in params])
+        self.assertTrue(all(query['begin'] == 1010000 and query['instId'] == params[0]['instId'] for query in params))
+
     @aioresponses()
     def test_update_trade_history(self, mock_api):
         amount = Decimal("100")

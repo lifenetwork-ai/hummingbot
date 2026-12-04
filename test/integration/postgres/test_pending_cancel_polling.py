@@ -14,6 +14,69 @@ from hummingbot.model.trade_fill import TradeFill
 managed_native, owned = _managed_native, _owned
 
 
+@pytest.mark.parametrize('missing_status', [True, False], ids=['new-fills-during-absence', 'paged-live-fills'])
+def test_live_fill_receipts_survive_until_positive_terminal_status(managed_native, missing_status):
+    context, exchange, recorder, transport = managed_native
+    run = context.loop.run_until_complete
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    identity = 'auto-order'
+    native = dict(clOrdId=identity, ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                  px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+    bills = []
+
+    async def read_fills(order, *, after=None, limit=100):
+        rows = [bill for bill in reversed(bills) if after is None or int(bill['billId']) < int(after)]
+        return dict(code='0', data=rows[:int(limit)])
+
+    status = AsyncMock(return_value=dict(code='0', data=[native]))
+    with patch.object(exchange, '_request_order_update', status), patch.object(exchange, '_request_order_fills', read_fills):
+        run(context.owner.automatic_recovery.step(core, force=True))
+        order = exchange.in_flight_orders[identity]
+        assert order.current_state == OrderState.OPEN
+        count = 4 if missing_status else 101
+        if missing_status:
+            status.return_value = dict(code='51603', data=[])
+        for i in range(1, count + 1):
+            bills.append(dict(tradeId=str(i), billId=str(20000 + i), ordId=native['ordId'], clOrdId=identity,
+                              instId=native['instId'], side='buy', fillSz='.0001', fillPx='100',
+                              fee='-.001', feeCcy='USDT', ts=str(1700000001000 + i)))
+            if missing_status:
+                run(exchange._update_order_status())
+        # A duplicate page must neither add a fill nor turn an acknowledged order into a failure.
+        run(exchange._update_order_status())
+        assert exchange.in_flight_orders.get(identity) is order
+        quantity = Decimal('.0001') * count
+        assert order.executed_amount_base == quantity
+        with context.manager.get_new_session() as db:
+            receipts = db.query(TradeFill).filter_by(order_id=identity).all()
+            assert len(receipts) == count and sum(row.amount for row in receipts) == quantity
+            assert all(row.trade_fee['flat_fees'] == [{'token': 'USDT', 'amount': '0.001'}] for row in receipts)
+            assert db.get(Order, identity).last_status != 'OrderFailure'
+        last_fill_ms = int(bills[-1]['ts'])
+        native.update(state='partially_filled', accFillSz=str(quantity), uTime=str(last_fill_ms))
+        status.return_value = dict(code='0', data=[native])
+
+        async def observe_partial():
+            await exchange._update_orders()
+            while order.current_state != OrderState.PARTIALLY_FILLED:
+                await asyncio.sleep(.001)
+
+        run(asyncio.wait_for(observe_partial(), 3))
+        assert order.current_state == OrderState.PARTIALLY_FILLED
+        native.update(state='canceled', uTime=str(last_fill_ms + 1))
+
+        async def finish():
+            await exchange._update_orders()
+            while identity in exchange.in_flight_orders:
+                await asyncio.sleep(.001)
+
+        run(asyncio.wait_for(finish(), 5))
+        with context.manager.get_new_session() as db:
+            assert db.get(Order, identity).last_status == 'OrderCancelled'
+            assert db.query(TradeFill).filter_by(order_id=identity).count() == count
+        assert transport.call.await_count == 1
+
+
 def test_active_order_survives_intermittent_status_read_failures(managed_native):
     context, exchange, recorder, transport = managed_native
     core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
@@ -65,6 +128,12 @@ def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_ord
         if outcome in ('partial_cancel', 'filled'):
             fills.append(dict(tradeId='native-fill', billId='1', ordId='venue-auto', fillSz=quantity,
                               fillPx='100', fee='-.01', feeCcy='USDT', ts='1700000001000'))
+        if outcome == 'partial_cancel':
+            status.update(state='partially_filled')
+            context.loop.run_until_complete(exchange._update_order_status())
+            context.loop.run_until_complete(asyncio.sleep(0))
+            assert order.current_state == OrderState.PENDING_CANCEL and order.executed_amount_base == Decimal('.04')
+            status.update(state='canceled')
         if outcome == 'not_found':
             exchange._request_order_update.return_value = None
             exchange._request_order_update.side_effect = lambda *a, **k: {'code': '51603', 'data': []}

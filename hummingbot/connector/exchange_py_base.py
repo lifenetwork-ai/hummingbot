@@ -1246,12 +1246,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         return exchange_info
 
     def _get_poll_interval(self, timestamp: float) -> float:
-        # Stream traffic proves connection liveness, not delivery of this
-        # order's terminal event. Reuse the native bounded polling worker while
-        # managed cancel/terminal evidence is pending; ACK alone retires none.
-        if any(getattr(order, '_managed_recovery_order', False) is True and not order.is_done
-               and (order.is_pending_cancel_confirmation or getattr(order, '_terminal_proof_pending', False) is True)
-               for order in self.in_flight_orders.values()):
+        if self._order_tracker.needs_short_status_poll():
             return self.SHORT_POLL_INTERVAL
         last_user_stream_message_time = (
             0 if self._user_stream_tracker is None else self._user_stream_tracker.last_recv_time

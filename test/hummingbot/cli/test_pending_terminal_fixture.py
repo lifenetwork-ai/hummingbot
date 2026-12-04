@@ -24,6 +24,24 @@ def read(path, **query):
 
 
 @pytest.mark.asyncio
+async def test_offline_fills_use_the_venue_page_limit_and_bill_cursor_within_the_query_scope():
+    venue = exchange()
+    target = dict(clOrdId='selected', ordId='1', instType='SPOT', instId='BTC-USDT')
+    venue.fills = [dict(target, billId=str(i), ts=str(i)) for i in range(1, 102)]
+    venue.fills.extend([dict(target, clOrdId='other', ordId='2', billId='102', ts='102'),
+                        dict(target, instType='SWAP', instId='BTC-USDT-SWAP', billId='103', ts='103')])
+
+    async def bills(**params):
+        response = await venue.handle(read('/api/v5/trade/fills', instType='SPOT', instId='BTC-USDT', ordId='1', **params))
+        return [row['billId'] for row in json.loads(response.text)['data']]
+
+    first = await bills()
+    assert first == [str(i) for i in range(101, 1, -1)]
+    assert await bills(after=first[-1]) == ['1']
+    assert await bills(begin='2', end='4', limit='2') == ['4', '3']
+
+
+@pytest.mark.asyncio
 async def test_selected_terminal_delivery_is_lost_but_ack_and_rest_keep_exact_truth():
     venue = exchange()
     first, second = await admitted(venue, 'first'), await admitted(venue, 'second')

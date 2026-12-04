@@ -83,6 +83,12 @@ class ClientOrderTracker:
         """
         return self._in_flight_orders
 
+    def needs_short_status_poll(self) -> bool:
+        return any(getattr(order, '_managed_recovery_order', False) is True and order.is_open
+                   and (order.is_pending_cancel_confirmation or getattr(order, '_terminal_proof_pending', False) is True
+                        or order.client_order_id in self._order_not_found_records)
+                   for order in self._in_flight_orders.values())
+
     @property
     def cached_orders(self) -> Dict[str, InFlightOrder]:
         """
@@ -370,6 +376,11 @@ class ClientOrderTracker:
         tracked_order: Optional[InFlightOrder] = self.fetch_tracked_order(client_order_id=client_order_id)
 
         if tracked_order is not None:
+            if getattr(tracked_order, '_managed_recovery_order', False) is True and tracked_order.exchange_order_id:
+                # OKX can return 51603 for an acknowledged order while its fills
+                # remain visible. Keep its reservation until a positive status arrives.
+                self._order_not_found_records[client_order_id] = 1
+                return
             self._order_not_found_records[client_order_id] += 1
             if self._order_not_found_records[client_order_id] > self._lost_order_count_limit:
                 # Only mark the order as failed if it has not been marked as done already asynchronously

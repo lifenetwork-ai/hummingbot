@@ -10,7 +10,7 @@ import pytest_asyncio
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 
 pytestmark = pytest.mark.asyncio
 
@@ -28,9 +28,9 @@ async def connector(request):
     await exchange._web_assistants_factory.close()
 
 
-def track(exchange, *, managed=True, state=OrderState.PENDING_CANCEL, proof_pending=False):
+def track(exchange, *, managed=True, state=OrderState.PENDING_CANCEL, proof_pending=False, exchange_id='venue-cancel'):
     order = InFlightOrder('cancel', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
-                          Decimal('.1'), 120, price=Decimal('100'), exchange_order_id='venue-cancel')
+                          Decimal('.1'), 120, price=Decimal('100'), exchange_order_id=exchange_id)
     order.current_state = state
     order._managed_recovery_order = managed
     order._terminal_proof_pending = proof_pending
@@ -87,6 +87,55 @@ async def test_cancel_ack_keeps_native_order_pending_until_later_proof(connector
     assert order.current_state == OrderState.PENDING_CANCEL and not order.is_done
     assert connector._get_poll_interval(125) == 5
     assert order.executed_amount_base == 0 and not order.order_fills
+    for state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
+        await connector._order_tracker.process_order_update(
+            OrderUpdate(order.trading_pair, 125, state, order.client_order_id, order.exchange_order_id))
+        assert order.current_state == OrderState.PENDING_CANCEL
+        assert connector._get_poll_interval(125) == 5
+
+
+async def test_unknown_status_of_an_acknowledged_managed_order_is_retried_until_positive(connector):
+    order = track(connector, state=OrderState.OPEN)
+    connector._request_order_update = AsyncMock(return_value={'code': '51603', 'data': []})
+    for _ in range(connector._order_tracker.lost_order_count_limit + 2):
+        await connector._update_orders()
+    assert connector.in_flight_orders.get(order.client_order_id) is order
+    assert connector._get_poll_interval(125) == 5
+    connector._request_order_update.return_value = dict(code='0', data=[
+        dict(state='live', ordId=order.exchange_order_id, uTime='125000')])
+    await connector._update_orders()
+    assert connector._get_poll_interval(125) == 120
+
+
+@pytest.mark.parametrize('managed', [True, False])
+async def test_first_exchange_id_still_arrives_when_cancel_precedes_open(connector, managed):
+    order = track(connector, managed=managed, exchange_id=None)
+    await connector._order_tracker.process_order_update(
+        OrderUpdate(order.trading_pair, 125, OrderState.OPEN, order.client_order_id, 'venue-id'))
+    assert await order.get_exchange_order_id() == 'venue-id'
+    assert order.current_state == (OrderState.PENDING_CANCEL if managed else OrderState.OPEN)
+
+
+async def test_order_fill_poll_reads_older_bills_for_both_markets(connector):
+    order = track(connector, state=OrderState.OPEN)
+    fill_size = '.0001'
+    if isinstance(connector, OkxPerpetualDerivative):
+        connector._contract_sizes[order.trading_pair] = Decimal(fill_size)
+        fill_size = '1'
+    bills = [dict(tradeId=str(i), billId=str(20000 + i), ordId=order.exchange_order_id, posSide='long',
+                  fillSz=fill_size, fillPx='100', fee='-.00001', feeCcy='USDT', ts=str(125000 + i))
+             for i in range(201, 0, -1)]
+    cursors = []
+
+    async def page(order, *, after=None, limit=100):
+        cursors.append(after)
+        return dict(code='0', data=[row for row in bills if not after or int(row['billId']) < int(after)][:int(limit)])
+
+    connector._request_order_fills = page
+    updates = await connector._all_trade_updates_for_order(order)
+    assert sorted(int(update.trade_id) for update in updates) == list(range(1, 202))
+    assert sum(update.fill_base_amount for update in updates) == Decimal('.0201')
+    assert cursors == [None, '20102', '20002']
 
 
 @pytest.mark.asyncio

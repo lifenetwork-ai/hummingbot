@@ -11,6 +11,33 @@ _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
 _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
 REVIEWED_ORDER_REJECTION_CODES = _EXPIRED_ORDER_CODES | _PRICE_LIMIT_ORDER_CODES
 PRICE_LIMIT_RETRY_SECONDS = 5
+FILL_PAGE_SIZE = 100
+
+
+async def fill_pages(request_page, *, order_id=None):
+    """Walk OKX fills newest first using the last bill ID of each full page."""
+    after = None
+    while True:
+        response = await request_page() if after is None else await request_page(after=after)
+        if not isinstance(response, dict) or str(response.get('code')) != '0':
+            raise IOError('OKX fill history request failed.')
+        rows = response.get('data')
+        if not isinstance(rows, list) or len(rows) > FILL_PAGE_SIZE or any(not isinstance(row, dict) for row in rows):
+            raise IOError('Malformed OKX fill history page.')
+        if order_id is not None and any(str(row.get('ordId')) != order_id for row in rows):
+            raise IOError('OKX fill history returned a different order.')
+        if after is not None or len(rows) == FILL_PAGE_SIZE:
+            boundary = int(after) if after is not None else None
+            for row in rows:
+                bill = str(row.get('billId') or '')
+                if not bill.isascii() or not bill.isdecimal() or int(bill) <= 0:
+                    raise IOError('Invalid bill ID in OKX fill history.')
+                if boundary is not None and int(bill) >= boundary:
+                    raise IOError('OKX fill history cursor did not advance.')
+        yield rows
+        if len(rows) < FILL_PAGE_SIZE:
+            return
+        after = str(rows[-1]['billId'])
 
 
 def fill_timestamp(row, fallback):

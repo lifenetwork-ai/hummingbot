@@ -344,7 +344,12 @@ class InFlightOrder:
         if self.exchange_order_id is None and order_update.exchange_order_id is not None:
             self.update_exchange_order_id(order_update.exchange_order_id)
 
-        self.current_state = order_update.new_state
+        # A resting or partially filled order can still have a cancellation in
+        # flight. Only terminal venue evidence resolves the managed cancel.
+        awaiting_cancel = (self.is_pending_cancel_confirmation and getattr(self, '_managed_recovery_order', False) is True
+                           and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED))
+        if not awaiting_cancel:
+            self.current_state = order_update.new_state
         self.check_processed_by_exchange_condition()
 
         updated: bool = prev_data != (self.exchange_order_id, self.current_state)

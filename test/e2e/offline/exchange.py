@@ -519,8 +519,15 @@ class Exchange:
                 if not request.query.get('ordId') or self.orders[identity]['ordId'] == request.query['ordId']:
                     self.withheld_fill_reads[identity] = self.withheld_fill_reads.get(identity, 0) + 1
                     observed['injected_fill_hold'] = True
-            return self.ok([fill for fill in self.fills if fill['clOrdId'] not in self.withhold_fills_for
-                            and (not request.query.get("ordId") or fill["ordId"] == request.query["ordId"])])
+            query = request.query
+            filters = {key: query[key] for key in ('ordId', 'instId', 'instType') if query.get(key)}
+            begin = int(query.get('begin', '0'))
+            end = int(query.get('end', millis()))
+            after = int(query['after']) if query.get('after') else None
+            rows = [fill for fill in reversed(self.fills) if fill['clOrdId'] not in self.withhold_fills_for
+                    and all(fill[key] == value for key, value in filters.items())
+                    and begin <= int(fill['ts']) <= end and (after is None or int(fill['billId']) < after)]
+            return self.ok(rows[:min(100, int(query.get('limit', '100')))])
         if path == "/api/v5/trade/order" and method == "GET":
             order = self.orders.get(request.query.get("clOrdId"))
             await self._delay_terminal_read(order, observed)

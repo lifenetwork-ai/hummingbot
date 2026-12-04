@@ -36,6 +36,75 @@ async def read_positions(connector, *rows):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('remove_pair', [True, False], ids=['pair-removed', 'individual-read-cancelled'])
+async def test_position_refresh_preserves_the_other_pairs_exposure(monkeypatch, remove_pair):
+    controller, connector = configured()
+    connector.trading_pairs.insert(0, 'ETH-USDT')
+    connector._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT', 'ETH-USDT-SWAP': 'ETH-USDT'}))
+    current = dict(position(amount='70'), uTime='1200')
+    await connector._process_account_position_event(current)
+    requested = set()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def read(*, params, **kwargs):
+        requested.add(params['instId'])
+        if len(requested) == 2:
+            started.set()
+        await release.wait()
+        if not remove_pair and params['instId'] == 'ETH-USDT-SWAP':
+            raise asyncio.CancelledError
+        return dict(code='0', data=[current] if params['instId'] == 'BTC-USDT-SWAP' else [])
+
+    connector._api_get = read
+    monkeypatch.setattr(connector.order_book_tracker, '_unsubscribe_pair', AsyncMock(return_value=True))
+    task = asyncio.create_task(connector._update_positions())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        if remove_pair:
+            assert await connector.remove_trading_pair('ETH-USDT', require_unsubscribe=True)
+    finally:
+        release.set()
+        await task
+    assert controller._reduction_venue() == (Decimal('7'), 0)
+    assert ('BTC-USDT', PositionSide.LONG) not in connector.position_absence_times
+
+
+@pytest.mark.asyncio
+async def test_missing_position_confirmation_retries_on_the_short_poll_until_the_fill_is_visible(monkeypatch):
+    controller, connector = configured()
+    now = 1081
+    monkeypatch.setattr(time, 'time', lambda: now)
+    controller.market_data_provider.time.side_effect = lambda: now
+    connector._user_stream_tracker = SimpleNamespace(last_recv_time=now)
+    connector.tick(now)
+    connector._poll_notifier.clear()
+    executor = SimpleNamespace(config=SimpleNamespace(side=TradeType.BUY))
+    received = time.monotonic_ns()
+
+    def confirmed():
+        return controller._entry_account_covers_fill(executor, 1081, received, 21)
+
+    assert not confirmed()
+    assert connector._poll_notifier.is_set()
+    connector._poll_notifier.clear()
+    for name in ('_update_balances', '_update_order_status', '_update_trade_history'):
+        monkeypatch.setattr(connector, name, AsyncMock())
+    read = connector._api_get = AsyncMock(side_effect=[
+        dict(code='0', data=[dict(position(), uTime='1080999', tradeId='20')]),
+        dict(code='0', data=[dict(position(amount='3'), uTime='1081000', tradeId='21')])])
+    await connector._status_polling_loop_fetch_updates()
+    for now in range(1082, 1086):
+        assert not confirmed()
+        assert not connector._poll_notifier.is_set()
+        connector.tick(now)
+    assert connector._poll_notifier.is_set()
+    assert read.await_count == 1
+    await connector._status_polling_loop_fetch_updates()
+    assert confirmed() and read.await_count == 2
+    assert connector._get_poll_interval(now) == connector.LONG_POLL_INTERVAL
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('isolated_first', [False, True])
 async def test_cross_and_isolated_positions_share_neither_quantity_nor_fill_evidence(isolated_first):
     controller, connector = configured()

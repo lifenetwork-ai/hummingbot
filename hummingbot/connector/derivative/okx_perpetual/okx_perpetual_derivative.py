@@ -2,6 +2,7 @@ import asyncio
 import math
 import time
 from decimal import Decimal
+from functools import partial
 from time import monotonic_ns
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -28,9 +29,11 @@ from hummingbot.connector.okx_account_observations import (
     venue_update_ms,
 )
 from hummingbot.connector.okx_order_status import (
+    FILL_PAGE_SIZE,
     REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
     check_order_submission,
+    fill_pages,
     fill_timestamp,
     max_limit_order_size,
     order_status_data,
@@ -101,6 +104,7 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         self._position_trade_ids = {}
         self.position_fill_confirmations = {}
         self._position_confirmation_requested_ns = 0
+        self._position_confirmation_pending = False
         self._post_only_close_cancel_ms = {}
         self._position_read_lock = asyncio.Lock()
         self._position_refresh_notifier = asyncio.Event()
@@ -505,12 +509,9 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
 
         if order.exchange_order_id is not None:
             try:
-                all_fills_response = await self._request_order_fills(order=order)
-                fills_data = all_fills_response["data"]
-
-                for fill_data in fills_data:
-                    trade_update = self._parse_trade_update(trade_msg=fill_data, tracked_order=order)
-                    trade_updates.append(trade_update)
+                pages = fill_pages(partial(self._request_order_fills, order=order), order_id=order.exchange_order_id)
+                async for page in pages:
+                    trade_updates.extend(self._parse_trade_update(row, order) for row in page)
             except IOError as ex:
                 if not self._is_request_exception_related_to_time_synchronizer(request_exception=ex):
                     raise
@@ -635,9 +636,15 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         return not pending
 
     def request_fill_confirmation(self, fill_received_ns):
+        self._position_confirmation_pending = True
         if fill_received_ns > self._position_confirmation_requested_ns:
             self._position_confirmation_requested_ns = fill_received_ns
             self.request_position_refresh()
+
+    def _get_poll_interval(self, timestamp: float) -> float:
+        if self._position_confirmation_pending:
+            return self.SHORT_POLL_INTERVAL
+        return super()._get_poll_interval(timestamp)
 
     async def _status_polling_loop_fetch_updates(self):
         # A slow history/status read must not hold position freshness hostage.
@@ -678,90 +685,70 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
                 notifier.set()
 
     async def _update_trade_history(self):
-        """
-        Calls REST API to get trade history (order fills)
-        """
+        results = await safe_gather(*(self._update_pair_trade_history(pair) for pair in tuple(self._trading_pairs)),
+                                    return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
-        pairs = tuple(self._trading_pairs)
-        trade_history_tasks = []
-        for trading_pair in pairs:
-            exchange_symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
-            body_params = {
-                "instId": exchange_symbol,
-                "limit": 100,
-            }
-            if trading_pair in self._last_trade_history_ms:
-                # Preserve the overlap for late fills within the same second.
-                body_params["begin"] = self._last_trade_history_ms[trading_pair] // 1000 * 1000
+    async def _update_pair_trade_history(self, trading_pair):
+        symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
+        params = {"instId": symbol, "limit": FILL_PAGE_SIZE}
+        if trading_pair in self._last_trade_history_ms:
+            # Keep the same overlap on every page of this read.
+            params["begin"] = self._last_trade_history_ms[trading_pair] // 1000 * 1000
 
-            trade_history_tasks.append(
-                asyncio.create_task(self._api_get(
-                    path_url=CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.ENDPOINT],
-                    params=body_params,
-                    is_auth_required=True,
-                    trading_pair=trading_pair,
-                ))
-            )
+        def request_page(**cursor):
+            return self._api_get(path_url=CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.ENDPOINT],
+                                 params={**params, **cursor}, is_auth_required=True, trading_pair=trading_pair)
 
-        raw_responses = await safe_gather(*trade_history_tasks, return_exceptions=True)
-
-        for trading_pair, resp in zip(pairs, raw_responses):
-            if isinstance(resp, asyncio.CancelledError):
-                raise resp
-            if isinstance(resp, Exception):
+        pages = fill_pages(request_page)
+        latest = 0
+        while True:
+            try:
+                page = await anext(pages, None)
+            except Exception as error:
                 self.logger().network(
-                    f"Error fetching fill history for {trading_pair}: {resp}.",
+                    f"Error fetching fill history for {trading_pair}: {error}.",
                     app_warning_msg=f"Failed to fetch fill history for {trading_pair}."
                 )
-                continue
-            if resp.get("code") != CONSTANTS.RET_CODE_OK:
-                self.logger().warning(f"OKX rejected the fill history request for {trading_pair}.")
-                continue
-            entries = resp["data"]
-            if entries:
-                latest = 0
-                for trade in entries:
-                    latest = max(latest, int(trade["ts"]))
-                    await self._process_trade_event_message(trade)
-                self._last_trade_history_ms[trading_pair] = max(latest, self._last_trade_history_ms.get(trading_pair, 0))
+                return
+            if page is None:
+                break
+            for trade in page:
+                latest = max(latest, int(trade["ts"]))
+                await self._process_trade_event_message(trade)
+        if latest:
+            self._last_trade_history_ms[trading_pair] = max(latest, self._last_trade_history_ms.get(trading_pair, 0))
 
     async def _update_positions(self):
         # Startup/recovery callers share the same native reader as polling.
         # An older REST response must not arrive after a newer one and renew
         # its obsolete absence evidence.
         async with self._position_read_lock:
+            self._position_confirmation_pending = False
             await self._read_positions()
 
     async def _read_positions(self):
         """
         Retrieves all positions using the REST API.
         """
-        position_tasks = []
-        versions = {pair: self._position_event_versions.get(pair, 0) for pair in self._trading_pairs}
+        pairs = tuple(self._trading_pairs)
+        versions = {pair: self._position_event_versions.get(pair, 0) for pair in pairs}
         key_versions = self._position_key_versions.copy()
         started_ns = monotonic_ns()
-        symbols = {}
+        symbols = {pair: await self.exchange_symbol_associated_to_pair(pair) for pair in pairs}
+        responses = await safe_gather(*(self._api_get(
+            path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT], params={"instId": symbol},
+            is_auth_required=True, trading_pair=pair) for pair, symbol in symbols.items()), return_exceptions=True)
 
-        for trading_pair in self._trading_pairs:
-            ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
-            symbols[trading_pair] = ex_trading_pair
-            body_params = {"instId": ex_trading_pair}
-            position_tasks.append(
-                asyncio.create_task(self._api_get(
-                    path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT],
-                    params=body_params,
-                    is_auth_required=True,
-                    trading_pair=trading_pair,
-                ))
-            )
-
-        raw_responses: List[Dict[str, Any]] = await safe_gather(*position_tasks, return_exceptions=True)
-
-        for resp, trading_pair in zip(raw_responses, self._trading_pairs):
+        active_pairs = set(self._trading_pairs)
+        for (trading_pair, symbol), resp in zip(symbols.items(), responses):
+            if trading_pair not in active_pairs:
+                continue
             if not isinstance(resp, dict) or resp.get("code") not in (None, CONSTANTS.RET_CODE_OK):
                 self.logger().error(f"Error fetching positions for {trading_pair}")
                 continue
-            symbol = symbols[trading_pair]
             result = resp["data"]
             rows = result if isinstance(result, list) else [result] if result else []
             if any(row['instId'] != symbol for row in rows):

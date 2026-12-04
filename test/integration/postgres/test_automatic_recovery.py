@@ -698,7 +698,8 @@ def test_newer_authority_wins_over_a_successful_delayed_proof(managed_native, in
                 context.owner.require_recovery('drawdown_controller_limit')
             else:
                 with context.engine.begin() as connection:
-                    connection.execute(text('SELECT pg_terminate_backend(:pid)'), {'pid': context.owner.backend_pid})
+                    assert connection.scalar(text('SELECT pg_terminate_backend(:pid, 3000)'),
+                                             {'pid': context.owner.backend_pid})
                 successor = BotOwnership(context.engine, 'hummingbot')
                 assert successor.try_acquire()
             finish.set()

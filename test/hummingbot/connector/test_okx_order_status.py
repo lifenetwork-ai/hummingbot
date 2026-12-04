@@ -7,7 +7,24 @@ import pytest
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
-from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, order_status_data
+from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, fill_pages, order_status_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('last', [[], [{'billId': '100'}], [{'billId': '101'}], [{}], [{'billId': '97', 'ordId': 'other'}]],
+                         ids=['exact-page', 'repeated-boundary', 'newer-bill', 'missing-id', 'different-order'])
+async def test_fill_pagination_accepts_only_older_bills_for_the_requested_order(last):
+    page = [dict(billId=str(i), ordId='venue') for i in range(199, 99, -1)]
+    following = [{'ordId': 'venue', **bill} for bill in last]
+    fetch = AsyncMock(side_effect=[dict(code='0', data=page), dict(code='0', data=following)])
+    pages = fill_pages(fetch, order_id='venue')
+    assert await anext(pages) == page
+    if following:
+        with pytest.raises(IOError):
+            await anext(pages)
+    else:
+        assert [rest async for rest in pages] == [[]]
+    fetch.assert_awaited_with(after='100')
 
 
 @pytest.mark.parametrize("connector", [OkxExchange, OkxPerpetualDerivative])

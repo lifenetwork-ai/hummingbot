@@ -1,5 +1,6 @@
 import asyncio
 from decimal import Decimal
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 from bidict import bidict
@@ -20,6 +21,7 @@ from hummingbot.connector.okx_order_status import (
     REVIEWED_ORDER_REJECTION_CODES,
     OKXOrderNotFoundError,
     check_order_submission,
+    fill_pages,
     fill_timestamp,
     max_limit_order_size,
     order_status_data,
@@ -387,11 +389,9 @@ class OkxExchange(ExchangePyBase):
         trade_updates = []
 
         if order.exchange_order_id is not None:
-            all_fills_response = await self._request_order_fills(order=order)
-            fills_data = all_fills_response["data"]
-
-            for fill_data in fills_data:
-                trade_updates.append(self._trade_update_from_fill(order, fill_data))
+            pages = fill_pages(partial(self._request_order_fills, order=order), order_id=order.exchange_order_id)
+            async for page in pages:
+                trade_updates.extend(self._trade_update_from_fill(order, row) for row in page)
 
         return trade_updates
 
