@@ -202,6 +202,37 @@ async def test_active_spot_fills_are_polled_while_pending_cancel_status_is_block
 
 
 @pytest.mark.asyncio
+async def test_okx_fill_reads_are_concurrent_and_bounded():
+    exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    ids = ('slow', 'ready', 'peer', 'queued')
+    started = asyncio.Queue()
+    release = {identity: asyncio.Event() for identity in ids}
+    for identity in ids:
+        exchange._order_tracker.start_tracking_order(InFlightOrder(
+            identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100, Decimal('100'),
+            exchange_order_id=identity, initial_state=OrderState.OPEN))
+
+    async def fills(*, order, **kwargs):
+        started.put_nowait(order.client_order_id)
+        await release[order.client_order_id].wait()
+        return {'code': '0', 'data': []}
+
+    exchange._request_order_fills = fills
+    exchange._request_order_status = AsyncMock(side_effect=asyncio.TimeoutError)
+    poll = asyncio.create_task(exchange._update_order_status())
+    try:
+        assert [await asyncio.wait_for(started.get(), 1) for _ in range(3)] == list(ids[:3])
+        assert started.empty()
+        release['ready'].set()
+        assert await asyncio.wait_for(started.get(), 1) == 'queued'
+        assert not release['slow'].is_set()
+    finally:
+        for event in release.values():
+            event.set()
+        await asyncio.wait_for(poll, 2)
+
+
+@pytest.mark.asyncio
 async def test_pending_cancel_status_does_not_wait_for_the_perpetual_fills_budget(monkeypatch):
     exchange = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
     exchange._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT'}))

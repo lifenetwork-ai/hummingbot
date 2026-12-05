@@ -158,6 +158,37 @@ async def acknowledge(exchange, order):
         new_state=OrderState.OPEN, client_order_id=order.client_order_id, exchange_order_id='100'))
 
 
+def test_restarted_cleanup_keeps_acknowledged_order_until_positive_readback(owned):
+    exchange, order, store, runtime = cleanup_context(owned)
+    owned.loop.run_until_complete(acknowledge(exchange, order))
+    owner = owned.owner
+    snapshot = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    restored = runtime.restore_orders(exchange, snapshot['tracking_states'][0]['saved_state'],
+                                      {order.client_order_id: snapshot['orders'][0]})[order.client_order_id]
+    assert restored.exchange_order_id == '100' and not owner.sent_intents
+
+    exchange._request_order_update = AsyncMock(return_value={'code': '51603', 'data': []})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    for _ in range(exchange._order_tracker.lost_order_count_limit + 2):
+        owned.loop.run_until_complete(exchange._update_order_status())
+    pending = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    assert [row['id'] for row in pending['orders']] == [order.client_order_id]
+    assert exchange.in_flight_orders[order.client_order_id] is restored
+
+    created_ms = int(order.creation_timestamp * 1000)
+    exchange._request_order_update.return_value = {'code': '0', 'data': [
+        dict(clOrdId=order.client_order_id, ordId='100', instId='BTC-USDT-SWAP', side='sell', posSide='long',
+             state='filled', uTime=str(created_ms), cTime=str(created_ms), sz='10', accFillSz='10')]}
+    exchange._request_order_fills.return_value = {'code': '0', 'data': [filled(order, fillSz='10')]}
+    runtime.orders = {order.client_order_id: (exchange, restored)}
+    owned.loop.run_until_complete(runtime.cancel_orders())
+    settled = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    assert not settled['orders'] and not settled['positions']
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).one().amount == Decimal('.1')
+
+
 @pytest.mark.parametrize('acknowledged', [False, True])
 @pytest.mark.parametrize('state,filled_size,terminal', [
     ('filled', '10', 'SellOrderCompleted'),

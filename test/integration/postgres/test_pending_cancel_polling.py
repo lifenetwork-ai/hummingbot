@@ -36,6 +36,42 @@ def spot_bill(index, size='.0001'):
                 ts=str(1700000010000 + index))
 
 
+def test_overfill_keeps_observed_quantity_and_can_accept_corrected_receipt(acknowledged_spot, monkeypatch):
+    context, exchange, _, order, _ = acknowledged_spot
+    fetch = AsyncMock()
+    monkeypatch.setattr(exchange, '_request_order_fills', fetch)
+    for row, expected in [(spot_bill(701, '.07'), Decimal('.07')),
+                          (spot_bill(702, '.05'), Decimal('.07')),
+                          (spot_bill(702, '.03'), Decimal('.10'))]:
+        fetch.return_value = {'code': '0', 'data': [row]}
+        context.loop.run_until_complete(exchange._update_orders_fills([order]))
+        with context.manager.get_new_session() as db:
+            assert sum(fill.amount for fill in db.query(TradeFill).filter_by(order_id=order.client_order_id)) == expected
+        assert order.executed_amount_base == expected
+        assert context.manager.persistence_healthy
+
+
+def test_native_fill_batch_respects_ledger_quantity_even_if_tracker_missed_existing_fill(acknowledged_spot):
+    context, exchange, core, order, _ = acknowledged_spot
+    recorder = core.markets_recorder
+    tracker = exchange._order_tracker
+    first = exchange._trade_update_from_fill(order, spot_bill(701, '.07'))
+    fills = [exchange._trade_update_from_fill(order, spot_bill(identity, '.02')) for identity in (702, 703)]
+    before = order.to_json()
+    context.loop.run_until_complete(tracker.apply_trade_update(first))
+    tracker.restore_tracking_states({order.client_order_id: before})
+
+    async def apply():
+        async with recorder.native_order_write(exchange):
+            await tracker.persist_proved_trades(recorder, order, fills)
+
+    with pytest.raises(ValueError, match='exceeds the durable order quantity'):
+        context.loop.run_until_complete(apply())
+    with context.manager.get_new_session() as db:
+        row = db.query(TradeFill).filter_by(order_id=order.client_order_id).one()
+        assert (row.exchange_trade_id, row.amount) == ('701', Decimal('.07'))
+
+
 @pytest.mark.parametrize('invalid', [dict(fillSz='0'), dict(fillSz='-.02'), dict(fillSz='NaN'),
                                      dict(fillPx='0'), dict(side='sell'), dict(instId='ETH-USDT')])
 def test_invalid_rest_fill_does_not_consume_the_trade_id(acknowledged_spot, monkeypatch, invalid):

@@ -300,6 +300,9 @@ class ClientOrderTracker:
             return False
         if staged.executed_amount_base <= order.executed_amount_base:
             return False
+        if staged.executed_amount_base > order.amount:
+            self.logger().warning("Ignoring fill that exceeds the recorded size of order %s.", order.client_order_id)
+            return False
         evt = self._filled_event(order, update.fill_base_amount, update.fill_price, update.fee,
                                  update.trade_id, update.exchange_order_id, update.fill_timestamp)
         tracking = dict(self._connector.tracking_states)
@@ -384,6 +387,12 @@ class ClientOrderTracker:
         """
         from hummingbot.core.order_submission_guard import unresolved_submission
         if unresolved_submission(client_order_id):
+            return
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+        recorder = MarketsRecorder.service_recorder_for(self._connector)
+        if recorder is not None and recorder.cleanup_operation_id is not None:
+            # A replacement cleanup owner has no in-memory send intent for a
+            # restored order. Negative reads must still leave it in Retry scope.
             return
         # Only concerned with active orders.
         tracked_order: Optional[InFlightOrder] = self.fetch_tracked_order(client_order_id=client_order_id)

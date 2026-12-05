@@ -67,6 +67,7 @@ class OKXAccountPoll(asyncio.Event):
 
 
 class OKXAccountPolling:
+    _order_fill_workers = 3
     poll_notifier_class = OKXAccountPoll
 
     def __init__(self, *args, **kwargs):

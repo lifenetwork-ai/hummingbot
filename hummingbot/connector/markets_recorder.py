@@ -1669,20 +1669,20 @@ class MarketsRecorder:
 
     async def persist_fill(self, market, evt, tracking_states):
         return await self._run_native_write(
-            self._stage_fill, MarketEvent.OrderFilled.value, market, evt, self._fill_quote_fee(evt), tracking_states,
+            self._stage_fill, MarketEvent.OrderFilled.value, market, evt, self._fill_quote_fee(evt), tracking_states, True,
         )
 
     async def persist_fill_batch(self, market, events, tracking_states):
         fees = [self._fill_quote_fee(event) for event in events]
 
         def stage(session):
-            return [self._stage_fill(session, MarketEvent.OrderFilled.value, market, event, fee, tracking_states,
+            return [self._stage_fill(session, MarketEvent.OrderFilled.value, market, event, fee, tracking_states, True,
                                      save_tracking=index == len(events) - 1)
                     for index, (event, fee) in enumerate(zip(events, fees))]
 
         return await self._run_native_write(stage)
 
-    def _stage_fill(self, session, event_tag, market, evt, fee_in_quote=_QUOTE_FEE_NOT_CALCULATED, tracking_states=None,
+    def _stage_fill(self, session, event_tag, market, evt, fee_in_quote=_QUOTE_FEE_NOT_CALCULATED, tracking_states=None, native=False,
                     *, save_tracking=True):
         base_asset, quote_asset = evt.trading_pair.split("-")
         timestamp: int = int(evt.timestamp * 1e3) if evt.timestamp is not None else self.db_timestamp
@@ -1690,7 +1690,17 @@ class MarketsRecorder:
         order_id: str = evt.order_id
 
         # Try to find the order record, and update it if necessary.
-        order_record: Optional[Order] = session.query(Order).filter(Order.id == order_id).one_or_none()
+        statement = select(Order).where(Order.id == order_id)
+        recorded_amount = None
+        if native:
+            original_intent = select(OrderStatus.id).where(
+                OrderStatus.order_id == Order.id, OrderStatus.status.in_(("PendingBuy", "PendingSell"))).exists()
+            executed = select(func.coalesce(func.sum(TradeFill.amount), 0)).where(
+                TradeFill.market == Order.market, TradeFill.order_id == Order.id).scalar_subquery()
+            order_record, recorded_amount = session.execute(statement.add_columns(
+                case((or_(Order.creation_pending.is_(False), original_intent), executed)))).one_or_none() or (None, None)
+        else:
+            order_record = session.scalar(statement)
         config_file_path, _ = self._event_configuration(session, market, order_record)
         existing_fill = session.get(TradeFill, (market.display_name, order_id, evt.exchange_trade_id))
         if existing_fill is not None:
@@ -1701,6 +1711,8 @@ class MarketsRecorder:
             if save_tracking:
                 self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
         else:
+            if recorded_amount is not None and recorded_amount + evt.amount > order_record.amount:
+                raise ValueError("Native fill exceeds the durable order quantity.")
             if fee_in_quote is _QUOTE_FEE_NOT_CALCULATED:
                 fee_in_quote = self._fill_quote_fee(evt)
             existing_fill = self._store_fill(session, market, evt, order_record, timestamp, event_type.name,
