@@ -375,15 +375,17 @@ class ExchangePyBase(ExchangeBase, ABC):
         safe_ensure_future(self._execute_cancel(trading_pair, client_order_id))
         return client_order_id
 
-    async def cancel_all(self, timeout_seconds: float) -> List[CancellationResult]:
+    async def cancel_all(self, timeout_seconds: float, *, ignore_fill_total=False) -> List[CancellationResult]:
         """
         Cancels all currently active orders. The cancellations are performed in parallel tasks.
 
         :param timeout_seconds: the maximum time (in seconds) the cancel logic should run
+        :param ignore_fill_total: select orders by open status even when local fills appear complete
 
         :return: a list of CancellationResult instances, one for each of the orders to be cancelled
         """
-        incomplete_orders = [o for o in self.in_flight_orders.values() if not o.is_done]
+        incomplete_orders = [order for order in self.in_flight_orders.values()
+                             if (order.is_open if ignore_fill_total else not order.is_done)]
         tasks = [self._execute_cancel(o.trading_pair, o.client_order_id) for o in incomplete_orders]
         order_id_set = set([o.client_order_id for o in incomplete_orders])
         successful_cancellations = []

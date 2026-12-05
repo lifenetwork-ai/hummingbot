@@ -5,10 +5,9 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass, replace
-from http.client import HTTPException
-from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from http.client import HTTPConnection, HTTPException
 
 from hummingbot.cli.process_supervision import ChildSupervisor, HealthWatchdog
 from hummingbot.client.config.runtime_config import RuntimeConfigurationError, RuntimeSettings, postgres_requested
@@ -64,16 +63,17 @@ def probe_health(port, path):
     started_at_ns = time.time_ns()
     status, reason = None, 'connection_error'
     try:
-        with urlopen(f'http://127.0.0.1:{port}{path}', timeout=.3) as response:
-            status = response.status
-            reason = 'healthy' if status == 200 else 'http_status'
-    except HTTPError as error:
-        status, reason = error.code, 'http_status'
-        error.close()
-    except (OSError, URLError) as error:
+        # Probe the child directly. A redirect or a proxy response cannot
+        # confirm readiness on the requested local listener.
+        with closing(HTTPConnection('127.0.0.1', port, timeout=.3)) as connection:
+            connection.request('GET', path, headers={'Connection': 'close'})
+            with connection.getresponse() as response:
+                status = response.status
+                reason = 'healthy' if status == 200 else 'http_status'
+    except TimeoutError:
+        status, reason = None, 'timeout'
+    except OSError:
         status, reason = None, 'connection_error'
-        if isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError):
-            reason = 'timeout'
     except HTTPException:
         # An invalid HTTP response is a failed probe. The watchdog owns the
         # grace period and restart decision for the child.

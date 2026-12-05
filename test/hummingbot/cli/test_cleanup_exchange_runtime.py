@@ -282,6 +282,36 @@ async def test_cancel_ack_without_terminal_readback_does_not_count_as_cleanup(mo
 
 
 @pytest.mark.asyncio
+async def test_cleanup_cancels_open_residual_below_the_fill_tolerance(monkeypatch):
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+    from hummingbot.core.data_type.common import OrderType, TradeType
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
+    instance, _ = runtime()
+    exchange = OkxExchange('', '', '', trading_pairs=['LIFE-USDT'], trading_required=False)
+    instance.core.connector_manager.connectors = {'okx': exchange}
+    order = InFlightOrder('known-order', 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1000000'), 100,
+                          Decimal('.01'), exchange_order_id='100', initial_state=OrderState.PARTIALLY_FILLED)
+    order.executed_amount_base = order.amount - Decimal('.0001')
+    assert order.is_done and order.is_open
+    exchange._order_tracker.start_tracking_order(order)
+    instance.orders = {order.client_order_id: (exchange, order)}
+    instance.owner._open_orders.side_effect = [[dict(clOrdId=order.client_order_id, instId='LIFE-USDT')], []]
+    exchange._place_cancel = AsyncMock(return_value=True)
+
+    async def refresh(connector, orders):
+        if exchange._place_cancel.await_count:
+            order.current_state = OrderState.CANCELED
+
+    instance.owner._refresh_orders.side_effect = refresh
+    times = iter([0, 0, 16])
+    monkeypatch.setattr('hummingbot.cli.credential_cleanup_runtime.time', SimpleNamespace(monotonic=lambda: next(times)))
+    await instance.cancel_orders()
+    exchange._place_cancel.assert_awaited_once_with(order.client_order_id, order)
+    assert order.current_state == OrderState.CANCELED
+
+
+@pytest.mark.asyncio
 async def test_cleanup_price_read_uses_registered_native_throttle_and_requested_instrument():
     from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
     from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_web_utils import get_rest_api_limit_id_for_endpoint
@@ -330,6 +360,47 @@ async def test_cleanup_poll_defers_terminal_rereads_until_pending_orders_finish(
     assert reads.count('slow') == 3
     assert set(instance.orders) == {'fast', 'slow', 'done'}
     instance.core.trade_fill_db.assert_persistence_healthy.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('missing', [False, True], ids=['timeout', 'not-found'])
+async def test_cleanup_order_reads_are_bounded_and_keep_progress_after_a_peer_failure(missing):
+    from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
+
+    instance, connector = runtime()
+    identities = ('slow', 'ready', 'peer', 'queued')
+    orders = {identity: SimpleNamespace(client_order_id=identity, is_open=True) for identity in identities}
+    instance.orders = {identity: (connector, order) for identity, order in orders.items()}
+    release = {identity: asyncio.Event() for identity in identities}
+    started = asyncio.Queue()
+
+    async def refresh(client, orders):
+        order, = orders
+        started.put_nowait(order.client_order_id)
+        await release[order.client_order_id].wait()
+        if order.client_order_id == 'slow':
+            if missing:
+                raise OKXOrderNotFoundError()
+            raise TimeoutError()
+        order.is_open = False
+
+    instance.owner._refresh_orders.side_effect = refresh
+    cleanup = asyncio.create_task(instance.cancel_orders())
+    try:
+        assert {await asyncio.wait_for(started.get(), 2) for _ in range(3)} == set(identities[:3])
+        assert started.empty()
+        release['ready'].set()
+        assert await asyncio.wait_for(started.get(), 2) == 'queued'
+        assert not orders['ready'].is_open
+        assert not release['slow'].is_set()
+    finally:
+        for event in release.values():
+            event.set()
+        with pytest.raises(CredentialAdapterError, match='cleanup_orders_pending'):
+            await asyncio.wait_for(cleanup, 2)
+    assert orders['slow'].is_open and all(not orders[identity].is_open for identity in identities[1:])
+    assert instance.owner._refresh_orders.await_count == len(identities)
+    instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
 
 
 @pytest.mark.asyncio

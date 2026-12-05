@@ -134,7 +134,7 @@ class CleanupExchangeRuntime:
                 identity = item.get("clOrdId") or ""
                 if market == connector.name and identity not in self.orders and identity.startswith(connector.client_order_id_prefix):
                     unknown = True
-            await connector.cancel_all(5)
+            await connector.cancel_all(5, ignore_fill_total=True)
         deadline = time.monotonic() + 15
         pending = list(self.orders.values())
         settled_early = []
@@ -142,13 +142,7 @@ class CleanupExchangeRuntime:
             # Read every recovered order once, including terminal WS/tracker
             # entries. Only unfinished orders need repeated intermediate polls;
             # keep all identities for remote-order checks.
-            for connector, order in pending:
-                try:
-                    await self._refresh_order(connector, order, deadline)
-                except OKXOrderNotFoundError:
-                    # A prior ambiguous create is not proven absent. Keep the
-                    # key/intent and retry the same cleanup operation, never POST.
-                    raise CredentialAdapterError('cleanup_orders_pending', status=503) from None
+            await self._refresh_order_batch(pending, deadline)
             # Fill totals can reach the order size before the venue status
             # changes. Keep readback pending until the tracker is terminal.
             unfinished = [(connector, order) for connector, order in pending if order.is_open]
@@ -162,10 +156,9 @@ class CleanupExchangeRuntime:
         # Fills can lag a terminal status. Preserve the old loop's last-pass
         # reconciliation of early terminal orders without rereading them on
         # every intermediate poll of an unrelated slow order.
-        for connector, order in settled_early:
-            await self._refresh_order(connector, order, deadline)
-            if order.is_open:
-                raise CredentialAdapterError("cleanup_orders_pending", status=503)
+        await self._refresh_order_batch(settled_early, deadline)
+        if any(order.is_open for _, order in settled_early):
+            raise CredentialAdapterError("cleanup_orders_pending", status=503)
         for connector in self.core.connector_manager.connectors.values():
             for item in await self.owner._open_orders(connector):
                 instrument, identity = item.get("instId", ""), item.get("clOrdId") or ""
@@ -175,6 +168,34 @@ class CleanupExchangeRuntime:
         self.core.trade_fill_db.assert_persistence_healthy()
         if unknown:
             raise CredentialAdapterError("cleanup_unknown_orders", status=409)
+
+    async def _refresh_order_batch(self, orders, deadline):
+        pending = iter(orders)
+
+        async def refresh():
+            first_error = None
+            for connector, order in pending:
+                try:
+                    await self._refresh_order(connector, order, deadline)
+                except (OSError, CredentialAdapterError) as error:
+                    # Preserve successful proofs from this pass even when a
+                    # different order needs another readback on Retry.
+                    first_error = first_error or error
+            return first_error
+
+        workers = [asyncio.create_task(refresh()) for _ in range(min(3, len(orders)))]
+        try:
+            errors = await asyncio.gather(*workers)
+        finally:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+        for error in errors:
+            if isinstance(error, OKXOrderNotFoundError):
+                # Absence after an ambiguous create is inconclusive.
+                raise CredentialAdapterError('cleanup_orders_pending', status=503) from None
+            if error is not None:
+                raise error
 
     async def _refresh_order(self, connector, order, deadline):
         remaining = deadline - time.monotonic()
