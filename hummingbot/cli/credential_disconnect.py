@@ -62,6 +62,8 @@ class DisconnectCoordinator:
             await self.progress(identity, "cancelling_orders")
             await self.runtime.cancel_orders()
             snapshot = await self.snapshot(identity, required=True)
+            if snapshot["orders"]:
+                raise CredentialAdapterError("cleanup_orders_pending", status=503)
             actual = await self.runtime.positions()
             if actual != self.expected(snapshot["positions"]):
                 raise CredentialAdapterError("cleanup_position_mismatch", status=409)
@@ -72,6 +74,8 @@ class DisconnectCoordinator:
             for position in snapshot["positions"]:
                 await self.runtime.close_position(position, operation)
                 current = await self.snapshot(identity, required=True)
+                if current["orders"]:
+                    raise CredentialAdapterError("cleanup_orders_pending", status=503)
                 if await self.runtime.positions() != self.expected(current["positions"]):
                     raise CredentialAdapterError("cleanup_ledger_pending", status=503)
             await self.progress(identity, "verifying")

@@ -1,7 +1,5 @@
 import asyncio
 from decimal import Decimal
-from functools import partial
-from time import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from bidict import bidict
@@ -24,7 +22,6 @@ from hummingbot.connector.okx_order_status import (
     apply_order_event,
     cancel_status_code,
     check_order_submission,
-    fill_pages,
     fill_timestamp,
     max_limit_order_size,
     order_status_data,
@@ -374,12 +371,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
 
     async def _trade_update_pages(self, order: InFlightOrder):
         if order.exchange_order_id is not None:
-            request = partial(self._request_order_fills, order=order)
-            if (order.exchange_order_id == getattr(order, '_cleanup_history_exchange_id', None)
-                    and time() - order.creation_timestamp >= 2 * 86400):
-                request = partial(request, archive=True)
-            pages = fill_pages(request, order_id=order.exchange_order_id)
-            async for page in pages:
+            async for page in self._fill_pages_for_order(order):
                 updates, invalid = [], 0
                 for row in page:
                     try:

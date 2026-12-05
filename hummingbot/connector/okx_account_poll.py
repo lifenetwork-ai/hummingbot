@@ -1,6 +1,10 @@
 """Schedule OKX fill confirmations independently of the regular account poll."""
 import asyncio
 import json
+from functools import partial
+from time import time
+
+from hummingbot.connector.okx_order_status import FILL_ARCHIVE_AGE_SECONDS, fill_pages
 
 
 class OKXAccountPoll(asyncio.Event):
@@ -68,7 +72,7 @@ class OKXAccountPoll(asyncio.Event):
 
 class OKXAccountPolling:
     _order_fill_workers = 3
-    _pending_ack_workers = 3
+    _urgent_status_workers = 3
     poll_notifier_class = OKXAccountPoll
 
     def __init__(self, *args, **kwargs):
@@ -110,19 +114,28 @@ class OKXAccountPolling:
                         if order.is_pending_create and self._can_poll_order_status(order)}
         error_handler = self._handle_update_error_for_active_order
         async with asyncio.TaskGroup() as reads:
-            if canceling:
-                reads.create_task(self._update_orders_with_error_handler(canceling.values(), error_handler))
-            # Each worker takes the next ACK from the same iterator. Slow
-            # status reads leave the other workers free to reconcile peers.
-            pending = iter(awaiting_ack.values())
-            for _ in range(min(self._pending_ack_workers, len(awaiting_ack))):
-                reads.create_task(self._update_orders_with_error_handler(pending, error_handler))
+            # Give each group its own workers. They share its iterator and
+            # take the next order as soon as a request completes.
+            for orders in (canceling, awaiting_ack):
+                pending = iter(orders.values())
+                for _ in range(min(self._urgent_status_workers, len(orders))):
+                    reads.create_task(self._update_orders_with_error_handler(pending, error_handler))
             await self._update_orders_fills(list(active.values()))
             await self._update_orders(skip_ids=canceling.keys() | awaiting_ack.keys())
         # Terminal and lost orders can still receive late fills. Read them
         # after live status so they cannot delay cancellation confirmation.
         if late:
             await self._update_orders_fills(late)
+
+    def _fill_pages_for_order(self, order):
+        request = partial(self._request_order_fills, order=order)
+        if time() - order.creation_timestamp >= FILL_ARCHIVE_AGE_SECONDS:
+            from hummingbot.connector.markets_recorder import MarketsRecorder
+
+            recorder = MarketsRecorder.service_recorder_for(self)
+            if recorder is not None and recorder.cleanup_operation_id is not None:
+                request = partial(request, archive=True)
+        return fill_pages(request, order_id=order.exchange_order_id)
 
     async def _place_order_and_process_update(self, order, **kwargs):
         try:

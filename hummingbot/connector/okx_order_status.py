@@ -13,6 +13,7 @@ _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
 _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
 PRICE_LIMIT_RETRY_SECONDS = 5
 FILL_PAGE_SIZE = 100
+FILL_ARCHIVE_AGE_SECONDS = 2 * 86400
 
 
 async def fill_pages(request_page, *, order_id=None):

@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError
 
 from hummingbot.cli.credential_cleanup_runtime import CleanupExchangeRuntime
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
+from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.core.cleanup_authority import cleanup_order_scope
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
@@ -187,6 +188,65 @@ def test_restarted_cleanup_keeps_acknowledged_order_until_positive_readback(owne
     assert not settled['orders'] and not settled['positions']
     with owned.manager.get_new_session() as db:
         assert db.query(TradeFill).one().amount == Decimal('.1')
+
+
+def test_cleanup_full_fills_need_terminal_status_before_advancing(owned, monkeypatch):
+    exchange, order, store, runtime = cleanup_context(owned)
+    owned.loop.run_until_complete(acknowledge(exchange, order))
+    status = dict(clOrdId=order.client_order_id, ordId='100', instId='BTC-USDT-SWAP', side='sell', posSide='long',
+                  state='live', uTime=str(int(order.creation_timestamp * 1000)), sz='10', accFillSz='0')
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': [filled(order, fillSz='10')]})
+    with monkeypatch.context() as clock:
+        times = iter([0, 0, 16])
+        clock.setattr('hummingbot.cli.credential_cleanup_runtime.time', SimpleNamespace(monotonic=lambda: next(times)))
+        with pytest.raises(CredentialAdapterError, match='cleanup_orders_pending'):
+            owned.loop.run_until_complete(runtime.cancel_orders())
+
+    assert order.is_done and order.is_open
+    owner = owned.owner
+    pending = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    assert [row['last_status'] for row in pending['orders']] == ['OrderFilled']
+    proof = dict(observed_at=float(pending['state']['database_now']), owner_generation=owner.generation,
+                 orders_terminal_verified=True, remaining_order_count=0,
+                 account_verified=True, position_checkpoints_verified=True)
+    assert not store.progress_disconnect('disconnect', owner.owner_uuid, owner.generation, stage='closing_positions', evidence=proof)
+
+    exchange._request_order_update.return_value = {'code': '0', 'data': [dict(status, state='filled', accFillSz='10')]}
+    owned.loop.run_until_complete(runtime.cancel_orders())
+    completed = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    assert not completed['orders'] and not completed['positions']
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).one().amount == Decimal('.1')
+
+
+@pytest.mark.parametrize('age_days,archive_only', [(0, False), (4, True)])
+def test_restarted_perpetual_cleanup_reads_the_correct_fill_window(owned, monkeypatch, age_days, archive_only):
+    exchange, order, store, runtime = cleanup_context(owned)
+    owned.loop.run_until_complete(acknowledge(exchange, order))
+    owner = owned.owner
+    snapshot = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    restored = runtime.restore_orders(exchange, snapshot['tracking_states'][0]['saved_state'],
+                                      {order.client_order_id: snapshot['orders'][0]})[order.client_order_id]
+    runtime.orders = {restored.client_order_id: (exchange, restored)}
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.time', lambda: restored.creation_timestamp + age_days * 86400)
+    status = dict(clOrdId=restored.client_order_id, ordId='100', instId='BTC-USDT-SWAP', side='sell', posSide='long',
+                  state='canceled', uTime=str(int(restored.creation_timestamp * 1000)), sz='10', accFillSz='5')
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+
+    async def read(order, *, archive=False):
+        return {'code': '0', 'data': [filled(order)] if archive is archive_only else []}
+
+    exchange._request_order_fills = AsyncMock(side_effect=read)
+    times = iter([0, 0, 16])
+    monkeypatch.setattr('hummingbot.cli.credential_cleanup_runtime.time', SimpleNamespace(monotonic=lambda: next(times)))
+    owned.loop.run_until_complete(runtime.cancel_orders())
+    assert exchange._request_order_fills.await_args.kwargs.get('archive', False) is archive_only
+    with owned.manager.get_new_session() as db:
+        assert db.get(Order, restored.client_order_id).last_status == 'OrderCancelled'
+        assert db.query(TradeFill).one().amount == Decimal('.05')
+        assert db.get(Position, 'held-long').amount == Decimal('.05')
 
 
 @pytest.mark.parametrize('acknowledged', [False, True])

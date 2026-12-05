@@ -150,7 +150,7 @@ def canceled_buy(owned, monkeypatch, *, delayed=False):
     owned.market._request_order_update = AsyncMock(side_effect=status)
     owned.market._request_order_fills = AsyncMock(side_effect=trades)
     for name in ('_request_order_status', '_order_update_from_data', '_all_trade_updates_for_order',
-                 '_trade_update_pages', '_trade_update_from_fill'):
+                 '_trade_update_pages', '_fill_pages_for_order', '_trade_update_from_fill'):
         setattr(owned.market, name, MethodType(getattr(OkxExchange, name), owned.market))
     owned.market.trade_fee_schema.return_value = TradeFeeSchema()
     monkeypatch.setattr(RateOracle.get_instance(), '_prices', {'LIFE-USDT': Decimal('10')})

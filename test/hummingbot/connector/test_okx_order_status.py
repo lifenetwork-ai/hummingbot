@@ -271,32 +271,48 @@ async def test_pending_ack_status_does_not_wait_for_unrelated_fill_requests():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('perpetual', [False, True])
-async def test_pending_ack_status_reads_are_concurrent_and_bounded(perpetual):
+@pytest.mark.parametrize('pending_state', [OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL])
+async def test_urgent_order_status_reads_are_concurrent_and_bounded(perpetual, pending_state):
     exchange = (OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False) if perpetual
                 else OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False))
     ids = ('slow', 'ready', 'peer', 'queued')
     started = asyncio.Queue()
     release = {identity: asyncio.Event() for identity in ids}
-    for identity in ids:
+    canceling = pending_state is OrderState.PENDING_CANCEL
+    confirmed_state = OrderState.CANCELED if canceling else OrderState.OPEN
+    for index, identity in enumerate(ids, 11):
         exchange._order_tracker.start_tracking_order(InFlightOrder(
-            identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100, Decimal('100')))
+            identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100, Decimal('100'),
+            exchange_order_id=str(index) if canceling else None, initial_state=pending_state))
 
     async def status(tracked_order):
         identity = tracked_order.client_order_id
         started.put_nowait(identity)
         await release[identity].wait()
         if identity == 'ready':
-            return OrderUpdate('BTC-USDT', 100.001, OrderState.OPEN, identity, '12')
+            return OrderUpdate('BTC-USDT', 100.001, confirmed_state, identity, '12')
         raise asyncio.TimeoutError
 
+    confirmed = asyncio.Event()
+    tracker = exchange._order_tracker
+    process_update = tracker.process_order_update
+
+    def track_confirmation(update):
+        task = process_update(update)
+        if update.client_order_id == 'ready':
+            task.add_done_callback(lambda _: confirmed.set())
+        return task
+
+    tracker.process_order_update = track_confirmation
     exchange._request_order_status = AsyncMock(side_effect=status)
     poll = asyncio.create_task(exchange._update_order_status())
     try:
         assert {await asyncio.wait_for(started.get(), 2) for _ in range(3)} == set(ids[:3])
         assert started.empty()
-        release['ready'].set()
         ready = exchange.in_flight_orders['ready']
-        assert await asyncio.wait_for(ready.get_exchange_order_id(), 2) == '12'
+        release['ready'].set()
+        await asyncio.wait_for(confirmed.wait(), 2)
+        assert ready.current_state is confirmed_state and ready.exchange_order_id == '12'
         assert await asyncio.wait_for(started.get(), 2) == 'queued'
         assert not release['slow'].is_set()
     finally:

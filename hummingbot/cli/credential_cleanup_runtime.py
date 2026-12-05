@@ -149,10 +149,12 @@ class CleanupExchangeRuntime:
                     # A prior ambiguous create is not proven absent. Keep the
                     # key/intent and retry the same cleanup operation, never POST.
                     raise CredentialAdapterError('cleanup_orders_pending', status=503) from None
-            unfinished = [(connector, order) for connector, order in pending if not order.is_done]
+            # Fill totals can reach the order size before the venue status
+            # changes. Keep readback pending until the tracker is terminal.
+            unfinished = [(connector, order) for connector, order in pending if order.is_open]
             if not unfinished:
                 break
-            settled_early.extend((connector, order) for connector, order in pending if order.is_done)
+            settled_early.extend((connector, order) for connector, order in pending if not order.is_open)
             pending = unfinished
             if time.monotonic() >= deadline:
                 raise CredentialAdapterError("cleanup_orders_pending", status=503)
@@ -162,7 +164,7 @@ class CleanupExchangeRuntime:
         # every intermediate poll of an unrelated slow order.
         for connector, order in settled_early:
             await self._refresh_order(connector, order, deadline)
-            if not order.is_done:
+            if order.is_open:
                 raise CredentialAdapterError("cleanup_orders_pending", status=503)
         for connector in self.core.connector_manager.connectors.values():
             for item in await self.owner._open_orders(connector):
@@ -241,7 +243,7 @@ class CleanupExchangeRuntime:
                     raise CredentialAdapterError("cleanup_orders_pending", status=503) from None
                 await asyncio.sleep(.1)
                 continue
-            if order.is_done:
+            if not order.is_open:
                 break
             if time.monotonic() >= deadline:
                 raise CredentialAdapterError("cleanup_orders_pending", status=503)

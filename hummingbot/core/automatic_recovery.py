@@ -16,6 +16,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 
 from hummingbot.connector.okx_order_status import (
+    FILL_ARCHIVE_AGE_SECONDS,
     OKXOrderNotFoundError,
     matches_order_creation_time,
     order_rejection_reason,
@@ -206,7 +207,7 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
     # after complete trade proof. This also enables the native fills endpoint.
     order.update_exchange_order_id(str(first['ordId']))
     # Select once so all pages cover the same window, including long-lived orders.
-    archive = time.time() - order.creation_timestamp >= 2 * 86400
+    archive = time.time() - order.creation_timestamp >= FILL_ARCHIVE_AGE_SECONDS
     after, observed = None, {}
     for _ in range(MAX_ORDER_PROOF_PAGES):
         response = await connector._request_order_fills(order, after=after, limit=PAGE_SIZE, archive=archive)

@@ -2,7 +2,6 @@ import asyncio
 import math
 import time
 from decimal import Decimal
-from functools import partial
 from time import monotonic_ns
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
@@ -524,8 +523,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     async def _trade_update_pages(self, order: InFlightOrder):
         if order.exchange_order_id is not None:
-            pages = fill_pages(partial(self._request_order_fills, order=order), order_id=order.exchange_order_id)
-            async for page in pages:
+            async for page in self._fill_pages_for_order(order):
                 updates = []
                 for row in page:
                     try:

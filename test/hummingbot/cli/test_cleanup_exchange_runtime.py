@@ -98,7 +98,7 @@ async def test_unknown_recovered_order_keeps_disconnect_waiting_for_proof():
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id='uncertain-original', is_done=False)
+    order = SimpleNamespace(client_order_id='uncertain-original', is_open=True)
     instance.orders = {order.client_order_id: (connector, order)}
     instance.owner._open_orders = AsyncMock(return_value=[])
     connector.cancel_all = AsyncMock()
@@ -112,7 +112,7 @@ async def test_unknown_recovered_order_keeps_disconnect_waiting_for_proof():
 @pytest.mark.asyncio
 async def test_unknown_orders_block_completion_without_canceling_their_ids():
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id="HB-known", is_done=True)
+    order = SimpleNamespace(client_order_id="HB-known", is_open=False)
     instance.orders = {"HB-known": (connector, order)}
     instance.owner._open_orders.return_value = [dict(clOrdId="HB-unknown", instId="BTC-USDT-SWAP", instType="SWAP")]
     with pytest.raises(CredentialAdapterError, match="cleanup_unknown_orders"):
@@ -139,7 +139,7 @@ async def test_close_uses_existing_connector_market_close_with_scoped_authority(
     from hummingbot.core.cleanup_authority import current_cleanup_scope
     from hummingbot.core.data_type.common import OrderType, PositionAction
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id="close", is_done=True, executed_amount_base=Decimal("0.1"), is_failure=False)
+    order = SimpleNamespace(client_order_id="close", is_open=False, executed_amount_base=Decimal("0.1"), is_failure=False)
 
     def close(*args, **kwargs):
         scope = current_cleanup_scope()
@@ -215,7 +215,7 @@ async def test_owner_loss_during_ticker_read_blocks_close_before_authority_is_in
 async def test_terminal_partial_close_waits_for_reconciliation_without_resubmitting(side):
     from hummingbot.core.cleanup_authority import current_cleanup_scope
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id='partial', is_done=True, executed_amount_base=Decimal('.04'))
+    order = SimpleNamespace(client_order_id='partial', is_open=False, executed_amount_base=Decimal('.04'))
 
     def partial(**kwargs):
         assert current_cleanup_scope().amount == Decimal('.1')
@@ -271,7 +271,7 @@ def test_recovered_unknown_submission_is_tracked_for_readback_without_sending_ag
 @pytest.mark.asyncio
 async def test_cancel_ack_without_terminal_readback_does_not_count_as_cleanup(monkeypatch):
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id='HB-known', is_done=False)
+    order = SimpleNamespace(client_order_id='HB-known', is_open=True)
     instance.orders = {'HB-known': (connector, order)}
     times = iter([0, 0, 16])
     monkeypatch.setattr('hummingbot.cli.credential_cleanup_runtime.time', SimpleNamespace(monotonic=lambda: next(times)))
@@ -294,7 +294,7 @@ async def test_cleanup_price_read_uses_registered_native_throttle_and_requested_
             return dict(code='0', data=[dict(instId='LIFE-USDT-SWAP', last='.1'), dict(instId='BTC-USDT-SWAP', last='100')])
 
     connector._api_get = throttled_get
-    order = SimpleNamespace(client_order_id='close', is_done=True, executed_amount_base=Decimal('.1'))
+    order = SimpleNamespace(client_order_id='close', is_open=False, executed_amount_base=Decimal('.1'))
 
     def close(**kwargs):
         assert kwargs['price'] == Decimal('100')
@@ -310,16 +310,16 @@ async def test_cleanup_price_read_uses_registered_native_throttle_and_requested_
 @pytest.mark.asyncio
 async def test_cleanup_poll_defers_terminal_rereads_until_pending_orders_finish(monkeypatch):
     instance, connector = runtime()
-    fast = SimpleNamespace(client_order_id='fast', is_done=False)
-    slow = SimpleNamespace(client_order_id='slow', is_done=False)
-    already_done = SimpleNamespace(client_order_id='done', is_done=True)
+    fast = SimpleNamespace(client_order_id='fast', is_open=True)
+    slow = SimpleNamespace(client_order_id='slow', is_open=True)
+    already_done = SimpleNamespace(client_order_id='done', is_open=False)
     instance.orders = {o.client_order_id: (connector, o) for o in (fast, slow, already_done)}
     reads = []
 
     async def refresh(client, orders):
         order, = orders
         reads.append(order.client_order_id)
-        order.is_done = order is not slow or reads.count('slow') == 3
+        order.is_open = order is slow and reads.count('slow') < 3
 
     instance.owner._refresh_orders.side_effect = refresh
     monkeypatch.setattr('hummingbot.cli.credential_cleanup_runtime.asyncio.sleep', AsyncMock())
@@ -336,16 +336,16 @@ async def test_cleanup_poll_defers_terminal_rereads_until_pending_orders_finish(
 @pytest.mark.parametrize('final_timeout', [False, True], ids=['late_fill', 'final_read_timeout'])
 async def test_cleanup_rechecks_early_terminal_fills_before_reporting_all_orders_verified(monkeypatch, final_timeout):
     instance, connector = runtime()
-    fast = SimpleNamespace(client_order_id='fast', is_done=False)
-    slow = SimpleNamespace(client_order_id='slow', is_done=False)
+    fast = SimpleNamespace(client_order_id='fast', is_open=True)
+    slow = SimpleNamespace(client_order_id='slow', is_open=True)
     instance.orders = {'fast': (connector, fast), 'slow': (connector, slow)}
     reads, fills_caught_up = [], []
 
     async def refresh(client, orders):
         order, = orders
         reads.append(order.client_order_id)
-        order.is_done = order is fast or reads.count('slow') == 3
-        if order is fast and slow.is_done:
+        order.is_open = order is not fast and reads.count('slow') < 3
+        if order is fast and not slow.is_open:
             if final_timeout:
                 raise asyncio.TimeoutError()
             fills_caught_up.append('late partial cancel fill')
@@ -367,7 +367,7 @@ async def test_cleanup_rechecks_early_terminal_fills_before_reporting_all_orders
 @pytest.mark.asyncio
 async def test_cleanup_refresh_timeout_preserves_tracking_and_reports_retryable_dependency():
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id='pending', is_done=False)
+    order = SimpleNamespace(client_order_id='pending', is_open=True)
     instance.orders = {'pending': (connector, order)}
     instance.owner._refresh_orders.side_effect = asyncio.TimeoutError()
     with pytest.raises(CredentialAdapterError, match='cleanup_orders_pending') as error:
@@ -381,7 +381,7 @@ async def test_cleanup_refresh_timeout_preserves_tracking_and_reports_retryable_
 async def test_close_readback_timeout_keeps_original_identity_for_recovery():
     from hummingbot.core.cleanup_authority import current_cleanup_scope
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id='close-pending', is_done=False, executed_amount_base=Decimal(0))
+    order = SimpleNamespace(client_order_id='close-pending', is_open=True, executed_amount_base=Decimal(0))
 
     def place(**kwargs):
         connector.in_flight_orders[order.client_order_id] = order
@@ -407,7 +407,7 @@ async def test_fresh_close_waits_for_rest_visibility_without_another_submission(
 
     instance, connector = runtime()
     order = SimpleNamespace(client_order_id='same-close', exchange_order_id=exchange_id,
-                            is_done=False, executed_amount_base=Decimal(0))
+                            is_open=True, executed_amount_base=Decimal(0))
 
     def place(**kwargs):
         connector.in_flight_orders[order.client_order_id] = order
@@ -421,9 +421,9 @@ async def test_fresh_close_waits_for_rest_visibility_without_another_submission(
         if len(reads) <= hidden_reads:
             # Even an acknowledged ID can briefly be absent from REST. A
             # WS completion alone must not bypass the final fill/status proof.
-            order.is_done = exchange_id is not None
+            order.is_open = exchange_id is None
             raise OKXOrderNotFoundError('OKX order does not exist (51603).')
-        order.is_done = True
+        order.is_open = False
         order.executed_amount_base = Decimal('.1')
 
     connector.sell, connector.buy = Mock(side_effect=place), Mock()
@@ -444,7 +444,7 @@ async def test_fresh_close_rest_absence_expires_original_budget_and_preserves_id
     from hummingbot.core.cleanup_authority import current_cleanup_scope
 
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id='same-close', is_done=False, executed_amount_base=Decimal(0))
+    order = SimpleNamespace(client_order_id='same-close', is_open=True, executed_amount_base=Decimal(0))
     clock = [0.0]
 
     def place(**kwargs):
@@ -471,7 +471,7 @@ async def test_fresh_close_rest_absence_expires_original_budget_and_preserves_id
 @pytest.mark.asyncio
 async def test_fresh_close_does_not_retry_an_unclassified_transport_error():
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id='same-close', is_done=False, executed_amount_base=Decimal(0))
+    order = SimpleNamespace(client_order_id='same-close', is_open=True, executed_amount_base=Decimal(0))
 
     def place(**kwargs):
         connector.in_flight_orders[order.client_order_id] = order
@@ -489,7 +489,7 @@ async def test_fresh_close_does_not_retry_an_unclassified_transport_error():
 @pytest.mark.asyncio
 async def test_cleanup_each_refresh_uses_only_the_remaining_poll_deadline(monkeypatch):
     instance, connector = runtime()
-    orders = [SimpleNamespace(client_order_id=str(i), is_done=False) for i in range(2)]
+    orders = [SimpleNamespace(client_order_id=str(i), is_open=True) for i in range(2)]
     instance.orders = {o.client_order_id: (connector, o) for o in orders}
     clock = iter([0, 0, 12])
     monkeypatch.setattr('hummingbot.cli.credential_cleanup_runtime.time', SimpleNamespace(monotonic=lambda: next(clock)))
@@ -500,7 +500,7 @@ async def test_cleanup_each_refresh_uses_only_the_remaining_poll_deadline(monkey
         return await actual_wait_for(awaitable, timeout)
 
     async def refresh(client, refreshed):
-        refreshed[0].is_done = True
+        refreshed[0].is_open = False
 
     monkeypatch.setattr('hummingbot.cli.credential_cleanup_runtime.asyncio.wait_for', wait_for)
     instance.owner._refresh_orders.side_effect = refresh
@@ -509,9 +509,15 @@ async def test_cleanup_each_refresh_uses_only_the_remaining_poll_deadline(monkey
 
 
 @pytest.mark.asyncio
-async def test_close_waits_between_unfinished_rest_reads_instead_of_immediately_repeating(monkeypatch):
+async def test_close_waits_for_terminal_status_even_with_full_fills(monkeypatch):
+    from hummingbot.core.data_type.common import OrderType, TradeType
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
     instance, connector = runtime()
-    order = SimpleNamespace(client_order_id='pending', is_done=False, executed_amount_base=Decimal('.1'))
+    order = InFlightOrder('pending', 'BTC-USDT', OrderType.MARKET, TradeType.SELL, Decimal('.1'), 1000,
+                          Decimal('100'), exchange_order_id='100', initial_state=OrderState.OPEN)
+    order.executed_amount_base = Decimal('.1')
+    assert order.is_done and order.is_open
     events = []
 
     def place(**kwargs):
@@ -520,7 +526,8 @@ async def test_close_waits_between_unfinished_rest_reads_instead_of_immediately_
 
     async def refresh(client, orders):
         events.append('read')
-        order.is_done = events.count('read') == 2
+        if events.count('read') == 2:
+            order.current_state = OrderState.FILLED
 
     async def sleep(delay):
         if delay == .1:
@@ -537,7 +544,7 @@ async def test_close_waits_between_unfinished_rest_reads_instead_of_immediately_
 @pytest.mark.asyncio
 async def test_expired_cleanup_poll_budget_does_not_start_another_rest_request(monkeypatch):
     instance, connector = runtime()
-    instance.orders = {'pending': (connector, SimpleNamespace(client_order_id='pending', is_done=False))}
+    instance.orders = {'pending': (connector, SimpleNamespace(client_order_id='pending', is_open=True))}
     clock = iter([0, 16])
     monkeypatch.setattr('hummingbot.cli.credential_cleanup_runtime.time', SimpleNamespace(monotonic=lambda: next(clock)))
     with pytest.raises(CredentialAdapterError, match='cleanup_orders_pending'):
@@ -549,7 +556,7 @@ async def test_expired_cleanup_poll_budget_does_not_start_another_rest_request(m
 @pytest.mark.asyncio
 async def test_cleanup_status_read_cancellation_propagates_without_losing_identity():
     instance, connector = runtime()
-    instance.orders = {'pending': (connector, SimpleNamespace(client_order_id='pending', is_done=False))}
+    instance.orders = {'pending': (connector, SimpleNamespace(client_order_id='pending', is_open=True))}
     instance.owner._refresh_orders.side_effect = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         await instance.cancel_orders()

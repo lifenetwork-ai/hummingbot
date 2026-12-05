@@ -12,6 +12,7 @@ from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.model.admin_access import AdminAuditEvent
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.credential_store import CredentialStore
+from hummingbot.model.order import Order
 from hummingbot.model.position import Position
 
 managed = managed_fixture
@@ -78,6 +79,35 @@ async def test_spot_disconnect_closes_both_hedge_sides_then_removes_only_spot(ma
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('after_first_close', [False, True])
+async def test_disconnect_waits_for_durable_terminal_orders_before_next_close(managed, after_first_close):
+    store, actor = loaded(managed, both=True)
+    positions(store)
+    receipt = disconnect(store, actor, control=2)
+
+    def leave_unresolved_order():
+        with store.engine.begin() as connection:
+            connection.execute(Order.__table__.insert().values(
+                id='unresolved', config_file_path='test.yml', strategy='test', market='okx_perpetual', symbol='BTC-USDT',
+                base_asset='BTC', quote_asset='USDT', creation_timestamp=1, order_type='MARKET', amount=Decimal('.1'),
+                price=100, last_status='OrderFilled', last_update_timestamp=1, creation_pending=False))
+
+    class LaggingRuntime(Runtime):
+        async def close_position(self, position, operation):
+            await super().close_position(position, operation)
+            leave_unresolved_order()
+
+    runtime = LaggingRuntime(store, {('BTC-USDT', 'LONG'): Decimal('.1'), ('BTC-USDT', 'SHORT'): Decimal('.1')})
+    if not after_first_close:
+        leave_unresolved_order()
+    coordinator = DisconnectCoordinator(store, SimpleNamespace(owner_uuid="owner", generation=1), runtime)
+    assert not await coordinator.run(receipt['id'])
+    assert sum(isinstance(call, tuple) for call in runtime.calls) == int(after_first_close)
+    assert store.operation(receipt['id'])['result']['reason_code'] == 'cleanup_orders_pending'
+    assert not runtime.detached
+
+
+@pytest.mark.asyncio
 async def test_partial_close_retry_uses_remaining_checkpoint_and_never_repeats_full_size(managed):
     store, actor = loaded(managed, both=True)
     positions(store)
@@ -135,7 +165,7 @@ async def test_durable_cleanup_boundaries_recover_under_a_new_owner_without_eras
     store, actor = loaded(managed)
     receipt = disconnect(store, actor)
     proof = dict(orders_terminal_verified=True, account_verified=True, position_checkpoints_verified=True,
-                 observed_at=float(store.store.read()['database_now']), owner_generation=1)
+                 observed_at=float(store.store.read()['database_now']), owner_generation=1, remaining_order_count=0)
     if stage != 'waiting_for_owner':
         assert store.progress_disconnect(receipt['id'], 'owner', 1, stage=stage, evidence=proof)
     assert store.load('okx', 'okx', 'demo')['envelope'] is not None
