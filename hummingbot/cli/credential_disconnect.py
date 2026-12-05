@@ -3,6 +3,7 @@ import asyncio
 import logging
 from decimal import Decimal
 
+from aiohttp import ClientConnectionError
 from sqlalchemy.exc import SQLAlchemyError
 
 from hummingbot.connector.credential_adapters import CredentialAdapterError
@@ -97,8 +98,12 @@ class DisconnectCoordinator:
         except Exception as error:
             if isinstance(error, OwnershipLost):
                 code = "owner_unavailable"
+            elif isinstance(error, SQLAlchemyError):
+                code = "database_unavailable"
+            elif isinstance(error, (ConnectionError, ClientConnectionError, TimeoutError)):
+                code = "exchange_unavailable"
             else:
-                code = "database_unavailable" if isinstance(error, SQLAlchemyError) else getattr(error, "code", "cleanup_failed")
+                code = getattr(error, "code", "cleanup_failed")
             transient = code in self.TRANSIENT
             logging.getLogger(__name__).log(logging.ERROR if code == "cleanup_failed" else logging.WARNING,
                                             "Disconnect incomplete code=%s operation_id=%s error_type=%s", code, identity, type(error).__name__,

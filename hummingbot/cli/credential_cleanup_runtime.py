@@ -88,7 +88,8 @@ class CleanupExchangeRuntime:
             if connector is None:
                 continue
             states = {identity: data for identity, data in state["saved_state"].items()
-                      if identity in known and known[identity]["market"] == state["market"]}
+                      if identity in known and known[identity]["market"] == state["market"]
+                      and known[identity]["config_file_path"] == state["config_file_path"]}
             restored = self.restore_orders(connector, states, known)
             for identity, order in restored.items():
                 if order is not None:

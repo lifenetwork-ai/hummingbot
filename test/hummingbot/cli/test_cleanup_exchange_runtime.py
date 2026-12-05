@@ -83,6 +83,39 @@ async def test_prepared_cleanup_publishes_native_engine_status_without_a_strateg
     assert recorder.call_args.args[2:4] == (CLEANUP_CONFIG, CLEANUP_CONFIG)
 
 
+@pytest.mark.asyncio
+async def test_cleanup_restores_orders_from_their_own_configuration_checkpoints():
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+    from hummingbot.core.data_type.common import OrderType, TradeType
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
+    instance, _ = runtime()
+    exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    exchange.trading_pair_symbol_map_ready = Mock(return_value=True)
+    exchange._trading_rules['BTC-USDT'] = object()
+    instance.core.connector_manager.connectors = {'okx': exchange}
+    instance.core.initialize_markets = AsyncMock()
+    instance.core.start_clock = AsyncMock(return_value=True)
+    instance.core.markets_recorder = SimpleNamespace()
+    instance.host.stop_core = AsyncMock(return_value=True)
+    instance.host.detach_credential_readers = AsyncMock()
+    instance.host.managed_credentials = SimpleNamespace(reload_cleanup=AsyncMock(return_value={'okx': 1}))
+    instance.owner._mutate_recovery = Mock()
+    orders, states = [], []
+    for identity, config, native_id in [('current-a', 'profile-a.yml', '101'), ('current-b', 'profile-b.yml', '102')]:
+        order = InFlightOrder(identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100,
+                              Decimal('100'), exchange_order_id=native_id, initial_state=OrderState.OPEN)
+        orders.append(dict(id=identity, config_file_path=config, market='okx', symbol=order.trading_pair, amount=order.amount,
+                           exchange_order_id=native_id, creation_pending=False))
+        states.append(dict(config_file_path=config, market='okx', saved_state={identity: order.to_json()}))
+    states[1]['saved_state']['current-a'] = dict(states[0]['saved_state']['current-a'], exchange_order_id='17')
+    instance.store.disconnect_snapshot = Mock(return_value=dict(state=dict(recovery_state={}, control_version=1),
+                                                                orders=orders, tracking_states=states, positions=[]))
+    await instance.prepare({'id': 'disconnect'})
+    assert {identity: order.exchange_order_id for identity, (_, order) in instance.orders.items()} == {
+        'current-a': '101', 'current-b': '102'}
+
+
 def test_native_engine_status_still_rejects_an_unknown_strategy():
     from hummingbot.client.config.client_config_map import ClientConfigMap
     from hummingbot.core.trading_core import TradingCore

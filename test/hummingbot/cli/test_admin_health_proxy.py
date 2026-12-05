@@ -13,21 +13,29 @@ from hummingbot.cli.admin_service import AdminService
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure,reason', [
     ('timeout', 'engine_probe_timeout'), ('invalid', 'engine_probe_invalid_response'),
-    ('not_ready', 'engine_probe_http_status'),
+    ('not_ready', 'engine_probe_http_status'), ('redirect', 'engine_probe_http_status'),
 ])
 async def test_real_engine_readiness_failure_is_bounded_observable_and_recovers_without_a_restart(caplog, failure, reason):
     mode, release = [failure], asyncio.Event()
+    redirected = []
 
     async def engine_health(request):
         if mode[0] == 'timeout':
             await release.wait()
         if mode[0] == 'invalid':
             return web.Response(text='private upstream response')
+        if mode[0] == 'redirect':
+            return web.json_response({'state': 'redirecting'}, status=302, headers={'Location': '/unrelated'})
         return web.json_response({'state': 'halted' if mode[0] == 'not_ready' else 'running'},
                                  status=503 if mode[0] == 'not_ready' else 200)
 
+    async def unrelated(request):
+        redirected.append(request.path)
+        return web.json_response({'state': 'unrelated'})
+
     app = web.Application()
     app.router.add_get('/ready', engine_health)
+    app.router.add_get('/unrelated', unrelated)
     runner = web.AppRunner(app, shutdown_timeout=.1)
     await runner.setup()
     site = web.TCPSite(runner, '127.0.0.1', 0)
@@ -56,6 +64,7 @@ async def test_real_engine_readiness_failure_is_bounded_observable_and_recovers_
             assert len(failures) == len(recoveries) == 1
             assert failures[0].reason_code == reason and 'elapsed_ms=' in failures[0].getMessage()
             assert 'private upstream response' not in caplog.text
+            assert not redirected
     finally:
         release.set()
         await runner.cleanup()

@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from hummingbot.cli.credential_cleanup_runtime import CleanupExchangeRuntime
+from hummingbot.cli.credential_disconnect import DisconnectCoordinator
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
@@ -280,6 +281,50 @@ def test_cleanup_full_fills_need_terminal_status_before_advancing(owned, monkeyp
     assert not completed['orders'] and not completed['positions']
     with owned.manager.get_new_session() as db:
         assert db.query(TradeFill).one().amount == Decimal('.1')
+
+
+def test_cleanup_retries_transport_failure_after_committing_the_first_fill_page(owned):
+    exchange, order, store, runtime = cleanup_context(owned)
+    owned.loop.run_until_complete(acknowledge(exchange, order))
+    status = dict(canceled_status(order, order.client_order_id), accFillSz='5.05')
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    bills = [filled(order, tradeId=str(i), billId=str(i), fillSz='.05') for i in range(101, 0, -1)]
+    disconnected = True
+
+    async def read_fills(order, *, after=None, **kwargs):
+        if after is None:
+            return {'code': '0', 'data': bills[:100]}
+        assert after == bills[99]['billId']
+        if disconnected:
+            raise ConnectionResetError('second fill page read lost its connection')
+        return {'code': '0', 'data': bills[100:]}
+
+    exchange._request_order_fills = AsyncMock(side_effect=read_fills)
+    runtime.prepare = AsyncMock()
+    runtime.shutdown = AsyncMock()
+    owner = owned.owner
+    coordinator = DisconnectCoordinator(store, owner, runtime)
+    assert not owned.loop.run_until_complete(coordinator.run('disconnect'))
+    progress = store.operation('disconnect')['result']
+    assert progress['stage'] == 'waiting_for_dependency' and progress['reason_code'] == 'exchange_unavailable'
+    assert progress['next_retry_at']
+    pending = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    assert [row['last_status'] for row in pending['orders']] == ['OrderFilled']
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == 100
+
+    # A replacement tracker replays the same first page, then gets the missing receipt.
+    disconnected = False
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    restored = runtime.restore_orders(exchange, pending['tracking_states'][0]['saved_state'],
+                                      {order.client_order_id: pending['orders'][0]})[order.client_order_id]
+    runtime.orders = {restored.client_order_id: (exchange, restored)}
+    owned.loop.run_until_complete(runtime.cancel_orders())
+    assert not store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
+    with owned.manager.get_new_session() as db:
+        receipts = db.query(TradeFill).filter_by(order_id=order.client_order_id).all()
+        assert len(receipts) == 101 and sum(receipt.amount for receipt in receipts) == Decimal('.0505')
+        assert db.get(Order, restored.client_order_id).last_status == 'OrderCancelled'
 
 
 @pytest.mark.parametrize('age_days,archive_only', [(0, False), (4, True)])

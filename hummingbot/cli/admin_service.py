@@ -23,8 +23,11 @@ class AdminService:
         started = time.monotonic()
         error_type = None
         try:
-            async with self.client.get(f'http://127.0.0.1:{self.engine_port}{path}') as response:
-                status, body = response.status, await response.json()
+            async with self.client.get(f'http://127.0.0.1:{self.engine_port}{path}', allow_redirects=False) as response:
+                if 300 <= response.status < 400:
+                    status, body = 503, {'state': 'engine_unavailable'}
+                else:
+                    status, body = response.status, await response.json()
                 if not isinstance(body, dict):
                     raise ValueError('Invalid health response')
                 reason = 'engine_probe_http_status' if status != 200 else None

@@ -7,7 +7,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
@@ -2382,6 +2382,23 @@ class BotOwnership:
                 self.spot_outflow.reason_code = "spot_outflow_fill_invalid"
 
     @staticmethod
+    async def _refresh_cleanup_fills(connector, order):
+        loop = asyncio.get_running_loop()
+        remaining_read = 5
+        async with aclosing(connector._trade_update_pages(order)) as pages:
+            while True:
+                started = loop.time()
+                try:
+                    page = await asyncio.wait_for(anext(pages), remaining_read)
+                except StopAsyncIteration:
+                    return
+                remaining_read -= loop.time() - started
+                # Commit each validated page before fetching the next one.
+                # A later transport failure leaves these fills available to Retry.
+                for fill in page:
+                    await connector._order_tracker.apply_trade_update(fill)
+
+    @staticmethod
     async def _refresh_orders(connector, orders, *, limiter=None, terminal_guard=None, local_rejection=None,
                               wait_for_local_rejection=None, cancellation=None, worker_limit=3, retry_deadline=None):
         from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -2423,14 +2440,18 @@ class BotOwnership:
                         raise
                     if status.exchange_order_id:
                         order.update_exchange_order_id(status.exchange_order_id)
-                    fills = await asyncio.wait_for(
-                        shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
                     recorder = MarketsRecorder.service_recorder_for(connector)
-                    for fill in fills:
-                        if recorder is not None:
-                            await connector._order_tracker.apply_trade_update(fill)
-                        else:
-                            connector._order_tracker.process_trade_update(fill)
+                    if recorder is not None and recorder.cleanup_operation_id is not None:
+                        await BotOwnership._refresh_cleanup_fills(connector, order)
+                    else:
+                        fills = await asyncio.wait_for(
+                            shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
+                        recorder = MarketsRecorder.service_recorder_for(connector)
+                        for fill in fills:
+                            if recorder is not None:
+                                await connector._order_tracker.apply_trade_update(fill)
+                            else:
+                                connector._order_tracker.process_trade_update(fill)
                     # Apply fills before terminal state for each individual order.
                     await connector._order_tracker.process_order_update(status)
 
