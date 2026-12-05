@@ -123,7 +123,8 @@ def canceled_buy(owned, monkeypatch, *, delayed=False):
     stamp = str(owned.owner.spot_outflow.projection.now_ms - 100)
     state = dict(ordId='42', clOrdId='a', instId='LIFE-USDT', side='buy', sz='5', px='10',
                  state='canceled', accFillSz='2', uTime=stamp)
-    fills = [dict(tradeId='1', billId='1', ordId='42', fillSz='2', fillPx='10', fee='-.2', feeCcy='USDT', ts=stamp)]
+    fills = [dict(tradeId='1', billId='1', ordId='42', instId='LIFE-USDT', side='buy',
+                  fillSz='2', fillPx='10', fee='-.2', feeCcy='USDT', ts=stamp)]
     requests = []
     elapsed = 0
     clock_origin = owned.loop.time()
@@ -293,8 +294,7 @@ def test_fresh_post_checkpoint_proof_still_detects_a_late_fill(owned, monkeypatc
         assert Decimal(proof['a']['executed_amount_base']) == 2
         state['accFillSz'] = '3'
         state['uTime'] = str(int(state['uTime']) + 1)
-        fills.append(dict(tradeId='2', billId='2', ordId='42', fillSz='1', fillPx='10', fee='-.1',
-                          feeCcy='USDT', ts=state['uTime']))
+        fills.append(dict(fills[0], tradeId='2', billId='2', fillSz='1', fee='-.1', ts=state['uTime']))
         await core.after_order_cancellation()
         return True
 

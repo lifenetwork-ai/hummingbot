@@ -338,7 +338,8 @@ def test_terminal_proof_backfills_actual_fills_then_releases_only_unfilled_remai
     detail = dict(ordId="1", clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10", state="canceled", accFillSz="2", uTime=stamp)
     owned.market._request_order_update = AsyncMock(return_value=dict(code="0", data=[detail]))
     owned.market._request_order_fills = AsyncMock(return_value=dict(code="0", data=[dict(
-        tradeId="1", billId="2", ordId="1", fillSz="2", fillPx="10", fee="-.2", feeCcy="USDT", ts=str(int(stamp) - 1000))]))
+        tradeId="1", billId="2", ordId="1", instId="LIFE-USDT", side="buy",
+        fillSz="2", fillPx="10", fee="-.2", feeCcy="USDT", ts=str(int(stamp) - 1000))]))
     owned.market._trade_update_from_fill = MethodType(OkxExchange._trade_update_from_fill, owned.market)
     owned.market.trade_fee_schema.return_value = TradeFeeSchema()
     write_threads = {}
@@ -378,7 +379,8 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
     detail = dict(ordId='1', clOrdId='a', instId='LIFE-USDT', side='buy', sz='5', px='10', state='canceled', accFillSz='2', uTime=stamp)
     owned.market._request_order_update = AsyncMock(return_value=dict(code='0', data=[detail]))
     owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[dict(
-        tradeId='1', billId='2', ordId='1', fillSz='2', fillPx='10', fee='-.2', feeCcy='USDT', ts=str(int(stamp) - 1000))]))
+        tradeId='1', billId='2', ordId='1', instId='LIFE-USDT', side='buy',
+        fillSz='2', fillPx='10', fee='-.2', feeCcy='USDT', ts=str(int(stamp) - 1000))]))
     owned.market._trade_update_from_fill = MethodType(OkxExchange._trade_update_from_fill, owned.market)
     owned.market.trade_fee_schema.return_value = TradeFeeSchema()
 
@@ -630,7 +632,7 @@ def test_terminal_replay_of_filled_base_fee_buy_keeps_committed_cash_and_clears_
     stamp = int(time.time() * 1000)
     detail = dict(ordId=item.exchange_order_id, clOrdId="a", instId="LIFE-USDT", side="buy", sz=str(item.amount),
                   px=str(item.price), state="filled", accFillSz=str(item.amount), uTime=str(stamp))
-    fill = dict(tradeId="1", billId="123", ordId=item.exchange_order_id, fillSz=str(item.amount),
+    fill = dict(tradeId="1", billId="123", ordId=item.exchange_order_id, instId=item.trading_pair, side="buy", fillSz=str(item.amount),
                 fillPx=str(item.price), fee="-.000000573448", feeCcy="LIFE", ts=str(stamp - 500))
     owned.market._request_order_update = AsyncMock(return_value=dict(code="0", data=[detail]))
     owned.market._request_order_fills = AsyncMock(return_value=dict(code="0", data=[fill]))
@@ -660,8 +662,8 @@ def fully_executed_buy(owned, *, commit=True, projection_clock_behind=False):
         creation_timestamp=item.creation_timestamp, exchange_order_id=item.exchange_order_id))
     projection = owned.owner.spot_outflow.projection
     stamp = projection.now_ms if projection_clock_behind else int(time.time() * 1000) - 1000
-    raw = dict(tradeId="1", ordId=item.exchange_order_id, fillSz=str(item.amount), fillPx=str(item.price),
-               fee="-.000000573448", feeCcy="LIFE", ts=str(stamp))
+    raw = dict(tradeId="1", ordId=item.exchange_order_id, instId=item.trading_pair, side="buy",
+               fillSz=str(item.amount), fillPx=str(item.price), fee="-.000000573448", feeCcy="LIFE", ts=str(stamp))
     owned.market._trade_update_from_fill = MethodType(OkxExchange._trade_update_from_fill, owned.market)
     owned.market.trade_fee_schema.return_value = TradeFeeSchema()
     update = owned.market._trade_update_from_fill(item, raw)

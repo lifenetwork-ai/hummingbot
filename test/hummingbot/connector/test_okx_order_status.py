@@ -1,5 +1,6 @@
 """Only authoritative absence can release the existing lost-order tracking."""
 import asyncio
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from bidict import bidict
 
+from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants, okx_perpetual_web_utils
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_order_status import (
@@ -16,6 +18,7 @@ from hummingbot.connector.okx_order_status import (
     fill_pages,
     order_status_data,
 )
+from hummingbot.core.api_throttler.data_types import TaskLog
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
@@ -164,6 +167,40 @@ async def test_pending_cancel_status_precedes_cached_history_and_still_reads_lat
     await exchange._update_order_status()
     assert calls.index(('status', 'pending')) < calls.index(('fills', 'closed'))
     assert sorted(calls) == [('fills', 'closed'), ('fills', 'pending'), ('status', 'pending')]
+
+
+@pytest.mark.asyncio
+async def test_pending_cancel_status_does_not_wait_for_the_perpetual_fills_budget(monkeypatch):
+    exchange = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
+    exchange._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT'}))
+    order = InFlightOrder('pending', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                          Decimal('100'), exchange_order_id='1', initial_state=OrderState.PENDING_CANCEL)
+    exchange._order_tracker.start_tracking_order(order)
+    fill_limit_id = okx_perpetual_web_utils.get_rest_api_limit_id_for_endpoint(
+        'GET', okx_perpetual_constants.REST_USER_TRADE_RECORDS[okx_perpetual_constants.ENDPOINT])
+    throttle = exchange._throttler
+    fill_limit, _ = throttle.get_related_limits(fill_limit_id)
+    throttle._task_logs.extend(TaskLog(time.time(), fill_limit, 1) for _ in range(fill_limit.limit))
+    status_read = asyncio.Event()
+
+    async def read(*, throttler_limit_id, **kwargs):
+        async with throttle.execute_task(throttler_limit_id):
+            if throttler_limit_id == fill_limit_id:
+                return dict(code='0', data=[])
+            status_read.set()
+            return dict(code='0', data=[dict(clOrdId='pending', ordId='1', state='canceled', uTime='101000')])
+
+    rest = SimpleNamespace(execute_request=read)
+    monkeypatch.setattr(exchange._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest))
+    poll = asyncio.create_task(exchange._update_order_status())
+    try:
+        await asyncio.wait_for(status_read.wait(), 1)
+        throttle._task_logs.clear()
+        await asyncio.wait_for(poll, 2)
+        assert (fill_limit.limit, fill_limit.time_interval) == (60, 2)
+    finally:
+        poll.cancel()
+        await asyncio.gather(poll, return_exceptions=True)
 
 
 @pytest.mark.parametrize('code,rows', [

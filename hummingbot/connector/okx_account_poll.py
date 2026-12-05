@@ -102,8 +102,14 @@ class OKXAccountPolling:
         tracker = self._order_tracker
         active = tracker.active_orders.copy()
         late = [order for key, order in tracker.all_fillable_orders.items() if key not in active]
+        canceling = {key: order for key, order in active.items()
+                     if order.exchange_order_id and order.is_pending_cancel_confirmation}
+        if canceling:
+            # Order details have their own rate limit and can prove zero-fill cancels
+            # while the fills endpoint is throttled.
+            await self._update_orders_with_error_handler(canceling.values(), self._handle_update_error_for_active_order)
         await self._update_orders_fills(list(active.values()))
-        await self._update_orders()
+        await self._update_orders(skip_ids=canceling)
         # Terminal and lost orders can still receive late fills. Read them
         # after live status so they cannot delay cancellation confirmation.
         if late:

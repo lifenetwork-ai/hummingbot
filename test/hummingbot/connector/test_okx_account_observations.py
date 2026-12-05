@@ -141,7 +141,8 @@ async def test_fill_uses_execution_time_with_legacy_fallback(connector, transpor
     perp = isinstance(connector, OkxPerpetualDerivative)
     order = SimpleNamespace(client_order_id='entry', exchange_order_id='1', trading_pair='BTC-USDT',
                             trade_type=TradeType.BUY)
-    row = dict(clOrdId='entry', ordId='1', tradeId='7', posSide='long', side='buy', state='filled',
+    row = dict(clOrdId='entry', ordId='1', tradeId='7', instId='BTC-USDT-SWAP' if perp else order.trading_pair,
+               posSide='long', side='buy', state='filled',
                fillPx='100', fillSz='1', fillFee='-0.01', fillFeeCcy='USDT', fee='-0.01', feeCcy='USDT',
                fillTime=fill_time, uTime='1001005', ts='1001008')
     if fill_time is None:
@@ -176,9 +177,11 @@ async def test_order_frame_delivers_valid_fill_after_bad_row(connector, invalid_
                                                      trading_pair='BTC-USDT', trade_type=TradeType.BUY))
     tracker.apply_trade_update = AsyncMock()
     tracker.process_order_update = Mock()
-    if isinstance(connector, OkxPerpetualDerivative):
+    perpetual = isinstance(connector, OkxPerpetualDerivative)
+    if perpetual:
         connector._contract_sizes['BTC-USDT'] = Decimal('.1')
-    good = dict(clOrdId='entry', ordId='entry', tradeId='7', posSide='long', side='buy', state='partially_filled',
+    good = dict(clOrdId='entry', ordId='entry', tradeId='7', instId='BTC-USDT-SWAP' if perpetual else 'BTC-USDT',
+                posSide='long', side='buy', state='partially_filled',
                 fillPx='100', fillSz='1', fillFee='-.01', fillFeeCcy='USDT', fillTime='1001000', uTime='1001010')
     bad = dict(good, clOrdId='other', ordId='other')
     bad[invalid_field] = invalid_value

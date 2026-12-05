@@ -68,6 +68,8 @@ class HedgeModeObservation(NamedTuple):
 
 
 class HedgeQuantityConflict(NamedTuple):
+    """The largest observed trade ID at this venue timestamp survives unnumbered pushes."""
+
     amount: Decimal
     trade_id: Optional[int]
     confirmed_absent: bool = False
@@ -815,8 +817,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             if trade_id is not None and previous_id is not None and trade_id < previous_id:
                 return False
             conflict = self._position_key_versions.get(key)
-            if isinstance(conflict, HedgeQuantityConflict) and not conflict.confirmed_absent:
-                return complete and not raced
+            if isinstance(conflict, HedgeQuantityConflict):
+                if conflict.confirmed_absent:
+                    if trade_id is not None and conflict.trade_id is not None and trade_id > conflict.trade_id:
+                        return True
+                    # An equal or unordered update can reaffirm zero but cannot reopen the leg.
+                    return complete and not raced and Decimal(str(row['pos'])) == 0
+                return complete and not raced and (
+                    conflict.trade_id is None or trade_id is not None and trade_id >= conflict.trade_id)
             if trade_id is not None and previous_id is not None and trade_id != previous_id:
                 return trade_id > previous_id
             if raced:
@@ -836,12 +844,20 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             return
         previous = self._position_key_versions.get(key)
         native_id, last_id = self._position_trade_id(row), self._position_trade_ids.get(key)
-        pending = isinstance(previous, HedgeQuantityConflict) and not previous.confirmed_absent
+        pending = isinstance(previous, HedgeQuantityConflict)
         if native_id is not None and last_id is not None and native_id < last_id:
             return  # Native execution IDs already establish that this push is older.
+        if pending:
+            if previous.confirmed_absent:
+                return  # Preserve signed absence until an ordered reopening arrives.
+            if previous.trade_id is not None:
+                if native_id is not None and native_id < previous.trade_id:
+                    return
+                if native_id is None:
+                    native_id = previous.trade_id
         conflict = HedgeQuantityConflict(self.get_position_amount(row, pair), native_id)
-        if isinstance(previous, HedgeQuantityConflict) and (previous.amount, previous.trade_id) == (conflict.amount, native_id):
-            return  # Duplicate pending push, or replay of the quantity a signed omission superseded.
+        if previous == conflict:
+            return  # Duplicate pending push.
         if not pending and not conflict.amount and key not in self.account_positions:
             return
         # Fence any read initiated before this push. Preserve exposure, while
@@ -902,7 +918,18 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             self._perpetual_trading.remove_position(key)
             self.position_observations.pop(key, None)
             self.position_fill_confirmations.pop(key, None)
+        previous_stamp = self.position_update_ms.get(key)
         self._record_position_time(key, data)  # Retain the native close even after removing the quantity.
+        if position is None and self.position_mode == PositionMode.HEDGE:
+            prior = self._position_key_versions.get(key)
+            close_id = self._position_trade_ids.get(key)
+            remains_absent = (isinstance(prior, HedgeQuantityConflict) and prior.confirmed_absent
+                              and previous_stamp == self.position_update_ms.get(key))
+            if remains_absent:
+                close_id = max(close_id or 0, prior.trade_id or 0) or None
+            if close_id is not None or remains_absent:
+                self._position_key_versions[key] = HedgeQuantityConflict(s_decimal_0, close_id, True)
+                return
         self._position_key_versions[key] = object()
 
     def _observe_position_absence(self, pair, positions, versions):
@@ -935,10 +962,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 if side not in seen:
                     prior = self.account_positions.get(position_key)
                     previous = versions.get(position_key)
-                    if prior is not None:
-                        previous = HedgeQuantityConflict(abs(prior.amount), self._position_trade_ids.get(position_key), True)
-                    elif isinstance(previous, HedgeQuantityConflict):
-                        previous = previous._replace(confirmed_absent=True)
+                    last_id = self._position_trade_ids.get(position_key)
+                    if isinstance(previous, HedgeQuantityConflict):
+                        previous = previous._replace(trade_id=previous.trade_id or last_id, confirmed_absent=True)
+                    elif prior is not None:
+                        previous = HedgeQuantityConflict(abs(prior.amount), last_id, True)
                     else:
                         previous = object()
                     self._position_key_versions[position_key] = previous

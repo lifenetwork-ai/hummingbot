@@ -146,11 +146,18 @@ class RecoveryCoordinator:
                         if current is None or current['status'] != 'applying':
                             return
                     await self.finish(self.store.defer_proof, self.active_row, code)
+                except (AccessDenied, ControlConflict) as rejected:
+                    # Authority may change while exchange verification is in flight.
+                    # Resolve the receipt under the owner fence so the observer can continue.
+                    self.stage = 'defer_proof'
+                    error, code = rejected, rejected.code
                 except (SQLAlchemyError, DatabaseBusy) as defer_error:
                     if not _retryable_storage_error(defer_error):
                         raise
                     self._wait_for_storage(operation_id, 'defer_proof')
-                return
+                    return
+                else:
+                    return
             await self._record_failure(operation_id, code)
             sqlstate = getattr(getattr(error, 'orig', None), 'pgcode', None) if isinstance(error, SQLAlchemyError) else None
             self.host.log.warning('Recovery operation blocked code=%s stage=%s type=%s sqlstate=%s',

@@ -36,20 +36,24 @@ def spot_bill(index, size='.0001'):
                 ts=str(1700000010000 + index))
 
 
-@pytest.mark.parametrize('invalid_size', ['0', '-.02', 'NaN'])
-def test_invalid_rest_fill_does_not_consume_the_trade_id(acknowledged_spot, monkeypatch, invalid_size):
+@pytest.mark.parametrize('invalid', [dict(fillSz='0'), dict(fillSz='-.02'), dict(fillSz='NaN'),
+                                     dict(fillPx='0'), dict(side='sell'), dict(instId='ETH-USDT')])
+def test_invalid_rest_fill_does_not_consume_the_trade_id(acknowledged_spot, monkeypatch, invalid):
     context, exchange, _, order, _ = acknowledged_spot
     fetch = AsyncMock()
     monkeypatch.setattr(exchange, '_request_order_fills', fetch)
 
-    for size in (invalid_size, '.02', '.02'):
-        fetch.return_value = dict(code='0', data=[spot_bill(33, size)])
+    valid = spot_bill(33, '.02')
+    companion = spot_bill(34, '.01')
+    for index, row in enumerate((dict(valid, **invalid), valid, valid)):
+        fetch.return_value = dict(code='0', data=[row, companion])
         context.loop.run_until_complete(exchange._update_orders_fills([order]))
-        assert order.executed_amount_base == (Decimal(0) if size == invalid_size else Decimal('.02'))
+        assert order.executed_amount_base == (Decimal('.01') if index == 0 else Decimal('.03'))
 
     with context.manager.get_new_session() as db:
-        fill = db.query(TradeFill).filter_by(order_id=order.client_order_id).one()
-        assert fill.exchange_trade_id == '33' and fill.amount == Decimal('.02')
+        fills = db.query(TradeFill).filter_by(order_id=order.client_order_id).order_by(TradeFill.exchange_trade_id).all()
+        assert [(fill.exchange_trade_id, fill.amount, fill.price, fill.trade_type) for fill in fills] == [
+            ('33', Decimal('.02'), Decimal('100'), 'BUY'), ('34', Decimal('.01'), Decimal('100'), 'BUY')]
 
 
 def test_queued_fill_still_matches_the_tracked_native_order_before_commit(acknowledged_spot):
@@ -374,7 +378,7 @@ def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_ord
         status.update(state='filled' if outcome in ('filled', 'missing_fill') else 'canceled', accFillSz=quantity)
         if outcome in ('partial_cancel', 'filled'):
             fills.append(dict(tradeId='native-fill', billId='1', ordId='venue-auto', fillSz=quantity,
-                              fillPx='100', fee='-.01', feeCcy='USDT', ts='1700000001000'))
+                              instId='BTC-USDT', side='buy', fillPx='100', fee='-.01', feeCcy='USDT', ts='1700000001000'))
         if outcome == 'partial_cancel':
             status.update(state='partially_filled')
             context.loop.run_until_complete(exchange._update_order_status())

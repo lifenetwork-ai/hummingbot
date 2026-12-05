@@ -48,7 +48,7 @@ async def test_pending_fill_uses_the_saved_native_id_when_client_id_was_reused()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('archive', ['matches', 'wrong_id', 'missing'])
+@pytest.mark.parametrize('archive', ['matches', 'reused_id', 'wrong_id', 'missing'])
 async def test_pending_fill_checks_positive_archived_order_on_explicit_absence(archive):
     connector = OkxExchange('offline', 'offline', 'offline', trading_pairs=[], trading_required=False)
     _, snapshot, responses = pending_orders(1)
@@ -60,6 +60,10 @@ async def test_pending_fill_checks_positive_archived_order_on_explicit_absence(a
     native = dict(responses[item['id']]['data'][0], cTime=str(stamp), uTime=str(stamp + 10))
     if archive == 'wrong_id':
         native['ordId'] = 'other'
+    rows = [native] if archive != 'missing' else []
+    if archive == 'reused_id':
+        rows.insert(0, dict(native, ordId='2', cTime=str(stamp + 5000), uTime=str(stamp + 6000),
+                            state='canceled', accFillSz='0'))
     paths = []
 
     async def read(*, path_url, params, is_auth_required, **kwargs):
@@ -68,11 +72,11 @@ async def test_pending_fill_checks_positive_archived_order_on_explicit_absence(a
         if paths[-1] == 'order':
             return dict(code='51603', data=[])
         assert params['ordType'] == 'post_only' and int(params['begin']) <= stamp <= int(params['end'])
-        return dict(code='0', data=[native] if paths[-1] == 'orders-history-archive' and archive != 'missing' else [])
+        return dict(code='0', data=rows if paths[-1] == 'orders-history-archive' else [])
 
     connector._api_get = read
     proof = verify_pending_fills(snapshot, {'okx': RecoveryReader(connector)})
-    if archive == 'matches':
+    if archive in ('matches', 'reused_id'):
         assert await proof == [1]
     else:
         with pytest.raises(RecoveryBlocked, match='recovery_pending_fills_unproven'):

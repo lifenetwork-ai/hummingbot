@@ -375,19 +375,36 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         if order.exchange_order_id is not None:
             pages = fill_pages(partial(self._request_order_fills, order=order), order_id=order.exchange_order_id)
             async for page in pages:
-                yield [self._trade_update_from_fill(order, row) for row in page]
+                updates, invalid = [], 0
+                for row in page:
+                    try:
+                        updates.append(self._trade_update_from_fill(order, row))
+                    except (KeyError, ValueError, TypeError, ArithmeticError):
+                        invalid += 1
+                if invalid:
+                    self.logger().warning("Ignored %s invalid OKX fills for %s.", invalid, order.client_order_id)
+                yield updates
 
     def _trade_update_from_fill(self, order: InFlightOrder, fill_data) -> TradeUpdate:
+        if (fill_data.get("instId") != order.trading_pair or fill_data.get("side") != order.trade_type.name.lower()
+                or fill_data.get("clOrdId") not in (None, "", order.client_order_id)):
+            raise ValueError("OKX fill does not match the tracked instrument, side or client order ID")
+        amount = Decimal(fill_data["fillSz"])
+        price = Decimal(fill_data["fillPx"])
+        fee_amount = -Decimal(fill_data["fee"])
+        currency = fill_data["feeCcy"]
+        timestamp = fill_timestamp(fill_data, 'ts')
+        trade_id = fill_data["tradeId"]
+        if (not amount.is_finite() or amount <= 0 or not price.is_finite() or price <= 0
+                or not fee_amount.is_finite() or not currency or timestamp <= 0 or not trade_id):
+            raise ValueError("Invalid OKX fill values")
         fee = TradeFeeBase.new_spot_fee(
             fee_schema=self.trade_fee_schema(), trade_type=order.trade_type,
-            percent_token=fill_data["feeCcy"],
-            flat_fees=[TokenAmount(amount=-Decimal(fill_data["fee"]), token=fill_data["feeCcy"])])
+            percent_token=currency, flat_fees=[TokenAmount(amount=fee_amount, token=currency)])
         return TradeUpdate(
-            trade_id=str(fill_data["tradeId"]), client_order_id=order.client_order_id,
+            trade_id=str(trade_id), client_order_id=order.client_order_id,
             exchange_order_id=str(fill_data["ordId"]), trading_pair=order.trading_pair, fee=fee,
-            fill_base_amount=Decimal(fill_data["fillSz"]),
-            fill_quote_amount=Decimal(fill_data["fillSz"]) * Decimal(fill_data["fillPx"]),
-            fill_price=Decimal(fill_data["fillPx"]), fill_timestamp=fill_timestamp(fill_data, 'ts'))
+            fill_base_amount=amount, fill_quote_amount=amount * price, fill_price=price, fill_timestamp=timestamp)
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         try:

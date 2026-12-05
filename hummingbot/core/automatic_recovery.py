@@ -121,23 +121,29 @@ def decode_order_evidence(connector, order, actual):
 
 
 async def read_spot_terminal_history(connector, order):
-    actual = await _find_spot_history_order(connector, order)
+    actual, found_other_order = await _find_spot_history_order(connector, order)
     if actual is None and time.time() - order.creation_timestamp >= 7 * 86400 - 60:
-        actual = await _find_spot_history_order(connector, order, archive=True)
+        actual, archive_contains_other = await _find_spot_history_order(connector, order, archive=True)
+        found_other_order = found_other_order or archive_contains_other
     if actual is None:
+        if found_other_order:
+            raise SubmissionBlocked('recovery_order_identity_mismatch')
         raise OKXOrderNotFoundError('No positive order evidence in the bounded OKX history read')
     try:
         created_ms, updated_ms = int(actual['cTime']), int(actual['uTime'])
     except (KeyError, TypeError, ValueError, OverflowError):
         raise SubmissionBlocked('recovery_order_identity_mismatch') from None
     if (actual.get('tdMode') != 'cash' or actual.get('state') not in ('filled', 'canceled')
-            or abs(created_ms - int(order.creation_timestamp * 1000)) > 60000 or updated_ms < created_ms):
+            or abs(created_ms - int(order.creation_timestamp * 1000)) > 60000 or updated_ms < created_ms
+            or not matches_order_creation_time(actual, order)):
         raise SubmissionBlocked('recovery_order_identity_mismatch')
     return actual
 
 
 async def _find_spot_history_order(connector, order, *, archive=False):
     actual = None
+    found_other_order = False
+    native_id = order.exchange_order_id
     options = {'archive': True} if archive else {}
     for _ in range(MAX_ORDER_PROOF_PAGES):
         response = await connector._request_recovery_order_history(order, **options)
@@ -155,12 +161,21 @@ async def _find_spot_history_order(connector, order, *, archive=False):
                 if value <= 0 or cursor is not None and value >= cursor:
                     raise IOError('recovery_order_history_cursor_invalid')
                 cursor = value
-            if row.get('clOrdId') == order.client_order_id:
-                if actual is not None:
+            same_client = row.get('clOrdId') == order.client_order_id
+            if native_id:
+                if row.get('ordId') != native_id:
+                    found_other_order = found_other_order or same_client
+                    continue
+                if not same_client:
                     raise SubmissionBlocked('recovery_order_identity_mismatch')
-                actual = row
+            elif not same_client or not matches_order_creation_time(row, order):
+                # A previous order can have the same client ID and terms.
+                continue
+            if actual is not None:
+                raise SubmissionBlocked('recovery_order_identity_mismatch')
+            actual = row
         if len(rows) < PAGE_SIZE:
-            return actual
+            return actual, found_other_order
         options['after'] = str(cursor)
     raise IOError('recovery_order_history_scope_incomplete')
 
@@ -209,8 +224,11 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
                 raise SubmissionBlocked('recovery_fill_identity_mismatch')
             if (not raw.get('tradeId') or not raw.get('feeCcy') or not Decimal(str(raw.get('fee'))).is_finite()):
                 raise SubmissionBlocked('recovery_fill_fee_invalid')
-            trade = (connector._trade_update_from_fill(order, raw) if connector.name == 'okx'
-                     else connector._parse_trade_update(raw, order))
+            try:
+                trade = (connector._trade_update_from_fill(order, raw) if connector.name == 'okx'
+                         else connector._parse_trade_update(raw, order))
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                raise SubmissionBlocked('recovery_fill_values_invalid') from None
             if (not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0
                     or not trade.fill_price.is_finite() or trade.fill_price <= 0):
                 raise SubmissionBlocked('recovery_fill_values_invalid')

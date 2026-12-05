@@ -69,7 +69,9 @@ def test_cancel_ack_then_cold_restore_waits_for_pending_view_to_catch_up(owned, 
     assert not owned.store.read()['recovery_state'].get('halt')
     assert owned.owner._open_orders.await_count == 2
     assert owned.market._api_get.await_count == 4
-    assert owned.market._api_get.call_args_list[0].kwargs['params'] == {'instId': 'BTC-USDT', 'clOrdId': terminal['clOrdId']}
+    status_reads = [request.kwargs['params'] for request in owned.market._api_get.await_args_list
+                    if request.kwargs['path_url'] == '/api/v5/trade/order']
+    assert status_reads == [dict(instId=terminal['instId'], clOrdId=terminal['clOrdId'], ordId=terminal['ordId'])] * 2
     owned.market.cancel_all.assert_not_awaited()
     assert owned.market.tracking_states == before
     assert financial_rows(owned) == persisted

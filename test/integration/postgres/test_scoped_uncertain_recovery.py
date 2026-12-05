@@ -78,7 +78,8 @@ def test_not_found_keeps_isolation_and_positive_proofs_never_resend(managed_nati
     assert exchange.in_flight_orders['auto-order'].exchange_order_id is None
 
 
-def test_positive_spot_history_replay_settles_only_the_matching_attempt(managed_native):
+@pytest.mark.parametrize('older', [False, True], ids=['matching-creation', 'reused-id-before-creation'])
+def test_positive_spot_history_replay_settles_only_the_matching_attempt(managed_native, older):
     from hummingbot.model.order import Order
     from hummingbot.model.runtime_journal import SubmissionAttempt
     from hummingbot.model.trade_fill import TradeFill
@@ -87,7 +88,7 @@ def test_positive_spot_history_replay_settles_only_the_matching_attempt(managed_
     isolate(context, exchange, recorder)
     recovery = context.owner.automatic_recovery
     order = exchange.in_flight_orders['auto-order']
-    stamp = str(int(order.creation_timestamp * 1000))
+    stamp = str(int(order.creation_timestamp * 1000) - (15000 if older else 0))
     history = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy',
                    ordType='post_only', px='100', sz='.1', tdMode='cash', state='filled', accFillSz='.1',
                    cTime=stamp, uTime=stamp)
@@ -100,10 +101,12 @@ def test_positive_spot_history_replay_settles_only_the_matching_attempt(managed_
         context.loop.run_until_complete(recovery.step(core, force=True))
         context.loop.run_until_complete(recovery.step(core, force=True))
     with context.manager.get_new_session() as db:
-        assert db.get(SubmissionAttempt, 'auto-order').state == 'terminal'
-        assert not db.get(Order, 'auto-order').creation_pending
-        assert db.query(TradeFill).count() == 1
-    assert not recovery.isolated
+        saved = db.get(Order, order.client_order_id)
+        assert saved.creation_pending is older
+        assert saved.exchange_order_id == (None if older else history['ordId'])
+        assert db.get(SubmissionAttempt, order.client_order_id).state == ('uncertain' if older else 'terminal')
+        assert db.query(TradeFill).count() == (0 if older else 1)
+    assert recovery.isolated is older
     assert transport.call.await_count == 1
 
 

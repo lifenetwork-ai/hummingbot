@@ -30,6 +30,7 @@ def main():
         order = exchange.in_flight_orders['auto-order']
         order.update_exchange_order_id('venue-auto')
         trade = exchange._trade_update_from_fill(order, dict(tradeId='fill-auto', ordId='venue-auto',
+                                                             instId=order.trading_pair, side='buy',
                                                              fillSz='.1', fillPx='100', fee='-.01', feeCcy='USDT',
                                                              ts='1700000001000'))
 

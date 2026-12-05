@@ -2,7 +2,7 @@ import asyncio
 from copy import deepcopy
 from test.hummingbot.core.test_recovery import drawdown_checkpoint
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy import select, text
@@ -105,6 +105,73 @@ def test_recovery_observer_resumes_same_check_after_claim_io_timeout(recovering,
     asyncio.run(exercise())
     assert store.get(receipt['id'])['error'] == 'recovery_credentials_unavailable'
     assert not owner.lost
+
+
+@pytest.mark.parametrize('revoke', [False, True])
+def test_recovery_observer_handles_revoked_actor_while_deferring_proof(recovering, monkeypatch, revoke):
+    from test.integration.postgres.test_checkpoint_recovery import seed_checkpoint
+
+    from hummingbot.cli import recovery_runtime
+    from hummingbot.cli.recovery_runtime import RecoveryCoordinator
+    from hummingbot.cli.service import ServiceHost
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_checkpoint(store, orders=3, fills=2)
+    assert store.snapshot()['mode'] == 'verified_checkpoint'
+    admins = []
+    for identity in ('requester', 'remaining'):
+        email = identity + '@example.com'
+        store.access.add_account(ADMIN, email=email, role='admin', request_id='add-' + identity)
+        admins.append(store.access.resolve_google(dict(email=email, sub=identity), bind=True))
+    actor, remaining = admins
+    operation = store.request('recovery_check', 'review', {'expected_version': 0}, actor, 'review')
+    host = ServiceHost.__new__(ServiceHost)
+    host.store, host.owner, host.log = store.state, owner, MagicMock()
+    host.running = False
+    host.start_task = host.recovery_task = None
+    host.hb = SimpleNamespace(trading_core=SimpleNamespace(strategy=None, _is_running=False,
+                                                           connector_manager=SimpleNamespace(connectors={})))
+    host.funding = SimpleNamespace(credentials_changed=AsyncMock())
+    host.managed_credentials = SimpleNamespace(configs={}, reload=AsyncMock())
+
+    async def exercise():
+        reading, release = asyncio.Event(), asyncio.Event()
+        coordinator = host.recovery_coordinator = RecoveryCoordinator(host)
+
+        async def timed_out(*args, **kwargs):
+            reading.set()
+            await release.wait()
+            raise TimeoutError('exchange read expired')
+
+        monkeypatch.setattr(recovery_runtime, 'verify_segment', timed_out)
+        try:
+            assert await host.observe_recovery_operation(store.state.read())
+            await asyncio.wait_for(reading.wait(), 4)
+            if revoke:
+                store.access.change_account(remaining, actor.id, active=False, expected_version=actor.account_version,
+                                            request_id='revoke')
+            release.set()
+            await asyncio.wait_for(host.recovery_task, 4)
+            assert await host.observe_recovery_operation(store.state.read())
+            assert host.recovery_task is None
+        finally:
+            release.set()
+            if host.recovery_task is not None:
+                await asyncio.gather(host.recovery_task, return_exceptions=True)
+            await coordinator.close()
+
+    asyncio.run(exercise())
+    receipt = store.get(operation['id'])
+    recovery = store.state.read()['recovery_state']
+    assert recovery['halt'] and not owner.lost
+    if revoke:
+        assert receipt['status'] == 'failed' and receipt['error'] == 'account_disabled'
+        assert 'recovery_operation' not in recovery
+    else:
+        assert receipt['status'] == 'applying' and receipt['result']['stage'] == 'waiting_for_exchange'
+        assert recovery['recovery_operation']['id'] == operation['id']
 
 
 @pytest.mark.parametrize('role', ['read', 'write'])

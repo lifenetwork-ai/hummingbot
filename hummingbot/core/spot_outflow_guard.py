@@ -537,6 +537,7 @@ class SpotOutflowGuard:
         if (str(final.get("code")) != "0" or len(final.get("data", [])) != 1
                 or any(final["data"][0].get(key) != first.get(key) for key in keys)):
             raise ValueError("Order changed during terminal proof")
+        proved_fills = [connector._trade_update_from_fill(order, raw) for raw in fills.values()]
         self.terminal_stages[client_id] = 'recording'
         recorder = MarketsRecorder._shared_instance
         async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
@@ -557,8 +558,7 @@ class SpotOutflowGuard:
                 if cancelled is not None:
                     raise cancelled
             pending_fills = []
-            for raw in fills.values():
-                fill = connector._trade_update_from_fill(order, raw)
+            for fill in proved_fills:
                 native = order.order_fills.get(fill.trade_id)
                 # Websocket order updates may carry a different timestamp
                 # from REST fills. The recorder deduplicates the execution

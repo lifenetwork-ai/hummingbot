@@ -119,10 +119,13 @@ async def test_first_exchange_id_still_arrives_when_cancel_precedes_open(connect
 async def test_order_fill_poll_reads_older_bills_for_both_markets(connector):
     order = track(connector, state=OrderState.OPEN)
     fill_size = '.0001'
+    symbol = order.trading_pair
     if isinstance(connector, OkxPerpetualDerivative):
         connector._contract_sizes[order.trading_pair] = Decimal(fill_size)
         fill_size = '1'
-    bills = [dict(tradeId=str(i), billId=str(20000 + i), ordId=order.exchange_order_id, posSide='long',
+        symbol += '-SWAP'
+    bills = [dict(tradeId=str(i), billId=str(20000 + i), ordId=order.exchange_order_id,
+                  instId=symbol, side=order.trade_type.name.lower(), posSide='long',
                   fillSz=fill_size, fillPx='100', fee='-.00001', feeCcy='USDT', ts=str(125000 + i))
              for i in range(201, 0, -1)]
     cursors = []

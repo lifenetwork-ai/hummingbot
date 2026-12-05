@@ -212,6 +212,7 @@ async def test_same_millisecond_close_and_reopen_order_by_native_trade_id(update
     await read_positions(connector, flat)
     apply = connector._process_account_position_event if update == 'ws' else lambda row: read_positions(connector, row)
     await apply(dict(opened, uTime='1200'))
+    await apply(dict(opened, tradeId='20', uTime='1200'))
     assert controller._reduction_venue() == (0, 0)
     await apply(reopened)
     assert controller._reduction_venue() == (Decimal('.8'), 0)
@@ -271,6 +272,40 @@ async def test_hedge_conflict_does_not_restore_capacity_from_an_older_trade():
 
     await read_positions(connector, dict(stale, tradeId='21'))
     assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
+@pytest.mark.asyncio
+async def test_signed_position_omission_cannot_be_undone_by_an_equal_trade_id():
+    controller, connector = configured()
+    opened = dict(position(amount='8'), uTime='1200', tradeId='20')
+    await read_positions(connector, opened)
+    await read_positions(connector)
+    absence = dict(connector.position_absence_times)
+
+    await read_positions(connector, opened)
+    assert controller._reduction_venue() == (0, 0)
+    assert connector.position_absence_times[('BTC-USDT', PositionSide.LONG)] == absence[('BTC-USDT', PositionSide.LONG)]
+
+    await read_positions(connector, dict(opened, tradeId='21'))
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
+@pytest.mark.asyncio
+async def test_conflict_keeps_the_newest_private_trade_until_signed_confirmation():
+    controller, connector = configured()
+    await read_positions(connector, dict(position(amount='2'), uTime='1200', tradeId='20'))
+    await connector._process_account_position_event(dict(position(amount='1'), uTime='1200'))
+    await connector._process_account_position_event(dict(position(amount='0'), uTime='1200', tradeId='22'))
+    # A subsequent undated trade ID must not erase the newer numbered observation.
+    await connector._process_account_position_event(dict(position(amount='1'), uTime='1200'))
+
+    await read_positions(connector, dict(position(amount='8'), uTime='1200', tradeId='21'))
+    assert [entry.amount for entry in connector.account_positions.values()] == [Decimal('.2')]
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+
+    await read_positions(connector, dict(position(amount='0'), uTime='1200', tradeId='22'))
+    assert controller._reduction_venue() == (0, 0)
 
 
 @pytest.mark.asyncio
