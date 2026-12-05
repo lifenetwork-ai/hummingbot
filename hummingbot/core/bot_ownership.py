@@ -2382,9 +2382,13 @@ class BotOwnership:
                 self.spot_outflow.reason_code = "spot_outflow_fill_invalid"
 
     @staticmethod
-    async def _refresh_cleanup_fills(connector, order):
+    async def _refresh_cleanup_fills(connector, order, recorder):
         loop = asyncio.get_running_loop()
         remaining_read = 5
+        # A restored tracker can remember an execution without its ledger row.
+        # Only replay those receipts, and only from validated signed history.
+        tracked = set(order.order_fills)
+        missing = tracked - await recorder.cleanup_fill_ids(connector, order.client_order_id) if tracked else set()
         async with aclosing(connector._trade_update_pages(order)) as pages:
             while True:
                 started = loop.time()
@@ -2396,7 +2400,8 @@ class BotOwnership:
                 # Commit each validated page before fetching the next one.
                 # A later transport failure leaves these fills available to Retry.
                 for fill in page:
-                    await connector._order_tracker.apply_trade_update(fill)
+                    await connector._order_tracker.apply_trade_update(fill, restore_cleanup_receipt=fill.trade_id in missing)
+                    missing.discard(fill.trade_id)
 
     @staticmethod
     async def _refresh_orders(connector, orders, *, limiter=None, terminal_guard=None, local_rejection=None,
@@ -2442,7 +2447,7 @@ class BotOwnership:
                         order.update_exchange_order_id(status.exchange_order_id)
                     recorder = MarketsRecorder.service_recorder_for(connector)
                     if recorder is not None and recorder.cleanup_operation_id is not None:
-                        await BotOwnership._refresh_cleanup_fills(connector, order)
+                        await BotOwnership._refresh_cleanup_fills(connector, order, recorder)
                     else:
                         fills = await asyncio.wait_for(
                             shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)

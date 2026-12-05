@@ -256,7 +256,7 @@ class ClientOrderTracker:
                     fill_timestamp=trade_update.fill_timestamp,
                 )
 
-    async def apply_trade_update(self, update: TradeUpdate):
+    async def apply_trade_update(self, update: TradeUpdate, *, restore_cleanup_receipt=False):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import SubmissionBlocked
         recorder = MarketsRecorder.service_recorder_for(self._connector)
@@ -270,11 +270,17 @@ class ClientOrderTracker:
                     return
                 previous = order.order_fills.get(update.trade_id)
                 if previous is not None:
+                    if previous.exchange_order_id != update.exchange_order_id:
+                        return
                     # WS and REST can report different timestamps for the same
                     # execution. Conflicting economic values need reconciliation.
-                    if previous.exchange_order_id == update.exchange_order_id and not previous.same_economics(update):
+                    if not previous.same_economics(update):
                         owner.require_recovery('recovery_fill_conflict', component=self._connector.name)
                         raise SubmissionBlocked('recovery_fill_conflict')
+                    if (restore_cleanup_receipt and recorder.cleanup_operation_id is not None
+                            and order.exchange_order_id == update.exchange_order_id):
+                        async with recorder.native_order_lock(self._connector, owner, operation='fill'):
+                            await self.persist_proved_trade(recorder, order, update)
                     return
                 async with recorder.native_order_lock(self._connector, owner, operation='fill'):
                     await self._apply_recorded_trade_update(recorder, update)
@@ -581,14 +587,17 @@ class ClientOrderTracker:
     def _cleanup_fills_complete(self, order, update):
         if not update.exchange_order_id or order.exchange_order_id not in (None, update.exchange_order_id):
             return False
-        if update.new_state == OrderState.FILLED:
-            return order.executed_amount_base == order.amount
         venue_order = (update.misc_updates or {}).get('venue_order') or {}
         try:
             filled = Decimal(venue_order['accFillSz'])
             if self._connector.name == 'okx_perpetual':
                 filled = self._connector._format_size_to_amount(order.trading_pair, filled)
-            return filled.is_finite() and 0 <= filled <= order.amount and order.executed_amount_base == filled
+            if (not filled.is_finite() or not 0 <= filled <= order.amount or order.executed_amount_base != filled
+                    or (update.new_state == OrderState.FILLED and filled != order.amount)):
+                return False
+            return (all(key == fill.trade_id and fill.exchange_order_id == update.exchange_order_id
+                        for key, fill in order.order_fills.items())
+                    and sum(fill.fill_base_amount for fill in order.order_fills.values()) == filled)
         except (KeyError, ValueError, TypeError, ArithmeticError):
             return False
 
@@ -646,8 +655,15 @@ class ClientOrderTracker:
             tracking = dict(self._connector.tracking_states)
             if order.client_order_id in tracking:
                 tracking[order.client_order_id] = staged.to_json()
-            cancelled = await recorder.persist_order_update(self._connector, events, tracking,
-                                                            defer_ack_contention=defer_ack_contention)
+            if cleanup_terminal:
+                recorded, cancelled = await recorder.persist_cleanup_terminal(self._connector, order, events, tracking)
+                if not recorded:
+                    if cancelled is not None:
+                        raise cancelled
+                    return
+            else:
+                cancelled = await recorder.persist_order_update(self._connector, events, tracking,
+                                                                defer_ack_contention=defer_ack_contention)
 
         order.update_with_order_update(update)
         if cleanup_terminal:

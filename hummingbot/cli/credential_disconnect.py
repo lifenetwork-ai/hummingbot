@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.control_errors import ControlConflict
+from hummingbot.core.utils.read_retry import retryable_http_error
 
 
 class DisconnectCoordinator:
@@ -100,7 +101,7 @@ class DisconnectCoordinator:
                 code = "owner_unavailable"
             elif isinstance(error, SQLAlchemyError):
                 code = "database_unavailable"
-            elif isinstance(error, (ConnectionError, ClientConnectionError, TimeoutError)):
+            elif isinstance(error, (ConnectionError, ClientConnectionError, TimeoutError)) or retryable_http_error(error):
                 code = "exchange_unavailable"
             else:
                 code = getattr(error, "code", "cleanup_failed")

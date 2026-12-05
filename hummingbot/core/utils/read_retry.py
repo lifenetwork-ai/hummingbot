@@ -17,14 +17,22 @@ def _http_status(error):
     return int(status[1]) if status else None
 
 
+def _retryable_http_status(status):
+    return status is not None and (status in (408, 429) or 500 <= status < 600)
+
+
+def retryable_http_error(error):
+    return isinstance(error, (OSError, ClientResponseError)) and _retryable_http_status(_http_status(error))
+
+
 def transient_read(error):
     if isinstance(error, ClientResponseError):
-        return error.status in (408, 429) or 500 <= error.status < 600
+        return _retryable_http_status(error.status)
     if isinstance(error, (TimeoutError, ClientConnectionError)):
         return True
     if isinstance(error, OSError):
         status = _http_status(error)
-        return status is None or status in (408, 429) or 500 <= status < 600
+        return status is None or _retryable_http_status(status)
     return False
 
 

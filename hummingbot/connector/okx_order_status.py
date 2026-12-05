@@ -44,7 +44,7 @@ async def fill_pages(request_page, *, order_id=None):
 
 def order_update_evidence(order, row):
     evidence = ({'venue_order': row} if getattr(order, '_managed_recovery_order', False)
-                or row.get('state') in ('canceled', 'mmp_canceled') else {})
+                or row.get('state') in ('filled', 'canceled', 'mmp_canceled') else {})
     if row.get('clOrdId') == order.client_order_id:
         stamp = venue_update_ms(row)
         if stamp:

@@ -256,11 +256,14 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
     return update, list(observed.values())
 
 
-def durable_fills(connection, identity, trades, *, missing_ok=False):
+def durable_fills(connection, identity, trades, *, missing_ok=False, market=None, trade_type=None):
     from hummingbot.connector.markets_recorder import MarketsRecorder
     from hummingbot.model.trade_fill import TradeFill
-    fills = connection.execute(select(*TradeFill.__table__.c).where(TradeFill.order_id == identity).limit(1001)).mappings().all()
     expected = {trade.trade_id: trade for trade in trades}
+    query = select(*TradeFill.__table__.c).where(TradeFill.order_id == identity)
+    if market is not None:
+        query = query.where(TradeFill.market == market)
+    fills = connection.execute(query.limit(len(expected) + 1)).mappings().all()
     if len(fills) != len(expected) or {fill['exchange_trade_id'] for fill in fills} != expected.keys():
         if missing_ok:
             return False
@@ -269,6 +272,7 @@ def durable_fills(connection, identity, trades, *, missing_ok=False):
         trade = expected[fill['exchange_trade_id']]
         if (fill['amount'] != trade.fill_base_amount or fill['price'] != trade.fill_price
                 or fill['symbol'] != trade.trading_pair
+                or (trade_type is not None and fill['trade_type'] != trade_type)
                 or not MarketsRecorder._same_trade_fee(fill['trade_fee'], trade.fee.to_json())):
             raise SubmissionBlocked('recovery_fill_conflict')
     return True

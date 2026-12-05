@@ -1879,18 +1879,44 @@ class MarketsRecorder:
             self._stage_order_status(session, event_tag, market, evt)
 
     async def persist_order_update(self, market, events, tracking_states, *, defer_ack_contention=False):
-        def stage(session):
-            for tag, payload in events:
-                if tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated):
-                    self._stage_order_creation(session, tag.value, market, payload, tracking_states=tracking_states,
-                                               coalesce_snapshot=len(events) == 1)
-                else:
-                    self._stage_order_status(session, tag.value, market, payload, tracking_states=tracking_states,
-                                             coalesce_snapshot=len(events) == 1)
-
         _, cancelled = await self._run_native_write(
-            stage, defer_contention=OrderAcknowledgementBusy if defer_ack_contention else None)
+            self._stage_order_update, market, events, tracking_states,
+            defer_contention=OrderAcknowledgementBusy if defer_ack_contention else None)
         return cancelled
+
+    def _stage_order_update(self, session, market, events, tracking_states):
+        for tag, payload in events:
+            if tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated):
+                self._stage_order_creation(session, tag.value, market, payload, tracking_states=tracking_states,
+                                           coalesce_snapshot=len(events) == 1)
+            else:
+                self._stage_order_status(session, tag.value, market, payload, tracking_states=tracking_states,
+                                         coalesce_snapshot=len(events) == 1)
+
+    async def persist_cleanup_terminal(self, market, order, events, tracking_states):
+        from hummingbot.core.automatic_recovery import durable_fills
+        from hummingbot.core.order_submission_guard import SubmissionBlocked
+
+        def stage(session):
+            try:
+                durable = durable_fills(session, order.client_order_id, fills, missing_ok=True,
+                                        market=market.display_name, trade_type=order.trade_type.name)
+            except SubmissionBlocked:
+                return False
+            if durable:
+                self._stage_order_update(session, market, events, tracking_states)
+            return durable
+
+        fills = tuple(order.order_fills.values())
+        return await self._run_native_write(stage)
+
+    async def cleanup_fill_ids(self, market, order_id):
+        def read():
+            with self._sql_manager.get_new_session() as session:
+                return set(session.scalars(select(TradeFill.exchange_trade_id).where(
+                    TradeFill.market == market.display_name, TradeFill.order_id == order_id)))
+
+        return await asyncio.to_thread(read)
 
     @trace_runtime('order.terminal', order_parameter='evt')
     def _stage_order_status(self, session, event_tag, market, evt, *, tracking_states=None, coalesce_snapshot=False,

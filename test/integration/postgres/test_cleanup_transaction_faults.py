@@ -5,7 +5,7 @@ from test.integration.postgres.test_cleanup_fill_checkpoint import prepare
 from test.integration.postgres.test_cleanup_send_authority import prepare as prepare_owned_cleanup
 from test.integration.postgres.test_credential_disconnect import disconnect, loaded
 from test.integration.postgres.test_credential_store import managed as managed_fixture
-from test.integration.postgres.test_ownership import owned as owned_fixture
+from test.integration.postgres.test_ownership import assistant, owned as owned_fixture
 from test.integration.postgres.test_recorder import fill, recording as recording_fixture
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -26,6 +26,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 from hummingbot.core.event.events import MarketEvent, SellOrderCompletedEvent
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.credential_store import CredentialStore
+from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.position import Position
@@ -391,6 +392,120 @@ def test_cleanup_terminal_without_receipts_remains_in_scope_until_readback(owned
         amount = Decimal(filled_size) * Decimal('.01')
         assert db.query(TradeFill).one().amount == amount
         assert db.get(Position, 'held-long').amount == Decimal('.1') - amount
+
+
+@pytest.mark.parametrize('durable_fill', [True, False])
+def test_cleanup_validates_restored_fills_against_ledger_before_finalizing(owned, durable_fill):
+    exchange, order, store, runtime = cleanup_context(owned)
+    run = owned.loop.run_until_complete
+    run(acknowledge(exchange, order))
+    receipt = exchange._parse_trade_update(filled(order), order)
+    if durable_fill:
+        run(exchange._order_tracker.apply_trade_update(receipt))
+    else:
+        retained = type(order).from_json(order.to_json())
+        assert retained.update_with_trade_update(receipt)
+        with owned.manager.get_new_session() as db, db.begin():
+            state = db.query(MarketState).filter_by(market=exchange.name, config_file_path='test.yml').one()
+            state.saved_state = {**state.saved_state, order.client_order_id: retained.to_json()}
+
+    owner = owned.owner
+    snapshot = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    restored = runtime.restore_orders(exchange, snapshot['tracking_states'][0]['saved_state'],
+                                      {order.client_order_id: snapshot['orders'][0]})[order.client_order_id]
+    assert restored.executed_amount_base == Decimal('.05')
+    runtime.orders = {order.client_order_id: (exchange, restored)}
+    status = dict(canceled_status(order, order.client_order_id), accFillSz='5')
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    run(owner._refresh_orders(exchange, [restored]))
+    pending = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    assert [row['id'] for row in pending['orders']] == ([] if durable_fill else [order.client_order_id])
+    assert owned.manager.persistence_healthy
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == int(durable_fill)
+        assert db.get(Position, 'held-long').amount == (Decimal('.05') if durable_fill else Decimal('.1'))
+
+    exchange._request_order_fills.return_value = {'code': '0', 'data': [filled(order)]}
+    run(runtime.cancel_orders())
+    assert not store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
+    assert restored.executed_amount_base == Decimal('.05')
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).one().amount == Decimal('.05')
+        assert db.get(Position, 'held-long').amount == Decimal('.05')
+        assert db.get(Order, order.client_order_id).last_status == 'OrderCancelled'
+
+
+def test_cleanup_cannot_count_the_same_durable_fill_twice(owned):
+    exchange, order, store, runtime = cleanup_context(owned)
+    run = owned.loop.run_until_complete
+    run(acknowledge(exchange, order))
+    receipt = exchange._parse_trade_update(filled(order), order)
+    run(exchange._order_tracker.apply_trade_update(receipt))
+    with owned.manager.get_new_session() as db, db.begin():
+        state = db.query(MarketState).filter_by(market=exchange.name, config_file_path='test.yml').one()
+        saved = state.saved_state[order.client_order_id]
+        state.saved_state = {**state.saved_state, order.client_order_id: {
+            **saved, 'executed_amount_base': '.1',
+            'order_fills': {**saved['order_fills'], 'other-key': receipt.to_json()},
+        }}
+    owner = owned.owner
+    snapshot = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    restored = runtime.restore_orders(exchange, snapshot['tracking_states'][0]['saved_state'],
+                                      {order.client_order_id: snapshot['orders'][0]})[order.client_order_id]
+    status = dict(canceled_status(order, order.client_order_id), accFillSz='10')
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    run(owner._refresh_orders(exchange, [restored]))
+    pending = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    assert [row['id'] for row in pending['orders']] == [order.client_order_id]
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).one().amount == Decimal('.05')
+        assert db.get(Position, 'held-long').amount == Decimal('.05')
+
+
+@pytest.mark.parametrize('venue_cumulative', ['10', '5', None])
+def test_cleanup_filled_status_requires_matching_native_cumulative_quantity(owned, venue_cumulative):
+    exchange, order, store, _ = cleanup_context(owned)
+    run = owned.loop.run_until_complete
+    run(acknowledge(exchange, order))
+    status = dict(canceled_status(order, order.client_order_id), state='filled', accFillSz=venue_cumulative)
+    if venue_cumulative is None:
+        del status['accFillSz']
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': [filled(order, fillSz='10')]})
+    run(owned.owner._refresh_orders(exchange, [order]))
+    snapshot = store.disconnect_snapshot('disconnect', owned.owner.owner_uuid, owned.owner.generation)
+    assert bool(snapshot['orders']) is (venue_cumulative != '10')
+    with owned.manager.get_new_session() as db:
+        assert (db.get(Order, order.client_order_id).last_status == 'SellOrderCompleted') is (venue_cumulative == '10')
+        assert db.query(TradeFill).one().amount == Decimal('.1')
+
+
+@pytest.mark.parametrize('http_status', [401, 429, 503])
+def test_disconnect_classifies_rest_assistant_http_failures(owned, http_status, monkeypatch):
+    exchange, order, store, runtime = cleanup_context(owned)
+    run = owned.loop.run_until_complete
+    run(acknowledge(exchange, order))
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [canceled_status(order, order.client_order_id)]})
+    rest, transport = assistant()
+    rest._auth = SimpleNamespace(rest_authenticate=AsyncMock(side_effect=lambda request: request))
+    response = transport.call.return_value
+    response.status = http_status
+    response.text = AsyncMock(return_value='{"code":"offline", "data":[]}')
+    monkeypatch.setattr(exchange._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest))
+    runtime.prepare = AsyncMock()
+    runtime.shutdown = AsyncMock()
+    assert not run(DisconnectCoordinator(store, owned.owner, runtime).run('disconnect'))
+    assert transport.call.await_count == 1
+    result = store.operation('disconnect')['result']
+    if http_status == 401:
+        assert result['stage'] == 'action_required' and result['operator_action_required']
+    else:
+        assert (result['stage'], result['reason_code']) == ('waiting_for_dependency', 'exchange_unavailable')
+        assert result['next_retry_at'] and not result['operator_action_required']
 
 
 @pytest.mark.parametrize('route', ['per-order', 'pair-history'])

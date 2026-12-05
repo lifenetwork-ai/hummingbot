@@ -3,6 +3,8 @@ import asyncio
 import time
 from decimal import Decimal
 
+from aiohttp import ClientResponseError
+
 from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.cleanup_authority import CleanupOrderScope, cleanup_order_scope
@@ -196,7 +198,7 @@ class CleanupExchangeRuntime:
             for connector, order in pending:
                 try:
                     await self._refresh_order(connector, order, deadline)
-                except (OSError, CredentialAdapterError) as error:
+                except (OSError, ClientResponseError, CredentialAdapterError) as error:
                     # Preserve successful proofs from this pass even when a
                     # different order needs another readback on Retry.
                     first_error = first_error or error
