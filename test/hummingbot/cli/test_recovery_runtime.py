@@ -13,6 +13,7 @@ from hummingbot.cli.recovery_runtime import RecoveryCoordinator, RecoveryReader
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.recovery import RecoveryBlocked
+from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 
 
 def coordinator(monkeypatch, *, action='recovery_check'):
@@ -56,6 +57,35 @@ async def test_recovery_retries_storage_contention_without_replaying_a_reset(mon
         module.verify_exchange.assert_awaited_once()
         assert store.claim.call_count == (2 if stage == 'claim' else 1)
         assert store.fail.call_count == (0 if stage == 'claim' else 2)
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_observer_retries_failure_receipt_after_io_timeout_without_repeating_reset(monkeypatch):
+    from hummingbot.cli.service import ServiceHost
+
+    instance, store = coordinator(monkeypatch, action='recovery_reset')
+    host = instance.host
+    host.recovery_task, host.recovery_coordinator = None, instance
+    store.snapshot.return_value['mode'] = 'verified_checkpoint'
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value={'verified': True}))
+    timeout = OperationalError('', {}, DatabaseIOTimeout(), connection_invalidated=True)
+    store.finish_reset.side_effect = timeout
+    store.fail.side_effect = [timeout, None]
+    row = {'recovery_state': {'recovery_operation': {'id': 'op', 'action': 'recovery_reset'}}}
+    try:
+        await ServiceHost.observe_recovery_operation(host, row)
+        await host.recovery_task
+        assert instance.pending_failure == ('op', 'recovery_check_unavailable')
+        await ServiceHost.observe_recovery_operation(host, row)
+        await ServiceHost.observe_recovery_operation(host, row)
+        await host.recovery_task
+        await ServiceHost.observe_recovery_operation(host, row)
+        assert instance.pending_failure is None and host.recovery_task is None
+        store.finish_reset.assert_called_once()
+        store.claim.assert_called_once()
+        assert store.fail.call_count == 2
     finally:
         await instance.close()
 

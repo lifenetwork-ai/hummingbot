@@ -175,6 +175,13 @@ class Exchange:
         self.cleanup_barrier_hits.append(dict(stage=stage, clOrdId=self.cleanup_close_id, at_ms=millis()))
         await self.cleanup_release.wait()
 
+    def _lookup_order(self, fields):
+        order = self.orders.get(fields.get('clOrdId'))
+        native_id = fields.get('ordId')
+        if native_id and (order is None or native_id != order['ordId']):
+            order = next((item for item in self.orders.values() if item['ordId'] == native_id), None)
+        return order
+
     def event(self, order, fill=None):
         message = copy.deepcopy(self.fixtures["order_event"])
         message["arg"]["instId"] = order["instId"]
@@ -533,7 +540,7 @@ class Exchange:
                     and begin <= int(fill['ts']) <= end and (after is None or int(fill['billId']) < after)]
             return self.ok(rows[:min(100, int(query.get('limit', '100')))])
         if path == "/api/v5/trade/order" and method == "GET":
-            order = self.orders.get(request.query.get("clOrdId"))
+            order = self._lookup_order(request.query)
             await self._delay_terminal_read(order, observed)
             if order is None:
                 return web.json_response({"code": "51603", "msg": "order absent", "data": []})
@@ -639,11 +646,12 @@ class Exchange:
                 await asyncio.sleep(self.cancel_delay_seconds)
             result = []
             for item in data if isinstance(data, list) else [data]:
-                order = self.orders.get(item["clOrdId"])
+                order = self._lookup_order(item)
                 if order is None:
-                    result.append({"clOrdId": item["clOrdId"], "ordId": "", "sCode": "51400", "sMsg": "Order does not exist"})
+                    result.append({"clOrdId": item.get("clOrdId", ""), "ordId": item.get("ordId", ""),
+                                   "sCode": "51400", "sMsg": "Order does not exist"})
                     if activity:
-                        activity.cancel_stage(cancel_request_id, (item['clOrdId'],), 'not_found')
+                        activity.cancel_stage(cancel_request_id, (item.get('clOrdId', ''),), 'not_found')
                     continue
                 spec = self.fill_on_cancel.pop(order['clOrdId'], None)
                 was_live = order['state'] in ('live', 'partially_filled')

@@ -255,6 +255,25 @@ async def test_conflicting_same_ms_hedge_quantities_fence_inflight_rest_and_wait
 
 
 @pytest.mark.asyncio
+async def test_hedge_conflict_does_not_restore_capacity_from_an_older_trade():
+    controller, connector = configured()
+    await read_positions(connector, dict(position(amount='2'), uTime='1200', tradeId='20'))
+    await connector._process_account_position_event(dict(position(amount='1'), uTime='1200'))
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+
+    stale = dict(position(amount='8'), uTime='1200', tradeId='19')
+    await connector._process_account_position_event(stale)
+    await read_positions(connector, stale)
+    assert [entry.amount for entry in connector.account_positions.values()] == [Decimal('.2')]
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+
+    await read_positions(connector, dict(stale, tradeId='21'))
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
+@pytest.mark.asyncio
 async def test_same_millisecond_reopen_without_trade_ids_requires_a_signed_position_read():
     controller, connector = configured()
     before = dict(position(amount='8'), uTime='1199')

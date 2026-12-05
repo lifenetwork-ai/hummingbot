@@ -36,6 +36,18 @@ def pending_orders(count):
 
 
 @pytest.mark.asyncio
+async def test_pending_fill_uses_the_saved_native_id_when_client_id_was_reused():
+    connector, snapshot, responses = pending_orders(1)
+    filled = responses['client-0']['data'][0]
+    later = dict(filled, ordId='2', state='live', accFillSz='0')
+
+    async def read(*, params, **kwargs):
+        return dict(code='0', data=[filled if params.get('ordId') == '1' else later])
+
+    assert await verify_pending_fills(snapshot, {'okx': SimpleNamespace(connector=connector, _api_get=read)}) == [1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('archive', ['matches', 'wrong_id', 'missing'])
 async def test_pending_fill_checks_positive_archived_order_on_explicit_absence(archive):
     connector = OkxExchange('offline', 'offline', 'offline', trading_pairs=[], trading_required=False)

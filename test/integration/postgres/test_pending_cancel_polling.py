@@ -36,6 +36,22 @@ def spot_bill(index, size='.0001'):
                 ts=str(1700000010000 + index))
 
 
+@pytest.mark.parametrize('invalid_size', ['0', '-.02', 'NaN'])
+def test_invalid_rest_fill_does_not_consume_the_trade_id(acknowledged_spot, monkeypatch, invalid_size):
+    context, exchange, _, order, _ = acknowledged_spot
+    fetch = AsyncMock()
+    monkeypatch.setattr(exchange, '_request_order_fills', fetch)
+
+    for size in (invalid_size, '.02', '.02'):
+        fetch.return_value = dict(code='0', data=[spot_bill(33, size)])
+        context.loop.run_until_complete(exchange._update_orders_fills([order]))
+        assert order.executed_amount_base == (Decimal(0) if size == invalid_size else Decimal('.02'))
+
+    with context.manager.get_new_session() as db:
+        fill = db.query(TradeFill).filter_by(order_id=order.client_order_id).one()
+        assert fill.exchange_trade_id == '33' and fill.amount == Decimal('.02')
+
+
 def test_queued_fill_still_matches_the_tracked_native_order_before_commit(acknowledged_spot):
     context, exchange, _, order, _ = acknowledged_spot
     tracker = exchange._order_tracker

@@ -31,7 +31,8 @@ async def verify_pending_fills(snapshot, readers):
     async def verify(item):
         order = InFlightOrder.from_json(item['executor']['custom_info']['held_position_orders'][0])
         response = await asyncio.wait_for(reader._api_get(
-            path_url=OKX_ORDER_DETAILS_PATH, params=dict(instId=item['pair'], clOrdId=item['id']),
+            path_url=OKX_ORDER_DETAILS_PATH,
+            params=dict(instId=item['pair'], clOrdId=item['id'], ordId=order.exchange_order_id),
             is_auth_required=True, return_err=True, limit_id=OKX_ORDER_DETAILS_LIMIT_ID), 10)
         if isinstance(response, dict) and response.get('code') not in ('0', '51603'):
             raise RecoveryBlocked('recovery_exchange_unavailable')

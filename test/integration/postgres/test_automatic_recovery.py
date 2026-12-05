@@ -212,15 +212,25 @@ def test_verified_stopped_handover_releases_only_prior_runtime_fence(owned, monk
         successor.release()
 
 
-def test_delayed_submission_ack_preserves_partial_fill_in_runtime_and_checkpoint(managed_native, monkeypatch):
+@pytest.mark.parametrize('stale', [False, True], ids=['matching-fill', 'reused-client-id'])
+def test_delayed_submission_ack_preserves_only_the_matching_fill(managed_native, monkeypatch, stale):
     from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
     from hummingbot.model.market_state import MarketState
+    from hummingbot.model.order import Order
     from hummingbot.model.trade_fill import TradeFill
 
     context, exchange, _, _ = managed_native
     order = exchange.in_flight_orders['auto-order']
+    order._local_submission_in_progress = True
     updates = []
     submit = exchange._order_tracker.process_order_update
+    created = int(order.creation_timestamp * 1000)
+    execution = created - 120000 if stale else created + 2000
+    native = dict(instId='BTC-USDT', side='buy', clOrdId=order.client_order_id, ordId='111' if stale else '222',
+                  tdMode='cash', ordType='post_only', state='partially_filled', sz='.1', px='100', accFillSz='.02',
+                  cTime=str(execution - 1000), uTime=str(execution))
+    fill = dict(native, tradeId='777', fillSz='.02', fillPx='100', fillFee='0', fillFeeCcy='USDT',
+                fillTime=str(execution))
 
     def capture(update):
         task = submit(update)
@@ -228,27 +238,38 @@ def test_delayed_submission_ack_preserves_partial_fill_in_runtime_and_checkpoint
         return task
 
     async def stream():
-        yield dict(arg={'channel': 'orders'}, data=[dict(
-            instId='BTC-USDT', side='buy', clOrdId=order.client_order_id, ordId='222', state='partially_filled',
-            tradeId='777', fillSz='.02', fillPx='100', fillFee='0', fillFeeCcy='USDT',
-            fillTime='1700000002000', uTime='1700000002000', accFillSz='.02')])
+        yield dict(arg={'channel': 'orders'}, data=[fill])
 
     async def delayed_ack(**kwargs):
         await exchange._user_stream_event_listener()
+        assert not exchange._poll_notifier.is_set()
+        assert order.exchange_order_id is None and not order.order_fills
+        await exchange._update_orders_with_error_handler([order], exchange._handle_update_error_for_active_order)
         await asyncio.gather(*updates)
-        assert order.current_state is OrderState.PARTIALLY_FILLED
-        return '222', 1700000001.0
+        assert order.exchange_order_id == (None if stale else '222')
+        return '222', (created + 1000) / 1000
 
     monkeypatch.setattr(exchange._order_tracker, 'process_order_update', capture)
     monkeypatch.setattr(exchange, '_iter_user_event_queue', stream)
     monkeypatch.setattr(exchange, '_place_order', delayed_ack)
+    monkeypatch.setattr(exchange, '_request_order_update', AsyncMock(return_value=dict(code='0', data=[native])))
+    proof = dict(fill, fee='0', feeCcy='USDT', ts=str(execution))
+    fill_page = dict(code='0', data=[] if stale else [proof])
+    monkeypatch.setattr(exchange, '_request_order_fills', AsyncMock(return_value=fill_page))
+    exchange._poll_notifier.clear()
     context.loop.run_until_complete(exchange._place_order_and_process_update(order))
+    assert exchange._poll_notifier.is_set()
+    context.loop.run_until_complete(exchange._update_orders_fills([order]))
     with context.manager.get_new_session() as db:
-        fill = db.query(TradeFill).filter_by(order_id=order.client_order_id).one()
+        fills = db.query(TradeFill).filter_by(order_id=order.client_order_id).all()
         checkpoint = db.query(MarketState).filter_by(market='okx').one().saved_state
         restored = InFlightOrder.from_json(checkpoint[order.client_order_id])
-        assert order.current_state is restored.current_state is OrderState.PARTIALLY_FILLED
-        assert order.executed_amount_base == restored.executed_amount_base == fill.amount == Decimal('.02')
+        saved = db.get(Order, order.client_order_id)
+        assert order.exchange_order_id == restored.exchange_order_id == saved.exchange_order_id == '222'
+        assert order.current_state is restored.current_state is (OrderState.OPEN if stale else OrderState.PARTIALLY_FILLED)
+        expected_amount = Decimal(0 if stale else '.02')
+        assert order.executed_amount_base == restored.executed_amount_base == expected_amount
+        assert [row.amount for row in fills] == ([] if stale else [expected_amount])
 
 
 @pytest.mark.parametrize('state', ['OPEN', 'PARTIALLY_FILLED', 'FILLED', 'CANCELED'])

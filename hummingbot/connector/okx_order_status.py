@@ -63,6 +63,15 @@ def matches_tracked_order(row, order):
     return echo == order.client_order_id
 
 
+def matches_order_creation_time(row, order):
+    if order.exchange_order_id:
+        return True
+    if 'cTime' not in row and not getattr(order, '_okx_poll_after_submission', False):
+        return True
+    created = venue_update_ms(row, 'cTime')
+    return created is not None and created >= int(order.creation_timestamp * 1000)
+
+
 async def apply_order_event(connector, row, states, parse_fill, observe_cancel=None):
     """Handle one private orders row. A bad row must not drop its siblings."""
     if not isinstance(row, dict):
@@ -74,11 +83,24 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
     tracker = connector._order_tracker
     fillable = tracker.fetch_fillable_order(identity)
     updatable = tracker.fetch_updatable_order(identity)
-    if fillable is None and updatable is None:
+    order = updatable or fillable
+    if order is None:
+        return
+    if order.exchange_order_id is None:
+        # A private push cannot bind a new order using a reusable clOrdId alone.
+        if matches_tracked_order(row, order):
+            if getattr(order, '_local_submission_in_progress', False):
+                state = row.get('state')
+                if state == 'live':
+                    return  # The normal create ACK already reports OPEN.
+                order._okx_poll_after_submission = True
+                if state == 'partially_filled':
+                    return  # Poll fills by ordId when the ACK arrives.
+            connector._poll_notifier.set()
         return
     trade = update = None
     try:
-        if not matches_tracked_order(row, updatable or fillable):
+        if not matches_tracked_order(row, order):
             raise ValueError("Conflicting or missing native order ID")
         state = states[row["state"]]
         if fillable is not None and state in (OrderState.PARTIALLY_FILLED, OrderState.FILLED):
@@ -203,9 +225,26 @@ def order_status_data(response, tracked_order=None):
         raise IOError("OKX order-status request failed: " + json.dumps({"code": code}, separators=(",", ":")))
     if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
         raise IOError("Malformed OKX order-status data.")
-    if tracked_order is not None and not matches_tracked_order(rows[0], tracked_order):
-        raise IOError("OKX order status does not match the requested order.")
+    if tracked_order is not None:
+        row = rows[0]
+        if not matches_tracked_order(row, tracked_order):
+            raise IOError("OKX order status does not match the requested order.")
+        if not matches_order_creation_time(row, tracked_order):
+            raise IOError("OKX order status could not confirm the creation time.")
     return rows[0]
+
+
+def cancel_status_code(response, order):
+    rows = response.get('data') if isinstance(response, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise IOError('Malformed OKX cancellation response.')
+    row = rows[0]
+    code = row.get('sCode')
+    if (code == '0' and (str(response.get('code')) != '0' or not matches_tracked_order(row, order))
+            or row.get('ordId') and order.exchange_order_id and row['ordId'] != order.exchange_order_id
+            or row.get('clOrdId') and row['clOrdId'] != order.client_order_id):
+        raise IOError('OKX cancellation response does not match the requested order.')
+    return code
 
 
 def order_rejection_reason(receipt, client_order_id):

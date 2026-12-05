@@ -299,7 +299,6 @@ class ClientOrderTracker:
         if not staged.update_with_trade_update(update):
             return False
         if staged.executed_amount_base <= order.executed_amount_base:
-            order.update_with_trade_update(update)
             return False
         evt = self._filled_event(order, update.fill_base_amount, update.fill_price, update.fee,
                                  update.trade_id, update.exchange_order_id, update.fill_timestamp)

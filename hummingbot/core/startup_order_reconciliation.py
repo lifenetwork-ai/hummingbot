@@ -72,7 +72,8 @@ async def _venue_canceled_without_fills(owner, connector, proof):
     for local in proof.values():
         await owner._read_owner_async(identity_only=True)
         response = await connector._api_get(path_url='/api/v5/trade/order', params={
-            'instId': local['instrument'], 'clOrdId': local['id']}, is_auth_required=True, limit_id=status_limit)
+            'instId': local['instrument'], 'clOrdId': local['id'], 'ordId': local['exchange_id']},
+            is_auth_required=True, limit_id=status_limit)
         actual = order_status_data(response)
         size = Decimal(str(actual.get('sz')))
         if local['market'] == 'okx_perpetual':

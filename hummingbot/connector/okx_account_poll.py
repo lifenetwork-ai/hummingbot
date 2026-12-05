@@ -109,6 +109,15 @@ class OKXAccountPolling:
         if late:
             await self._update_orders_fills(late)
 
+    async def _place_order_and_process_update(self, order, **kwargs):
+        try:
+            return await super()._place_order_and_process_update(order, **kwargs)
+        finally:
+            if getattr(order, '_okx_poll_after_submission', False):
+                del order._okx_poll_after_submission
+                if not order.is_done:
+                    self._poll_notifier.set()
+
     def request_fill_confirmation(self, fill_received_ns):
         self._fill_confirmation_pending = True
         if fill_received_ns > self._last_confirmation_requested_ns:

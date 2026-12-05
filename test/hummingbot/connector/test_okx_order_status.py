@@ -5,17 +5,70 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from bidict import bidict
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_order_status import (
     OKXOrderNotFoundError,
+    apply_order_event,
     check_order_submission,
     fill_pages,
     order_status_data,
 )
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state, immediate', [('live', False), ('partially_filled', False), ('canceled', True)])
+async def test_private_event_before_ack_only_wakes_an_immediate_poll_for_terminal_evidence(state, immediate):
+    exchange = OkxExchange('', '', '', trading_pairs=[])
+    order = InFlightOrder('order', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                          Decimal('100'))
+    order._local_submission_in_progress = True
+    exchange._order_tracker.start_tracking_order(order)
+    states = dict(live=OrderState.OPEN, partially_filled=OrderState.PARTIALLY_FILLED, canceled=OrderState.CANCELED)
+    parser = AsyncMock()
+
+    await apply_order_event(exchange, dict(clOrdId='order', ordId='111', state=state), states, parser)
+
+    assert exchange._poll_notifier.is_set() is immediate
+    assert order.exchange_order_id is None and not order.order_fills
+    parser.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector_class', [OkxExchange, OkxPerpetualDerivative])
+@pytest.mark.parametrize('different_ack', [False, True])
+async def test_cancel_and_status_target_native_id_when_client_id_was_reused(connector_class, different_ack):
+    spot = connector_class is OkxExchange
+    exchange = connector_class('', '', '', trading_pairs=[]) if spot else connector_class(trading_pairs=[])
+    symbol = 'BTC-USDT' if spot else 'BTC-USDT-SWAP'
+    exchange._set_trading_pair_symbol_map(bidict({symbol: 'BTC-USDT'}))
+    order = InFlightOrder('reused', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                          Decimal('100'), exchange_order_id='111')
+    old = dict(clOrdId='reused', ordId='111', instId=symbol, state='canceled', uTime='101000')
+    newer = dict(old, ordId='222', state='live')
+
+    async def get(*, params, **kwargs):
+        assert params['instId'] == symbol
+        return dict(code='0', data=[old if params.get('ordId') == '111' else newer])
+
+    async def cancel(*, data, **kwargs):
+        assert data['instId'] == symbol and data.get('ordId') == '111'
+        if different_ack:
+            return dict(code='0', data=[dict(newer, sCode='0')])
+        return dict(code='1', data=[dict(old, sCode='51401')])
+
+    exchange._api_get, exchange._api_post = get, cancel
+    reply = await exchange._request_order_status(order)
+    assert reply.exchange_order_id == '111' and reply.new_state is OrderState.CANCELED
+    if different_ack:
+        with pytest.raises(IOError, match='does not match'):
+            await exchange._place_cancel(order.client_order_id, order)
+    else:
+        assert await exchange._place_cancel(order.client_order_id, order)
 
 
 @pytest.mark.asyncio

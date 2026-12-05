@@ -74,8 +74,11 @@ async def verify_exchange(snapshot, plan, readers):
     async def check_order(order):
         reader = readers[order['market']]
         symbol = order['symbol'] + ('-SWAP' if order['market'] == 'okx_perpetual' else '')
-        result = await asyncio.wait_for(reader._api_get(path_url='/api/v5/trade/order', params={
-            'instId': symbol, 'clOrdId': order['id']}, is_auth_required=True, return_err=True), 10)
+        params = dict(instId=symbol, clOrdId=order['id'])
+        if order['exchange_order_id'] is not None:
+            params['ordId'] = order['exchange_order_id']
+        result = await asyncio.wait_for(reader._api_get(path_url='/api/v5/trade/order', params=params,
+                                                        is_auth_required=True, return_err=True), 10)
         try:
             actual = order_status_data(result)
         except OKXOrderNotFoundError:

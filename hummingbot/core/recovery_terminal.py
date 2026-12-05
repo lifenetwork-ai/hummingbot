@@ -56,7 +56,8 @@ async def verify_terminal_orders(snapshot, readers):
 
             async def status():
                 symbol = pair + ('-SWAP' if name == 'okx_perpetual' else '')
-                rows = await get(OKX_ORDER_DETAILS_PATH, dict(instId=symbol, clOrdId=candidate['id']), limit)
+                rows = await get(OKX_ORDER_DETAILS_PATH,
+                                 dict(instId=symbol, clOrdId=candidate['id'], ordId=candidate['exchange_order_id']), limit)
                 if len(rows) != 1:
                     raise RecoveryBlocked('recovery_terminal_order_unproven')
                 actual = rows[0]

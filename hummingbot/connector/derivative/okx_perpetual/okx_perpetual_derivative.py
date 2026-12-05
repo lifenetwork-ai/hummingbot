@@ -33,6 +33,7 @@ from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
     OKXOrderNotFoundError,
     apply_order_event,
+    cancel_status_code,
     check_order_submission,
     fill_pages,
     fill_timestamp,
@@ -373,19 +374,16 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             is_auth_required=True,
             trading_pair=tracked_order.trading_pair,
         )
-        data = cancel_result["data"][0]
-        ret_code_ok = data["sCode"] == CONSTANTS.RET_CODE_OK
-        ret_code_order_not_active = data["sCode"] in (
+        code = cancel_status_code(cancel_result, tracked_order)
+        # The asynchronous tracker still requires WS/REST terminal-state readback.
+        if code in (
+            CONSTANTS.RET_CODE_OK,
             CONSTANTS.RET_CODE_CANCEL_FAILED_BECAUSE_ORDER_NOT_EXISTS,
             CONSTANTS.RET_CODE_CANCEL_FAILED_BECAUSE_ORDER_NOT_ACTIVE,
-        )
-        ret_code_already_canceled = data["sCode"] == CONSTANTS.RET_CODE_ORDER_ALREADY_CANCELLED
-        # The asynchronous tracker still requires WS/REST terminal-state readback.
-        if ret_code_ok or ret_code_order_not_active or ret_code_already_canceled:
-            final_result = True
-        else:
-            raise IOError(f"Error cancelling order {order_id}: {cancel_result}")
-        return final_result
+            CONSTANTS.RET_CODE_ORDER_ALREADY_CANCELLED,
+        ):
+            return True
+        raise IOError(f"Error cancelling order {order_id} (sCode={code})")
 
     async def _get_last_traded_price(self, trading_pair: str) -> float:
         params = {"uly": trading_pair, "instType": "SWAP"}
@@ -579,7 +577,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             path_url=CONSTANTS.REST_QUERY_ACTIVE_ORDER[CONSTANTS.ENDPOINT],
             params={
                 "instId": await self.exchange_symbol_associated_to_pair(order.trading_pair),
-                "clOrdId": order.client_order_id},
+                "clOrdId": order.client_order_id,
+                **({"ordId": order.exchange_order_id} if order.exchange_order_id else {})},
             is_auth_required=True)
         rows = response.get('data')
         if str(response.get('code')) == CONSTANTS.RET_CODE_OK and isinstance(rows, list) and rows and isinstance(rows[0], dict):
@@ -812,10 +811,12 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if previous is None:
             return not raced
         if stamp == previous:
+            trade_id, previous_id = self._position_trade_id(row), self._position_trade_ids.get(key)
+            if trade_id is not None and previous_id is not None and trade_id < previous_id:
+                return False
             conflict = self._position_key_versions.get(key)
             if isinstance(conflict, HedgeQuantityConflict) and not conflict.confirmed_absent:
                 return complete and not raced
-            trade_id, previous_id = self._position_trade_id(row), self._position_trade_ids.get(key)
             if trade_id is not None and previous_id is not None and trade_id != previous_id:
                 return trade_id > previous_id
             if raced:
@@ -836,7 +837,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         previous = self._position_key_versions.get(key)
         native_id, last_id = self._position_trade_id(row), self._position_trade_ids.get(key)
         pending = isinstance(previous, HedgeQuantityConflict) and not previous.confirmed_absent
-        if not pending and native_id is not None and last_id is not None and native_id < last_id:
+        if native_id is not None and last_id is not None and native_id < last_id:
             return  # Native execution IDs already establish that this push is older.
         conflict = HedgeQuantityConflict(self.get_position_amount(row, pair), native_id)
         if isinstance(previous, HedgeQuantityConflict) and (previous.amount, previous.trade_id) == (conflict.amount, native_id):

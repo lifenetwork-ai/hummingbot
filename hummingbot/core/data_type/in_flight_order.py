@@ -402,7 +402,8 @@ class InFlightOrder:
         """
         trade_id: str = trade_update.trade_id
 
-        if (trade_id in self.order_fills
+        if (not trade_update.fill_base_amount.is_finite() or trade_update.fill_base_amount <= 0
+                or trade_id in self.order_fills
                 or (self.client_order_id != trade_update.client_order_id
                     and self.exchange_order_id != trade_update.exchange_order_id)):
             return False

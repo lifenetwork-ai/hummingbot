@@ -21,6 +21,7 @@ from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.connector.okx_order_status import (
     OKXOrderNotFoundError,
     apply_order_event,
+    cancel_status_code,
     check_order_submission,
     fill_pages,
     fill_timestamp,
@@ -249,25 +250,20 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         """
         params = {
             "clOrdId": order_id,
-            "instId": tracked_order.trading_pair
+            "instId": await self.exchange_symbol_associated_to_pair(tracked_order.trading_pair),
         }
+        if tracked_order.exchange_order_id:
+            params["ordId"] = tracked_order.exchange_order_id
         cancel_result = await self._api_post(
             path_url=CONSTANTS.OKX_ORDER_CANCEL_PATH,
             data=params,
             is_auth_required=True,
         )
-        if cancel_result["data"][0]["sCode"] == "0":
-            final_result = True
-        elif cancel_result["data"][0]["sCode"] == "51400":
-            # Cancelation failed because the order does not exist
-            final_result = True
-        elif cancel_result["data"][0]["sCode"] == "51401":
-            # Cancelation failed because order has been cancelled
-            final_result = True
-        else:
-            raise IOError(f"Error cancelling order {order_id}: {cancel_result}")
-
-        return final_result
+        code = cancel_status_code(cancel_result, tracked_order)
+        # An asynchronous cancellation still requires terminal readback.
+        if code in ("0", "51400", "51401"):
+            return True
+        raise IOError(f"Error cancelling order {order_id} (sCode={code})")
 
     async def get_last_traded_prices(self, trading_pairs: List[str] = None) -> Dict[str, float]:
         params = {"instType": "SPOT"}
@@ -349,7 +345,8 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             path_url=CONSTANTS.OKX_ORDER_DETAILS_PATH,
             params={
                 "instId": await self.exchange_symbol_associated_to_pair(order.trading_pair),
-                "clOrdId": order.client_order_id},
+                "clOrdId": order.client_order_id,
+                **({"ordId": order.exchange_order_id} if order.exchange_order_id else {})},
             is_auth_required=True,
             limit_id=CONSTANTS.OKX_ORDER_DETAILS_LIMIT_ID)
 

@@ -15,7 +15,12 @@ from functools import partial
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 
-from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, order_rejection_reason, order_status_data
+from hummingbot.connector.okx_order_status import (
+    OKXOrderNotFoundError,
+    matches_order_creation_time,
+    order_rejection_reason,
+    order_status_data,
+)
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.engine_diagnostics import trace_runtime
 from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
@@ -169,6 +174,8 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
         nonlocal history_used
         try:
             actual = order_status_data(await connector._request_order_update(order))
+            if not matches_order_creation_time(actual, order):
+                raise SubmissionBlocked('recovery_order_identity_mismatch')
         except OKXOrderNotFoundError:
             if not can_use_history:
                 raise

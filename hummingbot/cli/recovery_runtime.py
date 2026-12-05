@@ -26,8 +26,8 @@ def _io_timeout(error):
     return isinstance(error, DBAPIError) and isinstance(error.orig, DatabaseIOTimeout)
 
 
-def _storage_busy(error):
-    return (isinstance(error, (PoolTimeout, DatabaseBusy)) or retryable_statement_timeout(error)
+def _retryable_storage_error(error):
+    return (_io_timeout(error) or isinstance(error, (PoolTimeout, DatabaseBusy)) or retryable_statement_timeout(error)
             or (isinstance(error, DBAPIError) and not error.connection_invalidated
                 and getattr(error.orig, 'pgcode', None) == '55P03'))
 
@@ -130,7 +130,7 @@ class RecoveryCoordinator:
         except OwnershipLost:
             raise
         except Exception as error:
-            if self.stage == 'claim' and _storage_busy(error):
+            if self.stage == 'claim' and _retryable_storage_error(error):
                 self._wait_for_storage(operation_id, 'claim')
                 return
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
@@ -147,7 +147,7 @@ class RecoveryCoordinator:
                             return
                     await self.finish(self.store.defer_proof, self.active_row, code)
                 except (SQLAlchemyError, DatabaseBusy) as defer_error:
-                    if not (_storage_busy(defer_error) or _io_timeout(defer_error)):
+                    if not _retryable_storage_error(defer_error):
                         raise
                     self._wait_for_storage(operation_id, 'defer_proof')
                 return
@@ -171,7 +171,7 @@ class RecoveryCoordinator:
         try:
             await self.finish(self.store.fail, operation_id, code)
         except (SQLAlchemyError, DatabaseBusy) as error:
-            if not _storage_busy(error):
+            if not _retryable_storage_error(error):
                 raise
             self.pending_failure = operation_id, code
             self._wait_for_storage(operation_id, 'record_failure')
