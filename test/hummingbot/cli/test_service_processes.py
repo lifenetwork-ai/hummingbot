@@ -9,8 +9,10 @@ from hummingbot.client.config.runtime_config import RuntimeSettings
 
 @pytest.mark.parametrize('case,reason,status', [('healthy', 'healthy', 200), ('http', 'http_status', 503),
                                                 ('timeout', 'timeout', None), ('wrapped_timeout', 'timeout', None),
-                                                ('connection', 'connection_error', None)])
+                                                ('connection', 'connection_error', None),
+                                                ('bad_status_line', 'invalid_http_response', None)])
 def test_health_probe_distinguishes_status_and_transport_failure_without_body_or_exception_text(monkeypatch, case, reason, status):
+    from http.client import BadStatusLine
     from unittest.mock import MagicMock
     from urllib.error import HTTPError, URLError
 
@@ -20,7 +22,8 @@ def test_health_probe_distinguishes_status_and_transport_failure_without_body_or
     response.status = 200
     error = {'http': HTTPError('http://hidden', 503, 'private body', {}, None),
              'timeout': TimeoutError('secret text'), 'wrapped_timeout': URLError(TimeoutError('secret text')),
-             'connection': URLError(ConnectionRefusedError('secret text'))}.get(case)
+             'connection': URLError(ConnectionRefusedError('secret text')),
+             'bad_status_line': BadStatusLine('private status line')}.get(case)
     call = MagicMock(return_value=response, side_effect=error)
     monkeypatch.setattr(service_processes, 'urlopen', call)
     times = iter([10., 10.125])
@@ -54,7 +57,7 @@ def test_probe_log_survives_json_formatter_without_response_body(caplog):
         assert text in row['message']
 
 
-def test_health_probe_real_http_status_and_timeout_are_distinct():
+def test_health_probe_recovers_after_a_malformed_response_and_distinguishes_timeout():
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -65,6 +68,9 @@ def test_health_probe_real_http_status_and_timeout_are_distinct():
         def do_GET(self):
             if self.path == '/slow':
                 release.wait(2)
+                return
+            if self.path == '/malformed':
+                self.wfile.write(b'not an HTTP status line\r\n')
                 return
             self.send_response(503 if self.path == '/unhealthy' else 200)
             self.end_headers()
@@ -77,6 +83,8 @@ def test_health_probe_real_http_status_and_timeout_are_distinct():
     thread.start()
     try:
         port = server.server_address[1]
+        healthy, details = probe_health(port, '/malformed')
+        assert not healthy and details['reason'] == 'invalid_http_response' and details['status'] is None
         assert probe_health(port, '/live')[0]
         healthy, details = probe_health(port, '/unhealthy')
         assert not healthy and details['reason'] == 'http_status' and details['status'] == 503

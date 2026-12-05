@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
@@ -73,6 +74,10 @@ def probe_health(port, path):
         status, reason = None, 'connection_error'
         if isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError):
             reason = 'timeout'
+    except HTTPException:
+        # An invalid HTTP response is a failed probe. The watchdog owns the
+        # grace period and restart decision for the child.
+        status, reason = None, 'invalid_http_response'
     # Never read/log the response body, URL, headers or exception text.
     return status == 200, dict(reason=reason, status=status, elapsed_ms=round((time.monotonic() - started) * 1000, 3),
                                started_at_ns=started_at_ns, finished_at_ns=time.time_ns())

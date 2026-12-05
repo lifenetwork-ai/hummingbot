@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -46,7 +47,7 @@ def health(port, path):
             return response.status, json.load(response)
     except HTTPError as error:
         return error.code, json.load(error)
-    except (URLError, TimeoutError):
+    except (URLError, TimeoutError, HTTPException):
         return None, None
 
 
