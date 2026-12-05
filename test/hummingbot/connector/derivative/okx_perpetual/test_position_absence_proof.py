@@ -291,6 +291,23 @@ async def test_signed_position_omission_cannot_be_undone_by_an_equal_trade_id():
 
 
 @pytest.mark.asyncio
+async def test_invalid_peer_snapshot_keeps_absence_ordering_until_fresh_read():
+    controller, connector = configured()
+    stale_long = dict(position('long', '2'), uTime='1200', tradeId='20')
+    await read_positions(connector, stale_long)
+    await read_positions(connector)
+    assert controller._reduction_venue() == (0, 0)
+
+    await read_positions(connector, dict(position('short', '2'), uTime='1201', avgPx='NaN'))
+    await read_positions(connector, stale_long)
+    assert not connector.account_positions
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector)
+    assert controller._reduction_venue() == (0, 0)
+
+
+@pytest.mark.asyncio
 async def test_conflict_keeps_the_newest_private_trade_until_signed_confirmation():
     controller, connector = configured()
     await read_positions(connector, dict(position(amount='2'), uTime='1200', tradeId='20'))

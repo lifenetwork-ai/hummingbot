@@ -1,16 +1,29 @@
+from datetime import datetime, timezone
 from decimal import Decimal
 from test.e2e.offline.scenarios import mm_cleanup_faults as faults
 from test.integration.postgres.test_cleanup_fill_checkpoint import prepare
+from test.integration.postgres.test_cleanup_send_authority import prepare as prepare_owned_cleanup
 from test.integration.postgres.test_credential_disconnect import disconnect, loaded
 from test.integration.postgres.test_credential_store import managed as managed_fixture
+from test.integration.postgres.test_ownership import owned as owned_fixture
 from test.integration.postgres.test_recorder import fill, recording as recording_fixture
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from bidict import bidict
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.cli.credential_cleanup_runtime import CleanupExchangeRuntime
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
+from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+from hummingbot.core.cleanup_authority import cleanup_order_scope
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 from hummingbot.core.event.events import MarketEvent, SellOrderCompletedEvent
+from hummingbot.model.admin_command import AdminCommand
+from hummingbot.model.credential_store import CredentialStore
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.position import Position
@@ -18,6 +31,7 @@ from hummingbot.model.trade_fill import TradeFill
 
 managed = managed_fixture
 recording = recording_fixture
+owned = owned_fixture
 
 
 class SQLHarness:
@@ -98,3 +112,121 @@ def test_cleanup_fault_sql_removal_audit_rollback_retains_key_and_exactly_one_co
     assert store.finish_disconnect(root['id'], 'owner', 1, evidence=proof)
     assert store.load('okx', 'okx', 'demo')['envelope'] is None
     assert harness.sql("SELECT count(*) FROM admin_audit_events WHERE action='credentials_disconnect' AND outcome='succeeded'") == '1'
+
+
+def cleanup_context(owned):
+    scope, order = prepare_owned_cleanup(owned)
+    with cleanup_order_scope(scope):
+        owned.owner.before_order(owned.market, order)
+
+    exchange = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
+    exchange._contract_sizes['BTC-USDT'] = Decimal('.01')
+    exchange._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT'}))
+    exchange._perpetual_trading.set_position_mode(PositionMode.HEDGE)
+    exchange._set_current_timestamp(order.creation_timestamp)
+    exchange._order_tracker.start_tracking_order(order)
+    exchange.cancel_all = AsyncMock(return_value=[])
+    owned.recorder._markets = [exchange]
+    owned.recorder.cleanup_operation_id = 'disconnect'
+    owned.owner.connectors = {exchange.name: exchange}
+    owned.owner._open_orders = AsyncMock(return_value=[])
+    with owned.manager.get_new_session() as db, db.begin():
+        now = datetime.now(timezone.utc)
+        db.add(AdminCommand(id='disconnect', bot_id=owned.store.bot_id,
+                            idempotency_key='disconnect', request_hash='cleanup-review',
+                            action='credentials_disconnect', expected_version=1,
+                            effective_version=2, status='applying', payload={},
+                            result={}, created_at=now, updated_at=now))
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors=owned.owner.connectors), trade_fill_db=owned.manager)
+    host = SimpleNamespace(owner=owned.owner, hb=SimpleNamespace(trading_core=core))
+    store = CredentialStore(owned.store)
+    runtime = CleanupExchangeRuntime(host, store)
+    runtime.orders = {order.client_order_id: (exchange, order)}
+    return exchange, order, store, runtime
+
+
+def filled(order, **changes):
+    return dict({'tradeId': '41', 'billId': '41', 'ordId': '100', 'clOrdId': order.client_order_id,
+                 'instId': 'BTC-USDT-SWAP', 'side': 'sell', 'posSide': 'long', 'fillSz': '5',
+                 'fillPx': '100', 'fee': '-.001', 'feeCcy': 'USDT',
+                 'ts': str(int(order.creation_timestamp * 1000))}, **changes)
+
+
+async def acknowledge(exchange, order):
+    await exchange._order_tracker._process_order_update(OrderUpdate(
+        trading_pair=order.trading_pair, update_timestamp=order.creation_timestamp + .001,
+        new_state=OrderState.OPEN, client_order_id=order.client_order_id, exchange_order_id='100'))
+
+
+@pytest.mark.parametrize('acknowledged', [False, True])
+@pytest.mark.parametrize('state,filled_size,terminal', [
+    ('filled', '10', 'SellOrderCompleted'),
+    ('canceled', '5', 'OrderCancelled'),
+])
+def test_cleanup_terminal_without_receipts_remains_in_scope_until_readback(owned, acknowledged, state, filled_size, terminal):
+    exchange, order, store, runtime = cleanup_context(owned)
+    if acknowledged:
+        owned.loop.run_until_complete(acknowledge(exchange, order))
+    created_ms = int(order.creation_timestamp * 1000)
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [
+        dict(clOrdId=order.client_order_id, ordId='100', instId='BTC-USDT-SWAP',
+             side='sell', posSide='long', state=state, tdMode='cross', ordType='market',
+             uTime=str(created_ms), cTime=str(created_ms), sz='10', accFillSz=filled_size)]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    owned.loop.run_until_complete(owned.owner._refresh_orders(exchange, [order]))
+    snapshot = store.disconnect_snapshot('disconnect', owned.owner.owner_uuid, owned.owner.generation)
+    assert snapshot
+    assert [row['id'] for row in snapshot['orders']] == [order.client_order_id]
+    assert snapshot['orders'][0]['last_status'] != terminal
+    assert snapshot['positions'][0]['amount'] == Decimal('.1')
+
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    restored = runtime.restore_orders(exchange, snapshot['tracking_states'][0]['saved_state'],
+                                      {order.client_order_id: snapshot['orders'][0]})
+    runtime.orders = {identity: (exchange, tracker_order) for identity, tracker_order in restored.items()}
+    exchange._request_order_fills.return_value = {'code': '0', 'data': [filled(order, fillSz=filled_size)]}
+    owned.loop.run_until_complete(runtime.cancel_orders())
+    with owned.manager.get_new_session() as db:
+        recorded = db.get(Order, order.client_order_id)
+        assert recorded.last_status == terminal
+        assert not recorded.creation_pending and recorded.exchange_order_id == '100'
+        amount = Decimal(filled_size) * Decimal('.01')
+        assert db.query(TradeFill).one().amount == amount
+        assert db.get(Position, 'held-long').amount == Decimal('.1') - amount
+
+
+@pytest.mark.parametrize('route', ['per-order', 'pair-history'])
+@pytest.mark.parametrize('bad_values', [
+    pytest.param({'fillSz': '-5'}, id='negative-size'),
+    pytest.param({'instId': 'ETH-USDT-SWAP'}, id='wrong-instrument'),
+    pytest.param({'side': 'buy'}, id='wrong-side'),
+    pytest.param({'posSide': 'short'}, id='wrong-hedge-leg'),
+])
+def test_invalid_perpetual_fill_keeps_ledger_and_trade_identity_available(owned, route, bad_values):
+    exchange, order, _, _ = cleanup_context(owned)
+    owned.loop.run_until_complete(acknowledge(exchange, order))
+    valid = filled(order)
+    companion = filled(order, tradeId='42', billId='42', fillSz='1')
+    fetch = AsyncMock(side_effect=[
+        {'code': '0', 'data': [dict(valid, **bad_values), companion]},
+        {'code': '0', 'data': [valid, companion]},
+    ])
+    if route == 'per-order':
+        exchange._request_order_fills = fetch
+
+        def poll():
+            return exchange._update_orders_fills([order])
+    else:
+        exchange._api_get = fetch
+
+        def poll():
+            return exchange._update_pair_trade_history('BTC-USDT')
+
+    owned.loop.run_until_complete(poll())
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).one().exchange_trade_id == '42'
+        assert db.get(Position, 'held-long').amount == Decimal('.09')
+    owned.loop.run_until_complete(poll())
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 2
+        assert db.get(Position, 'held-long').amount == Decimal('.04')

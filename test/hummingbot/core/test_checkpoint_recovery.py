@@ -11,7 +11,7 @@ import pytest_asyncio
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.checkpoint_recovery import verify_checkpoint_exchange
-from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.common import PositionAction, TradeType
 from hummingbot.core.recovery import RecoveryBlocked
 
 
@@ -181,7 +181,8 @@ async def test_perpetual_native_contract_conversion_and_both_hedge_legs(context,
     data['positions'][0].update(connector_name='okx_perpetual', amount='.02', side='BUY' if leg == 'long' else 'SELL')
     reader.fills[0].update(instId='BTC-USDT-SWAP', fillSz='2', side=side.lower(), posSide=leg)
     row['fill'].update(market='okx_perpetual', position=action, trade_type=side, amount=Decimal('.02'))
-    tracked = SimpleNamespace(client_order_id='a', trading_pair='BTC-USDT', trade_type=TradeType[side])
+    tracked = SimpleNamespace(client_order_id='a', exchange_order_id=reader.fills[0]['ordId'], trading_pair='BTC-USDT',
+                              trade_type=TradeType[side], position=PositionAction(action))
     row['fill']['trade_fee'] = reader.connector._parse_trade_update(reader.fills[0], tracked).fee.to_json()
     row['journal'] = deepcopy(row['fill'])
     original = reader._api_get

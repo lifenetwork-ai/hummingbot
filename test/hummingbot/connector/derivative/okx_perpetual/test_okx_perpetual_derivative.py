@@ -1810,7 +1810,7 @@ class OkxPerpetualDerivativeTests(
                     "tag": "",
                     "fillPx": str(self.expected_partial_fill_price),
                     "fillSz": str(self._format_amount_to_size(self.expected_partial_fill_amount)),
-                    "side": order.order_type.name.lower(),
+                    "side": order.trade_type.name.lower(),
                     "posSide": "short" if (order.trade_type == TradeType.SELL and order.position == PositionAction.OPEN)
                     or (order.trade_type == TradeType.BUY and order.position == PositionAction.CLOSE) else "long",
                     "execType": "M",
@@ -1837,7 +1837,7 @@ class OkxPerpetualDerivativeTests(
                     "tag": "",
                     "fillPx": str(order.price),
                     "fillSz": str(self._format_amount_to_size(Decimal(order.amount))),
-                    "side": order.order_type.name.lower(),
+                    "side": order.trade_type.name.lower(),
                     "posSide": "short" if (order.trade_type == TradeType.SELL and order.position == PositionAction.OPEN)
                     or (order.trade_type == TradeType.BUY and order.position == PositionAction.CLOSE) else "long",
                     "execType": "M",

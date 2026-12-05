@@ -470,7 +470,8 @@ class ClientOrderTracker:
                     self.logger().info(f"Terminal order evidence verified: order_id={tracked_order.client_order_id}")
                     tracked_order._terminal_proof_pending = False
                 proved_fills = tuple(tracked_order.order_fills)
-            if order_update.new_state == OrderState.FILLED and not tracked_order.is_done:
+            if (order_update.new_state == OrderState.FILLED and not tracked_order.is_done
+                    and (recorder is None or recorder.cleanup_operation_id is None)):
                 try:
                     await asyncio.wait_for(
                         tracked_order.wait_until_completely_filled(), timeout=self.TRADE_FILLS_WAIT_TIMEOUT
@@ -499,6 +500,11 @@ class ClientOrderTracker:
     async def _apply_native_order_update(self, recorder, order, update, proved_fills):
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(order.client_order_id):
+                if (recorder.cleanup_operation_id is not None and update.new_state in (OrderState.CANCELED, OrderState.FILLED)
+                        and not self._cleanup_fills_complete(order, update)):
+                    # Cleanup Retry restores unresolved orders from PostgreSQL.
+                    # A terminal write would hide an order with delayed fills.
+                    return
                 # An unchanged observation needs neither a recorder turn nor
                 # a staged copy. A new venue ID and terminal proofs still
                 # follow the normal ordered path.
@@ -551,6 +557,20 @@ class ClientOrderTracker:
                 else:
                     async with recorder.native_order_lock(self._connector, owner):
                         await apply()
+
+    def _cleanup_fills_complete(self, order, update):
+        if not update.exchange_order_id or order.exchange_order_id not in (None, update.exchange_order_id):
+            return False
+        if update.new_state == OrderState.FILLED:
+            return order.executed_amount_base == order.amount
+        venue_order = (update.misc_updates or {}).get('venue_order') or {}
+        try:
+            filled = Decimal(venue_order['accFillSz'])
+            if self._connector.name == 'okx_perpetual':
+                filled = self._connector._format_size_to_amount(order.trading_pair, filled)
+            return filled.is_finite() and 0 <= filled <= order.amount and order.executed_amount_base == filled
+        except (KeyError, ValueError, TypeError, ArithmeticError):
+            return False
 
     @staticmethod
     def _late_order_update(order, update):

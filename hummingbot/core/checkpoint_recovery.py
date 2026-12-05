@@ -8,7 +8,7 @@ from hummingbot.connector.credential_adapters import OKXCredentialAdapter
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.core.bot_ownership import BotOwnership
-from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.common import PositionAction, TradeType
 from hummingbot.core.recovery import RecoveryBlocked, decimal
 
 PAGE_SIZE = 100
@@ -69,7 +69,10 @@ def checked_trades(reader, name, selected, rows):
             leg = 'long' if (fill['trade_type'] == 'BUY') == (fill['position'] == 'OPEN') else 'short'
             if fill['position'] not in ('OPEN', 'CLOSE') or raw.get('posSide') != leg:
                 raise RecoveryBlocked('recovery_position_scope_ambiguous')
-        tracked = SimpleNamespace(client_order_id=order['id'], trading_pair=fill['symbol'], trade_type=TradeType[fill['trade_type']])
+        tracked = SimpleNamespace(client_order_id=order['id'], exchange_order_id=key[1], trading_pair=fill['symbol'],
+                                  trade_type=TradeType[fill['trade_type']])
+        if name == 'okx_perpetual':
+            tracked.position = PositionAction(fill['position'])
         trade = (reader.connector._trade_update_from_fill(tracked, raw) if name == 'okx'
                  else reader.connector._parse_trade_update(raw, tracked))
         if (decimal(fill['amount']) <= 0 or decimal(fill['price']) <= 0

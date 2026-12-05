@@ -1316,6 +1316,7 @@ async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeyp
         monkeypatch.setattr(venue._order_tracker, 'process_order_update', capture)
         if fill_first:
             await venue._process_trade_event_message(dict(clOrdId='buy_0', ordId='venue-1', tradeId='3',
+                                                          instId='BTC-USDT-SWAP', side='buy',
                                                           posSide='long', fillSz='1', fillPx='99',
                                                           fee='0', feeCcy='USDT', ts='1001500'))
             assert acknowledged.last_venue_update_ms == 0  # A fill alone does not prove the ACK.
@@ -1339,6 +1340,7 @@ async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeyp
             assert not host.mm_runtime_order_ready(connector, orders[1])
             venue._update_balance_from_details({**fields, 'ordFrozen': '59.4'})
             bills = [dict(tradeId=str(i), billId=str(i), ordId='venue-1', posSide='long', fillSz='1',
+                          instId='BTC-USDT-SWAP', side='buy',
                           fillPx='99', fee='-.001', feeCcy='USDT', ts=str(stamp))
                      for i, stamp in [(2, 1003000), (1, 1001000)]]
             venue._request_order_fills = AsyncMock(return_value={'code': '0', 'data': bills})

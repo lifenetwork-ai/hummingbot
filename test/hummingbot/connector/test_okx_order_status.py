@@ -170,6 +170,38 @@ async def test_pending_cancel_status_precedes_cached_history_and_still_reads_lat
 
 
 @pytest.mark.asyncio
+async def test_active_spot_fills_are_polled_while_pending_cancel_status_is_blocked():
+    exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    for identity, state in [('canceling', OrderState.PENDING_CANCEL), ('working', OrderState.OPEN)]:
+        exchange._order_tracker.start_tracking_order(InFlightOrder(
+            identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100, Decimal('100'),
+            exchange_order_id=identity, initial_state=state))
+    cancel_read_started, release_cancel_read, live_fills_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def status(tracked_order):
+        if tracked_order.client_order_id == 'canceling':
+            cancel_read_started.set()
+            await release_cancel_read.wait()
+        raise asyncio.TimeoutError
+
+    async def fills(tracked_order):
+        if tracked_order.client_order_id == 'working':
+            live_fills_started.set()
+        yield []
+
+    exchange._request_order_status = status
+    exchange._trade_update_pages = fills
+    poll = asyncio.create_task(exchange._update_order_status())
+    try:
+        await asyncio.wait_for(cancel_read_started.wait(), 1)
+        await asyncio.wait_for(live_fills_started.wait(), 1)
+        assert not poll.done()
+    finally:
+        release_cancel_read.set()
+        await asyncio.wait_for(poll, 2)
+
+
+@pytest.mark.asyncio
 async def test_pending_cancel_status_does_not_wait_for_the_perpetual_fills_budget(monkeypatch):
     exchange = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
     exchange._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT'}))
