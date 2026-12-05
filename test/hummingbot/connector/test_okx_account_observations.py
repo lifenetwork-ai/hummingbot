@@ -45,6 +45,32 @@ async def private_account_update(connector, payload):
 
 
 @pytest.mark.asyncio
+async def test_equity_only_wallet_event_preserves_existing_balances(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    await private_account_update(connector, dict(totalEq='327.55', uTime='2000'))
+    assert connector.account_equity_observation['total_equity_usd'] == Decimal('327.55')
+    assert connector.get_available_balance('USDT') == 100
+    assert not connector._poll_notifier.full_poll
+
+
+@pytest.mark.asyncio
+async def test_invalid_wallet_row_preserves_siblings_and_requests_signed_balance(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+
+    async def stream():
+        yield dict(arg={'channel': 'account'}, data=[
+            dict(uTime='2000', details=[dict(cash('ETH', 1, 2000), eq='invalid'), cash('USDT', 5, 2000)])])
+
+    connector._iter_user_event_queue = stream
+    connector._sleep = AsyncMock()
+    await connector._user_stream_event_listener()
+    assert connector.get_available_balance('USDT') == 5
+    assert connector.balance_observation_times['USDT'] == (2000, 2000)
+    assert connector._poll_notifier.full_poll
+    connector._sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_undated_private_cash_cannot_roll_back_an_ordered_wallet(connector):
     await read_wallet(connector, 2200, cash('LIFE', 90, 2200))
     for account_ms in ('2100', '2200'):

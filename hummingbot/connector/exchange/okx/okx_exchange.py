@@ -300,7 +300,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
     async def _update_balances(self):
         async with self._balance_read_lock:
             self._fill_confirmation_pending = False
-            await refresh_account_balances(self, self._api_request(
+            await refresh_account_balances(self, self._api_get(
                 path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))
 
     def _update_balance_from_details(self, balance_details: Dict[str, Any]):
@@ -345,8 +345,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         pass
 
     async def _request_order_update(self, order: InFlightOrder) -> Dict[str, Any]:
-        return await self._api_request(
-            method=RESTMethod.GET,
+        return await self._api_get(
             path_url=CONSTANTS.OKX_ORDER_DETAILS_PATH,
             params={
                 "instId": await self.exchange_symbol_associated_to_pair(order.trading_pair),
@@ -355,17 +354,11 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             limit_id=CONSTANTS.OKX_ORDER_DETAILS_LIMIT_ID)
 
     async def _request_recovery_order_history(self, order: InFlightOrder, *, after=None, archive=False) -> Dict[str, Any]:
-        created_ms = int(order.creation_timestamp * 1000)
-        return await self._api_get(
-            path_url=CONSTANTS.OKX_ORDER_HISTORY_ARCHIVE_PATH if archive else CONSTANTS.OKX_ORDER_HISTORY_PATH,
-            params={"instType": "SPOT", "instId": await self.exchange_symbol_associated_to_pair(order.trading_pair),
-                    "ordType": "post_only", "begin": str(max(0, created_ms - 60000)),
-                    "end": str(created_ms + 60000), "limit": "100", **({"after": after} if after is not None else {})},
-            is_auth_required=True)
+        symbol = await self.exchange_symbol_associated_to_pair(order.trading_pair)
+        return await web_utils.request_recovery_order_history(self._api_get, order, symbol, after=after, archive=archive)
 
     async def _request_order_fills(self, order: InFlightOrder, *, after=None, limit=None, archive=False) -> Dict[str, Any]:
-        return await self._api_request(
-            method=RESTMethod.GET,
+        return await self._api_get(
             path_url=CONSTANTS.OKX_TRADE_FILLS_HISTORY_PATH if archive else CONSTANTS.OKX_TRADE_FILLS_PATH,
             params={
                 "instType": "SPOT",

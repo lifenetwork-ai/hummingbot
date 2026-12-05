@@ -154,10 +154,24 @@ def _merge_balance_snapshot(connector, details, before, snapshot_ms, started_ns)
 
 
 def apply_private_account_update(connector, account):
+    if isinstance(account, dict):
+        record_account_equity(connector, account)
+        details = account.get('details', [])
+    else:
+        details = None
+    if not isinstance(details, list):
+        connector.logger().warning("Incomplete OKX wallet update. Requesting a signed balance read.")
+        connector._poll_notifier.set()
+        return
     event_ms = venue_update_ms(account)
-    record_account_equity(connector, account)
-    for detail in account.get('details', []):
-        apply_balance_detail(connector, detail, event_ms=event_ms)
+    for detail in details:
+        try:
+            if not isinstance(detail, dict) or not isinstance(detail.get('ccy'), str) or not detail['ccy']:
+                raise ValueError("Missing currency")
+            apply_balance_detail(connector, detail, event_ms=event_ms)
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            connector.logger().warning("Invalid OKX wallet currency row. Requesting a signed balance read.")
+            connector._poll_notifier.set()
 
 
 def apply_balance_detail(connector, details, *, snapshot_ms=None, event_ms=None, require_match=False):
@@ -201,6 +215,8 @@ def apply_balance_detail(connector, details, *, snapshot_ms=None, event_ms=None,
     else:
         available = Decimal(details['availBal'])
         total = available + Decimal(details['frozenBal'])
+    if not total.is_finite() or not available.is_finite():
+        raise ValueError('Non-finite OKX balance')
     observation = {
         "cash_balance": optional_decimal(details.get("cashBal")),
         "available_cash": optional_decimal(details.get("availBal")),

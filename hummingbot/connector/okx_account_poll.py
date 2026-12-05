@@ -1,5 +1,6 @@
 """Schedule OKX fill confirmations independently of the regular account poll."""
 import asyncio
+import json
 
 
 class OKXAccountPoll(asyncio.Event):
@@ -67,6 +68,46 @@ class OKXAccountPoll(asyncio.Event):
 
 class OKXAccountPolling:
     poll_notifier_class = OKXAccountPoll
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._clock_refresh_lock = asyncio.Lock()
+        self._clock_generation = 0
+
+    async def _api_get(self, *args, **kwargs):
+        if not kwargs.get('is_auth_required'):
+            return await super()._api_get(*args, **kwargs)
+        generation = self._clock_generation
+        try:
+            response = await super()._api_get(*args, **kwargs)
+        except IOError as error:
+            try:
+                response = json.loads(str(error).rsplit('Error: ', 1)[-1])
+            except ValueError:
+                response = None
+            if not isinstance(response, dict) or str(response.get('code')) != '50102':
+                raise
+        else:
+            if not isinstance(response, dict) or str(response.get('code')) != '50102':
+                return response
+        # Coalesce expired reads. Only retry the authenticated GET.
+        async with self._clock_refresh_lock:
+            if generation == self._clock_generation:
+                self._time_synchronizer.clear_time_offset_ms_samples()
+                await self._update_time_synchronizer()
+                self._clock_generation += 1
+        return await super()._api_get(*args, **kwargs)
+
+    async def _update_order_status(self):
+        tracker = self._order_tracker
+        active = tracker.active_orders.copy()
+        late = [order for key, order in tracker.all_fillable_orders.items() if key not in active]
+        await self._update_orders_fills(list(active.values()))
+        await self._update_orders()
+        # Terminal and lost orders can still receive late fills. Read them
+        # after live status so they cannot delay cancellation confirmation.
+        if late:
+            await self._update_orders_fills(late)
 
     def request_fill_confirmation(self, fill_received_ns):
         self._fill_confirmation_pending = True

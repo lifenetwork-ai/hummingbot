@@ -26,6 +26,16 @@ def private_rest_url(path_url: str, domain: str = CONSTANTS.DEFAULT_DOMAIN) -> s
     return public_rest_url(path_url, domain)
 
 
+async def request_recovery_order_history(api_get, order, symbol, *, after=None, archive=False):
+    created_ms = int(order.creation_timestamp * 1000)
+    return await api_get(
+        path_url=CONSTANTS.OKX_ORDER_HISTORY_ARCHIVE_PATH if archive else CONSTANTS.OKX_ORDER_HISTORY_PATH,
+        params={'instType': 'SPOT', 'instId': symbol, 'ordType': 'post_only',
+                'begin': str(max(0, created_ms - 60000)), 'end': str(created_ms + 60000), 'limit': '100',
+                **({'after': after} if after is not None else {})},
+        is_auth_required=True)
+
+
 def build_api_factory(
         throttler: Optional[AsyncThrottler] = None,
         time_synchronizer: Optional[TimeSynchronizer] = None,

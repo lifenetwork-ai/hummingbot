@@ -287,6 +287,10 @@ class ClientOrderTracker:
         order = self.fetch_fillable_order(update.client_order_id)
         if order is None or update.trade_id in order.order_fills:
             return False
+        # A fill can wait on the recorder lock while its client ID is reused.
+        if (order.exchange_order_id and update.exchange_order_id
+                and order.exchange_order_id != update.exchange_order_id):
+            return False
         # Stage a copy without changing execution totals or notifying live
         # waiters until the matching fill and tracker checkpoint commit.
         staged = copy(order)

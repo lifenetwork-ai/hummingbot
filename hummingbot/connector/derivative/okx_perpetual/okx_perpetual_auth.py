@@ -3,7 +3,6 @@ import datetime
 import hashlib
 import hmac
 import re
-import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlencode
 
@@ -105,7 +104,7 @@ class OkxPerpetualAuth(AuthBase):
         First concatenate timestamp, method, requestPath, strings, then use HMAC SHA256 method to encrypt
         the concatenated string with SecretKey, and then perform Base64 encoding.
         """
-        timestamp = int(time.time())
+        timestamp = int(self.time_provider.time())
         _access_sign = self.generate_ws_signature_from_payload(timestamp=timestamp,
                                                                method=RESTMethod.GET,
                                                                request_path=CONSTANTS.REST_WS_LOGIN_PATH["ENDPOINT"])

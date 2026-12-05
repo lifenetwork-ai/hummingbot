@@ -532,6 +532,29 @@ async def test_only_transient_snapshot_timeout_retries_before_proof(monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('durable_status', ['applying', 'succeeded', 'read_timeout'])
+async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkeypatch, durable_status):
+    from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
+
+    instance, store = coordinator(monkeypatch)
+    store.snapshot.return_value['mode'] = 'verified_checkpoint'
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value={'verified': True, 'segmented': True}))
+    lost_reply = OperationalError('', {}, DatabaseIOTimeout(), connection_invalidated=True)
+    store.finish_check.side_effect = lost_reply
+    store.get.return_value = {'status': durable_status}
+    if durable_status == 'read_timeout':
+        store.get.side_effect = lost_reply
+    try:
+        await instance.run('op')
+        store.finish_check.assert_called_once()
+        store.fail.assert_not_called()
+        assert store.defer_proof.call_count == (durable_status == 'applying')
+        assert not instance.host.owner.allow_new_orders
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('fault', ['partial', 'timeout', 'network', 'commit_ack', 'invalid_evidence', 'final_commit', 'final_io_timeout'])
 async def test_segmented_worker_retries_only_read_evidence_and_never_financial_finalization(monkeypatch, fault):
     from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout

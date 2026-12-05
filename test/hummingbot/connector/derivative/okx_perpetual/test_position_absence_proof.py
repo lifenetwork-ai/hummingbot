@@ -220,6 +220,41 @@ async def test_same_millisecond_close_and_reopen_order_by_native_trade_id(update
 
 
 @pytest.mark.asyncio
+async def test_conflicting_same_ms_hedge_quantities_fence_inflight_rest_and_wait_for_fresh_proof():
+    controller, connector = configured()
+    await read_positions(connector, dict(position(amount='2'), uTime='1000'))
+    opened = dict(position(amount='8'), uTime='2000')
+    flat = dict(opened, pos='0')
+    await connector._process_account_position_event(opened)
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(**kwargs):
+        entered.set()
+        await release.wait()
+        return dict(code='0', data=[opened])
+
+    connector._api_get = delayed
+    pending = asyncio.create_task(connector._update_positions())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await connector._process_account_position_event(flat)
+        assert connector._poll_notifier.refresh.is_set()
+        with pytest.raises(ValueError, match='reduction_position_unavailable'):
+            controller._reduction_venue()
+    finally:
+        release.set()
+        await pending
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await connector._process_account_position_event(opened)
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, flat)
+    assert controller._reduction_venue() == (0, 0)
+
+
+@pytest.mark.asyncio
 async def test_same_millisecond_reopen_without_trade_ids_requires_a_signed_position_read():
     controller, connector = configured()
     before = dict(position(amount='8'), uTime='1199')
@@ -228,9 +263,14 @@ async def test_same_millisecond_reopen_without_trade_ids_requires_a_signed_posit
     await read_positions(connector, before)
     await read_positions(connector, flat)
     await connector._process_account_position_event(reopened)
-    assert controller._reduction_venue() == (0, 0)
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
     await read_positions(connector, reopened)
+    assert controller._reduction_venue() == (Decimal('.8'), 0)
     await connector._process_account_position_event(flat)
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, reopened)
     assert controller._reduction_venue() == (Decimal('.8'), 0)
 
 

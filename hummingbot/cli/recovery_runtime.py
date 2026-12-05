@@ -22,6 +22,10 @@ from hummingbot.model.recovery_store import RecoveryStore
 CHECKPOINT_FINALIZATION_SECONDS = CHECKPOINT_READ_SECONDS + 15
 
 
+def _io_timeout(error):
+    return isinstance(error, DBAPIError) and isinstance(error.orig, DatabaseIOTimeout)
+
+
 def _storage_busy(error):
     return (isinstance(error, (PoolTimeout, DatabaseBusy)) or retryable_statement_timeout(error)
             or (isinstance(error, DBAPIError) and not error.connection_invalidated
@@ -30,7 +34,8 @@ def _storage_busy(error):
 
 class RecoveryReader:
     PATHS = frozenset({'/api/v5/account/config', '/api/v5/public/instruments', '/api/v5/trade/order',
-                       '/api/v5/trade/orders-history', '/api/v5/trade/orders-pending', '/api/v5/trade/fills',
+                       '/api/v5/trade/orders-history', '/api/v5/trade/orders-history-archive',
+                       '/api/v5/trade/orders-pending', '/api/v5/trade/fills',
                        '/api/v5/trade/fills-history', '/api/v5/account/positions'})
     # The venue budgets these reads separately, per user ID. Leave spare
     # capacity and share the same counters between Spot and Perpetual.
@@ -57,6 +62,13 @@ class RecoveryReader:
             # account-config bucket, as the credential cleanup adapter does.
             kwargs['limit_id'] = '/api/v5/account/config'
         return await self.connector._api_get(path_url=path_url, **kwargs)
+
+    async def _request_recovery_order_history(self, order, *, after=None, archive=False):
+        from hummingbot.connector.exchange.okx.okx_web_utils import request_recovery_order_history
+        if self.name != 'okx':
+            raise RecoveryBlocked('recovery_read_scope_invalid')
+        return await asyncio.wait_for(request_recovery_order_history(
+            self._api_get, order, order.trading_pair, after=after, archive=archive), 10)
 
     async def _initialize_trading_pair_symbol_map(self):
         await self.connector._initialize_trading_pair_symbol_map()
@@ -124,12 +136,18 @@ class RecoveryCoordinator:
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
             await self.host.owner._read_owner_async(identity_only=True)
-            if (self.segmented and not self.finalizing and self.active_row is not None
+            check_reply_lost = self.stage == 'finish_check' and _io_timeout(error)
+            if (self.segmented and (not self.finalizing or check_reply_lost) and self.active_row is not None
                     and (isinstance(error, (asyncio.TimeoutError, OSError, SQLAlchemyError)) or code == 'recovery_exchange_unavailable')):
                 try:
+                    if check_reply_lost:
+                        # The review may have committed before the connection closed.
+                        current = await self.call(self.store.get, operation_id)
+                        if current is None or current['status'] != 'applying':
+                            return
                     await self.finish(self.store.defer_proof, self.active_row, code)
                 except (SQLAlchemyError, DatabaseBusy) as defer_error:
-                    if not _storage_busy(defer_error):
+                    if not (_storage_busy(defer_error) or _io_timeout(defer_error)):
                         raise
                     self._wait_for_storage(operation_id, 'defer_proof')
                 return
@@ -187,7 +205,7 @@ class RecoveryCoordinator:
             try:
                 snapshot = await self.call(self.store.operation_snapshot, row['payload'])
             except SQLAlchemyError as error:
-                io_timeout = isinstance(error, DBAPIError) and isinstance(error.orig, DatabaseIOTimeout)
+                io_timeout = _io_timeout(error)
                 if not io_timeout and not retryable_statement_timeout(error):
                     raise
                 await owner._read_owner_async(identity_only=True)

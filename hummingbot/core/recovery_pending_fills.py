@@ -2,7 +2,8 @@
 import asyncio
 
 from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_DETAILS_PATH
-from hummingbot.core.automatic_recovery import decode_order_evidence, run_recovery_workers
+from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, order_status_data
+from hummingbot.core.automatic_recovery import decode_order_evidence, read_spot_terminal_history, run_recovery_workers
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.recovery import RecoveryBlocked
@@ -34,14 +35,19 @@ async def verify_pending_fills(snapshot, readers):
             is_auth_required=True, return_err=True, limit_id=OKX_ORDER_DETAILS_LIMIT_ID), 10)
         if isinstance(response, dict) and response.get('code') not in ('0', '51603'):
             raise RecoveryBlocked('recovery_exchange_unavailable')
-        rows = response.get('data') if isinstance(response, dict) and response.get('code') == '0' else None
-        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
-            raise RecoveryBlocked('recovery_pending_fills_unproven')
         try:
-            state, filled = decode_order_evidence(reader.connector, order, rows[0])
-        except (SubmissionBlocked, ValueError, TypeError, KeyError, ArithmeticError):
+            try:
+                actual = order_status_data(response, order)
+            except OKXOrderNotFoundError:
+                actual = await read_spot_terminal_history(reader, order)
+            except IOError:
+                raise RecoveryBlocked('recovery_pending_fills_unproven') from None
+            state, filled = decode_order_evidence(reader.connector, order, actual)
+        except (OKXOrderNotFoundError, SubmissionBlocked, ValueError, TypeError, KeyError, ArithmeticError):
             raise RecoveryBlocked('recovery_pending_fills_unproven') from None
-        if state != OrderState.FILLED or filled != order.executed_amount_base or rows[0].get('tdMode') != 'cash':
+        except IOError as error:
+            raise RecoveryBlocked('recovery_exchange_unavailable') from error
+        if state != OrderState.FILLED or filled != order.executed_amount_base or actual.get('tdMode') != 'cash':
             raise RecoveryBlocked('recovery_pending_fills_unproven')
 
     await run_recovery_workers(items, verify)

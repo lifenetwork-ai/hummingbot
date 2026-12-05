@@ -2,7 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from test.hummingbot.core.test_segmented_recovery import Venue
-from test.integration.postgres.test_checkpoint_recovery import seed_checkpoint
+from test.integration.postgres.test_checkpoint_recovery import publish_heartbeat, seed_checkpoint
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
 
 import pytest
@@ -23,6 +23,7 @@ recovering = _recovering
 
 def begin(store, owner, size=101, *, principal=ADMIN):
     anchor = seed_checkpoint(store, orders=size + 1, fills=size + 1)
+    publish_heartbeat(store, owner)
     store.request('recovery_check', 'check', dict(expected_version=0), principal, 'req')
     row, data = store.claim(owner), store.snapshot()
     venue = Venue(size)
@@ -94,10 +95,7 @@ async def test_10001_native_fills_review_and_fresh_reset_across_jobs(recovering,
             store.finish_check(owner, row, store.snapshot(), [], proof, blockers=[])
             check = store.get(row['id'])
             assert check['result']['can_recover'] and evidence_count(store) == 0
-            # The service heartbeat runs independently in production. This
-            # direct-store test has no service observer or heartbeat task.
-            with store.engine.begin() as db:
-                db.execute(update(BotState).values(heartbeat=func.clock_timestamp()))
+            publish_heartbeat(store, owner)
             store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'],
                           confirmation_token=check['result']['confirmation_token']), ADMIN, 'reset')
             row = store.claim(owner)

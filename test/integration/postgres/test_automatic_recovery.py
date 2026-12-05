@@ -212,6 +212,45 @@ def test_verified_stopped_handover_releases_only_prior_runtime_fence(owned, monk
         successor.release()
 
 
+def test_delayed_submission_ack_preserves_partial_fill_in_runtime_and_checkpoint(managed_native, monkeypatch):
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+    from hummingbot.model.market_state import MarketState
+    from hummingbot.model.trade_fill import TradeFill
+
+    context, exchange, _, _ = managed_native
+    order = exchange.in_flight_orders['auto-order']
+    updates = []
+    submit = exchange._order_tracker.process_order_update
+
+    def capture(update):
+        task = submit(update)
+        updates.append(task)
+        return task
+
+    async def stream():
+        yield dict(arg={'channel': 'orders'}, data=[dict(
+            instId='BTC-USDT', side='buy', clOrdId=order.client_order_id, ordId='222', state='partially_filled',
+            tradeId='777', fillSz='.02', fillPx='100', fillFee='0', fillFeeCcy='USDT',
+            fillTime='1700000002000', uTime='1700000002000', accFillSz='.02')])
+
+    async def delayed_ack(**kwargs):
+        await exchange._user_stream_event_listener()
+        await asyncio.gather(*updates)
+        assert order.current_state is OrderState.PARTIALLY_FILLED
+        return '222', 1700000001.0
+
+    monkeypatch.setattr(exchange._order_tracker, 'process_order_update', capture)
+    monkeypatch.setattr(exchange, '_iter_user_event_queue', stream)
+    monkeypatch.setattr(exchange, '_place_order', delayed_ack)
+    context.loop.run_until_complete(exchange._place_order_and_process_update(order))
+    with context.manager.get_new_session() as db:
+        fill = db.query(TradeFill).filter_by(order_id=order.client_order_id).one()
+        checkpoint = db.query(MarketState).filter_by(market='okx').one().saved_state
+        restored = InFlightOrder.from_json(checkpoint[order.client_order_id])
+        assert order.current_state is restored.current_state is OrderState.PARTIALLY_FILLED
+        assert order.executed_amount_base == restored.executed_amount_base == fill.amount == Decimal('.02')
+
+
 @pytest.mark.parametrize('state', ['OPEN', 'PARTIALLY_FILLED', 'FILLED', 'CANCELED'])
 def test_verified_unknown_send_recovers_automatically_without_a_second_post(managed_native, state):
     from hummingbot.core.automatic_recovery import AutomaticOrderRecovery

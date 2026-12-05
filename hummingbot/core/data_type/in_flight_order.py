@@ -382,7 +382,9 @@ class InFlightOrder:
         # flight. Only terminal venue evidence resolves the managed cancel.
         awaiting_cancel = (self.is_pending_cancel_confirmation and getattr(self, '_managed_recovery_order', False) is True
                            and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED))
-        if not awaiting_cancel:
+        # A resting-order snapshot or submission ACK can arrive after a partial fill.
+        already_partial = self.current_state == OrderState.PARTIALLY_FILLED and order_update.new_state == OrderState.OPEN
+        if not (awaiting_cancel or already_partial):
             self.current_state = order_update.new_state
         self.check_processed_by_exchange_condition()
 

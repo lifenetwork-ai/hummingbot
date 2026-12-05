@@ -1,5 +1,6 @@
 """Only authoritative absence can release the existing lost-order tracking."""
 import asyncio
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,6 +14,103 @@ from hummingbot.connector.okx_order_status import (
     fill_pages,
     order_status_data,
 )
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('native_id', [None, '222'])
+async def test_pair_history_requires_the_fill_to_belong_to_the_acknowledged_order(native_id):
+    exchange = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
+    exchange._contract_sizes['BTC-USDT'] = Decimal('.1')
+    exchange._set_current_timestamp(100)
+    order = InFlightOrder('reused', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                          Decimal('100'), exchange_order_id=native_id, position=PositionAction.OPEN)
+    exchange._order_tracker.start_tracking_order(order)
+    trade = dict(instId='BTC-USDT-SWAP', ordId='111', clOrdId='reused', side='buy', posSide='long', tradeId='77',
+                 billId='88', fee='0', feeCcy='USDT', fillSz='2', fillPx='100', ts='99000')
+    exchange._api_get = AsyncMock(return_value=dict(code='0', data=[trade]))
+    await exchange._update_pair_trade_history('BTC-USDT')
+    assert not order.order_fills and order.executed_amount_base == 0
+    order.update_exchange_order_id('222')
+    trade.update(ordId='222', ts='101000')
+    await exchange._update_pair_trade_history('BTC-USDT')
+    await exchange._update_pair_trade_history('BTC-USDT')
+    assert order.executed_amount_base == Decimal('.2') and set(order.order_fills) == {'77'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+@pytest.mark.parametrize('return_err', [True, False])
+async def test_signed_get_refreshes_timestamp_once_on_native_expiry(connector, return_err):
+    exchange = (connector('', '', '', trading_pairs=[]) if connector is OkxExchange else connector(trading_pairs=[]))
+    expired = dict(code='50102', data=[], msg='Timestamp request expired')
+    error = IOError('Error executing request GET. HTTP status is 401. Error: {"code": "50102"}')
+    transport = AsyncMock()
+    transport.execute_request.side_effect = [expired if return_err else error, dict(code='0', data=[])]
+    exchange._web_assistants_factory.get_rest_assistant = AsyncMock(return_value=transport)
+    exchange._update_time_synchronizer = AsyncMock()
+    assert await exchange._api_get(path_url='/api/v5/account/balance', is_auth_required=True,
+                                   return_err=return_err) == dict(code='0', data=[])
+    exchange._update_time_synchronizer.assert_awaited_once()
+    assert transport.execute_request.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_expired_concurrent_reads_share_one_clock_refresh_and_never_replay_a_post(connector):
+    exchange = connector('', '', '', trading_pairs=[]) if connector is OkxExchange else connector(trading_pairs=[])
+    expired = dict(code='50102', data=[])
+    received = asyncio.Event()
+    calls = 0
+
+    async def reply(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            received.set()
+        await received.wait()
+        return expired
+
+    transport = AsyncMock()
+    transport.execute_request.side_effect = reply
+    exchange._web_assistants_factory.get_rest_assistant = AsyncMock(return_value=transport)
+    exchange._update_time_synchronizer = AsyncMock()
+    reads = [exchange._api_get(path_url='/api/v5/account/balance', is_auth_required=True, return_err=True)
+             for _ in range(2)]
+    assert await asyncio.wait_for(asyncio.gather(*reads), 2) == [expired, expired]
+    assert calls == 4
+    assert await exchange._api_post(path_url='/api/v5/trade/order', is_auth_required=True, return_err=True) == expired
+    assert calls == 5
+    exchange._update_time_synchronizer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_pending_cancel_status_precedes_cached_history_and_still_reads_late_fills(connector):
+    exchange = (connector('', '', '', trading_pairs=[]) if connector is OkxExchange else connector(trading_pairs=[]))
+    orders = [InFlightOrder(name, 'BTC-USDT', OrderType.LIMIT, TradeType.BUY, Decimal('1'), 100,
+                            Decimal('100'), exchange_order_id=name, initial_state=state)
+              for name, state in [('pending', OrderState.PENDING_CANCEL), ('closed', OrderState.CANCELED)]]
+    for order in orders:
+        order._managed_recovery_order = True
+        exchange._order_tracker.start_tracking_order(order)
+    exchange._order_tracker.stop_tracking_order('closed')
+    calls = []
+
+    async def fills(tracked):
+        calls.append(('fills', tracked.client_order_id))
+        yield []
+
+    async def status(tracked_order):
+        calls.append(('status', tracked_order.client_order_id))
+        raise asyncio.TimeoutError
+
+    exchange._trade_update_pages = fills
+    exchange._request_order_status = status
+    await exchange._update_order_status()
+    assert calls.index(('status', 'pending')) < calls.index(('fills', 'closed'))
+    assert sorted(calls) == [('fills', 'closed'), ('fills', 'pending'), ('status', 'pending')]
 
 
 @pytest.mark.parametrize('code,rows', [

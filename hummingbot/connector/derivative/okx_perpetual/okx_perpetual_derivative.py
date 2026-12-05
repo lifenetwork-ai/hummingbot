@@ -36,6 +36,7 @@ from hummingbot.connector.okx_order_status import (
     check_order_submission,
     fill_pages,
     fill_timestamp,
+    matches_tracked_order,
     max_limit_order_size,
     order_status_data,
     order_update_evidence,
@@ -63,6 +64,12 @@ class HedgeModeObservation(NamedTuple):
     venue_ms: int
     awaiting_snapshot: bool
     conflict: tuple
+
+
+class HedgeQuantityConflict(NamedTuple):
+    amount: Decimal
+    trade_id: Optional[int]
+    confirmed_absent: bool = False
 
 
 class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
@@ -568,8 +575,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         return order_update
 
     async def _request_order_update(self, order: InFlightOrder) -> Dict[str, Any]:
-        response = await self._api_request(
-            method=RESTMethod.GET,
+        response = await self._api_get(
             path_url=CONSTANTS.REST_QUERY_ACTIVE_ORDER[CONSTANTS.ENDPOINT],
             params={
                 "instId": await self.exchange_symbol_associated_to_pair(order.trading_pair),
@@ -742,7 +748,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             observed_keys = set()
             for row, side, key, position in positions:
                 observed_keys.add(key)
-                row_raced = self._position_key_versions.get(key) != key_versions.get(key)
+                row_raced = self._position_key_versions.get(key) is not key_versions.get(key)
                 if self._accept_position_time(key, row, raced=row_raced, complete=complete):
                     self._apply_position(trading_pair, side, key, row, position,
                                          started_ns if complete and not row_raced else 0)
@@ -781,10 +787,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         for side in (PositionSide.LONG, PositionSide.SHORT):
             key = self._perpetual_trading.position_key(pair, side)
             keys.add(key)
-            if versions is None or self._position_key_versions.get(key) == versions.get(key):
+            if versions is None or self._position_key_versions.get(key) is versions.get(key):
                 self.position_absence_times.pop((pair, side), None)
         for key in keys:
-            if versions is None or self._position_key_versions.get(key) == versions.get(key):
+            if versions is None or self._position_key_versions.get(key) is versions.get(key):
                 self.position_observations.pop(key, None)
                 self.position_fill_confirmations.pop(key, None)
                 self._position_key_versions[key] = object()
@@ -806,6 +812,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if previous is None:
             return not raced
         if stamp == previous:
+            conflict = self._position_key_versions.get(key)
+            if isinstance(conflict, HedgeQuantityConflict) and not conflict.confirmed_absent:
+                return complete and not raced
             trade_id, previous_id = self._position_trade_id(row), self._position_trade_ids.get(key)
             if trade_id is not None and previous_id is not None and trade_id != previous_id:
                 return trade_id > previous_id
@@ -819,6 +828,31 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             return (current is not None and current.position_side == self.get_position_side(row)
                     and abs(current.amount) == self.get_position_amount(row, current.trading_pair))
         return stamp is not None and stamp > previous
+
+    def _recheck_unordered_hedge_quantity(self, pair, leg, key, row):
+        stamp = venue_update_ms(row)
+        if not stamp or stamp != self.position_update_ms.get(key):
+            return
+        previous = self._position_key_versions.get(key)
+        native_id, last_id = self._position_trade_id(row), self._position_trade_ids.get(key)
+        pending = isinstance(previous, HedgeQuantityConflict) and not previous.confirmed_absent
+        if not pending and native_id is not None and last_id is not None and native_id < last_id:
+            return  # Native execution IDs already establish that this push is older.
+        conflict = HedgeQuantityConflict(self.get_position_amount(row, pair), native_id)
+        if isinstance(previous, HedgeQuantityConflict) and (previous.amount, previous.trade_id) == (conflict.amount, native_id):
+            return  # Duplicate pending push, or replay of the quantity a signed omission superseded.
+        if not pending and not conflict.amount and key not in self.account_positions:
+            return
+        # Fence any read initiated before this push. Preserve exposure, while
+        # withdrawing the evidence that would authorize a new reduction.
+        self._position_event_versions[pair] = self._position_event_versions.get(pair, 0) + 1
+        self._position_key_versions[key] = conflict
+        self.position_observations.pop(key, None)
+        self.position_fill_confirmations.pop(key, None)
+        self.position_snapshot_times.pop(pair, None)
+        if row.get('mgnMode') != 'isolated':
+            self.position_absence_times.pop((pair, leg), None)
+        self.request_position_refresh()
 
     def _record_position_time(self, key, data):
         stamp = venue_update_ms(data)
@@ -891,14 +925,22 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         for side in (PositionSide.LONG, PositionSide.SHORT):
             key = (pair, side)
             position_key = self._perpetual_trading.position_key(pair, side)
-            if side in stale or self._position_key_versions.get(position_key) != versions.get(position_key):
+            if side in stale or self._position_key_versions.get(position_key) is not versions.get(position_key):
                 continue
             if side in present:
                 self.position_absence_times.pop(key, None)
             else:
                 self.position_absence_times[key] = now
                 if side not in seen:
-                    self._position_key_versions[position_key] = object()
+                    prior = self.account_positions.get(position_key)
+                    previous = versions.get(position_key)
+                    if prior is not None:
+                        previous = HedgeQuantityConflict(abs(prior.amount), self._position_trade_ids.get(position_key), True)
+                    elif isinstance(previous, HedgeQuantityConflict):
+                        previous = previous._replace(confirmed_absent=True)
+                    else:
+                        previous = object()
+                    self._position_key_versions[position_key] = previous
                 if position_key in self.account_positions:
                     self._perpetual_trading.remove_position(position_key)
                     self.position_observations.pop(position_key, None)
@@ -960,8 +1002,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                        else (PositionSide.LONG, PositionSide.SHORT))
             keys = {leg: self._position_key(trading_pair, leg, position_msg) for leg in changed}
             try:
-                if any(not self._accept_position_time(key, position_msg) for key in keys.values()):
-                    return
+                for leg, key in keys.items():
+                    if not self._accept_position_time(key, position_msg):
+                        if self.position_mode == PositionMode.HEDGE:
+                            self._recheck_unordered_hedge_quantity(trading_pair, leg, key, position_msg)
+                        return
             except (KeyError, TypeError, ValueError, ArithmeticError):
                 self._invalidate_position_evidence(trading_pair)
                 self.request_position_refresh()
@@ -1005,9 +1050,13 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         client_order_id = str(trade_msg["clOrdId"])
         fillable_order = self._order_tracker.fetch_fillable_order(client_order_id)
 
-        if fillable_order is not None:
-            trade_update = self._parse_trade_update(trade_msg=trade_msg, tracked_order=fillable_order)
-            await self._order_tracker.apply_trade_update(trade_update)
+        # Pair history includes retired orders. Per-order polling reconciles fills
+        # received before the tracker has a confirmed native order ID.
+        if (fillable_order is None or not fillable_order.exchange_order_id
+                or not matches_tracked_order(trade_msg, fillable_order)):
+            return
+        trade_update = self._parse_trade_update(trade_msg=trade_msg, tracked_order=fillable_order)
+        await self._order_tracker.apply_trade_update(trade_update)
 
     async def _process_order_event_message(self, order_msg: Dict[str, Any]):
         await apply_order_event(self, order_msg, CONSTANTS.ORDER_STATE, self._trade_update_from_order_event,

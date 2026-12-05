@@ -1,11 +1,14 @@
 import asyncio
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from hummingbot.cli.recovery_runtime import RecoveryReader
 from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_DETAILS_PATH
+from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
@@ -30,6 +33,54 @@ def pending_orders(count):
                       ordType='post_only', tdMode='cash', sz='1', px='100', accFillSz='1', state='filled')
         responses[identity] = dict(code='0', data=[native])
     return connector, {'pending_fill_transfers': items}, responses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('archive', ['matches', 'wrong_id', 'missing'])
+async def test_pending_fill_checks_positive_archived_order_on_explicit_absence(archive):
+    connector = OkxExchange('offline', 'offline', 'offline', trading_pairs=[], trading_required=False)
+    _, snapshot, responses = pending_orders(1)
+    item = snapshot['pending_fill_transfers'][0]
+    item['credential_fingerprint'] = credential_fingerprint(connector)
+    saved = item['executor']['custom_info']['held_position_orders'][0]
+    saved['creation_timestamp'] = int(time.time()) - 8 * 86400
+    stamp = int(saved['creation_timestamp'] * 1000)
+    native = dict(responses[item['id']]['data'][0], cTime=str(stamp), uTime=str(stamp + 10))
+    if archive == 'wrong_id':
+        native['ordId'] = 'other'
+    paths = []
+
+    async def read(*, path_url, params, is_auth_required, **kwargs):
+        assert is_auth_required and params['instId'] == item['pair']
+        paths.append(path_url.rsplit('/', 1)[-1])
+        if paths[-1] == 'order':
+            return dict(code='51603', data=[])
+        assert params['ordType'] == 'post_only' and int(params['begin']) <= stamp <= int(params['end'])
+        return dict(code='0', data=[native] if paths[-1] == 'orders-history-archive' and archive != 'missing' else [])
+
+    connector._api_get = read
+    proof = verify_pending_fills(snapshot, {'okx': RecoveryReader(connector)})
+    if archive == 'matches':
+        assert await proof == [1]
+    else:
+        with pytest.raises(RecoveryBlocked, match='recovery_pending_fills_unproven'):
+            await proof
+    assert paths == ['order', 'orders-history', 'orders-history-archive']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('response,blocker', [
+    ({'code': '51603', 'data': [{}]}, 'recovery_pending_fills_unproven'),
+    ({'code': '0', 'data': [{'ordId': '2', 'clOrdId': 'other'}]}, 'recovery_pending_fills_unproven'),
+    ({'code': '50013', 'data': []}, 'recovery_exchange_unavailable'),
+])
+async def test_pending_fill_does_not_consult_history_on_invalid_or_unavailable_status(response, blocker):
+    connector, snapshot, _ = pending_orders(1)
+    reader = SimpleNamespace(connector=connector, _api_get=AsyncMock(return_value=response),
+                             _request_recovery_order_history=AsyncMock())
+    with pytest.raises(RecoveryBlocked, match=blocker):
+        await verify_pending_fills(snapshot, {'okx': reader})
+    reader._request_recovery_order_history.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -87,7 +138,8 @@ async def test_unproven_pending_fill_cancels_and_drains_other_reads():
         await reading.wait()
         return dict(code='51603', data=[])
 
-    reader = SimpleNamespace(connector=connector, _api_get=AsyncMock(side_effect=get))
+    reader = SimpleNamespace(connector=connector, _api_get=AsyncMock(side_effect=get),
+                             _request_recovery_order_history=AsyncMock(return_value={'code': '0', 'data': []}))
     with pytest.raises(RecoveryBlocked, match='recovery_pending_fills_unproven'):
         await asyncio.wait_for(verify_pending_fills(snapshot, {'okx': reader}), 2)
     assert drained.is_set()

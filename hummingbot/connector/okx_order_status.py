@@ -54,7 +54,7 @@ def _valid_native_id(value):
     return isinstance(value, str) and bool(value) and value.strip() == value
 
 
-def _matches_tracked_order(row, order):
+def matches_tracked_order(row, order):
     native_id, echo = row.get('ordId'), row.get('clOrdId')
     if not _valid_native_id(native_id):
         return False
@@ -78,7 +78,7 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
         return
     trade = update = None
     try:
-        if not _matches_tracked_order(row, updatable or fillable):
+        if not matches_tracked_order(row, updatable or fillable):
             raise ValueError("Conflicting or missing native order ID")
         state = states[row["state"]]
         if fillable is not None and state in (OrderState.PARTIALLY_FILLED, OrderState.FILLED):
@@ -203,7 +203,7 @@ def order_status_data(response, tracked_order=None):
         raise IOError("OKX order-status request failed: " + json.dumps({"code": code}, separators=(",", ":")))
     if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
         raise IOError("Malformed OKX order-status data.")
-    if tracked_order is not None and not _matches_tracked_order(rows[0], tracked_order):
+    if tracked_order is not None and not matches_tracked_order(rows[0], tracked_order):
         raise IOError("OKX order status does not match the requested order.")
     return rows[0]
 

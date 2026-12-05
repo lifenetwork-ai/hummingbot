@@ -357,7 +357,7 @@ async def test_same_ms_spot_fill_waits_for_a_read_started_after_the_fill(monkeyp
         await release.wait()
         return dict(code='0', data=[dict(uTime=str(stamp), details=original)])
 
-    wallet._api_request = pending_read
+    wallet._api_get = pending_read
     pending = asyncio.create_task(wallet._update_balances())
 
     async def ready():

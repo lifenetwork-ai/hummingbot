@@ -1,18 +1,17 @@
-import asyncio
 import base64
 import datetime
 import hashlib
 import hmac
 import re
-from typing import Awaitable, Optional
-from unittest import TestCase
+from typing import Optional
+from unittest import IsolatedAsyncioTestCase
 from unittest.mock import MagicMock, patch
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_auth import OkxPerpetualAuth
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest, WSRequest
 
 
-class OkxPerpetualAuthTests(TestCase):
+class OkxPerpetualAuthTests(IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.api_key = "testApiKey"
@@ -28,11 +27,6 @@ class OkxPerpetualAuthTests(TestCase):
             passphrase=self.api_passphrase,
             time_provider=self.mock_time_provider,
         )
-
-    @staticmethod
-    def async_run_with_timeout(coroutine: Awaitable, timeout: int = 1):
-        ret = asyncio.get_event_loop().run_until_complete(asyncio.wait_for(coroutine, timeout))
-        return ret
 
     @staticmethod
     def _get_timestamp():
@@ -64,7 +58,7 @@ class OkxPerpetualAuthTests(TestCase):
         return str(base64.b64encode(d), encoding='utf-8')
 
     @patch("hummingbot.connector.derivative.okx_perpetual.okx_perpetual_auth.OkxPerpetualAuth._get_timestamp")
-    def test_add_auth_to_rest_request_with_params(self, ts_mock: MagicMock):
+    async def test_add_auth_to_rest_request_with_params(self, ts_mock: MagicMock):
         request = RESTRequest(
             method=RESTMethod.GET,
             url="https://test.url/api/endpoint",
@@ -73,7 +67,7 @@ class OkxPerpetualAuthTests(TestCase):
             throttler_limit_id="/api/endpoint"
         )
 
-        self.async_run_with_timeout(self.auth.rest_authenticate(request))
+        await self.auth.rest_authenticate(request)
 
         expected_timestamp = self._format_timestamp(timestamp=1000)
         self.assertEqual(self.api_key, request.headers["OK-ACCESS-KEY"])
@@ -85,7 +79,7 @@ class OkxPerpetualAuthTests(TestCase):
         self.assertEqual(expected_passphrase, request.headers["OK-ACCESS-PASSPHRASE"])
 
     @patch("hummingbot.connector.derivative.okx_perpetual.okx_perpetual_auth.OkxPerpetualAuth._get_timestamp")
-    def test_add_auth_to_rest_request_without_params(self, ts_mock: MagicMock):
+    async def test_add_auth_to_rest_request_without_params(self, ts_mock: MagicMock):
         request = RESTRequest(
             method=RESTMethod.GET,
             url="https://test.url/api/endpoint",
@@ -93,7 +87,7 @@ class OkxPerpetualAuthTests(TestCase):
             throttler_limit_id="/api/endpoint"
         )
 
-        self.async_run_with_timeout(self.auth.rest_authenticate(request))
+        await self.auth.rest_authenticate(request)
 
         expected_timestamp = self._format_timestamp(timestamp=1000)
         self.assertEqual(self.api_key, request.headers["OK-ACCESS-KEY"])
@@ -103,10 +97,9 @@ class OkxPerpetualAuthTests(TestCase):
         expected_passphrase = self.api_passphrase
         self.assertEqual(expected_passphrase, request.headers["OK-ACCESS-PASSPHRASE"])
 
-    @patch("time.time")
-    def test_ws_auth_args(self, ts_mock: MagicMock):
+    def test_ws_auth_args(self):
         timestamp = 1000
-        ts_mock.return_value = timestamp
+        self.mock_time_provider.time.return_value = timestamp + .75
 
         ws_auth_url = "https://www.okx.com/users/self/verify"
 
@@ -134,11 +127,11 @@ class OkxPerpetualAuthTests(TestCase):
         self.assertEqual(".", timestamp[19])
         self.assertEqual(":", timestamp[26])
 
-    def test_ws_authenticate(self):
+    async def test_ws_authenticate(self):
         mock_request = MagicMock(spec=WSRequest)
 
         # Call ws_authenticate with the mock_request
-        result = self.async_run_with_timeout(self.auth.ws_authenticate(mock_request))
+        result = await self.auth.ws_authenticate(mock_request)
 
         # Assert that the returned value is the same as the mock_request
         self.assertIs(result, mock_request)

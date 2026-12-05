@@ -36,6 +36,26 @@ def spot_bill(index, size='.0001'):
                 ts=str(1700000010000 + index))
 
 
+def test_queued_fill_still_matches_the_tracked_native_order_before_commit(acknowledged_spot):
+    context, exchange, _, order, _ = acknowledged_spot
+    tracker = exchange._order_tracker
+    matching = exchange._trade_update_from_fill(order, spot_bill(33, '.02'))
+    foreign = matching._replace(exchange_order_id='older-order')
+
+    async def apply():
+        await tracker.apply_trade_update(foreign)
+        assert not order.order_fills
+        with context.manager.get_new_session() as db:
+            assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == 0
+        await tracker.apply_trade_update(matching)
+        await tracker.apply_trade_update(matching)
+
+    context.loop.run_until_complete(apply())
+    with context.manager.get_new_session() as db:
+        fill = db.query(TradeFill).filter_by(order_id=order.client_order_id).one()
+        assert fill.amount == order.executed_amount_base == Decimal('.02')
+
+
 def test_live_poll_cannot_use_history_for_an_unacknowledged_order(managed_native, monkeypatch):
     context, exchange, _, _ = managed_native
     order = exchange.in_flight_orders['auto-order']
