@@ -2,7 +2,7 @@
 import math
 import re
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import column, func, or_, select, tuple_, update, values
 
 from hummingbot.core.admin_identity import Principal
 from hummingbot.model.admin_access import AdminAuditEvent
@@ -204,6 +204,17 @@ def finish_children(store, connection, operation, result):
                            request_id=child["accepted_request_id"], operation_id=operation["id"], target_id=child["id"],
                            exchange=operation["exchange"], connector=child["payload"]["connector"], environment=operation["environment"],
                            reason_code=error, event_key=child["id"] + ":completed", details={"child_operation_id": child["id"]})
+
+
+def matches_native_orders(store, identity, owner_uuid, generation, keys):
+    with store.engine.begin() as connection:
+        if lock_operation(store, connection, identity, owner_uuid, generation) is None:
+            return None
+        open_orders = values(column("market", Order.market.type), column("symbol", Order.symbol.type),
+                             column("native_id", Order.exchange_order_id.type), name="venue_open_orders").data(sorted(keys))
+        match = select(Order.id).join(open_orders, tuple_(Order.market, Order.symbol, Order.exchange_order_id)
+                                      == tuple_(open_orders.c.market, open_orders.c.symbol, open_orders.c.native_id)).limit(1)
+        return connection.scalar(match) is not None
 
 
 def snapshot(store, identity, owner_uuid, generation, *, include_tracking_states=True):

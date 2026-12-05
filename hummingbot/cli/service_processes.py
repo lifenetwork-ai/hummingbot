@@ -1,13 +1,14 @@
 """One foreground service supervising independent API and trading processes."""
+import asyncio
 import logging
 import os
 import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
 from dataclasses import dataclass, replace
-from http.client import HTTPConnection, HTTPException
+
+from aiohttp import ClientConnectionError, ClientResponseError, ClientSession, ClientTimeout
 
 from hummingbot.cli.process_supervision import ChildSupervisor, HealthWatchdog
 from hummingbot.client.config.runtime_config import RuntimeConfigurationError, RuntimeSettings, postgres_requested
@@ -58,23 +59,25 @@ def probe_path(watchdog, role):
     return '/live' if row and row['child'] is child and row['healthy_once'] else '/startup'
 
 
+async def _probe_health_status(port, path):
+    # One deadline covers both opening the connection and reading the headers.
+    async with ClientSession(timeout=ClientTimeout(total=.3), trust_env=False) as client:
+        async with client.get(f'http://127.0.0.1:{port}{path}', allow_redirects=False, headers={'Connection': 'close'}) as response:
+            return response.status
+
+
 def probe_health(port, path):
     started = time.monotonic()
     started_at_ns = time.time_ns()
     status, reason = None, 'connection_error'
     try:
-        # Probe the child directly. A redirect or a proxy response cannot
-        # confirm readiness on the requested local listener.
-        with closing(HTTPConnection('127.0.0.1', port, timeout=.3)) as connection:
-            connection.request('GET', path, headers={'Connection': 'close'})
-            with connection.getresponse() as response:
-                status = response.status
-                reason = 'healthy' if status == 200 else 'http_status'
+        status = asyncio.run(_probe_health_status(port, path))
+        reason = 'healthy' if status == 200 else 'http_status'
     except TimeoutError:
         status, reason = None, 'timeout'
-    except OSError:
+    except (OSError, ClientConnectionError):
         status, reason = None, 'connection_error'
-    except HTTPException:
+    except ClientResponseError:
         # An invalid HTTP response is a failed probe. The watchdog owns the
         # grace period and restart decision for the child.
         status, reason = None, 'invalid_http_response'

@@ -306,6 +306,10 @@ class CredentialStore:
         from hummingbot.model.credential_cleanup import snapshot
         return snapshot(self, identity, owner_uuid, owner_generation, include_tracking_states=include_tracking_states)
 
+    def disconnect_matches_native_orders(self, identity, owner_uuid, owner_generation, keys):
+        from hummingbot.model.credential_cleanup import matches_native_orders
+        return matches_native_orders(self, identity, owner_uuid, owner_generation, keys)
+
     def retry_disconnect(self, actor, identity, **request):
         from hummingbot.model.credential_cleanup_requests import retry
         return retry(self, actor, identity, **request)

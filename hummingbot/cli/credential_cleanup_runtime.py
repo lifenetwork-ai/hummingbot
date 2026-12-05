@@ -107,8 +107,13 @@ class CleanupExchangeRuntime:
             # The durable pending flag takes precedence over a tracker state
             # saved after a lost create ACK. Read back that same order, retaining
             # its native identity and fills if they were already observed.
-            restored[identity] = ({**data, "last_state": str(OrderState.PENDING_CREATE.value)}
-                                  if row["creation_pending"] else data)
+            if row["creation_pending"]:
+                data = {**data, "last_state": str(OrderState.PENDING_CREATE.value)}
+            elif native_id := row.get("exchange_order_id"):
+                if data.get("exchange_order_id") not in (None, "", native_id):
+                    raise CredentialAdapterError("cleanup_order_tracking_missing", status=409)
+                data = {**data, "exchange_order_id": native_id}
+            restored[identity] = data
         connector.restore_tracking_states(restored)
         tracker = getattr(connector, "_order_tracker", None)
         available = tracker.all_fillable_orders if tracker is not None else connector.in_flight_orders
@@ -118,9 +123,6 @@ class CleanupExchangeRuntime:
                 row = known[identity]
                 native_id = row.get('exchange_order_id')
                 if order is not None and not row['creation_pending'] and native_id:
-                    if order.exchange_order_id not in (None, native_id):
-                        raise CredentialAdapterError("cleanup_order_tracking_missing", status=409)
-                    order.update_exchange_order_id(native_id)
                     order._cleanup_history_exchange_id = native_id
         return orders
 
@@ -159,12 +161,28 @@ class CleanupExchangeRuntime:
         await self._refresh_order_batch(settled_early, deadline)
         if any(order.is_open for _, order in settled_early):
             raise CredentialAdapterError("cleanup_orders_pending", status=503)
+        native_ids = {(connector.name, order.trading_pair, native_id) for connector, order in self.orders.values()
+                      if (native_id := getattr(order, "exchange_order_id", None))}
+        untracked_native_ids = set()
         for connector in self.core.connector_manager.connectors.values():
             for item in await self.owner._open_orders(connector):
                 instrument, identity = item.get("instId", ""), item.get("clOrdId") or ""
                 market = "okx_perpetual" if instrument.endswith("-SWAP") else "okx"
-                if market == connector.name and (identity in self.orders or identity.startswith(connector.client_order_id_prefix)):
+                if market != connector.name:
+                    continue
+                native_id = item.get("ordId")
+                key = market, instrument.removesuffix("-SWAP"), native_id
+                if identity in self.orders or identity.startswith(connector.client_order_id_prefix) or key in native_ids:
                     unknown = True
+                elif isinstance(native_id, str) and native_id:
+                    untracked_native_ids.add(key)
+        if untracked_native_ids and not unknown:
+            # Retry restores unresolved orders only. An open venue row can
+            # still contradict a terminal order saved by a previous attempt.
+            unknown = await asyncio.to_thread(self.store.disconnect_matches_native_orders, self.owner.cleanup_operation_id,
+                                              self.owner.owner_uuid, self.owner.generation, untracked_native_ids)
+            if unknown is None:
+                raise CredentialAdapterError("owner_unavailable", status=503)
         self.core.trade_fill_db.assert_persistence_healthy()
         if unknown:
             raise CredentialAdapterError("cleanup_unknown_orders", status=409)

@@ -159,6 +159,68 @@ async def acknowledge(exchange, order):
         new_state=OrderState.OPEN, client_order_id=order.client_order_id, exchange_order_id='100'))
 
 
+def canceled_status(order, client_id):
+    return dict(clOrdId=client_id, ordId='100', instId='BTC-USDT-SWAP', side='sell', posSide='long', state='canceled',
+                tdMode='cross', ordType='market', uTime=str(int(order.creation_timestamp * 1000)), sz='10', accFillSz='0')
+
+
+@pytest.mark.parametrize('echo,native_id,instrument,blocked', [
+    ('close-1', '100', 'BTC-USDT-SWAP', True),
+    ('', '100', 'BTC-USDT-SWAP', True),
+    ('', '999', 'BTC-USDT-SWAP', False),
+    ('', '100', 'BTC-USDT', False),
+])
+def test_cleanup_final_open_order_check_matches_native_identity(owned, echo, native_id, instrument, blocked):
+    exchange, order, store, runtime = cleanup_context(owned)
+    owned.loop.run_until_complete(acknowledge(exchange, order))
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [canceled_status(order, order.client_order_id)]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    open_row = dict(clOrdId=echo, ordId=native_id, instId=instrument, state='live')
+    owned.owner._open_orders.side_effect = [[], [open_row]]
+    if blocked:
+        with pytest.raises(CredentialAdapterError, match='cleanup_unknown_orders'):
+            owned.loop.run_until_complete(runtime.cancel_orders())
+    else:
+        owned.loop.run_until_complete(runtime.cancel_orders())
+    with owned.manager.get_new_session() as db:
+        saved = db.get(Order, order.client_order_id)
+        assert saved.last_status == 'OrderCancelled' and saved.exchange_order_id == '100'
+    if blocked and not echo:
+        owner = owned.owner
+        assert not store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
+        exchange._order_tracker = ClientOrderTracker(exchange)
+        runtime.orders.clear()
+        owned.owner._open_orders.side_effect = [[open_row], [open_row]]
+        with pytest.raises(CredentialAdapterError, match='cleanup_unknown_orders'):
+            owned.loop.run_until_complete(runtime.cancel_orders())
+
+
+@pytest.mark.parametrize('saved_id', ['100', None, '999'])
+def test_perpetual_cleanup_correlates_tracker_snapshot_with_durable_native_id(owned, saved_id):
+    exchange, order, store, runtime = cleanup_context(owned)
+    owned.loop.run_until_complete(acknowledge(exchange, order))
+    owner = owned.owner
+    snapshot = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)
+    saved = snapshot['tracking_states'][0]['saved_state'][order.client_order_id]
+    known = {order.client_order_id: snapshot['orders'][0]}
+    assert known[order.client_order_id]['exchange_order_id'] == '100'
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    states = {order.client_order_id: dict(saved, exchange_order_id=saved_id)}
+    exchange._api_get = AsyncMock(return_value={'code': '0', 'data': [canceled_status(order, '')]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    if saved_id == '999':
+        with pytest.raises(CredentialAdapterError, match='cleanup_order_tracking_missing'):
+            runtime.restore_orders(exchange, states, known)
+        assert not exchange.in_flight_orders
+        exchange._api_get.assert_not_awaited()
+        return
+    restored = runtime.restore_orders(exchange, states, known)[order.client_order_id]
+    runtime.orders = {order.client_order_id: (exchange, restored)}
+    owned.loop.run_until_complete(runtime.cancel_orders())
+    assert exchange._api_get.await_args.kwargs['params']['ordId'] == '100'
+    assert not store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
+
+
 def test_restarted_cleanup_keeps_acknowledged_order_until_positive_readback(owned):
     exchange, order, store, runtime = cleanup_context(owned)
     owned.loop.run_until_complete(acknowledge(exchange, order))

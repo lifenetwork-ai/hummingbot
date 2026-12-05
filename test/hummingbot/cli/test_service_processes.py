@@ -11,31 +11,35 @@ from hummingbot.client.config.runtime_config import RuntimeSettings
                                                 ('timeout', 'timeout', None), ('connection', 'connection_error', None),
                                                 ('bad_status_line', 'invalid_http_response', None)])
 def test_health_probe_distinguishes_status_and_transport_failure_without_body_or_exception_text(monkeypatch, case, reason, status):
-    from http.client import BadStatusLine
     from unittest.mock import MagicMock
+
+    from aiohttp import ClientResponseError, ClientTimeout
 
     from hummingbot.cli import service_processes
     response = MagicMock()
-    response.__enter__.return_value = response
     response.status = 503 if case == 'http' else 200
     error = {'timeout': TimeoutError('secret text'),
              'connection': ConnectionRefusedError('secret text'),
-             'bad_status_line': BadStatusLine('private status line')}.get(case)
-    connection = MagicMock()
-    connection.getresponse = MagicMock(return_value=response, side_effect=error)
-    call = MagicMock(return_value=connection)
-    monkeypatch.setattr(service_processes, 'HTTPConnection', call)
+             'bad_status_line': ClientResponseError(None, (), message='private status line')}.get(case)
+    request = MagicMock()
+    request.__aenter__.return_value = response
+    request.__aenter__.side_effect = error
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    client.get.return_value = request
+    call = MagicMock(return_value=client)
+    monkeypatch.setattr(service_processes, 'ClientSession', call)
     times = iter([10., 10.125])
-    monkeypatch.setattr(service_processes.time, 'monotonic', lambda: next(times))
     wall_times = iter([1_700_000_000_000_000_000, 1_700_000_000_125_000_000])
-    monkeypatch.setattr(service_processes.time, 'time_ns', lambda: next(wall_times))
+    monkeypatch.setattr(service_processes, 'time', SimpleNamespace(monotonic=lambda: next(times),
+                                                                   time_ns=lambda: next(wall_times)))
     healthy, details = service_processes.probe_health(8081, '/live')
     assert healthy is (case == 'healthy')
     assert details == dict(reason=reason, status=status, elapsed_ms=125,
                            started_at_ns=1_700_000_000_000_000_000, finished_at_ns=1_700_000_000_125_000_000)
-    call.assert_called_once_with('127.0.0.1', 8081, timeout=.3)
-    connection.request.assert_called_once_with('GET', '/live', headers={'Connection': 'close'})
-    connection.close.assert_called_once()
+    call.assert_called_once_with(timeout=ClientTimeout(total=.3), trust_env=False)
+    client.get.assert_called_once_with('http://127.0.0.1:8081/live', allow_redirects=False, headers={'Connection': 'close'})
+    client.__aexit__.assert_awaited_once()
     response.read.assert_not_called()
 
 
@@ -58,7 +62,7 @@ def test_probe_log_survives_json_formatter_without_response_body(caplog):
         assert text in row['message']
 
 
-def test_health_probe_rejects_redirects_and_recovers_after_a_malformed_response():
+def test_health_probe_rejects_redirects_and_bounds_the_entire_http_response():
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -74,6 +78,16 @@ def test_health_probe_rejects_redirects_and_recovers_after_a_malformed_response(
                 return
             if self.path == '/malformed':
                 self.wfile.write(b'not an HTTP status line\r\n')
+                return
+            if self.path == '/trickle':
+                try:
+                    pieces = [b'HTTP/1.1 ', b'2', b'0', b'0 ', b'OK', b'\r\n', b'Content-Length: 0\r\n\r\n']
+                    for piece in pieces:
+                        self.wfile.write(piece)
+                        if release.wait(.1):
+                            return
+                except OSError:
+                    pass  # The client can close before the headers are complete.
                 return
             if self.path == '/startup':
                 self.send_response(302)
@@ -99,9 +113,11 @@ def test_health_probe_rejects_redirects_and_recovers_after_a_malformed_response(
         assert probe_health(port, '/live')[0]
         healthy, details = probe_health(port, '/unhealthy')
         assert not healthy and details['reason'] == 'http_status' and details['status'] == 503
-        healthy, details = probe_health(port, '/slow')
-        assert not healthy and details['reason'] == 'timeout' and details['status'] is None
-        assert details['elapsed_ms'] >= 250
+        for path in ('/slow', '/trickle'):
+            healthy, details = probe_health(port, path)
+            assert not healthy and details['reason'] == 'timeout' and details['status'] is None
+            assert details['elapsed_ms'] >= 250
+        assert probe_health(port, '/live')[0]
     finally:
         release.set()
         server.shutdown()
@@ -115,12 +131,14 @@ def test_health_probe_close_error_cannot_be_reported_as_healthy(monkeypatch):
 
     from hummingbot.cli import service_processes
     response = MagicMock()
-    response.__enter__.return_value = response
     response.status = 200
-    response.__exit__.side_effect = OSError('private transport detail')
-    connection = MagicMock()
-    connection.getresponse.return_value = response
-    monkeypatch.setattr(service_processes, 'HTTPConnection', lambda *a, **k: connection)
+    request = MagicMock()
+    request.__aenter__.return_value = response
+    request.__aexit__.side_effect = OSError('private transport detail')
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    client.get.return_value = request
+    monkeypatch.setattr(service_processes, 'ClientSession', lambda *a, **k: client)
     healthy, details = service_processes.probe_health(8081, '/live')
     assert not healthy and details['status'] is None and details['reason'] == 'connection_error'
 
