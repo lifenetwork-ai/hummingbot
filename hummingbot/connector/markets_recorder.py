@@ -1918,7 +1918,8 @@ class MarketsRecorder:
             if has_terminal_identity and (canceled or pending_completion):
                 if (order_record.market != market.display_name or order_record.config_file_path != config_file_path
                         or (order_record.exchange_order_id and order_record.exchange_order_id != exchange_id)):
-                    raise ValueError("Terminal acknowledgment conflicts with the recorded order identity.")
+                    acknowledgment = "Cancel" if canceled else "Terminal"
+                    raise ValueError(f"{acknowledgment} acknowledgment conflicts with the recorded order identity.")
                 # Fill-only placeholders lack the original order quantity.
                 can_resolve = not order_record.creation_pending
                 if not can_resolve:
