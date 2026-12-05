@@ -7,10 +7,12 @@ from cachetools import TTLCache
 
 from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.trading_rule import s_decimal_max
+from hummingbot.core.data_type.common import PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
 _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
+_RATE_LIMIT_CODE = '50011'
 PRICE_LIMIT_RETRY_SECONDS = 5
 FILL_PAGE_SIZE = 100
 FILL_ARCHIVE_AGE_SECONDS = 2 * 86400
@@ -21,7 +23,10 @@ async def fill_pages(request_page, *, order_id=None):
     after = None
     while True:
         response = await request_page() if after is None else await request_page(after=after)
-        if not isinstance(response, dict) or str(response.get('code')) != '0':
+        code = str(response.get('code')) if isinstance(response, dict) else None
+        if code == _RATE_LIMIT_CODE:
+            raise OKXRateLimitError('OKX rate limited the fill history request.')
+        if code != '0':
             raise IOError('OKX fill history request failed.')
         rows = response.get('data')
         if not isinstance(rows, list) or len(rows) > FILL_PAGE_SIZE or any(not isinstance(row, dict) for row in rows):
@@ -52,16 +57,23 @@ def order_update_evidence(order, row):
     return evidence or None
 
 
-def validate_cleanup_instrument(connector, order, row):
+def validate_cleanup_order(connector, order, row):
     from hummingbot.connector.markets_recorder import MarketsRecorder
 
     recorder = MarketsRecorder.service_recorder_for(connector)
-    if recorder is not None and recorder.cleanup_operation_id is not None:
-        instrument = order.trading_pair + ('-SWAP' if connector.name == 'okx_perpetual' else '')
-        if row.get('instId') != instrument:
-            from hummingbot.connector.credential_adapters import CredentialAdapterError
+    if recorder is None or recorder.cleanup_operation_id is None:
+        return
 
-            raise CredentialAdapterError('cleanup_order_identity_mismatch', status=409)
+    perpetual = connector.name == 'okx_perpetual'
+    instrument = order.trading_pair + ('-SWAP' if perpetual else '')
+    matches = row.get('instId') == instrument and row.get('side') == order.trade_type.name.lower()
+    if perpetual and order.position in (PositionAction.OPEN, PositionAction.CLOSE):
+        long = (order.trade_type == TradeType.BUY) == (order.position == PositionAction.OPEN)
+        matches = matches and row.get('posSide') == ('long' if long else 'short')
+    if not matches:
+        from hummingbot.connector.credential_adapters import CredentialAdapterError
+
+        raise CredentialAdapterError('cleanup_order_identity_mismatch', status=409)
 
 
 def _valid_native_id(value):
@@ -186,6 +198,10 @@ class OKXFillHistoryIncomplete(IOError):
     """A returned fill could not be verified for Cleanup."""
 
 
+class OKXRateLimitError(IOError):
+    """The OKX response body explicitly rate limited a read."""
+
+
 class OKXOrderRejection(IOError):
     """An explicitly correlated order rejection without venue admission."""
 
@@ -237,6 +253,8 @@ def order_status_data(response, tracked_order=None):
     code, rows = str(response.get("code")), response.get("data")
     if code == "51603" and rows == []:
         raise OKXOrderNotFoundError("OKX order does not exist (51603).")
+    if code == _RATE_LIMIT_CODE:
+        raise OKXRateLimitError('OKX rate limited the order-status request.')
     if code != "0":
         # Preserve the existing time-synchronizer error-code format, without
         # echoing exchange messages or order/account payloads into logs.

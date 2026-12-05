@@ -487,22 +487,33 @@ def test_cleanup_filled_status_requires_matching_native_cumulative_quantity(owne
 
 
 @pytest.mark.parametrize('acknowledged', [False, True])
-def test_cleanup_rejects_terminal_readback_for_a_different_instrument(owned, acknowledged):
+@pytest.mark.parametrize('conflicting_fields', [
+    pytest.param({'instId': 'ETH-USDT-SWAP'}, id='instrument'),
+    pytest.param({'side': 'buy', 'posSide': 'short'}, id='opposite-side'),
+    pytest.param({'posSide': 'short'}, id='opposite-leg'),
+])
+def test_cleanup_rejects_terminal_readback_for_a_different_order(owned, acknowledged, conflicting_fields):
     exchange, order, store, runtime = cleanup_context(owned)
     run = owned.loop.run_until_complete
     if acknowledged:
         run(acknowledge(exchange, order))
-    status = dict(canceled_status(order, order.client_order_id), instId='ETH-USDT-SWAP')
-    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    status = dict(canceled_status(order, order.client_order_id), cTime=str(int(order.creation_timestamp * 1000)))
+    conflict = {**status, **conflicting_fields}
+    if not acknowledged:
+        conflict['ordId'] = '200'
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [conflict]})
     exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
     with pytest.raises(CredentialAdapterError, match='cleanup_order_identity_mismatch'):
         run(runtime.cancel_orders())
     assert order.exchange_order_id == ('100' if acknowledged else None)
     exchange._request_order_fills.assert_not_called()
     owner = owned.owner
-    assert [row['id'] for row in store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']] == [order.client_order_id]
+    pending = store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
+    assert [row['id'] for row in pending] == [order.client_order_id]
+    assert pending[0]['creation_pending'] is (not acknowledged)
+    assert pending[0]['exchange_order_id'] == ('100' if acknowledged else None)
 
-    exchange._request_order_update.return_value = {'code': '0', 'data': [dict(status, instId='BTC-USDT-SWAP')]}
+    exchange._request_order_update.return_value = {'code': '0', 'data': [status]}
     run(runtime.cancel_orders())
     assert not store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
 
@@ -553,17 +564,19 @@ def test_cleanup_commits_terminal_when_recorder_clock_lags_fill(owned):
         assert history.timestamp == saved.last_update_timestamp
 
 
-@pytest.mark.parametrize('route', ['fills', 'positions'])
-@pytest.mark.parametrize('http_status', [401, 429, 503])
+@pytest.mark.parametrize('route', ['status', 'fills', 'positions'])
+@pytest.mark.parametrize('http_status', [401, 429, 503, pytest.param(200, id='okx-rate-limit')])
 def test_disconnect_classifies_rest_assistant_http_failures(owned, route, http_status, monkeypatch):
     exchange, order, store, runtime = cleanup_context(owned)
     run = owned.loop.run_until_complete
     run(acknowledge(exchange, order))
-    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [canceled_status(order, order.client_order_id)]})
+    if route != 'status':
+        exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [canceled_status(order, order.client_order_id)]})
     rest, transport = assistant()
     rest._auth = SimpleNamespace(rest_authenticate=AsyncMock(side_effect=lambda request: request))
     response = transport.call.return_value
     response.status = http_status
+    response.json = AsyncMock(return_value={'code': '50011', 'data': []})
     response.text = AsyncMock(return_value='{"code":"offline", "data":[]}')
     monkeypatch.setattr(exchange._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest))
     runtime.prepare = AsyncMock()
@@ -574,14 +587,42 @@ def test_disconnect_classifies_rest_assistant_http_failures(owned, route, http_s
         runtime.positions = partial(adapter.cleanup_positions, exchange)
     assert not run(DisconnectCoordinator(store, owned.owner, runtime).run('disconnect'))
     assert transport.call.await_count == 1
-    if route == 'positions':
-        assert transport.call.await_args.args[0].url.endswith('/api/v5/account/positions')
+    endpoints = {'status': '/trade/order', 'fills': '/trade/fills', 'positions': '/account/positions'}
+    assert transport.call.await_args.args[0].url.endswith('/api/v5' + endpoints[route])
     result = store.operation('disconnect')['result']
     if http_status == 401:
         assert result['stage'] == 'action_required' and result['operator_action_required']
         assert 'next_retry_at' not in result
-        if route == 'positions':
-            assert result['reason_code'] == 'exchange_credentials_rejected'
+        assert result['reason_code'] == 'exchange_credentials_rejected'
+    else:
+        assert (result['stage'], result['reason_code']) == ('waiting_for_dependency', 'exchange_unavailable')
+        assert result['next_retry_at'] and not result['operator_action_required']
+
+
+@pytest.mark.parametrize('statuses', [(401, 503), (503, 401), (503, 503, 503, 401), (503, 503, 503, 503)])
+def test_cleanup_batch_prioritizes_action_required_after_reconciling_all_orders(owned, statuses):
+    exchange, _, store, runtime = cleanup_context(owned)
+    runtime.prepare = AsyncMock()
+    runtime.shutdown = AsyncMock()
+    runtime.orders = {f'order-{i}': (exchange, SimpleNamespace(client_order_id=f'order-{i}', is_open=True))
+                      for i, _ in enumerate(statuses)}
+    failure_by_order = dict(zip(runtime.orders, statuses))
+    observed = {}
+
+    async def refresh(connector, orders):
+        identity = orders[0].client_order_id
+        status = failure_by_order[identity]
+        observed[identity] = status
+        raise OSError(f'Error executing request GET https://offline.invalid. HTTP status is {status}.')
+
+    owned.owner._refresh_orders = AsyncMock(side_effect=refresh)
+    coordinator = DisconnectCoordinator(store, owned.owner, runtime)
+    assert not owned.loop.run_until_complete(coordinator.run('disconnect'))
+    assert observed == failure_by_order
+    result = store.operation('disconnect')['result']
+    if 401 in statuses:
+        assert (result['stage'], result['reason_code']) == ('action_required', 'exchange_credentials_rejected')
+        assert result['operator_action_required'] and 'next_retry_at' not in result
     else:
         assert (result['stage'], result['reason_code']) == ('waiting_for_dependency', 'exchange_unavailable')
         assert result['next_retry_at'] and not result['operator_action_required']

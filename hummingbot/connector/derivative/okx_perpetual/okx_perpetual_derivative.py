@@ -41,7 +41,7 @@ from hummingbot.connector.okx_order_status import (
     max_limit_order_size,
     order_status_data,
     order_update_evidence,
-    validate_cleanup_instrument,
+    validate_cleanup_order,
 )
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
 from hummingbot.connector.trading_rule import TradingRule
@@ -587,7 +587,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         updated_order_data = await self._request_order_update(order=tracked_order)
 
         order_data = order_status_data(updated_order_data, tracked_order)
-        validate_cleanup_instrument(self, tracked_order, order_data)
+        validate_cleanup_order(self, tracked_order, order_data)
         new_state = CONSTANTS.ORDER_STATE[order_data["state"]]
 
         order_update = OrderUpdate(

@@ -27,7 +27,7 @@ from hummingbot.connector.okx_order_status import (
     max_limit_order_size,
     order_status_data,
     order_update_evidence,
-    validate_cleanup_instrument,
+    validate_cleanup_order,
 )
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
@@ -430,7 +430,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             decode_order_evidence(self, tracked_order, order_data, native_order_type=native_type)
             update = self._order_update_from_data(tracked_order, order_data)
             return update._replace(misc_updates={**(update.misc_updates or {}), 'venue_order': order_data, 'spot_terminal_history': True})
-        validate_cleanup_instrument(self, tracked_order, order_data)
+        validate_cleanup_order(self, tracked_order, order_data)
         return self._order_update_from_data(tracked_order, order_data)
 
     def _order_update_from_data(self, tracked_order: InFlightOrder, order_data) -> OrderUpdate:

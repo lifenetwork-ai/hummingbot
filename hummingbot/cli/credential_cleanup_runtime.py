@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from aiohttp import ClientResponseError
 
+from hummingbot.cli.credential_disconnect import DISCONNECT_RETRYABLE_CODES, disconnect_error_code
 from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.connector.okx_order_status import OKXFillHistoryIncomplete, OKXOrderNotFoundError
 from hummingbot.core.cleanup_authority import CleanupOrderScope, cleanup_order_scope
@@ -192,31 +193,35 @@ class CleanupExchangeRuntime:
 
     async def _refresh_order_batch(self, orders, deadline):
         pending = iter(orders)
+        retryable_error = action_required_error = None
 
         async def refresh():
-            first_error = None
+            nonlocal retryable_error, action_required_error
             for connector, order in pending:
                 try:
                     await self._refresh_order(connector, order, deadline)
                 except (OSError, ClientResponseError, CredentialAdapterError) as error:
                     # Preserve successful proofs from this pass even when a
                     # different order needs another readback on Retry.
-                    first_error = first_error or error
-            return first_error
+                    if disconnect_error_code(error) in DISCONNECT_RETRYABLE_CODES:
+                        if retryable_error is None:
+                            retryable_error = error
+                    elif action_required_error is None:
+                        action_required_error = error
 
         workers = [asyncio.create_task(refresh()) for _ in range(min(3, len(orders)))]
         try:
-            errors = await asyncio.gather(*workers)
+            await asyncio.gather(*workers)
         finally:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
-        for error in errors:
-            if isinstance(error, OKXOrderNotFoundError):
-                # Absence after an ambiguous create is inconclusive.
-                raise CredentialAdapterError('cleanup_orders_pending', status=503) from None
-            if error is not None:
-                raise error
+        error = action_required_error or retryable_error
+        if isinstance(error, OKXOrderNotFoundError):
+            # Absence after an ambiguous create is inconclusive.
+            raise CredentialAdapterError('cleanup_orders_pending', status=503) from None
+        if error is not None:
+            raise error
 
     async def _refresh_order(self, connector, order, deadline):
         remaining = deadline - time.monotonic()

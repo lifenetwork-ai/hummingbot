@@ -3,20 +3,37 @@ import asyncio
 import logging
 from decimal import Decimal
 
-from aiohttp import ClientConnectionError
+from aiohttp import ClientConnectionError, ClientResponseError
 from sqlalchemy.exc import SQLAlchemyError
 
 from hummingbot.connector.credential_adapters import CredentialAdapterError
+from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, OKXRateLimitError
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.control_errors import ControlConflict
-from hummingbot.core.utils.read_retry import retryable_http_error
+from hummingbot.core.utils.read_retry import http_status, retryable_http_error
+
+DISCONNECT_RETRYABLE_CODES = frozenset({
+    "kms_unavailable", "exchange_unavailable", "database_unavailable", "owner_unavailable",
+    "cleanup_ledger_pending", "cleanup_orders_pending", "cleanup_runtime_unavailable",
+    "cleanup_metadata_unavailable", "cleanup_price_unavailable",
+})
+
+
+def disconnect_error_code(error):
+    if isinstance(error, OwnershipLost):
+        return "owner_unavailable"
+    if isinstance(error, SQLAlchemyError):
+        return "database_unavailable"
+    if isinstance(error, OKXOrderNotFoundError):
+        return "cleanup_orders_pending"
+    if isinstance(error, (ConnectionError, ClientConnectionError, TimeoutError, OKXRateLimitError)) or retryable_http_error(error):
+        return "exchange_unavailable"
+    if isinstance(error, (OSError, ClientResponseError)) and http_status(error) in (401, 403):
+        return "exchange_credentials_rejected"
+    return getattr(error, "code", "cleanup_failed")
 
 
 class DisconnectCoordinator:
-    TRANSIENT = {"kms_unavailable", "exchange_unavailable", "database_unavailable", "owner_unavailable",
-                 "cleanup_ledger_pending", "cleanup_orders_pending", "cleanup_runtime_unavailable",
-                 "cleanup_metadata_unavailable", "cleanup_price_unavailable"}
-
     def __init__(self, store, owner, runtime):
         self.store, self.owner, self.runtime = store, owner, runtime
 
@@ -97,15 +114,8 @@ class DisconnectCoordinator:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if isinstance(error, OwnershipLost):
-                code = "owner_unavailable"
-            elif isinstance(error, SQLAlchemyError):
-                code = "database_unavailable"
-            elif isinstance(error, (ConnectionError, ClientConnectionError, TimeoutError)) or retryable_http_error(error):
-                code = "exchange_unavailable"
-            else:
-                code = getattr(error, "code", "cleanup_failed")
-            transient = code in self.TRANSIENT
+            code = disconnect_error_code(error)
+            transient = code in DISCONNECT_RETRYABLE_CODES
             logging.getLogger(__name__).log(logging.ERROR if code == "cleanup_failed" else logging.WARNING,
                                             "Disconnect incomplete code=%s operation_id=%s error_type=%s", code, identity, type(error).__name__,
                                             extra={"event": "credential_cleanup_incomplete", "reason_code": code,
