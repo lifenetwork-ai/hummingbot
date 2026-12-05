@@ -1,4 +1,6 @@
+import time
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -8,6 +10,7 @@ from aiohttp.test_utils import TestServer
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.core.api_throttler import async_request_context_base, async_throttler
 
 
 @asynccontextmanager
@@ -76,6 +79,10 @@ async def test_real_connector_final_rest_headers_and_websocket_reconnect_route(m
                                          data={"fixture": True} if method == RESTMethod.POST else None)
         public = connector._create_order_book_data_source()
         private = connector._create_user_stream_data_source()
+        now = time.time()
+        throttle_clock = SimpleNamespace(time=lambda: now)
+        monkeypatch.setattr(async_request_context_base, 'time', throttle_clock)
+        monkeypatch.setattr(async_throttler, 'time', throttle_clock)
         for _ in range(2):
             ws = await public._connected_websocket_assistant()
             await ws.disconnect()
@@ -85,6 +92,8 @@ async def test_real_connector_final_rest_headers_and_websocket_reconnect_route(m
                 from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_web_utils
                 ws = await private._get_connected_websocket_assistant(okx_perpetual_web_utils.wss_linear_private_url(connector.domain))
             await ws.disconnect()
+            # The second connection happens after the login quota resets.
+            now += 60
         for method, path, headers in requests:
             assert headers.get("x-simulated-trading") == ("1" if mode == "demo" else None)
             if "/public/" not in path:

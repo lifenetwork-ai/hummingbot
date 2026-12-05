@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
+from math import ceil
 from typing import List, Optional
 
 from dateutil.parser import parse as dateparse
@@ -246,18 +247,8 @@ class BtcMarketsSpotCandles(CandlesBase):
             self._candles.append(new_candle)
             return
 
-        last_timestamp = self._candles[-1][0]
         new_timestamp = new_candle[0]
-
-        # Fill gaps with heartbeats
-        current_timestamp = last_timestamp + self.interval_in_seconds
-        while current_timestamp < new_timestamp:
-            heartbeat = self._create_heartbeat_candle(current_timestamp)
-            self._candles.append(heartbeat)
-            self.logger().debug(f"Added heartbeat candle at {current_timestamp}")
-            current_timestamp += self.interval_in_seconds
-
-        # Append the new candle
+        self._append_heartbeats_before(new_timestamp)
         self._candles.append(new_candle)
         self.logger().debug(f"Added new candle at {new_timestamp}")
 
@@ -269,18 +260,20 @@ class BtcMarketsSpotCandles(CandlesBase):
         if not self._candles:
             return
 
-        current_time = self._time()
-        current_interval_timestamp = self._round_timestamp_to_interval_multiple(current_time)
-        last_candle_timestamp = self._candles[-1][0]
+        self._append_heartbeats_before(self._round_timestamp_to_interval_multiple(self._time()))
 
-        # Only create heartbeats for complete intervals
-        next_expected_timestamp = last_candle_timestamp + self.interval_in_seconds
+    def _append_heartbeats_before(self, end_timestamp: float):
+        interval = self.interval_in_seconds
+        timestamp = self._candles[-1][0] + interval
+        if end_timestamp - timestamp > self._candles.maxlen * interval:
+            # Older heartbeats would all be evicted from the retained window.
+            missing = ceil((end_timestamp - timestamp) / interval)
+            timestamp += (missing - self._candles.maxlen) * interval
 
-        while next_expected_timestamp < current_interval_timestamp:
-            heartbeat = self._create_heartbeat_candle(next_expected_timestamp)
-            self._candles.append(heartbeat)
-            self.logger().debug(f"Added heartbeat for time progression: {next_expected_timestamp}")
-            next_expected_timestamp += self.interval_in_seconds
+        while timestamp < end_timestamp:
+            self._candles.append(self._create_heartbeat_candle(timestamp))
+            self.logger().debug(f"Added heartbeat candle at {timestamp}")
+            timestamp += interval
 
     async def fill_historical_candles(self):
         """

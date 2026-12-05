@@ -8,7 +8,7 @@ FAILED-and-stop would drop real exposure out of the store silently.
 """
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.core.data_type.common import PositionAction, TradeType
 from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
@@ -150,6 +150,7 @@ class TestShutdownWithAnIndeterminateOrder(IsolatedAsyncioWrapperTestCase):
     def an_executor(self) -> OrderExecutor:
         executor = OrderExecutor(self.strategy, a_config(), update_interval=1.0)
         executor.stop = MagicMock()
+        executor._sleep = AsyncMock()
         order = a_tracked_order("stuck", filled=Decimal("0"))
         order.order.is_open = False
         order.order.is_filled = False
@@ -163,6 +164,7 @@ class TestShutdownWithAnIndeterminateOrder(IsolatedAsyncioWrapperTestCase):
 
         self.assertEqual(executor._shutdown_ticks, 1)
         executor.stop.assert_not_called()
+        executor._sleep.assert_awaited_once_with(5.0)
 
     async def test_it_force_stops_once_the_bound_is_reached(self):
         executor = self.an_executor()

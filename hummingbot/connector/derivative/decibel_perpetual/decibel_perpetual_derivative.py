@@ -808,7 +808,7 @@ class DecibelPerpetualDerivative(PerpetualDerivativePyBase):
                     self.logger().warning(
                         f"[ORDER RETRY {attempt}/{max_retries}] client={order_id} submission failed [{e}], retrying in 5s..."
                     )
-                    await asyncio.sleep(5)
+                    await self._sleep(5)
                 else:
                     self.logger().error(f"[ORDER SUBMIT FAILED] client={order_id} placement failed after {max_retries} retries: {e}")
                     raise
@@ -820,7 +820,7 @@ class DecibelPerpetualDerivative(PerpetualDerivativePyBase):
                     self.logger().warning(
                         f"[ORDER RETRY {attempt}/{max_retries}] client={order_id} confirmation issue [{e}], retrying in 5s..."
                     )
-                    await asyncio.sleep(5)
+                    await self._sleep(5)
                 else:
                     self.logger().error(f"[ORDER CONFIRM ISSUE] client={order_id} confirmation failed after {max_retries} retries: {e}")
                     raise

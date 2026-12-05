@@ -19,8 +19,11 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
         self.data_feed = BtcMarketsSpotCandles(trading_pair=self.trading_pair, interval=self.interval)
 
         self.log_records = []
-        self.data_feed.logger().setLevel(1)
-        self.data_feed.logger().addHandler(self)
+        logger = self.data_feed.logger()
+        self.addCleanup(logger.setLevel, logger.level)
+        self.addCleanup(logger.removeHandler, self)
+        logger.setLevel(1)
+        logger.addHandler(self)
         self.resume_test_event = asyncio.Event()
 
     def tearDown(self) -> None:
@@ -431,6 +434,30 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
 
             # Should not crash and should not add any candles
             self.assertEqual(len(self.data_feed._candles), 0)
+
+    def test_large_gap_bounds_generated_heartbeats_to_the_retained_window(self):
+        initial, second, *_ = self.get_fetch_candles_data_mock()
+        for receives_real_candle in (False, True):
+            with self.subTest(receives_real_candle=receives_real_candle):
+                feed = BtcMarketsSpotCandles(self.trading_pair, self.interval, max_records=3)
+                feed._candles.append(initial)
+                interval = feed.interval_in_seconds
+                end = initial[0] + 10_000 * interval
+                new_candle = [end, *second[1:]]
+                with patch.object(feed, '_create_heartbeat_candle', wraps=feed._create_heartbeat_candle) as heartbeat:
+                    if receives_real_candle:
+                        feed._fill_gaps_and_append(new_candle)
+                    else:
+                        with patch.object(feed, '_time', return_value=end):
+                            feed._ensure_heartbeats_to_current_time()
+                self.assertLessEqual(heartbeat.call_count, 3)
+                expected = [end - 3 * interval, end - 2 * interval, end - interval]
+                if receives_real_candle:
+                    expected = [*expected[1:], end]
+                    self.assertEqual(feed._candles[-1], new_candle)
+                self.assertEqual([candle[0] for candle in feed._candles], expected)
+                self.assertEqual(feed._candles[0][4], initial[4])
+                self.assertEqual(feed._candles[0][5], 0)
 
     async def test_fill_historical_candles_already_in_progress(self):
         """Test that fill_historical_candles returns immediately if already in progress"""
@@ -862,18 +889,16 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
 
     async def test_polling_loop_handles_errors(self):
         """Test error handling in the polling loop"""
-        with patch.object(self.data_feed, "fetch_recent_candles", new_callable=AsyncMock) as mock_fetch:
-            # Make it fail once, then succeed
-            mock_fetch.side_effect = [
-                Exception("Network error"),
-                [self.get_fetch_candles_data_mock()[0]],
-                [self.get_fetch_candles_data_mock()[0]],  # Continue succeeding
-            ]
+        self.data_feed._is_running = True
+        with patch.object(self.data_feed, '_initialize_candles'), \
+                patch.object(self.data_feed, '_poll_and_update_candles', side_effect=[RuntimeError('Network error'), None]) as poll, \
+                patch.object(self.data_feed._shutdown_event, 'wait', side_effect=[asyncio.TimeoutError(), True]) as wait:
+            await self.data_feed._polling_loop()
 
-            await self.data_feed.start_network()
-            await asyncio.sleep(6.0)  # Wait longer than error retry delay
-            self.assertGreaterEqual(mock_fetch.call_count, 2)
-            await self.data_feed.stop_network()
+        self.assertEqual(poll.await_count, 2)
+        self.assertEqual(wait.await_count, 2)
+        self.assertTrue(self.is_logged('ERROR', 'Unexpected error during polling: Network error'))
+        self.assertFalse(self.data_feed._is_running)
 
     async def test_polling_loop_graceful_shutdown(self):
         """Test that polling loop shuts down gracefully when shutdown event is set"""

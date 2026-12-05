@@ -518,11 +518,10 @@ class DeriveAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
 
         msg_queue: asyncio.Queue = asyncio.Queue()
 
-        try:
+        with patch.object(self.data_source, "_sleep") as sleep, self.assertRaises(asyncio.CancelledError):
             await self.data_source.listen_for_funding_info(msg_queue)
-        except asyncio.CancelledError:
-            pass
 
+        sleep.assert_awaited_once_with(5)
         self.assertTrue(
             self._is_logged("ERROR", "Unexpected error when processing public funding info updates from exchange"))
 

@@ -2,7 +2,7 @@ import asyncio
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Any, Dict, Optional
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pandas as pd
 from bidict import bidict
@@ -1283,17 +1283,19 @@ class DecibelPerpetualDerivativeUnitTest(IsolatedAsyncioWrapperTestCase):
         ]
         self.exchange._transaction_builder = mock_tx_builder
 
-        exchange_order_id, timestamp = await self.exchange._place_order(
-            order_id="test_order",
-            trading_pair=self.trading_pair,
-            amount=Decimal("1"),
-            trade_type=TradeType.BUY,
-            order_type=OrderType.LIMIT,
-            price=Decimal("50000"),
-        )
+        with patch.object(self.exchange, "_sleep") as sleep:
+            exchange_order_id, timestamp = await self.exchange._place_order(
+                order_id="test_order",
+                trading_pair=self.trading_pair,
+                amount=Decimal("1"),
+                trade_type=TradeType.BUY,
+                order_type=OrderType.LIMIT,
+                price=Decimal("50000"),
+            )
 
         self.assertEqual("order_retry", exchange_order_id)
         self.assertEqual(3, mock_tx_builder.place_order.call_count)
+        self.assertEqual([call(5), call(5)], sleep.await_args_list)
 
     @patch("hummingbot.connector.derivative.decibel_perpetual.decibel_perpetual_derivative.get_market_addr")
     async def test_place_order_fails_after_max_retries(self, mock_get_market_addr):
@@ -1305,7 +1307,7 @@ class DecibelPerpetualDerivativeUnitTest(IsolatedAsyncioWrapperTestCase):
         mock_tx_builder.place_order.side_effect = TxnSubmitError("Persistent error")
         self.exchange._transaction_builder = mock_tx_builder
 
-        with self.assertRaises(TxnSubmitError):
+        with patch.object(self.exchange, "_sleep") as sleep, self.assertRaises(TxnSubmitError):
             await self.exchange._place_order(
                 order_id="test_order",
                 trading_pair=self.trading_pair,
@@ -1316,6 +1318,7 @@ class DecibelPerpetualDerivativeUnitTest(IsolatedAsyncioWrapperTestCase):
             )
 
         self.assertEqual(3, mock_tx_builder.place_order.call_count)
+        self.assertEqual([call(5), call(5)], sleep.await_args_list)
 
     # ========== Tests for _place_cancel ==========
 

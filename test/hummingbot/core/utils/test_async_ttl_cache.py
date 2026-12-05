@@ -1,26 +1,35 @@
 import asyncio
-import time
 import unittest
+from unittest.mock import patch
 from weakref import ref
+
+from cachetools import TTLCache
 
 from hummingbot.core.utils import async_ttl_cache
 
 
 class AsyncTTLCacheUnitTest(unittest.TestCase):
 
-    @async_ttl_cache(ttl=3, maxsize=1)
-    async def get_timestamp(self):
-        return time.time()
-
     def test_async_ttl_cache(self):
-        ret_1 = asyncio.get_event_loop().run_until_complete(self.get_timestamp())
-        ret_2 = asyncio.get_event_loop().run_until_complete(self.get_timestamp())
+        now = 0
+
+        def clock():
+            return now
+
+        with patch('hummingbot.core.utils.cachetools.TTLCache', side_effect=lambda **options: TTLCache(timer=clock, **options)):
+            @async_ttl_cache(ttl=3, maxsize=1)
+            async def get_timestamp():
+                return clock()
+
+        run = asyncio.get_event_loop().run_until_complete
+        ret_1 = run(get_timestamp())
+        ret_2 = run(get_timestamp())
         self.assertEqual(ret_1, ret_2)
-        time.sleep(2)
-        ret_3 = asyncio.get_event_loop().run_until_complete(self.get_timestamp())
+        now += 2
+        ret_3 = run(get_timestamp())
         self.assertEqual(ret_2, ret_3)
-        time.sleep(2)
-        ret_4 = asyncio.get_event_loop().run_until_complete(self.get_timestamp())
+        now += 2
+        ret_4 = run(get_timestamp())
         self.assertGreater(ret_4, ret_3)
 
     def test_reused_instance_representation_does_not_reuse_cached_result(self):
