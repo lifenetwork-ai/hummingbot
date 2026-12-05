@@ -90,20 +90,18 @@ def proof_covers_local(order, status, trades):
     if order.current_state in (OrderState.FILLED, OrderState.CANCELED) and status.new_state != order.current_state:
         raise IOError('The REST proof is older than native terminal evidence')
     for identity, local in order.order_fills.items():
-        actual = observed[identity]
-        if (actual.fill_base_amount != local.fill_base_amount or actual.fill_quote_amount != local.fill_quote_amount
-                or actual.fill_price != local.fill_price or actual.fee != local.fee):
+        if not observed[identity].same_economics(local):
             raise SubmissionBlocked('recovery_fill_conflict')
 
 
-def decode_order_evidence(connector, order, actual):
+def decode_order_evidence(connector, order, actual, *, native_order_type='post_only'):
     size, filled = Decimal(str(actual['sz'])), Decimal(str(actual['accFillSz']))
     if connector.name == 'okx_perpetual':
         size = connector._format_size_to_amount(order.trading_pair, size)
         filled = connector._format_size_to_amount(order.trading_pair, filled)
     if (actual.get('clOrdId') != order.client_order_id or not actual.get('ordId')
             or actual.get('instId') != order.trading_pair + ('-SWAP' if connector.name == 'okx_perpetual' else '')
-            or actual.get('side') != order.trade_type.name.lower() or actual.get('ordType') != 'post_only'
+            or actual.get('side') != order.trade_type.name.lower() or actual.get('ordType') != native_order_type
             or Decimal(str(actual['px'])) != order.price or size != order.amount
             or not filled.is_finite() or not 0 <= filled <= order.amount
             or order.exchange_order_id and str(actual['ordId']) != order.exchange_order_id):

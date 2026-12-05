@@ -258,6 +258,7 @@ class ClientOrderTracker:
 
     async def apply_trade_update(self, update: TradeUpdate):
         from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.core.order_submission_guard import SubmissionBlocked
         recorder = MarketsRecorder.service_recorder_for(self._connector)
         if recorder is None:
             self.process_trade_update(update)
@@ -265,7 +266,15 @@ class ClientOrderTracker:
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(update.client_order_id):
                 order = self.fetch_fillable_order(update.client_order_id)
-                if order is None or update.trade_id in order.order_fills:
+                if order is None:
+                    return
+                previous = order.order_fills.get(update.trade_id)
+                if previous is not None:
+                    # WS and REST can report different timestamps for the same
+                    # execution. Conflicting economic values need reconciliation.
+                    if previous.exchange_order_id == update.exchange_order_id and not previous.same_economics(update):
+                        owner.require_recovery('recovery_fill_conflict', component=self._connector.name)
+                        raise SubmissionBlocked('recovery_fill_conflict')
                     return
                 async with recorder.native_order_lock(self._connector, owner, operation='fill'):
                     await self._apply_recorded_trade_update(recorder, update)

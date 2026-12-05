@@ -233,6 +233,43 @@ async def test_okx_fill_reads_are_concurrent_and_bounded():
 
 
 @pytest.mark.asyncio
+async def test_pending_ack_status_does_not_wait_for_unrelated_fill_requests():
+    exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    fill_started, release_fill = asyncio.Event(), asyncio.Event()
+    for identity, state, native_id in [('working', OrderState.OPEN, '11'), ('restored', OrderState.PENDING_CREATE, None),
+                                       ('unadmitted', OrderState.PENDING_CREATE, None)]:
+        tracked = InFlightOrder(identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100,
+                                Decimal('100'), exchange_order_id=native_id, initial_state=state)
+        tracked._local_submission_in_progress = identity == 'unadmitted'
+        exchange._order_tracker.start_tracking_order(tracked)
+
+    async def fills(*, order, **kwargs):
+        if order.client_order_id == 'working':
+            fill_started.set()
+            await release_fill.wait()
+        return {'code': '0', 'data': []}
+
+    async def status(tracked_order):
+        if tracked_order.client_order_id == 'restored':
+            return exchange._order_update_from_data(tracked_order, dict(clOrdId='restored', ordId='12', state='live', uTime='100001'))
+        raise asyncio.TimeoutError
+
+    exchange._request_order_fills = fills
+    exchange._request_order_status = AsyncMock(side_effect=status)
+    poll = asyncio.create_task(exchange._update_order_status())
+    try:
+        await asyncio.wait_for(fill_started.wait(), 1)
+        restored = exchange.in_flight_orders['restored']
+        assert await asyncio.wait_for(restored.get_exchange_order_id(), 1) == '12'
+        assert restored.current_state == OrderState.OPEN
+        assert not poll.done()
+    finally:
+        release_fill.set()
+        await asyncio.wait_for(poll, 2)
+    assert [call.kwargs['tracked_order'].client_order_id for call in exchange._request_order_status.await_args_list] == ['restored', 'working']
+
+
+@pytest.mark.asyncio
 async def test_pending_cancel_status_does_not_wait_for_the_perpetual_fills_budget(monkeypatch):
     exchange = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
     exchange._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT'}))

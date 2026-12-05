@@ -112,7 +112,17 @@ class CleanupExchangeRuntime:
         connector.restore_tracking_states(restored)
         tracker = getattr(connector, "_order_tracker", None)
         available = tracker.all_fillable_orders if tracker is not None else connector.in_flight_orders
-        return {identity: available.get(identity) for identity in states}
+        orders = {identity: available.get(identity) for identity in states}
+        if connector.name == 'okx':
+            for identity, order in orders.items():
+                row = known[identity]
+                native_id = row.get('exchange_order_id')
+                if order is not None and not row['creation_pending'] and native_id:
+                    if order.exchange_order_id not in (None, native_id):
+                        raise CredentialAdapterError("cleanup_order_tracking_missing", status=409)
+                    order.update_exchange_order_id(native_id)
+                    order._cleanup_history_exchange_id = native_id
+        return orders
 
     async def cancel_orders(self):
         unknown = False

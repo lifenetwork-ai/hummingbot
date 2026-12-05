@@ -58,6 +58,10 @@ class TradeUpdate(NamedTuple):
     def fee_asset(self):
         return self.fee.fee_asset
 
+    def same_economics(self, other: "TradeUpdate") -> bool:
+        return (self.fill_base_amount == other.fill_base_amount and self.fill_quote_amount == other.fill_quote_amount
+                and self.fill_price == other.fill_price and self.fee == other.fee)
+
     @classmethod
     def from_json(cls, data: Dict[str, Any]):
         instance = TradeUpdate(

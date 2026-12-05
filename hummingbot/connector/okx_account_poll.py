@@ -105,13 +105,15 @@ class OKXAccountPolling:
         late = [order for key, order in tracker.all_fillable_orders.items() if key not in active]
         canceling = {key: order for key, order in active.items()
                      if order.exchange_order_id and order.is_pending_cancel_confirmation}
+        awaiting_ack = {key: order for key, order in active.items()
+                        if order.is_pending_create and self._can_poll_order_status(order)}
         async with asyncio.TaskGroup() as reads:
-            # Order details have their own rate limit and can prove zero-fill cancels
-            # while the fills endpoint is throttled. Neither read holds up the other.
-            if canceling:
-                reads.create_task(self._update_orders_with_error_handler(canceling.values(), self._handle_update_error_for_active_order))
+            # Restore ACKs and prove cancels while unrelated fills are in flight.
+            for orders in (canceling, awaiting_ack):
+                if orders:
+                    reads.create_task(self._update_orders_with_error_handler(orders.values(), self._handle_update_error_for_active_order))
             await self._update_orders_fills(list(active.values()))
-            await self._update_orders(skip_ids=canceling)
+            await self._update_orders(skip_ids=canceling.keys() | awaiting_ack.keys())
         # Terminal and lost orders can still receive late fills. Read them
         # after live status so they cannot delay cancellation confirmation.
         if late:

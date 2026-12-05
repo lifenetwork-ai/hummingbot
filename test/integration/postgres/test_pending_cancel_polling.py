@@ -7,6 +7,10 @@ from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 
+from hummingbot.cli.credential_cleanup_runtime import CleanupExchangeRuntime
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
+from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
+from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
@@ -34,6 +38,70 @@ def spot_bill(index, size='.0001'):
     return dict(tradeId=str(index), billId=str(20000 + index), ordId='venue-auto', clOrdId='auto-order',
                 instId='BTC-USDT', side='buy', fillSz=size, fillPx='100', fee='-.001', feeCcy='USDT',
                 ts=str(1700000010000 + index))
+
+
+@pytest.mark.parametrize('changed', [{'fillSz': '.04'}, {'fee': '-.002'}, {'fillPx': '103'}],
+                         ids=['amount', 'fee', 'price'])
+def test_conflicting_duplicate_fill_requests_recovery_without_rewriting_ledger(acknowledged_spot, monkeypatch, changed):
+    context, exchange, _, order, _ = acknowledged_spot
+    original = spot_bill(701, '.03')
+    fetch = AsyncMock()
+    monkeypatch.setattr(exchange, '_request_order_fills', fetch)
+    for row, halted in [(original, False), (dict(original, ts='1700000010999'), False), (dict(original, **changed), True)]:
+        fetch.return_value = {'code': '0', 'data': [row]}
+        context.loop.run_until_complete(exchange._update_orders_fills([order]))
+        recovery = context.store.read()['recovery_state']
+        assert bool(recovery.get('halt')) is halted
+    assert recovery['halt_diagnostic']['reason_code'] == 'recovery_fill_conflict'
+    assert not context.owner.allow_new_orders
+    assert order.executed_amount_base == Decimal('.03')
+    with context.manager.get_new_session() as db:
+        saved = db.query(TradeFill).filter_by(order_id=order.client_order_id).one()
+        assert (saved.amount, saved.price, saved.trade_fee_in_quote) == (Decimal('.03'), Decimal('100'), Decimal('.001'))
+
+
+@pytest.mark.parametrize('state_type, venue_type', [(OrderType.LIMIT_MAKER, 'post_only'), (OrderType.LIMIT, 'limit')])
+@pytest.mark.parametrize('acknowledged, partially_filled', [(False, False), (True, False), (True, True)])
+def test_cleanup_spot_history_requires_acknowledged_native_identity(
+        acknowledged_spot, monkeypatch, state_type, venue_type, acknowledged, partially_filled):
+    context, exchange, core, order, live = acknowledged_spot
+    from test.hummingbot.cli.test_cleanup_exchange_runtime import runtime as isolated_cleanup
+
+    core.markets_recorder.cleanup_operation_id = 'disconnect'
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    saved = dict(order.to_json(), order_type=state_type.name)
+    restored = CleanupExchangeRuntime.restore_orders(exchange, {order.client_order_id: saved}, {
+        order.client_order_id: dict(symbol=order.trading_pair, amount=order.amount, creation_pending=not acknowledged,
+                                    exchange_order_id=order.exchange_order_id if acknowledged else None)})[order.client_order_id]
+    monkeypatch.setattr(exchange, '_request_order_update', AsyncMock(return_value={'code': '51603', 'data': []}))
+    history = dict(live, state='canceled', ordType=venue_type, cTime=str(int(order.creation_timestamp * 1000)),
+                   accFillSz='.03' if partially_filled else '0')
+    history_read = AsyncMock(return_value={'code': '0', 'data': [history]})
+    monkeypatch.setattr(exchange, '_request_recovery_order_history', history_read)
+    monkeypatch.setattr(exchange, 'cancel_all', AsyncMock(return_value=[]))
+    if not acknowledged:
+        with pytest.raises(OKXOrderNotFoundError):
+            context.loop.run_until_complete(exchange._request_order_status(restored))
+        history_read.assert_not_awaited()
+        return
+
+    instance, _ = isolated_cleanup()
+    instance.core.connector_manager.connectors = {'okx': exchange}
+    instance.orders = {restored.client_order_id: (exchange, restored)}
+    instance.owner._refresh_orders = context.owner._refresh_orders
+    if partially_filled:
+        fills = AsyncMock(side_effect=[{'code': '0', 'data': []}, {'code': '0', 'data': [spot_bill(701, '.03')]}])
+        monkeypatch.setattr(exchange, '_request_order_fills', fills)
+        context.loop.run_until_complete(context.owner._refresh_orders(exchange, [restored]))
+        assert not restored.is_done
+        history_read.reset_mock()
+    context.loop.run_until_complete(instance.cancel_orders())
+    history_read.assert_awaited_once()
+    with context.manager.get_new_session() as db:
+        assert db.get(Order, order.client_order_id).last_status == 'OrderCancelled'
+        if partially_filled:
+            assert [call.kwargs['archive'] for call in fills.await_args_list] == [True, True]
+            assert db.query(TradeFill).filter_by(order_id=order.client_order_id).one().amount == Decimal('.03')
 
 
 def test_overfill_keeps_observed_quantity_and_can_accept_corrected_receipt(acknowledged_spot, monkeypatch):

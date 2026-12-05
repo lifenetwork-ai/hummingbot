@@ -1,6 +1,7 @@
 import asyncio
 from decimal import Decimal
 from functools import partial
+from time import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from bidict import bidict
@@ -373,7 +374,11 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
 
     async def _trade_update_pages(self, order: InFlightOrder):
         if order.exchange_order_id is not None:
-            pages = fill_pages(partial(self._request_order_fills, order=order), order_id=order.exchange_order_id)
+            request = partial(self._request_order_fills, order=order)
+            if (order.exchange_order_id == getattr(order, '_cleanup_history_exchange_id', None)
+                    and time() - order.creation_timestamp >= 2 * 86400):
+                request = partial(request, archive=True)
+            pages = fill_pages(request, order_id=order.exchange_order_id)
             async for page in pages:
                 updates, invalid = [], 0
                 for row in page:
@@ -410,15 +415,23 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         try:
             order_data = order_status_data(await self._request_order_update(order=tracked_order), tracked_order)
         except OKXOrderNotFoundError:
+            from hummingbot.connector.markets_recorder import MarketsRecorder
             from hummingbot.core.order_submission_guard import acknowledged_managed_order
-            if not acknowledged_managed_order(tracked_order):
+
+            recorder = MarketsRecorder.service_recorder_for(self)
+            cleanup_history = (recorder is not None and recorder.cleanup_operation_id is not None
+                               and tracked_order.exchange_order_id
+                               and tracked_order.exchange_order_id == getattr(tracked_order, '_cleanup_history_exchange_id', None)
+                               and tracked_order.order_type.is_limit_type())
+            if not cleanup_history and not acknowledged_managed_order(tracked_order):
                 raise
             from hummingbot.core.automatic_recovery import decode_order_evidence, read_spot_terminal_history
             if self._order_tracker.fetch_tracked_order(tracked_order.client_order_id) is tracked_order:
                 # Keep polling promptly even when the history request itself is unavailable.
                 await self._order_tracker.process_order_not_found(tracked_order.client_order_id)
             order_data = await read_spot_terminal_history(self, tracked_order)
-            decode_order_evidence(self, tracked_order, order_data)
+            native_type = CONSTANTS.ORDER_TYPE_MAP[tracked_order.order_type] if cleanup_history else 'post_only'
+            decode_order_evidence(self, tracked_order, order_data, native_order_type=native_type)
             update = self._order_update_from_data(tracked_order, order_data)
             return update._replace(misc_updates={**(update.misc_updates or {}), 'venue_order': order_data, 'spot_terminal_history': True})
         return self._order_update_from_data(tracked_order, order_data)

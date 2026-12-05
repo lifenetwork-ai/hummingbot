@@ -1176,18 +1176,20 @@ class ExchangePyBase(ExchangeBase, ABC):
             except Exception as request_error:
                 await error_handler(order, request_error)
 
-    async def _update_orders(self, *, skip_ids=()):
+    @staticmethod
+    def _can_poll_order_status(order):
         from hummingbot.core.order_submission_guard import unresolved_submission
 
         # The local tracker registers new orders before admission. OKX cannot
         # recognize them until they cross the durable send gate. Keep querying
         # possible sends without an ACK and orders restored after a restart.
+        return (not getattr(order, "_local_submission_in_progress", False)
+                or bool(order.exchange_order_id) or unresolved_submission(order.client_order_id))
+
+    async def _update_orders(self, *, skip_ids=()):
         orders_to_update = [
             order for order in self.in_flight_orders.values()
-            if order.client_order_id not in skip_ids
-            and (not getattr(order, "_local_submission_in_progress", False)
-                 or order.exchange_order_id
-                 or unresolved_submission(order.client_order_id))
+            if order.client_order_id not in skip_ids and self._can_poll_order_status(order)
         ]
         await self._update_orders_with_error_handler(
             orders=orders_to_update, error_handler=self._handle_update_error_for_active_order
