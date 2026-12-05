@@ -6,7 +6,7 @@ from decimal import Decimal
 from aiohttp import ClientResponseError
 
 from hummingbot.connector.credential_adapters import CredentialAdapterError
-from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
+from hummingbot.connector.okx_order_status import OKXFillHistoryIncomplete, OKXOrderNotFoundError
 from hummingbot.core.cleanup_authority import CleanupOrderScope, cleanup_order_scope
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -224,6 +224,8 @@ class CleanupExchangeRuntime:
             raise CredentialAdapterError("cleanup_orders_pending", status=503)
         try:
             await asyncio.wait_for(self.owner._refresh_orders(connector, [order]), min(10, remaining))
+        except OKXFillHistoryIncomplete:
+            raise CredentialAdapterError("cleanup_orders_pending", status=503) from None
         except asyncio.TimeoutError:
             # A status/fill dependency timeout is not an unexplained cleanup
             # failure. Preserve tracking and let the existing retry fence wait.

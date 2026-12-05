@@ -12,6 +12,7 @@ from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constant
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_order_status import (
+    OKXFillHistoryIncomplete,
     OKXOrderNotFoundError,
     apply_order_event,
     check_order_submission,
@@ -93,6 +94,20 @@ async def test_pair_history_requires_the_fill_to_belong_to_the_acknowledged_orde
     await exchange._update_pair_trade_history('BTC-USDT')
     await exchange._update_pair_trade_history('BTC-USDT')
     assert order.executed_amount_base == Decimal('.2') and set(order.order_fills) == {'77'}
+
+
+@pytest.mark.asyncio
+async def test_spot_fill_history_requires_every_row_to_parse_in_cleanup():
+    exchange = OkxExchange('', '', '', trading_pairs=[])
+    order = InFlightOrder('order', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                          Decimal('100'), exchange_order_id='111')
+    valid = dict(instId='BTC-USDT', ordId='111', clOrdId='order', side='buy', tradeId='77',
+                 fee='0', feeCcy='USDT', fillSz='1', fillPx='100', ts='101000')
+    invalid = dict(valid, tradeId='78', feeCcy='')
+    exchange._request_order_fills = AsyncMock(return_value=dict(code='0', data=[invalid, valid]))
+    assert [trade.trade_id for trade in await exchange._all_trade_updates_for_order(order)] == ['77']
+    with pytest.raises(OKXFillHistoryIncomplete):
+        await anext(exchange._trade_update_pages(order, strict=True))
 
 
 @pytest.mark.asyncio

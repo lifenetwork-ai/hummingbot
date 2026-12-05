@@ -1,5 +1,7 @@
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from test.e2e.offline.scenarios import mm_cleanup_faults as faults
 from test.integration.postgres.test_cleanup_fill_checkpoint import prepare
 from test.integration.postgres.test_cleanup_send_authority import prepare as prepare_owned_cleanup
@@ -18,7 +20,7 @@ from sqlalchemy.exc import DBAPIError
 from hummingbot.cli.credential_cleanup_runtime import CleanupExchangeRuntime
 from hummingbot.cli.credential_disconnect import DisconnectCoordinator
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
-from hummingbot.connector.credential_adapters import CredentialAdapterError
+from hummingbot.connector.credential_adapters import CredentialAdapterError, OKXCredentialAdapter
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.core.cleanup_authority import cleanup_order_scope
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
@@ -484,8 +486,76 @@ def test_cleanup_filled_status_requires_matching_native_cumulative_quantity(owne
         assert db.query(TradeFill).one().amount == Decimal('.1')
 
 
+@pytest.mark.parametrize('acknowledged', [False, True])
+def test_cleanup_rejects_terminal_readback_for_a_different_instrument(owned, acknowledged):
+    exchange, order, store, runtime = cleanup_context(owned)
+    run = owned.loop.run_until_complete
+    if acknowledged:
+        run(acknowledge(exchange, order))
+    status = dict(canceled_status(order, order.client_order_id), instId='ETH-USDT-SWAP')
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    with pytest.raises(CredentialAdapterError, match='cleanup_order_identity_mismatch'):
+        run(runtime.cancel_orders())
+    assert order.exchange_order_id == ('100' if acknowledged else None)
+    exchange._request_order_fills.assert_not_called()
+    owner = owned.owner
+    assert [row['id'] for row in store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']] == [order.client_order_id]
+
+    exchange._request_order_update.return_value = {'code': '0', 'data': [dict(status, instId='BTC-USDT-SWAP')]}
+    run(runtime.cancel_orders())
+    assert not store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
+
+
+def test_cleanup_waits_for_readable_fill_history_even_after_background_status(owned):
+    exchange, order, store, runtime = cleanup_context(owned)
+    run = owned.loop.run_until_complete
+    run(acknowledge(exchange, order))
+    status = canceled_status(order, order.client_order_id)
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': [filled(order, feeCcy='')]})
+    update = run(exchange._request_order_status(order))
+    run(exchange._order_tracker._process_order_update(update))
+    assert order.is_open
+    with pytest.raises(CredentialAdapterError, match='cleanup_orders_pending'):
+        run(runtime.cancel_orders())
+    assert order.is_open
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 0
+        assert db.get(Order, order.client_order_id).last_status != 'OrderCancelled'
+
+    exchange._request_order_update.return_value = {'code': '0', 'data': [dict(status, accFillSz='5')]}
+    exchange._request_order_fills.return_value = {'code': '0', 'data': [filled(order)]}
+    run(runtime.cancel_orders())
+    owner = owned.owner
+    assert not store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).one().amount == Decimal('.05')
+
+
+def test_cleanup_commits_terminal_when_recorder_clock_lags_fill(owned):
+    exchange, order, store, runtime = cleanup_context(owned)
+    run = owned.loop.run_until_complete
+    run(acknowledge(exchange, order))
+    exchange._set_current_timestamp(time.time() + 60)
+    status = dict(canceled_status(order, order.client_order_id), accFillSz='5')
+    exchange._request_order_update = AsyncMock(return_value={'code': '0', 'data': [status]})
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': [filled(order)]})
+    run(runtime.cancel_orders())
+    owner = owned.owner
+    assert not store.disconnect_snapshot('disconnect', owner.owner_uuid, owner.generation)['orders']
+    with owned.manager.get_new_session() as db:
+        saved = db.get(Order, order.client_order_id)
+        receipt = db.query(TradeFill).one()
+        assert saved.last_status == 'OrderCancelled'
+        assert saved.last_update_timestamp == receipt.timestamp > owned.recorder.db_timestamp
+        history = db.query(OrderStatus).filter_by(order_id=order.client_order_id, status='OrderCancelled').one()
+        assert history.timestamp == saved.last_update_timestamp
+
+
+@pytest.mark.parametrize('route', ['fills', 'positions'])
 @pytest.mark.parametrize('http_status', [401, 429, 503])
-def test_disconnect_classifies_rest_assistant_http_failures(owned, http_status, monkeypatch):
+def test_disconnect_classifies_rest_assistant_http_failures(owned, route, http_status, monkeypatch):
     exchange, order, store, runtime = cleanup_context(owned)
     run = owned.loop.run_until_complete
     run(acknowledge(exchange, order))
@@ -498,11 +568,20 @@ def test_disconnect_classifies_rest_assistant_http_failures(owned, http_status, 
     monkeypatch.setattr(exchange._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest))
     runtime.prepare = AsyncMock()
     runtime.shutdown = AsyncMock()
+    if route == 'positions':
+        exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+        adapter = OKXCredentialAdapter(environ={'OKX_TRADING_ENV': 'demo', 'OKX_SITE': 'www'})
+        runtime.positions = partial(adapter.cleanup_positions, exchange)
     assert not run(DisconnectCoordinator(store, owned.owner, runtime).run('disconnect'))
     assert transport.call.await_count == 1
+    if route == 'positions':
+        assert transport.call.await_args.args[0].url.endswith('/api/v5/account/positions')
     result = store.operation('disconnect')['result']
     if http_status == 401:
         assert result['stage'] == 'action_required' and result['operator_action_required']
+        assert 'next_retry_at' not in result
+        if route == 'positions':
+            assert result['reason_code'] == 'exchange_credentials_rejected'
     else:
         assert (result['stage'], result['reason_code']) == ('waiting_for_dependency', 'exchange_unavailable')
         assert result['next_retry_at'] and not result['operator_action_required']

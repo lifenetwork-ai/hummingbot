@@ -30,6 +30,7 @@ from hummingbot.connector.okx_account_observations import (
 from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
+    OKXFillHistoryIncomplete,
     OKXOrderNotFoundError,
     apply_order_event,
     cancel_status_code,
@@ -40,6 +41,7 @@ from hummingbot.connector.okx_order_status import (
     max_limit_order_size,
     order_status_data,
     order_update_evidence,
+    validate_cleanup_instrument,
 )
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
 from hummingbot.connector.trading_rule import TradingRule
@@ -521,7 +523,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             trade_updates.extend(page)
         return trade_updates
 
-    async def _trade_update_pages(self, order: InFlightOrder):
+    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False):
         if order.exchange_order_id is not None:
             async for page in self._fill_pages_for_order(order):
                 updates = []
@@ -529,6 +531,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                     try:
                         updates.append(self._parse_trade_update(row, order))
                     except (KeyError, ValueError, TypeError, ArithmeticError):
+                        if strict:
+                            raise OKXFillHistoryIncomplete('OKX perpetual fill history could not be verified.') from None
                         self.logger().warning("Ignored invalid OKX perpetual fill for %s.", order.client_order_id)
                 yield updates
 
@@ -583,6 +587,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         updated_order_data = await self._request_order_update(order=tracked_order)
 
         order_data = order_status_data(updated_order_data, tracked_order)
+        validate_cleanup_instrument(self, tracked_order, order_data)
         new_state = CONSTANTS.ORDER_STATE[order_data["state"]]
 
         order_update = OrderUpdate(

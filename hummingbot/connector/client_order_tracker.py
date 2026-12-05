@@ -225,7 +225,7 @@ class ClientOrderTracker:
 
         return found_order
 
-    def process_order_update(self, order_update: OrderUpdate):
+    def process_order_update(self, order_update: OrderUpdate, *, cleanup_history_checked=False):
         identity = order_update.client_order_id
         if (identity in self._order_not_found_records
                 and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
@@ -235,7 +235,7 @@ class ClientOrderTracker:
                     and order.exchange_order_id in (None, exchange_id)):
                 # Record the positive read before the next poll can count another absence.
                 self._order_not_found_records.pop(identity, None)
-        return safe_ensure_future(self._process_order_update(order_update))
+        return safe_ensure_future(self._process_order_update(order_update, cleanup_history_checked=cleanup_history_checked))
 
     def process_trade_update(self, trade_update: TradeUpdate):
         client_order_id: str = trade_update.client_order_id
@@ -452,7 +452,7 @@ class ClientOrderTracker:
             else:
                 self.logger().debug(f"Order is not/no longer being tracked ({client_order_id})")
 
-    async def _process_order_update(self, order_update: OrderUpdate):
+    async def _process_order_update(self, order_update: OrderUpdate, *, cleanup_history_checked=False):
         if not order_update.client_order_id and not order_update.exchange_order_id:
             self.logger().error("OrderUpdate does not contain any client_order_id or exchange_order_id", exc_info=True)
             return
@@ -464,6 +464,11 @@ class ClientOrderTracker:
         if tracked_order:
             from hummingbot.connector.markets_recorder import MarketsRecorder
             recorder = MarketsRecorder.service_recorder_for(self._connector)
+            if (recorder is not None and recorder.cleanup_operation_id is not None and not cleanup_history_checked
+                    and order_update.new_state in (OrderState.CANCELED, OrderState.FILLED)):
+                # Private pushes and background polls cannot prove that the
+                # complete signed fill history was readable during Cleanup.
+                return
             if (recorder is None or not recorder.order_writes.locked()) and self._late_order_update(tracked_order, order_update):
                 return
             proved_fills = None

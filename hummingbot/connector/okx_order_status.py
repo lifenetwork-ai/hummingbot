@@ -52,6 +52,18 @@ def order_update_evidence(order, row):
     return evidence or None
 
 
+def validate_cleanup_instrument(connector, order, row):
+    from hummingbot.connector.markets_recorder import MarketsRecorder
+
+    recorder = MarketsRecorder.service_recorder_for(connector)
+    if recorder is not None and recorder.cleanup_operation_id is not None:
+        instrument = order.trading_pair + ('-SWAP' if connector.name == 'okx_perpetual' else '')
+        if row.get('instId') != instrument:
+            from hummingbot.connector.credential_adapters import CredentialAdapterError
+
+            raise CredentialAdapterError('cleanup_order_identity_mismatch', status=409)
+
+
 def _valid_native_id(value):
     return isinstance(value, str) and bool(value) and value.strip() == value
 
@@ -168,6 +180,10 @@ def price_recently_rejected(connector, pair, side, price):
 
 class OKXOrderNotFoundError(IOError):
     """An explicit 51603 response, not a transport failure or missing payload."""
+
+
+class OKXFillHistoryIncomplete(IOError):
+    """A returned fill could not be verified for Cleanup."""
 
 
 class OKXOrderRejection(IOError):

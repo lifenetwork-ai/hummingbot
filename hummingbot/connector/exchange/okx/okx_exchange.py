@@ -18,6 +18,7 @@ from hummingbot.connector.okx_account_observations import (
 )
 from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.connector.okx_order_status import (
+    OKXFillHistoryIncomplete,
     OKXOrderNotFoundError,
     apply_order_event,
     cancel_status_code,
@@ -26,6 +27,7 @@ from hummingbot.connector.okx_order_status import (
     max_limit_order_size,
     order_status_data,
     order_update_evidence,
+    validate_cleanup_instrument,
 )
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
@@ -369,7 +371,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             trade_updates.extend(page)
         return trade_updates
 
-    async def _trade_update_pages(self, order: InFlightOrder):
+    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False):
         if order.exchange_order_id is not None:
             async for page in self._fill_pages_for_order(order):
                 updates, invalid = [], 0
@@ -377,6 +379,8 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                     try:
                         updates.append(self._trade_update_from_fill(order, row))
                     except (KeyError, ValueError, TypeError, ArithmeticError):
+                        if strict:
+                            raise OKXFillHistoryIncomplete('OKX spot fill history could not be verified.') from None
                         invalid += 1
                 if invalid:
                     self.logger().warning("Ignored %s invalid OKX fills for %s.", invalid, order.client_order_id)
@@ -426,6 +430,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             decode_order_evidence(self, tracked_order, order_data, native_order_type=native_type)
             update = self._order_update_from_data(tracked_order, order_data)
             return update._replace(misc_updates={**(update.misc_updates or {}), 'venue_order': order_data, 'spot_terminal_history': True})
+        validate_cleanup_instrument(self, tracked_order, order_data)
         return self._order_update_from_data(tracked_order, order_data)
 
     def _order_update_from_data(self, tracked_order: InFlightOrder, order_data) -> OrderUpdate:

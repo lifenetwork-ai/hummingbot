@@ -2389,7 +2389,7 @@ class BotOwnership:
         # Only replay those receipts, and only from validated signed history.
         tracked = set(order.order_fills)
         missing = tracked - await recorder.cleanup_fill_ids(connector, order.client_order_id) if tracked else set()
-        async with aclosing(connector._trade_update_pages(order)) as pages:
+        async with aclosing(connector._trade_update_pages(order, strict=True)) as pages:
             while True:
                 started = loop.time()
                 try:
@@ -2448,15 +2448,16 @@ class BotOwnership:
                     recorder = MarketsRecorder.service_recorder_for(connector)
                     if recorder is not None and recorder.cleanup_operation_id is not None:
                         await BotOwnership._refresh_cleanup_fills(connector, order, recorder)
-                    else:
-                        fills = await asyncio.wait_for(
-                            shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
-                        recorder = MarketsRecorder.service_recorder_for(connector)
-                        for fill in fills:
-                            if recorder is not None:
-                                await connector._order_tracker.apply_trade_update(fill)
-                            else:
-                                connector._order_tracker.process_trade_update(fill)
+                        await connector._order_tracker.process_order_update(status, cleanup_history_checked=True)
+                        continue
+                    fills = await asyncio.wait_for(
+                        shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
+                    recorder = MarketsRecorder.service_recorder_for(connector)
+                    for fill in fills:
+                        if recorder is not None:
+                            await connector._order_tracker.apply_trade_update(fill)
+                        else:
+                            connector._order_tracker.process_trade_update(fill)
                     # Apply fills before terminal state for each individual order.
                     await connector._order_tracker.process_order_update(status)
 

@@ -9,7 +9,7 @@ from email.utils import parsedate_to_datetime
 from aiohttp import ClientConnectionError, ClientResponseError
 
 
-def _http_status(error):
+def http_status(error):
     if isinstance(error, ClientResponseError):
         return error.status
     # RESTAssistant's existing error format retains status, but no headers.
@@ -22,7 +22,7 @@ def _retryable_http_status(status):
 
 
 def retryable_http_error(error):
-    return isinstance(error, (OSError, ClientResponseError)) and _retryable_http_status(_http_status(error))
+    return isinstance(error, (OSError, ClientResponseError)) and _retryable_http_status(http_status(error))
 
 
 def transient_read(error):
@@ -31,7 +31,7 @@ def transient_read(error):
     if isinstance(error, (TimeoutError, ClientConnectionError)):
         return True
     if isinstance(error, OSError):
-        status = _http_status(error)
+        status = http_status(error)
         return status is None or _retryable_http_status(status)
     return False
 
@@ -45,7 +45,7 @@ async def shutdown_order_read(fetch, *args, deadline=None, **kwargs):
         try:
             return await fetch(*args, **kwargs)
         except (OSError, ClientResponseError) as error:
-            if delay is None or _http_status(error) not in (502, 503, 504) or loop.time() + delay >= deadline:
+            if delay is None or http_status(error) not in (502, 503, 504) or loop.time() + delay >= deadline:
                 raise
             await asyncio.sleep(delay)
             if loop.time() >= deadline:

@@ -38,3 +38,11 @@ async def test_error_response_does_not_reuse_cached_positions():
     connector._api_get.return_value = {"code": "50011", "data": []}
     with pytest.raises(CredentialAdapterError, match="exchange_unavailable"):
         await OKXCredentialAdapter(environ={"OKX_TRADING_ENV": "demo"}).cleanup_positions(connector)
+
+
+@pytest.mark.asyncio
+async def test_positions_preserves_native_credential_rejection():
+    connector = reader([])
+    connector._api_get.return_value = {"code": "50111", "data": []}
+    with pytest.raises(CredentialAdapterError, match="exchange_credentials_rejected"):
+        await OKXCredentialAdapter(environ={"OKX_TRADING_ENV": "demo"}).cleanup_positions(connector)

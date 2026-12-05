@@ -11,6 +11,12 @@ from hummingbot.client.config.config_helpers import (
 )
 from hummingbot.client.config.environment_credentials import connector_environment_fields
 from hummingbot.connector.okx_environment import OKXEnvironment
+from hummingbot.core.utils.read_retry import http_status
+
+_OKX_CREDENTIAL_REJECTION_CODES = frozenset({
+    "50101", "50103", "50104", "50105", "50106", "50107", "50108", "50109",
+    "50110", "50111", "50112", "50113", "50114", "50119", "50120",
+})
 
 
 class CredentialAdapterError(RuntimeError):
@@ -80,7 +86,7 @@ class OKXCredentialAdapter:
             raise CredentialAdapterError("exchange_unavailable", status=503)
         code = str(response.get("code"))
         if code != "0":
-            if code in {"50101", "50103", "50104", "50105", "50106", "50107", "50108", "50109", "50110", "50111", "50112", "50113", "50114", "50119", "50120"}:
+            if code in _OKX_CREDENTIAL_REJECTION_CODES:
                 raise CredentialAdapterError("exchange_credentials_rejected")
             raise CredentialAdapterError("exchange_unavailable", status=503)
         data = response.get("data")
@@ -106,6 +112,8 @@ class OKXCredentialAdapter:
             response = await asyncio.wait_for(connector._api_get(
                 path_url="/api/v5/account/positions", params={"instType": "SWAP"}, is_auth_required=True,
                 **({"limit_id": "/api/v5/account/config"} if connector.name == "okx" else {})), 10)
+            if isinstance(response, dict) and str(response.get("code")) in _OKX_CREDENTIAL_REJECTION_CODES:
+                raise CredentialAdapterError("exchange_credentials_rejected")
             if not isinstance(response, dict) or str(response.get("code")) != "0" or not isinstance(response.get("data"), list):
                 raise CredentialAdapterError("exchange_unavailable", status=503)
             if len(response["data"]) > 1000:
@@ -133,7 +141,9 @@ class OKXCredentialAdapter:
             raise
         except CredentialAdapterError:
             raise
-        except Exception:
+        except Exception as error:
+            if http_status(error) in (401, 403):
+                raise CredentialAdapterError("exchange_credentials_rejected") from None
             raise CredentialAdapterError("exchange_unavailable", status=503) from None
 
 

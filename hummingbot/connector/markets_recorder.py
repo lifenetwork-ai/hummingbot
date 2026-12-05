@@ -1884,14 +1884,14 @@ class MarketsRecorder:
             defer_contention=OrderAcknowledgementBusy if defer_ack_contention else None)
         return cancelled
 
-    def _stage_order_update(self, session, market, events, tracking_states):
+    def _stage_order_update(self, session, market, events, tracking_states, *, cleanup_terminal=False):
         for tag, payload in events:
             if tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated):
                 self._stage_order_creation(session, tag.value, market, payload, tracking_states=tracking_states,
                                            coalesce_snapshot=len(events) == 1)
             else:
                 self._stage_order_status(session, tag.value, market, payload, tracking_states=tracking_states,
-                                         coalesce_snapshot=len(events) == 1)
+                                         coalesce_snapshot=len(events) == 1, cleanup_terminal=cleanup_terminal)
 
     async def persist_cleanup_terminal(self, market, order, events, tracking_states):
         from hummingbot.core.automatic_recovery import durable_fills
@@ -1904,7 +1904,7 @@ class MarketsRecorder:
             except SubmissionBlocked:
                 return False
             if durable:
-                self._stage_order_update(session, market, events, tracking_states)
+                self._stage_order_update(session, market, events, tracking_states, cleanup_terminal=True)
             return durable
 
         fills = tuple(order.order_fills.values())
@@ -1920,7 +1920,7 @@ class MarketsRecorder:
 
     @trace_runtime('order.terminal', order_parameter='evt')
     def _stage_order_status(self, session, event_tag, market, evt, *, tracking_states=None, coalesce_snapshot=False,
-                            batch_orders=None):
+                            batch_orders=None, cleanup_terminal=False):
         timestamp: int = self.db_timestamp
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
         order_id: str = evt.order_id
@@ -1937,7 +1937,8 @@ class MarketsRecorder:
             coalesce_snapshot = coalesce_snapshot and self.cleanup_operation_id is None
             if coalesce_snapshot and tracking_states is None:
                 tracking_states = market.tracking_states
-            evidence = self._read_order_event_evidence(session, order_id, timestamp, event_type.name,
+            history_timestamp = func.greatest(timestamp, Order.last_update_timestamp) if cleanup_terminal else timestamp
+            evidence = self._read_order_event_evidence(session, order_id, history_timestamp, event_type.name,
                                                        include_pending_intent=has_terminal_identity,
                                                        tracking=tracking_states if coalesce_snapshot else None,
                                                        market_name=market.display_name)
@@ -1971,6 +1972,10 @@ class MarketsRecorder:
                 if can_resolve:
                     order_record.exchange_order_id = exchange_id
                     order_record.creation_pending = False
+            if cleanup_terminal:
+                # This terminal transition already proved every durable fill.
+                # Keep the status timestamp monotonic across the clock change.
+                timestamp = max(timestamp, order_record.last_update_timestamp)
             self._record_latest_status(order_record, event_type.name, timestamp)
             if batch_orders is not None:
                 return order_record, timestamp
