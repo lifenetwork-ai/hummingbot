@@ -68,6 +68,7 @@ class OKXAccountPoll(asyncio.Event):
 
 class OKXAccountPolling:
     _order_fill_workers = 3
+    _pending_ack_workers = 3
     poll_notifier_class = OKXAccountPoll
 
     def __init__(self, *args, **kwargs):
@@ -107,11 +108,15 @@ class OKXAccountPolling:
                      if order.exchange_order_id and order.is_pending_cancel_confirmation}
         awaiting_ack = {key: order for key, order in active.items()
                         if order.is_pending_create and self._can_poll_order_status(order)}
+        error_handler = self._handle_update_error_for_active_order
         async with asyncio.TaskGroup() as reads:
-            # Restore ACKs and prove cancels while unrelated fills are in flight.
-            for orders in (canceling, awaiting_ack):
-                if orders:
-                    reads.create_task(self._update_orders_with_error_handler(orders.values(), self._handle_update_error_for_active_order))
+            if canceling:
+                reads.create_task(self._update_orders_with_error_handler(canceling.values(), error_handler))
+            # Each worker takes the next ACK from the same iterator. Slow
+            # status reads leave the other workers free to reconcile peers.
+            pending = iter(awaiting_ack.values())
+            for _ in range(min(self._pending_ack_workers, len(awaiting_ack))):
+                reads.create_task(self._update_orders_with_error_handler(pending, error_handler))
             await self._update_orders_fills(list(active.values()))
             await self._update_orders(skip_ids=canceling.keys() | awaiting_ack.keys())
         # Terminal and lost orders can still receive late fills. Read them

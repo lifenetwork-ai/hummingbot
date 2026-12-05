@@ -20,7 +20,7 @@ from hummingbot.connector.okx_order_status import (
 )
 from hummingbot.core.api_throttler.data_types import TaskLog
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 
 
 @pytest.mark.asyncio
@@ -267,6 +267,43 @@ async def test_pending_ack_status_does_not_wait_for_unrelated_fill_requests():
         release_fill.set()
         await asyncio.wait_for(poll, 2)
     assert [call.kwargs['tracked_order'].client_order_id for call in exchange._request_order_status.await_args_list] == ['restored', 'working']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+async def test_pending_ack_status_reads_are_concurrent_and_bounded(perpetual):
+    exchange = (OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False) if perpetual
+                else OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False))
+    ids = ('slow', 'ready', 'peer', 'queued')
+    started = asyncio.Queue()
+    release = {identity: asyncio.Event() for identity in ids}
+    for identity in ids:
+        exchange._order_tracker.start_tracking_order(InFlightOrder(
+            identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100, Decimal('100')))
+
+    async def status(tracked_order):
+        identity = tracked_order.client_order_id
+        started.put_nowait(identity)
+        await release[identity].wait()
+        if identity == 'ready':
+            return OrderUpdate('BTC-USDT', 100.001, OrderState.OPEN, identity, '12')
+        raise asyncio.TimeoutError
+
+    exchange._request_order_status = AsyncMock(side_effect=status)
+    poll = asyncio.create_task(exchange._update_order_status())
+    try:
+        assert {await asyncio.wait_for(started.get(), 2) for _ in range(3)} == set(ids[:3])
+        assert started.empty()
+        release['ready'].set()
+        ready = exchange.in_flight_orders['ready']
+        assert await asyncio.wait_for(ready.get_exchange_order_id(), 2) == '12'
+        assert await asyncio.wait_for(started.get(), 2) == 'queued'
+        assert not release['slow'].is_set()
+    finally:
+        for event in release.values():
+            event.set()
+        await asyncio.wait_for(poll, 2)
+    assert exchange._request_order_status.await_count == len(ids)
 
 
 @pytest.mark.asyncio

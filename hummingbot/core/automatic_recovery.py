@@ -231,8 +231,10 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
                     or not trade.fill_price.is_finite() or trade.fill_price <= 0):
                 raise SubmissionBlocked('recovery_fill_values_invalid')
             previous = observed.get(trade.trade_id)
-            if previous is not None and previous != trade:
-                raise SubmissionBlocked('recovery_fill_conflict')
+            if previous is not None:
+                if not previous.same_economics(trade):
+                    raise SubmissionBlocked('recovery_fill_conflict')
+                continue
             observed[trade.trade_id] = trade
         if len(page) < PAGE_SIZE:
             break

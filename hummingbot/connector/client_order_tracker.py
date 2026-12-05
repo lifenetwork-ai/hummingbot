@@ -518,8 +518,9 @@ class ClientOrderTracker:
     async def _apply_native_order_update(self, recorder, order, update, proved_fills):
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(order.client_order_id):
-                if (recorder.cleanup_operation_id is not None and update.new_state in (OrderState.CANCELED, OrderState.FILLED)
-                        and not self._cleanup_fills_complete(order, update)):
+                cleanup_terminal = (recorder.cleanup_operation_id is not None
+                                    and update.new_state in (OrderState.CANCELED, OrderState.FILLED))
+                if cleanup_terminal and not self._cleanup_fills_complete(order, update):
                     # Cleanup Retry restores unresolved orders from PostgreSQL.
                     # A terminal write would hide an order with delayed fills.
                     return
@@ -545,7 +546,8 @@ class ClientOrderTracker:
 
                 async def apply():
                     if can_apply():
-                        await self._persist_order_update(recorder, order, update, defer_ack_contention=retry_open)
+                        await self._persist_order_update(recorder, order, update, defer_ack_contention=retry_open,
+                                                         cleanup_terminal=cleanup_terminal)
 
                 cancel_ack = (update.new_state is OrderState.CANCELED and order.is_open and not order.is_pending_create
                               and update.exchange_order_id == order.exchange_order_id)
@@ -627,10 +629,12 @@ class ClientOrderTracker:
             from hummingbot.core.order_submission_guard import spot_outflow_terminal_committed
             spot_outflow_terminal_committed(self._connector, order)
 
-    async def _persist_order_update(self, recorder, order, update, *, defer_ack_contention=False):
+    async def _persist_order_update(self, recorder, order, update, *, defer_ack_contention=False, cleanup_terminal=False):
         staged = self._stage_tracker_update(order, update)
         if staged is None:
             return
+        if cleanup_terminal:
+            staged._managed_terminal_proved = True
 
         created = self._should_emit_creation(order.current_state, update.new_state)
         events = [self._creation_event(staged)] if created else []
@@ -646,6 +650,8 @@ class ClientOrderTracker:
                                                             defer_ack_contention=defer_ack_contention)
 
         order.update_with_order_update(update)
+        if cleanup_terminal:
+            order._managed_terminal_proved = True
         if created:
             self._finish_tracker_creation(recorder, order, update.new_state, events[0][1])
         for tag, payload in events:

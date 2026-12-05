@@ -40,6 +40,36 @@ def spot_bill(index, size='.0001'):
                 ts=str(1700000010000 + index))
 
 
+@pytest.mark.parametrize('replay_kind,changes', [
+    ('timestamp', {'ts': '1700000010999'}), ('fee', {'fee': '-.002'}),
+])
+def test_terminal_cancellation_compares_duplicate_fill_economics(acknowledged_spot, replay_kind, changes):
+    context, exchange, _, order, live = acknowledged_spot
+    bill = spot_bill(701, '.03')
+    terminal = dict(live, state='canceled', accFillSz='.03', uTime='1700000012000')
+    exchange._request_order_update.return_value = {'code': '0', 'data': [terminal]}
+    exchange._request_order_fills.return_value = {'code': '0', 'data': [bill, dict(bill, **changes)]}
+
+    async def poll_terminal():
+        await exchange._order_tracker.process_order_update(await exchange._request_order_status(order))
+
+    context.loop.run_until_complete(poll_terminal())
+    recovery = context.store.read()['recovery_state']
+    conflict = replay_kind == 'fee'
+    assert bool(recovery.get('halt')) is conflict
+    if conflict:
+        assert recovery['halt_diagnostic']['reason_code'] == 'recovery_fill_conflict'
+    with context.manager.get_new_session() as db:
+        assert db.get(Order, order.client_order_id).last_status == ('BuyOrderCreated' if conflict else 'OrderCancelled')
+        fills = db.query(TradeFill).filter_by(order_id=order.client_order_id)
+        if conflict:
+            assert fills.count() == 0
+        else:
+            receipt = fills.one()
+            assert (receipt.amount, receipt.exchange_trade_id) == (Decimal('.03'), bill['tradeId'])
+            assert order.order_fills[bill['tradeId']].fill_timestamp == int(bill['ts']) / 1000
+
+
 @pytest.mark.parametrize('changed', [{'fillSz': '.04'}, {'fee': '-.002'}, {'fillPx': '103'}],
                          ids=['amount', 'fee', 'price'])
 def test_conflicting_duplicate_fill_requests_recovery_without_rewriting_ledger(acknowledged_spot, monkeypatch, changed):
@@ -102,6 +132,50 @@ def test_cleanup_spot_history_requires_acknowledged_native_identity(
         if partially_filled:
             assert [call.kwargs['archive'] for call in fills.await_args_list] == [True, True]
             assert db.query(TradeFill).filter_by(order_id=order.client_order_id).one().amount == Decimal('.03')
+
+
+@pytest.mark.parametrize('state,quantity,expected', [
+    ('canceled', '0', OrderState.CANCELED), ('filled', '.1', OrderState.FILLED),
+])
+def test_cleanup_terminal_proof_survives_delayed_live_poll(acknowledged_spot, monkeypatch, state, quantity, expected):
+    context, exchange, core, order, live = acknowledged_spot
+    core.markets_recorder.cleanup_operation_id = 'disconnect'
+    exchange._order_tracker = ClientOrderTracker(exchange)
+    restored = CleanupExchangeRuntime.restore_orders(exchange, {order.client_order_id: order.to_json()}, {
+        order.client_order_id: dict(symbol=order.trading_pair, amount=order.amount, creation_pending=False,
+                                    exchange_order_id=order.exchange_order_id)})[order.client_order_id]
+    history = dict(live, state=state, accFillSz=quantity, cTime=str(int(order.creation_timestamp * 1000)), uTime='1700000012000')
+    monkeypatch.setattr(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': [history]}))
+    if state == 'filled':
+        exchange._request_order_fills.return_value = {'code': '0', 'data': [spot_bill(701, quantity)]}
+
+    async def replay():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def status(*args, **kwargs):
+            if entered.is_set():
+                return {'code': '51603', 'data': []}
+            entered.set()
+            await release.wait()
+            return {'code': '0', 'data': [live]}
+
+        exchange._request_order_update.side_effect = status
+        stale = asyncio.create_task(exchange._request_order_status(restored))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await context.owner._refresh_orders(exchange, [restored])
+            assert restored.current_state is expected
+        finally:
+            release.set()
+            previous = await stale
+        await exchange._order_tracker.process_order_update(previous)
+        assert restored.current_state is expected
+        saved = type(restored).from_json(restored.to_json())
+        assert exchange._order_tracker._late_order_update(saved, previous)
+
+    context.loop.run_until_complete(replay())
+    with context.manager.get_new_session() as db:
+        assert db.get(Order, order.client_order_id).last_status == ('OrderCancelled' if state == 'canceled' else 'BuyOrderCompleted')
 
 
 def test_overfill_keeps_observed_quantity_and_can_accept_corrected_receipt(acknowledged_spot, monkeypatch):
