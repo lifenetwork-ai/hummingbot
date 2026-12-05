@@ -232,7 +232,8 @@ async def test_terminal_partial_close_waits_for_reconciliation_without_resubmitt
     assert current_cleanup_scope() is None
 
 
-def test_recovered_unknown_submission_is_tracked_for_readback_without_sending_again():
+@pytest.mark.parametrize('saved_status', ['FAILED', 'FILLED', 'CANCELED', 'PENDING_CANCEL'])
+def test_recovered_unknown_submission_is_tracked_for_readback_without_sending_again(saved_status):
     from hummingbot.connector.client_order_tracker import ClientOrderTracker
     from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
     from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
@@ -254,12 +255,17 @@ def test_recovered_unknown_submission_is_tracked_for_readback_without_sending_ag
     connector = Connector()
     order = InFlightOrder(client_order_id="unknown-close", trading_pair="BTC-USDT", order_type=OrderType.MARKET,
                           trade_type=TradeType.SELL, amount=Decimal("0.1"), price=Decimal("100"), creation_timestamp=1000,
-                          position=PositionAction.CLOSE, initial_state=OrderState.FAILED)
+                          position=PositionAction.CLOSE, initial_state=OrderState[saved_status])
+    if saved_status == 'FILLED':
+        order.update_exchange_order_id('venue-close')
+        order.executed_amount_base = order.amount
     saved = order.to_json()
     restored = CleanupExchangeRuntime.restore_orders(connector, {order.client_order_id: saved}, {
         order.client_order_id: dict(creation_pending=True, amount=Decimal("0.1"), symbol="BTC-USDT")})
-    assert restored[order.client_order_id].current_state == OrderState.PENDING_CREATE
-    assert saved["last_state"] == str(OrderState.FAILED.value)
+    result = restored[order.client_order_id]
+    assert result.current_state == OrderState.PENDING_CREATE
+    assert result.exchange_order_id == order.exchange_order_id and result.executed_amount_base == order.executed_amount_base
+    assert saved["last_state"] == str(OrderState[saved_status].value)
 
 
 @pytest.mark.asyncio

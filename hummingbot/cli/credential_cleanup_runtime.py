@@ -104,10 +104,11 @@ class CleanupExchangeRuntime:
             row = known[identity]
             if data.get("trading_pair") != row["symbol"] or Decimal(data["amount"]) != row["amount"]:
                 raise CredentialAdapterError("cleanup_order_tracking_missing", status=409)
-            # A failure snapshot after a lost ACK is not evidence of remote
-            # absence. Restore it for GET/cancel reconciliation, never placement.
+            # The durable pending flag takes precedence over a tracker state
+            # saved after a lost create ACK. Read back that same order, retaining
+            # its native identity and fills if they were already observed.
             restored[identity] = ({**data, "last_state": str(OrderState.PENDING_CREATE.value)}
-                                  if row["creation_pending"] and data.get("last_state") == str(OrderState.FAILED.value) else data)
+                                  if row["creation_pending"] else data)
         connector.restore_tracking_states(restored)
         tracker = getattr(connector, "_order_tracker", None)
         available = tracker.all_fillable_orders if tracker is not None else connector.in_flight_orders

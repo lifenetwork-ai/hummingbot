@@ -10,7 +10,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
-from hummingbot.core.event.events import MarketEvent
+from hummingbot.core.event.events import MarketEvent, SellOrderCompletedEvent
+from hummingbot.model.order import Order
+from hummingbot.model.order_status import OrderStatus
+from hummingbot.model.position import Position
+from hummingbot.model.trade_fill import TradeFill
 
 managed = managed_fixture
 recording = recording_fixture
@@ -42,6 +46,36 @@ def test_cleanup_fault_sql_fill_rolls_back_position_and_fee_with_the_fill(record
         assert manager.persistence_healthy is False
     finally:
         faults.disarm_database_fault(harness, 'fill')
+
+
+@pytest.mark.parametrize('native_id,recorded_intent,committed_amount', [
+    ('venue-close', True, Decimal('.3')),
+    ('venue-close', True, Decimal('.1')),
+    ('venue-close', False, Decimal('.3')),
+    (None, True, Decimal('.3')),
+])
+def test_cleanup_completion_resolves_lost_create_ack_with_durable_fill_evidence(recording, native_id, recorded_intent, committed_amount):
+    recorder, manager, market = prepare(recording)
+    recorder.cleanup_operation_id = 'disconnect'
+    if recorded_intent:
+        with manager.get_new_session() as session, session.begin():
+            session.add(OrderStatus(order_id='order-1', status='PendingSell', timestamp=1))
+    fill_event = fill(trade_type=TradeType.SELL, order_type=OrderType.MARKET, amount=committed_amount,
+                      position=PositionAction.CLOSE.value)
+    recorder._did_fill_order(MarketEvent.OrderFilled.value, market, fill_event)
+    # A cancel request can move the restored tracker to PENDING_CANCEL. The
+    # signed FILLED readback then produces Completed without another Created.
+    completed = SellOrderCompletedEvent(fill_event.timestamp, 'order-1', 'BTC', 'USDT', Decimal('.3'),
+                                        Decimal('30'), OrderType.MARKET, exchange_order_id=native_id)
+    recorder._did_complete_order(MarketEvent.SellOrderCompleted.value, market, completed)
+    with manager.get_new_session() as session:
+        order = session.get(Order, 'order-1')
+        resolved = native_id is not None and recorded_intent and committed_amount == order.amount
+        assert order.creation_pending is (not resolved)
+        assert order.exchange_order_id == (native_id if resolved else None)
+        assert order.last_status == 'SellOrderCompleted'
+        assert session.query(TradeFill).count() == 1
+        assert session.get(Position, 'long-hold').amount == Decimal('.3') - committed_amount
 
 
 def test_cleanup_fault_sql_removal_audit_rollback_retains_key_and_exactly_one_completion(managed):

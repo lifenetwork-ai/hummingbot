@@ -1887,7 +1887,9 @@ class MarketsRecorder:
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
         order_id: str = evt.order_id
         exchange_id = getattr(evt, "exchange_order_id", None)
-        has_cancel_identity = event_type == MarketEvent.OrderCancelled and isinstance(exchange_id, str) and bool(exchange_id)
+        canceled = event_type == MarketEvent.OrderCancelled
+        completed = event_type in (MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted)
+        has_terminal_identity = (canceled or completed) and isinstance(exchange_id, str) and bool(exchange_id)
 
         evidence = None
         tracking_basis = None
@@ -1898,7 +1900,7 @@ class MarketsRecorder:
             if coalesce_snapshot and tracking_states is None:
                 tracking_states = market.tracking_states
             evidence = self._read_order_event_evidence(session, order_id, timestamp, event_type.name,
-                                                       include_pending_intent=has_cancel_identity,
+                                                       include_pending_intent=has_terminal_identity,
                                                        tracking=tracking_states if coalesce_snapshot else None,
                                                        market_name=market.display_name)
             order_record = evidence[0] if evidence is not None else None
@@ -1909,21 +1911,25 @@ class MarketsRecorder:
 
         if order_record is not None:
             config_file_path, _ = self._event_configuration(session, market, order_record)
-            # A private cancel can arrive before the create ACK. Its
-            # exchange ID proves admission; a not-found cancel without
-            # that identity must remain unresolved.
-            if has_cancel_identity:
+            # A terminal update can arrive after a local cancel moved the
+            # tracker out of PENDING_CREATE, without a durable Created event.
+            pending_completion = (completed and order_record.creation_pending
+                                  and getattr(evt, "base_asset_amount", None) == order_record.amount)
+            if has_terminal_identity and (canceled or pending_completion):
                 if (order_record.market != market.display_name or order_record.config_file_path != config_file_path
                         or (order_record.exchange_order_id and order_record.exchange_order_id != exchange_id)):
-                    raise ValueError("Cancel acknowledgment conflicts with the recorded order identity.")
-                # A fill-only placeholder does not yet contain the
-                # original order quantity. Keep it provisional until
-                # Created arrives; managed intents already have it.
-                original_parameters_known = not order_record.creation_pending
-                if not original_parameters_known:
-                    original_parameters_known = evidence[3] if evidence is not None else session.query(OrderStatus.id).filter(
+                    raise ValueError("Terminal acknowledgment conflicts with the recorded order identity.")
+                # Fill-only placeholders lack the original order quantity.
+                can_resolve = not order_record.creation_pending
+                if not can_resolve:
+                    can_resolve = evidence[3] if evidence is not None else session.query(OrderStatus.id).filter(
                         OrderStatus.order_id == order_id, OrderStatus.status.in_(("PendingBuy", "PendingSell"))).first() is not None
-                if original_parameters_known:
+                if can_resolve and completed:
+                    trade_type = "BUY" if event_type == MarketEvent.BuyOrderCompleted else "SELL"
+                    committed_amount = session.scalar(select(func.sum(TradeFill.amount)).where(
+                        TradeFill.market == order_record.market, TradeFill.order_id == order_id, TradeFill.trade_type == trade_type))
+                    can_resolve = committed_amount == order_record.amount
+                if can_resolve:
                     order_record.exchange_order_id = exchange_id
                     order_record.creation_pending = False
             self._record_latest_status(order_record, event_type.name, timestamp)
