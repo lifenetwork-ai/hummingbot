@@ -51,6 +51,7 @@ class MarketDataProvider:
         self._rates = {}
         self._non_trading_connectors = LazyDict[str, ConnectorBase](self._create_non_trading_connector)
         self._non_trading_connectors_started: Dict[str, bool] = {}  # Track which connectors have been started
+        self._non_trading_connector_starts: dict[str, tuple[ConnectorBase, str, asyncio.Task[bool]]] = {}
         self._non_trading_connector_stops = {}
         self._rates_required = GroupedSetDict[str, ConnectorPair]()
         self._reference_book_users = {}
@@ -94,6 +95,11 @@ class MarketDataProvider:
 
     def _stop_non_trading_connectors(self):
         pending = {id(connector): connector for connector in self._non_trading_connectors.values()}
+        starting = {}
+        for connector, _, task in self._non_trading_connector_starts.values():
+            pending[id(connector)] = connector
+            starting[id(connector)] = task
+        self._non_trading_connector_starts.clear()
         stopping = self._non_trading_connector_stops
         for identity, (connector, task) in tuple(stopping.items()):
             if task.done():
@@ -103,11 +109,18 @@ class MarketDataProvider:
         for identity, connector in pending.items():
             if identity not in stopping:
                 # Keep the original task result and connector for a possible retry.
-                task = asyncio.ensure_future(connector.stop_network())
+                task = asyncio.create_task(self._stop_non_trading_connector(connector, starting.get(identity)))
                 stopping[identity] = (connector, task)
                 self._retain_stopping_task(task)
         self._non_trading_connectors.clear()
         self._non_trading_connectors_started.clear()
+
+    @staticmethod
+    async def _stop_non_trading_connector(connector, startup):
+        if startup is not None and not startup.done():
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
+        await connector.stop_network()
 
     def _retain_stopping_task(self, task):
         self._stopping_tasks.add(task)
@@ -117,7 +130,8 @@ class MarketDataProvider:
         """Drain public-network shutdown before the strategy drops this provider."""
         while self._stopping_tasks:
             tasks = tuple(self._stopping_tasks)
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # A cancelled waiter leaves any startup rollback and socket close in progress.
+            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
             self._stopping_tasks.difference_update(tasks)
         failure = self._candle_stop_failures[0][1] if self._candle_stop_failures else None
         for identity, (_, task) in tuple(self._non_trading_connector_stops.items()):
@@ -478,9 +492,6 @@ class MarketDataProvider:
         :param trading_pair: str - The first trading pair to subscribe to
         :return: True if connector was started or already running, False on error
         """
-        if self._non_trading_connectors_started.get(connector_name, False):
-            return True
-
         try:
             # Add the trading pair to the connector BEFORE starting the network
             # This ensures the WebSocket has something to subscribe to
@@ -496,8 +507,6 @@ class MarketDataProvider:
                 async with asyncio.timeout(max_wait):
                     await tracker.wait_ready()
                     await tracker.data_source.wait_for_subscriptions()
-            self._non_trading_connectors_started[connector_name] = True
-            self.logger().info(f"Started non-trading connector: {connector_name} with initial pair {trading_pair}")
             if use_ready_events:
                 return True
 
@@ -564,17 +573,24 @@ class MarketDataProvider:
             self.logger().warning(f"Connector {connector_name} does not have order_book_tracker")
             return False
 
-        # For non-trading connectors, ensure the network is started with this trading pair
-        if connector_name not in self.connectors:
+        if connector_name not in self.connectors and not self._non_trading_connectors_started.get(connector_name, False):
+            starts = self._non_trading_connector_starts
+            startup = starts.get(connector_name)
+            if startup is None:
+                task = asyncio.create_task(self._ensure_non_trading_connector_started(connector, connector_name, trading_pair))
+                startup = starts[connector_name] = (connector, trading_pair, task)
+            _, initial_pair, task = startup
+            # Requests share the cold start. Provider shutdown owns its cancellation.
+            success = await asyncio.shield(task)
+            if starts.get(connector_name) is not startup:
+                return False
+            if not success:
+                del starts[connector_name]
+                return False
             if not self._non_trading_connectors_started.get(connector_name, False):
-                # First time - start the connector with this trading pair as the initial subscription
-                success = await self._ensure_non_trading_connector_started(
-                    connector, connector_name, trading_pair
-                )
-                if not success:
-                    return False
-                # The trading pair was added during startup, so we're done
-                # Wait for order book to be initialized
+                self._non_trading_connectors_started[connector_name] = True
+                self.logger().info(f"Started non-trading connector: {connector_name} with initial pair {initial_pair}")
+            if trading_pair == initial_pair:
                 return await self._wait_for_order_book_initialized(connector, trading_pair)
 
         # A benchmark can also be the connector's trading target. Borrow that

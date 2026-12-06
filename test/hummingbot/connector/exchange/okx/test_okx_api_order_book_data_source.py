@@ -590,6 +590,117 @@ class OkxAPIOrderBookDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
 
     # Dynamic subscription tests for subscribe_to_trading_pair and unsubscribe_from_trading_pair
 
+    async def test_running_feed_retries_failed_close_before_reconnecting(self):
+        closed, reconnected = asyncio.Event(), asyncio.Event()
+        first, second = AsyncMock(), AsyncMock()
+
+        async def disconnect():
+            if first.disconnect.await_count < 3:
+                raise OSError('temporary close failure')
+            closed.set()
+
+        first.disconnect.side_effect = disconnect
+
+        async def read(websocket_assistant):
+            if websocket_assistant is first:
+                raise ConnectionError('remote closed')
+            self.assertTrue(closed.is_set())
+            reconnected.set()
+            await asyncio.Event().wait()
+
+        async def pause(_):
+            await asyncio.sleep(0)
+
+        with (
+            patch.object(self.data_source, '_connected_websocket_assistant', side_effect=[first, second]) as connect,
+            patch.object(self.data_source, '_subscribe_channels'),
+            patch.object(self.data_source, '_process_websocket_messages', side_effect=read),
+            patch.object(self.data_source, '_sleep', side_effect=pause),
+        ):
+            listener = asyncio.create_task(self.data_source.listen_for_subscriptions())
+            try:
+                await asyncio.wait_for(reconnected.wait(), 2)
+                self.assertEqual(first.disconnect.await_count, 3)
+                self.assertEqual(connect.await_count, 2)
+                self.assertFalse(listener.done())
+            finally:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+                first.disconnect.side_effect = None
+                for _ in range(2):
+                    try:
+                        await self.data_source.wait_for_subscription_close()
+                    except OSError:
+                        continue
+                    break
+
+    async def test_failed_partial_unsubscribe_retires_socket_and_preserves_cancellation(self):
+        pair = 'ETH-USDT'
+        self.connector._set_trading_pair_symbol_map(bidict({self.trading_pair: self.trading_pair, pair: pair}))
+        first, second = AsyncMock(), AsyncMock()
+        first_read, second_read = asyncio.Event(), asyncio.Event()
+        books_send, retrying, close_allowed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        subscribed = set()
+
+        async def read(entered):
+            entered.set()
+            await asyncio.Event().wait()
+            yield
+
+        async def send(request):
+            payload = request.payload
+            if payload['op'] == 'unsubscribe':
+                raise OSError('unsubscribe failed')
+            channel = payload['args'][0]['channel']
+            if channel == 'books':
+                books_send.set()
+                await asyncio.Event().wait()
+            subscribed.add(channel)
+
+        async def disconnect():
+            if first.disconnect.await_count == 1:
+                raise OSError('close failed')
+            retrying.set()
+            await close_allowed.wait()
+            subscribed.clear()
+
+        first.iter_messages = MagicMock(side_effect=lambda: read(first_read))
+        second.iter_messages = MagicMock(side_effect=lambda: read(second_read))
+        first.send.side_effect = send
+        first.disconnect.side_effect = disconnect
+        with (
+            patch.object(self.data_source, '_connected_websocket_assistant', side_effect=[first, second]),
+            patch.object(self.data_source, '_subscribe_channels') as subscribe,
+            patch.object(self.data_source, '_sleep', return_value=None),
+        ):
+            listener = asyncio.create_task(self.data_source.listen_for_subscriptions())
+            pending = None
+            try:
+                await asyncio.wait_for(first_read.wait(), 2)
+                pending = asyncio.create_task(self.data_source.subscribe_to_trading_pair(pair))
+                await asyncio.wait_for(books_send.wait(), 2)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(pending, 2)
+                await asyncio.wait_for(retrying.wait(), 2)
+                self.assertEqual(subscribed, {'trades'})
+                self.assertFalse(self.data_source._subscriptions_ready.is_set())
+                self.assertFalse(second_read.is_set())
+                close_allowed.set()
+                await asyncio.wait_for(second_read.wait(), 2)
+                self.assertEqual(first.disconnect.await_count, 2)
+                self.assertFalse(subscribed)
+                self.assertNotIn(pair, self.data_source._trading_pairs)
+                self.assertEqual([call.args[0] for call in subscribe.await_args_list], [first, second])
+            finally:
+                close_allowed.set()
+                if pending is not None:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+                await self.data_source.wait_for_subscription_close()
+
     async def test_dynamic_subscription_waits_for_connection_and_initial_channels(self):
         new_pair = "ETH-USDT"
         self.connector._set_trading_pair_symbol_map(bidict({self.trading_pair: self.trading_pair, new_pair: new_pair}))

@@ -76,11 +76,17 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         Connects to the trade events and order diffs websocket endpoints and listens to the messages sent by the
         exchange. Each message is stored in its own queue.
         """
-        await self.wait_for_subscription_close()
         while True:
+            try:
+                await self.wait_for_subscription_close()
+            except Exception as error:
+                self.logger().warning("Could not close the previous order book WebSocket (%s). Retrying in 1 second.",
+                                      type(error).__name__)
+                await self._sleep(1.0)
+                continue
             ws: Optional[WSAssistant] = None
             try:
-                ws: WSAssistant = await self._connected_websocket_assistant()
+                ws = await self._connected_websocket_assistant()
                 self._ws_assistant = ws  # Store reference for incremental subscriptions
                 await self._subscribe_channels(ws)
                 self._subscriptions_ready.set()
@@ -101,9 +107,8 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
                 if ws is None:
                     await self._on_order_stream_interruption(websocket_assistant=None)
                 else:
-                    error = await asyncio.shield(self._start_subscription_close(ws))
-                    if error is not None:
-                        raise error
+                    # Leave the close result for either reconnect or shutdown to consume.
+                    await asyncio.shield(self._start_subscription_close(ws))
 
     def _start_subscription_close(self, websocket_assistant: WSAssistant) -> asyncio.Task[Optional[Exception]]:
         self._closing_subscription = websocket_assistant
@@ -128,9 +133,12 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
             task = self._start_subscription_close(self._closing_subscription)
         try:
             error = await asyncio.shield(task)
-        finally:
-            if task.done() and self._subscription_close_task is task:
+        except asyncio.CancelledError:
+            if task.cancelled() and self._subscription_close_task is task:
                 self._subscription_close_task = None
+            raise
+        if self._subscription_close_task is task:
+            self._subscription_close_task = None
         if error is not None:
             raise error
 

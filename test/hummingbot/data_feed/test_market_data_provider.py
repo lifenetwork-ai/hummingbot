@@ -248,6 +248,106 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 connector.start_network.assert_awaited_once()
                 self.assertEqual(connector.trading_pairs, [pair])
 
+    async def test_concurrent_public_initializations_share_one_cold_start(self):
+        provider = MarketDataProvider({})
+        connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        provider._non_trading_connectors['okx'] = connector
+        entered, release = asyncio.Event(), asyncio.Event()
+        btc, eth = 'BTC-USDT', 'ETH-USDT'
+
+        async def start():
+            entered.set()
+            await release.wait()
+            connector.order_book_tracker._order_books_initialized.set()
+            connector.order_book_tracker.data_source._subscriptions_ready.set()
+
+        with (
+            patch.object(connector, 'start_network', side_effect=start) as start_network,
+            patch.object(connector, 'add_trading_pair', return_value=True) as add_pair,
+            patch.object(provider, '_wait_for_order_book_initialized', return_value=True) as wait_for_book,
+        ):
+            first = asyncio.create_task(provider.initialize_order_book('okx', btc))
+            others = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                others = asyncio.create_task(provider.initialize_order_books('okx', [btc, eth]))
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                release.set()
+                self.assertTrue(await asyncio.wait_for(first, 2))
+                self.assertEqual(await asyncio.wait_for(others, 2), {btc: True, eth: True})
+                start_network.assert_awaited_once()
+                add_pair.assert_awaited_once_with(eth)
+                self.assertEqual([call.args[1] for call in wait_for_book.await_args_list], [btc, btc])
+            finally:
+                release.set()
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+                if others is not None:
+                    others.cancel()
+                    await asyncio.gather(others, return_exceptions=True)
+                provider.stop()
+                await asyncio.wait_for(provider.wait_closed(), 2)
+
+    async def test_public_shutdown_drains_cold_start_even_if_one_request_and_waiter_are_cancelled(self):
+        provider = MarketDataProvider({})
+        connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        provider._non_trading_connectors['okx'] = connector
+        started, unwinding, release, unwound = (asyncio.Event() for _ in range(4))
+
+        async def start():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                unwinding.set()
+                await release.wait()
+                unwound.set()
+
+        async def stop():
+            self.assertTrue(unwound.is_set())
+
+        tasks = []
+        with (
+            patch.object(connector, 'start_network', side_effect=start) as start_network,
+            patch.object(connector, 'stop_network', side_effect=stop) as stop_network,
+        ):
+            try:
+                first = asyncio.create_task(provider.initialize_order_book('okx', 'BTC-USDT'))
+                tasks.append(first)
+                await asyncio.wait_for(started.wait(), 2)
+                peer = asyncio.create_task(provider.initialize_order_book('okx', 'ETH-USDT'))
+                tasks.append(peer)
+                await asyncio.sleep(0)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                self.assertFalse(unwinding.is_set())
+                self.assertFalse(peer.done())
+
+                provider.stop()
+                closing = asyncio.create_task(provider.wait_closed())
+                tasks.append(closing)
+                await asyncio.wait_for(unwinding.wait(), 2)
+                closing.cancel()
+                await asyncio.gather(closing, return_exceptions=True)
+                stop_network.assert_not_awaited()
+                release.set()
+                await asyncio.wait_for(provider.wait_closed(), 2)
+                with self.assertRaises(asyncio.CancelledError):
+                    await peer
+                start_network.assert_awaited_once()
+                stop_network.assert_awaited_once()
+                self.assertFalse(provider._non_trading_connectors_started)
+            finally:
+                release.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                provider.stop()
+                await asyncio.wait_for(provider.wait_closed(), 2)
+
     async def test_okx_reference_books_load_in_parallel_and_share_each_subscription(self):
         name = "okx"
         btc, eth = "BTC-USDT", "ETH-USDT"

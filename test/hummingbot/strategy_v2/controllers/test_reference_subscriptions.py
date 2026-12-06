@@ -22,7 +22,7 @@ async def test_cancelled_spot_reference_subscription_releases_channels_already_s
     tracker._order_books_initialized.set()
     source = tracker.data_source
     channels = set()
-    writing = asyncio.Event()
+    writing, closed = asyncio.Event(), asyncio.Event()
 
     async def send(request):
         for channel in request.payload["args"]:
@@ -39,28 +39,44 @@ async def test_cancelled_spot_reference_subscription_releases_channels_already_s
             else:
                 channels.add(channel["channel"])
 
-    socket = AsyncMock()
+    async def read():
+        await asyncio.Event().wait()
+        yield
+
+    def disconnect():
+        channels.clear()
+        closed.set()
+
+    socket, replacement = AsyncMock(), AsyncMock()
+    socket.iter_messages = replacement.iter_messages = MagicMock(side_effect=read)
     socket.send.side_effect = send
-    socket.disconnect.side_effect = channels.clear
-    source._ws_assistant = socket
-    source._subscriptions_ready.set()
+    socket.disconnect.side_effect = disconnect
+    source._connected_websocket_assistant = AsyncMock(side_effect=[socket, replacement])
+    source._subscribe_channels = AsyncMock()
+    tracker._order_book_stream_listener_task = asyncio.create_task(source.listen_for_subscriptions())
     provider = MarketDataProvider({"okx": connector})
     owner = object()
-    task = asyncio.create_task(provider.acquire_order_books("okx", [pair], owner))
+    task = None
     try:
+        await asyncio.wait_for(source.wait_for_subscriptions(), 3)
+        task = asyncio.create_task(provider.acquire_order_books("okx", [pair], owner))
         await asyncio.wait_for(writing.wait(), 3)
         assert channels == {"trades"}
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         await provider.release_order_books("okx", [pair], owner)
+        if unsubscribe_fails:
+            await asyncio.wait_for(closed.wait(), 3)
         assert not channels
         assert socket.disconnect.await_count == int(unsubscribe_fails)
         assert ("okx", pair) not in provider._reference_book_owned
         assert connector.trading_pairs == ["LIFE-USDT"]
     finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await connector.stop_network()
         provider.stop()
         await provider.wait_closed()
 

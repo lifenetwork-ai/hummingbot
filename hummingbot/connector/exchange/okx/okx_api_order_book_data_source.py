@@ -28,6 +28,7 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         super().__init__(trading_pairs)
         self._connector = connector
         self._api_factory = api_factory
+        self._public_reader: Optional[asyncio.Task] = None
 
     async def get_last_traded_prices(self,
                                      trading_pairs: List[str],
@@ -192,6 +193,17 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         return channel
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
+        reader = asyncio.create_task(self._read_public_messages(websocket_assistant))
+        self._public_reader = reader
+        try:
+            await reader
+        except asyncio.CancelledError:
+            if self._public_reader is reader or asyncio.current_task().cancelling():
+                raise
+        finally:
+            self._public_reader = None
+
+    async def _read_public_messages(self, websocket_assistant: WSAssistant):
         while True:
             try:
                 await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
@@ -254,14 +266,19 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
         finally:
-            if attempted and trading_pair not in self._trading_pairs and ws is self._ws_assistant:
+            if (attempted and trading_pair not in self._trading_pairs and ws is self._ws_assistant
+                    and self._subscriptions_ready.is_set()):
                 try:
                     async with asyncio.timeout(self._DYNAMIC_SUBSCRIPTION_READY_TIMEOUT):
                         await self._send_pair_unsubscribe(ws, symbol)
                 except (Exception, asyncio.CancelledError) as error:
-                    # Reconnect with the tracked pairs if this socket cannot release its partial subscription.
-                    self.logger().warning("Closing the OKX public socket after incomplete unsubscribe for %s", trading_pair)
-                    await ws.disconnect()
+                    # Let the listener retire this socket and retry the close before it reconnects.
+                    if ws is self._ws_assistant and self._public_reader is not None:
+                        self.logger().warning("Reconnecting the OKX public socket after incomplete unsubscribe for %s",
+                                              trading_pair)
+                        self._subscriptions_ready.clear()
+                        reader, self._public_reader = self._public_reader, None
+                        reader.cancel()
                     if isinstance(error, asyncio.CancelledError):
                         raise
 
