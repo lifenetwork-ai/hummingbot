@@ -26,6 +26,7 @@ class ProfileSwitchPreparation:
             if config.references:
                 self.references.setdefault(config.reference_connector, set()).update(ref.pair for ref in config.references)
         self.candles = []
+        self.candles_activated = False
         self.guard_samples = {}
         self.wake_observer = wake_observer
         self.guard_task = asyncio.create_task(self.sample_guards()) if self.strict_guards else None
@@ -45,10 +46,17 @@ class ProfileSwitchPreparation:
     def claim_history(self, session, provider):
         # Only the first startup of the promoted target can use this checkpoint.
         scope, self.history_scope = self.history_scope, ()
-        if (scope and self.promoted and self.identity == (session.id, session.generation)
-                and self.provider is provider):
+        if scope and self._matches_startup(session, provider):
             return self.history
         return None
+
+    def activate_candles(self, session, provider):
+        if self._matches_startup(session, provider):
+            self.provider.activate_prepared_candles(self)
+            self.candles_activated = True
+
+    def _matches_startup(self, session, provider):
+        return self.promoted and self.identity == (session.id, session.generation) and self.provider is provider
 
     @property
     def ready(self):
@@ -92,15 +100,23 @@ class ProfileSwitchPreparation:
             await asyncio.sleep(.2)
 
     async def _prepare_candles(self):
-        feeds = []
+        configs, required = {}, set()
         for controller in self.controllers:
             volatility = controller.config.spread_policy.volatility
-            if volatility.enabled:
-                config = controller._spread_candle_config()
-                self.candles.append(config)
-                feed = self.provider.acquire_candle_feed(config, self)
-                if volatility.on_unavailable == 'wait':
-                    feeds.append(feed)
+            if not volatility.enabled:
+                continue
+            config = controller._spread_candle_config()
+            key = self.provider._generate_candle_feed_key(config)
+            if key not in configs or config.max_records > configs[key].max_records:
+                configs[key] = config
+            if volatility.on_unavailable == 'wait':
+                required.add(key)
+        feeds = []
+        for key, config in configs.items():
+            self.candles.append(config)
+            feed = self.provider.acquire_candle_feed(config, self, prepare=not self.candles_activated)
+            if key in required:
+                feeds.append(feed)
         if self.candles and not await prepare_natr() and feeds:
             raise OSError('Profile volatility indicator unavailable')
         while not all(feed.ready for feed in feeds):

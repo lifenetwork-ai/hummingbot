@@ -61,8 +61,8 @@ async def test_private_fill_write_timeout_keeps_processing_other_order_updates(c
         inst = 'BTC-USDT' if spot else 'BTC-USDT-SWAP'
         fill = dict(clOrdId='fill', ordId='101', state='filled', uTime='101000', instId=inst, side='buy',
                     posSide='long', tradeId='1', fillSz='1', fillPx='100', fillFee='-.01', fillFeeCcy='USDT')
-        cancel = dict(clOrdId='cancel', ordId='102', state='canceled', uTime='101001')
-        following = dict(clOrdId='next', ordId='103', state='canceled', uTime='101002')
+        cancel = dict(clOrdId='cancel', ordId='102', instId=inst, state='canceled', uTime='101001')
+        following = dict(clOrdId='next', ordId='103', instId=inst, state='canceled', uTime='101002')
         yield dict(arg={'channel': 'orders'}, data=[fill, cancel])
         yield dict(arg={'channel': 'orders'}, data=[following])
 

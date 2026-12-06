@@ -142,7 +142,12 @@ class OkxPerpetualDerivativeTests(
 
         wrong_book = dict(cancellation, instId='OTHER-USDT-SWAP')
         with patch.object(self.exchange, '_api_request', AsyncMock(return_value={'code': '0', 'data': [wrong_book]})):
-            await self.exchange._request_order_update(order)
+            with self.assertRaisesRegex(IOError, 'instrument'):
+                await self.exchange._request_order_status(order)
+        with patch.object(self.exchange._order_tracker, 'process_order_update') as process:
+            await self.exchange._process_order_event_message(wrong_book)
+            process.assert_not_called()
+        self.assertTrue(self.exchange._poll_notifier.is_set())
         self.assertIsNone(self.exchange.post_only_close_cancel_ms(self.trading_pair, TradeType.BUY))
 
         with patch.object(self.exchange, '_api_request', AsyncMock(return_value={'code': '0', 'data': [cancellation]})):

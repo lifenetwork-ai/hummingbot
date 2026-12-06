@@ -41,7 +41,8 @@ def track(exchange, *, managed=True, state=OrderState.PENDING_CANCEL, proof_pend
 async def test_only_consecutive_explicit_absence_counts_towards_lost_order(connector):
     order = track(connector, managed=False, state=OrderState.OPEN)
     absent = {'code': '51603', 'data': []}
-    live = {'code': '0', 'data': [dict(state='live', ordId=order.exchange_order_id, uTime='125000')]}
+    instrument = order.trading_pair + ('-SWAP' if connector.name == 'okx_perpetual' else '')
+    live = {'code': '0', 'data': [dict(state='live', ordId=order.exchange_order_id, instId=instrument, uTime='125000')]}
     connector._request_order_update = AsyncMock(side_effect=[absent, TimeoutError(), live, absent])
     for expected_count in (1, 1, 0, 1):
         await connector._update_orders()
@@ -101,8 +102,9 @@ async def test_unknown_status_of_an_acknowledged_managed_order_is_retried_until_
         await connector._update_orders()
     assert connector.in_flight_orders.get(order.client_order_id) is order
     assert connector._get_poll_interval(125) == 5
+    instrument = order.trading_pair + ('-SWAP' if connector.name == 'okx_perpetual' else '')
     connector._request_order_update.return_value = dict(code='0', data=[
-        dict(state='live', ordId=order.exchange_order_id, uTime='125000')])
+        dict(state='live', ordId=order.exchange_order_id, instId=instrument, uTime='125000')])
     await connector._update_orders()
     assert connector._get_poll_interval(125) == 120
 

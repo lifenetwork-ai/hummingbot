@@ -478,6 +478,24 @@ async def test_cleanup_cannot_treat_an_unidentifiable_venue_order_as_absent(inco
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['initial', 'final'])
+async def test_open_order_rate_limit_keeps_cleanup_retryable(phase):
+    from hummingbot.connector.okx_order_status import OKXRateLimitError
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    instance, connector = runtime()
+    instance.owner._open_orders = BotOwnership._open_orders
+    rate_limited = {'code': '50011', 'data': []}
+    connector._api_get.side_effect = [{'code': '0', 'data': []}, rate_limited] if phase == 'final' else [rate_limited]
+
+    with pytest.raises(OKXRateLimitError) as limited:
+        await instance.cancel_orders()
+
+    assert disconnect_error_code(limited.value) == 'exchange_unavailable'
+    instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('missing', [False, True], ids=['timeout', 'not-found'])
 async def test_cleanup_order_reads_are_bounded_and_keep_progress_after_a_peer_failure(missing):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError

@@ -783,7 +783,9 @@ class ServiceHost:
             preparation = self.profile_switch
             options = {}
             if preparation is not None:
-                options['prepared_history'] = preparation.claim_history(session, self.hb.trading_core.retained_market_data_provider)
+                provider = self.hb.trading_core.retained_market_data_provider
+                preparation.activate_candles(session, provider)
+                options['prepared_history'] = preparation.claim_history(session, provider)
             success = await self.hb.trading_core.start_strategy(
                 "v2_with_controllers", self.mm_effective_config(session), row["config_file_path"], **options)
         else:

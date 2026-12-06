@@ -588,6 +588,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
         order_data = order_status_data(updated_order_data, tracked_order)
         validate_cleanup_order(self, tracked_order, order_data)
+        if order_data.get('instId') != f'{tracked_order.trading_pair}-SWAP':
+            raise IOError('OKX perpetual order status did not match the requested instrument.')
         new_state = CONSTANTS.ORDER_STATE[order_data["state"]]
 
         order_update = OrderUpdate(
@@ -1132,7 +1134,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     async def _process_order_event_message(self, order_msg: Dict[str, Any]):
         await apply_order_event(self, order_msg, CONSTANTS.ORDER_STATE, lambda order, fill: self._parse_trade_update(fill, order),
-                                self._observe_post_only_close_cancel)
+                                self._observe_post_only_close_cancel, instrument_suffix='-SWAP')
 
     def _process_wallet_event_message(self, wallet_msg: Dict[str, Any]):
         """

@@ -2474,6 +2474,7 @@ class BotOwnership:
     @staticmethod
     async def _open_orders(connector, max_pages=100):
         from hummingbot.connector.exchange.okx.okx_constants import OKX_OPEN_ORDERS_PATH
+        from hummingbot.connector.okx_order_status import OKX_RATE_LIMIT_CODE, OKXRateLimitError
 
         # OKX documents cursor pagination by ordId and a maximum page size of 100:
         # https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-order-list
@@ -2491,7 +2492,10 @@ class BotOwnership:
                 params["after"] = after
             response = await asyncio.wait_for(connector._api_get(path_url=OKX_OPEN_ORDERS_PATH, params=params,
                                                                  is_auth_required=True, limit_id=limit_id), timeout=5)
-            if str(response.get("code")) != "0" or not isinstance(response.get("data"), list):
+            code = str(response.get("code")) if isinstance(response, dict) else None
+            if code == OKX_RATE_LIMIT_CODE:
+                raise OKXRateLimitError("OKX rate limited the open-order reconciliation request.")
+            if code != "0" or not isinstance(response.get("data"), list):
                 raise SubmissionBlocked("Open-order reconciliation response is invalid.")
             page = response["data"]
             result.extend(page)

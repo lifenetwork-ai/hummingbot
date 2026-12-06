@@ -12,7 +12,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
 _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
-_RATE_LIMIT_CODE = '50011'
+OKX_RATE_LIMIT_CODE = '50011'
 PRICE_LIMIT_RETRY_SECONDS = 5
 FILL_PAGE_SIZE = 100
 FILL_ARCHIVE_AGE_SECONDS = 2 * 86400
@@ -24,7 +24,7 @@ async def fill_pages(request_page, *, order_id=None):
     while True:
         response = await request_page() if after is None else await request_page(after=after)
         code = str(response.get('code')) if isinstance(response, dict) else None
-        if code == _RATE_LIMIT_CODE:
+        if code == OKX_RATE_LIMIT_CODE:
             raise OKXRateLimitError('OKX rate limited the fill history request.')
         if code != '0':
             raise IOError('OKX fill history request failed.')
@@ -98,7 +98,7 @@ def matches_order_creation_time(row, order):
     return created is not None and created >= int(order.creation_timestamp * 1000)
 
 
-async def apply_order_event(connector, row, states, parse_fill, observe_cancel=None):
+async def apply_order_event(connector, row, states, parse_fill, observe_cancel=None, *, instrument_suffix=None):
     """Handle one private orders row. A bad row must not drop its siblings."""
     if not isinstance(row, dict):
         connector._poll_notifier.set()
@@ -111,6 +111,9 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
     updatable = tracker.fetch_updatable_order(identity)
     order = updatable or fillable
     if order is None:
+        return
+    if instrument_suffix is not None and row.get('instId') != order.trading_pair + instrument_suffix:
+        connector._poll_notifier.set()
         return
     if order.exchange_order_id is None:
         # A private push cannot bind a new order using a reusable clOrdId alone.
@@ -261,7 +264,7 @@ def order_status_data(response, tracked_order=None):
     code, rows = str(response.get("code")), response.get("data")
     if code == "51603" and rows == []:
         raise OKXOrderNotFoundError("OKX order does not exist (51603).")
-    if code == _RATE_LIMIT_CODE:
+    if code == OKX_RATE_LIMIT_CODE:
         raise OKXRateLimitError('OKX rate limited the order-status request.')
     if code != "0":
         # Preserve the existing time-synchronizer error-code format, without

@@ -38,6 +38,7 @@ class MarketDataProvider:
                  connectors: Dict[str, ConnectorBase],
                  rates_update_interval: int = 60):
         self.candles_feeds = {}  # Stores instances of candle feeds
+        self._prepared_candles = {}
         self._candle_users = {}
         self._owned_candles = set()
         self._optional_candles = set()
@@ -61,13 +62,14 @@ class MarketDataProvider:
     def stop(self):
         if self._book_recovery is not None:
             self._book_recovery.stop()
-        for candle_feed in self.candles_feeds.values():
+        for candle_feed in (*self.candles_feeds.values(), *self._prepared_candles.values()):
             candle_feed.stop()
         if self._rates_update_task:
             self._rates_update_task.cancel()
             self._retain_stopping_task(self._rates_update_task)
             self._rates_update_task = None
         self.candles_feeds.clear()
+        self._prepared_candles.clear()
         self._candle_users.clear()
         self._owned_candles.clear()
         self._optional_candles.clear()
@@ -230,18 +232,50 @@ class MarketDataProvider:
         self._optional_candles.discard(key)
         self.get_candles_feed(config)
 
-    def acquire_candle_feed(self, config, owner):
+    def acquire_candle_feed(self, config, owner, *, prepare=False):
         """Optional controller-owned feed; share upstream transport and throttler."""
         key = self._generate_candle_feed_key(config)
-        if key not in self.candles_feeds:
+        if prepare:
+            current = self.candles_feeds.get(key)
+            if current is None or current.max_records < config.max_records:
+                # The running controller reads the published feed directly.
+                # Keep the replacement private until its profile starts.
+                feed = self._start_candle_feed(config)
+                self._prepared_candles[owner, key] = feed
+                return feed
+        owned = key not in self.candles_feeds
+        feed = self.get_candles_feed(config)
+        if owned:
             self._owned_candles.add(key)
             self._optional_candles.add(key)
-        feed = self.get_candles_feed(config)
         self._candle_users.setdefault(key, set()).add(owner)
         return feed
 
+    def activate_prepared_candles(self, owner):
+        for (consumer, key), feed in tuple(self._prepared_candles.items()):
+            if consumer is not owner:
+                continue
+            current = self.candles_feeds.get(key)
+            if current is not None and (current.max_records > feed.max_records
+                                        or current.max_records == feed.max_records and current.ready):
+                feed.stop()
+            else:
+                if current is not None:
+                    current.stop()
+                else:
+                    self._owned_candles.add(key)
+                    self._optional_candles.add(key)
+                self.candles_feeds[key] = feed
+            self._candle_users.setdefault(key, set()).add(owner)
+            del self._prepared_candles[consumer, key]
+
     def release_candle_feed(self, config, owner):
         key = self._generate_candle_feed_key(config)
+        prepared = self._prepared_candles.get((owner, key))
+        if prepared is not None:
+            prepared.stop()
+            del self._prepared_candles[owner, key]
+            return
         users = self._candle_users.get(key, set())
         users.discard(owner)
         if not users:
@@ -273,23 +307,33 @@ class MarketDataProvider:
             # Existing feed is sufficient, return it
             return existing_feed
 
-        # Share an existing connector's throttler and instrument metadata
-        # across feeds. Keep the current feed available if replacement fails.
-        candle_feed = CandlesFactory.get_candle(config, connector=self._get_shared_connector(config.connector))
+        candle_feed = self._start_candle_feed(config)
         try:
-            if hasattr(candle_feed, 'start'):
-                candle_feed.start()
             if existing_feed and hasattr(existing_feed, 'stop'):
                 existing_feed.stop()
         except Exception:
-            try:
-                if hasattr(candle_feed, 'stop'):
-                    candle_feed.stop()
-            except Exception as error:
-                self.logger().warning("Could not stop a failed candle feed replacement (%s).", type(error).__name__)
+            self._discard_failed_candle_feed(candle_feed)
             raise
         self.candles_feeds[key] = candle_feed
         return candle_feed
+
+    def _start_candle_feed(self, config):
+        # Share an existing connector's throttler and instrument metadata.
+        feed = CandlesFactory.get_candle(config, connector=self._get_shared_connector(config.connector))
+        try:
+            if hasattr(feed, 'start'):
+                feed.start()
+        except Exception:
+            self._discard_failed_candle_feed(feed)
+            raise
+        return feed
+
+    def _discard_failed_candle_feed(self, feed):
+        try:
+            if hasattr(feed, 'stop'):
+                feed.stop()
+        except Exception as error:
+            self.logger().warning("Could not stop a failed candle feed replacement (%s).", type(error).__name__)
 
     def _get_shared_connector(self, connector_name: str) -> Optional[ConnectorBase]:
         """

@@ -21,7 +21,9 @@ from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
 from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
+from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
+from hummingbot.strategy_v2.utils.mm_spread import VolatilitySpreadConfig
 from hummingbot.strategy_v2.utils.quote_guard import QuoteGuard
 
 
@@ -40,6 +42,7 @@ async def setup_host():
     host.owner.observe_halt = AsyncMock(return_value=False)
     host.store = MagicMock()
     provider = MagicMock()
+    provider._generate_candle_feed_key.side_effect = MarketDataProvider._generate_candle_feed_key
     provider.time.return_value = 1000
     provider.ready = True
     provider.get_order_book.side_effect = lambda name, pair: SimpleNamespace(
@@ -425,6 +428,65 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('promote', [False, True])
+async def test_profile_candle_upgrade_waits_for_cutover_and_reuses_the_prepared_feed(monkeypatch, promote):
+    host, _, _ = await setup_host()
+    provider = MarketDataProvider({})
+    config = CandlesConfig(connector='okx', trading_pair='LIFE-USDT', interval='1m', max_records=116)
+    larger = config.model_copy(update={'max_records': 132})
+    current = MagicMock(max_records=116, ready=True)
+    started = asyncio.Event()
+    candidate = MagicMock(max_records=132, ready=False)
+    candidate.start.side_effect = started.set
+    monkeypatch.setattr('hummingbot.data_feed.market_data_provider.CandlesFactory.get_candle',
+                        MagicMock(side_effect=[current, candidate]))
+    monkeypatch.setattr(profile_switch, 'prepare_natr', AsyncMock(return_value=True))
+    previous, replacement = object(), object()
+    assert provider.acquire_candle_feed(config, previous) is current
+
+    session = host.mm_session
+    preparation = profile_switch.ProfileSwitchPreparation.__new__(profile_switch.ProfileSwitchPreparation)
+    preparation.identity, preparation.promoted = (session.id, session.generation), False
+    preparation.provider, preparation.candles, preparation.references = provider, [], {}
+    preparation.candles_activated = False
+    preparation.guard_task, preparation.history, preparation.history_scope = None, None, ()
+    policy = SimpleNamespace(volatility=VolatilitySpreadConfig(enabled=True, length=30))
+    preparation.controllers = [SimpleNamespace(config=SimpleNamespace(spread_policy=policy),
+                                               _spread_candle_config=lambda: larger)]
+    preparation.task = asyncio.create_task(preparation._prepare_candles())
+    host.profile_switch = preparation
+    key = provider._generate_candle_feed_key(config)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not preparation.task.done() and provider.candles_feeds[key] is current
+        current.stop.assert_not_called()
+        if promote:
+            candidate.ready = True
+            await asyncio.wait_for(preparation.task, 2)
+            assert provider.candles_feeds[key] is current
+            provider.release_candle_feed(config, previous)
+            core = host.hb.trading_core
+            core.retained_market_data_provider = provider
+            preparation.promoted = True
+
+            async def start_strategy(*args, **kwargs):
+                assert provider.acquire_candle_feed(larger, replacement) is candidate
+                return True
+
+            core.start_strategy = start_strategy
+            row = dict(config_type='mm-session', config_file_path='life_mm_profiles.yaml', mm_session=session.model_dump())
+            assert await host.start_strategy(row)
+    finally:
+        await preparation.close()
+
+    assert provider.candles_feeds[key] is (candidate if promote else current)
+    assert candidate.stop.call_count == int(not promote)
+    assert current.stop.call_count == int(promote)
+    provider.release_candle_feed(larger if promote else config, replacement if promote else previous)
+    assert key not in provider.candles_feeds
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('stop_while_preparing', [False, True])
 async def test_profile_preparation_overlaps_reference_books_volatility_and_guard_sampling(monkeypatch, stop_while_preparing):
     host, _, provider = await setup_host()
@@ -485,7 +547,8 @@ async def test_profile_preparation_overlaps_reference_books_volatility_and_guard
     assert preparation.task.cancelled() is stop_while_preparing
     assert not stop_while_preparing or not wakeup.is_set()
     provider.release_order_books.assert_awaited_once()
-    assert provider.release_candle_feed.call_args_list == provider.acquire_candle_feed.call_args_list
+    assert [call.args for call in provider.release_candle_feed.call_args_list] == [
+        call.args for call in provider.acquire_candle_feed.call_args_list]
 
 
 @pytest.mark.asyncio
@@ -1393,7 +1456,7 @@ async def test_perpetual_send_credits_only_confirmed_native_order_margin(monkeyp
                 fields['uTime'] = '1001500'
                 venue._update_balance_from_details({**fields, 'ordFrozen': '59.4'})
             await venue._process_order_event_message(dict(state='live', clOrdId='buy_0', ordId='venue-1', side='buy',
-                                                          posSide='long', uTime='1000300'))
+                                                          instId='BTC-USDT-SWAP', posSide='long', uTime='1000300'))
             await asyncio.gather(*tasks)
             assert host.mm_runtime_order_ready(connector, orders[1])
             venue._update_balance_from_details(fields)
