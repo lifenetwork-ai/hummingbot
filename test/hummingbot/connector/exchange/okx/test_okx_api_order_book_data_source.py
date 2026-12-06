@@ -660,11 +660,12 @@ class OkxAPIOrderBookDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
             payload = request.payload
             if payload['op'] == 'unsubscribe':
                 raise OSError('unsubscribe failed')
-            channel = payload['args'][0]['channel']
-            if channel == 'books':
-                books_send.set()
-                await asyncio.Event().wait()
-            subscribed.add(channel)
+            for arg in payload['args']:
+                channel = arg['channel']
+                if channel == 'books':
+                    books_send.set()
+                    await asyncio.Event().wait()
+                subscribed.add(channel)
 
         async def disconnect():
             if first.disconnect.await_count == 1:
@@ -743,8 +744,8 @@ class OkxAPIOrderBookDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
                 ws.send.assert_not_awaited()
                 initial_done.set()
                 self.assertTrue(await asyncio.wait_for(dynamic, 2))
-                self.assertEqual([request.args[0].payload['args'][0]['channel'] for request in ws.send.await_args_list],
-                                 ['trades', 'books'])
+                ws.send.assert_awaited_once()
+                self.assertEqual([arg['channel'] for arg in ws.send.await_args.args[0].payload['args']], ['trades', 'books'])
                 self.assertIn(new_pair, self.data_source._trading_pairs)
             finally:
                 dynamic.cancel()
@@ -796,8 +797,8 @@ class OkxAPIOrderBookDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
         result = await self.data_source.subscribe_to_trading_pair(new_pair)
 
         self.assertTrue(result)
-        # OKX sends 2 messages: trades and books
-        self.assertEqual(2, mock_ws.send.call_count)
+        mock_ws.send.assert_awaited_once()
+        self.assertEqual(["trades", "books"], [arg["channel"] for arg in mock_ws.send.await_args.args[0].payload["args"]])
 
         # Verify pair was added to trading pairs
         self.assertIn(new_pair, self.data_source._trading_pairs)

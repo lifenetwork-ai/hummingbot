@@ -47,7 +47,8 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
         self._nonce_provider = NonceCreator.for_microseconds()
         self._mark_price_observations = {}
         self._funding_rates = {}
-        self._pending_funding_messages = {}
+        self._funding_message_timestamps = {}
+        self._pending_funding_updates = {}
         self._funding_messages_ready = asyncio.Event()
         self._trading_rules = {}
 
@@ -261,24 +262,24 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             except (KeyError, IndexError, ValueError, TypeError, ArithmeticError):
                 pass
             return
-        # Index prices and rates are replaceable state. Bound pending frames to
-        # one update per channel per pair, including while the REST seed is slow.
-        self._pending_funding_messages.setdefault(trading_pair, {})[channel] = event_message
-        self._funding_messages_ready.set()
+        try:
+            await self._parse_funding_info_message(event_message, None)
+        except (KeyError, IndexError, ValueError, TypeError, ArithmeticError):
+            self.logger().warning("Invalid public OKX funding update for %s", trading_pair)
 
     async def listen_for_funding_info(self, output: asyncio.Queue):
         while True:
             await self._funding_messages_ready.wait()
             self._funding_messages_ready.clear()
-            pending, self._pending_funding_messages = self._pending_funding_messages, {}
-            for trading_pair, messages in pending.items():
+            pending, self._pending_funding_updates = self._pending_funding_updates, {}
+            for trading_pair, updates in pending.items():
                 if trading_pair not in self._trading_pairs:
                     continue
-                for message in messages.values():
-                    try:
-                        await self._parse_funding_info_message(message, output)
-                    except (KeyError, IndexError, ValueError, TypeError, ArithmeticError):
-                        self.logger().warning("Invalid public OKX funding update for %s", trading_pair)
+                mark = self.mark_price_observation(trading_pair)
+                for update in updates.values():
+                    if mark is not None:
+                        update.mark_price = mark[0]
+                    output.put_nowait(update)
 
     # 6 - Parsers
     async def _parse_order_book_diff_message(self, raw_message: Dict[str, Any], message_queue: asyncio.Queue):
@@ -347,12 +348,22 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
 
             message_queue.put_nowait(trade_message)
 
-    async def _parse_funding_info_message(self, raw_message: Dict[str, Any], message_queue: asyncio.Queue):
+    async def _parse_funding_info_message(self, raw_message: Dict[str, Any], message_queue: Optional[asyncio.Queue]):
         arg = raw_message["arg"]
         trading_pair = arg["instId"].removesuffix("-SWAP")
+        channel = arg["channel"]
         data = raw_message["data"][0]
+        stamp = data["ts"]
+        if not isinstance(stamp, str) or not stamp.isascii() or not stamp.isdecimal() or len(stamp) > 16:
+            raise ValueError("Invalid funding update timestamp")
+        timestamp_ms = int(stamp)
+        if not 0 < timestamp_ms <= time.time_ns() // 1_000_000 + 1_000 or data.get("instId", arg["instId"]) != arg["instId"]:
+            raise ValueError("Invalid funding update timestamp or instrument")
+        if timestamp_ms < self._funding_message_timestamps.get(trading_pair, {}).get(channel, 0):
+            return
+
         update = FundingInfoUpdate(trading_pair=trading_pair)
-        if arg["channel"] == CONSTANTS.WS_INDEX_TICKERS_CHANNEL:
+        if channel == CONSTANTS.WS_INDEX_TICKERS_CHANNEL:
             price = Decimal(str(data["idxPx"]))
             if not price.is_finite() or price <= 0:
                 raise ValueError("Invalid index price")
@@ -364,10 +375,16 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
                 raise ValueError("Invalid funding rate or timestamp")
             self._funding_rates[trading_pair] = rate
             update.next_funding_utc_timestamp, update.rate = next_funding_ms // 1_000, rate
-        mark = self.mark_price_observation(trading_pair)
-        if mark is not None:
-            update.mark_price = mark[0]
-        message_queue.put_nowait(update)
+        self._funding_message_timestamps.setdefault(trading_pair, {})[channel] = timestamp_ms
+        if message_queue is not None:
+            mark = self.mark_price_observation(trading_pair)
+            if mark is not None:
+                update.mark_price = mark[0]
+            message_queue.put_nowait(update)
+        else:
+            # Keep one validated update per channel and pair until the consumer is ready.
+            self._pending_funding_updates.setdefault(trading_pair, {})[channel] = update
+            self._funding_messages_ready.set()
 
     def _record_mark_price(self, trading_pair, symbol, mark_price_data):
         price = Decimal(str(mark_price_data["markPx"]))
@@ -388,7 +405,8 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
 
     def remove_trading_pair(self, trading_pair):
         super().remove_trading_pair(trading_pair)
-        self._pending_funding_messages.pop(trading_pair, None)
+        self._pending_funding_updates.pop(trading_pair, None)
+        self._funding_message_timestamps.pop(trading_pair, None)
         self._funding_rates.pop(trading_pair, None)
         self._mark_price_observations.pop(trading_pair, None)
 

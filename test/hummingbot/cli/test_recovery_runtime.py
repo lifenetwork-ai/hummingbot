@@ -614,6 +614,25 @@ async def test_reset_retries_pool_timeout_for_snapshot_and_confirmation(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_snapshot_and_confirmation_each_get_an_independent_retry(monkeypatch):
+    instance, store = coordinator(monkeypatch, action='recovery_reset')
+    timeout = PoolTimeout('temporary reader pool exhaustion')
+    snapshot = store.snapshot.return_value
+    store.operation_snapshot.side_effect = [timeout, snapshot]
+    store.validate_reset_snapshot.side_effect = [timeout, None]
+    try:
+        await instance.run('op')
+        assert store.operation_snapshot.call_count == 2
+        assert store.validate_reset_snapshot.call_count == 2
+        assert instance.host.owner._read_owner_async.await_count == 3
+        module.verify_exchange.assert_awaited_once()
+        store.finish_reset.assert_called_once()
+        store.fail.assert_not_called()
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('durable_status', ['applying', 'succeeded', 'read_timeout'])
 async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkeypatch, durable_status):
     from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout

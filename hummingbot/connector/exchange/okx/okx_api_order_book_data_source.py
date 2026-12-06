@@ -239,7 +239,8 @@ class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSour
         try:
             symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
             args = self._pair_subscription_args(symbol)
-            await self._change_public_subscriptions(ws, "subscribe", [[arg] for arg in args], mark_attempted=attempted.set)
+            # Keep the two channels under one quota entry and confirmation group.
+            await self._change_public_subscriptions(ws, "subscribe", [args], mark_attempted=attempted.set)
             if ws is not self._ws_assistant or not self._subscriptions_ready.is_set():
                 return False
 

@@ -341,7 +341,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                         if not cancel_first:
                             self.assertTrue(await asyncio.wait_for(first, 2))
                         read_snapshot.assert_awaited_once_with(pair)
-                        self.assertEqual(socket.send.await_count, 2)
+                        socket.send.assert_awaited_once()
                         self.assertEqual(consumers, [tracker._tracking_tasks[pair]])
                         provider.stop()
                         await asyncio.wait_for(provider.wait_closed(), 2)
@@ -452,7 +452,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 release.set()
                 self.assertTrue(await asyncio.wait_for(pending, 2))
                 self.assertIn(pair, tracker.order_books)
-                self.assertEqual(socket.send.await_count, 2)
+                socket.send.assert_awaited_once()
             finally:
                 release.set()
                 pending.cancel()
@@ -640,7 +640,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 snapshot.assert_awaited_once_with(pair)
                 self.assertIsNot(tracker.order_books[pair], old_book)
                 self.assertEqual([call.args[0].payload['op'] for call in socket.send.await_args_list],
-                                 ['unsubscribe', 'subscribe', 'subscribe'])
+                                 ['unsubscribe', 'subscribe'])
             finally:
                 release.set()
                 for task in tasks:
@@ -959,7 +959,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 adding.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await asyncio.wait_for(adding, 2)
-                self.assertEqual(['subscribe', 'subscribe', 'unsubscribe'],
+                self.assertEqual(['subscribe', 'unsubscribe'],
                                  [call.args[0].payload['op'] for call in socket.send.await_args_list])
                 self.assertNotIn(pair, connector.trading_pairs)
             finally:

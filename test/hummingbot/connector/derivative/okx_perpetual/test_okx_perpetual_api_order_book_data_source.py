@@ -908,7 +908,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             for price in range(1, 2_001):
                 yield SimpleNamespace(data={
                     "arg": {"instId": self.trading_pair, "channel": "index-tickers"},
-                    "data": [{"idxPx": str(price)}],
+                    "data": [{"idxPx": str(price), "ts": str(1_700_000_000_000 + price)}],
                 })
 
         await self.data_source._process_websocket_messages(MagicMock(iter_messages=messages))
@@ -931,6 +931,49 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(other_rate.rate, self.data_source.last_funding_rate(other_pair))
         self.data_source.remove_trading_pair(other_pair)
         self.assertEqual(Decimal("-1"), self.data_source.last_funding_rate(other_pair))
+
+    async def test_funding_and_index_preserve_freshest_valid_frame(self):
+        for channel, field, valid, older in (
+            ("funding-rate", "rate", "0.002", "0.001"),
+            ("index-tickers", "index_price", "200", "100"),
+        ):
+            with self.subTest(channel=channel):
+                await self._assert_freshest_funding_frame(channel, field, valid, older)
+
+    async def _assert_freshest_funding_frame(self, channel, field, valid, older):
+        is_funding = channel == "funding-rate"
+        symbol = self.ex_trading_pair if is_funding else self.trading_pair
+        venue_field = "fundingRate" if is_funding else "idxPx"
+        timestamp = 1_700_000_000_000
+
+        def frame(value, stamp):
+            return {"arg": {"instId": symbol, "channel": channel},
+                    "data": [{"instId": symbol, venue_field: value, "ts": str(stamp),
+                              "nextFundingTime": str(timestamp + 3_600_000)}]}
+
+        socket = MagicMock()
+        source = self.data_source
+        for event in (
+            frame(valid, timestamp), frame(older, timestamp - 1), frame("NaN", timestamp + 2),
+            frame(older, time.time_ns() // 1_000_000 + 60_000),
+        ):
+            await source._process_message_for_unknown_channel(event, socket)
+
+        output = asyncio.Queue()
+        listener = asyncio.create_task(source.listen_for_funding_info(output))
+        try:
+            update = await asyncio.wait_for(output.get(), 1)
+            self.assertEqual(Decimal(valid), getattr(update, field))
+
+            await source._process_message_for_unknown_channel(frame(older, timestamp - 1), socket)
+            await asyncio.sleep(0)
+            self.assertTrue(output.empty())
+            await source._process_message_for_unknown_channel(frame(older, timestamp + 1), socket)
+            update = await asyncio.wait_for(output.get(), 1)
+            self.assertEqual(Decimal(older), getattr(update, field))
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
 
     async def test_channel_originating_message_snapshot_queue(self):
         event_message = self.get_ws_order_book_snapshot_msg()

@@ -185,37 +185,37 @@ class RecoveryCoordinator:
         else:
             self.pending_failure = None
 
+    async def _read_recovery_stage(self, operation_id, deadline, read_limit, function, *args):
+        try:
+            return await self.call(function, *args)
+        except (SQLAlchemyError, DatabaseBusy) as error:
+            if not _retryable_storage_error(error):
+                raise
+            await self.host.owner._read_owner_async(identity_only=True)
+            if _io_timeout(error):
+                # Share one extension across both reads, even if both lose a connection.
+                deadline.reschedule(min(read_limit, asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS))
+                reason_code = 'postgres_io_timeout'
+            elif isinstance(error, PoolTimeout):
+                reason_code = 'postgres_pool_timeout'
+            elif isinstance(error, DatabaseBusy):
+                reason_code = 'postgres_worker_busy'
+            elif retryable_statement_timeout(error):
+                reason_code = 'statement_timeout'
+            else:
+                reason_code = 'lock_timeout'
+            self.host.log.warning('Transient PostgreSQL read failure during recovery at stage=%s; retrying once', self.stage,
+                                  extra={'event': 'recovery_snapshot_retry', 'operation_id': operation_id,
+                                         'recovery_stage': self.stage, 'reason_code': reason_code})
+        return await self.call(function, *args)
+
     async def _read_snapshot_with_retry(self, row, deadline):
-        operation_id = row['id']
-        snapshot = None
-        for attempt in range(2):
-            try:
-                if snapshot is None:
-                    snapshot = await self.call(self.store.operation_snapshot, row['payload'])
-                if row['action'] == 'recovery_reset':
-                    self.stage = 'confirm_snapshot'
-                    await self.call(self.store.validate_reset_snapshot, row, snapshot)
-                return snapshot
-            except (SQLAlchemyError, DatabaseBusy) as error:
-                if attempt or not _retryable_storage_error(error):
-                    raise
-                await self.host.owner._read_owner_async(identity_only=True)
-                if _io_timeout(error):
-                    # The discarded connection must not consume the remaining proof budget.
-                    deadline.reschedule(asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS)
-                    reason_code = 'postgres_io_timeout'
-                elif isinstance(error, PoolTimeout):
-                    reason_code = 'postgres_pool_timeout'
-                elif isinstance(error, DatabaseBusy):
-                    reason_code = 'postgres_worker_busy'
-                elif retryable_statement_timeout(error):
-                    reason_code = 'statement_timeout'
-                else:
-                    reason_code = 'lock_timeout'
-                self.host.log.warning('Transient PostgreSQL read failure during recovery at stage=%s; retrying once', self.stage,
-                                      extra={'event': 'recovery_snapshot_retry', 'operation_id': operation_id,
-                                             'recovery_stage': self.stage,
-                                             'reason_code': reason_code})
+        read_limit = deadline.when() + RECOVERY_TIMEOUT_SECONDS
+        snapshot = await self._read_recovery_stage(row['id'], deadline, read_limit, self.store.operation_snapshot, row['payload'])
+        if row['action'] == 'recovery_reset':
+            self.stage = 'confirm_snapshot'
+            await self._read_recovery_stage(row['id'], deadline, read_limit, self.store.validate_reset_snapshot, row, snapshot)
+        return snapshot
 
     async def _run(self, operation_id, deadline):
         host, owner = self.host, self.host.owner
