@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Deque, Dict, List, Optional, Tuple
@@ -228,6 +229,12 @@ class OrderBookTrackerMetrics:
         }
 
 
+@dataclass
+class _PairAddition:
+    task: asyncio.Task[bool]
+    waiters: int = 0
+
+
 class OrderBookTracker:
     PAST_DIFF_WINDOW_SIZE: int = 32
     _obt_logger: Optional[HummingbotLogger] = None
@@ -243,6 +250,10 @@ class OrderBookTracker:
         self._data_source: OrderBookTrackerDataSource = data_source
         self._trading_pairs: List[str] = trading_pairs
         self._order_books_initialized: asyncio.Event = asyncio.Event()
+        self._book_stopped = asyncio.Event()
+        self._pair_additions: dict[str, _PairAddition] = {}
+        self._has_started = False
+        self._network_start_tasks: set[asyncio.Task] = set()
         self._tracking_tasks: Dict[str, asyncio.Task] = {}
         self._order_books: Dict[str, OrderBook] = {}
         self._tracking_message_queues: Dict[str, asyncio.Queue] = {}
@@ -262,7 +273,7 @@ class OrderBookTracker:
         self._order_book_snapshot_router_task: Optional[asyncio.Task] = None
         self._update_last_trade_prices_task: Optional[asyncio.Task] = None
         self._order_book_stream_listener_task: Optional[asyncio.Task] = None
-        self._stopping_subscriptions: set[asyncio.Task] = set()
+        self._stopping_book_tasks: set[asyncio.Task] = set()
 
         # Metrics tracking
         self._metrics: OrderBookTrackerMetrics = OrderBookTrackerMetrics()
@@ -291,8 +302,21 @@ class OrderBookTracker:
             for trading_pair, order_book in self._order_books.items()
         }
 
+    @contextmanager
+    def starting_network(self):
+        # Connectors run their normal stop hooks before starting the network.
+        task = asyncio.current_task()
+        self._network_start_tasks.add(task)
+        try:
+            yield
+        finally:
+            self._network_start_tasks.discard(task)
+
     def start(self):
-        self.stop()
+        self.stop(for_start=True)
+        if self._book_stopped.is_set():
+            self._book_stopped = asyncio.Event()
+        self._has_started = True
         self._metrics.tracker_start_time = time.perf_counter()
         self._init_order_books_task = safe_ensure_future(
             self._init_order_books()
@@ -322,9 +346,16 @@ class OrderBookTracker:
             self._update_last_trade_prices_loop()
         )
 
-    def stop(self):
+    def stop(self, *, for_start: bool = False):
+        initial_start = not self._has_started and not self.ready and (
+            for_start or (self._network_start_tasks and asyncio.current_task() in self._network_start_tasks))
+        if not initial_start:
+            self._book_stopped.set()
+            for addition in self._pair_additions.values():
+                self._cancel_book_task(addition.task)
+            self._pair_additions.clear()
         if self._init_order_books_task is not None:
-            self._init_order_books_task.cancel()
+            self._cancel_book_task(self._init_order_books_task)
             self._init_order_books_task = None
         if self._emit_trade_event_task is not None:
             self._emit_trade_event_task.cancel()
@@ -351,19 +382,24 @@ class OrderBookTracker:
         listener = self._order_book_stream_listener_task
         if listener is not None:
             self._order_book_stream_listener_task = None
-            self._stopping_subscriptions.add(listener)
-            listener.add_done_callback(self._stopping_subscriptions.discard)
-            listener.cancel()
+            self._cancel_book_task(listener)
         if len(self._tracking_tasks) > 0:
             for _, task in self._tracking_tasks.items():
                 task.cancel()
             self._tracking_tasks.clear()
         self._order_books_initialized.clear()
 
+    def _cancel_book_task(self, task: asyncio.Task):
+        if not task.done():
+            self._stopping_book_tasks.add(task)
+            task.add_done_callback(self._stopping_book_tasks.discard)
+            if not task.cancelling():
+                task.cancel()
+
     async def wait_for_subscription_close(self):
-        if self._stopping_subscriptions:
-            # A cancelled shutdown waiter must leave the WebSocket close running.
-            await asyncio.wait(tuple(self._stopping_subscriptions))
+        if self._stopping_book_tasks:
+            # A cancelled shutdown waiter must leave the book and socket cleanup running.
+            await asyncio.wait(tuple(self._stopping_book_tasks))
         await self._data_source.wait_for_subscription_close()
 
     async def wait_ready(self):
@@ -407,15 +443,20 @@ class OrderBookTracker:
         """
         Initialize order books
         """
+        stopped = self._book_stopped
         for index, trading_pair in enumerate(self._trading_pairs):
-            self._order_books[trading_pair] = await self._initial_order_book_for_trading_pair(trading_pair)
+            book = await self._initial_order_book_for_trading_pair(trading_pair)
+            if stopped.is_set():
+                return
+            self._order_books[trading_pair] = book
             self._tracking_message_queues[trading_pair] = asyncio.Queue()
             self._tracking_tasks[trading_pair] = safe_ensure_future(self._track_single_book(trading_pair))
             self.logger().info(f"Initialized order book for {trading_pair}. "
                                f"{index + 1}/{len(self._trading_pairs)} completed.")
             if index + 1 < len(self._trading_pairs):
                 await self._sleep(delay=1)
-        self._order_books_initialized.set()
+        if not stopped.is_set():
+            self._order_books_initialized.set()
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -431,14 +472,45 @@ class OrderBookTracker:
         :param trading_pair: the trading pair to add (e.g., "BTC-USDT")
         :return: True if successfully added, False otherwise
         """
-        # Check if already tracking this pair
-        if trading_pair in self._order_books:
-            self.logger().warning(f"Trading pair {trading_pair} is already being tracked")
-            return False
+        stopped = self._book_stopped
+        while not stopped.is_set():
+            if trading_pair in self._order_books:
+                self.logger().warning(f"Trading pair {trading_pair} is already being tracked")
+                return False
 
+            addition = self._pair_additions.get(trading_pair)
+            if addition is None:
+                task = asyncio.create_task(self._add_trading_pair(trading_pair, stopped))
+                addition = self._pair_additions[trading_pair] = _PairAddition(task)
+
+                def forget(_):
+                    if self._pair_additions.get(trading_pair) is addition:
+                        del self._pair_additions[trading_pair]
+
+                task.add_done_callback(forget)
+            elif addition.task.cancelling():
+                # A new request can retry after the previous request has unwound.
+                await asyncio.wait((addition.task,))
+                continue
+
+            addition.waiters += 1
+            try:
+                return await asyncio.shield(addition.task) and not stopped.is_set()
+            finally:
+                addition.waiters -= 1
+                if addition.waiters == 0 and not addition.task.done():
+                    if not addition.task.cancelling():
+                        addition.task.cancel()
+                    await asyncio.wait((addition.task,))
+        return False
+
+    async def _add_trading_pair(self, trading_pair: str, stopped: asyncio.Event) -> bool:
         # Wait for initial order books to be ready before adding new ones
         await self._order_books_initialized.wait()
+        if stopped.is_set() or trading_pair in self._order_books:
+            return False
 
+        was_configured = trading_pair in self._trading_pairs
         try:
             self.logger().info(f"Adding trading pair {trading_pair} to order book tracker...")
 
@@ -452,10 +524,15 @@ class OrderBookTracker:
             # Step 2: Add to internal trading pairs list
             if trading_pair not in self._trading_pairs:
                 self._trading_pairs.append(trading_pair)
+            if stopped.is_set() or asyncio.current_task().cancelling():
+                return False
 
             # Step 3: Fetch initial snapshot and create order book
             # Note: Diffs received during this time are saved in _saved_message_queues
-            self._order_books[trading_pair] = await self._initial_order_book_for_trading_pair(trading_pair)
+            book = await self._initial_order_book_for_trading_pair(trading_pair)
+            if stopped.is_set() or asyncio.current_task().cancelling():
+                return False
+            self._order_books[trading_pair] = book
 
             # Step 4: Create message queue and start tracking task
             self._tracking_message_queues[trading_pair] = asyncio.Queue()
@@ -470,6 +547,8 @@ class OrderBookTracker:
             raise
         except Exception:
             self.logger().exception(f"Error adding trading pair {trading_pair}")
+            if stopped.is_set():
+                return False
             # Clean up partial state
             self._order_books.pop(trading_pair, None)
             self._tracking_message_queues.pop(trading_pair, None)
@@ -477,6 +556,12 @@ class OrderBookTracker:
                 self._tracking_tasks[trading_pair].cancel()
                 self._tracking_tasks.pop(trading_pair, None)
             return False
+        finally:
+            if stopped.is_set() and stopped is self._book_stopped and not was_configured:
+                # A stopped socket cannot retain a partially added pair for the next startup.
+                self._data_source.remove_trading_pair(trading_pair)
+                if trading_pair in self._trading_pairs:
+                    self._trading_pairs.remove(trading_pair)
 
     async def _unsubscribe_pair(self, trading_pair: str) -> bool:
         success = await self._data_source.unsubscribe_from_trading_pair(trading_pair)

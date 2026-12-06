@@ -797,7 +797,8 @@ class ExchangePyBase(ExchangeBase, ABC):
         - The polling loop to update order status and balance status using REST API (backup for main update process)
         - The background task to process the events received through the user stream tracker (websocket connection)
         """
-        await self.stop_network()
+        with self.order_book_tracker.starting_network():
+            await self.stop_network()
         self.order_book_tracker.start()
         if self.is_trading_required:
             from hummingbot.core.order_submission_guard import SUPPORTED_CONNECTORS, postgres_requested
