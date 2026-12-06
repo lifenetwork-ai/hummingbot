@@ -468,6 +468,177 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
 
+    async def test_remove_drains_pending_add_before_discarding_subscription(self):
+        connector = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+        provider = MarketDataProvider({'okx': connector})
+        tracker = connector.order_book_tracker
+        tracker._order_books_initialized.set()
+        source = tracker.data_source
+        pair = 'ETH-USDT'
+        snapshot_started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        channels = set()
+
+        async def snapshot(_):
+            snapshot_started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+            return OrderBook()
+
+        async def send(request):
+            payload = request.payload
+            for item in payload['args']:
+                if payload['op'] == 'subscribe':
+                    channels.add(item['channel'])
+                else:
+                    channels.discard(item['channel'])
+
+        source._ws_assistant = MagicMock(send=AsyncMock(side_effect=send))
+        source._subscriptions_ready.set()
+        tasks = []
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', return_value=pair),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', side_effect=snapshot),
+        ):
+            try:
+                adding = asyncio.create_task(provider.initialize_order_book('okx', pair))
+                tasks.append(adding)
+                await asyncio.wait_for(snapshot_started.wait(), 2)
+                self.assertEqual(channels, {'trades', 'books'})
+                removing = asyncio.create_task(provider.remove_order_book('okx', pair, require_unsubscribe=True))
+                snapshot_cancelled = asyncio.create_task(cancelling.wait())
+                tasks.extend([removing, snapshot_cancelled])
+                await asyncio.wait((removing, snapshot_cancelled), timeout=2, return_when=asyncio.FIRST_COMPLETED)
+                self.assertTrue(cancelling.is_set())
+                self.assertFalse(removing.done())
+                release.set()
+                self.assertFalse(await asyncio.wait_for(adding, 2))
+                self.assertTrue(await asyncio.wait_for(removing, 2))
+                self.assertFalse(channels)
+                self.assertNotIn(pair, tracker.order_books)
+                self.assertNotIn(pair, tracker._tracking_tasks)
+                self.assertNotIn(pair, connector.trading_pairs)
+            finally:
+                release.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await connector.stop_network()
+
+    async def test_stop_drains_pending_remove_before_next_network_start(self):
+        pair = 'ETH-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=[pair], trading_required=False)
+        provider = MarketDataProvider({'okx': connector})
+        tracker = connector.order_book_tracker
+        source = tracker.data_source
+        unsubscribe_started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def send(request):
+            if request.payload['op'] == 'unsubscribe':
+                unsubscribe_started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelling.set()
+                    await release.wait()
+
+        old = MagicMock(send=AsyncMock(side_effect=send), disconnect=AsyncMock())
+        new = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+
+        async def read(**_):
+            await asyncio.Event().wait()
+
+        tasks = []
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', return_value=pair),
+            patch.object(source, '_connected_websocket_assistant', side_effect=[old, new]),
+            patch.object(source, '_process_websocket_messages', side_effect=read),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', side_effect=lambda _: OrderBook()),
+        ):
+            try:
+                await connector.start_network()
+                await asyncio.wait_for(tracker.wait_ready(), 2)
+                await asyncio.wait_for(source.wait_for_subscriptions(), 2)
+                old_book = tracker.order_books[pair]
+                removing = asyncio.create_task(provider.remove_order_book('okx', pair))
+                tasks.append(removing)
+                await asyncio.wait_for(unsubscribe_started.wait(), 2)
+                # start_network calls stop_network before opening the next socket.
+                restarting = asyncio.create_task(connector.start_network())
+                send_cancelled = asyncio.create_task(cancelling.wait())
+                tasks.extend([restarting, send_cancelled])
+                await asyncio.wait((restarting, send_cancelled), timeout=2, return_when=asyncio.FIRST_COMPLETED)
+                self.assertTrue(cancelling.is_set())
+                self.assertFalse(restarting.done())
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(removing, 2)
+                await asyncio.wait_for(restarting, 2)
+                await asyncio.wait_for(tracker.wait_ready(), 2)
+                await asyncio.wait_for(source.wait_for_subscriptions(), 2)
+                old.disconnect.assert_awaited_once()
+                self.assertIs(source._ws_assistant, new)
+                self.assertIsNot(old_book, tracker.order_books[pair])
+                self.assertIn(pair, tracker._tracking_message_queues)
+                self.assertFalse(tracker._tracking_tasks[pair].done())
+                self.assertIn(pair, connector.trading_pairs)
+            finally:
+                release.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await connector.stop_network()
+
+    async def test_initialize_waits_for_removal_before_reusing_an_existing_book(self):
+        pair = 'ETH-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=['BTC-USDT', pair], trading_required=False)
+        provider = MarketDataProvider({'okx': connector})
+        tracker = connector.order_book_tracker
+        tracker._order_books_initialized.set()
+        old_book = tracker.order_books[pair] = OrderBook()
+        source = tracker.data_source
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(request):
+            if request.payload['op'] == 'unsubscribe':
+                entered.set()
+                await release.wait()
+
+        socket = MagicMock(send=AsyncMock(side_effect=send))
+        source._ws_assistant = socket
+        source._subscriptions_ready.set()
+        tasks = []
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', return_value=pair),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', return_value=OrderBook()) as snapshot,
+        ):
+            try:
+                removing = asyncio.create_task(provider.remove_order_book('okx', pair, require_unsubscribe=True))
+                tasks.append(removing)
+                await asyncio.wait_for(entered.wait(), 2)
+                adding = asyncio.create_task(provider.initialize_order_book('okx', pair))
+                tasks.append(adding)
+                await asyncio.sleep(0)
+                self.assertFalse(adding.done())
+                self.assertIs(tracker.order_books[pair], old_book)
+                release.set()
+                self.assertEqual(await asyncio.wait_for(asyncio.gather(removing, adding), 2), [True, True])
+                snapshot.assert_awaited_once_with(pair)
+                self.assertIsNot(tracker.order_books[pair], old_book)
+                self.assertEqual([call.args[0].payload['op'] for call in socket.send.await_args_list],
+                                 ['unsubscribe', 'subscribe', 'subscribe'])
+            finally:
+                release.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await connector.stop_network()
+
     async def test_public_shutdown_drains_cold_start_even_if_one_request_and_waiter_are_cancelled(self):
         provider = MarketDataProvider({})
         connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)

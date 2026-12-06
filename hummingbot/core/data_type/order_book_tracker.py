@@ -252,6 +252,7 @@ class OrderBookTracker:
         self._order_books_initialized: asyncio.Event = asyncio.Event()
         self._book_stopped = asyncio.Event()
         self._pair_additions: dict[str, _PairAddition] = {}
+        self._pair_removals: dict[str, asyncio.Task[bool]] = {}
         self._has_started = False
         self._network_start_tasks: set[asyncio.Task] = set()
         self._tracking_tasks: Dict[str, asyncio.Task] = {}
@@ -354,6 +355,9 @@ class OrderBookTracker:
             for addition in self._pair_additions.values():
                 self._cancel_book_task(addition.task)
             self._pair_additions.clear()
+            for removal in self._pair_removals.values():
+                self._cancel_book_task(removal)
+            self._pair_removals.clear()
         if self._init_order_books_task is not None:
             self._cancel_book_task(self._init_order_books_task)
             self._init_order_books_task = None
@@ -404,6 +408,16 @@ class OrderBookTracker:
 
     async def wait_ready(self):
         await self._order_books_initialized.wait()
+
+    async def wait_for_pair_removal(self, trading_pair: str) -> bool:
+        """Wait before reusing or subscribing to this pair in the current network session."""
+        stopped = self._book_stopped
+        while not stopped.is_set():
+            removal = self._pair_removals.get(trading_pair)
+            if removal is None or removal.done():
+                return True
+            await asyncio.wait((removal,))
+        return False
 
     async def _update_last_trade_prices_loop(self):
         '''
@@ -474,6 +488,8 @@ class OrderBookTracker:
         """
         stopped = self._book_stopped
         while not stopped.is_set():
+            if not await self.wait_for_pair_removal(trading_pair):
+                return False
             if trading_pair in self._order_books:
                 self.logger().warning(f"Trading pair {trading_pair} is already being tracked")
                 return False
@@ -574,51 +590,68 @@ class OrderBookTracker:
         Dynamically removes a trading pair from the order book tracker.
 
         This method:
-        1. Cancels the tracking task for the pair
+        1. Drains any in-progress addition for the pair
         2. Unsubscribes from WebSocket channels
-        3. Cleans up all data structures
+        3. Removes local tracking and cancels its task
 
         :param trading_pair: the trading pair to remove (e.g., "SOL-USDT")
         :param require_unsubscribe: keep tracking until the WebSocket unsubscribe succeeds
         :return: True if successfully removed, False otherwise
         """
-        # Check if we're tracking this pair
-        if trading_pair not in self._order_books and not (require_unsubscribe and trading_pair in self._trading_pairs):
+        stopped = self._book_stopped
+        if stopped.is_set():
+            return False
+        if not await self.wait_for_pair_removal(trading_pair):
+            raise asyncio.CancelledError
+
+        task = asyncio.create_task(self._remove_trading_pair(trading_pair, require_unsubscribe, stopped))
+        self._pair_removals[trading_pair] = task
+        try:
+            removed = await task
+            if stopped.is_set():
+                # Connector-specific cleanup must not resume after this network session stops.
+                raise asyncio.CancelledError
+            return removed
+        finally:
+            if self._pair_removals.get(trading_pair) is task:
+                del self._pair_removals[trading_pair]
+
+    async def _remove_trading_pair(self, trading_pair: str, require_unsubscribe: bool, stopped: asyncio.Event) -> bool:
+        if stopped.is_set():
+            return False
+        addition = self._pair_additions.get(trading_pair)
+        if addition is not None and not addition.task.done():
+            if not addition.task.cancelling():
+                addition.task.cancel()
+            await asyncio.wait((addition.task,))
+        initializing = self._init_order_books_task
+        if initializing is not None and not initializing.done() and trading_pair in self._trading_pairs:
+            await asyncio.wait((initializing,))
+        if stopped.is_set():
+            return False
+        may_be_subscribed = trading_pair in self._trading_pairs and (require_unsubscribe or addition is not None)
+        if trading_pair not in self._order_books and not may_be_subscribed:
             self.logger().warning(f"Trading pair {trading_pair} is not being tracked")
             return False
-
         try:
             self.logger().info(f"Removing trading pair {trading_pair} from order book tracker...")
 
-            # A new reference consumer can reuse this book after a failed release.
-            if require_unsubscribe and not await self._unsubscribe_pair(trading_pair):
+            unsubscribed = await self._unsubscribe_pair(trading_pair)
+            if stopped.is_set() or (require_unsubscribe and not unsubscribed):
                 return False
 
-            # Step 1: Cancel the tracking task
-            if trading_pair in self._tracking_tasks:
-                self._tracking_tasks[trading_pair].cancel()
-                try:
-                    await self._tracking_tasks[trading_pair]
-                except asyncio.CancelledError:
-                    pass
-                self._tracking_tasks.pop(trading_pair, None)
-
-            # Step 2: Unsubscribe from WebSocket channels
-            if not require_unsubscribe:
-                await self._unsubscribe_pair(trading_pair)
-
-            # Step 3: Clean up data structures
+            # Retire the tracking state together before yielding again.
+            tracking_task = self._tracking_tasks.pop(trading_pair, None)
             self._order_books.pop(trading_pair, None)
             self._tracking_message_queues.pop(trading_pair, None)
             self._past_diffs_windows.pop(trading_pair, None)
             self._saved_message_queues.pop(trading_pair, None)
-
-            # Step 4: Clean up metrics for this pair
             self._metrics.remove_pair_metrics(trading_pair)
-
-            # Step 5: Remove from trading pairs list
             if trading_pair in self._trading_pairs:
                 self._trading_pairs.remove(trading_pair)
+            if tracking_task is not None:
+                self._cancel_book_task(tracking_task)
+                await asyncio.wait((tracking_task,))
 
             self.logger().info(f"Successfully removed trading pair {trading_pair} from order book tracker")
             return True

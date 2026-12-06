@@ -16,6 +16,7 @@ from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.gateway.common_types import Chain
 from hummingbot.core.data_type.common import GroupedSetDict, LazyDict, PriceType, TradeType
 from hummingbot.core.data_type.order_book_query_result import OrderBookQueryResult
+from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.gateway.gateway_http_client import GatewayHttpClient
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.core.utils.async_utils import safe_ensure_future
@@ -595,7 +596,10 @@ class MarketDataProvider:
 
         # A benchmark can also be the connector's trading target. Borrow that
         # tracked book; the upstream add operation rejects duplicate pairs.
-        if trading_pair in connector.order_book_tracker.order_books:
+        tracker = connector.order_book_tracker
+        if isinstance(tracker, OrderBookTracker) and not await tracker.wait_for_pair_removal(trading_pair):
+            return False
+        if trading_pair in tracker.order_books:
             return True
 
         # Add trading pair dynamically via connector method

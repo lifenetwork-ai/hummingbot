@@ -306,7 +306,7 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
             symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
 
             await self._send_pair_unsubscribe(ws, symbol)
-            if ws is not self._ws_assistant:
+            if ws is not self._ws_assistant or asyncio.current_task().cancelling():
                 return False
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from {trading_pair} order book and trade channels")
