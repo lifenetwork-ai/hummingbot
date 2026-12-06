@@ -1046,6 +1046,118 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
 
     # Dynamic subscription tests for subscribe_to_trading_pair and unsubscribe_from_trading_pair
 
+    async def test_closed_public_iterator_returns_to_reconnect_loop(self):
+        async def closed_messages():
+            for message in ():
+                yield message
+
+        socket = MagicMock()
+        socket.iter_messages.side_effect = [closed_messages(), AssertionError("Retired socket read again")]
+        await self.data_source._process_websocket_messages(socket)
+        socket.iter_messages.assert_called_once()
+
+    async def test_remove_during_public_resubscribe_leaves_only_retained_channels(self):
+        removed, retained = self.trading_pair, "ETH-USDT"
+        self.data_source._trading_pairs[:] = [removed, retained]
+        entered, release = asyncio.Event(), asyncio.Event()
+        channels = set()
+
+        async def send(request):
+            payload = request.payload
+            args = {(arg["instId"], arg["channel"]) for arg in payload["args"]}
+            if payload["op"] == "subscribe":
+                channels.update(args)
+                if not entered.is_set():
+                    entered.set()
+                    await release.wait()
+            else:
+                channels.difference_update(args)
+
+        socket = AsyncMock()
+        socket.send.side_effect = send
+        self.data_source._ws_assistant = socket
+        subscribing = asyncio.create_task(self.data_source._subscribe_channels(socket))
+        removing = None
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            removing = asyncio.create_task(self.data_source.unsubscribe_from_trading_pair(removed))
+            await asyncio.sleep(0)
+            self.assertFalse(removing.done())
+            release.set()
+            await asyncio.wait_for(subscribing, 2)
+            self.assertTrue(await asyncio.wait_for(removing, 2))
+            self.assertEqual([retained], self.data_source._trading_pairs)
+            self.assertEqual(5, len(channels))
+            self.assertEqual({f"{retained}-SWAP"}, {symbol for symbol, _ in channels})
+        finally:
+            release.set()
+            if removing is not None:
+                removing.cancel()
+                await asyncio.gather(removing, return_exceptions=True)
+            await asyncio.gather(subscribing, return_exceptions=True)
+
+    async def test_cancelled_dynamic_subscription_unwinds_started_channels(self):
+        added = "ETH-USDT"
+        entered = asyncio.Event()
+        channels = set()
+
+        async def send(request):
+            payload = request.payload
+            args = {arg["channel"] for arg in payload["args"]}
+            if payload["op"] == "subscribe":
+                channels.update(args)
+                entered.set()
+                await asyncio.Event().wait()
+            else:
+                channels.difference_update(args)
+
+        socket = AsyncMock()
+        socket.send.side_effect = send
+        self.data_source._ws_assistant = socket
+        adding = asyncio.create_task(self.data_source.subscribe_to_trading_pair(added))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            adding.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(adding, 2)
+            self.assertFalse(channels)
+            self.assertNotIn(added, self.data_source._trading_pairs)
+        finally:
+            adding.cancel()
+            await asyncio.gather(adding, return_exceptions=True)
+
+    async def test_late_unsubscribe_on_retired_socket_preserves_configured_pair(self):
+        pair = self.trading_pair
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(_):
+            entered.set()
+            await release.wait()
+
+        old, current = AsyncMock(), AsyncMock()
+        old.send.side_effect = send
+        self.data_source._ws_assistant = old
+        removing = asyncio.create_task(self.data_source.unsubscribe_from_trading_pair(pair))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.data_source._ws_assistant = current
+            release.set()
+            self.assertFalse(await asyncio.wait_for(removing, 2))
+            self.assertIn(pair, self.data_source._trading_pairs)
+            current.send.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(removing, return_exceptions=True)
+
+    async def test_failed_partial_subscription_cleanup_closes_the_socket(self):
+        pair = "ETH-USDT"
+        socket = AsyncMock()
+        socket.send.side_effect = [None, OSError("subscribe interrupted"), OSError("unsubscribe failed")]
+        self.data_source._ws_assistant = socket
+        self.assertFalse(await self.data_source.subscribe_to_trading_pair(pair))
+        socket.disconnect.assert_awaited_once()
+        self.assertNotIn(pair, self.data_source._trading_pairs)
+
     async def test_subscribe_to_trading_pair_successful(self):
         """Test successful subscription to a new trading pair."""
         new_pair = "ETH-USDT"

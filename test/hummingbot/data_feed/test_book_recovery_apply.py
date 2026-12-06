@@ -12,6 +12,25 @@ from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 
 
 @pytest.mark.asyncio
+async def test_queued_recovery_snapshot_cannot_apply_to_replacement_book():
+    current = book(990)
+    queue = asyncio.Queue()
+    pair = 'BTC-USDT'
+    tracker = SimpleNamespace(_past_diffs_windows={pair: deque()}, _saved_message_queues={pair: deque()},
+                              _tracking_message_queues={pair: queue}, _order_books={pair: current})
+    message = snapshot(pair, 1000)
+    message.content.update(_mm_recovery=True, _mm_recovery_book=book(980))
+    queue.put_nowait(message)
+    task = asyncio.create_task(OrderBookTracker._track_single_book(tracker, pair))
+    try:
+        await until(queue.empty)
+        assert current.snapshot_uid == 990
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('uid', [1000, 1002, 1004])
 @pytest.mark.parametrize('recovery', [True, False])
 async def test_ws_wins_even_when_recovery_snapshot_already_queued(uid, recovery):

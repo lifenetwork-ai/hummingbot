@@ -758,6 +758,16 @@ class OkxAPIOrderBookDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
         current.send.assert_not_awaited()
         self.assertNotIn(new_pair, self.data_source._trading_pairs)
 
+    async def test_closed_public_iterator_returns_to_reconnect_loop(self):
+        async def closed_messages():
+            for message in ():
+                yield message
+
+        socket = MagicMock()
+        socket.iter_messages.side_effect = [closed_messages(), AssertionError("Retired socket read again")]
+        await self.data_source._process_websocket_messages(socket)
+        socket.iter_messages.assert_called_once()
+
     async def test_subscribe_to_trading_pair_successful(self):
         """Test successful subscription to a new trading pair."""
         new_pair = "ETH-USDT"

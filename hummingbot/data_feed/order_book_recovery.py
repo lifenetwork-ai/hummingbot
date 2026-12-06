@@ -4,7 +4,9 @@ import logging
 import math
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 
+from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_message import OrderBookMessageType
 
 
@@ -14,6 +16,7 @@ class BookRecovery:
     next_attempt: float = 0
     failures: int = 0
     pending_uid: int = 0
+    pending_book: Optional[OrderBook] = None
     warned_at: float = float('-inf')
 
 
@@ -64,7 +67,7 @@ class OrderBookRecovery:
         uid = max(book.snapshot_uid, book.last_diff_uid)
         divisor = 1000 if key[0] == 'okx_perpetual' else 1
         age = self.provider.time() - uid / divisor
-        return tracker, uid, age, divisor
+        return tracker, book, uid, age, divisor
 
     async def run(self):
         # Each run owns its jobs even when release/reacquire starts a successor.
@@ -73,13 +76,16 @@ class OrderBookRecovery:
             while self.entries:
                 for key, state in list(self.entries.items()):
                     try:
-                        _, uid, age, _ = self._book(key)
+                        _, book, uid, age, _ = self._book(key)
                     except (KeyError, AttributeError):
+                        state.pending_uid = 0
+                        state.pending_book = None
                         continue  # Initial tracker setup has its own readiness fence.
                     if state.pending_uid:
-                        if uid < state.pending_uid:
+                        if state.pending_book is book and uid < state.pending_uid:
                             continue  # One queued snapshot per book, never an unbounded backlog.
                         state.pending_uid = 0
+                        state.pending_book = None
                     if (key in self.jobs or self.clock() < state.next_attempt
                             or 0 < uid and -1 <= age < min(state.users.values()) / 2):
                         continue
@@ -107,23 +113,29 @@ class OrderBookRecovery:
     async def recover(self, key, state):
         maximum_age = min(state.users.values())
         try:
-            tracker, _, _, divisor = self._book(key)
+            tracker, book, _, _, divisor = self._book(key)
             snapshot = await asyncio.wait_for(tracker.data_source._order_book_snapshot(trading_pair=key[1]),
                                               timeout=self.REQUEST_TIMEOUT)
             if self.entries.get(key) is not state:
                 return
             maximum_age = min(state.users.values())
-            current_tracker, uid, _, _ = self._book(key)
+            try:
+                current_tracker, current_book, uid, _, _ = self._book(key)
+            except (KeyError, AttributeError):
+                return
+            if tracker is not current_tracker or book is not current_book:
+                return
             age = self.provider.time() - snapshot.update_id / divisor
             if (snapshot.type != OrderBookMessageType.SNAPSHOT or snapshot.trading_pair != key[1]
                     or snapshot.update_id <= 0 or not math.isfinite(age) or not -1 <= age <= maximum_age):
                 raise ValueError('invalid_or_stale_snapshot')
-            if tracker is not current_tracker or snapshot.update_id <= uid:
-                # A WS update or tracker replacement won. Never roll its state back,
-                # including spot updates sharing the same whole-second UID.
+            if snapshot.update_id <= uid:
+                # Keep the current book when a WS update reached an equal or newer UID.
                 return
             state.pending_uid = snapshot.update_id
+            state.pending_book = book
             snapshot.content['_mm_recovery'] = True
+            snapshot.content['_mm_recovery_book'] = book
             tracker._order_book_snapshot_stream.put_nowait(snapshot)
             if state.failures:
                 self.logger.info('Book snapshot recovery resumed connector=%s pair=%s failures=%s', *key, state.failures)

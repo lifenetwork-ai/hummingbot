@@ -928,13 +928,11 @@ class OrderBookTracker:
                 elif message.type is OrderBookMessageType.SNAPSHOT:
                     if snapshot_timestamp is not None and message.timestamp < snapshot_timestamp:
                         continue
-                    if message.content.get('_mm_recovery') and message.update_id <= max(
-                            order_book.snapshot_uid, order_book.last_diff_uid):
-                        # A WS snapshot may already have been in this consumer's
-                        # queue when recovery checked the book before publishing.
-                        # Reject it here too; normal upstream snapshots/replay
-                        # keep their existing behavior.
-                        continue
+                    if message.content.get('_mm_recovery'):
+                        if message.content.get('_mm_recovery_book', order_book) is not order_book:
+                            continue  # The pair was removed or restarted after recovery enqueued its snapshot.
+                        if message.update_id <= max(order_book.snapshot_uid, order_book.last_diff_uid):
+                            continue  # A WS update reached this book while recovery was queued.
                     past_diffs: List[OrderBookMessage] = list(past_diffs_window)
                     order_book.restore_from_snapshot_and_diffs(message, past_diffs)
                     if snapshot_timestamp is not None:

@@ -205,7 +205,7 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
     async def _read_public_messages(self, websocket_assistant: WSAssistant):
         while True:
             try:
-                await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
+                return await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
             except asyncio.TimeoutError:
                 ping_request = WSPlainTextRequest(payload="ping")
                 await websocket_assistant.send(request=ping_request)

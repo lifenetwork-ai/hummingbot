@@ -102,6 +102,43 @@ async def test_ws_recovery_during_rest_read_wins_without_rollback(recovery):
 
 
 @pytest.mark.asyncio
+async def test_recreated_book_does_not_receive_old_rest_readback(recovery):
+    x = recovery
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def read(trading_pair):
+        started.set()
+        await release.wait()
+        return snapshot(trading_pair, 1000)
+
+    x.source._order_book_snapshot.side_effect = read
+    x.start()
+    try:
+        await until(started.is_set)
+        x.books['BTC-USDT'] = book(992)
+        release.set()
+        await until(lambda: not x.watcher.jobs)
+        assert x.stream.empty()
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_pending_snapshot_of_retired_book_does_not_block_recovery_of_replacement(recovery):
+    x = recovery
+    x.start()
+    await until(lambda: x.stream.qsize() == 1)
+    retired = x.stream.get_nowait()
+    x.books['BTC-USDT'] = replacement = book(992)
+    x.clock[0] = 1006
+    x.source._order_book_snapshot.side_effect = lambda trading_pair: snapshot(trading_pair, 1006)
+    await until(lambda: x.stream.qsize() == 1)
+    queued = x.stream.get_nowait()
+    assert queued.update_id == 1006 and queued.content['_mm_recovery_book'] is replacement
+    assert retired.content['_mm_recovery_book'] is not replacement
+
+
+@pytest.mark.asyncio
 async def test_two_consumers_share_one_request_and_last_release_drains(recovery):
     x = recovery
     x.provider.acquire_book_recovery('okx', ['BTC-USDT'], 'second', 10)

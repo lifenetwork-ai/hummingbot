@@ -24,6 +24,14 @@ if TYPE_CHECKING:
 
 
 class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
+    _PAIR_CHANNELS = (
+        CONSTANTS.WS_TRADES_CHANNEL,
+        CONSTANTS.WS_ORDER_BOOK_400_DEPTH_100_MS_EVENTS_CHANNEL,
+        CONSTANTS.WS_FUNDING_INFO_CHANNEL,
+        CONSTANTS.WS_MARK_PRICE_CHANNEL,
+        CONSTANTS.WS_INDEX_TICKERS_CHANNEL,
+    )
+    _UNSUBSCRIBE_TIMEOUT = 5
     _DYNAMIC_SUBSCRIBE_ID_START = 100
     _next_subscribe_id: int = _DYNAMIC_SUBSCRIBE_ID_START
 
@@ -47,6 +55,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         self._last_next_funding_utc_timestamp = None
         self._last_rate = None
         self._trading_rules = {}
+        self._public_subscription_start = asyncio.Lock()
 
     # 1 - Order Book Snapshot REST
     async def _order_book_snapshot(self, trading_pair: str) -> OrderBookMessage:
@@ -215,77 +224,14 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
 
     async def _subscribe_channels(self, ws: WSAssistant):
         try:
-            ex_trading_pairs = [
-                await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-                for trading_pair in self._trading_pairs
-            ]
-
-            trades_args = [
-                {
-                    "channel": CONSTANTS.WS_TRADES_CHANNEL,
-                    "instId": ex_trading_pair
-                } for ex_trading_pair in ex_trading_pairs
-            ]
-            trades_payload = {
-                "op": "subscribe",
-                "args": trades_args,
-            }
-            subscribe_trades_request = WSJSONRequest(payload=trades_payload)
-
-            order_book_args = [
-                {
-                    "channel": CONSTANTS.WS_ORDER_BOOK_400_DEPTH_100_MS_EVENTS_CHANNEL,
-                    "instId": ex_trading_pair
-                } for ex_trading_pair in ex_trading_pairs
-            ]
-            order_book_payload = {
-                "op": "subscribe",
-                "args": order_book_args,
-            }
-            subscribe_orderbook_request = WSJSONRequest(payload=order_book_payload)
-
-            funding_info_args = [
-                {
-                    "channel": CONSTANTS.WS_FUNDING_INFO_CHANNEL,
-                    "instId": ex_trading_pair
-                } for ex_trading_pair in ex_trading_pairs
-            ]
-            instruments_payload = {
-                "op": "subscribe",
-                "args": funding_info_args,
-            }
-            subscribe_instruments_request = WSJSONRequest(payload=instruments_payload)
-
-            mark_price_args = [
-                {
-                    "channel": CONSTANTS.WS_MARK_PRICE_CHANNEL,
-                    "instId": ex_trading_pair
-                } for ex_trading_pair in ex_trading_pairs
-            ]
-            mark_price_payload = {
-                "op": "subscribe",
-                "args": mark_price_args,
-            }
-            subscribe_mark_price_request = WSJSONRequest(payload=mark_price_payload)
-
-            index_price_args = [
-                {
-                    "channel": CONSTANTS.WS_INDEX_TICKERS_CHANNEL,
-                    "instId": ex_trading_pair
-                } for ex_trading_pair in ex_trading_pairs
-            ]
-            index_price_payload = {
-                "op": "subscribe",
-                "args": index_price_args,
-            }
-            subscribe_index_price_request = WSJSONRequest(payload=index_price_payload)
-
-            # TODO: Add 3 rps Rate Limit / 480 prh Rate Limit?
-            await ws.send(subscribe_trades_request)
-            await ws.send(subscribe_orderbook_request)
-            await ws.send(subscribe_instruments_request)
-            await ws.send(subscribe_mark_price_request)
-            await ws.send(subscribe_index_price_request)
+            async with self._public_subscription_start:
+                symbols = [
+                    await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+                    for trading_pair in tuple(self._trading_pairs)
+                ]
+                for channel in self._PAIR_CHANNELS:
+                    args = [{"channel": channel, "instId": symbol} for symbol in symbols]
+                    await ws.send(WSJSONRequest(payload={"op": "subscribe", "args": args}))
             self.logger().info("Subscribed to public order book, trade and funding info channels...")
         except asyncio.CancelledError:
             raise
@@ -296,7 +242,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
         while True:
             try:
-                await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
+                return await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
             except asyncio.TimeoutError:
                 ping_request = WSJSONRequest(payload="ping")
                 await websocket_assistant.send(ping_request)
@@ -492,32 +438,30 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         :param trading_pair: the trading pair to subscribe to
         :return: True if subscription was successful, False otherwise
         """
-        if self._ws_assistant is None:
+        async with self._public_subscription_start:
+            ws = self._ws_assistant
+        if ws is None:
             self.logger().warning(
                 f"Cannot subscribe to {trading_pair}: WebSocket not connected"
             )
             return False
 
+        attempted = False
         try:
             ex_trading_pair = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
 
-            # Subscribe to all required channels for this trading pair
-            channels = [
-                CONSTANTS.WS_TRADES_CHANNEL,
-                CONSTANTS.WS_ORDER_BOOK_400_DEPTH_100_MS_EVENTS_CHANNEL,
-                CONSTANTS.WS_FUNDING_INFO_CHANNEL,
-                CONSTANTS.WS_MARK_PRICE_CHANNEL,
-                CONSTANTS.WS_INDEX_TICKERS_CHANNEL,
-            ]
-
-            for channel in channels:
+            for channel in self._PAIR_CHANNELS:
+                if ws is not self._ws_assistant or asyncio.current_task().cancelling():
+                    return False
                 payload = {
                     "op": "subscribe",
                     "args": [{"channel": channel, "instId": ex_trading_pair}],
                 }
-                subscribe_request = WSJSONRequest(payload=payload)
-                await self._ws_assistant.send(subscribe_request)
+                attempted = True
+                await ws.send(WSJSONRequest(payload=payload))
 
+            if ws is not self._ws_assistant or asyncio.current_task().cancelling():
+                return False
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Subscribed to {trading_pair} order book, trade and funding info channels")
             return True
@@ -527,6 +471,28 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         except Exception:
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
+        finally:
+            if attempted and trading_pair not in self._trading_pairs and ws is self._ws_assistant:
+                await self._unwind_pair_subscription(ws, ex_trading_pair)
+
+    async def _unwind_pair_subscription(self, ws: WSAssistant, symbol: str):
+        try:
+            async with asyncio.timeout(self._UNSUBSCRIBE_TIMEOUT):
+                await self._send_pair_unsubscribe(ws, symbol)
+        except (Exception, asyncio.CancelledError) as error:
+            if ws is self._ws_assistant:
+                # Closing the socket clears partial subscriptions before reconnect.
+                try:
+                    async with asyncio.timeout(self._UNSUBSCRIBE_TIMEOUT):
+                        await ws.disconnect()
+                except Exception:
+                    self.logger().warning("Could not close the public WebSocket after incomplete unsubscribe", exc_info=True)
+            if isinstance(error, asyncio.CancelledError):
+                raise
+
+    async def _send_pair_unsubscribe(self, ws: WSAssistant, symbol: str):
+        args = [{"channel": channel, "instId": symbol} for channel in self._PAIR_CHANNELS]
+        await ws.send(WSJSONRequest(payload={"op": "unsubscribe", "args": args}))
 
     async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -536,7 +502,9 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         :param trading_pair: the trading pair to unsubscribe from
         :return: True if unsubscription was successful, False otherwise
         """
-        if self._ws_assistant is None:
+        async with self._public_subscription_start:
+            ws = self._ws_assistant
+        if ws is None:
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: WebSocket not connected"
             )
@@ -545,22 +513,11 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         try:
             ex_trading_pair = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
 
-            # Unsubscribe from all channels for this trading pair
-            channels = [
-                CONSTANTS.WS_TRADES_CHANNEL,
-                CONSTANTS.WS_ORDER_BOOK_400_DEPTH_100_MS_EVENTS_CHANNEL,
-                CONSTANTS.WS_FUNDING_INFO_CHANNEL,
-                CONSTANTS.WS_MARK_PRICE_CHANNEL,
-                CONSTANTS.WS_INDEX_TICKERS_CHANNEL,
-            ]
-
-            unsubscribe_args = [{"channel": channel, "instId": ex_trading_pair} for channel in channels]
-            payload = {
-                "op": "unsubscribe",
-                "args": unsubscribe_args,
-            }
-            unsubscribe_request = WSJSONRequest(payload=payload)
-            await self._ws_assistant.send(unsubscribe_request)
+            if ws is not self._ws_assistant:
+                return False
+            await self._send_pair_unsubscribe(ws, ex_trading_pair)
+            if ws is not self._ws_assistant or asyncio.current_task().cancelling():
+                return False
 
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from {trading_pair} order book, trade and funding info channels")
