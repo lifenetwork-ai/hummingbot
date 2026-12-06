@@ -89,13 +89,30 @@ jobs:
           fi
 
       - name: Run stable tests and calculate coverage
+        env:
+          PYTHONUNBUFFERED: '1'
+          PYTHONFAULTHANDLER: '1'
         run: |
-          PYTEST_ADDOPTS="-rs --durations=20 --junitxml=$RUNNER_TEMP/backend-tests.xml" make test
-          python - "$RUNNER_TEMP/backend-tests.xml" <<'PY'
+          pytest --version
+          coverage --version
+          free -h
+          df -h .
+          coverage erase
+
+          # Collect and run connectors separately to bound the work in each Python process.
+          echo 'Running stable tests outside the connector directory'
+          PYTEST_ADDOPTS="-rs --durations=20 --junitxml=$RUNNER_TEMP/backend-core.xml" \
+            make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=--ignore=test/hummingbot/connector
+          echo 'Running stable connector tests'
+          PYTEST_ADDOPTS="-rs --durations=20 --junitxml=$RUNNER_TEMP/backend-connectors.xml" \
+            make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/connector
+
+          coverage combine
+          python - "$RUNNER_TEMP/backend-core.xml" "$RUNNER_TEMP/backend-connectors.xml" <<'PY'
           import sys
           from xml.etree import ElementTree
 
-          skipped = ElementTree.parse(sys.argv[1]).findall('.//testcase[skipped]')
+          skipped = [case for report in sys.argv[1:] for case in ElementTree.parse(report).findall('.//testcase[skipped]')]
           for case in skipped:
               reason = case.find('skipped').get('message', 'skipped')
               print(f"{case.get('classname')}.{case.get('name')}: {reason}")
