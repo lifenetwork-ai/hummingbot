@@ -597,8 +597,11 @@ class MarketDataProvider:
         # A benchmark can also be the connector's trading target. Borrow that
         # tracked book; the upstream add operation rejects duplicate pairs.
         tracker = connector.order_book_tracker
-        if isinstance(tracker, OrderBookTracker) and not await tracker.wait_for_pair_removal(trading_pair):
-            return False
+        if isinstance(tracker, OrderBookTracker):
+            if not await tracker.wait_for_initial_order_book(trading_pair):
+                return False
+            if not await tracker.wait_for_pair_removal(trading_pair):
+                return False
         if trading_pair in tracker.order_books:
             return True
 

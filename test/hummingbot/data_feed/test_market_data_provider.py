@@ -639,6 +639,56 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await connector.stop_network()
 
+    async def test_initialize_waits_for_a_fresh_book_on_network_restart(self):
+        pair = 'BTC-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=[pair], trading_required=False)
+        provider = MarketDataProvider({'okx': connector})
+        tracker = connector.order_book_tracker
+        source = tracker.data_source
+        old_book, fresh_book = OrderBook(), OrderBook()
+        snapshot_started, release = asyncio.Event(), asyncio.Event()
+        sockets = [MagicMock(send=AsyncMock(), disconnect=AsyncMock()) for _ in range(2)]
+        tasks = []
+
+        async def next_snapshot(_):
+            snapshot_started.set()
+            await release.wait()
+            return fresh_book
+
+        async def read(**_):
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', return_value=pair),
+            patch.object(source, '_connected_websocket_assistant', side_effect=sockets),
+            patch.object(source, '_process_websocket_messages', side_effect=read),
+            patch.object(source, 'get_last_traded_prices', return_value={pair: 100}),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', return_value=old_book) as snapshot,
+        ):
+            try:
+                await connector.start_network()
+                await asyncio.wait_for(tracker.wait_ready(), 2)
+                self.assertIs(old_book, tracker.order_books[pair])
+                snapshot.side_effect = next_snapshot
+                await connector.start_network()
+                await asyncio.wait_for(snapshot_started.wait(), 2)
+
+                initializing = asyncio.create_task(provider.initialize_order_book('okx', pair))
+                tasks.append(initializing)
+                await asyncio.sleep(0)
+                self.assertFalse(initializing.done())
+
+                release.set()
+                self.assertTrue(await asyncio.wait_for(initializing, 2))
+                self.assertIs(fresh_book, tracker.order_books[pair])
+                self.assertEqual(2, snapshot.await_count)
+            finally:
+                release.set()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await connector.stop_network()
+
     async def test_public_shutdown_drains_cold_start_even_if_one_request_and_waiter_are_cancelled(self):
         provider = MarketDataProvider({})
         connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)

@@ -21,6 +21,7 @@ from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 from hummingbot.core.data_type.funding_info import FundingInfo
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -31,6 +32,67 @@ from hummingbot.core.event.events import (
     OrderFilledEvent,
     SellOrderCreatedEvent,
 )
+
+
+class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
+    async def test_duplicate_add_preserves_funding_leverage_and_configured_pair(self):
+        pair = "BTC-USDT"
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[pair], trading_required=False)
+        tracker = connector.order_book_tracker
+        book = tracker.order_books[pair] = OrderBook()
+        info = FundingInfo(pair, Decimal("100"), Decimal("100"), 1000, Decimal("0.001"))
+        connector._perpetual_trading.initialize_funding_info(info)
+        connector._perpetual_trading.set_leverage(pair, 5)
+
+        with patch.object(tracker.data_source, "get_funding_info", return_value=info) as funding:
+            self.assertFalse(await connector.add_trading_pair(pair))
+
+        self.assertIn(pair, connector.trading_pairs)
+        self.assertIs(info, connector.get_funding_info(pair))
+        self.assertEqual(5, connector.get_leverage(pair))
+        self.assertIs(book, tracker.order_books[pair])
+        funding.assert_not_awaited()
+
+    async def test_late_duplicate_does_not_replace_funding_for_the_successful_add(self):
+        pair = "BTC-USDT"
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[], trading_required=False)
+        tracker = connector.order_book_tracker
+        tracker._order_books_initialized.set()
+        source = tracker.data_source
+        fetching, release = asyncio.Event(), asyncio.Event()
+        old = FundingInfo(pair, Decimal("90"), Decimal("90"), 1000, Decimal("0.001"))
+        current = FundingInfo(pair, Decimal("100"), Decimal("100"), 1000, Decimal("0.002"))
+
+        async def funding(_):
+            if fetching.is_set():
+                return current
+            fetching.set()
+            await release.wait()
+            return old
+
+        with (
+            patch.object(source, "get_funding_info", side_effect=funding),
+            patch.object(source, "subscribe_to_trading_pair", return_value=True) as subscribe,
+            patch.object(tracker, "_initial_order_book_for_trading_pair", return_value=OrderBook()),
+        ):
+            late = asyncio.create_task(connector.add_trading_pair(pair))
+            try:
+                await asyncio.wait_for(fetching.wait(), 2)
+                self.assertTrue(await asyncio.wait_for(connector.add_trading_pair(pair), 2))
+                release.set()
+                self.assertFalse(await asyncio.wait_for(late, 2))
+                self.assertIn(pair, connector.trading_pairs)
+                self.assertIs(current, connector.get_funding_info(pair))
+                subscribe.assert_awaited_once_with(pair)
+            finally:
+                release.set()
+                late.cancel()
+                await asyncio.gather(late, return_exceptions=True)
+                await connector.stop_network()
 
 
 class OkxPerpetualDerivativeTests(

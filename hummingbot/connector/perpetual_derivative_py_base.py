@@ -410,22 +410,17 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
         :param trading_pair: the trading pair to add (e.g., "BTC-USDT")
         :return: True if successfully added, False otherwise
         """
+        tracker = self.order_book_tracker
+        if not await tracker.wait_for_pair_removal(trading_pair) or trading_pair in tracker.order_books:
+            return False
         try:
-            # Step 1: Fetch and initialize funding info (perpetual-specific)
             self.logger().info(f"Fetching funding info for {trading_pair}...")
             funding_info = await self._orderbook_ds.get_funding_info(trading_pair)
-            self._perpetual_trading.initialize_funding_info(funding_info)
-
-            # Step 2: Add to perpetual trading's trading pairs list
-            self._perpetual_trading.add_trading_pair(trading_pair)
-
-            # Step 3: Call parent to handle order book (WebSocket subscription + snapshot)
-            success = await super().add_trading_pair(trading_pair)
-            if not success:
-                # Rollback on failure
-                self._perpetual_trading.remove_trading_pair(trading_pair)
+            if not await super().add_trading_pair(trading_pair):
                 return False
 
+            self._perpetual_trading.initialize_funding_info(funding_info)
+            self._perpetual_trading.add_trading_pair(trading_pair)
             self.logger().info(f"Successfully added trading pair {trading_pair} to perpetual connector")
             return True
 
@@ -433,8 +428,6 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
             raise
         except Exception:
             self.logger().exception(f"Error adding trading pair {trading_pair}")
-            # Attempt cleanup on failure
-            self._perpetual_trading.remove_trading_pair(trading_pair)
             return False
 
     async def remove_trading_pair(self, trading_pair: str, *, require_unsubscribe: bool = False) -> bool:

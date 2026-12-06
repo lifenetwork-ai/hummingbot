@@ -316,6 +316,11 @@ class OrderBookTracker:
     def start(self):
         self.stop(for_start=True)
         if self._book_stopped.is_set():
+            # The new session must load its own snapshots before exposing books.
+            self._order_books.clear()
+            self._tracking_message_queues.clear()
+            self._past_diffs_windows.clear()
+            self._saved_message_queues.clear()
             self._book_stopped = asyncio.Event()
         self._has_started = True
         self._metrics.tracker_start_time = time.perf_counter()
@@ -408,6 +413,17 @@ class OrderBookTracker:
 
     async def wait_ready(self):
         await self._order_books_initialized.wait()
+
+    async def wait_for_initial_order_book(self, trading_pair: str) -> bool:
+        """Wait if the current startup is responsible for loading this pair."""
+        stopped = self._book_stopped
+        initializing = self._init_order_books_task
+        if (initializing is not None and not stopped.is_set() and not self.ready
+                and trading_pair in self._trading_pairs and trading_pair not in self._order_books):
+            await asyncio.wait((initializing,))
+            if not self.ready and trading_pair not in self._order_books:
+                return False
+        return not stopped.is_set()
 
     async def wait_for_pair_removal(self, trading_pair: str) -> bool:
         """Wait before reusing or subscribing to this pair in the current network session."""
@@ -793,6 +809,9 @@ class OrderBookTracker:
                     message = await message_queue.get()
 
                 if message.type is OrderBookMessageType.DIFF:
+                    if message.update_id < order_book.snapshot_uid:
+                        # A buffered diff may already be covered by the initial snapshot.
+                        continue
                     order_book.apply_diffs(message.bids, message.asks, message.update_id)
                     past_diffs_window.append(message)
                     diff_messages_accepted += 1

@@ -554,6 +554,28 @@ class OrderBookTrackerMetricsIntegrationTests(IsolatedAsyncioWrapperTestCase):
 
         self.assertEqual(1, tracker.metrics.total_trades_rejected)
 
+    async def test_buffered_diffs_cannot_roll_back_the_initial_snapshot(self):
+        tracker = self._create_tracker()
+        pair = "BTC-USDT"
+        book = tracker._order_books[pair] = create_order_book_with_snapshot_uid(200)
+        queue = tracker._tracking_message_queues[pair] = asyncio.Queue()
+
+        def diff(uid, price, amount):
+            return OrderBookMessage(OrderBookMessageType.DIFF, {
+                "trading_pair": pair, "update_id": uid, "bids": [(price, amount)], "asks": [],
+            }, timestamp=float(uid))
+
+        tracker._saved_message_queues[pair].extend([diff(199, 100.5, 1), diff(201, 100, 2)])
+        task = asyncio.create_task(tracker._track_single_book(pair))
+        try:
+            await asyncio.sleep(0)  # The tracker drains saved messages before awaiting its queue.
+            self.assertTrue(queue.empty())
+            self.assertEqual(201, book.last_diff_uid)
+            self.assertEqual([(100, 2)], [(row.price, row.amount) for row in book.bid_entries()])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_remove_trading_pair_cleans_up_metrics(self):
         """Test that removing a trading pair cleans up its metrics."""
         tracker = self._create_tracker()
