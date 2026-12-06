@@ -252,22 +252,21 @@ def test_checkpoint_reset_replay_returns_receipt_before_reading_history(recoveri
     store.finish_check(owner, row, store.snapshot(), [], dict(verified=True, scope='verified_checkpoint'), blockers=[])
     token = store.get(row['id'])['result']['confirmation_token']
     payload = dict(expected_version=0, check_id=row['id'], confirmation_token=token)
-    # Both first requests have missed the key and finished their ledger read
-    # before either gets the authority row lock.
-    original_snapshot = store.operation_snapshot
-    read_barrier = threading.Barrier(2, timeout=5)
+    # Both callers miss the key before either takes the authority row lock.
+    original_state = store._state
+    lock_barrier = threading.Barrier(2, timeout=5)
 
-    def concurrent_snapshot(*args):
-        snapshot = original_snapshot(*args)
-        read_barrier.wait()
-        return snapshot
+    def concurrent_state(connection, *, lock=False):
+        if lock:
+            lock_barrier.wait()
+        return original_state(connection, lock=lock)
 
-    monkeypatch.setattr(store, 'operation_snapshot', concurrent_snapshot)
+    monkeypatch.setattr(store, '_state', concurrent_state)
+    monkeypatch.setattr(store, 'operation_snapshot', lambda *args: pytest.fail('reset acceptance scanned the ledger'))
     with ThreadPoolExecutor(max_workers=2) as pool:
         receipts = list(pool.map(lambda req: store.request('recovery_reset', 'reset', payload, ADMIN, req), ['first', 'second']))
     receipt, second = receipts
     assert second['id'] == receipt['id']
-    monkeypatch.setattr(store, 'operation_snapshot', lambda *args: pytest.fail('replayed command scanned the ledger'))
     assert store.request('recovery_reset', 'reset', payload, ADMIN, 'retry')['id'] == receipt['id']
     with pytest.raises(ControlConflict) as conflict:
         store.request('recovery_reset', 'reset', {**payload, 'expected_version': 1}, ADMIN, 'different')
@@ -315,7 +314,10 @@ async def test_checkpoint_snapshot_rechecks_owner_and_reopens_discarded_postgres
 
 
 @pytest.mark.parametrize('mutation', ['old_order', 'binding', 'risk', 'checkpoint'])
-def test_changed_proof_invalidates_preview(recovering, monkeypatch, mutation):
+@pytest.mark.asyncio
+async def test_changed_proof_blocks_the_queued_reset_before_exchange_reads(recovering, monkeypatch, mutation):
+    from hummingbot.cli.recovery_runtime import RecoveryCoordinator
+
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo'); monkeypatch.setenv('OKX_SITE', 'www')
     store, owner = recovering
     seed_checkpoint(store)
@@ -335,8 +337,20 @@ def test_changed_proof_invalidates_preview(recovering, monkeypatch, mutation):
             state = owner.check_owner()
             db.execute(update(BotState).values(recovery_state={**state['recovery_state'], 'policy_changed': True}))
     publish_heartbeat(store, owner)
-    with pytest.raises(ControlConflict, match='recovery_state_changed'):
-        store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=check['id'], confirmation_token=check['result']['confirmation_token']), ADMIN, 'reset')
+    payload = dict(expected_version=0, check_id=check['id'], confirmation_token=check['result']['confirmation_token'])
+    receipt = store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
+    credentials = SimpleNamespace(reload=AsyncMock())
+    host = SimpleNamespace(store=store.state, owner=owner, running=False, start_task=None, managed_credentials=credentials,
+                           hb=SimpleNamespace(trading_core=SimpleNamespace(strategy=None, _is_running=False,
+                                              connector_manager=SimpleNamespace(connectors={}))), log=MagicMock())
+    coordinator = RecoveryCoordinator(host)
+    try:
+        await coordinator.run(receipt['id'])
+    finally:
+        await coordinator.close()
+    completed = store.get(receipt['id'])
+    assert completed['status'] == 'failed' and completed['error'] == 'recovery_state_changed'
+    credentials.reload.assert_not_awaited()
     assert owner.check_owner()['recovery_state']['halt']
 
 
@@ -467,7 +481,8 @@ def test_ineligible_reset_rejected_before_hashing_checkpoint(recovering, monkeyp
         assert conflict.value.code == code
 
 
-def test_reset_rejects_proof_expiring_while_waiting_for_state_lock(recovering, monkeypatch):
+@pytest.mark.parametrize('change', ['expiry', 'control_version'])
+def test_reset_rechecks_proof_and_control_version_after_waiting_for_state_lock(recovering, monkeypatch, change):
     from hummingbot.model.admin_command import AdminCommand
 
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
@@ -488,35 +503,14 @@ def test_reset_rejects_proof_expiring_while_waiting_for_state_lock(recovering, m
                     'SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))').scalar():
                 assert not reset.done() and time.monotonic() < deadline, 'reset did not reach the state row lock'
                 time.sleep(.005)
-            # Place expiry between the observed lock wait and its release without a wall-clock sleep.
-            expiry = blocker.scalar(select(func.clock_timestamp()))
-            blocker.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(
-                result={**report, 'expires_at': expiry.isoformat()}))
+            if change == 'expiry':
+                expiry = blocker.scalar(select(func.clock_timestamp()))
+                blocker.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(
+                    result={**report, 'expires_at': expiry.isoformat()}))
+            else:
+                blocker.execute(update(BotState).where(BotState.bot_id == store.bot_id).values(control_version=1))
         with pytest.raises(ControlConflict) as conflict:
             reset.result()
-        assert conflict.value.code == 'recovery_proof_expired'
+        assert conflict.value.code == ('recovery_proof_expired' if change == 'expiry' else 'control_version_changed')
     assert owner.check_owner()['recovery_state']['halt']
-
-
-def test_reset_rechecks_control_version_after_ledger_scan(recovering, monkeypatch):
-    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
-    monkeypatch.setenv('OKX_SITE', 'www')
-    store, owner = recovering
-    seed_checkpoint(store, orders=12, fills=3)
-    store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'check')
-    row = store.claim(owner)
-    store.finish_check(owner, row, store.snapshot(), [], dict(verified=True, scope='verified_checkpoint'), blockers=[])
-    payload = dict(check_id=row['id'], expected_version=0, confirmation_token=store.get(row['id'])['result']['confirmation_token'])
-    snapshot = store.operation_snapshot
-
-    def change_control_during_scan(*args):
-        result = snapshot(*args)
-        with store.engine.begin() as writer:
-            writer.exec_driver_sql("SET LOCAL lock_timeout = '1s'")
-            writer.execute(update(BotState).where(BotState.bot_id == store.bot_id).values(control_version=1))
-        return result
-
-    monkeypatch.setattr(store, 'operation_snapshot', change_control_during_scan)
-    with pytest.raises(ControlConflict, match='control_version_changed'):
-        store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
     assert not owner.check_owner()['recovery_state'].get('recovery_operation')

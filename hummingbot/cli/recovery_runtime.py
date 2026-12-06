@@ -224,6 +224,8 @@ class RecoveryCoordinator:
                                  extra={'event': 'recovery_snapshot_retry', 'operation_id': row['id'],
                                         'reason_code': 'postgres_io_timeout' if io_timeout else 'statement_timeout'})
                 snapshot = await self.call(self.store.operation_snapshot, row['payload'])
+            if row['action'] == 'recovery_reset':
+                await self.call(self.store.validate_reset_snapshot, row, snapshot)
         single = snapshot.get('uncertain_order')
         uncertain = snapshot.get('uncertain_orders') or ([single] if single else [])
         blockers = recovery_blockers(snapshot['state'], uncertain_ids=tuple(order['id'] for order in uncertain))

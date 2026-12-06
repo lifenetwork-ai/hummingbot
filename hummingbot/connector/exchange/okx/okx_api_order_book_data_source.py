@@ -41,7 +41,6 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         self.order_book_create_function = OkxSpotOrderBook
         self._connector = connector
         self._api_factory = api_factory
-        self._public_reader: Optional[asyncio.Task] = None
         self._public_subscription_start = asyncio.Lock()
 
     def _create_order_book_from_snapshot(self, snapshot_msg: OrderBookMessage) -> OrderBook:
@@ -192,15 +191,7 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         return channel
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
-        reader = asyncio.create_task(self._read_public_messages(websocket_assistant))
-        self._public_reader = reader
-        try:
-            await reader
-        except asyncio.CancelledError:
-            if self._public_reader is reader or asyncio.current_task().cancelling():
-                raise
-        finally:
-            self._public_reader = None
+        await self._run_subscription_reader(self._read_public_messages(websocket_assistant))
 
     async def _read_public_messages(self, websocket_assistant: WSAssistant):
         while True:
@@ -271,13 +262,9 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
                     async with asyncio.timeout(self._DYNAMIC_SUBSCRIPTION_READY_TIMEOUT):
                         await self._send_pair_unsubscribe(ws, symbol)
                 except (Exception, asyncio.CancelledError) as error:
-                    # Let the listener retire this socket and retry the close before it reconnects.
-                    if ws is self._ws_assistant and self._public_reader is not None:
+                    if self._retire_subscription_reader(ws):
                         self.logger().warning("Reconnecting the OKX public socket after incomplete unsubscribe for %s",
                                               trading_pair)
-                        self._subscriptions_ready.clear()
-                        reader, self._public_reader = self._public_reader, None
-                        reader.cancel()
                     if isinstance(error, asyncio.CancelledError):
                         raise
 

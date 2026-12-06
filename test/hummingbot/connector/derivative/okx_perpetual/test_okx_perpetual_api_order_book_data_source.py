@@ -1158,6 +1158,62 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         socket.disconnect.assert_awaited_once()
         self.assertNotIn(pair, self.data_source._trading_pairs)
 
+    async def test_failed_cleanup_retires_reader_and_retries_socket_close_before_reconnecting(self):
+        pair = "ETH-USDT"
+        reading, old_close_failed, new_reading = (asyncio.Event() for _ in range(3))
+        close_retry = asyncio.Event()
+
+        async def initial_messages():
+            reading.set()
+            await asyncio.Event().wait()
+            for item in ():
+                yield item
+
+        async def replacement_messages():
+            new_reading.set()
+            await asyncio.Event().wait()
+            for item in ():
+                yield item
+
+        async def send(request):
+            args = request.payload["args"]
+            if any(arg["instId"] == f"{pair}-SWAP" for arg in args):
+                if request.payload["op"] == "unsubscribe" or args[0]["channel"] != "trades":
+                    raise OSError("partial subscription failed")
+
+        async def close_old():
+            if not old_close_failed.is_set():
+                old_close_failed.set()
+                raise OSError("first close attempt failed")
+            await close_retry.wait()
+
+        old = MagicMock(send=AsyncMock(side_effect=send), disconnect=AsyncMock(side_effect=close_old))
+        new = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+        old.iter_messages.side_effect = initial_messages
+        new.iter_messages.side_effect = replacement_messages
+        source = self.data_source
+        with (
+            patch.object(source, "_connected_websocket_assistant", side_effect=[old, new]) as connect,
+            patch.object(source, "_sleep", return_value=None),
+        ):
+            listener = asyncio.create_task(source.listen_for_subscriptions())
+            try:
+                await asyncio.wait_for(reading.wait(), 2)
+                self.assertFalse(await asyncio.wait_for(source.subscribe_to_trading_pair(pair), 2))
+                await asyncio.wait_for(old_close_failed.wait(), 2)
+                self.assertFalse(source._subscriptions_ready.is_set())
+                connect.assert_awaited_once()
+                close_retry.set()
+                await asyncio.wait_for(new_reading.wait(), 2)
+                self.assertEqual(2, old.disconnect.await_count)
+                self.assertTrue(source._subscriptions_ready.is_set())
+                self.assertNotIn(pair, source._trading_pairs)
+            finally:
+                close_retry.set()
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+                await source.wait_for_subscription_close()
+
     async def test_subscribe_to_trading_pair_successful(self):
         """Test successful subscription to a new trading pair."""
         new_pair = "ETH-USDT"

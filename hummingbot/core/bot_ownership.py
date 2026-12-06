@@ -969,7 +969,9 @@ class BotOwnership:
                     and tracked is not None and getattr(tracked, '_managed_recovery_order', False)):
                 continue  # Durable quarantine still owns this unresolved identity.
             if order_id not in self.active_intents or tracked is None or tracked.is_done:
-                self.require_recovery("An order submission has an unresolved outcome; no automatic resubmission is allowed.")
+                self.require_recovery("An order submission has an unresolved outcome; no automatic resubmission is allowed.",
+                                      runtime_reason='pending_intent_state_unresolved',
+                                      component=connector.name if connector is not None else None)
                 raise SubmissionBlocked("Unresolved order submission requires reconciliation.")
 
     def _track_submission_task(self, order=None):
@@ -1173,7 +1175,8 @@ class BotOwnership:
             failure = error
             if writing:
                 self._unresolved_intent_batch.update(staged)
-                self.require_recovery('An order submission has an unresolved outcome; no automatic resubmission is allowed.')
+                self.require_recovery('An order submission has an unresolved outcome; no automatic resubmission is allowed.',
+                                      runtime_reason='intent_batch_write_unconfirmed')
             else:
                 for identity in staged:
                     self._release_unsent_admission(identity)

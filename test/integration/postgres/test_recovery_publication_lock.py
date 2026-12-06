@@ -19,7 +19,7 @@ class WorkerOwner:
         pass
 
 
-@pytest.mark.parametrize('phase', ['finish_check', 'request_reset', 'finish_reset'])
+@pytest.mark.parametrize('phase', ['finish_check', 'worker_reset', 'finish_reset'])
 def test_slow_checkpoint_fingerprint_does_not_lock_out_status_publication(recovering, monkeypatch, phase):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
@@ -32,24 +32,24 @@ def test_slow_checkpoint_fingerprint_does_not_lock_out_status_publication(recove
         store.finish_check(owner, row, data, [], proof, blockers=[])
         check = store.get(row['id'])
         payload = dict(expected_version=0, check_id=row['id'], confirmation_token=check['result']['confirmation_token'])
-        if phase == 'finish_reset':
-            store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
-            row, data = store.claim(owner), store.snapshot()
+        store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
+        row, data = store.claim(owner), store.snapshot()
     physical = owner.check_owner()
     entered, release = threading.Event(), threading.Event()
     snapshot = store.snapshot
 
-    def slow_snapshot(connection=None):
+    def slow_snapshot(connection=None, **kwargs):
         if connection is not None:
             entered.set()
             assert release.wait(5), 'Test did not release the delayed ledger read'
-        return snapshot(connection)
+        return snapshot(connection, **kwargs)
 
     monkeypatch.setattr(store, 'snapshot', slow_snapshot)
 
     def finalize():
-        if phase == 'request_reset':
-            return store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
+        if phase == 'worker_reset':
+            started = store.operation_snapshot(row['payload'])
+            return store.validate_reset_snapshot(row, started)
         return getattr(store, phase)(WorkerOwner(owner), row, data, [], proof,
                                      **({'blockers': []} if phase == 'finish_check' else {}))
 
@@ -85,7 +85,7 @@ def test_slow_checkpoint_fingerprint_does_not_lock_out_status_publication(recove
             task.result(timeout=5)
 
 
-@pytest.mark.parametrize('phase', ['finish_check', 'request_reset', 'finish_reset'])
+@pytest.mark.parametrize('phase', ['finish_check', 'worker_reset', 'finish_reset'])
 def test_risk_drift_during_precomputed_checkpoint_proof_is_still_rejected(recovering, monkeypatch, phase):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     store, owner = recovering
@@ -97,15 +97,14 @@ def test_risk_drift_during_precomputed_checkpoint_proof_is_still_rejected(recove
         store.finish_check(owner, row, data, [], proof, blockers=[])
         check = store.get(row['id'])
         payload = dict(expected_version=0, check_id=row['id'], confirmation_token=check['result']['confirmation_token'])
-        if phase == 'finish_reset':
-            store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
-            row, data = store.claim(owner), store.snapshot()
+        store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
+        row, data = store.claim(owner), store.snapshot()
     snapshot = store.snapshot
     changed = False
 
-    def read_then_change(connection=None):
+    def read_then_change(connection=None, **kwargs):
         nonlocal changed
-        result = snapshot(connection)
+        result = snapshot(connection, **kwargs)
         if connection is not None and not changed:
             changed = True
             # Separate connection changes authority after the bulk read. It
@@ -116,15 +115,16 @@ def test_risk_drift_during_precomputed_checkpoint_proof_is_still_rejected(recove
     monkeypatch.setattr(store, 'snapshot', read_then_change)
     from hummingbot.model.bot_state_store import ControlConflict
     with pytest.raises(ControlConflict):
-        if phase == 'request_reset':
-            store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
+        if phase == 'worker_reset':
+            started = store.operation_snapshot(row['payload'])
+            store.validate_reset_snapshot(row, started)
         else:
             getattr(store, phase)(owner, row, data, [], proof,
                                   **({'blockers': []} if phase == 'finish_check' else {}))
     assert owner.check_owner()['recovery_state']['halt']
 
 
-def test_financial_change_racing_reset_acceptance_is_rechecked_before_any_repair(recovering, monkeypatch):
+def test_financial_change_after_worker_snapshot_is_rechecked_before_any_repair(recovering, monkeypatch):
     from sqlalchemy import update
 
     from hummingbot.model.bot_state_store import ControlConflict
@@ -138,19 +138,22 @@ def test_financial_change_racing_reset_acceptance_is_rechecked_before_any_repair
     store.finish_check(owner, row, data, [], proof, blockers=[])
     check = store.get(row['id'])
     payload = dict(expected_version=0, check_id=row['id'], confirmation_token=check['result']['confirmation_token'])
+    store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
+    claimed = store.claim(owner)
     snapshot = store.snapshot
 
-    def read_then_edit(connection=None):
-        result = snapshot(connection)
+    def read_then_edit(connection=None, **kwargs):
+        result = snapshot(connection, **kwargs)
         if connection is not None:
             with store.engine.begin() as db:
                 db.execute(update(Order).where(Order.id == 'o00000').values(price=101))
         return result
 
     monkeypatch.setattr(store, 'snapshot', read_then_edit)
-    store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
+    fresh = store.operation_snapshot(claimed['payload'])
     monkeypatch.setattr(store, 'snapshot', snapshot)
-    claimed, fresh = store.claim(owner), store.snapshot()
+    # The worker's proof still matches the review based on its original read.
+    store.validate_reset_snapshot(claimed, fresh)
     with pytest.raises(ControlConflict, match='recovery_state_changed'):
         store.finish_reset(owner, claimed, fresh, [], proof)
     assert owner.check_owner()['recovery_state']['halt']

@@ -240,6 +240,9 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             raise
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
+        await self._run_subscription_reader(self._read_public_messages(websocket_assistant))
+
+    async def _read_public_messages(self, websocket_assistant: WSAssistant):
         while True:
             try:
                 return await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
@@ -480,7 +483,10 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             async with asyncio.timeout(self._UNSUBSCRIBE_TIMEOUT):
                 await self._send_pair_unsubscribe(ws, symbol)
         except (Exception, asyncio.CancelledError) as error:
-            if ws is self._ws_assistant:
+            if self._retire_subscription_reader(ws):
+                self.logger().warning("Reconnecting the OKX perpetual public socket after incomplete unsubscribe for %s",
+                                      symbol)
+            elif ws is self._ws_assistant:
                 # Closing the socket clears partial subscriptions before reconnect.
                 try:
                     async with asyncio.timeout(self._UNSUBSCRIBE_TIMEOUT):

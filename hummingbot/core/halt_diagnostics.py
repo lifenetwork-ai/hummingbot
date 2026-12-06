@@ -89,6 +89,7 @@ CAUSES.update({code: ('risk', label, detail) for code, label, detail in (
 RUNTIME_REASONS = frozenset({
     'clock_task_stopped', 'connector_task_stopped', 'executor_action_listener_stopped',
     'controller_task_stopped', 'controller_task_failed', 'controller_data_failed', 'controller_task_stalled',
+    'pending_intent_state_unresolved', 'intent_batch_write_unconfirmed',
 } | {
     f'controller_{stage}_failed' for stage in (
         'position_mode_lock', 'position_mode_read', 'position_mode_change', 'position_mode_confirmation',

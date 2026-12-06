@@ -201,9 +201,22 @@ class RecoveryStore:
         check = self.get(payload['check_id'], connection)
         self._validate_preview(check, payload, state, actor, confirmed_at)
         current_snapshot = self.operation_snapshot(payload, connection) if current_snapshot is None else current_snapshot
-        if fingerprint({**current_snapshot, 'state': state}) != check['result']['_private']['fingerprint']:
-            _conflict('recovery_state_changed')
+        self._validate_preview_fingerprint(check, {**current_snapshot, 'state': state})
         return check
+
+    @staticmethod
+    def _validate_preview_fingerprint(check, snapshot):
+        if fingerprint(snapshot) != check['result']['_private']['fingerprint']:
+            _conflict('recovery_state_changed')
+
+    def validate_reset_snapshot(self, row, snapshot):
+        payload = row['payload']
+        actor = Principal(**row['result']['_private']['actor'])
+        with self.engine.connect() as connection:
+            check = self.get(payload['check_id'], connection)
+            state = self._state(connection)
+        self._validate_preview(check, payload, state, actor, confirmed_at=row['created_at'])
+        self._validate_preview_fingerprint(check, {**snapshot, 'state': state})
 
     def _existing_request(self, connection, key, digest):
         prior = connection.execute(select(AdminCommand).where(
@@ -248,31 +261,20 @@ class RecoveryStore:
                 prior = self._existing_request(connection, key, digest)
                 if prior is not None:
                     return prior
-            # A request only queues work. Stream the large checkpoint ledger
-            # before locking the publication/authority row. Reset finalization
-            # independently revalidates under financial-table locks; accepting
-            # a request can never certify a concurrent financial change.
-            preview = self.get(payload.get('check_id', ''), connection) if action == 'recovery_reset' else None
-            prepared, preparation_error = None, None
-            if (preview and uncertain_order_ids(preview['payload']) == identities
-                    and ((preview.get('result') or {}).get('verification') or {}).get('scope') == 'verified_checkpoint'):
-                try:
-                    observed = self._state(connection)
-                    self._validate_request_state(action, observed, payload, identities)
-                    self._validate_preview(preview, payload, observed, actor)
-                    prepared = self.operation_snapshot(payload, connection)
-                except (ControlConflict, RecoveryBlocked) as error:
-                    preparation_error = error.code
             state = self._state(connection, lock=True)
-            # Another caller can commit the same key during checkpoint preparation.
+            # Another caller can commit the same key while we wait for authority.
             prior = self._existing_request(connection, key, digest)
             if prior is not None:
                 return prior
             self._validate_request_state(action, state, payload, identities)
             if action == 'recovery_reset':
-                if preparation_error:
-                    _conflict(preparation_error)
-                self._checked_preview(connection, payload, state, current_snapshot=prepared, actor=actor)
+                preview = self.get(payload['check_id'], connection)
+                self._validate_preview(preview, payload, state, actor)
+                if (preview['result'].get('verification') or {}).get('scope') != 'verified_checkpoint':
+                    snapshot = self.operation_snapshot(payload, connection)
+                    self._validate_preview_fingerprint(preview, {**snapshot, 'state': state})
+                # The worker checks the checkpoint fingerprint before exchange
+                # reads and finalization checks it again under financial locks.
             identity = str(uuid.uuid4())
             private = dict(actor=asdict(actor), request_id=request_id,
                            owner_uuid=state['owner_uuid'], owner_generation=state['owner_generation'])

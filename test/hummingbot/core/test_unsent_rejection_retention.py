@@ -2,11 +2,16 @@
 import gc
 import weakref
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+import pytest
 
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.halt_diagnostics import halt_cause
+from hummingbot.core.order_submission_guard import SubmissionBlocked
 
 
 def rejected(identity):
@@ -51,3 +56,19 @@ def test_retained_cancelled_order_keeps_proof_until_shutdown_releases_it():
     captured.clear()
     gc.collect()
     assert len(owner.unsent_rejections) == 0
+
+
+def test_pending_intent_halt_preserves_its_runtime_cause():
+    owner = BotOwnership(MagicMock(), "test")
+    owner.connectors = {"okx": SimpleNamespace(name="okx", display_name="okx", in_flight_orders={})}
+    state = {}
+    owner._mutate_recovery = lambda update: update(state)
+    recorder = SimpleNamespace(sql_manager=SimpleNamespace(assert_persistence_healthy=MagicMock()))
+
+    with pytest.raises(SubmissionBlocked, match="Unresolved order submission"):
+        owner._check_intents(recorder, pending=[("unknown", "okx")])
+
+    cause = halt_cause(state)
+    assert cause["reason_code"] == "order_outcome_unknown"
+    assert cause["runtime_reason_code"] == "pending_intent_state_unresolved"
+    assert cause["component"] == "okx"

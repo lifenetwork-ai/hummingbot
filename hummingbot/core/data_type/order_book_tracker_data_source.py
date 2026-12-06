@@ -26,6 +26,7 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         self._message_queue: Dict[str, asyncio.Queue] = defaultdict(asyncio.Queue)
         self._ws_assistant: Optional[WSAssistant] = None
         self._subscriptions_ready = asyncio.Event()
+        self._public_reader: Optional[asyncio.Task] = None
         self._closing_subscription: Optional[WSAssistant] = None
         self._subscription_close_task: Optional[asyncio.Task[Optional[Exception]]] = None
 
@@ -296,6 +297,27 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
                     await self._process_message_for_unknown_channel(
                         event_message=data, websocket_assistant=websocket_assistant
                     )
+
+    async def _run_subscription_reader(self, read):
+        reader = self._public_reader = asyncio.create_task(read)
+        try:
+            await reader
+        except asyncio.CancelledError:
+            if self._public_reader is reader or asyncio.current_task().cancelling():
+                raise
+        finally:
+            if self._public_reader is reader:
+                self._public_reader = None
+
+    def _retire_subscription_reader(self, ws: WSAssistant) -> bool:
+        if ws is not self._ws_assistant or self._public_reader is None:
+            return False
+        # The listener owns the retired socket and retries closing it before reconnect.
+        self._subscriptions_ready.clear()
+        self._ws_assistant = None
+        reader, self._public_reader = self._public_reader, None
+        reader.cancel()
+        return True
 
     def _get_messages_queue_keys(self) -> List[str]:
         return [self._snapshot_messages_queue_key, self._diff_messages_queue_key, self._trade_messages_queue_key]

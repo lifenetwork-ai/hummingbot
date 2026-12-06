@@ -26,6 +26,7 @@ from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.halt_diagnostics import halt_cause
 from hummingbot.core.order_submission_guard import session_order_scope
 from hummingbot.model.exchange_credential import ExchangeCredential
 from hummingbot.model.market_state import MarketState
@@ -589,7 +590,9 @@ def test_intent_batch_commit_failure_keeps_every_order_behind_send_gate(native, 
     finally:
         event.remove(native.manager._session_cls, 'before_flush', inspect_flush)
     native.transport.call.assert_not_awaited()
-    assert native.store.read()['recovery_state']['halt']
+    cause = halt_cause(native.store.read()['recovery_state'])
+    assert cause['reason_code'] == 'order_outcome_unknown'
+    assert cause['runtime_reason_code'] == 'intent_batch_write_unconfirmed'
     assert not native.owner.allow_new_orders and not native.manager.persistence_healthy
     assert not native.owner.submission_tasks
     with native.manager.get_new_session() as db:
