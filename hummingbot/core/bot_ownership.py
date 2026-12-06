@@ -2488,8 +2488,8 @@ class BotOwnership:
         result, after = [], None
         for _ in range(max_pages):
             params = {"limit": "100"}
-            if after:
-                params["after"] = after
+            if after is not None:
+                params["after"] = str(after)
             response = await asyncio.wait_for(connector._api_get(path_url=OKX_OPEN_ORDERS_PATH, params=params,
                                                                  is_auth_required=True, limit_id=limit_id), timeout=5)
             code = str(response.get("code")) if isinstance(response, dict) else None
@@ -2498,13 +2498,22 @@ class BotOwnership:
             if code != "0" or not isinstance(response.get("data"), list):
                 raise SubmissionBlocked("Open-order reconciliation response is invalid.")
             page = response["data"]
+            if len(page) > 100:
+                raise SubmissionBlocked("Open-order pagination exceeded the requested page size.")
+            if after is not None or len(page) == 100:
+                ids = set()
+                for row in page:
+                    order_id = row.get("ordId") if isinstance(row, dict) else None
+                    if not isinstance(order_id, str) or not order_id.isascii() or not order_id.isdecimal():
+                        raise SubmissionBlocked("Open-order pagination returned an invalid order ID.")
+                    native_id = int(order_id)
+                    if native_id <= 0 or native_id in ids or (after is not None and native_id >= after):
+                        raise SubmissionBlocked("Open-order pagination did not progress.")
+                    ids.add(native_id)
             result.extend(page)
             if len(page) < 100:
                 return result
-            cursor = str(page[-1]["ordId"])
-            if cursor == after:
-                raise SubmissionBlocked("Open-order pagination did not progress.")
-            after = cursor
+            after = min(ids)
         raise SubmissionBlocked("Open-order reconciliation exceeded its bounded page count.")
 
     @staticmethod

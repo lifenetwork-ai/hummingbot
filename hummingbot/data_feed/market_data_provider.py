@@ -39,6 +39,7 @@ class MarketDataProvider:
                  rates_update_interval: int = 60):
         self.candles_feeds = {}  # Stores instances of candle feeds
         self._prepared_candles = {}
+        self._candle_stop_failures = []
         self._candle_users = {}
         self._owned_candles = set()
         self._optional_candles = set()
@@ -62,8 +63,15 @@ class MarketDataProvider:
     def stop(self):
         if self._book_recovery is not None:
             self._book_recovery.stop()
-        for candle_feed in (*self.candles_feeds.values(), *self._prepared_candles.values()):
-            candle_feed.stop()
+        retry = [feed for feed, _ in self._candle_stop_failures]
+        self._candle_stop_failures = []
+        for candle_feed in (*retry, *self.candles_feeds.values(), *self._prepared_candles.values()):
+            try:
+                candle_feed.stop()
+            except Exception as error:
+                # Preserve the failed feed for another stop attempt and let
+                # the remaining public I/O drain before surfacing the error.
+                self._candle_stop_failures.append((candle_feed, error))
         if self._rates_update_task:
             self._rates_update_task.cancel()
             self._retain_stopping_task(self._rates_update_task)
@@ -97,6 +105,8 @@ class MarketDataProvider:
             tasks = tuple(self._stopping_tasks)
             await asyncio.gather(*tasks, return_exceptions=True)
             self._stopping_tasks.difference_update(tasks)
+        if self._candle_stop_failures:
+            raise self._candle_stop_failures[0][1]
 
     def acquire_book_recovery(self, connector_name, trading_pairs, consumer, max_age):
         from hummingbot.data_feed.order_book_recovery import OrderBookRecovery

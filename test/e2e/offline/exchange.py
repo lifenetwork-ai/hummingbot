@@ -521,7 +521,11 @@ class Exchange:
                     rows.append(dict(order, state='live'))
                     self.cancel_pending_visibility[identity] -= 1
                     self.cancel_pending_visibility_served += 1
-            return self.ok(rows)
+            after = request.query.get("after")
+            if after is not None:
+                rows = [order for order in rows if int(order["ordId"]) < int(after)]
+            rows.sort(key=lambda order: int(order["ordId"]), reverse=True)
+            return self.ok(rows[:min(100, int(request.query.get("limit", "100")))])
         if path in ("/api/v5/trade/fills", "/api/v5/trade/fills-history"):
             if self.terminal_read_delay_seconds:
                 order = next((row for row in self.orders.values() if row['ordId'] == request.query.get('ordId')), None)

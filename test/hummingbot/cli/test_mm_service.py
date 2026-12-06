@@ -23,7 +23,7 @@ from hummingbot.core.mm_session import MMSession, MMSessionRequest
 from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
-from hummingbot.strategy_v2.utils.mm_spread import VolatilitySpreadConfig
+from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig, VolatilitySpreadConfig
 from hummingbot.strategy_v2.utils.quote_guard import QuoteGuard
 
 
@@ -204,7 +204,8 @@ async def test_failed_profile_cleanup_task_is_reaped_without_stopping_observer()
 
 
 @pytest.mark.asyncio
-async def test_manual_switch_keeps_current_orders_if_guard_expires_waiting_for_write_scope():
+@pytest.mark.parametrize('source', ['guard', 'candles'])
+async def test_manual_switch_keeps_current_orders_if_data_expires_waiting_for_write_scope(source):
     host, controllers, _ = await setup_host()
     row = running_row(host, controllers, now=1001)
     host.running = host.owner.allow_new_orders = True
@@ -213,12 +214,16 @@ async def test_manual_switch_keeps_current_orders_if_guard_expires_waiting_for_w
                                                       queued_at=1001, target={'id': 'replacement', 'generation': 0})
     task = asyncio.get_running_loop().create_future()
     task.set_result(None)
-    preparation = SimpleNamespace(identity=('replacement', 0), task=task, ready=True, guards_ready=True)
+    preparation = SimpleNamespace(identity=('replacement', 0), task=task, ready=True, guards_ready=True,
+                                  candles_ready=MagicMock(return_value=True))
     host.profile_switch = preparation
 
     @asynccontextmanager
     async def order_write_scope():
-        preparation.guards_ready = False
+        if source == 'guard':
+            preparation.guards_ready = False
+        else:
+            preparation.candles_ready.return_value = False
         yield
 
     host.owner.order_write_scope.side_effect = order_write_scope
@@ -245,7 +250,8 @@ async def test_busy_recorder_defers_promotion_but_can_reject_expired_switch(expi
     host.owner.order_write_scope.side_effect = lambda: gate
     host.owner.has_pending_risk = False
     host.profile_switch = SimpleNamespace(identity=('replacement', 0), task=asyncio.get_running_loop().create_future(),
-                                          ready=True, guards_ready=True, automatic=False, promoted=False, close=AsyncMock())
+                                          ready=True, guards_ready=True, candles_ready=MagicMock(return_value=True),
+                                          automatic=False, promoted=False, close=AsyncMock())
     host.profile_switch.task.set_result(None)
     if not expires:
         async def next_writer():
@@ -428,15 +434,54 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
 
 
 @pytest.mark.asyncio
+async def test_profile_preparation_waits_for_fresh_completed_candles(monkeypatch):
+    _, _, provider = await setup_host()
+    provider.time.return_value = 10_000
+    volatility = VolatilitySpreadConfig(enabled=True, length=2, max_age_seconds=120)
+    policy = SpreadPolicy(SpreadPolicyConfig(volatility=volatility))
+    config = CandlesConfig(connector='okx', trading_pair='LIFE-USDT', interval='1m', max_records=104)
+    feed = SimpleNamespace(ready=True, interval_in_seconds=60,
+                           _candles=[[stamp, 100, 101, 99, 100] for stamp in range(0, 6240, 60)])
+    provider.acquire_candle_feed.return_value = feed
+    warm = asyncio.Event()
+
+    async def warm_indicator():
+        warm.set()
+        return True
+
+    monkeypatch.setattr(profile_switch, 'prepare_natr', warm_indicator)
+    monkeypatch.setattr('hummingbot.strategy_v2.utils.mm_spread.natr_value', lambda frame, length: Decimal('.01'))
+    preparation = profile_switch.ProfileSwitchPreparation.__new__(profile_switch.ProfileSwitchPreparation)
+    preparation.candles_activated, preparation.candles, preparation.required_candles = False, [], []
+    preparation.provider = provider
+    preparation.controllers = [SimpleNamespace(config=SimpleNamespace(spread_policy=policy.config),
+                                               _spread_policy=policy, _spread_candle_config=lambda: config)]
+    task = asyncio.create_task(preparation._prepare_candles())
+    try:
+        await asyncio.wait_for(warm.wait(), 2)
+        assert not task.done()
+        feed._candles = [[stamp, 100, 101, 99, 100] for stamp in range(3760, 10_000, 60)]
+        await asyncio.wait_for(task, 2)
+        assert policy.multiplier(provider.time()) is not None
+        provider.time.return_value += 180
+        assert not preparation.candles_ready(refresh=False)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('promote', [False, True])
 async def test_profile_candle_upgrade_waits_for_cutover_and_reuses_the_prepared_feed(monkeypatch, promote):
     host, _, _ = await setup_host()
     provider = MarketDataProvider({})
+    monkeypatch.setattr(provider, 'time', lambda: 10_000)
     config = CandlesConfig(connector='okx', trading_pair='LIFE-USDT', interval='1m', max_records=116)
     larger = config.model_copy(update={'max_records': 132})
     current = MagicMock(max_records=116, ready=True)
     started = asyncio.Event()
-    candidate = MagicMock(max_records=132, ready=False)
+    candidate = MagicMock(max_records=132, ready=False, interval_in_seconds=60,
+                          _candles=[[stamp, 100, 101, 99, 100] for stamp in range(2080, 10_000, 60)])
     candidate.start.side_effect = started.set
     monkeypatch.setattr('hummingbot.data_feed.market_data_provider.CandlesFactory.get_candle',
                         MagicMock(side_effect=[current, candidate]))
@@ -448,10 +493,11 @@ async def test_profile_candle_upgrade_waits_for_cutover_and_reuses_the_prepared_
     preparation = profile_switch.ProfileSwitchPreparation.__new__(profile_switch.ProfileSwitchPreparation)
     preparation.identity, preparation.promoted = (session.id, session.generation), False
     preparation.provider, preparation.candles, preparation.references = provider, [], {}
+    preparation.required_candles = []
     preparation.candles_activated = False
     preparation.guard_task, preparation.history, preparation.history_scope = None, None, ()
-    policy = SimpleNamespace(volatility=VolatilitySpreadConfig(enabled=True, length=30))
-    preparation.controllers = [SimpleNamespace(config=SimpleNamespace(spread_policy=policy),
+    policy = SpreadPolicy(SpreadPolicyConfig(volatility=VolatilitySpreadConfig(enabled=True, length=30)))
+    preparation.controllers = [SimpleNamespace(config=SimpleNamespace(spread_policy=policy.config), _spread_policy=policy,
                                                _spread_candle_config=lambda: larger)]
     preparation.task = asyncio.create_task(preparation._prepare_candles())
     host.profile_switch = preparation
@@ -493,10 +539,11 @@ async def test_profile_preparation_overlaps_reference_books_volatility_and_guard
     configs = host.mm_effective_config(host.mm_session)['controller_config_overrides']
     for config in configs:
         config['quote_guards'] = dict(enabled=True, mode='strict', max_deviation_bps='200', resume_deviation_bps='100')
-        config['spread_policy'] = {'volatility': {'enabled': True}}
+        config['spread_policy'] = {'volatility': {'enabled': True, 'interval': '1s'}}
     books_started, release_books, books_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
     indicator_started = asyncio.Event()
-    feed = SimpleNamespace(ready=False)
+    feed = SimpleNamespace(ready=False, interval_in_seconds=1,
+                           _candles=[[stamp, 100, 101, 99, 100] for stamp in range(884, 1000)])
 
     async def acquire_books(name, pairs, consumer):
         books_started.set()

@@ -49,6 +49,7 @@ def test_profile_activation_respects_halt_received_while_waiting(owned, manual, 
         ready = owned.loop.create_future()
         ready.set_result(None)
         host.profile_switch = SimpleNamespace(identity=(target, 0), task=ready, ready=True, guards_ready=True,
+                                              candles_ready=lambda **_: True,
                                               promoted=False, automatic=False, close=AsyncMock())
     row = host.store.read()
     entered, resume = asyncio.Event(), threading.Event()

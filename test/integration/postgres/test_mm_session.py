@@ -112,6 +112,7 @@ async def test_session_observer_retries_the_same_transition_after_contention(ses
             ready = asyncio.get_running_loop().create_future()
             ready.set_result(None)
             preparation = SimpleNamespace(identity=(target["session_id"], 0), task=ready, ready=True, guards_ready=True,
+                                          candles_ready=lambda **_: True,
                                           promoted=False, automatic=False)
             host.profile_switch = preparation
             row = await owner.observe_state()

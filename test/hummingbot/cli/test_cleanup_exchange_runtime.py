@@ -478,6 +478,36 @@ async def test_cleanup_cannot_treat_an_unidentifiable_venue_order_as_absent(inco
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('last_page', ['replay', 'newer', 'older', 'empty'])
+async def test_cleanup_validates_the_cursor_before_accepting_a_short_page(last_page):
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.order_submission_guard import SubmissionBlocked
+
+    instance, connector = runtime()
+    instance.owner._open_orders = BotOwnership._open_orders
+    instance.owner.cleanup_operation_id = 'disconnect'
+    instance.store.disconnect_matches_native_orders = Mock(return_value=False)
+    first = [dict(instId='BTC-USDT-SWAP', ordId=str(order_id), clOrdId='') for order_id in range(200, 100, -1)]
+    final = {
+        'replay': first[:-1],
+        'newer': [dict(first[0], ordId='201')],
+        'older': [dict(first[-1], ordId='100')],
+        'empty': [],
+    }[last_page]
+    connector._api_get.side_effect = [{'code': '0', 'data': rows} for rows in ([], first, final)]
+    if last_page in ('replay', 'newer'):
+        with pytest.raises(SubmissionBlocked, match='Open-order pagination'):
+            await instance.cancel_orders()
+        instance.store.disconnect_matches_native_orders.assert_not_called()
+        instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
+    else:
+        await instance.cancel_orders()
+        assert len(instance.store.disconnect_matches_native_orders.call_args.args[-1]) == len(first) + len(final)
+        instance.core.trade_fill_db.assert_persistence_healthy.assert_called_once()
+    assert connector._api_get.await_args.kwargs['params']['after'] == '101'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('phase', ['initial', 'final'])
 async def test_open_order_rate_limit_keeps_cleanup_retryable(phase):
     from hummingbot.connector.okx_order_status import OKXRateLimitError

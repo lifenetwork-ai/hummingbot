@@ -55,6 +55,31 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         mock_candles_feed.stop.assert_called_once()
         self.assertEqual(len(self.provider.candles_feeds), 0)
 
+    async def test_stop_drains_other_resources_before_reporting_a_candle_failure(self):
+        broken = MagicMock()
+        broken.stop.side_effect = [OSError('candle stop failed'), None]
+        prepared = MagicMock()
+        self.provider.candles_feeds['current'] = broken
+        self.provider._prepared_candles[object(), 'upgrade'] = prepared
+        rates = asyncio.create_task(asyncio.Event().wait())
+        release = asyncio.create_task(asyncio.Event().wait())
+        self.provider._rates_update_task = rates
+        self.provider._reference_release_tasks['reference'] = release
+        try:
+            self.provider.stop()
+            with self.assertRaisesRegex(OSError, 'candle stop failed'):
+                await self.provider.wait_closed()
+            prepared.stop.assert_called_once()
+            self.assertTrue(rates.cancelled() and release.cancelled())
+            self.provider.stop()
+            await self.provider.wait_closed()
+            self.assertEqual(broken.stop.call_count, 2)
+            prepared.stop.assert_called_once()
+        finally:
+            rates.cancel()
+            release.cancel()
+            await asyncio.gather(rates, release, return_exceptions=True)
+
     def test_get_order_book(self):
         self.mock_connector.get_order_book.return_value = "mock_order_book"
         result = self.provider.get_order_book("mock_connector", "BTC-USDT")

@@ -1004,6 +1004,8 @@ class ServiceHost:
             return row
         elif not preparation.ready:
             error = 'profile_preparation_unavailable'
+        elif not preparation.candles_ready():
+            return row
         else:
             deadline = pending['queued_at'] + PROFILE_SWITCH_PREPARE_SECONDS
             if expiry is not None:
@@ -1014,6 +1016,8 @@ class ServiceHost:
                 return row
         async with AsyncExitStack() as writes:
             if not error and not await _acquire_observer_write(writes, self.owner.order_write_scope()):
+                return row
+            if not error and not preparation.candles_ready(refresh=False):
                 return row
             if not error and wait_for_guards and not preparation.guards_ready:
                 return row  # The sample may have expired while waiting for the writer.
@@ -1256,7 +1260,7 @@ class ServiceHost:
                                 and not self.stop.is_set()
                                 and not any((row['recovery_state'] or {}).get(key) for key in ('halt', 'pending_mutations')))
             if keep_market_data and self.profile_switch.automatic:
-                preparation_ready = self.profile_switch.ready
+                preparation_ready = self.profile_switch.ready and self.profile_switch.candles_ready(refresh=False)
                 self.log.log(logging.INFO if preparation_ready else logging.WARNING,
                              "Random MM profile cutover selected market data reuse",
                              extra={"event": "mm_random_profile_cutover", "step_index": self.mm_session.step_index,

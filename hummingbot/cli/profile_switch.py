@@ -26,6 +26,7 @@ class ProfileSwitchPreparation:
             if config.references:
                 self.references.setdefault(config.reference_connector, set()).update(ref.pair for ref in config.references)
         self.candles = []
+        self.required_candles = []
         self.candles_activated = False
         self.guard_samples = {}
         self.wake_observer = wake_observer
@@ -71,6 +72,18 @@ class ProfileSwitchPreparation:
                 return False
         return True
 
+    def candles_ready(self, *, refresh=True):
+        if self.required_candles:
+            now = self.provider.time()
+            for policy, feed in self.required_candles:
+                if not feed.ready:
+                    return False
+                if refresh:
+                    policy.refresh(feed, now)
+                if policy.multiplier(now) is None:
+                    return False
+        return True
+
     async def prepare(self):
         async with asyncio.timeout(PREPARE_SECONDS):
             async with asyncio.TaskGroup() as tasks:
@@ -84,9 +97,11 @@ class ProfileSwitchPreparation:
                         controller._fresh_price(config.connector_name, config.trading_pair, config.initial_anchor)
                         for reference in config.references:
                             controller._fresh_price(config.reference_connector, reference.pair)
-                    break
+                    if self.candles_ready():
+                        return
                 except (ValueError, EnvironmentError):
-                    await asyncio.sleep(.1)
+                    pass
+                await asyncio.sleep(.1)
 
     async def _prepare_reference_books(self, name, pairs):
         connector = self.provider.get_connector_with_fallback(name)
@@ -100,7 +115,7 @@ class ProfileSwitchPreparation:
             await asyncio.sleep(.2)
 
     async def _prepare_candles(self):
-        configs, required = {}, set()
+        configs, required = {}, {}
         for controller in self.controllers:
             volatility = controller.config.spread_policy.volatility
             if not volatility.enabled:
@@ -110,16 +125,14 @@ class ProfileSwitchPreparation:
             if key not in configs or config.max_records > configs[key].max_records:
                 configs[key] = config
             if volatility.on_unavailable == 'wait':
-                required.add(key)
-        feeds = []
+                required.setdefault(key, []).append(controller._spread_policy)
         for key, config in configs.items():
             self.candles.append(config)
             feed = self.provider.acquire_candle_feed(config, self, prepare=not self.candles_activated)
-            if key in required:
-                feeds.append(feed)
-        if self.candles and not await prepare_natr() and feeds:
+            self.required_candles.extend((policy, feed) for policy in required.get(key, ()))
+        if self.candles and not await prepare_natr() and self.required_candles:
             raise OSError('Profile volatility indicator unavailable')
-        while not all(feed.ready for feed in feeds):
+        while not self.candles_ready():
             await asyncio.sleep(.1)
 
     async def sample_guards(self):
