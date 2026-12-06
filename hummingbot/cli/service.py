@@ -1033,7 +1033,8 @@ class ServiceHost:
                 self.store.finish_profile_switch, owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
                 target_id=target_id, error=error, advisory_lock=self.owner._advisory_lock_exists(),
                 halt_pending=lambda: self.owner.has_pending_risk,
-                candle_deadline=None if error else preparation.candle_deadline))
+                candle_deadline=None if error else preparation.candle_deadline,
+                guards_ready=(lambda: preparation.guards_ready) if wait_for_guards else None))
         if promoted and preparation is not None:
             preparation.promoted = True
         if cancelled is not None:

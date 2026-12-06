@@ -16,6 +16,7 @@ import hummingbot.connector.derivative.okx_perpetual.okx_perpetual_web_utils as 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.test_support.perpetual_derivative_test import AbstractPerpetualDerivativeTests
 from hummingbot.connector.trading_rule import TradingRule
+from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 from hummingbot.core.data_type.funding_info import FundingInfo
@@ -46,6 +47,33 @@ class OkxPerpetualDerivativeTests(
 
     def _is_logged(self, log_level: str, message: str) -> bool:
         return any(record.levelname == log_level and record.getMessage() == message for record in self.log_records)
+
+    async def test_open_order_list_has_capacity_when_order_details_quota_is_full(self):
+        detail_id = web_utils.get_rest_api_limit_id_for_endpoint('GET', '/api/v5/trade/order')
+        list_id = web_utils.get_rest_api_limit_id_for_endpoint('GET', '/api/v5/trade/orders-pending')
+        throttler = self.exchange._throttler
+        detail_limit, _ = throttler.get_related_limits(detail_id)
+
+        async def request(*, throttler_limit_id, **kwargs):
+            self.assertTrue(kwargs['url'].endswith('/api/v5/trade/orders-pending'))
+            self.assertEqual(throttler_limit_id, list_id)
+            async with throttler.execute_task(throttler_limit_id):
+                return {'code': '0', 'data': []}
+
+        with (
+            patch('hummingbot.core.api_throttler.async_request_context_base.time') as clock,
+            patch('hummingbot.core.api_throttler.async_throttler.time', clock),
+            patch.object(self.exchange._web_assistants_factory, 'get_rest_assistant') as assistant,
+        ):
+            clock.time.return_value = 1000
+            assistant.return_value.execute_request.side_effect = request
+            for _ in range(detail_limit.limit):
+                async with throttler.execute_task(detail_id):
+                    pass
+            self.assertFalse(throttler.execute_task(detail_id).within_capacity())
+            self.assertEqual(await BotOwnership._open_orders(self.exchange), [])
+            list_limit, _ = throttler.get_related_limits(list_id)
+            self.assertEqual((list_limit.limit, list_limit.time_interval), (60, 2))
 
     async def test_cancel_51400_waits_for_terminal_readback_and_does_not_reopen_cancelled_order(self):
         order = InFlightOrder(client_order_id="cancel-race", exchange_order_id="1", trading_pair=self.trading_pair,

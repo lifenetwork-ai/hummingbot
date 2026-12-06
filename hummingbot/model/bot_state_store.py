@@ -511,7 +511,7 @@ class BotStateStore:
         return remaining
 
     def finish_profile_switch(self, *, owner_uuid, owner_generation, target_id, error=None, advisory_lock=None,
-                              halt_pending=None, candle_deadline=None):
+                              halt_pending=None, candle_deadline=None, guards_ready=None):
         from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS, MMSession
         from hummingbot.model.mm_event import record_transition
 
@@ -552,7 +552,8 @@ class BotStateStore:
             elif now >= prepare_deadline:
                 error = error or 'profile_preparation_unavailable'
             if not error:
-                if candle_deadline is not None and now >= candle_deadline:
+                if ((candle_deadline is not None and now >= candle_deadline)
+                        or (guards_ready is not None and not guards_ready())):
                     return None  # A fresh sample can still promote the same pending request.
                 target = {**pending['target'], 'catalogue': session['catalogue']}
                 if recovery.get('volatility_defense') is not None:
@@ -591,6 +592,9 @@ class BotStateStore:
                                  and connection.scalar(select(database_clock)) >= candle_deadline)
                 connection.rollback()
                 return None if stale_candles else False
+            if not error and guards_ready is not None and not guards_ready():
+                connection.rollback()
+                return None
             return not error
 
     def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change,

@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import event, text
 
+from controllers.market_making.life_mm import ProfileGuardSample
+from hummingbot.cli.profile_switch import ProfileSwitchPreparation
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.mm_session import MMSessionRequest
@@ -21,7 +23,8 @@ owned = owned_fixture
 
 
 @pytest.mark.parametrize('wait', ['row', 'history'])
-def test_profile_switch_rechecks_candle_deadline_after_postgres_waits(owned, wait):
+@pytest.mark.parametrize('source', ['candles', 'expired_guard', 'unready_guard'])
+def test_profile_switch_rechecks_market_data_after_postgres_waits(owned, wait, source):
     host = shutdown_host(owned, reconciliation_core(owned))
     host.engine, host.store = owned.engine, owned.store
     catalogue = owned.loop.run_until_complete(MMProfilesConfig.load(CATALOGUE))
@@ -42,9 +45,18 @@ def test_profile_switch_rechecks_candle_deadline_after_postgres_waits(owned, wai
     target = command['session_id']
     ready = owned.loop.create_future()
     ready.set_result(None)
-    preparation = SimpleNamespace(identity=(target, 0), task=ready, ready=True, guards_ready=True,
-                                  promoted=False, automatic=False, close=AsyncMock())
-    preparation.candles_ready = lambda **_: time.time() < preparation.candle_deadline
+    if source == 'candles':
+        preparation = SimpleNamespace(identity=(target, 0), task=ready, ready=True, guards_ready=True,
+                                      promoted=False, automatic=False, close=AsyncMock())
+        preparation.candles_ready = lambda **_: time.time() < preparation.candle_deadline
+    else:
+        preparation = ProfileSwitchPreparation.__new__(ProfileSwitchPreparation)
+        preparation.identity, preparation.task = (target, 0), ready
+        preparation.promoted = preparation.automatic = False
+        preparation.close = AsyncMock()
+        preparation.strict_guards = [SimpleNamespace(config=SimpleNamespace(id='spot', max_data_age_seconds=5))]
+        preparation.required_candles = []
+        book, connector = object(), object()
     host.profile_switch = preparation
     row = host.store.read()
     entered, resume = asyncio.Event(), threading.Event()
@@ -62,11 +74,22 @@ def test_profile_switch_rechecks_candle_deadline_after_postgres_waits(owned, wai
         locker = owned.engine.connect() if wait == 'row' else None
         if locker is not None:
             locker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
-        preparation.candle_deadline = time.time() + 2
+        if source == 'candles':
+            preparation.candle_deadline = time.time() + 2
+        else:
+            preparation.guard_samples = {'spot': ProfileGuardSample(time.monotonic(), connector, book, True)}
         task = asyncio.create_task(host.observe_profile_switch(row))
         try:
             await asyncio.wait_for(entered.wait(), 3)
-            await asyncio.sleep(max(0, preparation.candle_deadline - time.time()) + .05)
+            if source == 'candles':
+                await asyncio.sleep(max(0, preparation.candle_deadline - time.time()) + .05)
+            elif source == 'expired_guard':
+                sample = preparation.guard_samples['spot']
+                await asyncio.sleep(max(0, sample.sampled_at + 1.05 - time.monotonic()))
+                assert not preparation.guards_ready
+            else:
+                preparation.guard_samples = {'spot': ProfileGuardSample(time.monotonic(), connector, book, False)}
+                assert not preparation.guards_ready
         finally:
             if locker is not None:
                 locker.close()
@@ -78,7 +101,10 @@ def test_profile_switch_rechecks_candle_deadline_after_postgres_waits(owned, wai
         assert pending['recovery_state']['mm_profile_switch']['target']['id'] == target
         assert admin.command_by_id(command['id'])['status'] == command['status']
         assert not session_events(host.store, old_id, event_type='session_switched')['items']
-        preparation.candle_deadline = time.time() + 10
+        if source == 'candles':
+            preparation.candle_deadline = time.time() + 10
+        else:
+            preparation.guard_samples = {'spot': ProfileGuardSample(time.monotonic(), connector, book, True)}
         await host.observe_profile_switch(await host.owner.observe_state())
         assert preparation.promoted and host.store.read()['mm_session']['id'] == target
 

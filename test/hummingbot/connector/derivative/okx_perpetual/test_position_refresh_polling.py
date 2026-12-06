@@ -209,8 +209,10 @@ async def test_spot_post_fill_balance_can_refresh_while_order_status_waits():
     import time
 
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+    from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 
     connector = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    connector._web_assistants_factory._connections_factory = object.__new__(ConnectionsFactory)
     balances = asyncio.Queue()
     entered, release = asyncio.Event(), asyncio.Event()
 

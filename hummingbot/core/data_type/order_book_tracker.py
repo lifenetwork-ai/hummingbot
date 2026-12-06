@@ -262,6 +262,7 @@ class OrderBookTracker:
         self._order_book_snapshot_router_task: Optional[asyncio.Task] = None
         self._update_last_trade_prices_task: Optional[asyncio.Task] = None
         self._order_book_stream_listener_task: Optional[asyncio.Task] = None
+        self._stopping_subscriptions: set[asyncio.Task] = set()
 
         # Metrics tracking
         self._metrics: OrderBookTrackerMetrics = OrderBookTrackerMetrics()
@@ -347,13 +348,22 @@ class OrderBookTracker:
         if self._update_last_trade_prices_task is not None:
             self._update_last_trade_prices_task.cancel()
             self._update_last_trade_prices_task = None
-        if self._order_book_stream_listener_task is not None:
-            self._order_book_stream_listener_task.cancel()
+        listener = self._order_book_stream_listener_task
+        if listener is not None:
+            self._order_book_stream_listener_task = None
+            self._stopping_subscriptions.add(listener)
+            listener.add_done_callback(self._stopping_subscriptions.discard)
+            listener.cancel()
         if len(self._tracking_tasks) > 0:
             for _, task in self._tracking_tasks.items():
                 task.cancel()
             self._tracking_tasks.clear()
         self._order_books_initialized.clear()
+
+    async def wait_for_subscription_close(self):
+        if self._stopping_subscriptions:
+            # A cancelled shutdown waiter must leave the WebSocket close running.
+            await asyncio.wait(tuple(self._stopping_subscriptions))
 
     async def wait_ready(self):
         await self._order_books_initialized.wait()

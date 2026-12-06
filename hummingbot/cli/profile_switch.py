@@ -65,9 +65,11 @@ class ProfileSwitchPreparation:
 
     @property
     def guards_ready(self):
+        # The profile switch transaction can inspect this snapshot on the DB worker.
+        samples = self.guard_samples
         for controller in self.strict_guards:
             config = controller.config
-            sample = self.guard_samples.get(config.id)
+            sample = samples.get(config.id)
             if sample is None or not sample.ready or not sample.is_fresh(config.max_data_age_seconds):
                 return False
         return True
@@ -143,8 +145,8 @@ class ProfileSwitchPreparation:
     async def sample_guards(self):
         while True:
             was_ready = self.guards_ready
-            for controller in self.strict_guards:
-                self.guard_samples[controller.config.id] = controller.sample_profile_guard()
+            self.guard_samples = {controller.config.id: controller.sample_profile_guard()
+                                  for controller in self.strict_guards}
             if self.wake_observer is not None and not was_ready and self.guards_ready:
                 self.wake_observer()
             await asyncio.sleep(.25)

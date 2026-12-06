@@ -236,6 +236,12 @@ def _build_private_pair_specific_rate_limits(trading_pairs: List[str]) -> List[R
 def _build_private_general_rate_limits() -> List[RateLimit]:
     rate_limits = [
         RateLimit(
+            limit_id=get_rest_api_limit_id_for_endpoint(method=CONSTANTS.REST_GET_OPEN_ORDERS[CONSTANTS.METHOD],
+                                                        endpoint=CONSTANTS.REST_GET_OPEN_ORDERS[CONSTANTS.ENDPOINT]),
+            limit=CONSTANTS.RATE_LIMIT_GET_OPEN_ORDERS,
+            time_interval=CONSTANTS.TWO_SECONDS,
+        ),
+        RateLimit(
             limit_id=get_rest_api_limit_id_for_endpoint(method=CONSTANTS.REST_QUERY_ACTIVE_ORDER[CONSTANTS.METHOD],
                                                         endpoint=CONSTANTS.REST_QUERY_ACTIVE_ORDER[CONSTANTS.ENDPOINT]),
             limit=CONSTANTS.RATE_LIMIT_QUERY_ACTIVE_ORDER,

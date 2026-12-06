@@ -100,6 +100,58 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(broken.stop_network.await_count, 2)
         healthy.stop_network.assert_awaited_once()
 
+    async def test_public_okx_shutdown_waits_for_websocket_close_even_after_waiter_cancellation(self):
+        connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        tracker = connector.order_book_tracker
+        source = tracker.data_source
+        listening, disconnecting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def read(**_):
+            listening.set()
+            await asyncio.Event().wait()
+
+        async def disconnect():
+            disconnecting.set()
+            await release.wait()
+
+        websocket = MagicMock(disconnect=AsyncMock(side_effect=disconnect))
+        with (
+            patch.object(source, '_connected_websocket_assistant', return_value=websocket),
+            patch.object(source, '_subscribe_channels'),
+            patch.object(source, '_process_websocket_messages', side_effect=read),
+        ):
+            listener = tracker._order_book_stream_listener_task = asyncio.create_task(source.listen_for_subscriptions())
+            self.provider._non_trading_connectors['okx'] = connector
+            closing = None
+            try:
+                await asyncio.wait_for(listening.wait(), 2)
+                self.provider.stop()
+                _, stopping = self.provider._non_trading_connector_stops[id(connector)]
+                closing = asyncio.create_task(self.provider.wait_closed())
+                await asyncio.wait_for(disconnecting.wait(), 2)
+                self.assertFalse(stopping.done())
+
+                closing.cancel()
+                await asyncio.gather(closing, return_exceptions=True)
+                self.provider.stop()
+                _, retry = self.provider._non_trading_connector_stops[id(connector)]
+                await asyncio.sleep(0)
+                self.assertFalse(retry.done())
+                self.assertFalse(listener.done())
+
+                release.set()
+                await asyncio.wait_for(self.provider.wait_closed(), 2)
+                self.assertTrue(listener.cancelled())
+                self.assertFalse(self.provider._non_trading_connector_stops)
+                websocket.disconnect.assert_awaited_once()
+            finally:
+                release.set()
+                if not disconnecting.is_set():
+                    listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+                if closing is not None:
+                    await asyncio.gather(closing, return_exceptions=True)
+
     def test_get_order_book(self):
         self.mock_connector.get_order_book.return_value = "mock_order_book"
         result = self.provider.get_order_book("mock_connector", "BTC-USDT")

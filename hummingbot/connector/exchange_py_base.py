@@ -857,6 +857,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         if self._lost_orders_update_task is not None:
             self._lost_orders_update_task.cancel()
             self._lost_orders_update_task = None
+        await self.order_book_tracker.wait_for_subscription_close()
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """

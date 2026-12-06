@@ -1504,7 +1504,7 @@ class GeminiExchangeTests(TestCase):
         fake_ws = _ScriptedWSAssistant()
         trading_exchange._web_assistants_factory.get_ws_assistant = AsyncMock(return_value=fake_ws)
         # stub the network-touching components the base lifecycle starts/stops
-        trading_exchange._order_book_tracker = MagicMock()
+        trading_exchange._order_book_tracker = MagicMock(wait_for_subscription_close=AsyncMock())
         trading_exchange._user_stream_tracker = AsyncMock()
         trading_exchange._user_stream_tracker.data_source.last_recv_time = 1.0
         trading_exchange._create_user_stream_tracker_task = lambda: None

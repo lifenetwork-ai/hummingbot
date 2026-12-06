@@ -7,11 +7,14 @@ import pytest_asyncio
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.core.data_type.order_book import OrderBook
+from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 
 
 @pytest_asyncio.fixture
 async def exchange():
     connector = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
+    # Teardown must only close sessions created by this fixture's event loop.
+    connector._web_assistants_factory._connections_factory = object.__new__(ConnectionsFactory)
     try:
         yield connector
     finally:

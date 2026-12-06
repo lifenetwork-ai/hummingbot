@@ -112,6 +112,8 @@ REST_GET_WALLET_BALANCE = {METHOD: GET,
                            ENDPOINT: f"/api/{REST_API_VERSION}/account/balance"}
 REST_GET_ACCOUNT_CONFIG = {METHOD: GET,
                            ENDPOINT: f"/api/{REST_API_VERSION}/account/config"}
+REST_GET_OPEN_ORDERS = {METHOD: GET,
+                        ENDPOINT: f"/api/{REST_API_VERSION}/trade/orders-pending"}
 REST_GET_TRADE_FEES = {METHOD: GET, ENDPOINT: f"/api/{REST_API_VERSION}/account/trade-fee"}
 REST_SET_POSITION_MODE = {METHOD: POST,
                           ENDPOINT: f"/api/{REST_API_VERSION}/account/set-position-mode"}
@@ -173,6 +175,7 @@ RATE_LIMIT_INDEX_TICKERS = 20
 
 # Private general endpoint rate limits
 RATE_LIMIT_QUERY_ACTIVE_ORDER = 60  # per 2 seconds
+RATE_LIMIT_GET_OPEN_ORDERS = 60  # per 2 seconds per account
 RATE_LIMIT_PLACE_ACTIVE_ORDER = 60  # per 2 seconds
 RATE_LIMIT_CANCEL_ACTIVE_ORDER = 60  # per 2 seconds
 RATE_LIMIT_SET_LEVERAGE = 20  # per 2 seconds
