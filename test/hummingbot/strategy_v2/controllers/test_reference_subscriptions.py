@@ -6,14 +6,15 @@ import pytest
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.core.web_assistant.connections.data_types import WSResponse
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("blocked_channel", "unsubscribe_fails"), [
-    ("trades", False), ("books", False), ("books", True),
-], ids=["first-write-already-received", "between-channels", "rollback-write-fails"])
-async def test_cancelled_spot_reference_subscription_releases_channels_already_sent(blocked_channel, unsubscribe_fails):
+@pytest.mark.parametrize(("blocked_channel", "rollback"), [
+    ("trades", "ack"), ("books", "ack"), ("books", "write-fails"), ("books", "ack-missing"),
+], ids=["first-write-already-received", "between-channels", "rollback-write-fails", "rollback-ack-missing"])
+async def test_cancelled_spot_reference_subscription_releases_channels_already_sent(monkeypatch, blocked_channel, rollback):
     pair = "BTC-USDT"
     connector = OkxExchange(okx_api_key="", okx_secret_key="", okx_passphrase="",
                             trading_pairs=["LIFE-USDT"], trading_required=False)
@@ -23,25 +24,31 @@ async def test_cancelled_spot_reference_subscription_releases_channels_already_s
     source = tracker.data_source
     channels = set()
     writing, closed = asyncio.Event(), asyncio.Event()
+    replies = asyncio.Queue()
 
     async def send(request):
-        for channel in request.payload["args"]:
-            assert channel["instId"] == pair
-            if request.payload["op"] == "unsubscribe":
-                if unsubscribe_fails:
+        payload = request.payload
+        for arg in payload["args"]:
+            assert arg["instId"] == pair
+            channel = arg["channel"]
+            if payload["op"] == "unsubscribe":
+                if rollback == "write-fails":
                     raise ConnectionError("socket write failed")
-                channels.discard(channel["channel"])
-            elif channel["channel"] == blocked_channel:
+                channels.discard(channel)
+                if rollback == "ack-missing":
+                    continue
+            elif channel == blocked_channel:
                 if blocked_channel == "trades":
                     channels.add("trades")
                 writing.set()
                 await asyncio.Future()
             else:
-                channels.add(channel["channel"])
+                channels.add(channel)
+            replies.put_nowait(WSResponse(data={"id": payload["id"], "event": payload["op"], "arg": arg}))
 
     async def read():
-        await asyncio.Event().wait()
-        yield
+        while True:
+            yield await replies.get()
 
     def disconnect():
         channels.clear()
@@ -62,14 +69,16 @@ async def test_cancelled_spot_reference_subscription_releases_channels_already_s
         task = asyncio.create_task(provider.acquire_order_books("okx", [pair], owner))
         await asyncio.wait_for(writing.wait(), 3)
         assert channels == {"trades"}
+        if rollback == "ack-missing":
+            monkeypatch.setattr(source, "_PUBLIC_SUBSCRIPTION_TIMEOUT", 0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         await provider.release_order_books("okx", [pair], owner)
-        if unsubscribe_fails:
+        if rollback != "ack":
             await asyncio.wait_for(closed.wait(), 3)
         assert not channels
-        assert socket.disconnect.await_count == int(unsubscribe_fails)
+        assert socket.disconnect.await_count == int(rollback != "ack")
         assert ("okx", pair) not in provider._reference_book_owned
         assert connector.trading_pairs == ["LIFE-USDT"]
     finally:
