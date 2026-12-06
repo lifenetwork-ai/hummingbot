@@ -689,6 +689,180 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await connector.stop_network()
 
+    async def test_failed_startup_snapshot_retries_without_blocking_another_pair(self):
+        pair, other = 'BTC-USDT', 'ETH-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=[pair], trading_required=False)
+        provider = MarketDataProvider({'okx': connector})
+        tracker = connector.order_book_tracker
+        source = tracker.data_source
+        socket = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+        first_failed, retry_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def snapshot(trading_pair):
+            if trading_pair == pair:
+                if not first_failed.is_set():
+                    first_failed.set()
+                    raise OSError("initial snapshot unavailable")
+                retry_started.set()
+                await release.wait()
+            return OrderBook()
+
+        async def read(**_):
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', side_effect=lambda trading_pair: trading_pair),
+            patch.object(source, '_connected_websocket_assistant', return_value=socket),
+            patch.object(source, '_process_websocket_messages', side_effect=read),
+            patch.object(source, 'get_last_traded_prices', return_value={pair: 100, other: 100}),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', side_effect=snapshot),
+        ):
+            try:
+                await connector.start_network()
+                await asyncio.wait_for(first_failed.wait(), 2)
+                self.assertTrue(await asyncio.wait_for(provider.initialize_order_book('okx', other), 2))
+                await asyncio.wait_for(retry_started.wait(), 2)
+                self.assertFalse(tracker.ready)
+                release.set()
+                await asyncio.wait_for(tracker.wait_ready(), 2)
+                self.assertEqual({pair, other}, set(tracker.order_books))
+            finally:
+                release.set()
+                await connector.stop_network()
+
+    async def test_failed_dynamic_snapshot_unsubscribes_and_allows_retry(self):
+        pair = 'ETH-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        provider = MarketDataProvider({'okx': connector})
+        tracker = connector.order_book_tracker
+        tracker._order_books_initialized.set()
+        source = tracker.data_source
+        socket = MagicMock(send=AsyncMock())
+        source._ws_assistant = socket
+        source._subscriptions_ready.set()
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', return_value=pair),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', side_effect=[OSError("snapshot"), OrderBook()]),
+        ):
+            try:
+                self.assertFalse(await provider.initialize_order_book('okx', pair))
+                self.assertNotIn(pair, connector.trading_pairs)
+                self.assertNotIn(pair, tracker.order_books)
+                cleanup = socket.send.await_args_list[-1].args[0].payload
+                self.assertEqual('unsubscribe', cleanup['op'])
+                self.assertEqual({'books', 'trades'}, {arg['channel'] for arg in cleanup['args']})
+                self.assertTrue(await provider.initialize_order_book('okx', pair))
+                self.assertIn(pair, tracker.order_books)
+            finally:
+                await connector.stop_network()
+
+    async def test_startup_snapshot_retry_does_not_readd_a_pair_being_removed(self):
+        pair = 'BTC-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=[pair], trading_required=False)
+        tracker = connector.order_book_tracker
+        source = tracker.data_source
+        first_backoff, retry, second_backoff = (asyncio.Event() for _ in range(3))
+        unsubscribe_started, finish_unsubscribe = asyncio.Event(), asyncio.Event()
+
+        async def backoff(_):
+            if first_backoff.is_set():
+                second_backoff.set()
+                await asyncio.Event().wait()
+            first_backoff.set()
+            await retry.wait()
+
+        async def unsubscribe(_):
+            unsubscribe_started.set()
+            await finish_unsubscribe.wait()
+            source.remove_trading_pair(pair)
+            return True
+
+        with (
+            patch.object(tracker, '_sleep', side_effect=backoff),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', side_effect=OSError("snapshot")) as snapshot,
+            patch.object(source, 'unsubscribe_from_trading_pair', side_effect=unsubscribe),
+        ):
+            await tracker._init_order_books()
+            removing = asyncio.create_task(connector.remove_trading_pair(pair))
+            try:
+                await asyncio.wait_for(first_backoff.wait(), 2)
+                await asyncio.wait_for(unsubscribe_started.wait(), 2)
+                retry.set()
+                await asyncio.wait_for(second_backoff.wait(), 2)
+                finish_unsubscribe.set()
+                self.assertTrue(await asyncio.wait_for(removing, 2))
+                self.assertNotIn(pair, connector.trading_pairs)
+                self.assertTrue(tracker.ready)
+                snapshot.assert_awaited_once_with(pair)
+            finally:
+                finish_unsubscribe.set()
+                removing.cancel()
+                await asyncio.gather(removing, return_exceptions=True)
+                await connector.stop_network()
+
+    async def test_cancelled_dynamic_snapshot_unsubscribes_on_the_live_socket(self):
+        pair = 'ETH-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        tracker = connector.order_book_tracker
+        tracker._order_books_initialized.set()
+        source = tracker.data_source
+        socket = MagicMock(send=AsyncMock())
+        source._ws_assistant = socket
+        source._subscriptions_ready.set()
+        entered = asyncio.Event()
+
+        async def snapshot(_):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', return_value=pair),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', side_effect=snapshot),
+        ):
+            adding = asyncio.create_task(connector.add_trading_pair(pair))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                adding.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(adding, 2)
+                self.assertEqual(['subscribe', 'subscribe', 'unsubscribe'],
+                                 [call.args[0].payload['op'] for call in socket.send.await_args_list])
+                self.assertNotIn(pair, connector.trading_pairs)
+            finally:
+                adding.cancel()
+                await asyncio.gather(adding, return_exceptions=True)
+                await connector.stop_network()
+
+    async def test_failed_subscription_cleanup_can_be_retried_or_drained_on_stop(self):
+        pair = 'ETH-USDT'
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+                tracker = connector.order_book_tracker
+                tracker._order_books_initialized.set()
+                source = tracker.data_source
+
+                async def subscribe(trading_pair):
+                    source.add_trading_pair(trading_pair)
+                    return True
+
+                with (
+                    patch.object(source, 'subscribe_to_trading_pair', side_effect=subscribe),
+                    patch.object(source, 'unsubscribe_from_trading_pair', side_effect=[False, True]) as unsubscribe,
+                    patch.object(tracker, '_initial_order_book_for_trading_pair', side_effect=OSError("snapshot")),
+                ):
+                    try:
+                        self.assertFalse(await connector.add_trading_pair(pair))
+                        self.assertIn(pair, connector.trading_pairs)
+                        unsubscribe.assert_awaited_once_with(pair)
+                        if retry:
+                            self.assertTrue(await connector.remove_trading_pair(pair))
+                            self.assertEqual(2, unsubscribe.await_count)
+                            self.assertNotIn(pair, connector.trading_pairs)
+                    finally:
+                        await connector.stop_network()
+                    self.assertNotIn(pair, connector.trading_pairs)
+
     async def test_public_shutdown_drains_cold_start_even_if_one_request_and_waiter_are_cancelled(self):
         provider = MarketDataProvider({})
         connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)

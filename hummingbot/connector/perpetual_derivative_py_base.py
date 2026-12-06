@@ -410,25 +410,16 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
         :param trading_pair: the trading pair to add (e.g., "BTC-USDT")
         :return: True if successfully added, False otherwise
         """
-        tracker = self.order_book_tracker
-        if not await tracker.wait_for_pair_removal(trading_pair) or trading_pair in tracker.order_books:
-            return False
-        try:
-            self.logger().info(f"Fetching funding info for {trading_pair}...")
-            funding_info = await self._orderbook_ds.get_funding_info(trading_pair)
-            if not await super().add_trading_pair(trading_pair):
-                return False
+        async def prepare(pair):
+            funding_info = await self._orderbook_ds.get_funding_info(pair)
 
-            self._perpetual_trading.initialize_funding_info(funding_info)
-            self._perpetual_trading.add_trading_pair(trading_pair)
-            self.logger().info(f"Successfully added trading pair {trading_pair} to perpetual connector")
-            return True
+            def publish():
+                self._perpetual_trading.initialize_funding_info(funding_info)
+                self._perpetual_trading.add_trading_pair(pair)
 
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self.logger().exception(f"Error adding trading pair {trading_pair}")
-            return False
+            return publish
+
+        return await self.order_book_tracker.add_trading_pair(trading_pair, prepare=prepare)
 
     async def remove_trading_pair(self, trading_pair: str, *, require_unsubscribe: bool = False) -> bool:
         """

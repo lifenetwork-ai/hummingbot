@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from hummingbot.connector.exchange.okx import okx_constants as CONSTANTS, okx_web_utils as web_utils
 from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSJSONRequest, WSPlainTextRequest
@@ -12,6 +13,17 @@ from hummingbot.logger import HummingbotLogger
 
 if TYPE_CHECKING:
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
+
+class OkxSpotOrderBook(OrderBook):
+    snapshot_timestamp: Optional[float] = None
+
+    def restore_from_snapshot_and_diffs(self, snapshot: OrderBookMessage, diffs: List[OrderBookMessage]):
+        self.apply_snapshot(snapshot.bids, snapshot.asks, snapshot.update_id)
+        self.snapshot_timestamp = snapshot.timestamp
+        for diff in diffs:
+            if diff.timestamp > snapshot.timestamp:
+                self.apply_diffs(diff.bids, diff.asks, diff.update_id)
 
 
 class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
@@ -26,9 +38,16 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
                  connector: 'OkxExchange',
                  api_factory: WebAssistantsFactory):
         super().__init__(trading_pairs)
+        self.order_book_create_function = OkxSpotOrderBook
         self._connector = connector
         self._api_factory = api_factory
         self._public_reader: Optional[asyncio.Task] = None
+
+    def _create_order_book_from_snapshot(self, snapshot_msg: OrderBookMessage) -> OrderBook:
+        book = super()._create_order_book_from_snapshot(snapshot_msg)
+        if isinstance(book, OkxSpotOrderBook):
+            book.snapshot_timestamp = snapshot_msg.timestamp
+        return book
 
     async def get_last_traded_prices(self,
                                      trading_pairs: List[str],

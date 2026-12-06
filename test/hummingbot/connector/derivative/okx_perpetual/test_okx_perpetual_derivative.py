@@ -55,7 +55,7 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
         self.assertIs(book, tracker.order_books[pair])
         funding.assert_not_awaited()
 
-    async def test_late_duplicate_does_not_replace_funding_for_the_successful_add(self):
+    async def test_concurrent_pair_additions_share_funding_read_and_book_snapshot(self):
         pair = "BTC-USDT"
         connector = OkxPerpetualDerivative(
             okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
@@ -64,34 +64,35 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
         tracker._order_books_initialized.set()
         source = tracker.data_source
         fetching, release = asyncio.Event(), asyncio.Event()
-        old = FundingInfo(pair, Decimal("90"), Decimal("90"), 1000, Decimal("0.001"))
         current = FundingInfo(pair, Decimal("100"), Decimal("100"), 1000, Decimal("0.002"))
 
         async def funding(_):
-            if fetching.is_set():
-                return current
             fetching.set()
             await release.wait()
-            return old
+            return current
 
         with (
-            patch.object(source, "get_funding_info", side_effect=funding),
+            patch.object(source, "get_funding_info", side_effect=funding) as read_funding,
             patch.object(source, "subscribe_to_trading_pair", return_value=True) as subscribe,
-            patch.object(tracker, "_initial_order_book_for_trading_pair", return_value=OrderBook()),
+            patch.object(tracker, "_initial_order_book_for_trading_pair", return_value=OrderBook()) as snapshot,
         ):
-            late = asyncio.create_task(connector.add_trading_pair(pair))
+            tasks = [asyncio.create_task(connector.add_trading_pair(pair))]
             try:
                 await asyncio.wait_for(fetching.wait(), 2)
-                self.assertTrue(await asyncio.wait_for(connector.add_trading_pair(pair), 2))
+                tasks.append(asyncio.create_task(connector.add_trading_pair(pair)))
+                await asyncio.sleep(0)
                 release.set()
-                self.assertFalse(await asyncio.wait_for(late, 2))
+                self.assertEqual([True, True], await asyncio.wait_for(asyncio.gather(*tasks), 2))
                 self.assertIn(pair, connector.trading_pairs)
                 self.assertIs(current, connector.get_funding_info(pair))
+                read_funding.assert_awaited_once_with(pair)
                 subscribe.assert_awaited_once_with(pair)
+                snapshot.assert_awaited_once_with(pair)
             finally:
                 release.set()
-                late.cancel()
-                await asyncio.gather(late, return_exceptions=True)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await connector.stop_network()
 
 

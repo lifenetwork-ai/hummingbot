@@ -67,6 +67,9 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         :return: a local copy of the current order book in the exchange
         """
         snapshot_msg: OrderBookMessage = await self._order_book_snapshot(trading_pair=trading_pair)
+        return self._create_order_book_from_snapshot(snapshot_msg)
+
+    def _create_order_book_from_snapshot(self, snapshot_msg: OrderBookMessage) -> OrderBook:
         order_book: OrderBook = self.order_book_create_function()
         order_book.apply_snapshot(snapshot_msg.bids, snapshot_msg.asks, snapshot_msg.update_id)
         return order_book

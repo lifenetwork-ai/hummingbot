@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 
+from hummingbot.connector.exchange.okx.okx_api_order_book_data_source import OkxAPIOrderBookDataSource
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
 from hummingbot.core.data_type.order_book_tracker import (
@@ -575,6 +576,43 @@ class OrderBookTrackerMetricsIntegrationTests(IsolatedAsyncioWrapperTestCase):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def test_okx_spot_diff_uses_millisecond_order_within_one_update_id(self):
+        pair = "BTC-USDT"
+        conn = MagicMock(trading_pair_associated_to_exchange_symbol=AsyncMock(return_value=pair))
+        source = OkxAPIOrderBookDataSource([pair], conn, MagicMock())
+        tracker = OrderBookTracker(source, [pair])
+        with patch.object(source, "_request_order_book_snapshot", return_value={
+            "data": [{"ts": "12800", "bids": [["100", "1"]], "asks": [["103", "1"]]}],
+        }):
+            book = tracker._order_books[pair] = await source.get_new_order_book(pair)
+        queue = tracker._tracking_message_queues[pair] = asyncio.Queue()
+        await source._parse_order_book_diff_message({
+            "arg": {"instId": pair},
+            "data": [{"ts": "12100", "bids": [["101", "1"]], "asks": []},
+                     {"ts": "12900", "bids": [["100", "2"]], "asks": []}],
+        }, queue)
+        tracker._saved_message_queues[pair].append(queue.get_nowait())
+        worker = asyncio.create_task(tracker._track_single_book(pair))
+        try:
+            await asyncio.sleep(0)
+            self.assertEqual(12, book.snapshot_uid)
+            self.assertEqual(12, book.last_diff_uid)
+            self.assertEqual([(100, 2)], [(row.price, row.amount) for row in book.bid_entries()])
+            await source._parse_order_book_snapshot_message({
+                "arg": {"instId": pair},
+                "data": [{"ts": "12850", "bids": [["100", "3"]], "asks": [["103", "1"]]}],
+            }, queue)
+            await source._parse_order_book_diff_message({
+                "arg": {"instId": pair},
+                "data": [{"ts": "12820", "bids": [["102", "1"]], "asks": []}],
+            }, queue)
+            await asyncio.sleep(0)
+            self.assertEqual(12.850, book.snapshot_timestamp)
+            self.assertEqual([(100, 2)], [(row.price, row.amount) for row in book.bid_entries()])
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
     async def test_remove_trading_pair_cleans_up_metrics(self):
         """Test that removing a trading pair cleans up its metrics."""

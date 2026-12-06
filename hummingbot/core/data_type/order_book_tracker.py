@@ -5,7 +5,7 @@ from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -235,6 +235,9 @@ class _PairAddition:
     waiters: int = 0
 
 
+PairPreparation = Callable[[str], Awaitable[Callable[[], None]]]
+
+
 class OrderBookTracker:
     PAST_DIFF_WINDOW_SIZE: int = 32
     _obt_logger: Optional[HummingbotLogger] = None
@@ -250,9 +253,14 @@ class OrderBookTracker:
         self._data_source: OrderBookTrackerDataSource = data_source
         self._trading_pairs: List[str] = trading_pairs
         self._order_books_initialized: asyncio.Event = asyncio.Event()
+        self._failed_initial_books: set[str] = set()
+        self._initial_book_retries_done = asyncio.Event()
+        self._initial_book_retries_done.set()
+        self._initial_book_retry_task: Optional[asyncio.Task] = None
         self._book_stopped = asyncio.Event()
         self._pair_additions: dict[str, _PairAddition] = {}
         self._pair_removals: dict[str, asyncio.Task[bool]] = {}
+        self._unfinished_subscriptions: set[str] = set()
         self._has_started = False
         self._network_start_tasks: set[asyncio.Task] = set()
         self._tracking_tasks: Dict[str, asyncio.Task] = {}
@@ -294,7 +302,7 @@ class OrderBookTracker:
 
     @property
     def ready(self) -> bool:
-        return self._order_books_initialized.is_set()
+        return self._order_books_initialized.is_set() and self._initial_book_retries_done.is_set()
 
     @property
     def snapshot(self) -> Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]:
@@ -363,9 +371,17 @@ class OrderBookTracker:
             for removal in self._pair_removals.values():
                 self._cancel_book_task(removal)
             self._pair_removals.clear()
+            # The socket is closing, so failed dynamic subscriptions must not reappear on restart.
+            for trading_pair in tuple(self._unfinished_subscriptions):
+                self._forget_unfinished_subscription(trading_pair)
         if self._init_order_books_task is not None:
             self._cancel_book_task(self._init_order_books_task)
             self._init_order_books_task = None
+        if self._initial_book_retry_task is not None:
+            self._cancel_book_task(self._initial_book_retry_task)
+            self._initial_book_retry_task = None
+        self._failed_initial_books.clear()
+        self._initial_book_retries_done.set()
         if self._emit_trade_event_task is not None:
             self._emit_trade_event_task.cancel()
             self._emit_trade_event_task = None
@@ -412,17 +428,19 @@ class OrderBookTracker:
         await self._data_source.wait_for_subscription_close()
 
     async def wait_ready(self):
+        stopped = self._book_stopped
         await self._order_books_initialized.wait()
+        await self._initial_book_retries_done.wait()
+        if stopped.is_set():
+            raise asyncio.CancelledError
 
     async def wait_for_initial_order_book(self, trading_pair: str) -> bool:
         """Wait if the current startup is responsible for loading this pair."""
         stopped = self._book_stopped
         initializing = self._init_order_books_task
-        if (initializing is not None and not stopped.is_set() and not self.ready
+        if (initializing is not None and not stopped.is_set() and not self._order_books_initialized.is_set()
                 and trading_pair in self._trading_pairs and trading_pair not in self._order_books):
             await asyncio.wait((initializing,))
-            if not self.ready and trading_pair not in self._order_books:
-                return False
         return not stopped.is_set()
 
     async def wait_for_pair_removal(self, trading_pair: str) -> bool:
@@ -474,21 +492,60 @@ class OrderBookTracker:
         Initialize order books
         """
         stopped = self._book_stopped
-        for index, trading_pair in enumerate(self._trading_pairs):
-            book = await self._initial_order_book_for_trading_pair(trading_pair)
+        trading_pairs = tuple(self._trading_pairs)
+        for index, trading_pair in enumerate(trading_pairs):
+            try:
+                book = await self._initial_order_book_for_trading_pair(trading_pair)
+            except Exception:
+                if stopped.is_set():
+                    return
+                self._failed_initial_books.add(trading_pair)
+                self._initial_book_retries_done.clear()
+                self.logger().warning("Initial order book snapshot unavailable for %s. Retrying.", trading_pair, exc_info=True)
+            else:
+                if stopped.is_set():
+                    return
+                self._start_tracking_book(trading_pair, book)
+                self.logger().info(f"Initialized order book for {trading_pair}. "
+                                   f"{index + 1}/{len(trading_pairs)} completed.")
             if stopped.is_set():
                 return
-            self._order_books[trading_pair] = book
-            self._tracking_message_queues[trading_pair] = asyncio.Queue()
-            self._tracking_tasks[trading_pair] = safe_ensure_future(self._track_single_book(trading_pair))
-            self.logger().info(f"Initialized order book for {trading_pair}. "
-                               f"{index + 1}/{len(self._trading_pairs)} completed.")
-            if index + 1 < len(self._trading_pairs):
+            if index + 1 < len(trading_pairs):
                 await self._sleep(delay=1)
         if not stopped.is_set():
+            # A failed snapshot keeps readiness false without blocking other markets.
             self._order_books_initialized.set()
+            if self._failed_initial_books:
+                self._initial_book_retry_task = safe_ensure_future(self._retry_initial_order_books(stopped))
 
-    async def add_trading_pair(self, trading_pair: str) -> bool:
+    async def _retry_initial_order_books(self, stopped: asyncio.Event):
+        delay = 1
+        while self._failed_initial_books and not stopped.is_set():
+            await self._sleep(delay)
+            for trading_pair in tuple(self._failed_initial_books):
+                if stopped.is_set():
+                    return
+                # In-flight operations own the pair. A retry waiting behind a
+                # removal could otherwise recreate a pair the caller just removed.
+                if (trading_pair in self._failed_initial_books
+                        and trading_pair not in self._pair_removals
+                        and trading_pair not in self._pair_additions):
+                    await self.add_trading_pair(trading_pair)
+            delay = min(delay * 2, 30)
+
+    def _forget_failed_initial_book(self, trading_pair: str):
+        self._failed_initial_books.discard(trading_pair)
+        if not self._failed_initial_books:
+            self._initial_book_retries_done.set()
+
+    def _start_tracking_book(self, trading_pair: str, book: OrderBook):
+        self._order_books[trading_pair] = book
+        self._tracking_message_queues[trading_pair] = asyncio.Queue()
+        self._tracking_tasks[trading_pair] = safe_ensure_future(self._track_single_book(trading_pair))
+        self._unfinished_subscriptions.discard(trading_pair)
+        self._forget_failed_initial_book(trading_pair)
+
+    async def add_trading_pair(self, trading_pair: str, *, prepare: Optional[PairPreparation] = None) -> bool:
         """
         Dynamically adds a new trading pair to the order book tracker.
 
@@ -500,6 +557,7 @@ class OrderBookTracker:
            will be automatically processed by _track_single_book
 
         :param trading_pair: the trading pair to add (e.g., "BTC-USDT")
+        :param prepare: stage connector state in the shared task and return its synchronous publisher
         :return: True if successfully added, False otherwise
         """
         stopped = self._book_stopped
@@ -512,7 +570,7 @@ class OrderBookTracker:
 
             addition = self._pair_additions.get(trading_pair)
             if addition is None:
-                task = asyncio.create_task(self._add_trading_pair(trading_pair, stopped))
+                task = asyncio.create_task(self._add_trading_pair(trading_pair, stopped, prepare))
                 addition = self._pair_additions[trading_pair] = _PairAddition(task)
 
                 def forget(_):
@@ -536,7 +594,9 @@ class OrderBookTracker:
                     await asyncio.wait((addition.task,))
         return False
 
-    async def _add_trading_pair(self, trading_pair: str, stopped: asyncio.Event) -> bool:
+    async def _add_trading_pair(
+        self, trading_pair: str, stopped: asyncio.Event, prepare: Optional[PairPreparation]
+    ) -> bool:
         # Wait for initial order books to be ready before adding new ones
         await self._order_books_initialized.wait()
         if stopped.is_set() or trading_pair in self._order_books:
@@ -545,17 +605,21 @@ class OrderBookTracker:
         was_configured = trading_pair in self._trading_pairs
         try:
             self.logger().info(f"Adding trading pair {trading_pair} to order book tracker...")
+            publish = await prepare(trading_pair) if prepare is not None else None
+            if stopped.is_set() or asyncio.current_task().cancelling():
+                return False
 
-            # Step 1: Subscribe to WebSocket channels for this pair
-            # This ensures we start receiving diff messages immediately
-            subscribe_success = await self._data_source.subscribe_to_trading_pair(trading_pair)
-            if not subscribe_success:
+            # The public listener already owns subscriptions for startup pairs.
+            if (trading_pair not in self._failed_initial_books
+                    and not await self._data_source.subscribe_to_trading_pair(trading_pair)):
                 self.logger().error(f"Failed to subscribe to {trading_pair} WebSocket channels")
                 return False
 
             # Step 2: Add to internal trading pairs list
             if trading_pair not in self._trading_pairs:
                 self._trading_pairs.append(trading_pair)
+            if not was_configured:
+                self._unfinished_subscriptions.add(trading_pair)
             if stopped.is_set() or asyncio.current_task().cancelling():
                 return False
 
@@ -564,13 +628,9 @@ class OrderBookTracker:
             book = await self._initial_order_book_for_trading_pair(trading_pair)
             if stopped.is_set() or asyncio.current_task().cancelling():
                 return False
-            self._order_books[trading_pair] = book
-
-            # Step 4: Create message queue and start tracking task
-            self._tracking_message_queues[trading_pair] = asyncio.Queue()
-            self._tracking_tasks[trading_pair] = safe_ensure_future(
-                self._track_single_book(trading_pair)
-            )
+            if publish is not None:
+                publish()
+            self._start_tracking_book(trading_pair, book)
 
             self.logger().info(f"Successfully added trading pair {trading_pair} to order book tracker")
             return True
@@ -589,11 +649,31 @@ class OrderBookTracker:
                 self._tracking_tasks.pop(trading_pair, None)
             return False
         finally:
-            if stopped.is_set() and stopped is self._book_stopped and not was_configured:
-                # A stopped socket cannot retain a partially added pair for the next startup.
-                self._data_source.remove_trading_pair(trading_pair)
-                if trading_pair in self._trading_pairs:
-                    self._trading_pairs.remove(trading_pair)
+            if trading_pair not in self._order_books and (
+                not was_configured or trading_pair in self._unfinished_subscriptions
+            ):
+                await self._discard_unfinished_subscription(trading_pair, stopped)
+
+    def _forget_unfinished_subscription(self, trading_pair: str):
+        self._unfinished_subscriptions.discard(trading_pair)
+        self._data_source.remove_trading_pair(trading_pair)
+        if trading_pair in self._trading_pairs:
+            self._trading_pairs.remove(trading_pair)
+        self._saved_message_queues.pop(trading_pair, None)
+
+    async def _discard_unfinished_subscription(self, trading_pair: str, stopped: asyncio.Event):
+        unsubscribed = False
+        try:
+            if (not stopped.is_set() and trading_pair in self._trading_pairs
+                    and trading_pair not in self._pair_removals):
+                # A cancelled snapshot still owns cleanup on this live socket.
+                cleanup = asyncio.create_task(self._unsubscribe_pair(trading_pair))
+                unsubscribed = await asyncio.wait_for(cleanup, timeout=5)
+        except Exception:
+            self.logger().warning("Could not unwind subscription for %s", trading_pair, exc_info=True)
+        finally:
+            if stopped is self._book_stopped and (unsubscribed or stopped.is_set()):
+                self._forget_unfinished_subscription(trading_pair)
 
     async def _unsubscribe_pair(self, trading_pair: str) -> bool:
         success = await self._data_source.unsubscribe_from_trading_pair(trading_pair)
@@ -645,15 +725,15 @@ class OrderBookTracker:
             await asyncio.wait((initializing,))
         if stopped.is_set():
             return False
-        may_be_subscribed = trading_pair in self._trading_pairs and (require_unsubscribe or addition is not None)
-        if trading_pair not in self._order_books and not may_be_subscribed:
+        tracked = trading_pair in self._order_books
+        if not tracked and trading_pair not in self._trading_pairs:
             self.logger().warning(f"Trading pair {trading_pair} is not being tracked")
             return False
         try:
             self.logger().info(f"Removing trading pair {trading_pair} from order book tracker...")
 
             unsubscribed = await self._unsubscribe_pair(trading_pair)
-            if stopped.is_set() or (require_unsubscribe and not unsubscribed):
+            if stopped.is_set() or (not unsubscribed and (require_unsubscribe or not tracked)):
                 return False
 
             # Retire the tracking state together before yielding again.
@@ -663,6 +743,8 @@ class OrderBookTracker:
             self._past_diffs_windows.pop(trading_pair, None)
             self._saved_message_queues.pop(trading_pair, None)
             self._metrics.remove_pair_metrics(trading_pair)
+            self._unfinished_subscriptions.discard(trading_pair)
+            self._forget_failed_initial_book(trading_pair)
             if trading_pair in self._trading_pairs:
                 self._trading_pairs.remove(trading_pair)
             if tracking_task is not None:
@@ -795,6 +877,7 @@ class OrderBookTracker:
 
         message_queue: asyncio.Queue = self._tracking_message_queues[trading_pair]
         order_book: OrderBook = self._order_books[trading_pair]
+        snapshot_timestamp = getattr(order_book, "snapshot_timestamp", None)
         last_message_timestamp: float = time.time()
         diff_messages_accepted: int = 0
 
@@ -809,7 +892,8 @@ class OrderBookTracker:
                     message = await message_queue.get()
 
                 if message.type is OrderBookMessageType.DIFF:
-                    if message.update_id < order_book.snapshot_uid:
+                    if (message.update_id < order_book.snapshot_uid
+                            or snapshot_timestamp is not None and message.timestamp <= snapshot_timestamp):
                         # A buffered diff may already be covered by the initial snapshot.
                         continue
                     order_book.apply_diffs(message.bids, message.asks, message.update_id)
@@ -823,6 +907,8 @@ class OrderBookTracker:
                         diff_messages_accepted = 0
                     last_message_timestamp = now
                 elif message.type is OrderBookMessageType.SNAPSHOT:
+                    if snapshot_timestamp is not None and message.timestamp < snapshot_timestamp:
+                        continue
                     if message.content.get('_mm_recovery') and message.update_id <= max(
                             order_book.snapshot_uid, order_book.last_diff_uid):
                         # A WS snapshot may already have been in this consumer's
@@ -832,6 +918,8 @@ class OrderBookTracker:
                         continue
                     past_diffs: List[OrderBookMessage] = list(past_diffs_window)
                     order_book.restore_from_snapshot_and_diffs(message, past_diffs)
+                    if snapshot_timestamp is not None:
+                        snapshot_timestamp = message.timestamp
             except asyncio.CancelledError:
                 raise
             except Exception:
