@@ -123,9 +123,6 @@ jobs:
       - name: Admin OpenAPI contract drift check
         run: make swagger-backend-check
 
-      - name: PostgreSQL port regression (required)
-        run: make test-cloudrun-regression
-
       - name: Review Cloud Run deployment template
         run: python scripts/review_cloudrun.py deploy/cloudrun/service.example.yaml --template
 

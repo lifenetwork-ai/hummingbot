@@ -149,11 +149,9 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
 
         self.assertEqual(self.data_feed.intervals, CONSTANTS.INTERVALS)
 
-    def test_last_real_candle_property_with_volume(self):
-        """Test _last_real_candle property returns candle with volume > 0"""
-        # Add candles with mixed volumes
+    def test_last_real_candle_property_skips_heartbeat(self):
         self.data_feed._candles.append([1672981200.0, 100, 105, 95, 102, 10, 0, 0, 0, 0])  # Has volume
-        self.data_feed._candles.append([1672984800.0, 102, 103, 101, 102, 0, 0, 0, 0, 0])  # No volume (heartbeat)
+        self.data_feed._candles.append(self.data_feed._create_heartbeat_candle(1672984800.0))
 
         last_real = self.data_feed._last_real_candle
         self.assertEqual(last_real[5], 10)  # Should return the one with volume
@@ -161,8 +159,8 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
     def test_last_real_candle_property_no_volume(self):
         """Test _last_real_candle property when all candles have no volume"""
         # Add only heartbeat candles (no volume)
-        self.data_feed._candles.append([1672981200.0, 100, 100, 100, 100, 0, 0, 0, 0, 0])
-        self.data_feed._candles.append([1672984800.0, 100, 100, 100, 100, 0, 0, 0, 0, 0])
+        self.data_feed._candles.append(self.data_feed._create_heartbeat_candle(1672981200.0, close_price=100))
+        self.data_feed._candles.append(self.data_feed._create_heartbeat_candle(1672984800.0, close_price=100))
 
         last_real = self.data_feed._last_real_candle
         self.assertEqual(last_real[0], 1672984800.0)  # Should return the last one
@@ -369,8 +367,7 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
 
     def test_create_heartbeat_candle_no_real_candle(self):
         """Test creating heartbeat candle when only heartbeats exist"""
-        # Add only a heartbeat candle (no volume)
-        self.data_feed._candles.append([1672981200.0, 100, 100, 100, 100, 0, 0, 0, 0, 0])
+        self.data_feed._candles.append(self.data_feed._create_heartbeat_candle(1672981200.0, close_price=100))
 
         heartbeat = self.data_feed._create_heartbeat_candle(1672984800.0)
 
@@ -697,6 +694,21 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
             self.assertEqual(self.data_feed._candles[0][4], 106)  # Updated close
             self.assertEqual(self.data_feed._candles[0][5], 15)  # Updated volume
 
+    async def test_late_real_candle_corrects_heartbeats_until_next_exchange_candle(self):
+        first, second, third, fourth = self.get_fetch_candles_data_mock()
+        fourth[5] = 0.0
+        feed = self.data_feed
+        feed._merge_recent_candles([first, fourth])
+        feed._append_heartbeats_before(fourth[0] + 2 * feed.interval_in_seconds)
+
+        with patch.object(feed, 'fetch_recent_candles', return_value=[second]):
+            await feed._poll_and_update_candles()
+
+        candles = list(feed._candles)
+        self.assertEqual(candles[2][:6], [third[0], *([second[4]] * 4), 0.0])
+        self.assertEqual(candles[3], fourth)
+        self.assertEqual(candles[4][1:5], [fourth[4]] * 4)
+
     async def test_poll_updates_each_returned_candle_including_late_real_candles(self):
         first, second, third, fourth = self.get_fetch_candles_data_mock()
         feed = BtcMarketsSpotCandles(self.trading_pair, self.interval, max_records=3)
@@ -782,6 +794,49 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
 
                 # Task should be cancelled
                 self.assertTrue(self.data_feed._polling_task is None or self.data_feed._polling_task.cancelled())
+
+    async def test_stop_drains_historical_request_before_restart(self):
+        first, second, third, fourth = self.get_fetch_candles_data_mock()
+        feed = BtcMarketsSpotCandles(self.trading_pair, self.interval, max_records=4)
+        history_started = asyncio.get_running_loop().create_future()
+        restarted_history = asyncio.get_running_loop().create_future()
+
+        async def delayed_history(**kwargs):
+            history_started.set_result(asyncio.current_task())
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # A response can already be available while the request is being cancelled.
+                return [first, second, third]
+
+        async def fresh_history(**kwargs):
+            restarted_history.set_result(asyncio.current_task())
+            return [first, second, third]
+
+        with patch.object(feed, 'fetch_recent_candles', return_value=[fourth]) as fetch_recent, \
+                patch.object(feed, '_time', return_value=fourth[0]), \
+                patch.object(feed, 'fetch_candles', side_effect=delayed_history) as fetch_history:
+            await feed.start_network()
+            try:
+                history_task = await asyncio.wait_for(history_started, timeout=2)
+                try:
+                    await feed.stop_network()
+                    self.assertTrue(history_task.done())
+                    self.assertEqual(list(feed._candles), [fourth])
+
+                    # A transient empty response at startup must not strand the retained candles.
+                    fetch_recent.side_effect = [[], [fourth]]
+                    fetch_history.side_effect = fresh_history
+                    await feed.start_network()
+                    restarted_task = await asyncio.wait_for(restarted_history, timeout=2)
+                    await asyncio.wait_for(restarted_task, timeout=2)
+                    self.assertEqual(list(feed._candles), [first, second, third, fourth])
+                finally:
+                    if not history_task.done():
+                        history_task.cancel()
+                        await asyncio.gather(history_task, return_exceptions=True)
+            finally:
+                await feed.stop_network()
 
     async def test_listen_for_subscriptions_starts_network(self):
         """Test that listen_for_subscriptions starts network if not running"""

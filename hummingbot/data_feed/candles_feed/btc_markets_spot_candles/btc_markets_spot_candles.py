@@ -1,16 +1,20 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
+from itertools import islice
 from math import ceil
 from typing import List, Optional
 
 from dateutil.parser import parse as dateparse
 
 from hummingbot.core.network_iterator import NetworkStatus
-from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.data_feed.candles_feed.btc_markets_spot_candles import constants as CONSTANTS
 from hummingbot.data_feed.candles_feed.candles_base import CandlesBase
 from hummingbot.logger import HummingbotLogger
+
+
+class _HeartbeatCandle(list[float]):
+    """A locally generated candle carrying forward the preceding close."""
 
 
 class BtcMarketsSpotCandles(CandlesBase):
@@ -84,9 +88,8 @@ class BtcMarketsSpotCandles(CandlesBase):
         """Get the last candle, filtering out heartbeats if needed."""
         if not self._candles:
             return None
-        # Find last candle with volume > 0, or just return last candle
         for candle in reversed(self._candles):
-            if candle[5] > 0:  # volume > 0
+            if not isinstance(candle, _HeartbeatCandle):
                 return candle
         return self._candles[-1]
 
@@ -105,26 +108,26 @@ class BtcMarketsSpotCandles(CandlesBase):
         self._polling_task = asyncio.create_task(self._polling_loop())
 
     async def stop_network(self):
-        """
-        Stop the network by gracefully shutting down the polling task.
-        """
-        if self._polling_task and not self._polling_task.done():
-            self._is_running = False
-            self._shutdown_event.set()
-
-            try:
-                # Wait for graceful shutdown
-                await asyncio.wait_for(self._polling_task, timeout=10.0)
-            except asyncio.TimeoutError:
-                self.logger().warning("Polling task didn't stop gracefully, cancelling...")
-                self._polling_task.cancel()
-                try:
-                    await self._polling_task
-                except asyncio.CancelledError:
-                    pass
-
-        self._polling_task = None
+        """Stop polling and drain any historical request before returning."""
         self._is_running = False
+        self._shutdown_event.set()
+        polling_task = self._polling_task
+        historical_task = self._fill_candles_task
+        if historical_task is not None:
+            historical_task.cancel()
+        try:
+            if polling_task is not None and not polling_task.done():
+                try:
+                    await asyncio.wait_for(polling_task, timeout=10.0)
+                except asyncio.TimeoutError:
+                    self.logger().warning("Polling task didn't stop gracefully, cancelling...")
+                    polling_task.cancel()
+                    await asyncio.gather(polling_task, return_exceptions=True)
+        finally:
+            self._polling_task = None
+            if historical_task is not None:
+                await asyncio.gather(historical_task, return_exceptions=True)
+            self._fill_candles_task = None
 
     async def check_network(self) -> NetworkStatus:
         rest_assistant = await self._api_factory.get_rest_assistant()
@@ -233,7 +236,7 @@ class BtcMarketsSpotCandles(CandlesBase):
             last_real = self._last_real_candle
             close_price = last_real[4] if last_real is not None else 0.0
 
-        return [timestamp, close_price, close_price, close_price, close_price, 0.0, 0.0, 0.0, 0.0, 0.0]
+        return _HeartbeatCandle([timestamp, close_price, close_price, close_price, close_price, 0.0, 0.0, 0.0, 0.0, 0.0])
 
     def _fill_gaps_and_append(self, new_candle: List[float]):
         """
@@ -266,10 +269,17 @@ class BtcMarketsSpotCandles(CandlesBase):
             missing = ceil((end_timestamp - timestamp) / interval)
             timestamp += (missing - self._candles.maxlen) * interval
 
+        close_price = self._candles[-1][4]
         while timestamp < end_timestamp:
-            self._candles.append(self._create_heartbeat_candle(timestamp))
+            self._candles.append(self._create_heartbeat_candle(timestamp, close_price=close_price))
             self.logger().debug(f"Added heartbeat candle at {timestamp}")
             timestamp += interval
+
+    def _start_historical_fill(self):
+        if self.ready or self._shutdown_event.is_set():
+            return
+        if self._fill_candles_task is None or self._fill_candles_task.done():
+            self._fill_candles_task = asyncio.create_task(self.fill_historical_candles())
 
     async def fill_historical_candles(self):
         """
@@ -284,7 +294,7 @@ class BtcMarketsSpotCandles(CandlesBase):
             iteration = 0
             max_iterations = 20
 
-            while not self.ready and len(self._candles) > 0 and iteration < max_iterations:
+            while not self._shutdown_event.is_set() and not self.ready and self._candles and iteration < max_iterations:
                 iteration += 1
 
                 try:
@@ -300,7 +310,7 @@ class BtcMarketsSpotCandles(CandlesBase):
                         start_time=start_timestamp, end_time=end_timestamp + self.interval_in_seconds
                     )
                     # The live poll can append candles while the request is in flight.
-                    if self.ready:
+                    if self._shutdown_event.is_set() or self.ready:
                         break
                     if not self._candles or self._candles[0][0] != oldest_timestamp:
                         continue
@@ -455,7 +465,9 @@ class BtcMarketsSpotCandles(CandlesBase):
             self._merge_recent_candles(recent_candles)
             if starting:
                 self._ws_candle_available.set()
-                safe_ensure_future(self.fill_historical_candles())
+            # If startup returned no data, the first successful poll can resume a partial window.
+            if starting or (self._is_running and self._fill_candles_task is None):
+                self._start_historical_fill()
 
         except Exception as e:
             self.logger().error(f"Error during polling: {e}")
@@ -476,12 +488,20 @@ class BtcMarketsSpotCandles(CandlesBase):
                     break
                 if previous[0] == timestamp:
                     self._candles[-offset] = candle
+                    if offset > 1 and previous[4] != candle[4]:
+                        self._refresh_following_heartbeats(len(self._candles) - offset + 1, candle[4])
                     if abs(previous[4] - candle[4]) > 0.0001 or abs(previous[5] - candle[5]) > 0.0001:
                         self.logger().debug(
                             "Updated candle at %s: close %.4f -> %.4f, volume %.4f -> %.4f",
                             timestamp, previous[4], candle[4], previous[5], candle[5],
                         )
                     break
+
+    def _refresh_following_heartbeats(self, start: int, close_price: float):
+        for candle in islice(self._candles, start, None):
+            if not isinstance(candle, _HeartbeatCandle):
+                break
+            candle[1:5] = [close_price] * 4
 
     async def _initialize_candles(self):
         """Initialize with recent candle data and start constant polling."""
@@ -493,7 +513,7 @@ class BtcMarketsSpotCandles(CandlesBase):
             if candles:
                 self._merge_recent_candles(candles)
                 self._ws_candle_available.set()
-                safe_ensure_future(self.fill_historical_candles())
+                self._start_historical_fill()
                 self.logger().info(f"Initialized with candle at {self._candles[-1][0]}")
             else:
                 self.logger().warning("No recent candles found during initialization")
