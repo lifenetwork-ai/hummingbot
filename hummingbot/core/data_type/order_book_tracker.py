@@ -364,6 +364,7 @@ class OrderBookTracker:
         if self._stopping_subscriptions:
             # A cancelled shutdown waiter must leave the WebSocket close running.
             await asyncio.wait(tuple(self._stopping_subscriptions))
+        await self._data_source.wait_for_subscription_close()
 
     async def wait_ready(self):
         await self._order_books_initialized.wait()

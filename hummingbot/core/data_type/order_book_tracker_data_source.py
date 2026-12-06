@@ -26,6 +26,8 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         self._message_queue: Dict[str, asyncio.Queue] = defaultdict(asyncio.Queue)
         self._ws_assistant: Optional[WSAssistant] = None
         self._subscriptions_ready = asyncio.Event()
+        self._closing_subscription: Optional[WSAssistant] = None
+        self._subscription_close_task: Optional[asyncio.Task[Optional[Exception]]] = None
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -74,8 +76,9 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         Connects to the trade events and order diffs websocket endpoints and listens to the messages sent by the
         exchange. Each message is stored in its own queue.
         """
-        ws: Optional[WSAssistant] = None
+        await self.wait_for_subscription_close()
         while True:
+            ws: Optional[WSAssistant] = None
             try:
                 ws: WSAssistant = await self._connected_websocket_assistant()
                 self._ws_assistant = ws  # Store reference for incremental subscriptions
@@ -95,7 +98,41 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
             finally:
                 self._subscriptions_ready.clear()
                 self._ws_assistant = None  # Clear reference on disconnect
-                await self._on_order_stream_interruption(websocket_assistant=ws)
+                if ws is None:
+                    await self._on_order_stream_interruption(websocket_assistant=None)
+                else:
+                    error = await asyncio.shield(self._start_subscription_close(ws))
+                    if error is not None:
+                        raise error
+
+    def _start_subscription_close(self, websocket_assistant: WSAssistant) -> asyncio.Task[Optional[Exception]]:
+        self._closing_subscription = websocket_assistant
+        task = asyncio.create_task(self._close_subscription(websocket_assistant))
+        self._subscription_close_task = task
+        return task
+
+    async def _close_subscription(self, websocket_assistant: WSAssistant) -> Optional[Exception]:
+        try:
+            await self._on_order_stream_interruption(websocket_assistant=websocket_assistant)
+        except Exception as error:
+            # Preserve both the failure and its socket past the background listener's exit.
+            return error
+        self._closing_subscription = None
+        return None
+
+    async def wait_for_subscription_close(self):
+        task = self._subscription_close_task
+        if task is None:
+            if self._closing_subscription is None:
+                return
+            task = self._start_subscription_close(self._closing_subscription)
+        try:
+            error = await asyncio.shield(task)
+        finally:
+            if task.done() and self._subscription_close_task is task:
+                self._subscription_close_task = None
+        if error is not None:
+            raise error
 
     async def listen_for_order_book_diffs(self, ev_loop: asyncio.AbstractEventLoop, output: asyncio.Queue):
         """
