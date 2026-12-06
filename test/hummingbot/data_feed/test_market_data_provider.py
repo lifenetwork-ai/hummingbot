@@ -80,6 +80,26 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
             release.cancel()
             await asyncio.gather(rates, release, return_exceptions=True)
 
+    async def test_stop_retries_a_failed_public_connector_after_draining_other_resources(self):
+        broken = MagicMock(stop_network=AsyncMock(side_effect=[OSError('public connector stop failed'), None]))
+        healthy = MagicMock(stop_network=AsyncMock())
+        self.provider._non_trading_connectors['broken'] = broken
+        self.provider._non_trading_connectors['healthy'] = healthy
+
+        self.provider.stop()
+        # Let the failed shutdown finish even before the waiter observes it.
+        await asyncio.sleep(0)
+        with self.assertRaisesRegex(OSError, 'public connector stop failed'):
+            await self.provider.wait_closed()
+        healthy.stop_network.assert_awaited_once()
+        broken.stop_network.assert_awaited_once()
+
+        self.provider.stop()
+        self.provider.stop()  # Another stop must not start a duplicate network teardown.
+        await self.provider.wait_closed()
+        self.assertEqual(broken.stop_network.await_count, 2)
+        healthy.stop_network.assert_awaited_once()
+
     def test_get_order_book(self):
         self.mock_connector.get_order_book.return_value = "mock_order_book"
         result = self.provider.get_order_book("mock_connector", "BTC-USDT")

@@ -511,7 +511,7 @@ class BotStateStore:
         return remaining
 
     def finish_profile_switch(self, *, owner_uuid, owner_generation, target_id, error=None, advisory_lock=None,
-                              halt_pending=None):
+                              halt_pending=None, candle_deadline=None):
         from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS, MMSession
         from hummingbot.model.mm_event import record_transition
 
@@ -523,7 +523,8 @@ class BotStateStore:
                                 'MATERIALIZED', dialect='postgresql')
             # Take the timestamp only after taking the row lock. The worker
             # proves the dedicated owner's advisory lock from its own session.
-            statement = select(locked, func.extract('epoch', func.clock_timestamp()).label('database_now'))
+            database_clock = func.extract('epoch', func.clock_timestamp())
+            statement = select(locked, database_clock.label('database_now'))
             if advisory_lock is not None:
                 statement = statement.add_columns(case((advisory_lock, True), else_=False).label('owns_lock'))
             row = connection.execute(statement.execution_options(ownership_row_writer='profile_switch')).mappings().first()
@@ -551,6 +552,8 @@ class BotStateStore:
             elif now >= prepare_deadline:
                 error = error or 'profile_preparation_unavailable'
             if not error:
+                if candle_deadline is not None and now >= candle_deadline:
+                    return None  # A fresh sample can still promote the same pending request.
                 target = {**pending['target'], 'catalogue': session['catalogue']}
                 if recovery.get('volatility_defense') is not None:
                     from hummingbot.core.volatility_defense import VolatilityCheckpoint
@@ -575,14 +578,19 @@ class BotStateStore:
             if advisory_lock is not None:
                 write = write.where(advisory_lock)
             if not error:
-                # History writes can also wait. A late promotion rolls back with
-                # its history; the next observation rejects the pending receipt.
-                write = write.where(func.extract('epoch', func.clock_timestamp()) < min(prepare_deadline, session_deadline))
+                # History writes can also wait. Enforce each deadline on the
+                # update so a late promotion rolls back with its history.
+                promotion_deadline = min(prepare_deadline, session_deadline)
+                if candle_deadline is not None:
+                    promotion_deadline = min(promotion_deadline, candle_deadline)
+                write = write.where(database_clock < promotion_deadline)
             updated = connection.execute(write).rowcount
             if updated != 1 or (not error and halt_pending is not None and halt_pending()):
                 # Roll back the command status or session history along with the switch.
+                stale_candles = (updated != 1 and not error and candle_deadline is not None
+                                 and connection.scalar(select(database_clock)) >= candle_deadline)
                 connection.rollback()
-                return False
+                return None if stale_candles else False
             return not error
 
     def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change,

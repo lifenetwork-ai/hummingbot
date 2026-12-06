@@ -1032,13 +1032,14 @@ class ServiceHost:
             promoted, cancelled = await _drain_mm_session_write(partial(
                 self.store.finish_profile_switch, owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
                 target_id=target_id, error=error, advisory_lock=self.owner._advisory_lock_exists(),
-                halt_pending=lambda: self.owner.has_pending_risk))
+                halt_pending=lambda: self.owner.has_pending_risk,
+                candle_deadline=None if error else preparation.candle_deadline))
         if promoted and preparation is not None:
             preparation.promoted = True
         if cancelled is not None:
             raise cancelled
         if promoted is None:
-            return row  # The transaction rolled back. Keep the receipt and its prepared market data.
+            return row  # Promotion was deferred. Keep the receipt and its prepared market data.
         if not promoted and preparation is not None:
             self._retire_profile_switch()
         return await self.owner.observe_state()

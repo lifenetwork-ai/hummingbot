@@ -51,6 +51,7 @@ class MarketDataProvider:
         self._rates = {}
         self._non_trading_connectors = LazyDict[str, ConnectorBase](self._create_non_trading_connector)
         self._non_trading_connectors_started: Dict[str, bool] = {}  # Track which connectors have been started
+        self._non_trading_connector_stops = {}
         self._rates_required = GroupedSetDict[str, ConnectorPair]()
         self._reference_book_users = {}
         self._reference_book_owned = set()
@@ -82,11 +83,7 @@ class MarketDataProvider:
         self._owned_candles.clear()
         self._optional_candles.clear()
         self._rates_required.clear()
-        # Stop non-trading connectors that were started for public data access
-        for connector in self._non_trading_connectors.values():
-            self._retain_stopping_task(safe_ensure_future(connector.stop_network()))
-        self._non_trading_connectors.clear()
-        self._non_trading_connectors_started.clear()
+        self._stop_non_trading_connectors()
         for task in self._reference_release_tasks.values():
             task.cancel()
             self._retain_stopping_task(task)
@@ -94,6 +91,23 @@ class MarketDataProvider:
         self._reference_book_users.clear()
         self._reference_book_owned.clear()
         self._reference_book_locks.clear()
+
+    def _stop_non_trading_connectors(self):
+        pending = {id(connector): connector for connector in self._non_trading_connectors.values()}
+        stopping = self._non_trading_connector_stops
+        for identity, (connector, task) in tuple(stopping.items()):
+            if task.done():
+                del stopping[identity]
+                if task.cancelled() or task.exception() is not None:
+                    pending[identity] = connector
+        for identity, connector in pending.items():
+            if identity not in stopping:
+                # Keep the original task result and connector for a possible retry.
+                task = asyncio.ensure_future(connector.stop_network())
+                stopping[identity] = (connector, task)
+                self._retain_stopping_task(task)
+        self._non_trading_connectors.clear()
+        self._non_trading_connectors_started.clear()
 
     def _retain_stopping_task(self, task):
         self._stopping_tasks.add(task)
@@ -105,8 +119,15 @@ class MarketDataProvider:
             tasks = tuple(self._stopping_tasks)
             await asyncio.gather(*tasks, return_exceptions=True)
             self._stopping_tasks.difference_update(tasks)
-        if self._candle_stop_failures:
-            raise self._candle_stop_failures[0][1]
+        failure = self._candle_stop_failures[0][1] if self._candle_stop_failures else None
+        for identity, (_, task) in tuple(self._non_trading_connector_stops.items()):
+            error = RuntimeError("Public connector shutdown was cancelled.") if task.cancelled() else task.exception()
+            if error is None:
+                del self._non_trading_connector_stops[identity]
+            elif failure is None:
+                failure = error
+        if failure is not None:
+            raise failure
 
     def acquire_book_recovery(self, connector_name, trading_pairs, consumer, max_age):
         from hummingbot.data_feed.order_book_recovery import OrderBookRecovery

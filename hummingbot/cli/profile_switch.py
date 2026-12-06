@@ -84,6 +84,11 @@ class ProfileSwitchPreparation:
                     return False
         return True
 
+    @property
+    def candle_deadline(self):
+        """Earliest expiry of the samples approved by the observer."""
+        return min((policy.valid_until for policy, _ in self.required_candles), default=None)
+
     async def prepare(self):
         async with asyncio.timeout(PREPARE_SECONDS):
             async with asyncio.TaskGroup() as tasks:

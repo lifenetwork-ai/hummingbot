@@ -215,7 +215,7 @@ async def test_manual_switch_keeps_current_orders_if_data_expires_waiting_for_wr
     task = asyncio.get_running_loop().create_future()
     task.set_result(None)
     preparation = SimpleNamespace(identity=('replacement', 0), task=task, ready=True, guards_ready=True,
-                                  candles_ready=MagicMock(return_value=True))
+                                  candles_ready=MagicMock(return_value=True), candle_deadline=None)
     host.profile_switch = preparation
 
     @asynccontextmanager
@@ -251,7 +251,7 @@ async def test_busy_recorder_defers_promotion_but_can_reject_expired_switch(expi
     host.owner.has_pending_risk = False
     host.profile_switch = SimpleNamespace(identity=('replacement', 0), task=asyncio.get_running_loop().create_future(),
                                           ready=True, guards_ready=True, candles_ready=MagicMock(return_value=True),
-                                          automatic=False, promoted=False, close=AsyncMock())
+                                          candle_deadline=1004, automatic=False, promoted=False, close=AsyncMock())
     host.profile_switch.task.set_result(None)
     if not expires:
         async def next_writer():
@@ -267,6 +267,7 @@ async def test_busy_recorder_defers_promotion_but_can_reject_expired_switch(expi
 
         def promote(**fields):
             assert peer.done() and gate.locked() and fields['error'] is None
+            assert fields['candle_deadline'] == 1004
             return True
 
         host.store.finish_profile_switch.side_effect = promote

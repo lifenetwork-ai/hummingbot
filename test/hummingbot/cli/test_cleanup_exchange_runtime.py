@@ -478,6 +478,24 @@ async def test_cleanup_cannot_treat_an_unidentifiable_venue_order_as_absent(inco
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['initial', 'final'])
+async def test_cleanup_blocks_when_the_open_order_instrument_type_conflicts(phase):
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    instance, connector = runtime()
+    instance.owner._open_orders = BotOwnership._open_orders
+    conflict = {'code': '0', 'data': [dict(instId='BTC-USDT', instType='SWAP', ordId='45',
+                                           clOrdId='HB-unresolved', state='live')]}
+    connector._api_get.side_effect = [{'code': '0', 'data': []}, conflict] if phase == 'final' else [conflict, conflict]
+
+    with pytest.raises(CredentialAdapterError, match='cleanup_order_identity_mismatch'):
+        await instance.cancel_orders()
+
+    assert connector.cancel_all.await_count == int(phase == 'final')
+    instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('last_page', ['replay', 'newer', 'older', 'empty'])
 async def test_cleanup_validates_the_cursor_before_accepting_a_short_page(last_page):
     from hummingbot.core.bot_ownership import BotOwnership

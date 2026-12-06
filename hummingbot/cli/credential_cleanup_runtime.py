@@ -151,6 +151,10 @@ class CleanupExchangeRuntime:
                 if not isinstance(row, dict) or any(not isinstance(value, str) or not value or value.strip() != value
                                                     for value in (row.get("instId"), row.get("ordId"))):
                     raise SubmissionBlocked("Open-order reconciliation row lacks a valid instrument or order ID.")
+                instrument_type = row.get("instType")
+                if instrument_type is not None and (not isinstance(instrument_type, str)
+                                                    or (instrument_type == "SWAP") != row["instId"].endswith("-SWAP")):
+                    raise CredentialAdapterError("cleanup_order_identity_mismatch", status=409)
             return rows
 
         async def inspect_and_cancel(connector):

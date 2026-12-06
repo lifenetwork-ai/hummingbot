@@ -1,6 +1,7 @@
 """A profile transaction queued before a risk stop must respect it after each wait."""
 import asyncio
 import threading
+import time
 from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
 from test.integration.postgres.test_ownership import owned as owned_fixture, reconciliation_core
 from test.integration.postgres.test_shutdown_recorder_contention import shutdown_host
@@ -17,6 +18,75 @@ from hummingbot.model.admin_store import AdminStore
 from hummingbot.model.mm_event import session_events
 
 owned = owned_fixture
+
+
+@pytest.mark.parametrize('wait', ['row', 'history'])
+def test_profile_switch_rechecks_candle_deadline_after_postgres_waits(owned, wait):
+    host = shutdown_host(owned, reconciliation_core(owned))
+    host.engine, host.store = owned.engine, owned.store
+    catalogue = owned.loop.run_until_complete(MMProfilesConfig.load(CATALOGUE))
+    stopped = host.store.control(expected_version=1, desired_state='stopped')
+    request = MMSessionRequest(market_mode='spot', duration_seconds=3600, profile_id='sideways')
+    receipt = host.store.request_mm_session(action='start', expected_version=stopped, catalogue=catalogue, request=request)
+    old_id, version = receipt['session_id'], receipt['control_version']
+    host.store.update_mm_session(
+        owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation, version=version,
+        session_id=old_id, generation=0,
+        change=lambda session, now: session.ready(now=now, anchors={'life_spot': {'life': '0.1', 'sources': {}}}))
+    owned.loop.run_until_complete(owned.owner.prepare(version, 'life_mm_profiles.yaml'))
+    host.applied_version, host.applied_mm_identity = version, (old_id, 0)
+    host.running = owned.owner.allow_new_orders = True
+    admin = AdminStore(host.store)
+    command = admin.command('switch', dict(action='switch', expected_version=version, session_id=old_id, profile_id='follow_token'),
+                            catalogue=catalogue, request=request.model_copy(update={'profile_id': 'follow_token'}))
+    target = command['session_id']
+    ready = owned.loop.create_future()
+    ready.set_result(None)
+    preparation = SimpleNamespace(identity=(target, 0), task=ready, ready=True, guards_ready=True,
+                                  promoted=False, automatic=False, close=AsyncMock())
+    preparation.candles_ready = lambda **_: time.time() < preparation.candle_deadline
+    host.profile_switch = preparation
+    row = host.store.read()
+    entered, resume = asyncio.Event(), threading.Event()
+
+    def on_query(connection, cursor, statement, parameters, context, many):
+        if wait == 'row' and context.execution_options.get('ownership_row_writer') == 'profile_switch':
+            connection.exec_driver_sql("SET LOCAL lock_timeout = '4s'")
+            connection.exec_driver_sql("SET LOCAL statement_timeout = '5s'")
+            owned.loop.call_soon_threadsafe(entered.set)
+        if wait == 'history' and statement.startswith('UPDATE bot_state SET') and 'mm_session=' in statement:
+            owned.loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(5)
+
+    async def exercise():
+        locker = owned.engine.connect() if wait == 'row' else None
+        if locker is not None:
+            locker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+        preparation.candle_deadline = time.time() + 2
+        task = asyncio.create_task(host.observe_profile_switch(row))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await asyncio.sleep(max(0, preparation.candle_deadline - time.time()) + .05)
+        finally:
+            if locker is not None:
+                locker.close()
+            resume.set()
+            await asyncio.wait_for(task, 3)
+        assert not preparation.promoted and host.profile_switch is preparation
+        pending = host.store.read()
+        assert (pending['mm_session']['id'], pending['control_version']) == (old_id, version)
+        assert pending['recovery_state']['mm_profile_switch']['target']['id'] == target
+        assert admin.command_by_id(command['id'])['status'] == command['status']
+        assert not session_events(host.store, old_id, event_type='session_switched')['items']
+        preparation.candle_deadline = time.time() + 10
+        await host.observe_profile_switch(await host.owner.observe_state())
+        assert preparation.promoted and host.store.read()['mm_session']['id'] == target
+
+    event.listen(owned.engine, 'before_cursor_execute', on_query)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', on_query)
 
 
 @pytest.mark.parametrize('manual', [True, False], ids=['switch', 'random'])
@@ -49,7 +119,7 @@ def test_profile_activation_respects_halt_received_while_waiting(owned, manual, 
         ready = owned.loop.create_future()
         ready.set_result(None)
         host.profile_switch = SimpleNamespace(identity=(target, 0), task=ready, ready=True, guards_ready=True,
-                                              candles_ready=lambda **_: True,
+                                              candles_ready=lambda **_: True, candle_deadline=None,
                                               promoted=False, automatic=False, close=AsyncMock())
     row = host.store.read()
     entered, resume = asyncio.Event(), threading.Event()
