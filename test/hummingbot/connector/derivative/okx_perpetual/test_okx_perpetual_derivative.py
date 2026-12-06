@@ -35,6 +35,141 @@ from hummingbot.core.event.events import (
 
 
 class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
+    async def test_startup_funding_failure_retries_while_listening_for_healthy_pairs(self):
+        first, healthy = "BTC-USDT", "ETH-USDT"
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[first, healthy], trading_required=False)
+        source = connector.order_book_tracker.data_source
+        first_failure, retry, release, listening = (asyncio.Event() for _ in range(4))
+        infos = {pair: FundingInfo(pair, Decimal("100"), Decimal("100"), 1000, Decimal("0.001"))
+                 for pair in (first, healthy)}
+
+        async def funding(pair):
+            if pair == first:
+                if not first_failure.is_set():
+                    first_failure.set()
+                    raise OSError("funding temporarily unavailable")
+                retry.set()
+                await release.wait()
+            return infos[pair]
+
+        async def listen(**_):
+            listening.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(source, "get_funding_info", side_effect=funding) as read,
+            patch.object(source, "listen_for_funding_info", side_effect=listen),
+        ):
+            task = asyncio.create_task(connector._listen_for_funding_info())
+            try:
+                await asyncio.wait_for(listening.wait(), 2)
+                await asyncio.wait_for(retry.wait(), 2)
+                self.assertIs(infos[healthy], connector.get_funding_info(healthy))
+                self.assertFalse(connector.status_dict["funding_info"])
+                release.set()
+                async with asyncio.timeout(2):
+                    while not connector.status_dict["funding_info"]:
+                        await asyncio.sleep(0)
+                self.assertIs(infos[first], connector.get_funding_info(first))
+                self.assertEqual([first, healthy, first], [call.args[0] for call in read.await_args_list])
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await connector.stop_network()
+
+    async def test_failed_partial_pair_removal_can_be_retried(self):
+        pair = "BTC-USDT"
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[], trading_required=False)
+        tracker = connector.order_book_tracker
+        tracker._order_books_initialized.set()
+        source = tracker.data_source
+        info = FundingInfo(pair, Decimal("100"), Decimal("100"), 1000, Decimal("0.001"))
+
+        async def subscribe(trading_pair):
+            source.add_trading_pair(trading_pair)
+            return True
+
+        with (
+            patch.object(source, "get_funding_info", return_value=info),
+            patch.object(source, "subscribe_to_trading_pair", side_effect=subscribe),
+            patch.object(source, "unsubscribe_from_trading_pair", side_effect=[False, False, True]) as unsubscribe,
+            patch.object(tracker, "_initial_order_book_for_trading_pair", side_effect=OSError("snapshot unavailable")),
+        ):
+            try:
+                self.assertFalse(await connector.add_trading_pair(pair))
+                self.assertIn(pair, connector.trading_pairs)
+                self.assertFalse(await connector.remove_trading_pair(pair, require_unsubscribe=False))
+                self.assertIn(pair, connector.trading_pairs)
+                self.assertTrue(await connector.remove_trading_pair(pair, require_unsubscribe=True))
+                self.assertNotIn(pair, connector.trading_pairs)
+                self.assertEqual(3, unsubscribe.await_count)
+            finally:
+                await connector.stop_network()
+
+    async def test_removed_pair_ignores_late_startup_funding_response(self):
+        pair = "BTC-USDT"
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[pair], trading_required=False)
+        source = connector.order_book_tracker.data_source
+        fetching, release, listening = (asyncio.Event() for _ in range(3))
+        info = FundingInfo(pair, Decimal("100"), Decimal("100"), 1000, Decimal("0.001"))
+
+        async def funding(_):
+            fetching.set()
+            await release.wait()
+            return info
+
+        async def listen(**_):
+            listening.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(source, "get_funding_info", side_effect=funding),
+            patch.object(source, "listen_for_funding_info", side_effect=listen),
+            patch.object(source, "unsubscribe_from_trading_pair", return_value=True),
+        ):
+            connector._funding_info_listener_task = asyncio.create_task(connector._listen_for_funding_info())
+            try:
+                await asyncio.wait_for(fetching.wait(), 2)
+                self.assertTrue(await connector.remove_trading_pair(pair, require_unsubscribe=True))
+                release.set()
+                await asyncio.wait_for(listening.wait(), 2)
+                self.assertNotIn(pair, connector.trading_pairs)
+                with self.assertRaises(KeyError):
+                    connector.get_funding_info(pair)
+            finally:
+                release.set()
+                await connector.stop_network()
+
+    async def test_default_removal_preserves_live_book_and_funding_if_unsubscribe_fails(self):
+        pair = "BTC-USDT"
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[pair], trading_required=False)
+        tracker = connector.order_book_tracker
+        book = tracker.order_books[pair] = OrderBook()
+        info = FundingInfo(pair, Decimal("100"), Decimal("100"), 1000, Decimal("0.001"))
+        connector._perpetual_trading.initialize_funding_info(info)
+        connector._perpetual_trading.set_leverage(pair, 5)
+
+        with patch.object(tracker.data_source, "unsubscribe_from_trading_pair", side_effect=[False, True]):
+            self.assertFalse(await connector.remove_trading_pair(pair))
+            self.assertIn(pair, connector.trading_pairs)
+            self.assertIs(book, tracker.order_books[pair])
+            self.assertIs(info, connector.get_funding_info(pair))
+            self.assertEqual(5, connector.get_leverage(pair))
+            self.assertTrue(await connector.remove_trading_pair(pair))
+            self.assertNotIn(pair, connector.trading_pairs)
+            self.assertNotIn(pair, tracker.order_books)
+            with self.assertRaises(KeyError):
+                connector.get_funding_info(pair)
+
     async def test_duplicate_add_preserves_funding_leverage_and_configured_pair(self):
         pair = "BTC-USDT"
         connector = OkxPerpetualDerivative(

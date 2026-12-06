@@ -272,6 +272,7 @@ class OrderBookTracker:
         self._order_book_trade_stream: asyncio.Queue = asyncio.Queue()
         self._ev_loop: asyncio.BaseEventLoop = asyncio.get_event_loop()
         self._saved_message_queues: Dict[str, Deque[OrderBookMessage]] = defaultdict(lambda: deque(maxlen=1000))
+        self._pending_book_snapshots: dict[str, OrderBookMessage] = {}
 
         self._emit_trade_event_task: Optional[asyncio.Task] = None
         self._init_order_books_task: Optional[asyncio.Task] = None
@@ -382,6 +383,7 @@ class OrderBookTracker:
             self._initial_book_retry_task = None
         self._failed_initial_books.clear()
         self._initial_book_retries_done.set()
+        self._pending_book_snapshots.clear()
         if self._emit_trade_event_task is not None:
             self._emit_trade_event_task.cancel()
             self._emit_trade_event_task = None
@@ -538,7 +540,18 @@ class OrderBookTracker:
         if not self._failed_initial_books:
             self._initial_book_retries_done.set()
 
-    def _start_tracking_book(self, trading_pair: str, book: OrderBook):
+    def _start_tracking_book(
+        self, trading_pair: str, book: OrderBook, publish: Optional[Callable[[], None]] = None
+    ):
+        snapshot = self._pending_book_snapshots.pop(trading_pair, None)
+        if snapshot is not None:
+            snapshot_timestamp = getattr(book, "snapshot_timestamp", None)
+            if (snapshot.update_id > book.snapshot_uid
+                    or snapshot_timestamp is not None and snapshot.timestamp is not None
+                    and snapshot.timestamp > snapshot_timestamp):
+                book.restore_from_snapshot_and_diffs(snapshot, [])
+        if publish is not None:
+            publish()
         self._order_books[trading_pair] = book
         self._tracking_message_queues[trading_pair] = asyncio.Queue()
         self._tracking_tasks[trading_pair] = safe_ensure_future(self._track_single_book(trading_pair))
@@ -628,9 +641,7 @@ class OrderBookTracker:
             book = await self._initial_order_book_for_trading_pair(trading_pair)
             if stopped.is_set() or asyncio.current_task().cancelling():
                 return False
-            if publish is not None:
-                publish()
-            self._start_tracking_book(trading_pair, book)
+            self._start_tracking_book(trading_pair, book, publish)
 
             self.logger().info(f"Successfully added trading pair {trading_pair} to order book tracker")
             return True
@@ -672,8 +683,10 @@ class OrderBookTracker:
         except Exception:
             self.logger().warning("Could not unwind subscription for %s", trading_pair, exc_info=True)
         finally:
-            if stopped is self._book_stopped and (unsubscribed or stopped.is_set()):
-                self._forget_unfinished_subscription(trading_pair)
+            if stopped is self._book_stopped:
+                self._pending_book_snapshots.pop(trading_pair, None)
+                if unsubscribed or stopped.is_set():
+                    self._forget_unfinished_subscription(trading_pair)
 
     async def _unsubscribe_pair(self, trading_pair: str) -> bool:
         success = await self._data_source.unsubscribe_from_trading_pair(trading_pair)
@@ -742,6 +755,7 @@ class OrderBookTracker:
             self._tracking_message_queues.pop(trading_pair, None)
             self._past_diffs_windows.pop(trading_pair, None)
             self._saved_message_queues.pop(trading_pair, None)
+            self._pending_book_snapshots.pop(trading_pair, None)
             self._metrics.remove_pair_metrics(trading_pair)
             self._unfinished_subscriptions.discard(trading_pair)
             self._forget_failed_initial_book(trading_pair)
@@ -835,8 +849,6 @@ class OrderBookTracker:
         """
         Route the real-time order book snapshot messages to the correct order book.
         """
-        await self._order_books_initialized.wait()
-
         # Cache pair_metrics references
         pair_metrics_cache: Dict[str, OrderBookPairMetrics] = {}
 
@@ -847,7 +859,14 @@ class OrderBookTracker:
                 trading_pair: str = ob_message.trading_pair
 
                 if trading_pair not in self._tracking_message_queues:
-                    self._metrics.total_snapshots_rejected += 1
+                    if (not ob_message.content.get('_mm_recovery') and trading_pair not in self._pair_removals
+                            and (trading_pair in self._pair_additions or trading_pair in self._trading_pairs)):
+                        pending = self._pending_book_snapshots.get(trading_pair)
+                        if pending is None or (ob_message.update_id, ob_message.timestamp or 0) > (
+                                pending.update_id, pending.timestamp or 0):
+                            self._pending_book_snapshots[trading_pair] = ob_message
+                    else:
+                        self._metrics.total_snapshots_rejected += 1
                     continue
 
                 message_queue: asyncio.Queue = self._tracking_message_queues[trading_pair]

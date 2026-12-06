@@ -32,6 +32,7 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
         self._last_funding_fee_payment_ts: Dict[str, float] = {}
 
         self._perpetual_trading = PerpetualTrading(self.trading_pairs)
+        self._initial_funding_pairs: set[str] = set()
         self._funding_info_listener_task: Optional[asyncio.Task] = None
         self._funding_fee_polling_task: Optional[asyncio.Task] = None
         self._funding_fee_poll_notifier = asyncio.Event()
@@ -235,6 +236,7 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
         raise NotImplementedError
 
     async def stop_network(self):
+        self._initial_funding_pairs.clear()
         tasks = [task for task in (self._funding_info_listener_task, self._funding_fee_polling_task) if task is not None]
         for task in tasks:
             task.cancel()
@@ -392,15 +394,42 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
             self.logger().network(f"Error setting leverage {leverage} for {trading_pair}: {msg}")
 
     async def _listen_for_funding_info(self):
-        await self._init_funding_info()
-        await self._orderbook_ds.listen_for_funding_info(
-            output=self._perpetual_trading.funding_info_stream
-        )
+        pending = self._initial_funding_pairs = set(self.trading_pairs)
+        retry = None
+        try:
+            await self._init_funding_info(pending)
+            if pending:
+                retry = asyncio.create_task(self._retry_initial_funding_info(pending))
+            await self._orderbook_ds.listen_for_funding_info(
+                output=self._perpetual_trading.funding_info_stream
+            )
+        finally:
+            pending.clear()
+            if retry is not None:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
 
-    async def _init_funding_info(self):
-        for trading_pair in self.trading_pairs:
-            funding_info = await self._orderbook_ds.get_funding_info(trading_pair)
-            self._perpetual_trading.initialize_funding_info(funding_info)
+    async def _init_funding_info(self, pending: set[str]):
+        for trading_pair in tuple(self.trading_pairs):
+            if trading_pair not in pending:
+                continue
+            try:
+                funding_info = await self._orderbook_ds.get_funding_info(trading_pair)
+            except Exception:
+                self.logger().warning("Initial funding information unavailable for %s. Retrying.", trading_pair, exc_info=True)
+                continue
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            if trading_pair in pending and trading_pair in self.trading_pairs:
+                self._perpetual_trading.initialize_funding_info(funding_info)
+                pending.discard(trading_pair)
+
+    async def _retry_initial_funding_info(self, pending: set[str]):
+        delay = 1
+        while pending:
+            await self._sleep(delay)
+            await self._init_funding_info(pending)
+            delay = min(delay * 2, 30)
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -416,17 +445,19 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
             def publish():
                 self._perpetual_trading.initialize_funding_info(funding_info)
                 self._perpetual_trading.add_trading_pair(pair)
+                self._initial_funding_pairs.discard(pair)
 
             return publish
 
         return await self.order_book_tracker.add_trading_pair(trading_pair, prepare=prepare)
 
-    async def remove_trading_pair(self, trading_pair: str, *, require_unsubscribe: bool = False) -> bool:
+    async def remove_trading_pair(self, trading_pair: str, *, require_unsubscribe: bool = True) -> bool:
         """
         Dynamically removes a trading pair from the perpetual connector.
         Overrides ExchangePyBase to also clean up funding info.
 
         :param trading_pair: the trading pair to remove (e.g., "BTC-USDT")
+        :param require_unsubscribe: retain the pair and funding state if unsubscribing fails
         :return: True if successfully removed, False otherwise
         """
         try:
@@ -434,10 +465,10 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
             success = await super().remove_trading_pair(trading_pair, require_unsubscribe=require_unsubscribe)
             if not success:
                 self.logger().warning(f"Failed to remove {trading_pair} from order book tracker")
-                if require_unsubscribe:
-                    return False
+                return False
 
             # Step 2: Clean up perpetual-specific data (funding info, trading pairs list)
+            self._initial_funding_pairs.discard(trading_pair)
             self._perpetual_trading.remove_trading_pair(trading_pair)
 
             self.logger().info(f"Successfully removed trading pair {trading_pair} from perpetual connector")

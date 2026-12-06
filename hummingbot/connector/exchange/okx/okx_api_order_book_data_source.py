@@ -42,6 +42,7 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         self._connector = connector
         self._api_factory = api_factory
         self._public_reader: Optional[asyncio.Task] = None
+        self._public_subscription_start = asyncio.Lock()
 
     def _create_order_book_from_snapshot(self, snapshot_msg: OrderBookMessage) -> OrderBook:
         book = super()._create_order_book_from_snapshot(snapshot_msg)
@@ -162,34 +163,13 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
 
     async def _subscribe_channels(self, ws: WSAssistant):
         try:
-            for trading_pair in self._trading_pairs:
-                symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-
-                payload = {
-                    "op": "subscribe",
-                    "args": [
-                        {
-                            "channel": "trades",
-                            "instId": symbol,
-                        }
-                    ]
-                }
-                subscribe_trade_request: WSJSONRequest = WSJSONRequest(payload=payload)
-
-                payload = {
-                    "op": "subscribe",
-                    "args": [
-                        {
-                            "channel": "books",
-                            "instId": symbol,
-                        }]
-                }
-                subscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=payload)
-
-                async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
-                    await ws.send(subscribe_trade_request)
-                async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
-                    await ws.send(subscribe_orderbook_request)
+            async with self._public_subscription_start:
+                for trading_pair in tuple(self._trading_pairs):
+                    symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+                    for channel in ("trades", "books"):
+                        payload = {"op": "subscribe", "args": [{"channel": channel, "instId": symbol}]}
+                        async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
+                            await ws.send(WSJSONRequest(payload=payload))
 
             self.logger().info("Subscribed to public order book and trade channels...")
         except asyncio.CancelledError:
@@ -314,7 +294,9 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         :param trading_pair: the trading pair to unsubscribe from
         :return: True if unsubscription was successful, False otherwise
         """
-        ws = self._ws_assistant
+        # A reconnect may still be sending the second channel for this pair.
+        async with self._public_subscription_start:
+            ws = self._ws_assistant
         if ws is None:
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: WebSocket not connected"

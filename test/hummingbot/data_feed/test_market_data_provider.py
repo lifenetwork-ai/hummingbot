@@ -689,6 +689,121 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await connector.stop_network()
 
+    async def test_reconnect_subscribes_retained_pair_when_another_is_removed(self):
+        removed, retained = 'BTC-USDT', 'ETH-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=[removed, retained], trading_required=False)
+        tracker = connector.order_book_tracker
+        source = tracker.data_source
+        reading, reconnect, first_send, finish_send = (asyncio.Event() for _ in range(4))
+        channels = set()
+
+        async def send(request):
+            for arg in request.payload['args']:
+                key = (arg['instId'], arg['channel'])
+                if request.payload['op'] == 'subscribe':
+                    channels.add(key)
+                    if key == (removed, 'trades'):
+                        first_send.set()
+                        await finish_send.wait()
+                else:
+                    channels.discard(key)
+
+        old = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+        new = MagicMock(send=AsyncMock(side_effect=send), disconnect=AsyncMock())
+
+        async def read(websocket_assistant):
+            if websocket_assistant is old:
+                reading.set()
+                await reconnect.wait()
+                raise ConnectionError('reconnect')
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', side_effect=lambda trading_pair: trading_pair),
+            patch.object(source, '_connected_websocket_assistant', side_effect=[old, new]),
+            patch.object(source, '_process_websocket_messages', side_effect=read),
+            patch.object(tracker, '_initial_order_book_for_trading_pair', side_effect=lambda _: OrderBook()),
+            patch.object(tracker, '_sleep', return_value=None),
+            patch.object(source, 'get_last_traded_prices', return_value={removed: 100, retained: 100}),
+        ):
+            removing = None
+            try:
+                await connector.start_network()
+                await asyncio.wait_for(tracker.wait_ready(), 2)
+                await asyncio.wait_for(reading.wait(), 2)
+                reconnect.set()
+                await asyncio.wait_for(first_send.wait(), 2)
+                removing = asyncio.create_task(connector.remove_trading_pair(removed, require_unsubscribe=True))
+                async with asyncio.timeout(2):
+                    while removed not in tracker._pair_removals:
+                        await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertEqual({(removed, 'trades')}, channels)
+                finish_send.set()
+                self.assertTrue(await asyncio.wait_for(removing, 2))
+                await asyncio.wait_for(source.wait_for_subscriptions(), 2)
+                self.assertEqual([retained], connector.trading_pairs)
+                self.assertEqual({(retained, 'books'), (retained, 'trades')}, channels)
+            finally:
+                finish_send.set()
+                if removing is not None:
+                    removing.cancel()
+                    await asyncio.gather(removing, return_exceptions=True)
+                await connector.stop_network()
+
+    async def test_dynamic_book_uses_newer_ws_snapshot_received_before_rest_returns(self):
+        pair = 'ETH-USDT'
+        connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        tracker = connector.order_book_tracker
+        tracker._order_books_initialized.set()
+        source = tracker.data_source
+        source._ws_assistant = MagicMock(send=AsyncMock())
+        source._subscriptions_ready.set()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def rest(_):
+            entered.set()
+            await release.wait()
+            return {'data': [{'ts': '10100', 'bids': [['100', '1']], 'asks': [['110', '1']]}]}
+
+        with (
+            patch.object(connector, 'exchange_symbol_associated_to_pair', return_value=pair),
+            patch.object(connector, 'trading_pair_associated_to_exchange_symbol', return_value=pair),
+            patch.object(source, '_request_order_book_snapshot', side_effect=rest),
+        ):
+            router = asyncio.create_task(tracker._order_book_snapshot_router())
+            diff_router = asyncio.create_task(tracker._order_book_diff_router())
+            adding = asyncio.create_task(connector.add_trading_pair(pair))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                for timestamp, bid in [('10800', '102'), ('10700', '101')]:
+                    await source._parse_order_book_snapshot_message(
+                        {'arg': {'instId': pair}, 'data': [{'ts': timestamp, 'bids': [[bid, '1']], 'asks': [['110', '1']]}]},
+                        tracker._order_book_snapshot_stream,
+                    )
+                async with asyncio.timeout(2):
+                    while not tracker._order_book_snapshot_stream.empty():
+                        await asyncio.sleep(0)
+                await source._parse_order_book_diff_message({
+                    'arg': {'instId': pair},
+                    'data': [{'ts': '10600', 'bids': [['103', '1']], 'asks': []},
+                             {'ts': '10900', 'bids': [['102', '2']], 'asks': []}],
+                }, tracker._order_book_diff_stream)
+                async with asyncio.timeout(2):
+                    while len(tracker._saved_message_queues[pair]) < 2:
+                        await asyncio.sleep(0)
+                release.set()
+                self.assertTrue(await asyncio.wait_for(adding, 2))
+                book = tracker.order_books[pair]
+                self.assertEqual([(102, 2)], [(row.price, row.amount) for row in book.bid_entries()])
+                self.assertEqual(10, book.snapshot_uid)
+            finally:
+                release.set()
+                router.cancel()
+                diff_router.cancel()
+                await asyncio.gather(adding, router, diff_router, return_exceptions=True)
+                await connector.stop_network()
+
     async def test_failed_startup_snapshot_retries_without_blocking_another_pair(self):
         pair, other = 'BTC-USDT', 'ETH-USDT'
         connector = OkxExchange('', '', '', trading_pairs=[pair], trading_required=False)
