@@ -11,6 +11,7 @@ from hummingbot.connector.okx_order_status import OKXFillHistoryIncomplete, OKXO
 from hummingbot.core.cleanup_authority import CleanupOrderScope, cleanup_order_scope
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.order_submission_guard import SubmissionBlocked
 
 CLEANUP_CONFIG = "credentials_cleanup"
 
@@ -130,10 +131,31 @@ class CleanupExchangeRuntime:
                     order._cleanup_history_exchange_id = native_id
         return orders
 
+    @staticmethod
+    async def _read_open_orders_together(reads):
+        results = await asyncio.gather(*reads, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
+        errors = [result for result in results if isinstance(result, Exception)]
+        if errors:
+            # A transient failure on one market must not hide a blocker that
+            # requires operator action on the other.
+            raise next((error for error in errors if disconnect_error_code(error) not in DISCONNECT_RETRYABLE_CODES), errors[0])
+        return results
+
     async def cancel_orders(self):
+        async def read_open_orders(connector):
+            rows = await self.owner._open_orders(connector)
+            for row in rows:
+                if not isinstance(row, dict) or any(not isinstance(value, str) or not value or value.strip() != value
+                                                    for value in (row.get("instId"), row.get("ordId"))):
+                    raise SubmissionBlocked("Open-order reconciliation row lacks a valid instrument or order ID.")
+            return rows
+
         async def inspect_and_cancel(connector):
             try:
-                remote = await self.owner._open_orders(connector)
+                remote = await read_open_orders(connector)
             except TimeoutError:
                 # The timeout leaves a proof gap, but locally tracked orders
                 # can still be cancelled through the normal owner gate.
@@ -141,7 +163,7 @@ class CleanupExchangeRuntime:
                 raise
             unknown = False
             for item in remote:
-                instrument = item.get("instId", "")
+                instrument = item["instId"]
                 market = "okx_perpetual" if instrument.endswith("-SWAP") else "okx"
                 identity = item.get("clOrdId") or ""
                 if market == connector.name and identity not in self.orders and identity.startswith(connector.client_order_id_prefix):
@@ -149,16 +171,8 @@ class CleanupExchangeRuntime:
             await connector.cancel_all(5, ignore_fill_total=True)
             return unknown
 
-        connectors = self.core.connector_manager.connectors.values()
-        inspections = await asyncio.gather(*(inspect_and_cancel(connector) for connector in connectors), return_exceptions=True)
-        for result in inspections:
-            if isinstance(result, BaseException) and not isinstance(result, Exception):
-                raise result
-        errors = [result for result in inspections if isinstance(result, Exception)]
-        if errors:
-            # A transient failure on one market must not hide a blocker that
-            # requires operator action on the other.
-            raise next((error for error in errors if disconnect_error_code(error) not in DISCONNECT_RETRYABLE_CODES), errors[0])
+        connectors = tuple(self.core.connector_manager.connectors.values())
+        inspections = await self._read_open_orders_together(inspect_and_cancel(connector) for connector in connectors)
         unknown = any(inspections)
         deadline = time.monotonic() + 15
         pending = list(self.orders.values())
@@ -187,17 +201,18 @@ class CleanupExchangeRuntime:
         native_ids = {(connector.name, order.trading_pair, native_id) for connector, order in self.orders.values()
                       if (native_id := getattr(order, "exchange_order_id", None))}
         untracked_native_ids = set()
-        for connector in self.core.connector_manager.connectors.values():
-            for item in await self.owner._open_orders(connector):
-                instrument, identity = item.get("instId", ""), item.get("clOrdId") or ""
+        open_orders_by_connector = await self._read_open_orders_together(read_open_orders(connector) for connector in connectors)
+        for connector, open_orders in zip(connectors, open_orders_by_connector):
+            for item in open_orders:
+                instrument, identity = item["instId"], item.get("clOrdId") or ""
                 market = "okx_perpetual" if instrument.endswith("-SWAP") else "okx"
                 if market != connector.name:
                     continue
-                native_id = item.get("ordId")
+                native_id = item["ordId"]
                 key = market, instrument.removesuffix("-SWAP"), native_id
                 if identity in self.orders or identity.startswith(connector.client_order_id_prefix) or key in native_ids:
                     unknown = True
-                elif isinstance(native_id, str) and native_id:
+                else:
                     untracked_native_ids.add(key)
         if untracked_native_ids and not unknown:
             # Retry restores unresolved orders only. An open venue row can

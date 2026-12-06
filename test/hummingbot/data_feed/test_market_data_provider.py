@@ -535,6 +535,30 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
             mock_new_feed.start.assert_called_once()
             self.assertEqual(result, mock_new_feed)
 
+    def test_failed_candle_upgrade_keeps_the_current_feed(self):
+        current = MagicMock(max_records=50)
+        candidate = MagicMock(max_records=100)
+        candidate.start.side_effect = OSError('candle start failed')
+        current_config = CandlesConfig(connector='binance', trading_pair='BTC-USDT', interval='1m', max_records=50)
+        upgrade = current_config.model_copy(update={'max_records': 100})
+        key = self.provider._generate_candle_feed_key(current_config)
+        self.provider.candles_feeds[key] = current
+
+        with patch('hummingbot.data_feed.candles_feed.candles_factory.CandlesFactory.get_candle') as factory:
+            factory.side_effect = OSError('candle construction failed')
+            with self.assertRaisesRegex(OSError, 'candle construction failed'):
+                self.provider.get_candles_feed(upgrade)
+            current.stop.assert_not_called()
+            self.assertIs(self.provider.get_candles_feed(current_config), current)
+
+            factory.side_effect = None
+            factory.return_value = candidate
+            with self.assertRaisesRegex(OSError, 'candle start failed'):
+                self.provider.get_candles_feed(upgrade)
+            candidate.stop.assert_called_once()
+            current.stop.assert_not_called()
+            self.assertIs(self.provider.get_candles_feed(current_config), current)
+
     def test_get_connector_not_found(self):
         # Test error case when connector is not found
         with self.assertRaises(ValueError) as context:

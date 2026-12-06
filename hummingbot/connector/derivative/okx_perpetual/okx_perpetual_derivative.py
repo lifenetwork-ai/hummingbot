@@ -1231,7 +1231,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         return success, msg
 
     async def trading_pair_associated_to_exchange_symbol(self, symbol: str):
-        return symbol.rstrip("-SWAP")
+        return symbol.removesuffix("-SWAP")
 
     async def exchange_symbol_associated_to_pair(self, trading_pair: str):
         return f"{trading_pair}-SWAP"

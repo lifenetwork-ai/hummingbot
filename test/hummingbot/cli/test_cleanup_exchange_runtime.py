@@ -149,7 +149,7 @@ async def test_unknown_orders_block_completion_without_canceling_their_ids():
     instance, connector = runtime()
     order = SimpleNamespace(client_order_id="HB-known", is_open=False)
     instance.orders = {"HB-known": (connector, order)}
-    instance.owner._open_orders.return_value = [dict(clOrdId="HB-unknown", instId="BTC-USDT-SWAP", instType="SWAP")]
+    instance.owner._open_orders.return_value = [dict(clOrdId="HB-unknown", ordId="45", instId="BTC-USDT-SWAP", instType="SWAP")]
     with pytest.raises(CredentialAdapterError, match="cleanup_unknown_orders"):
         await instance.cancel_orders()
     connector.cancel_all.assert_awaited_once()
@@ -331,7 +331,7 @@ async def test_cleanup_cancels_open_residual_below_the_fill_tolerance(monkeypatc
     assert order.is_done and order.is_open
     exchange._order_tracker.start_tracking_order(order)
     instance.orders = {order.client_order_id: (exchange, order)}
-    instance.owner._open_orders.side_effect = [[dict(clOrdId=order.client_order_id, instId='LIFE-USDT')], []]
+    instance.owner._open_orders.side_effect = [[dict(clOrdId=order.client_order_id, ordId='100', instId='LIFE-USDT')], []]
     exchange._place_cancel = AsyncMock(return_value=True)
 
     async def refresh(connector, orders):
@@ -428,12 +428,15 @@ async def test_cleanup_open_orders_timeout_does_not_delay_peer_cancellation(slow
 
 
 @pytest.mark.asyncio
-async def test_cleanup_reports_peer_credential_rejection_over_spot_timeout():
+@pytest.mark.parametrize('check', ['initial', 'final'])
+async def test_cleanup_reports_peer_credential_rejection_over_spot_timeout(check):
     instance, perpetual = runtime()
     spot = SimpleNamespace(name='okx', client_order_id_prefix='HB', cancel_all=AsyncMock())
     instance.core.connector_manager.connectors = {'okx': spot, 'okx_perpetual': perpetual}
 
     async def open_orders(connector):
+        if check == 'final' and not connector.cancel_all.await_count:
+            return []
         if connector is spot:
             raise TimeoutError('open-order read timed out')
         raise ClientResponseError(None, (), status=401)
@@ -445,7 +448,32 @@ async def test_cleanup_reports_peer_credential_rejection_over_spot_timeout():
 
     assert disconnect_error_code(rejected.value) == 'exchange_credentials_rejected'
     spot.cancel_all.assert_awaited_once_with(5, ignore_fill_total=True)
-    perpetual.cancel_all.assert_not_awaited()
+    assert perpetual.cancel_all.await_count == int(check == 'final')
+    instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('incomplete', [
+    {'instId': 'BTC-USDT-SWAP', 'ordId': ''},
+    {'instId': '', 'ordId': '45'},
+])
+async def test_cleanup_cannot_treat_an_unidentifiable_venue_order_as_absent(incomplete):
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.order_submission_guard import SubmissionBlocked
+
+    instance, connector = runtime()
+    instance.owner._open_orders = BotOwnership._open_orders
+    connector._api_get.side_effect = [
+        {'code': '0', 'data': []},
+        {'code': '0', 'data': [dict(incomplete, clOrdId='', state='live')]},
+    ]
+    instance.owner.cleanup_operation_id = 'disconnect'
+    instance.store.disconnect_matches_native_orders = Mock(return_value=False)
+
+    with pytest.raises(SubmissionBlocked, match='Open-order reconciliation'):
+        await instance.cancel_orders()
+
+    instance.store.disconnect_matches_native_orders.assert_not_called()
     instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
 
 

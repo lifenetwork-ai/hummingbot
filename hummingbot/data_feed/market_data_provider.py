@@ -272,19 +272,24 @@ class MarketDataProvider:
         if existing_feed and existing_feed.max_records >= config.max_records:
             # Existing feed is sufficient, return it
             return existing_feed
-        else:
-            # Stop the existing feed if it exists before creating a new one
-            if existing_feed and hasattr(existing_feed, 'stop'):
-                existing_feed.stop()
 
-            # Create a new feed with updated max_records, reusing the connector when the same exchange
-            # is already present: the feed then shares the connector's throttler (single rate-limit
-            # budget) and reuses its symbol map + cached exchange-data, avoiding redundant fetches.
-            candle_feed = CandlesFactory.get_candle(config, connector=self._get_shared_connector(config.connector))
-            self.candles_feeds[key] = candle_feed
+        # Share an existing connector's throttler and instrument metadata
+        # across feeds. Keep the current feed available if replacement fails.
+        candle_feed = CandlesFactory.get_candle(config, connector=self._get_shared_connector(config.connector))
+        try:
             if hasattr(candle_feed, 'start'):
                 candle_feed.start()
-            return candle_feed
+            if existing_feed and hasattr(existing_feed, 'stop'):
+                existing_feed.stop()
+        except Exception:
+            try:
+                if hasattr(candle_feed, 'stop'):
+                    candle_feed.stop()
+            except Exception as error:
+                self.logger().warning("Could not stop a failed candle feed replacement (%s).", type(error).__name__)
+            raise
+        self.candles_feeds[key] = candle_feed
+        return candle_feed
 
     def _get_shared_connector(self, connector_name: str) -> Optional[ConnectorBase]:
         """

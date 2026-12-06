@@ -121,6 +121,12 @@ class OkxPerpetualDerivativeTests(
             self.run_async_with_timeout(self.exchange._process_order_event_message(event))
         self.assertEqual(1700000000.123, process.call_args.args[0].fill_timestamp)
 
+    async def test_swap_symbol_round_trip_preserves_quote_suffix(self):
+        trading_pair = 'BTC-USDS'
+        instrument = await self.exchange.exchange_symbol_associated_to_pair(trading_pair)
+        self.assertEqual(instrument, 'BTC-USDS-SWAP')
+        self.assertEqual(await self.exchange.trading_pair_associated_to_exchange_symbol(instrument), trading_pair)
+
     async def test_post_only_close_book_fence_uses_native_cancel_evidence_from_rest_and_websocket(self):
         order = InFlightOrder(client_order_id='close-book-fence', exchange_order_id='1', trading_pair=self.trading_pair,
                               order_type=OrderType.LIMIT_MAKER, trade_type=TradeType.BUY, amount=Decimal('1'),
