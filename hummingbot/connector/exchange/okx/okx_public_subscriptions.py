@@ -29,7 +29,7 @@ class OkxPublicSubscriptions:
                 if socket is ws and not reply.done():
                     reply.set_exception(ConnectionError("OKX public WebSocket closed before subscription confirmation"))
 
-    async def _change_public_subscriptions(self, ws, operation, groups, *, unwinding=False):
+    async def _change_public_subscriptions(self, ws, operation, groups, *, mark_attempted=None, unwinding=False):
         requests = {str(next(self._public_subscription_ids)): args for args in groups if args}
         if not requests:
             return
@@ -44,7 +44,8 @@ class OkxPublicSubscriptions:
                         await reply
                     if ws is not self._ws_assistant or (not unwinding and asyncio.current_task().cancelling()):
                         raise ConnectionError("OKX public WebSocket changed during subscription")
-                    await self._send_public_subscription_request(ws, {"id": request_id, "op": operation, "args": args})
+                    payload = {"id": request_id, "op": operation, "args": args}
+                    await self._send_public_subscription_request(ws, payload, mark_attempted)
                 if ws is not self._ws_assistant:
                     raise ConnectionError("OKX public WebSocket changed before subscription confirmation")
                 await reply
@@ -56,7 +57,9 @@ class OkxPublicSubscriptions:
             elif not reply.cancelled():
                 reply.exception()
 
-    async def _send_public_subscription_request(self, ws, payload):
+    async def _send_public_subscription_request(self, ws, payload, mark_attempted):
+        if mark_attempted is not None:
+            mark_attempted()
         await ws.send(WSJSONRequest(payload=payload))
 
     async def _unwind_public_subscription(self, ws, args, trading_pair):
@@ -69,13 +72,14 @@ class OkxPublicSubscriptions:
                 raise
 
     async def _unsubscribe_public_pair(self, ws, args, trading_pair):
+        attempted = asyncio.Event()
         confirmed = False
         try:
-            await self._change_public_subscriptions(ws, "unsubscribe", [args])
+            await self._change_public_subscriptions(ws, "unsubscribe", [args], mark_attempted=attempted.set)
             confirmed = ws is self._ws_assistant and not asyncio.current_task().cancelling()
             return confirmed
         finally:
-            if not confirmed:
+            if attempted.is_set() and not confirmed:
                 # Retain the local pair and let the new socket restore its channels.
                 self._retire_unconfirmed_subscription(ws, trading_pair)
 

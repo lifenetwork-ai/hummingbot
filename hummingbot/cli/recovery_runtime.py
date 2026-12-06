@@ -196,18 +196,26 @@ class RecoveryCoordinator:
                     self.stage = 'confirm_snapshot'
                     await self.call(self.store.validate_reset_snapshot, row, snapshot)
                 return snapshot
-            except SQLAlchemyError as error:
-                io_timeout = _io_timeout(error)
-                if attempt or (not io_timeout and not retryable_statement_timeout(error)):
+            except (SQLAlchemyError, DatabaseBusy) as error:
+                if attempt or not _retryable_storage_error(error):
                     raise
                 await self.host.owner._read_owner_async(identity_only=True)
-                if io_timeout:
+                if _io_timeout(error):
                     # The discarded connection must not consume the remaining proof budget.
                     deadline.reschedule(asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS)
-                self.host.log.warning('PostgreSQL timed out during recovery at stage=%s; retrying once', self.stage,
+                    reason_code = 'postgres_io_timeout'
+                elif isinstance(error, PoolTimeout):
+                    reason_code = 'postgres_pool_timeout'
+                elif isinstance(error, DatabaseBusy):
+                    reason_code = 'postgres_worker_busy'
+                elif retryable_statement_timeout(error):
+                    reason_code = 'statement_timeout'
+                else:
+                    reason_code = 'lock_timeout'
+                self.host.log.warning('Transient PostgreSQL read failure during recovery at stage=%s; retrying once', self.stage,
                                       extra={'event': 'recovery_snapshot_retry', 'operation_id': operation_id,
                                              'recovery_stage': self.stage,
-                                             'reason_code': 'postgres_io_timeout' if io_timeout else 'statement_timeout'})
+                                             'reason_code': reason_code})
 
     async def _run(self, operation_id, deadline):
         host, owner = self.host, self.host.owner

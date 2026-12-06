@@ -211,11 +211,11 @@ class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSour
     def _pair_subscription_args(symbol):
         return [{"channel": channel, "instId": symbol} for channel in ("trades", "books")]
 
-    async def _send_public_subscription_request(self, ws, payload):
+    async def _send_public_subscription_request(self, ws, payload, mark_attempted):
         async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
             if ws is not self._ws_assistant:
                 raise ConnectionError("OKX public WebSocket changed while waiting for the subscription limit")
-            await super()._send_public_subscription_request(ws, payload)
+            await super()._send_public_subscription_request(ws, payload, mark_attempted)
 
     async def subscribe_to_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -235,11 +235,11 @@ class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSour
             return False
 
         ws = self._ws_assistant
-        attempted = False
+        attempted = asyncio.Event()
         try:
             symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-            attempted = True
-            await self._change_public_subscriptions(ws, "subscribe", [[arg] for arg in self._pair_subscription_args(symbol)])
+            args = self._pair_subscription_args(symbol)
+            await self._change_public_subscriptions(ws, "subscribe", [[arg] for arg in args], mark_attempted=attempted.set)
             if ws is not self._ws_assistant or not self._subscriptions_ready.is_set():
                 return False
 
@@ -253,9 +253,9 @@ class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSour
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
         finally:
-            if (attempted and trading_pair not in self._trading_pairs and ws is self._ws_assistant
+            if (attempted.is_set() and trading_pair not in self._trading_pairs and ws is self._ws_assistant
                     and self._subscriptions_ready.is_set()):
-                await self._unwind_public_subscription(ws, self._pair_subscription_args(symbol), trading_pair)
+                await self._unwind_public_subscription(ws, args, trading_pair)
 
     async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
         """

@@ -9,6 +9,9 @@ from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_api_order_book_
     OkxPerpetualAPIOrderBookDataSource,
 )
 from hummingbot.connector.exchange.okx.okx_api_order_book_data_source import OkxAPIOrderBookDataSource
+from hummingbot.connector.exchange.okx.okx_constants import WS_SUBSCRIPTION_LIMIT_ID
+from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+from hummingbot.core.api_throttler.data_types import RateLimit
 
 
 class PublicSocket:
@@ -55,6 +58,35 @@ def feed(request):
 
 async def sent_requests(socket, count):
     return [await socket.next_request() for _ in range(count)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["add", "remove"])
+async def test_spot_rate_limit_before_send_preserves_healthy_subscription(operation, monkeypatch):
+    connector = SimpleNamespace(exchange_symbol_associated_to_pair=AsyncMock(side_effect=lambda trading_pair: trading_pair))
+    throttler = AsyncThrottler([RateLimit(WS_SUBSCRIPTION_LIMIT_ID, 2, 30)])
+    source = OkxAPIOrderBookDataSource(["BTC-USDT"], connector, SimpleNamespace(throttler=throttler))
+    socket = PublicSocket()
+    connect = AsyncMock(return_value=socket)
+    monkeypatch.setattr(source, "_connected_websocket_assistant", connect)
+    listener = asyncio.create_task(source.listen_for_subscriptions())
+    try:
+        for request in await sent_requests(socket, 2):
+            socket.acknowledge(request)
+        await asyncio.wait_for(source.wait_for_subscriptions(), 2)
+        monkeypatch.setattr(source, "_PUBLIC_SUBSCRIPTION_TIMEOUT", .05)
+
+        change = (source.subscribe_to_trading_pair("ETH-USDT") if operation == "add"
+                  else source.unsubscribe_from_trading_pair("BTC-USDT"))
+        assert not await asyncio.wait_for(change, 2)
+        assert source._subscriptions_ready.is_set()
+        assert socket.requests.empty() and not socket.closed
+        assert source._trading_pairs == ["BTC-USDT"]
+        connect.assert_awaited_once()
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+        await source.wait_for_subscription_close()
 
 
 @pytest.mark.asyncio

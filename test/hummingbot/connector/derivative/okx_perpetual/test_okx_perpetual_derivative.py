@@ -1827,9 +1827,7 @@ class OkxPerpetualDerivativeTests(
         self._simulate_trading_rules_initialized()
         request_sent_event = asyncio.Event()
         url = self.funding_payment_url
-        # TODO: Check with dman if this is ok
-        # Since the funding payment is not updated in the order book, we need to set the last rate
-        self.exchange._orderbook_ds._last_rate = self.target_funding_payment_funding_rate
+        self.exchange._orderbook_ds._funding_rates[self.trading_pair] = self.target_funding_payment_funding_rate
 
         async def run_test():
             response = self.empty_funding_payment_mock_response
@@ -1891,8 +1889,7 @@ class OkxPerpetualDerivativeTests(
         self.assertFalse(self.exchange._is_request_exception_related_to_time_synchronizer(exception))
 
     @aioresponses()
-    @patch("asyncio.Queue.get")
-    def test_listen_for_funding_info_update_initializes_funding_info(self, mock_api, mock_queue_get):
+    def test_listen_for_funding_info_update_initializes_funding_info(self, mock_api):
         funding_info_url = self.funding_info_url
         mark_price_url = self.mark_price_url
         index_price_url = self.index_price_url
@@ -1905,13 +1902,8 @@ class OkxPerpetualDerivativeTests(
         mock_api.get(mark_price_url, body=json.dumps(mark_price_response))
         mock_api.get(index_price_url, body=json.dumps(index_price_response))
 
-        event_messages = [asyncio.CancelledError]
-        mock_queue_get.side_effect = event_messages
-
-        try:
+        with patch.object(self.exchange._orderbook_ds, "listen_for_funding_info", return_value=None):
             self.run_async_with_timeout(self.exchange._listen_for_funding_info())
-        except asyncio.CancelledError:
-            pass
 
         funding_info: FundingInfo = self.exchange.get_funding_info(self.trading_pair)
 
@@ -1924,8 +1916,7 @@ class OkxPerpetualDerivativeTests(
         self.assertEqual(self.target_funding_info_rate, funding_info.rate)
 
     @aioresponses()
-    @patch("asyncio.Queue.get")
-    def test_listen_for_funding_info_update_updates_funding_info(self, mock_api, mock_queue_get):
+    def test_listen_for_funding_info_update_updates_funding_info(self, mock_api):
         funding_info_url = self.funding_info_url
         mark_price_url = self.mark_price_url
         index_price_url = self.index_price_url
@@ -1940,16 +1931,19 @@ class OkxPerpetualDerivativeTests(
 
         funding_info_event = self.funding_info_event_for_websocket_update()
 
-        event_messages = [funding_info_event, asyncio.CancelledError]
-        mock_queue_get.side_effect = event_messages
+        async def receive_update():
+            source = self.exchange._orderbook_ds
+            await source._process_message_for_unknown_channel(funding_info_event, None)
+            listener = asyncio.create_task(self.exchange._listen_for_funding_info())
+            try:
+                return await asyncio.wait_for(self.exchange._perpetual_trading.funding_info_stream.get(), 2)
+            finally:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
 
-        try:
-            self.run_async_with_timeout(
-                self.exchange._listen_for_funding_info())
-        except asyncio.CancelledError:
-            pass
-
-        self.assertEqual(1, self.exchange._perpetual_trading.funding_info_stream.qsize())  # rest in OB DS tests
+        update = self.run_async_with_timeout(receive_update())
+        self.assertEqual(self.trading_pair, update.trading_pair)
+        self.assertEqual(Decimal(funding_info_event["data"][0]["fundingRate"]), update.rate)
 
     @aioresponses()
     def test_cancel_order_not_found_in_the_exchange(self, mock_api):

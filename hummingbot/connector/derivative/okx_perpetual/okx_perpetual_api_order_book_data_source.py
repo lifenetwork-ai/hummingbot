@@ -41,17 +41,14 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
         domain: str = CONSTANTS.DEFAULT_DOMAIN
     ):
         super().__init__(trading_pairs)
-        self._mark_price_queue_key = "mark_price"
-        self._index_price_queue_key = "index_price"
         self._connector = connector
         self._api_factory = api_factory
         self._domain = domain
         self._nonce_provider = NonceCreator.for_microseconds()
-        self._last_index_price = None
-        self._last_mark_price = None
         self._mark_price_observations = {}
-        self._last_next_funding_utc_timestamp = None
-        self._last_rate = None
+        self._funding_rates = {}
+        self._pending_funding_messages = {}
+        self._funding_messages_ready = asyncio.Event()
         self._trading_rules = {}
 
     # 1 - Order Book Snapshot REST
@@ -244,44 +241,44 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
                 await websocket_assistant.send(ping_request)
 
     async def _process_message_for_unknown_channel(self, event_message: Dict[str, Any], websocket_assistant: WSAssistant):
-        # The tracker has no mark-price queue consumer. Keep the latest sample
-        # on receipt so marks stay fresh without the funding task or queue.
-        if event_message.get("data") and (event_message.get("arg") or {}).get("channel") == CONSTANTS.WS_MARK_PRICE_CHANNEL:
-            try:
-                await self._parse_mark_price_message(event_message, None)
-            except (KeyError, ValueError, TypeError, ArithmeticError):
-                pass  # Invalid venue updates cannot refresh the last valid mark.
-        else:
+        arg = event_message.get("arg")
+        if not event_message.get("data") or not isinstance(arg, dict):
             await super()._process_message_for_unknown_channel(event_message, websocket_assistant)
-
-    # 5 - Listen for Specific Channels
-    async def listen_for_mark_price_info(self, output: asyncio.Queue):
-        """
-        Reads the funding info events queue and updates the local funding info information.
-        """
-        message_queue = self._message_queue[self._mark_price_queue_key]
-        while True:
+            return
+        channel = arg.get("channel")
+        if channel not in (CONSTANTS.WS_MARK_PRICE_CHANNEL, CONSTANTS.WS_FUNDING_INFO_CHANNEL, CONSTANTS.WS_INDEX_TICKERS_CHANNEL):
+            return
+        symbol = arg.get("instId")
+        if not isinstance(symbol, str):
+            return
+        trading_pair = symbol.removesuffix("-SWAP")
+        if trading_pair not in self._trading_pairs:
+            return
+        if channel == CONSTANTS.WS_MARK_PRICE_CHANNEL:
+            # Risk checks still get fresh marks even before funding initialization completes.
             try:
-                funding_info_event = await message_queue.get()
-                await self._parse_mark_price_message(raw_message=funding_info_event, message_queue=output)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                self.logger().exception("Unexpected error when processing public mark price updates from exchange")
+                self._record_mark_price(trading_pair, symbol, event_message["data"][0])
+            except (KeyError, IndexError, ValueError, TypeError, ArithmeticError):
+                pass
+            return
+        # Index prices and rates are replaceable state. Bound pending frames to
+        # one update per channel per pair, including while the REST seed is slow.
+        self._pending_funding_messages.setdefault(trading_pair, {})[channel] = event_message
+        self._funding_messages_ready.set()
 
-    async def listen_for_index_price_info(self, output: asyncio.Queue):
-        """
-        Reads the funding info events queue and updates the local funding info information.
-        """
-        message_queue = self._message_queue[self._index_price_queue_key]
+    async def listen_for_funding_info(self, output: asyncio.Queue):
         while True:
-            try:
-                funding_info_event = await message_queue.get()
-                await self._parse_index_price_message(raw_message=funding_info_event, message_queue=output)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                self.logger().exception("Unexpected error when processing public index price updates from exchange")
+            await self._funding_messages_ready.wait()
+            self._funding_messages_ready.clear()
+            pending, self._pending_funding_messages = self._pending_funding_messages, {}
+            for trading_pair, messages in pending.items():
+                if trading_pair not in self._trading_pairs:
+                    continue
+                for message in messages.values():
+                    try:
+                        await self._parse_funding_info_message(message, output)
+                    except (KeyError, IndexError, ValueError, TypeError, ArithmeticError):
+                        self.logger().warning("Invalid public OKX funding update for %s", trading_pair)
 
     # 6 - Parsers
     async def _parse_order_book_diff_message(self, raw_message: Dict[str, Any], message_queue: asyncio.Queue):
@@ -351,34 +348,28 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             message_queue.put_nowait(trade_message)
 
     async def _parse_funding_info_message(self, raw_message: Dict[str, Any], message_queue: asyncio.Queue):
-        symbol = raw_message["arg"]["instId"]
-        trading_pair = await self._connector.trading_pair_associated_to_exchange_symbol(symbol)
-        funding_data = raw_message["data"][0]
-        self._last_next_funding_utc_timestamp = int(float(funding_data["nextFundingTime"]) * 1e-3)
-        self._last_rate = (Decimal(str(funding_data["fundingRate"])))
-        info_update = FundingInfoUpdate(trading_pair=trading_pair,
-                                        index_price=self._last_index_price,
-                                        mark_price=self._last_mark_price,
-                                        next_funding_utc_timestamp=self._last_next_funding_utc_timestamp,
-                                        rate=self._last_rate)
-        message_queue.put_nowait(info_update)
+        arg = raw_message["arg"]
+        trading_pair = arg["instId"].removesuffix("-SWAP")
+        data = raw_message["data"][0]
+        update = FundingInfoUpdate(trading_pair=trading_pair)
+        if arg["channel"] == CONSTANTS.WS_INDEX_TICKERS_CHANNEL:
+            price = Decimal(str(data["idxPx"]))
+            if not price.is_finite() or price <= 0:
+                raise ValueError("Invalid index price")
+            update.index_price = price
+        else:
+            rate = Decimal(str(data["fundingRate"]))
+            next_funding_ms = int(data["nextFundingTime"])
+            if not rate.is_finite() or not 0 < next_funding_ms < 10 ** 16:
+                raise ValueError("Invalid funding rate or timestamp")
+            self._funding_rates[trading_pair] = rate
+            update.next_funding_utc_timestamp, update.rate = next_funding_ms // 1_000, rate
+        mark = self.mark_price_observation(trading_pair)
+        if mark is not None:
+            update.mark_price = mark[0]
+        message_queue.put_nowait(update)
 
-    async def _parse_index_price_message(self, raw_message: Dict[str, Any], message_queue: asyncio.Queue):
-        symbol = raw_message["arg"]["instId"]
-        trading_pair = await self._connector.trading_pair_associated_to_exchange_symbol(symbol.removesuffix("-SWAP") + "-SWAP")
-        index_price_data = raw_message["data"][0]
-        self._last_index_price = Decimal(str(index_price_data["idxPx"]))
-        info_update = FundingInfoUpdate(trading_pair=trading_pair,
-                                        index_price=self._last_index_price,
-                                        mark_price=self._last_mark_price,
-                                        next_funding_utc_timestamp=self._last_next_funding_utc_timestamp,
-                                        rate=self._last_rate)
-        message_queue.put_nowait(info_update)
-
-    async def _parse_mark_price_message(self, raw_message: Dict[str, Any], message_queue: Optional[asyncio.Queue]):
-        symbol = raw_message["arg"]["instId"]
-        trading_pair = await self._connector.trading_pair_associated_to_exchange_symbol(symbol)
-        mark_price_data = raw_message["data"][0]
+    def _record_mark_price(self, trading_pair, symbol, mark_price_data):
         price = Decimal(str(mark_price_data["markPx"]))
         stamp = mark_price_data.get("ts")
         if (mark_price_data.get("instId") == symbol and isinstance(stamp, str) and stamp.isascii() and stamp.isdecimal()
@@ -388,27 +379,18 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             if (0 < timestamp_ms <= time.time_ns() // 1_000_000 + 1_000
                     and (previous is None or timestamp_ms >= previous[1])):
                 self._mark_price_observations[trading_pair] = (price, timestamp_ms)
-        if message_queue is None:
-            return
-        self._last_mark_price = price
-        info_update = FundingInfoUpdate(trading_pair=trading_pair,
-                                        index_price=self._last_index_price,
-                                        mark_price=self._last_mark_price,
-                                        next_funding_utc_timestamp=self._last_next_funding_utc_timestamp,
-                                        rate=self._last_rate)
-        message_queue.put_nowait(info_update)
 
     def mark_price_observation(self, trading_pair):
         return self._mark_price_observations.get(trading_pair)
 
-    def _get_messages_queue_keys(self) -> List[str]:
-        return [
-            self._snapshot_messages_queue_key,
-            self._diff_messages_queue_key,
-            self._trade_messages_queue_key,
-            self._funding_info_messages_queue_key,
-            self._index_price_queue_key,
-        ]
+    def last_funding_rate(self, trading_pair):
+        return self._funding_rates.get(trading_pair, Decimal("-1"))
+
+    def remove_trading_pair(self, trading_pair):
+        super().remove_trading_pair(trading_pair)
+        self._pending_funding_messages.pop(trading_pair, None)
+        self._funding_rates.pop(trading_pair, None)
+        self._mark_price_observations.pop(trading_pair, None)
 
     def _channel_originating_message(self, event_message: Dict[str, Any]) -> str:
         channel = ""
@@ -422,10 +404,6 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             elif (event_channel == CONSTANTS.WS_ORDER_BOOK_400_DEPTH_100_MS_EVENTS_CHANNEL
                   and event_message["action"] == "snapshot"):
                 channel = self._snapshot_messages_queue_key
-            elif event_channel == CONSTANTS.WS_INSTRUMENTS_INFO_CHANNEL:
-                channel = self._funding_info_messages_queue_key
-            elif event_channel == CONSTANTS.WS_INDEX_TICKERS_CHANNEL:
-                channel = self._index_price_queue_key
         return channel
 
     def _pair_subscription_args(self, symbol):
@@ -448,13 +426,12 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             )
             return False
 
-        attempted = False
+        attempted = asyncio.Event()
         try:
             ex_trading_pair = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
 
             args = self._pair_subscription_args(ex_trading_pair)
-            attempted = True
-            await self._change_public_subscriptions(ws, "subscribe", [[arg] for arg in args])
+            await self._change_public_subscriptions(ws, "subscribe", [[arg] for arg in args], mark_attempted=attempted.set)
 
             if ws is not self._ws_assistant or asyncio.current_task().cancelling():
                 return False
@@ -468,7 +445,7 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
         finally:
-            if attempted and trading_pair not in self._trading_pairs and ws is self._ws_assistant:
+            if attempted.is_set() and trading_pair not in self._trading_pairs and ws is self._ws_assistant:
                 await self._unwind_public_subscription(ws, args, trading_pair)
 
     async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:

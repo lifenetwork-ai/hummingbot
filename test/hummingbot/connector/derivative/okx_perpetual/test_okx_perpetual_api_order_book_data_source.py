@@ -1,10 +1,12 @@
 import asyncio
 import json
 import re
+import time
 from decimal import Decimal
 from functools import partial
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from test.mock.okx_public_websocket import acknowledge_public_request
+from types import SimpleNamespace
 from typing import Dict, List
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlencode
@@ -873,176 +875,62 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(0.3, snapshot.asks[0].amount)
         self.assertEqual(snapshot.bids[0].amount, diff.bids[0].amount)
 
-    async def test_listen_for_mark_price_cancelled_when_listening(self):
-        mock_queue = MagicMock()
-        mock_queue.get.side_effect = asyncio.CancelledError()
-        self.data_source._message_queue[self.data_source._mark_price_queue_key] = mock_queue
+    async def test_public_mark_observation_ignores_older_and_invalid_frames(self):
+        event = self.get_ws_mark_price_info_msg()
+        stamp = time.time_ns() // 1_000_000
+        event["data"][0]["ts"] = str(stamp)
+        price = Decimal(event["data"][0]["markPx"])
+        socket = MagicMock()
 
-        msg_queue: asyncio.Queue = asyncio.Queue()
+        await self.data_source._process_message_for_unknown_channel(event, socket)
+        self.assertEqual((price, stamp), self.data_source.mark_price_observation(self.trading_pair))
+        event["data"][0].update(markPx="999", ts=str(stamp - 1))
+        await self.data_source._process_message_for_unknown_channel(event, socket)
+        event["data"][0].update(markPx="NaN", ts=str(stamp + 1))
+        await self.data_source._process_message_for_unknown_channel(event, socket)
+        self.assertEqual((price, stamp), self.data_source.mark_price_observation(self.trading_pair))
+        event["data"][0].update(markPx="0.1001", ts=str(stamp))
+        await self.data_source._process_message_for_unknown_channel(event, socket)
+        self.assertEqual((Decimal("0.1001"), stamp), self.data_source.mark_price_observation(self.trading_pair))
 
-        with self.assertRaises(asyncio.CancelledError):
-            await self.data_source.listen_for_mark_price_info(msg_queue)
+    async def test_public_funding_feed_coalesces_updates_and_keeps_pairs_separate(self):
+        other_pair = "ETH-USDT"
+        self.data_source.add_trading_pair(other_pair)
+        funding = self.get_ws_funding_info_msg()
+        other_funding = {
+            "arg": {"instId": f"{other_pair}-SWAP", "channel": "funding-rate"},
+            "data": [{**funding["data"][0], "instId": f"{other_pair}-SWAP", "fundingRate": "-0.001"}],
+        }
 
-    async def test_listen_for_mark_price_logs_exception(self):
-        incomplete_resp = self.get_ws_mark_price_info_msg()
-        del incomplete_resp["arg"]["instId"]
+        async def messages():
+            yield SimpleNamespace(data=funding)
+            yield SimpleNamespace(data=other_funding)
+            for price in range(1, 2_001):
+                yield SimpleNamespace(data={
+                    "arg": {"instId": self.trading_pair, "channel": "index-tickers"},
+                    "data": [{"idxPx": str(price)}],
+                })
 
-        mock_queue = AsyncMock()
-        mock_queue.get.side_effect = [incomplete_resp, asyncio.CancelledError()]
-        self.data_source._message_queue[self.data_source._mark_price_queue_key] = mock_queue
+        await self.data_source._process_websocket_messages(MagicMock(iter_messages=messages))
 
-        msg_queue: asyncio.Queue = asyncio.Queue()
-
-        try:
-            await self.data_source.listen_for_mark_price_info(msg_queue)
-        except asyncio.CancelledError:
-            pass
-
-        self.assertTrue(
-            self._is_logged("ERROR", "Unexpected error when processing public mark price updates from exchange"))
-
-    async def test_listen_for_mark_price_successful(self):
-        mark_price_event = self.get_ws_mark_price_info_msg()
-
-        mock_queue = AsyncMock()
-        mock_queue.get.side_effect = [mark_price_event, asyncio.CancelledError()]
-        self.data_source._message_queue[self.data_source._mark_price_queue_key] = mock_queue
-
-        msg_queue: asyncio.Queue = asyncio.Queue()
-
-        self.listening_task = self.local_event_loop.create_task(self.data_source.listen_for_mark_price_info(msg_queue))
-
-        mark_price_update = Decimal(mark_price_event["data"][0]["markPx"])
-        expected_last_index_price = -1
-        expected_last_next_funding_utc_timestamp = -1
-        expected_last_rate = -1
-        self.data_source._last_index_price = expected_last_index_price
-        self.data_source._last_next_funding_utc_timestamp = expected_last_next_funding_utc_timestamp
-        self.data_source._last_rate = expected_last_rate
-        msg: FundingInfoUpdate = await msg_queue.get()
-
-        self.assertEqual(self.trading_pair, msg.trading_pair)
-        self.assertEqual(mark_price_update, msg.mark_price)
-        self.assertEqual(expected_last_next_funding_utc_timestamp, msg.next_funding_utc_timestamp)
-        self.assertEqual(expected_last_rate, msg.rate)
-        self.assertEqual(expected_last_index_price, msg.index_price)
-        stamp = int(mark_price_event['data'][0]['ts'])
-        self.assertEqual((mark_price_update, stamp), self.data_source.mark_price_observation(self.trading_pair))
-        mark_price_event['data'][0].update(markPx='999', ts=str(stamp - 1))
-        await self.data_source._parse_mark_price_message(mark_price_event, msg_queue)
-        self.assertEqual((mark_price_update, stamp), self.data_source.mark_price_observation(self.trading_pair))
-        mark_price_event['data'][0].update(markPx='0.1001', ts=str(stamp))
-        await self.data_source._parse_mark_price_message(mark_price_event, msg_queue)
-        self.assertEqual((Decimal('0.1001'), stamp), self.data_source.mark_price_observation(self.trading_pair))
-
-    async def test_listen_for_index_price_cancelled_when_listening(self):
-        mock_queue = MagicMock()
-        mock_queue.get.side_effect = asyncio.CancelledError()
-        self.data_source._message_queue[self.data_source._index_price_queue_key] = mock_queue
-
-        msg_queue: asyncio.Queue = asyncio.Queue()
-
-        with self.assertRaises(asyncio.CancelledError):
-            await self.data_source.listen_for_index_price_info(msg_queue)
-
-    async def test_listen_for_index_price_logs_exception(self):
-        incomplete_resp = self.get_ws_index_price_info_msg()
-        del incomplete_resp["arg"]["instId"]
-
-        mock_queue = AsyncMock()
-        mock_queue.get.side_effect = [incomplete_resp, asyncio.CancelledError()]
-        self.data_source._message_queue[self.data_source._index_price_queue_key] = mock_queue
-
-        msg_queue: asyncio.Queue = asyncio.Queue()
-
-        try:
-            await self.data_source.listen_for_index_price_info(msg_queue)
-        except asyncio.CancelledError:
-            pass
-
-        self.assertTrue(
-            self._is_logged("ERROR", "Unexpected error when processing public index price updates from exchange"))
-
-    async def test_listen_for_index_price_successful(self):
-        index_price_event = self.get_ws_index_price_info_msg()
-
-        mock_queue = AsyncMock()
-        mock_queue.get.side_effect = [index_price_event, asyncio.CancelledError()]
-        self.data_source._message_queue[self.data_source._index_price_queue_key] = mock_queue
-
-        msg_queue: asyncio.Queue = asyncio.Queue()
-
-        self.listening_task = self.local_event_loop.create_task(self.data_source.listen_for_index_price_info(msg_queue))
-
-        index_price_update = Decimal(index_price_event["data"][0]["idxPx"])
-        expected_last_mark_price = -2
-        expected_last_next_funding_utc_timestamp = -2
-        expected_last_rate = -2
-
-        self.data_source._last_mark_price = expected_last_mark_price
-        self.data_source._last_next_funding_utc_timestamp = expected_last_next_funding_utc_timestamp
-        self.data_source._last_rate = expected_last_rate
-        msg: FundingInfoUpdate = await msg_queue.get()
-
-        self.assertEqual(self.trading_pair, msg.trading_pair)
-        self.assertEqual(index_price_update, msg.index_price)
-        self.assertEqual(expected_last_next_funding_utc_timestamp, msg.next_funding_utc_timestamp)
-        self.assertEqual(expected_last_rate, msg.rate)
-        self.assertEqual(expected_last_mark_price, msg.mark_price)
-
-    async def test_listen_for_funding_info_cancelled_when_listening(self):
-        mock_queue = MagicMock()
-        mock_queue.get.side_effect = asyncio.CancelledError()
-        self.data_source._message_queue[self.data_source._funding_info_messages_queue_key] = mock_queue
-
-        msg_queue: asyncio.Queue = asyncio.Queue()
-
-        with self.assertRaises(asyncio.CancelledError):
-            await self.data_source.listen_for_funding_info(msg_queue)
-
-    async def test_listen_for_funding_info_logs_exception(self):
-        incomplete_resp = self.get_ws_funding_info_msg()
-        del incomplete_resp["arg"]["instId"]
-
-        mock_queue = AsyncMock()
-        mock_queue.get.side_effect = [incomplete_resp, asyncio.CancelledError()]
-        self.data_source._message_queue[self.data_source._funding_info_messages_queue_key] = mock_queue
-
-        msg_queue: asyncio.Queue = asyncio.Queue()
-
-        try:
-            await self.data_source.listen_for_funding_info(msg_queue)
-        except asyncio.CancelledError:
-            pass
-
-        self.assertTrue(
-            self._is_logged("ERROR", "Unexpected error when processing public funding info updates from exchange"))
-
-    async def test_listen_for_funding_info_successful(self):
-        index_price_event = self.get_ws_funding_info_msg()
-
-        mock_queue = AsyncMock()
-        mock_queue.get.side_effect = [index_price_event, asyncio.CancelledError()]
-        self.data_source._message_queue[self.data_source._funding_info_messages_queue_key] = mock_queue
-
-        msg_queue: asyncio.Queue = asyncio.Queue()
-
-        self.listening_task = self.local_event_loop.create_task(self.data_source.listen_for_funding_info(msg_queue))
-
-        expected_last_index_price = -3
-        expected_last_mark_price = -3
-        update_next_funding_utc_timestamp = int(float(index_price_event["data"][0]["nextFundingTime"]) * 1e-3)
-        update_rate = Decimal(index_price_event["data"][0]["fundingRate"])
-
-        self.data_source._last_mark_price = expected_last_mark_price
-        self.data_source._last_index_price = expected_last_index_price
-        msg: FundingInfoUpdate = await msg_queue.get()
-
-        self.assertEqual(self.trading_pair, msg.trading_pair)
-        self.assertEqual(expected_last_index_price, msg.index_price)
-        self.assertEqual(update_next_funding_utc_timestamp, msg.next_funding_utc_timestamp)
-        self.assertEqual(update_rate, msg.rate)
-        self.assertEqual(expected_last_mark_price, msg.mark_price)
+        output = asyncio.Queue()
+        self.listening_task = asyncio.create_task(self.data_source.listen_for_funding_info(output))
+        updates: list[FundingInfoUpdate] = [await asyncio.wait_for(output.get(), 2) for _ in range(3)]
+        self.assertTrue(output.empty())
+        rate, index, other_rate = updates
+        self.assertEqual(self.trading_pair, rate.trading_pair)
+        self.assertEqual(Decimal(funding["data"][0]["fundingRate"]), rate.rate)
+        self.assertEqual(int(funding["data"][0]["nextFundingTime"]) // 1_000, rate.next_funding_utc_timestamp)
+        self.assertEqual(self.trading_pair, index.trading_pair)
+        self.assertEqual(Decimal("2000"), index.index_price)
+        self.assertIsNone(index.rate)
+        self.assertEqual(other_pair, other_rate.trading_pair)
+        self.assertEqual(Decimal("-0.001"), other_rate.rate)
+        self.assertIsNone(other_rate.index_price)
+        self.assertEqual(rate.rate, self.data_source.last_funding_rate(self.trading_pair))
+        self.assertEqual(other_rate.rate, self.data_source.last_funding_rate(other_pair))
+        self.data_source.remove_trading_pair(other_pair)
+        self.assertEqual(Decimal("-1"), self.data_source.last_funding_rate(other_pair))
 
     async def test_channel_originating_message_snapshot_queue(self):
         event_message = self.get_ws_order_book_snapshot_msg()

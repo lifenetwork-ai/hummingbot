@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from hummingbot.cli import recovery_runtime as module
 from hummingbot.cli.recovery_runtime import RecoveryCoordinator, RecoveryReader
@@ -585,6 +585,30 @@ async def test_reset_confirmation_retries_only_transient_reads_before_exchange(m
             store.finish_reset.assert_not_called()
             code = 'recovery_state_changed' if failure == 'changed_state' else 'recovery_check_unavailable'
             assert store.fail.call_args.args[2:] == (code,)
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('read', ['operation_snapshot', 'validate_reset_snapshot'])
+@pytest.mark.parametrize('persistent', [False, True])
+async def test_reset_retries_pool_timeout_for_snapshot_and_confirmation(monkeypatch, read, persistent):
+    instance, store = coordinator(monkeypatch, action='recovery_reset')
+    timeout = PoolTimeout('temporary reader pool exhaustion')
+    reader = getattr(store, read)
+    second = store.snapshot.return_value if read == 'operation_snapshot' else None
+    reader.side_effect = [timeout, timeout if persistent else second]
+    try:
+        await instance.run('op')
+        assert reader.call_count == 2
+        if persistent:
+            module.verify_exchange.assert_not_awaited()
+            store.finish_reset.assert_not_called()
+            assert store.fail.call_args.args[2:] == ('recovery_check_unavailable',)
+        else:
+            module.verify_exchange.assert_awaited_once()
+            store.finish_reset.assert_called_once()
+            store.fail.assert_not_called()
     finally:
         await instance.close()
 
