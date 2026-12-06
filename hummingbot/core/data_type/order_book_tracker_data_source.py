@@ -92,9 +92,7 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
             try:
                 ws = await self._connected_websocket_assistant()
                 self._ws_assistant = ws  # Store reference for incremental subscriptions
-                await self._subscribe_channels(ws)
-                self._subscriptions_ready.set()
-                await self._process_websocket_messages(websocket_assistant=ws)
+                await self._listen_on_connected_websocket(ws)
             except asyncio.CancelledError:
                 raise
             except ConnectionError as connection_exception:
@@ -298,9 +296,17 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
                         event_message=data, websocket_assistant=websocket_assistant
                     )
 
-    async def _run_subscription_reader(self, read):
+    async def _listen_on_connected_websocket(self, ws: WSAssistant):
+        await self._subscribe_channels(ws)
+        self._subscriptions_ready.set()
+        await self._process_websocket_messages(websocket_assistant=ws)
+
+    async def _run_subscription_reader(self, read, subscribe):
         reader = self._public_reader = asyncio.create_task(read)
         try:
+            await subscribe
+            if not reader.done():
+                self._subscriptions_ready.set()
             await reader
         except asyncio.CancelledError:
             if self._public_reader is reader or asyncio.current_task().cancelling():
@@ -308,6 +314,9 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         finally:
             if self._public_reader is reader:
                 self._public_reader = None
+            if not reader.done():
+                reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
 
     def _retire_subscription_reader(self, ws: WSAssistant) -> bool:
         if ws is not self._ws_assistant or self._public_reader is None:

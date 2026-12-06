@@ -562,6 +562,34 @@ async def test_only_transient_snapshot_timeout_retries_before_proof(monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['one_timeout', 'persistent_timeout', 'changed_state'])
+async def test_reset_confirmation_retries_only_transient_reads_before_exchange(monkeypatch, failure):
+    from hummingbot.model.bot_state_store import ControlConflict
+
+    instance, store = coordinator(monkeypatch, action='recovery_reset')
+    timeout = OperationalError('', {}, DatabaseIOTimeout(), connection_invalidated=True)
+    if failure == 'changed_state':
+        store.validate_reset_snapshot.side_effect = ControlConflict('state changed', code='recovery_state_changed')
+    else:
+        store.validate_reset_snapshot.side_effect = [timeout, None if failure == 'one_timeout' else timeout]
+    try:
+        await instance.run('op')
+        store.operation_snapshot.assert_called_once()
+        assert store.validate_reset_snapshot.call_count == (1 if failure == 'changed_state' else 2)
+        if failure == 'one_timeout':
+            module.verify_exchange.assert_awaited_once()
+            store.finish_reset.assert_called_once()
+            store.fail.assert_not_called()
+        else:
+            instance.host.managed_credentials.reload.assert_not_awaited()
+            store.finish_reset.assert_not_called()
+            code = 'recovery_state_changed' if failure == 'changed_state' else 'recovery_check_unavailable'
+            assert store.fail.call_args.args[2:] == (code,)
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('durable_status', ['applying', 'succeeded', 'read_timeout'])
 async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkeypatch, durable_status):
     from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout

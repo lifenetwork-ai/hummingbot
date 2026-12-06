@@ -1,6 +1,8 @@
 import asyncio
 from decimal import Decimal
+from functools import partial
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
+from test.mock.okx_public_websocket import acknowledge_public_request
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pandas as pd
@@ -301,6 +303,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 tracker._order_books_initialized.set()
                 source = tracker.data_source
                 socket = MagicMock(send=AsyncMock())
+                socket.send.side_effect = partial(acknowledge_public_request, source, socket)
                 source._ws_assistant = socket
                 source._subscriptions_ready.set()
                 pair = 'ETH-USDT'
@@ -361,6 +364,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         tracker._order_books_initialized.set()
         source = tracker.data_source
         socket = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+        socket.send.side_effect = partial(acknowledge_public_request, source, socket)
         pair = 'ETH-USDT'
         snapshot_started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -420,6 +424,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         source = tracker.data_source
         snapshot_started, release = asyncio.Event(), asyncio.Event()
         socket = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+        socket.send.side_effect = partial(acknowledge_public_request, source, socket)
         pair = 'ETH-USDT'
 
         async def snapshot(trading_pair):
@@ -494,8 +499,10 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                     channels.add(item['channel'])
                 else:
                     channels.discard(item['channel'])
+            await acknowledge_public_request(source, socket, request)
 
-        source._ws_assistant = MagicMock(send=AsyncMock(side_effect=send))
+        socket = MagicMock(send=AsyncMock(side_effect=send))
+        source._ws_assistant = socket
         source._subscriptions_ready.set()
         tasks = []
         with (
@@ -544,9 +551,11 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                 except asyncio.CancelledError:
                     cancelling.set()
                     await release.wait()
+            await acknowledge_public_request(source, old, request)
 
         old = MagicMock(send=AsyncMock(side_effect=send), disconnect=AsyncMock())
         new = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+        new.send.side_effect = partial(acknowledge_public_request, source, new)
 
         async def read(**_):
             await asyncio.Event().wait()
@@ -607,6 +616,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
             if request.payload['op'] == 'unsubscribe':
                 entered.set()
                 await release.wait()
+            await acknowledge_public_request(source, socket, request)
 
         socket = MagicMock(send=AsyncMock(side_effect=send))
         source._ws_assistant = socket
@@ -648,6 +658,8 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         old_book, fresh_book = OrderBook(), OrderBook()
         snapshot_started, release = asyncio.Event(), asyncio.Event()
         sockets = [MagicMock(send=AsyncMock(), disconnect=AsyncMock()) for _ in range(2)]
+        for socket in sockets:
+            socket.send.side_effect = partial(acknowledge_public_request, source, socket)
         tasks = []
 
         async def next_snapshot(_):
@@ -707,8 +719,10 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
                         await finish_send.wait()
                 else:
                     channels.discard(key)
+            await acknowledge_public_request(source, new, request)
 
         old = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+        old.send.side_effect = partial(acknowledge_public_request, source, old)
         new = MagicMock(send=AsyncMock(side_effect=send), disconnect=AsyncMock())
 
         async def read(websocket_assistant):
@@ -757,7 +771,9 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         tracker = connector.order_book_tracker
         tracker._order_books_initialized.set()
         source = tracker.data_source
-        source._ws_assistant = MagicMock(send=AsyncMock())
+        socket = MagicMock(send=AsyncMock())
+        socket.send.side_effect = partial(acknowledge_public_request, source, socket)
+        source._ws_assistant = socket
         source._subscriptions_ready.set()
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -811,6 +827,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         tracker = connector.order_book_tracker
         source = tracker.data_source
         socket = MagicMock(send=AsyncMock(), disconnect=AsyncMock())
+        socket.send.side_effect = partial(acknowledge_public_request, source, socket)
         first_failed, retry_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def snapshot(trading_pair):
@@ -853,6 +870,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         tracker._order_books_initialized.set()
         source = tracker.data_source
         socket = MagicMock(send=AsyncMock())
+        socket.send.side_effect = partial(acknowledge_public_request, source, socket)
         source._ws_assistant = socket
         source._subscriptions_ready.set()
         with (
@@ -922,6 +940,7 @@ class TestMarketDataProvider(IsolatedAsyncioWrapperTestCase):
         tracker._order_books_initialized.set()
         source = tracker.data_source
         socket = MagicMock(send=AsyncMock())
+        socket.send.side_effect = partial(acknowledge_public_request, source, socket)
         source._ws_assistant = socket
         source._subscriptions_ready.set()
         entered = asyncio.Event()

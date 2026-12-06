@@ -242,7 +242,10 @@ class Exchange:
                         args_list.append(arg)
                         self.subscriptions.append({"channel": channel, "connection": self.connections,
                                                    "credential_generation": self.socket_credentials.get(socket)})
-                        await socket.send_json({"event": "subscribe", "arg": arg})
+                        reply = {"event": "subscribe", "arg": arg}
+                        if "id" in payload:
+                            reply["id"] = payload["id"]
+                        await socket.send_json(reply)
                         if channel.startswith("candle"):
                             await socket.send_json({"arg": arg, "data": [self.candle(arg.get("instId", "LIFE-USDT"), channel[6:])]})
                         elif channel == "books":
@@ -253,6 +256,16 @@ class Exchange:
                             await socket.send_json({"arg": arg, "data": list(self.positions.values())})
                         elif channel in ("funding-rate", "mark-price", "index-tickers"):
                             await socket.send_json({"arg": arg, "data": [self.funding(arg.get("instId", "BTC-USDT-SWAP"))]})
+                elif payload["op"] == "unsubscribe":
+                    for arg in payload["args"]:
+                        if arg in args_list:
+                            args_list.remove(arg)
+                        if not any(item["channel"] == arg["channel"] for item in args_list):
+                            channels.discard(arg["channel"])
+                        reply = {"event": "unsubscribe", "arg": arg}
+                        if "id" in payload:
+                            reply["id"] = payload["id"]
+                        await socket.send_json(reply)
         finally:
             self.sockets.pop(socket, None)
             self.socket_args.pop(socket, None)

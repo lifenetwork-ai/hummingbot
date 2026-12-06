@@ -2,11 +2,12 @@ import asyncio
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from hummingbot.connector.exchange.okx import okx_constants as CONSTANTS, okx_web_utils as web_utils
+from hummingbot.connector.exchange.okx.okx_public_subscriptions import OkxPublicSubscriptions
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
-from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSJSONRequest, WSPlainTextRequest
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSPlainTextRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 from hummingbot.logger import HummingbotLogger
@@ -26,12 +27,10 @@ class OkxSpotOrderBook(OrderBook):
                 self.apply_diffs(diff.bids, diff.asks, diff.update_id)
 
 
-class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
+class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSource):
 
     _logger: Optional[HummingbotLogger] = None
     _DYNAMIC_SUBSCRIPTION_READY_TIMEOUT = 20
-    _DYNAMIC_SUBSCRIBE_ID_START = 100
-    _next_subscribe_id: int = _DYNAMIC_SUBSCRIBE_ID_START
 
     def __init__(self,
                  trading_pairs: List[str],
@@ -41,7 +40,6 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         self.order_book_create_function = OkxSpotOrderBook
         self._connector = connector
         self._api_factory = api_factory
-        self._public_subscription_start = asyncio.Lock()
 
     def _create_order_book_from_snapshot(self, snapshot_msg: OrderBookMessage) -> OrderBook:
         book = super()._create_order_book_from_snapshot(snapshot_msg)
@@ -163,12 +161,11 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
     async def _subscribe_channels(self, ws: WSAssistant):
         try:
             async with self._public_subscription_start:
+                groups = []
                 for trading_pair in tuple(self._trading_pairs):
                     symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-                    for channel in ("trades", "books"):
-                        payload = {"op": "subscribe", "args": [{"channel": channel, "instId": symbol}]}
-                        async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
-                            await ws.send(WSJSONRequest(payload=payload))
+                    groups.extend([arg] for arg in self._pair_subscription_args(symbol))
+                await self._change_public_subscriptions(ws, "subscribe", groups)
 
             self.logger().info("Subscribed to public order book and trade channels...")
         except asyncio.CancelledError:
@@ -191,9 +188,6 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         return channel
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
-        await self._run_subscription_reader(self._read_public_messages(websocket_assistant))
-
-    async def _read_public_messages(self, websocket_assistant: WSAssistant):
         while True:
             try:
                 return await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
@@ -212,6 +206,16 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
     async def wait_for_subscriptions(self):
         while not self._subscriptions_ready.is_set():
             await self._subscriptions_ready.wait()
+
+    @staticmethod
+    def _pair_subscription_args(symbol):
+        return [{"channel": channel, "instId": symbol} for channel in ("trades", "books")]
+
+    async def _send_public_subscription_request(self, ws, payload):
+        async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
+            if ws is not self._ws_assistant:
+                raise ConnectionError("OKX public WebSocket changed while waiting for the subscription limit")
+            await super()._send_public_subscription_request(ws, payload)
 
     async def subscribe_to_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -234,15 +238,8 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         attempted = False
         try:
             symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-            for channel in ("trades", "books"):
-                async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
-                    if ws is not self._ws_assistant or not self._subscriptions_ready.is_set():
-                        return False
-                    # A cancelled write can already have reached the venue.
-                    attempted = True
-                    await ws.send(WSJSONRequest(payload={
-                        "op": "subscribe", "args": [{"channel": channel, "instId": symbol}]
-                    }))
+            attempted = True
+            await self._change_public_subscriptions(ws, "subscribe", [[arg] for arg in self._pair_subscription_args(symbol)])
             if ws is not self._ws_assistant or not self._subscriptions_ready.is_set():
                 return False
 
@@ -258,20 +255,7 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         finally:
             if (attempted and trading_pair not in self._trading_pairs and ws is self._ws_assistant
                     and self._subscriptions_ready.is_set()):
-                try:
-                    async with asyncio.timeout(self._DYNAMIC_SUBSCRIPTION_READY_TIMEOUT):
-                        await self._send_pair_unsubscribe(ws, symbol)
-                except (Exception, asyncio.CancelledError) as error:
-                    if self._retire_subscription_reader(ws):
-                        self.logger().warning("Reconnecting the OKX public socket after incomplete unsubscribe for %s",
-                                              trading_pair)
-                    if isinstance(error, asyncio.CancelledError):
-                        raise
-
-    async def _send_pair_unsubscribe(self, ws: WSAssistant, symbol: str):
-        args = [{"channel": channel, "instId": symbol} for channel in ("trades", "books")]
-        async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
-            await ws.send(WSJSONRequest(payload={"op": "unsubscribe", "args": args}))
+                await self._unwind_public_subscription(ws, self._pair_subscription_args(symbol), trading_pair)
 
     async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -293,8 +277,7 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         try:
             symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
 
-            await self._send_pair_unsubscribe(ws, symbol)
-            if ws is not self._ws_assistant or asyncio.current_task().cancelling():
+            if not await self._unsubscribe_public_pair(ws, self._pair_subscription_args(symbol), trading_pair):
                 return False
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from {trading_pair} order book and trade channels")
@@ -305,10 +288,3 @@ class OkxAPIOrderBookDataSource(OrderBookTrackerDataSource):
         except Exception:
             self.logger().exception(f"Error unsubscribing from {trading_pair}")
             return False
-
-    @classmethod
-    def _get_next_subscribe_id(cls) -> int:
-        """Returns the next subscription ID and increments the counter."""
-        current_id = cls._next_subscribe_id
-        cls._next_subscribe_id += 1
-        return current_id

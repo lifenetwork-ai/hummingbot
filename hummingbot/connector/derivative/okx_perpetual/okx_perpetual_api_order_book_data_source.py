@@ -9,6 +9,7 @@ from hummingbot.connector.derivative.okx_perpetual import (
     okx_perpetual_utils as utils,
     okx_perpetual_web_utils as web_utils,
 )
+from hummingbot.connector.exchange.okx.okx_public_subscriptions import OkxPublicSubscriptions
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.funding_info import FundingInfo, FundingInfoUpdate
 from hummingbot.core.data_type.order_book import OrderBookMessage
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 
 
-class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
+class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrderBookDataSource):
     _PAIR_CHANNELS = (
         CONSTANTS.WS_TRADES_CHANNEL,
         CONSTANTS.WS_ORDER_BOOK_400_DEPTH_100_MS_EVENTS_CHANNEL,
@@ -31,9 +32,6 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         CONSTANTS.WS_MARK_PRICE_CHANNEL,
         CONSTANTS.WS_INDEX_TICKERS_CHANNEL,
     )
-    _UNSUBSCRIBE_TIMEOUT = 5
-    _DYNAMIC_SUBSCRIBE_ID_START = 100
-    _next_subscribe_id: int = _DYNAMIC_SUBSCRIBE_ID_START
 
     def __init__(
         self,
@@ -55,7 +53,6 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         self._last_next_funding_utc_timestamp = None
         self._last_rate = None
         self._trading_rules = {}
-        self._public_subscription_start = asyncio.Lock()
 
     # 1 - Order Book Snapshot REST
     async def _order_book_snapshot(self, trading_pair: str) -> OrderBookMessage:
@@ -229,9 +226,8 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                     await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
                     for trading_pair in tuple(self._trading_pairs)
                 ]
-                for channel in self._PAIR_CHANNELS:
-                    args = [{"channel": channel, "instId": symbol} for symbol in symbols]
-                    await ws.send(WSJSONRequest(payload={"op": "subscribe", "args": args}))
+                groups = list(zip(*(self._pair_subscription_args(symbol) for symbol in symbols)))
+                await self._change_public_subscriptions(ws, "subscribe", [list(args) for args in groups])
             self.logger().info("Subscribed to public order book, trade and funding info channels...")
         except asyncio.CancelledError:
             raise
@@ -240,9 +236,6 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             raise
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
-        await self._run_subscription_reader(self._read_public_messages(websocket_assistant))
-
-    async def _read_public_messages(self, websocket_assistant: WSAssistant):
         while True:
             try:
                 return await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
@@ -258,6 +251,8 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 await self._parse_mark_price_message(event_message, None)
             except (KeyError, ValueError, TypeError, ArithmeticError):
                 pass  # Invalid venue updates cannot refresh the last valid mark.
+        else:
+            await super()._process_message_for_unknown_channel(event_message, websocket_assistant)
 
     # 5 - Listen for Specific Channels
     async def listen_for_mark_price_info(self, output: asyncio.Queue):
@@ -370,7 +365,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
 
     async def _parse_index_price_message(self, raw_message: Dict[str, Any], message_queue: asyncio.Queue):
         symbol = raw_message["arg"]["instId"]
-        trading_pair = await self._connector.trading_pair_associated_to_exchange_symbol(symbol)
+        trading_pair = await self._connector.trading_pair_associated_to_exchange_symbol(symbol.removesuffix("-SWAP") + "-SWAP")
         index_price_data = raw_message["data"][0]
         self._last_index_price = Decimal(str(index_price_data["idxPx"]))
         info_update = FundingInfoUpdate(trading_pair=trading_pair,
@@ -433,6 +428,10 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 channel = self._index_price_queue_key
         return channel
 
+    def _pair_subscription_args(self, symbol):
+        return [{"channel": channel, "instId": symbol.removesuffix("-SWAP") if channel == CONSTANTS.WS_INDEX_TICKERS_CHANNEL else symbol}
+                for channel in self._PAIR_CHANNELS]
+
     async def subscribe_to_trading_pair(self, trading_pair: str) -> bool:
         """
         Subscribes to order book, trade, and funding info channels for a single trading pair
@@ -453,15 +452,9 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         try:
             ex_trading_pair = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
 
-            for channel in self._PAIR_CHANNELS:
-                if ws is not self._ws_assistant or asyncio.current_task().cancelling():
-                    return False
-                payload = {
-                    "op": "subscribe",
-                    "args": [{"channel": channel, "instId": ex_trading_pair}],
-                }
-                attempted = True
-                await ws.send(WSJSONRequest(payload=payload))
+            args = self._pair_subscription_args(ex_trading_pair)
+            attempted = True
+            await self._change_public_subscriptions(ws, "subscribe", [[arg] for arg in args])
 
             if ws is not self._ws_assistant or asyncio.current_task().cancelling():
                 return False
@@ -476,29 +469,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             return False
         finally:
             if attempted and trading_pair not in self._trading_pairs and ws is self._ws_assistant:
-                await self._unwind_pair_subscription(ws, ex_trading_pair)
-
-    async def _unwind_pair_subscription(self, ws: WSAssistant, symbol: str):
-        try:
-            async with asyncio.timeout(self._UNSUBSCRIBE_TIMEOUT):
-                await self._send_pair_unsubscribe(ws, symbol)
-        except (Exception, asyncio.CancelledError) as error:
-            if self._retire_subscription_reader(ws):
-                self.logger().warning("Reconnecting the OKX perpetual public socket after incomplete unsubscribe for %s",
-                                      symbol)
-            elif ws is self._ws_assistant:
-                # Closing the socket clears partial subscriptions before reconnect.
-                try:
-                    async with asyncio.timeout(self._UNSUBSCRIBE_TIMEOUT):
-                        await ws.disconnect()
-                except Exception:
-                    self.logger().warning("Could not close the public WebSocket after incomplete unsubscribe", exc_info=True)
-            if isinstance(error, asyncio.CancelledError):
-                raise
-
-    async def _send_pair_unsubscribe(self, ws: WSAssistant, symbol: str):
-        args = [{"channel": channel, "instId": symbol} for channel in self._PAIR_CHANNELS]
-        await ws.send(WSJSONRequest(payload={"op": "unsubscribe", "args": args}))
+                await self._unwind_public_subscription(ws, args, trading_pair)
 
     async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -519,10 +490,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         try:
             ex_trading_pair = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
 
-            if ws is not self._ws_assistant:
-                return False
-            await self._send_pair_unsubscribe(ws, ex_trading_pair)
-            if ws is not self._ws_assistant or asyncio.current_task().cancelling():
+            if not await self._unsubscribe_public_pair(ws, self._pair_subscription_args(ex_trading_pair), trading_pair):
                 return False
 
             self.remove_trading_pair(trading_pair)
@@ -534,10 +502,3 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         except Exception:
             self.logger().exception(f"Error unsubscribing from {trading_pair}")
             return False
-
-    @classmethod
-    def _get_next_subscribe_id(cls) -> int:
-        """Returns the next subscription ID and increments the counter."""
-        current_id = cls._next_subscribe_id
-        cls._next_subscribe_id += 1
-        return current_id

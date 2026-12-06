@@ -2,7 +2,9 @@ import asyncio
 import json
 import re
 from decimal import Decimal
+from functools import partial
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
+from test.mock.okx_public_websocket import acknowledge_public_request
 from typing import Dict, List
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlencode
@@ -540,9 +542,15 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             message=json.dumps(result_subscribe_funding_info),
         )
 
+        for request_id, arg in enumerate(self.data_source._pair_subscription_args(self.ex_trading_pair), 1):
+            self.mocking_assistant.add_websocket_aiohttp_message(
+                websocket_mock=ws_connect_mock.return_value,
+                message=json.dumps({"id": str(request_id), "event": "subscribe", "arg": arg}),
+            )
+
         self.listening_task = self.local_event_loop.create_task(self.data_source.listen_for_subscriptions())
 
-        await self.mocking_assistant.run_until_all_aiohttp_messages_delivered(ws_connect_mock.return_value)
+        await asyncio.wait_for(self.data_source._subscriptions_ready.wait(), 2)
 
         mark = result_subscribe_mark_price_info['data'][0]
         self.assertEqual((Decimal(mark['markPx']), int(mark['ts'])), self.data_source.mark_price_observation(self.trading_pair))
@@ -553,6 +561,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(5, len(sent_subscription_messages))
 
         expected_trade_subscription = {
+            "id": "1",
             "op": "subscribe",
             "args": [
                 {
@@ -564,6 +573,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(expected_trade_subscription, sent_subscription_messages[0])
 
         expected_order_book_subscription = {
+            "id": "2",
             "op": "subscribe",
             "args": [
                 {
@@ -575,6 +585,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(expected_order_book_subscription, sent_subscription_messages[1])
 
         expected_funding_info_subscription = {
+            "id": "3",
             "op": "subscribe",
             "args": [
                 {
@@ -586,6 +597,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(expected_funding_info_subscription, sent_subscription_messages[2])
 
         expected_mark_price_subscription = {
+            "id": "4",
             "op": "subscribe",
             "args": [
                 {
@@ -597,11 +609,12 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(expected_mark_price_subscription, sent_subscription_messages[3])
 
         expected_index_price_subscription = {
+            "id": "5",
             "op": "subscribe",
             "args": [
                 {
                     "channel": "index-tickers",
-                    "instId": self.ex_trading_pair
+                    "instId": self.ex_trading_pair.removesuffix("-SWAP")
                 }
             ],
         }
@@ -612,14 +625,16 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         )
 
     async def test_subscribe_channels_raises_cancel_exception(self):
-        mock_ws = MagicMock()
+        mock_ws = AsyncMock()
+        self.data_source._ws_assistant = mock_ws
         mock_ws.send.side_effect = asyncio.CancelledError
 
         with self.assertRaises(asyncio.CancelledError):
             await self.data_source._subscribe_channels(mock_ws)
 
     async def test_subscribe_channels_raises_exception_and_logs_error(self):
-        mock_ws = MagicMock()
+        mock_ws = AsyncMock()
+        self.data_source._ws_assistant = mock_ws
         mock_ws.send.side_effect = Exception("Test Error")
 
         with self.assertRaises(Exception):
@@ -1072,6 +1087,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
                     await release.wait()
             else:
                 channels.difference_update(args)
+            await acknowledge_public_request(self.data_source, socket, request)
 
         socket = AsyncMock()
         socket.send.side_effect = send
@@ -1088,7 +1104,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             self.assertTrue(await asyncio.wait_for(removing, 2))
             self.assertEqual([retained], self.data_source._trading_pairs)
             self.assertEqual(5, len(channels))
-            self.assertEqual({f"{retained}-SWAP"}, {symbol for symbol, _ in channels})
+            self.assertEqual({retained, f"{retained}-SWAP"}, {symbol for symbol, _ in channels})
         finally:
             release.set()
             if removing is not None:
@@ -1110,6 +1126,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
                 await asyncio.Event().wait()
             else:
                 channels.difference_update(args)
+            await acknowledge_public_request(self.data_source, socket, request)
 
         socket = AsyncMock()
         socket.send.side_effect = send
@@ -1149,15 +1166,6 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             release.set()
             await asyncio.gather(removing, return_exceptions=True)
 
-    async def test_failed_partial_subscription_cleanup_closes_the_socket(self):
-        pair = "ETH-USDT"
-        socket = AsyncMock()
-        socket.send.side_effect = [None, OSError("subscribe interrupted"), OSError("unsubscribe failed")]
-        self.data_source._ws_assistant = socket
-        self.assertFalse(await self.data_source.subscribe_to_trading_pair(pair))
-        socket.disconnect.assert_awaited_once()
-        self.assertNotIn(pair, self.data_source._trading_pairs)
-
     async def test_failed_cleanup_retires_reader_and_retries_socket_close_before_reconnecting(self):
         pair = "ETH-USDT"
         reading, old_close_failed, new_reading = (asyncio.Event() for _ in range(3))
@@ -1180,6 +1188,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             if any(arg["instId"] == f"{pair}-SWAP" for arg in args):
                 if request.payload["op"] == "unsubscribe" or args[0]["channel"] != "trades":
                     raise OSError("partial subscription failed")
+            await acknowledge_public_request(source, old, request)
 
         async def close_old():
             if not old_close_failed.is_set():
@@ -1192,19 +1201,21 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         old.iter_messages.side_effect = initial_messages
         new.iter_messages.side_effect = replacement_messages
         source = self.data_source
+        new.send.side_effect = partial(acknowledge_public_request, source, new)
         with (
             patch.object(source, "_connected_websocket_assistant", side_effect=[old, new]) as connect,
             patch.object(source, "_sleep", return_value=None),
         ):
             listener = asyncio.create_task(source.listen_for_subscriptions())
             try:
-                await asyncio.wait_for(reading.wait(), 2)
+                await asyncio.wait_for(source._subscriptions_ready.wait(), 2)
                 self.assertFalse(await asyncio.wait_for(source.subscribe_to_trading_pair(pair), 2))
                 await asyncio.wait_for(old_close_failed.wait(), 2)
                 self.assertFalse(source._subscriptions_ready.is_set())
                 connect.assert_awaited_once()
                 close_retry.set()
                 await asyncio.wait_for(new_reading.wait(), 2)
+                await asyncio.wait_for(source._subscriptions_ready.wait(), 2)
                 self.assertEqual(2, old.disconnect.await_count)
                 self.assertTrue(source._subscriptions_ready.is_set())
                 self.assertNotIn(pair, source._trading_pairs)
@@ -1224,6 +1235,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         )
 
         mock_ws = AsyncMock()
+        mock_ws.send.side_effect = partial(acknowledge_public_request, self.data_source, mock_ws)
         self.data_source._ws_assistant = mock_ws
 
         result = await self.data_source.subscribe_to_trading_pair(new_pair)
@@ -1284,6 +1296,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertIn(self.trading_pair, self.data_source._trading_pairs)
 
         mock_ws = AsyncMock()
+        mock_ws.send.side_effect = partial(acknowledge_public_request, self.data_source, mock_ws)
         self.data_source._ws_assistant = mock_ws
 
         result = await self.data_source.unsubscribe_from_trading_pair(self.trading_pair)

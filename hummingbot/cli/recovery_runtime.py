@@ -185,6 +185,30 @@ class RecoveryCoordinator:
         else:
             self.pending_failure = None
 
+    async def _read_snapshot_with_retry(self, row, deadline):
+        operation_id = row['id']
+        snapshot = None
+        for attempt in range(2):
+            try:
+                if snapshot is None:
+                    snapshot = await self.call(self.store.operation_snapshot, row['payload'])
+                if row['action'] == 'recovery_reset':
+                    self.stage = 'confirm_snapshot'
+                    await self.call(self.store.validate_reset_snapshot, row, snapshot)
+                return snapshot
+            except SQLAlchemyError as error:
+                io_timeout = _io_timeout(error)
+                if attempt or (not io_timeout and not retryable_statement_timeout(error)):
+                    raise
+                await self.host.owner._read_owner_async(identity_only=True)
+                if io_timeout:
+                    # The discarded connection must not consume the remaining proof budget.
+                    deadline.reschedule(asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS)
+                self.host.log.warning('PostgreSQL timed out during recovery at stage=%s; retrying once', self.stage,
+                                      extra={'event': 'recovery_snapshot_retry', 'operation_id': operation_id,
+                                             'recovery_stage': self.stage,
+                                             'reason_code': 'postgres_io_timeout' if io_timeout else 'statement_timeout'})
+
     async def _run(self, operation_id, deadline):
         host, owner = self.host, self.host.owner
         row = await self.finish(self.store.claim)
@@ -209,23 +233,7 @@ class RecoveryCoordinator:
             snapshot = {**cached[1], 'state': {**cached[1]['state'], 'database_now': row['updated_at']}}
         else:
             self.checkpoint_resume = None
-            try:
-                snapshot = await self.call(self.store.operation_snapshot, row['payload'])
-            except SQLAlchemyError as error:
-                io_timeout = _io_timeout(error)
-                if not io_timeout and not retryable_statement_timeout(error):
-                    raise
-                await owner._read_owner_async(identity_only=True)
-                if io_timeout:
-                    # The driver discarded the first connection. Give the new
-                    # read and its subsequent proof one full operation budget.
-                    deadline.reschedule(asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS)
-                host.log.warning('PostgreSQL timed out reading the recovery snapshot; retrying once',
-                                 extra={'event': 'recovery_snapshot_retry', 'operation_id': row['id'],
-                                        'reason_code': 'postgres_io_timeout' if io_timeout else 'statement_timeout'})
-                snapshot = await self.call(self.store.operation_snapshot, row['payload'])
-            if row['action'] == 'recovery_reset':
-                await self.call(self.store.validate_reset_snapshot, row, snapshot)
+            snapshot = await self._read_snapshot_with_retry(row, deadline)
         single = snapshot.get('uncertain_order')
         uncertain = snapshot.get('uncertain_orders') or ([single] if single else [])
         blockers = recovery_blockers(snapshot['state'], uncertain_ids=tuple(order['id'] for order in uncertain))
