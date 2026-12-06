@@ -1,6 +1,7 @@
 import asyncio
 from itertools import count
 
+from hummingbot.connector.exchange.okx.okx_web_utils import iter_websocket_events
 from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest
 
 
@@ -17,6 +18,10 @@ class OkxPublicSubscriptions:
 
     async def _listen_on_connected_websocket(self, ws):
         await self._run_subscription_reader(self._read_with_subscription_replies(ws), self._subscribe_channels(ws))
+
+    async def _process_websocket_messages(self, websocket_assistant):
+        async for event in iter_websocket_events(websocket_assistant):
+            await self._process_websocket_event(event, websocket_assistant)
 
     async def _read_with_subscription_replies(self, ws):
         try:

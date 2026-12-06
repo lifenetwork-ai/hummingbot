@@ -1827,7 +1827,6 @@ class OkxPerpetualDerivativeTests(
         self._simulate_trading_rules_initialized()
         request_sent_event = asyncio.Event()
         url = self.funding_payment_url
-        self.exchange._orderbook_ds._funding_rates[self.trading_pair] = self.target_funding_payment_funding_rate
 
         async def run_test():
             response = self.empty_funding_payment_mock_response
@@ -1850,7 +1849,8 @@ class OkxPerpetualDerivativeTests(
             self.exchange._funding_fee_poll_notifier.set()
             await request_sent_event.wait()
 
-        self.run_async_with_timeout(run_test())
+        with patch.object(self.exchange._orderbook_ds, "last_funding_rate", return_value=self.target_funding_payment_funding_rate):
+            self.run_async_with_timeout(run_test())
 
         self.assertEqual(1, len(self.funding_payment_logger.event_log))
         funding_event: FundingPaymentCompletedEvent = self.funding_payment_logger.event_log[0]
@@ -1930,6 +1930,7 @@ class OkxPerpetualDerivativeTests(
         mock_api.get(index_price_url, body=json.dumps(index_price_response))
 
         funding_info_event = self.funding_info_event_for_websocket_update()
+        funding_info_event["data"][0]["ts"] = str(int(funding_info_response["data"][0]["ts"]) + 1)
 
         async def receive_update():
             source = self.exchange._orderbook_ds

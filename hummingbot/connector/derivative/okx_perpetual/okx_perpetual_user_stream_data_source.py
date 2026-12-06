@@ -6,6 +6,7 @@ from hummingbot.connector.derivative.okx_perpetual import (
     okx_perpetual_web_utils as web_utils,
 )
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_auth import OkxPerpetualAuth
+from hummingbot.connector.exchange.okx.okx_web_utils import iter_websocket_events
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
 from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest, WSResponse
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -156,14 +157,8 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
             raise
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant, queue: asyncio.Queue):
-        while True:
-            try:
-                await super()._process_websocket_messages(
-                    websocket_assistant=websocket_assistant,
-                    queue=queue)
-            except asyncio.TimeoutError:
-                ping_request = WSJSONRequest(payload={"ping"})
-                await websocket_assistant.send(ping_request)
+        async for event in iter_websocket_events(websocket_assistant):
+            await self._process_event_message(event, queue)
 
     async def _subscribe_channels(self, websocket_assistant: WSAssistant):
         pass  # unused

@@ -79,6 +79,7 @@ WS_CONNECTION_LIMIT_ID = "WSConnection"
 WS_REQUEST_LIMIT_ID = "WSRequest"
 WS_SUBSCRIPTION_LIMIT_ID = "WSSubscription"
 WS_LOGIN_LIMIT_ID = "WSLogin"
+WS_SUBSCRIPTION_RATE_LIMIT = RateLimit(WS_SUBSCRIPTION_LIMIT_ID, limit=240, time_interval=60 * 60)
 
 ORDER_STATE = {
     "live": OrderState.OPEN,
@@ -98,7 +99,6 @@ NO_LIMIT = sys.maxsize
 RATE_LIMITS = [
     RateLimit(WS_CONNECTION_LIMIT_ID, limit=3, time_interval=1),
     RateLimit(WS_REQUEST_LIMIT_ID, limit=100, time_interval=10),
-    RateLimit(WS_SUBSCRIPTION_LIMIT_ID, limit=240, time_interval=60 * 60),
     RateLimit(WS_LOGIN_LIMIT_ID, limit=1, time_interval=15),
     RateLimit(limit_id=OKX_SERVER_TIME_PATH, limit=10, time_interval=2),
     RateLimit(limit_id=OKX_INSTRUMENTS_PATH, limit=20, time_interval=2),

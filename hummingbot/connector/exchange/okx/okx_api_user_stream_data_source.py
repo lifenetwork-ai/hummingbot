@@ -1,10 +1,10 @@
 import asyncio
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from hummingbot.connector.exchange.okx import okx_constants as CONSTANTS
+from hummingbot.connector.exchange.okx import okx_constants as CONSTANTS, okx_web_utils as web_utils
 from hummingbot.connector.exchange.okx.okx_auth import OkxAuth
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
-from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest, WSPlainTextRequest, WSResponse
+from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest, WSResponse
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 from hummingbot.logger import HummingbotLogger
@@ -26,6 +26,7 @@ class OkxAPIUserStreamDataSource(UserStreamTrackerDataSource):
         self._auth: OkxAuth = auth
         self._connector = connector
         self._api_factory = api_factory
+        self._subscription_throttler = web_utils.create_websocket_subscription_throttler()
 
     async def _connected_websocket_assistant(self) -> WSAssistant:
         """
@@ -37,6 +38,7 @@ class OkxAPIUserStreamDataSource(UserStreamTrackerDataSource):
             await ws.connect(
                 ws_url=self._connector.okx_environment.websocket_url("private"),
                 message_timeout=CONSTANTS.SECONDS_TO_WAIT_TO_RECEIVE_MESSAGE)
+        self._subscription_throttler = web_utils.create_websocket_subscription_throttler()
 
         payload = {
             "op": "login",
@@ -45,7 +47,10 @@ class OkxAPIUserStreamDataSource(UserStreamTrackerDataSource):
 
         login_request: WSJSONRequest = WSJSONRequest(payload=payload)
 
-        async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_LOGIN_LIMIT_ID):
+        async with (
+            self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_LOGIN_LIMIT_ID),
+            self._subscription_throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID),
+        ):
             await ws.send(login_request)
 
         response: WSResponse = await ws.receive()
@@ -75,9 +80,9 @@ class OkxAPIUserStreamDataSource(UserStreamTrackerDataSource):
             }
             subscribe_orders_request: WSJSONRequest = WSJSONRequest(payload=payload)
 
-            async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
+            async with self._subscription_throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
                 await websocket_assistant.send(subscribe_account_request)
-            async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
+            async with self._subscription_throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
                 await websocket_assistant.send(subscribe_orders_request)
             self.logger().info("Subscribed to private account and orders channels...")
         except asyncio.CancelledError:
@@ -87,14 +92,8 @@ class OkxAPIUserStreamDataSource(UserStreamTrackerDataSource):
             raise
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant, queue: asyncio.Queue):
-        while True:
-            try:
-                await super()._process_websocket_messages(
-                    websocket_assistant=websocket_assistant,
-                    queue=queue)
-            except asyncio.TimeoutError:
-                ping_request = WSPlainTextRequest(payload="ping")
-                await websocket_assistant.send(request=ping_request)
+        async for event in web_utils.iter_websocket_events(websocket_assistant):
+            await self._process_event_message(event, queue)
 
     async def _process_event_message(self, event_message: Dict[str, Any], queue: asyncio.Queue):
         if len(event_message) > 0 and "data" in event_message:

@@ -940,6 +940,68 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             with self.subTest(channel=channel):
                 await self._assert_freshest_funding_frame(channel, field, valid, older)
 
+    async def test_rest_funding_seed_supersedes_older_buffered_websocket_updates(self):
+        source = self.data_source
+        timestamp = time.time_ns() // 1_000_000
+        pending = [
+            ("index-tickers", self.trading_pair, {"idxPx": "100"}),
+            ("funding-rate", self.ex_trading_pair, {"fundingRate": "0.001", "nextFundingTime": str(timestamp + 3_600_000)}),
+            ("mark-price", self.ex_trading_pair, {"markPx": "101"}),
+        ]
+
+        async def websocket_event(channel, symbol, values, stamp):
+            await source._process_message_for_unknown_channel(
+                {"arg": {"channel": channel, "instId": symbol},
+                 "data": [{"instId": symbol, "ts": str(stamp), **values}]},
+                None,
+            )
+
+        for channel, symbol, values in pending:
+            await websocket_event(channel, symbol, values, timestamp - 1_000)
+
+        delayed = asyncio.Queue()
+        listener = asyncio.create_task(source.listen_for_funding_info(delayed))
+        try:
+            queued_before_seed = [await asyncio.wait_for(delayed.get(), 2) for _ in range(2)]
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+        for channel, symbol, values in pending:
+            await websocket_event(channel, symbol, values, timestamp - 500)
+
+        seed_data = [
+            {"data": [{"idxPx": "200", "ts": str(timestamp)}]},
+            {"data": [{"markPx": "201", "ts": str(timestamp)}]},
+            {"data": [{"fundingRate": "0.002", "nextFundingTime": str(timestamp + 7_200_000), "ts": str(timestamp)}]},
+        ]
+        with patch.object(source, "_request_complete_funding_info", return_value=seed_data):
+            seed = await source.get_funding_info(self.trading_pair)
+        self.assertEqual((Decimal("200"), Decimal("201"), Decimal("0.002")),
+                         (seed.index_price, seed.mark_price, seed.rate))
+        for update in queued_before_seed:
+            seed.update(update)
+        self.assertEqual((Decimal("200"), Decimal("201"), Decimal("0.002")),
+                         (seed.index_price, seed.mark_price, seed.rate))
+        self.assertEqual(Decimal("0.002"), source.last_funding_rate(self.trading_pair))
+
+        output = asyncio.Queue()
+        self.listening_task = asyncio.create_task(source.listen_for_funding_info(output))
+        for channel, symbol, values in pending:
+            await websocket_event(channel, symbol, values, timestamp - 1)
+        await asyncio.sleep(0)
+        self.assertTrue(output.empty())
+
+        await websocket_event("index-tickers", self.trading_pair, {"idxPx": "202"}, timestamp + 1)
+        update = await asyncio.wait_for(output.get(), 2)
+        self.assertEqual(Decimal("202"), update.index_price)
+        seed.update(update)
+        self.assertEqual(Decimal("201"), seed.mark_price)
+        self.assertEqual((Decimal("101"), timestamp - 1), source.mark_price_observation(self.trading_pair))
+
+        with patch.object(source, "_request_complete_funding_info", return_value=seed_data):
+            reseed = await source.get_funding_info(self.trading_pair)
+        self.assertEqual(Decimal("202"), reseed.index_price)
+
     async def _assert_freshest_funding_frame(self, channel, field, valid, older):
         is_funding = channel == "funding-rate"
         symbol = self.ex_trading_pair if is_funding else self.trading_pair

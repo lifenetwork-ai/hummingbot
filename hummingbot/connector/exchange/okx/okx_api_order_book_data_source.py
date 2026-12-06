@@ -7,7 +7,7 @@ from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
-from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSPlainTextRequest
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 from hummingbot.logger import HummingbotLogger
@@ -40,6 +40,7 @@ class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSour
         self.order_book_create_function = OkxSpotOrderBook
         self._connector = connector
         self._api_factory = api_factory
+        self._subscription_quota = None
 
     def _create_order_book_from_snapshot(self, snapshot_msg: OrderBookMessage) -> OrderBook:
         book = super()._create_order_book_from_snapshot(snapshot_msg)
@@ -187,14 +188,6 @@ class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSour
 
         return channel
 
-    async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
-        while True:
-            try:
-                return await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
-            except asyncio.TimeoutError:
-                ping_request = WSPlainTextRequest(payload="ping")
-                await websocket_assistant.send(request=ping_request)
-
     async def _connected_websocket_assistant(self) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
         async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_CONNECTION_LIMIT_ID):
@@ -212,7 +205,12 @@ class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSour
         return [{"channel": channel, "instId": symbol} for channel in ("trades", "books")]
 
     async def _send_public_subscription_request(self, ws, payload, mark_attempted):
-        async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
+        if ws is not self._ws_assistant:
+            raise ConnectionError("OKX public WebSocket changed before checking the subscription limit")
+        quota = self._subscription_quota
+        if quota is None or quota[0] is not ws:
+            quota = self._subscription_quota = (ws, web_utils.create_websocket_subscription_throttler())
+        async with quota[1].execute_task(limit_id=CONSTANTS.WS_SUBSCRIPTION_LIMIT_ID):
             if ws is not self._ws_assistant:
                 raise ConnectionError("OKX public WebSocket changed while waiting for the subscription limit")
             await super()._send_public_subscription_request(ws, payload, mark_attempted)

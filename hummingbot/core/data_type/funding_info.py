@@ -1,6 +1,6 @@
 from dataclasses import asdict, dataclass
 from decimal import Decimal
-from typing import Optional
+from typing import Dict, Optional
 
 
 class FundingInfo:
@@ -14,12 +14,15 @@ class FundingInfo:
                  mark_price: Decimal,
                  next_funding_utc_timestamp: int,
                  rate: Decimal,
+                 *,
+                 field_timestamps: Optional[Dict[str, int]] = None,
                  ):
         self._trading_pair = trading_pair
         self._index_price = index_price
         self._mark_price = mark_price
         self._next_funding_utc_timestamp = next_funding_utc_timestamp
         self._rate = rate
+        self._field_timestamps = dict(field_timestamps or {})
 
     @property
     def trading_pair(self) -> str:
@@ -60,8 +63,14 @@ class FundingInfo:
     def update(self, info_update: "FundingInfoUpdate"):
         update_dict = asdict(info_update)
         update_dict.pop("trading_pair")
+        timestamps = update_dict.pop("field_timestamps") or {}
         for key, value in update_dict.items():
             if value is not None:
+                timestamp = timestamps.get(key)
+                if timestamp is not None:
+                    if timestamp < self._field_timestamps.get(key, 0):
+                        continue
+                    self._field_timestamps[key] = timestamp
                 setattr(self, key, value)
 
 
@@ -72,3 +81,4 @@ class FundingInfoUpdate:
     mark_price: Optional[Decimal] = None
     next_funding_utc_timestamp: Optional[int] = None
     rate: Optional[Decimal] = None
+    field_timestamps: Optional[Dict[str, int]] = None

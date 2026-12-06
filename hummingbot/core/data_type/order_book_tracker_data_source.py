@@ -285,16 +285,15 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
         async for ws_response in websocket_assistant.iter_messages():
-            data: Dict[str, Any] = ws_response.data
-            if data is not None:  # data will be None when the websocket is disconnected
-                channel: str = self._channel_originating_message(event_message=data)
-                valid_channels = self._get_messages_queue_keys()
-                if channel in valid_channels:
-                    self._message_queue[channel].put_nowait(data)
-                else:
-                    await self._process_message_for_unknown_channel(
-                        event_message=data, websocket_assistant=websocket_assistant
-                    )
+            if ws_response.data is not None:
+                await self._process_websocket_event(ws_response.data, websocket_assistant)
+
+    async def _process_websocket_event(self, data: Dict[str, Any], websocket_assistant: WSAssistant):
+        channel = self._channel_originating_message(event_message=data)
+        if channel in self._get_messages_queue_keys():
+            self._message_queue[channel].put_nowait(data)
+        else:
+            await self._process_message_for_unknown_channel(event_message=data, websocket_assistant=websocket_assistant)
 
     async def _listen_on_connected_websocket(self, ws: WSAssistant):
         await self._subscribe_channels(ws)

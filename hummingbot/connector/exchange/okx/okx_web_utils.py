@@ -1,3 +1,4 @@
+import asyncio
 from typing import Callable, Optional
 from urllib.parse import urljoin
 
@@ -6,7 +7,7 @@ from hummingbot.connector.time_synchronizer import TimeSynchronizer
 from hummingbot.connector.utils import TimeSynchronizerRESTPreProcessor
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.web_assistant.auth import AuthBase
-from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSPlainTextRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 
@@ -67,6 +68,30 @@ def build_api_factory_without_time_synchronizer_pre_processor(throttler: AsyncTh
 
 def create_throttler() -> AsyncThrottler:
     return AsyncThrottler(CONSTANTS.RATE_LIMITS)
+
+
+def create_websocket_subscription_throttler() -> AsyncThrottler:
+    # OKX budgets subscriptions and login against the physical connection.
+    return AsyncThrottler([CONSTANTS.WS_SUBSCRIPTION_RATE_LIMIT])
+
+
+async def iter_websocket_events(websocket_assistant):
+    ping_pending = False
+    while True:
+        try:
+            async for response in websocket_assistant.iter_messages():
+                data = response.data
+                if data == "pong":
+                    ping_pending = False
+                elif isinstance(data, dict):
+                    ping_pending = False
+                    yield data
+            return
+        except asyncio.TimeoutError as error:
+            if ping_pending:
+                raise ConnectionError("OKX WebSocket heartbeat timed out") from error
+            await websocket_assistant.send(request=WSPlainTextRequest(payload="ping"))
+            ping_pending = True
 
 
 async def get_current_server_time(

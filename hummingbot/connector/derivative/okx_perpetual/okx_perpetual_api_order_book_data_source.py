@@ -16,7 +16,7 @@ from hummingbot.core.data_type.order_book import OrderBookMessage
 from hummingbot.core.data_type.order_book_message import OrderBookMessageType
 from hummingbot.core.data_type.perpetual_api_order_book_data_source import PerpetualAPIOrderBookDataSource
 from hummingbot.core.utils.tracking_nonce import NonceCreator
-from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSJSONRequest
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 
@@ -46,8 +46,7 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
         self._domain = domain
         self._nonce_provider = NonceCreator.for_microseconds()
         self._mark_price_observations = {}
-        self._funding_rates = {}
-        self._funding_message_timestamps = {}
+        self._funding_observations = {}
         self._pending_funding_updates = {}
         self._funding_messages_ready = asyncio.Event()
         self._trading_rules = {}
@@ -135,17 +134,52 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
     # 3 - Get Funding Info REST
     async def get_funding_info(self, trading_pair: str) -> FundingInfo:
         funding_info_response = await self._request_complete_funding_info(trading_pair)
-        index_price = funding_info_response[0]["data"][0]
-        mark_price = funding_info_response[1]["data"][0]
-        funding_data = funding_info_response[2]["data"][0]
-        funding_info = FundingInfo(
+        index_data, mark_data, funding_data = (response["data"][0] for response in funding_info_response)
+        index = FundingInfoUpdate(trading_pair, index_price=Decimal(str(index_data["idxPx"])))
+        funding = FundingInfoUpdate(trading_pair, next_funding_utc_timestamp=int(funding_data["nextFundingTime"]) // 1_000,
+                                    rate=Decimal(str(funding_data["fundingRate"])))
+        mark_price = Decimal(str(mark_data["markPx"]))
+        index_at = self._venue_timestamp(index_data.get("ts"))
+        funding_at = self._venue_timestamp(funding_data.get("ts"))
+        mark_at = self._venue_timestamp(mark_data.get("ts"))
+        if trading_pair in self._trading_pairs:
+            index_at, index = self._merge_funding_seed(index, CONSTANTS.WS_INDEX_TICKERS_CHANNEL, index_at)
+            funding_at, funding = self._merge_funding_seed(funding, CONSTANTS.WS_FUNDING_INFO_CHANNEL, funding_at)
+            observation = self.mark_price_observation(trading_pair)
+            if observation is not None and (mark_at is None or observation[1] > mark_at):
+                mark_price, mark_at = observation
+        return FundingInfo(
             trading_pair=trading_pair,
-            index_price=Decimal(str(index_price["idxPx"])),
-            mark_price=Decimal(str(mark_price["markPx"])),
-            next_funding_utc_timestamp=int(float(funding_data["nextFundingTime"]) * 1e-3),
-            rate=Decimal(str(funding_data["fundingRate"])),
+            index_price=index.index_price,
+            mark_price=mark_price,
+            next_funding_utc_timestamp=funding.next_funding_utc_timestamp,
+            rate=funding.rate,
+            field_timestamps={
+                field: stamp for field, stamp in (
+                    ("index_price", index_at), ("mark_price", mark_at), ("rate", funding_at),
+                    ("next_funding_utc_timestamp", funding_at),
+                ) if stamp is not None
+            },
         )
-        return funding_info
+
+    def _merge_funding_seed(self, seed, channel, timestamp_ms):
+        trading_pair = seed.trading_pair
+        observations = self._funding_observations.setdefault(trading_pair, {})
+        previous = observations.get(channel)
+        valid = ((seed.index_price.is_finite() and seed.index_price > 0)
+                 if seed.index_price is not None else seed.rate.is_finite() and seed.next_funding_utc_timestamp > 0)
+        if previous is not None and (not valid or timestamp_ms is None or previous[0] > timestamp_ms):
+            return previous
+        if not valid:
+            raise ValueError("Invalid OKX REST funding snapshot")
+        if timestamp_ms is not None:
+            observations[channel] = (timestamp_ms, seed)
+            pending = self._pending_funding_updates.get(trading_pair)
+            if pending is not None:
+                pending.pop(channel, None)
+                if not pending:
+                    self._pending_funding_updates.pop(trading_pair)
+        return timestamp_ms, seed
 
     async def _request_complete_funding_info(self, trading_pair: str):
         tasks = []
@@ -233,14 +267,6 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             self.logger().exception("Unexpected error occurred subscribing to order book trading and delta streams...")
             raise
 
-    async def _process_websocket_messages(self, websocket_assistant: WSAssistant):
-        while True:
-            try:
-                return await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
-            except asyncio.TimeoutError:
-                ping_request = WSJSONRequest(payload="ping")
-                await websocket_assistant.send(ping_request)
-
     async def _process_message_for_unknown_channel(self, event_message: Dict[str, Any], websocket_assistant: WSAssistant):
         arg = event_message.get("arg")
         if not event_message.get("data") or not isinstance(arg, dict):
@@ -278,7 +304,7 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
                 mark = self.mark_price_observation(trading_pair)
                 for update in updates.values():
                     if mark is not None:
-                        update.mark_price = mark[0]
+                        update.mark_price, update.field_timestamps["mark_price"] = mark
                     output.put_nowait(update)
 
     # 6 - Parsers
@@ -353,13 +379,12 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
         trading_pair = arg["instId"].removesuffix("-SWAP")
         channel = arg["channel"]
         data = raw_message["data"][0]
-        stamp = data["ts"]
-        if not isinstance(stamp, str) or not stamp.isascii() or not stamp.isdecimal() or len(stamp) > 16:
-            raise ValueError("Invalid funding update timestamp")
-        timestamp_ms = int(stamp)
-        if not 0 < timestamp_ms <= time.time_ns() // 1_000_000 + 1_000 or data.get("instId", arg["instId"]) != arg["instId"]:
+        timestamp_ms = self._venue_timestamp(data.get("ts"))
+        if timestamp_ms is None or data.get("instId", arg["instId"]) != arg["instId"]:
             raise ValueError("Invalid funding update timestamp or instrument")
-        if timestamp_ms < self._funding_message_timestamps.get(trading_pair, {}).get(channel, 0):
+        observations = self._funding_observations.setdefault(trading_pair, {})
+        previous = observations.get(channel)
+        if previous is not None and timestamp_ms < previous[0]:
             return
 
         update = FundingInfoUpdate(trading_pair=trading_pair)
@@ -368,18 +393,19 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             if not price.is_finite() or price <= 0:
                 raise ValueError("Invalid index price")
             update.index_price = price
+            update.field_timestamps = {"index_price": timestamp_ms}
         else:
             rate = Decimal(str(data["fundingRate"]))
             next_funding_ms = int(data["nextFundingTime"])
             if not rate.is_finite() or not 0 < next_funding_ms < 10 ** 16:
                 raise ValueError("Invalid funding rate or timestamp")
-            self._funding_rates[trading_pair] = rate
             update.next_funding_utc_timestamp, update.rate = next_funding_ms // 1_000, rate
-        self._funding_message_timestamps.setdefault(trading_pair, {})[channel] = timestamp_ms
+            update.field_timestamps = {"rate": timestamp_ms, "next_funding_utc_timestamp": timestamp_ms}
+        observations[channel] = (timestamp_ms, update)
         if message_queue is not None:
             mark = self.mark_price_observation(trading_pair)
             if mark is not None:
-                update.mark_price = mark[0]
+                update.mark_price, update.field_timestamps["mark_price"] = mark
             message_queue.put_nowait(update)
         else:
             # Keep one validated update per channel and pair until the consumer is ready.
@@ -388,26 +414,31 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
 
     def _record_mark_price(self, trading_pair, symbol, mark_price_data):
         price = Decimal(str(mark_price_data["markPx"]))
-        stamp = mark_price_data.get("ts")
-        if (mark_price_data.get("instId") == symbol and isinstance(stamp, str) and stamp.isascii() and stamp.isdecimal()
-                and len(stamp) <= 16 and price.is_finite() and price > 0):
-            timestamp_ms = int(stamp)
+        timestamp_ms = self._venue_timestamp(mark_price_data.get("ts"))
+        if mark_price_data.get("instId") == symbol and timestamp_ms is not None and price.is_finite() and price > 0:
             previous = self._mark_price_observations.get(trading_pair)
-            if (0 < timestamp_ms <= time.time_ns() // 1_000_000 + 1_000
-                    and (previous is None or timestamp_ms >= previous[1])):
+            if previous is None or timestamp_ms >= previous[1]:
                 self._mark_price_observations[trading_pair] = (price, timestamp_ms)
+
+    @staticmethod
+    def _venue_timestamp(stamp):
+        if isinstance(stamp, str) and stamp.isascii() and stamp.isdecimal() and len(stamp) <= 16:
+            timestamp_ms = int(stamp)
+            if 0 < timestamp_ms <= time.time_ns() // 1_000_000 + 1_000:
+                return timestamp_ms
+        return None
 
     def mark_price_observation(self, trading_pair):
         return self._mark_price_observations.get(trading_pair)
 
     def last_funding_rate(self, trading_pair):
-        return self._funding_rates.get(trading_pair, Decimal("-1"))
+        observation = self._funding_observations.get(trading_pair, {}).get(CONSTANTS.WS_FUNDING_INFO_CHANNEL)
+        return Decimal("-1") if observation is None else observation[1].rate
 
     def remove_trading_pair(self, trading_pair):
         super().remove_trading_pair(trading_pair)
         self._pending_funding_updates.pop(trading_pair, None)
-        self._funding_message_timestamps.pop(trading_pair, None)
-        self._funding_rates.pop(trading_pair, None)
+        self._funding_observations.pop(trading_pair, None)
         self._mark_price_observations.pop(trading_pair, None)
 
     def _channel_originating_message(self, event_message: Dict[str, Any]) -> str:
