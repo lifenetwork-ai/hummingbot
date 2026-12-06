@@ -1,7 +1,8 @@
 import asyncio
 import random
 import threading
-from contextlib import nullcontext
+import time
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from decimal import Decimal
 from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
@@ -10,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
-from controllers.market_making.life_mm import LifeMMConfig, LifeMMController
+from controllers.market_making.life_mm import LifeMMConfig, LifeMMController, ProfileGuardSample
 from hummingbot.cli import profile_switch
 from hummingbot.cli.service import ServiceHost
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
@@ -165,6 +166,32 @@ async def test_observer_rechecks_admission_when_the_controller_guard_recovers(mo
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
     assert host.observe_once.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_manual_switch_keeps_current_orders_if_guard_expires_waiting_for_write_scope():
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    host.running = host.owner.allow_new_orders = True
+    previous = host.mm_session
+    row['recovery_state']['mm_profile_switch'] = dict(version=1, session_id=previous.id, generation=previous.generation,
+                                                      queued_at=1001, target={'id': 'replacement', 'generation': 0})
+    task = asyncio.get_running_loop().create_future()
+    task.set_result(None)
+    preparation = SimpleNamespace(identity=('replacement', 0), task=task, ready=True, guards_ready=True)
+    host.profile_switch = preparation
+
+    @asynccontextmanager
+    async def order_write_scope():
+        preparation.guards_ready = False
+        yield
+
+    host.owner.order_write_scope.side_effect = order_write_scope
+    host.owner.has_pending_risk = False
+    host.store.finish_profile_switch.return_value = None
+    assert await host.observe_profile_switch(row) is row
+    host.store.finish_profile_switch.assert_not_called()
+    assert host.running and host.owner.allow_new_orders
 
 
 @pytest.mark.asyncio
@@ -399,7 +426,7 @@ async def test_profile_preparation_overlaps_reference_books_volatility_and_guard
 
     def sample_guard(controller):
         guard_sampled.set()
-        return SimpleNamespace(ready=True) if guard_ready else None
+        return ProfileGuardSample(time.monotonic(), object(), object(), True) if guard_ready else None
 
     monkeypatch.setattr(LifeMMController, 'sample_profile_guard', sample_guard)
     preparation = profile_switch.ProfileSwitchPreparation(host.mm_session, provider, configs, wake_observer=wakeup.set)
@@ -623,6 +650,7 @@ async def test_hot_switch_can_reuse_strict_guard_samples_from_the_target_profile
         reference_available[0] = False
     elif case == 'stale-sample':
         now[1] += 2
+        assert not preparation.guards_ready
     elif case == 'replaced-book':
         book = OrderBook()
         publish(book)

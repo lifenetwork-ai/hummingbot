@@ -131,9 +131,15 @@ class CleanupExchangeRuntime:
         return orders
 
     async def cancel_orders(self):
-        unknown = False
-        for connector in self.core.connector_manager.connectors.values():
-            remote = await self.owner._open_orders(connector)
+        async def inspect_and_cancel(connector):
+            try:
+                remote = await self.owner._open_orders(connector)
+            except TimeoutError:
+                # The timeout leaves a proof gap, but locally tracked orders
+                # can still be cancelled through the normal owner gate.
+                await connector.cancel_all(5, ignore_fill_total=True)
+                raise
+            unknown = False
             for item in remote:
                 instrument = item.get("instId", "")
                 market = "okx_perpetual" if instrument.endswith("-SWAP") else "okx"
@@ -141,6 +147,14 @@ class CleanupExchangeRuntime:
                 if market == connector.name and identity not in self.orders and identity.startswith(connector.client_order_id_prefix):
                     unknown = True
             await connector.cancel_all(5, ignore_fill_total=True)
+            return unknown
+
+        connectors = self.core.connector_manager.connectors.values()
+        inspections = await asyncio.gather(*(inspect_and_cancel(connector) for connector in connectors), return_exceptions=True)
+        for result in inspections:
+            if isinstance(result, BaseException):
+                raise result
+        unknown = any(inspections)
         deadline = time.monotonic() + 15
         pending = list(self.orders.values())
         settled_early = []

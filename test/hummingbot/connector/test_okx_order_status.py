@@ -3,7 +3,7 @@ import asyncio
 import time
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from bidict import bidict
@@ -40,6 +40,39 @@ async def test_private_event_before_ack_only_wakes_an_immediate_poll_for_termina
     assert exchange._poll_notifier.is_set() is immediate
     assert order.exchange_order_id is None and not order.order_fills
     parser.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_private_fill_write_timeout_keeps_processing_other_order_updates(connector):
+    spot = connector is OkxExchange
+    exchange = connector('', '', '', trading_pairs=[]) if spot else connector(trading_pairs=[])
+    if not spot:
+        exchange._contract_sizes['BTC-USDT'] = Decimal('1')
+    tracker = exchange._order_tracker
+    for identity, native in [('fill', '101'), ('cancel', '102'), ('next', '103')]:
+        tracker.start_tracking_order(InFlightOrder(identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
+                                                   Decimal('1'), 100, Decimal('100'), exchange_order_id=native))
+    tracker.apply_trade_update = AsyncMock(side_effect=TimeoutError('timed out writing fill'))
+    tracker.process_order_update = Mock()
+    exchange._sleep = AsyncMock()
+
+    async def events():
+        inst = 'BTC-USDT' if spot else 'BTC-USDT-SWAP'
+        fill = dict(clOrdId='fill', ordId='101', state='filled', uTime='101000', instId=inst, side='buy',
+                    posSide='long', tradeId='1', fillSz='1', fillPx='100', fillFee='-.01', fillFeeCcy='USDT')
+        cancel = dict(clOrdId='cancel', ordId='102', state='canceled', uTime='101001')
+        following = dict(clOrdId='next', ordId='103', state='canceled', uTime='101002')
+        yield dict(arg={'channel': 'orders'}, data=[fill, cancel])
+        yield dict(arg={'channel': 'orders'}, data=[following])
+
+    exchange._iter_user_event_queue = events
+    await exchange._user_stream_event_listener()
+
+    tracker.apply_trade_update.assert_awaited_once()
+    assert [call.args[0].client_order_id for call in tracker.process_order_update.call_args_list] == ['cancel', 'next']
+    assert exchange._poll_notifier.is_set()
+    exchange._sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -62,6 +62,9 @@ class ProfileGuardSample:
     book: object
     ready: bool
 
+    def is_fresh(self, max_data_age_seconds: float) -> bool:
+        return 0 <= time.monotonic() - self.sampled_at <= min(1, max_data_age_seconds)
+
 
 class ReferencePair(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -498,8 +501,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return "guard_sample_unavailable"
         if self.config != preview.config or self._life_anchor is not None or self._bootstrap is not None:
             return "guard_profile_changed"
-        age = time.monotonic() - witness.sampled_at
-        if not 0 <= age <= min(1, self.config.max_data_age_seconds):
+        if not witness.is_fresh(self.config.max_data_age_seconds):
             return "guard_sample_stale"
         cold_guard, cold_sample = self._quote_guard, self._profile_guard_sample
         # The live guard still checks the remaining recovery delay and fresh samples.

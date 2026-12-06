@@ -974,17 +974,19 @@ class ServiceHost:
             return row
         target_id = pending['target']['id']
         error = None
+        wait_for_guards = False
         if self.stop.is_set():
             return row
         expiry = current.get('step_expires_at')
+        now = float(row['database_now'])
         if (row['control_version'], current.get('id'), current.get('generation')) != (
                 pending['version'], pending['session_id'], pending['generation']) or row['desired_state'] != 'running':
             error = 'session_changed'
-        elif expiry is not None and float(row['database_now']) >= expiry:
+        elif expiry is not None and now >= expiry:
             error = 'session_changed'
         elif recovery.get('halt') or recovery.get('pending_mutations'):
             error = 'recovery_required'
-        elif float(row['database_now']) >= pending['queued_at'] + PROFILE_SWITCH_PREPARE_SECONDS:
+        elif now >= pending['queued_at'] + PROFILE_SWITCH_PREPARE_SECONDS:
             error = 'profile_preparation_unavailable'
         elif preparation is None:
             if (not self.running or self.applied_version != row['control_version']
@@ -997,17 +999,19 @@ class ServiceHost:
             return row
         elif not preparation.ready:
             error = 'profile_preparation_unavailable'
-        elif not preparation.guards_ready:
-            # Spend the remaining warmup budget with the working orders live.
-            # Leave a turn to finish before the request or old step expires.
+        else:
             deadline = pending['queued_at'] + PROFILE_SWITCH_PREPARE_SECONDS
             if expiry is not None:
                 deadline = min(deadline, expiry)
-            if float(row['database_now']) < deadline - 1:
+            # Leave one observer turn before the request or current step expires.
+            wait_for_guards = now < deadline - 1
+            if wait_for_guards and not preparation.guards_ready:
                 return row
         async with AsyncExitStack() as writes:
             if not error and not await _acquire_observer_write(writes, self.owner.order_write_scope()):
                 return row
+            if not error and wait_for_guards and not preparation.guards_ready:
+                return row  # The sample may have expired while waiting for the writer.
             # Rejecting a receipt leaves the old session's send authority intact.
             if self.stop.is_set():
                 return row

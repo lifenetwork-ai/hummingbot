@@ -396,6 +396,36 @@ async def test_cleanup_poll_defers_terminal_rereads_until_pending_orders_finish(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('slow_market', ['okx', 'okx_perpetual'])
+async def test_cleanup_open_orders_timeout_does_not_delay_peer_cancellation(slow_market):
+    instance, perpetual = runtime()
+    spot = SimpleNamespace(name='okx', client_order_id_prefix='HB', cancel_all=AsyncMock())
+    instance.core.connector_manager.connectors = markets = {'okx': spot, 'okx_perpetual': perpetual}
+    peer_cancelled = asyncio.Event()
+
+    async def peer_cancel(*args, **kwargs):
+        peer_cancelled.set()
+
+    async def open_orders(connector):
+        if connector.name == slow_market:
+            await asyncio.wait_for(peer_cancelled.wait(), 2)
+            raise TimeoutError('open-order read timed out')
+        return []
+
+    for name, connector in markets.items():
+        if name != slow_market:
+            connector.cancel_all.side_effect = peer_cancel
+    instance.owner._open_orders.side_effect = open_orders
+
+    with pytest.raises(TimeoutError, match='open-order read timed out'):
+        await instance.cancel_orders()
+
+    for connector in markets.values():
+        connector.cancel_all.assert_awaited_once_with(5, ignore_fill_total=True)
+    instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('missing', [False, True], ids=['timeout', 'not-found'])
 async def test_cleanup_order_reads_are_bounded_and_keep_progress_after_a_peer_failure(missing):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError

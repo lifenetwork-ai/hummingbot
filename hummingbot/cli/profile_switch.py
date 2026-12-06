@@ -56,8 +56,12 @@ class ProfileSwitchPreparation:
 
     @property
     def guards_ready(self):
-        samples = (self.guard_samples.get(controller.config.id) for controller in self.strict_guards)
-        return all(sample is not None and sample.ready for sample in samples)
+        for controller in self.strict_guards:
+            config = controller.config
+            sample = self.guard_samples.get(config.id)
+            if sample is None or not sample.ready or not sample.is_fresh(config.max_data_age_seconds):
+                return False
+        return True
 
     async def prepare(self):
         async with asyncio.timeout(PREPARE_SECONDS):

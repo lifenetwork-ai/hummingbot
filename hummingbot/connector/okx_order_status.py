@@ -153,7 +153,15 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
         connector._poll_notifier.set()
         return
     if trade is not None:
-        await tracker.apply_trade_update(trade)
+        try:
+            await tracker.apply_trade_update(trade)
+        except Exception as error:
+            # Keep this order's terminal update behind its fill. The signed
+            # poll can retry it while the stream processes other orders.
+            connector._poll_notifier.set()
+            connector.logger().warning("Could not apply OKX fill for %s (%s). Requesting signed reconciliation.",
+                                       identity, type(error).__name__)
+            return
     if update is not None:
         if observe_cancel is not None:
             observe_cancel(updatable, row)
