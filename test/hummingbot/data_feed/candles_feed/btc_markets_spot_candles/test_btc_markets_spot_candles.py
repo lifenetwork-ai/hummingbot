@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from test.hummingbot.data_feed.candles_feed.test_candles_base import TestCandlesBase
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
+
 from hummingbot.connector.test_support.network_mocking_assistant import NetworkMockingAssistant
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.data_feed.candles_feed.btc_markets_spot_candles.btc_markets_spot_candles import BtcMarketsSpotCandles
@@ -470,30 +472,45 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
             mock_fetch.assert_not_called()
 
     async def test_fill_historical_candles_success(self):
-        """Test successful historical candle filling"""
-        # Add some initial candles
-        self.data_feed._candles.append([1672988400.0, 100, 105, 95, 102, 10, 0, 0, 0, 0])
+        first, second, third, _ = self.get_fetch_candles_data_mock()
+        feed = BtcMarketsSpotCandles(self.trading_pair, self.interval, max_records=3)
+        feed._candles.append(third)
+        with patch.object(feed, 'fetch_candles', return_value=np.array([first, second])) as fetch, \
+                patch.object(feed, '_sleep'):
+            await feed.fill_historical_candles()
 
-        with patch.object(self.data_feed, "fetch_candles", new_callable=AsyncMock) as mock_fetch:
-            # Return some historical candles
-            mock_fetch.return_value = [
-                [1672981200.0, 90, 95, 88, 92, 8, 0, 0, 0, 0],
-                [1672984800.0, 92, 98, 91, 96, 9, 0, 0, 0, 0],
-            ]
+        fetch.assert_awaited_once()
+        np.testing.assert_array_equal(list(feed._candles), [first, second, third])
+        self.assertTrue(feed.ready)
 
-            # Also patch _fill_historical_gaps_with_heartbeats to avoid the bug
-            with patch.object(self.data_feed, "_fill_historical_gaps_with_heartbeats") as mock_fill_gaps:
-                mock_fill_gaps.return_value = [
-                    [1672981200.0, 90, 95, 88, 92, 8, 0, 0, 0, 0],
-                    [1672984800.0, 92, 98, 91, 96, 9, 0, 0, 0, 0],
-                ]
+    async def test_backfill_rechecks_retained_window_after_poll_adds_candles(self):
+        first, second, third, fourth = self.get_fetch_candles_data_mock()
+        for live_candle in (fourth, [fourth[0] + 3 * self.data_feed.interval_in_seconds, *fourth[1:]]):
+            with self.subTest(timestamp=live_candle[0]):
+                feed = BtcMarketsSpotCandles(self.trading_pair, self.interval, max_records=3)
+                feed._candles.append(third)
+                requested, release = asyncio.Event(), asyncio.Event()
 
-                await self.data_feed.fill_historical_candles()
+                async def read_history(**_):
+                    requested.set()
+                    await release.wait()
+                    return np.array([first, second])
 
-                # Should have called fetch_candles
-                mock_fetch.assert_called()
-                # Should have attempted to fill gaps
-                mock_fill_gaps.assert_called()
+                with patch.object(feed, 'fetch_candles', side_effect=read_history), patch.object(feed, '_sleep'):
+                    backfill = asyncio.create_task(feed.fill_historical_candles())
+                    try:
+                        await asyncio.wait_for(requested.wait(), timeout=2)
+                        with patch.object(feed, 'fetch_recent_candles', return_value=[live_candle]):
+                            await feed._poll_and_update_candles()
+                        expected = list(feed._candles)
+                        if len(expected) < 3:
+                            expected.insert(0, second)
+                    finally:
+                        release.set()
+                        await asyncio.wait_for(backfill, timeout=2)
+
+                np.testing.assert_array_equal(list(feed._candles), expected)
+                self.assertEqual(feed._candles[-1], live_candle)
 
     @patch.object(BtcMarketsSpotCandles, "_sleep", new_callable=AsyncMock)
     async def test_fill_historical_candles_exception_handling(self, _):
@@ -519,117 +536,39 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
         """Test that historical fill stops after max iterations"""
         self.data_feed._candles.append([1672988400.0, 100, 105, 95, 102, 10, 0, 0, 0, 0])
 
-        with patch.object(self.data_feed, "fetch_candles", new_callable=AsyncMock) as mock_fetch:
-            # Always return data to simulate continuous filling
-            mock_fetch.return_value = [[1672981200.0, 90, 95, 88, 92, 8, 0, 0, 0, 0]]
-
+        with patch.object(self.data_feed, "fetch_candles", side_effect=RuntimeError("Network error")) as mock_fetch:
             await self.data_feed.fill_historical_candles()
 
-            # Should not exceed max iterations (20)
-            self.assertLessEqual(mock_fetch.call_count, 20)
+        self.assertEqual(mock_fetch.await_count, 20)
 
     def test_fill_historical_gaps_with_heartbeats_empty_candles(self):
-        """Test filling historical gaps when no real candles exist"""
-        # Patch the method to fix the bug in source code
-        with patch.object(self.data_feed, "_fill_historical_gaps_with_heartbeats") as mock_fill:
-            # Mock the corrected behavior
-            def fill_gaps_fixed(candles, start, end):
-                if not candles:  # Fixed version of the check
-                    result = []
-                    current_timestamp = self.data_feed._round_timestamp_to_interval_multiple(start)
-                    interval_count = 0
-                    while current_timestamp <= end and interval_count < 1000:
-                        heartbeat = self.data_feed._create_heartbeat_candle(current_timestamp)
-                        result.append(heartbeat)
-                        current_timestamp += self.data_feed.interval_in_seconds
-                        interval_count += 1
-                    return result
-                return candles
-
-            mock_fill.side_effect = fill_gaps_fixed
-            result = mock_fill([], 1672981200.0, 1672988400.0)
-
-            # Should create heartbeats for the entire range
-            self.assertGreater(len(result), 0)
-            # All should be heartbeats (volume = 0)
-            for candle in result:
-                self.assertEqual(candle[5], 0.0)
+        first, _, third, fourth = self.get_fetch_candles_data_mock()
+        self.data_feed._candles.append(fourth)
+        result = self.data_feed._fill_historical_gaps_with_heartbeats(np.empty((0, 10)), first[0], third[0])
+        self.assertEqual(result, [])
 
     def test_fill_historical_gaps_with_heartbeats_partial_candles(self):
-        """Test filling historical gaps with some real candles"""
-        candles = [
-            [1672981200.0, 100, 105, 95, 102, 10, 0, 0, 0, 0],
-            [1672988400.0, 110, 115, 108, 112, 15, 0, 0, 0, 0],
-        ]
+        first, second, third, fourth = self.get_fetch_candles_data_mock()
+        self.data_feed._candles.append(fourth)
+        candles = np.array([first, third])
+        result = self.data_feed._fill_historical_gaps_with_heartbeats(candles, first[0], third[0])
+        self.assertEqual([row[0] for row in result], [first[0], second[0], third[0]])
+        np.testing.assert_array_equal(result[0], first)
+        np.testing.assert_array_equal(result[-1], third)
+        self.assertEqual(result[1][1:5], [first[4]] * 4)
+        self.assertEqual(result[1][5], 0)
 
-        # Patch the method to fix the bug in source code
-        with patch.object(self.data_feed, "_fill_historical_gaps_with_heartbeats") as mock_fill:
-            # Mock the corrected behavior
-            def fill_gaps_fixed(candles_list, start, end):
-                if not candles_list:  # Fixed version
-                    result = []
-                    current_timestamp = self.data_feed._round_timestamp_to_interval_multiple(start)
-                    interval_count = 0
-                    while current_timestamp <= end and interval_count < 1000:
-                        heartbeat = self.data_feed._create_heartbeat_candle(current_timestamp)
-                        result.append(heartbeat)
-                        current_timestamp += self.data_feed.interval_in_seconds
-                        interval_count += 1
-                    return result
-
-                # Create map of real candles by timestamp
-                candle_map = {self.data_feed._round_timestamp_to_interval_multiple(c[0]): c for c in candles_list}
-
-                # Fill complete time range
-                result = []
-                current_timestamp = self.data_feed._round_timestamp_to_interval_multiple(start)
-                interval_count = 0
-
-                while current_timestamp <= end and interval_count < 1000:
-                    if current_timestamp in candle_map:
-                        result.append(candle_map[current_timestamp])
-                    else:
-                        heartbeat = self.data_feed._create_heartbeat_candle(current_timestamp)
-                        result.append(heartbeat)
-
-                    current_timestamp += self.data_feed.interval_in_seconds
-                    interval_count += 1
-
-                return result
-
-            mock_fill.side_effect = fill_gaps_fixed
-            result = mock_fill(candles, 1672981200.0, 1672988400.0)
-
-            # Should have real candles and heartbeats
-            self.assertGreater(len(result), 2)
-            # Check that real candles are preserved
-            self.assertEqual(result[0][5], 10)  # First real candle
-            self.assertEqual(result[-1][5], 15)  # Last real candle
+        # A real predecessor outside the output range may still seed its first gap.
+        result = self.data_feed._fill_historical_gaps_with_heartbeats(candles, second[0], third[0])
+        self.assertEqual(result[0][1:5], [first[4]] * 4)
 
     def test_fill_historical_gaps_with_heartbeats_max_intervals(self):
-        """Test that filling historical gaps respects max interval limit"""
-        # Patch the method to fix the bug in source code
-        with patch.object(self.data_feed, "_fill_historical_gaps_with_heartbeats") as mock_fill:
-            # Mock the corrected behavior
-            def fill_gaps_fixed(candles, start, end):
-                if not candles:  # Fixed version
-                    result = []
-                    current_timestamp = self.data_feed._round_timestamp_to_interval_multiple(start)
-                    interval_count = 0
-                    while current_timestamp <= end and interval_count < 1000:
-                        heartbeat = self.data_feed._create_heartbeat_candle(current_timestamp)
-                        result.append(heartbeat)
-                        current_timestamp += self.data_feed.interval_in_seconds
-                        interval_count += 1
-                    return result
-                return candles
-
-            mock_fill.side_effect = fill_gaps_fixed
-            # Use a very large time range
-            result = mock_fill([], 1672981200.0, 1672981200.0 + (3700 * 3600))  # More than 1000 hours
-
-            # Should not exceed 1000 intervals
-            self.assertLessEqual(len(result), 1000)
+        first = self.get_fetch_candles_data_mock()[0]
+        start, interval = first[0], self.data_feed.interval_in_seconds
+        result = self.data_feed._fill_historical_gaps_with_heartbeats(np.array([first]), start, start + 3700 * interval)
+        self.assertEqual(len(result), 1_000)
+        self.assertEqual(result[-1][0], start + 999 * interval)
+        self.assertEqual(result[-1][4], first[4])
 
     async def test_fetch_recent_candles_success(self):
         """Test successful fetching of recent candles"""
@@ -758,6 +697,15 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
             self.assertEqual(self.data_feed._candles[0][4], 106)  # Updated close
             self.assertEqual(self.data_feed._candles[0][5], 15)  # Updated volume
 
+    async def test_poll_updates_each_returned_candle_including_late_real_candles(self):
+        first, second, third, fourth = self.get_fetch_candles_data_mock()
+        feed = BtcMarketsSpotCandles(self.trading_pair, self.interval, max_records=3)
+        feed._candles.extend([first, feed._create_heartbeat_candle(second[0]), feed._create_heartbeat_candle(third[0])])
+
+        with patch.object(feed, 'fetch_recent_candles', return_value=[second, third, fourth]):
+            await feed._poll_and_update_candles()
+        self.assertEqual(list(feed._candles), [second, third, fourth])
+
     async def test_poll_and_update_candles_exception(self):
         """Test exception handling during polling"""
         with patch.object(self.data_feed, "fetch_recent_candles", new_callable=AsyncMock) as mock_fetch:
@@ -776,7 +724,7 @@ class TestBtcMarketsSpotCandles(TestCandlesBase):
             with patch.object(self.data_feed, "fill_historical_candles", new_callable=AsyncMock) as mock_fill:
                 await self.data_feed._initialize_candles()
 
-                self.assertEqual(len(self.data_feed._candles), 1)
+                self.assertEqual(list(self.data_feed._candles), mock_fetch.return_value)
                 self.assertTrue(self.data_feed._ws_candle_available.is_set())
                 await asyncio.sleep(0.1)
                 mock_fill.assert_called_once()

@@ -224,18 +224,14 @@ class BtcMarketsSpotCandles(CandlesBase):
         new_hb_candles.sort(key=lambda x: x[0])
         return new_hb_candles
 
-    def _create_heartbeat_candle(self, timestamp: float) -> List[float]:
+    def _create_heartbeat_candle(self, timestamp: float, *, close_price: Optional[float] = None) -> List[float]:
         """
         Create a "heartbeat" candle for periods with no trading activity.
         Uses the close price from the last real candle.
         """
-        last_real = self._last_real_candle
-        if last_real is not None:
-            close_price = last_real[4]
-        elif self._candles:
-            close_price = self._candles[-1][4]
-        else:
-            close_price = 0.0
+        if close_price is None:
+            last_real = self._last_real_candle
+            close_price = last_real[4] if last_real is not None else 0.0
 
         return [timestamp, close_price, close_price, close_price, close_price, 0.0, 0.0, 0.0, 0.0, 0.0]
 
@@ -293,10 +289,8 @@ class BtcMarketsSpotCandles(CandlesBase):
 
                 try:
                     oldest_timestamp = self._candles[0][0]
-                    missing_records = self._candles.maxlen - len(self._candles)
-
-                    if missing_records <= 0:
-                        break
+                    missing_records = min(self._candles.maxlen - len(self._candles),
+                                          self.candles_max_result_per_rest_request - 1)
 
                     end_timestamp = oldest_timestamp - self.interval_in_seconds
                     start_timestamp = end_timestamp - (missing_records * self.interval_in_seconds)
@@ -305,25 +299,20 @@ class BtcMarketsSpotCandles(CandlesBase):
                     real_candles = await self.fetch_candles(
                         start_time=start_timestamp, end_time=end_timestamp + self.interval_in_seconds
                     )
+                    # The live poll can append candles while the request is in flight.
+                    if self.ready:
+                        break
+                    if not self._candles or self._candles[0][0] != oldest_timestamp:
+                        continue
+                    available = self._candles.maxlen - len(self._candles)
 
-                    # Fill gaps with heartbeats
                     complete_candles = self._fill_historical_gaps_with_heartbeats(
                         real_candles, start_timestamp, end_timestamp
                     )
-
-                    if complete_candles:
-                        candles_to_add = (
-                            complete_candles[-missing_records:]
-                            if len(complete_candles) > missing_records
-                            else complete_candles
-                        )
-
-                        # Add in reverse order to maintain chronological order
-                        for candle in reversed(candles_to_add):
-                            self._candles.appendleft(candle)
-                    else:
+                    if not complete_candles:
                         break
 
+                    self._candles.extendleft(reversed(complete_candles[-available:]))
                     await self._sleep(0.1)
 
                 except asyncio.CancelledError:
@@ -339,39 +328,25 @@ class BtcMarketsSpotCandles(CandlesBase):
         self, candles: List[List[float]], start_timestamp: float, end_timestamp: float
     ) -> List[List[float]]:
         """
-        Fill gaps in historical candle data with heartbeat candles.
+        Fill gaps after a historical close is available.
         """
-        if not candles.any():
-            # Generate all heartbeats
-            result = []
-            current_timestamp = self._round_timestamp_to_interval_multiple(start_timestamp)
-            interval_count = 0
-
-            while current_timestamp <= end_timestamp and interval_count < 1000:
-                heartbeat = self._create_heartbeat_candle(current_timestamp)
-                result.append(heartbeat)
-                current_timestamp += self.interval_in_seconds
-                interval_count += 1
-
-            return result
-
-        # Create map of real candles by timestamp
         candle_map = {self._round_timestamp_to_interval_multiple(c[0]): c for c in candles}
-
-        # Fill complete time range
-        result = []
         current_timestamp = self._round_timestamp_to_interval_multiple(start_timestamp)
-        interval_count = 0
+        predecessor = max((timestamp for timestamp in candle_map if timestamp < current_timestamp), default=None)
+        last_close = candle_map[predecessor][4] if predecessor is not None else None
+        result = []
 
-        while current_timestamp <= end_timestamp and interval_count < 1000:
-            if current_timestamp in candle_map:
-                result.append(candle_map[current_timestamp])
-            else:
-                heartbeat = self._create_heartbeat_candle(current_timestamp)
-                result.append(heartbeat)
+        for _ in range(self.candles_max_result_per_rest_request):
+            if current_timestamp > end_timestamp:
+                break
+            candle = candle_map.get(current_timestamp)
+            if candle is not None:
+                result.append(candle)
+                last_close = candle[4]
+            elif last_close is not None:
+                result.append(self._create_heartbeat_candle(current_timestamp, close_price=last_close))
 
             current_timestamp += self.interval_in_seconds
-            interval_count += 1
 
         return result
 
@@ -476,37 +451,37 @@ class BtcMarketsSpotCandles(CandlesBase):
 
             # Reset empty response counter
             self._consecutive_empty_responses = 0
-            latest_candle = recent_candles[-1]
-
-            if not self._candles:
-                # First initialization
-                self._candles.append(latest_candle)
+            starting = not self._candles
+            self._merge_recent_candles(recent_candles)
+            if starting:
                 self._ws_candle_available.set()
                 safe_ensure_future(self.fill_historical_candles())
-                return
-
-            # Simple logic: append if newer, update if same timestamp
-            last_timestamp = self._candles[-1][0]
-            latest_timestamp = latest_candle[0]
-
-            if latest_timestamp > last_timestamp:
-                # New candle - fill gaps and append
-                self._fill_gaps_and_append(latest_candle)
-            elif latest_timestamp == last_timestamp:
-                # Update current candle
-                old_candle = self._candles[-1]
-                self._candles[-1] = latest_candle
-
-                # Log significant changes
-                if abs(old_candle[4] - latest_candle[4]) > 0.0001 or abs(old_candle[5] - latest_candle[5]) > 0.0001:
-                    self.logger().debug(
-                        f"Updated current candle: close {old_candle[4]:.4f} -> {latest_candle[4]:.4f}, "
-                        f"volume {old_candle[5]:.4f} -> {latest_candle[5]:.4f}"
-                    )
 
         except Exception as e:
             self.logger().error(f"Error during polling: {e}")
             self._consecutive_empty_responses += 1
+
+    def _merge_recent_candles(self, recent_candles: List[List[float]]):
+        # The REST parser supplies candles in chronological order.
+        for candle in recent_candles:
+            timestamp = candle[0]
+            if not self._candles or timestamp > self._candles[-1][0]:
+                self._fill_gaps_and_append(candle)
+                continue
+            if timestamp < self._candles[0][0]:
+                continue
+
+            for offset, previous in enumerate(reversed(self._candles), start=1):
+                if previous[0] < timestamp:
+                    break
+                if previous[0] == timestamp:
+                    self._candles[-offset] = candle
+                    if abs(previous[4] - candle[4]) > 0.0001 or abs(previous[5] - candle[5]) > 0.0001:
+                        self.logger().debug(
+                            "Updated candle at %s: close %.4f -> %.4f, volume %.4f -> %.4f",
+                            timestamp, previous[4], candle[4], previous[5], candle[5],
+                        )
+                    break
 
     async def _initialize_candles(self):
         """Initialize with recent candle data and start constant polling."""
@@ -516,11 +491,10 @@ class BtcMarketsSpotCandles(CandlesBase):
             candles = await self.fetch_recent_candles(limit=2)
 
             if candles:
-                latest_candle = candles[-1]
-                self._candles.append(latest_candle)
+                self._merge_recent_candles(candles)
                 self._ws_candle_available.set()
                 safe_ensure_future(self.fill_historical_candles())
-                self.logger().info(f"Initialized with candle at {latest_candle[0]}")
+                self.logger().info(f"Initialized with candle at {self._candles[-1][0]}")
             else:
                 self.logger().warning("No recent candles found during initialization")
 
