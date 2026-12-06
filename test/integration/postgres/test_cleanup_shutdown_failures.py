@@ -43,8 +43,12 @@ async def test_cleanup_shutdown_failure_retains_truth_and_recovers_after_restart
 
         monkeypatch.setattr(runtime, 'cancel_orders', unavailable)
     coordinator = DisconnectCoordinator(store, SimpleNamespace(owner_uuid='owner', generation=1), runtime)
-    with pytest.raises(CredentialAdapterError, match='cleanup_runtime_stop_incomplete'):
-        await coordinator.run(root['id'])
+    if boundary == 'after_commit':
+        assert await coordinator.run(root['id'])
+        assert stop_attempts == ['stop']
+    else:
+        with pytest.raises(CredentialAdapterError, match='cleanup_runtime_stop_incomplete'):
+            await coordinator.run(root['id'])
     receipt = store.operation(root['id'])
     if boundary == 'after_commit':
         assert receipt['status'] == 'succeeded' and store.load('okx', 'okx', 'demo')['envelope'] is None

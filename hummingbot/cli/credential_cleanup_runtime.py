@@ -152,8 +152,13 @@ class CleanupExchangeRuntime:
         connectors = self.core.connector_manager.connectors.values()
         inspections = await asyncio.gather(*(inspect_and_cancel(connector) for connector in connectors), return_exceptions=True)
         for result in inspections:
-            if isinstance(result, BaseException):
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
                 raise result
+        errors = [result for result in inspections if isinstance(result, Exception)]
+        if errors:
+            # A transient failure on one market must not hide a blocker that
+            # requires operator action on the other.
+            raise next((error for error in errors if disconnect_error_code(error) not in DISCONNECT_RETRYABLE_CODES), errors[0])
         unknown = any(inspections)
         deadline = time.monotonic() + 15
         pending = list(self.orders.values())

@@ -169,6 +169,38 @@ async def test_observer_rechecks_admission_when_the_controller_guard_recovers(mo
 
 
 @pytest.mark.asyncio
+async def test_profile_cleanup_continues_releasing_other_public_feeds():
+    host, _, _ = await setup_host()
+    preparation = profile_switch.ProfileSwitchPreparation.__new__(profile_switch.ProfileSwitchPreparation)
+    preparation.cancel_preparation = lambda: []
+    preparation.candles = ['broken-candle', 'other-candle']
+    preparation.references = {'okx': {'BTC-USDT'}, 'okx_perpetual': {'ETH-USDT'}}
+    provider = SimpleNamespace(release_candle_feed=MagicMock(side_effect=[OSError('candle stop failed'), None]),
+                               release_order_books=AsyncMock(side_effect=[OSError('book stop failed'), None]))
+    preparation.provider = provider
+
+    host.profile_switch = preparation
+    host._retire_profile_switch()
+    assert await host._wait_profile_cleanup()
+
+    assert [call.args[0] for call in provider.release_candle_feed.call_args_list] == preparation.candles
+    assert [call.args[0] for call in provider.release_order_books.await_args_list] == list(preparation.references)
+    assert host._profile_cleanup_task is None and host._profile_cleanup_finished()
+
+
+@pytest.mark.asyncio
+async def test_failed_profile_cleanup_task_is_reaped_without_stopping_observer():
+    host, _, _ = await setup_host()
+
+    async def fail_cleanup():
+        raise OSError('public feed cleanup failed')
+
+    host._profile_cleanup_task = asyncio.create_task(fail_cleanup())
+    assert await host._wait_profile_cleanup()
+    assert host._profile_cleanup_task is None and host._profile_cleanup_finished()
+
+
+@pytest.mark.asyncio
 async def test_manual_switch_keeps_current_orders_if_guard_expires_waiting_for_write_scope():
     host, controllers, _ = await setup_host()
     row = running_row(host, controllers, now=1001)

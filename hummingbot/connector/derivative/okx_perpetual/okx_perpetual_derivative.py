@@ -608,9 +608,13 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 "clOrdId": order.client_order_id,
                 **({"ordId": order.exchange_order_id} if order.exchange_order_id else {})},
             is_auth_required=True)
-        rows = response.get('data')
-        if str(response.get('code')) == CONSTANTS.RET_CODE_OK and isinstance(rows, list) and rows and isinstance(rows[0], dict):
-            self._observe_post_only_close_cancel(order, rows[0])
+        if getattr(order, '_managed_recovery_order', False) is True:
+            try:
+                order_data = order_status_data(response, order)
+            except OSError:
+                # Callers of the raw endpoint interpret the response themselves.
+                return response
+            self._observe_post_only_close_cancel(order, order_data)
         return response
 
     def post_only_close_cancel_ms(self, trading_pair: str, side: TradeType) -> Optional[int]:
@@ -620,14 +624,13 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if (getattr(order, '_managed_recovery_order', False) is not True or order.position != PositionAction.CLOSE
                 or order.order_type != OrderType.LIMIT_MAKER or data.get('state') != 'canceled'
                 or str(data.get('cancelSource')) != '31' or data.get('clOrdId') != order.client_order_id
+                or data.get('instId') != f'{order.trading_pair}-SWAP'
                 or data.get('side') != order.trade_type.name.lower()
                 or data.get('posSide') != ('short' if order.trade_type == TradeType.BUY else 'long')
-                or not data.get('ordId')
-                or order.exchange_order_id and str(data.get('ordId')) != order.exchange_order_id):
+                or not matches_tracked_order(data, order)):
             return
-        try:
-            rejected_at = int(data['uTime'])
-        except (KeyError, ValueError, TypeError):
+        rejected_at = venue_update_ms(data)
+        if rejected_at is None:
             return
         key = (order.trading_pair, order.trade_type)
         if rejected_at > self._post_only_close_cancel_ms.get(key, 0):

@@ -127,8 +127,18 @@ class OkxPerpetualDerivativeTests(
                               price=Decimal('100'), creation_timestamp=1700000000, position=PositionAction.CLOSE)
         order._managed_recovery_order = True
         self.exchange._order_tracker.start_tracking_order(order)
-        cancellation = dict(clOrdId=order.client_order_id, ordId='1', state='canceled', cancelSource='31',
+        cancellation = dict(clOrdId=order.client_order_id, ordId='1', instId=self.trading_pair + '-SWAP', state='canceled', cancelSource='31',
                             side='buy', posSide='short', uTime='1700000000123')
+        with patch.object(self.exchange, '_api_request', AsyncMock(return_value={'code': '0', 'data': [cancellation] * 2})):
+            with self.assertRaisesRegex(IOError, 'Malformed OKX order-status data'):
+                await self.exchange._request_order_status(order)
+        self.assertIsNone(self.exchange.post_only_close_cancel_ms(self.trading_pair, TradeType.BUY))
+
+        wrong_book = dict(cancellation, instId='OTHER-USDT-SWAP')
+        with patch.object(self.exchange, '_api_request', AsyncMock(return_value={'code': '0', 'data': [wrong_book]})):
+            await self.exchange._request_order_update(order)
+        self.assertIsNone(self.exchange.post_only_close_cancel_ms(self.trading_pair, TradeType.BUY))
+
         with patch.object(self.exchange, '_api_request', AsyncMock(return_value={'code': '0', 'data': [cancellation]})):
             await self.exchange._request_order_update(order)
         self.assertEqual(1700000000123, self.exchange.post_only_close_cancel_ms(self.trading_pair, TradeType.BUY))

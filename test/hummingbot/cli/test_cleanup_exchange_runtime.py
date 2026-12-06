@@ -4,8 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiohttp import ClientResponseError
 
 from hummingbot.cli.credential_cleanup_runtime import CleanupExchangeRuntime
+from hummingbot.cli.credential_disconnect import disconnect_error_code
 from hummingbot.connector.credential_adapters import CredentialAdapterError
 
 
@@ -422,6 +424,28 @@ async def test_cleanup_open_orders_timeout_does_not_delay_peer_cancellation(slow
 
     for connector in markets.values():
         connector.cancel_all.assert_awaited_once_with(5, ignore_fill_total=True)
+    instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_reports_peer_credential_rejection_over_spot_timeout():
+    instance, perpetual = runtime()
+    spot = SimpleNamespace(name='okx', client_order_id_prefix='HB', cancel_all=AsyncMock())
+    instance.core.connector_manager.connectors = {'okx': spot, 'okx_perpetual': perpetual}
+
+    async def open_orders(connector):
+        if connector is spot:
+            raise TimeoutError('open-order read timed out')
+        raise ClientResponseError(None, (), status=401)
+
+    instance.owner._open_orders.side_effect = open_orders
+
+    with pytest.raises(ClientResponseError) as rejected:
+        await instance.cancel_orders()
+
+    assert disconnect_error_code(rejected.value) == 'exchange_credentials_rejected'
+    spot.cancel_all.assert_awaited_once_with(5, ignore_fill_total=True)
+    perpetual.cancel_all.assert_not_awaited()
     instance.core.trade_fill_db.assert_persistence_healthy.assert_not_called()
 
 

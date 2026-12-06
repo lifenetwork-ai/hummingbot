@@ -71,6 +71,7 @@ class DisconnectCoordinator:
                     remaining_order_count=len(snapshot["orders"]), remaining_position_count=len(snapshot["positions"]), **values)
 
     async def run(self, identity):
+        runtime_stopped = False
         try:
             snapshot = await self.snapshot(identity)
             if snapshot is None:
@@ -103,6 +104,7 @@ class DisconnectCoordinator:
             if snapshot["positions"] or snapshot["orders"] or await self.runtime.positions():
                 raise CredentialAdapterError("cleanup_ledger_pending", status=503)
             await self.runtime.shutdown()
+            runtime_stopped = True
             await self.runtime.detach(operation["connector"])
             snapshot = await self.snapshot(identity, required=True)
             proof = self.proof(snapshot, orders_terminal_verified=True, positions_flat_verified=True,
@@ -131,4 +133,5 @@ class DisconnectCoordinator:
                                                   extra={"event": "credential_cleanup_publication_failed", "operation_id": identity})
             return False
         finally:
-            await self.runtime.shutdown()
+            if not runtime_stopped:
+                await self.runtime.shutdown()

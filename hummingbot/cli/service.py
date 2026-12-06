@@ -922,18 +922,21 @@ class ServiceHost:
             return True
         if not cleanup.done():
             return False
-        cleanup.result()
         self._profile_cleanup_task = None
+        try:
+            cleanup.result()
+        except (Exception, asyncio.CancelledError) as error:
+            self.log.warning("Profile market-data cleanup failed (%s).", type(error).__name__,
+                             extra={'event': 'mm_profile_cleanup_failed'})
         return True
 
     async def _wait_profile_cleanup(self, deadline=None):
         cleanup = self._profile_cleanup_task
         if cleanup is None:
             return True
-        if deadline is None:
-            await asyncio.shield(cleanup)
-        elif not cleanup.done():
-            done, _ = await asyncio.wait({cleanup}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+        if not cleanup.done():
+            timeout = None if deadline is None else max(0, deadline - asyncio.get_running_loop().time())
+            done, _ = await asyncio.wait({cleanup}, timeout=timeout)
             if not done:
                 self.log.warning("Profile market-data cleanup is still running at the shutdown deadline.",
                                  extra={'event': 'mm_profile_cleanup_timeout'})

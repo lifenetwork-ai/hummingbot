@@ -146,7 +146,16 @@ class ProfileSwitchPreparation:
 
     async def close(self):
         await asyncio.gather(*self.cancel_preparation(), return_exceptions=True)
+        log = logging.getLogger(__name__)
         for config in self.candles:
-            self.provider.release_candle_feed(config, self)
+            try:
+                self.provider.release_candle_feed(config, self)
+            except Exception as error:
+                log.warning("Could not release a profile candle feed (%s).", type(error).__name__,
+                            extra={'event': 'mm_profile_feed_release_failed', 'feed_kind': 'candles'})
         for name, pairs in self.references.items():
-            await self.provider.release_order_books(name, sorted(pairs), self)
+            try:
+                await self.provider.release_order_books(name, sorted(pairs), self)
+            except Exception as error:
+                log.warning("Could not release profile order books for %s (%s).", name, type(error).__name__,
+                            extra={'event': 'mm_profile_feed_release_failed', 'feed_kind': 'order_books', 'connector': name})
