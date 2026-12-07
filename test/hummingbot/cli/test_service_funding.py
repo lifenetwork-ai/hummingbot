@@ -45,7 +45,7 @@ async def test_idle_funding_does_not_activate_or_mutate_trading(phase):
     host = ServiceHost(settings, asyncio.Event(), MagicMock())
     host.phase = phase
     host.running = phase in ("running", "spot_only")
-    host.owner = SimpleNamespace(check_owner=MagicMock(return_value={'database_now': 1800000000}),
+    host.owner = SimpleNamespace(observe_state=AsyncMock(return_value={'database_now': 1800000000}),
                                  owner_uuid='owner', generation=1, allow_new_orders=False)
     host.hb = SimpleNamespace(trading_core=SimpleNamespace(connector_manager=SimpleNamespace(connectors={})))
     host.funding.store = Store()
@@ -110,7 +110,7 @@ async def test_funding_scheduler_keeps_one_inflight_batch_even_after_poll_deadli
 async def test_idle_funding_retries_catalogue_after_failed_first_load(tmp_path, failure):
     host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
                        asyncio.Event(), MagicMock())
-    host.owner = SimpleNamespace(check_owner=MagicMock(return_value={'database_now': 1800000000}),
+    host.owner = SimpleNamespace(observe_state=AsyncMock(return_value={'database_now': 1800000000}),
                                  owner_uuid='owner', generation=1, allow_new_orders=False)
     host.hb = SimpleNamespace(trading_core=SimpleNamespace(connector_manager=SimpleNamespace(connectors={})))
     host.funding.store = Store()
@@ -144,7 +144,7 @@ async def test_idle_funding_retries_catalogue_after_failed_first_load(tmp_path, 
 async def test_idle_funding_empty_catalogue_remains_read_only(tmp_path, file_exists):
     host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
                        asyncio.Event(), MagicMock())
-    host.owner = SimpleNamespace(check_owner=MagicMock(return_value={'database_now': 1800000000}),
+    host.owner = SimpleNamespace(observe_state=AsyncMock(return_value={'database_now': 1800000000}),
                                  owner_uuid='owner', generation=1, allow_new_orders=False)
     host.hb = SimpleNamespace(trading_core=SimpleNamespace(connector_manager=SimpleNamespace(connectors={})))
     host.funding.store = Store()

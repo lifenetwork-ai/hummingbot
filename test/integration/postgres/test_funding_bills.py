@@ -1,10 +1,23 @@
+import asyncio
+import threading
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 
+from hummingbot.cli.funding_observer import FundingObserver
 from hummingbot.core.bot_ownership import BotOwnership
-from hummingbot.core.funding_sync import BILL_RECHECK_MS, DAY_MS, HISTORY_MS, OVERLAP_MS, RECENT_MS, FundingSync
+from hummingbot.core.funding_sync import (
+    BILL_RECHECK_MS,
+    DAY_MS,
+    HISTORY_MS,
+    OVERLAP_MS,
+    RECENT_MS,
+    FundingReader,
+    FundingSync,
+)
 from hummingbot.model.bot_state_store import BotStateStore, ControlConflict
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
 from hummingbot.model.funding_bill import FundingBill, FundingBillStore
@@ -68,6 +81,122 @@ def funding_reader(rows, *, archive_down=False, requests=None):
 
 def native_bill(stamp):
     return dict(billId="10", ts=str(stamp), instId="BTC-USDT-SWAP", type="8", subType="174", pnl="0.10", ccy="USDT")
+
+
+def funding_observer(store, monkeypatch):
+    with store.engine.connect() as db:
+        stamp = int(db.scalar(text("SELECT EXTRACT(EPOCH FROM clock_timestamp()) * 1000"))) - 1000
+    monkeypatch.setattr(store, "scope", lambda: ({"BTC-USDT"}, stamp - 1000))
+    observer = FundingObserver(store.bot_id, Mock(), Mock())
+    observer.store = store
+    observer.template_pairs = set()
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors={}))
+    return observer, core, stamp
+
+
+def account_reader(account, stamp, *, fail_read=False):
+    read_bills = funding_reader([native_bill(stamp)])
+
+    async def get(*, path_url, params, **kwargs):
+        if path_url.endswith("/config"):
+            return {"code": "0", "data": [{"uid": account}]}
+        if fail_read:
+            raise TimeoutError("injected funding read failure")
+        return await read_bills(path_url, params)
+    return FundingReader(SimpleNamespace(trading_environment="demo", _api_get=get))
+
+
+@pytest.mark.asyncio
+async def test_funding_owner_query_runs_off_the_event_loop(funding, monkeypatch):
+    store, owner, engine = funding
+    observer, core, stamp = funding_observer(store, monkeypatch)
+    monkeypatch.setattr(FundingReader, "from_current_source", lambda: account_reader("account", stamp))
+    loop_thread = threading.get_ident()
+    owner_query_threads = []
+
+    def record_owner_read(conn, cursor, statement, params, context, executemany):
+        if "pg_locks" in statement and "clock_timestamp()" in statement:
+            owner_query_threads.append(threading.get_ident())
+
+    event.listen(engine, "before_cursor_execute", record_owner_read)
+    try:
+        await observer.collect(engine, owner, core)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_owner_read)
+    assert observer.error is None
+    assert owner_query_threads and loop_thread not in owner_query_threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_read", [False, True], ids=["page", "error-status"])
+async def test_funding_credential_change_waits_for_inflight_checkpoint(funding, monkeypatch, fail_read):
+    store, owner, engine = funding
+    observer, core, stamp = funding_observer(store, monkeypatch)
+    commit(store, owner, [], account_id="old-account", covered_from_ms=stamp - 1000, covered_until_ms=stamp)
+    readers = iter([account_reader("old-account", stamp, fail_read=fail_read), account_reader("new-account", stamp)])
+    monkeypatch.setattr(FundingReader, "from_current_source", lambda: next(readers))
+    reached, release, finished = (threading.Event() for _ in range(3))
+    write_checkpoint = store.commit
+
+    def commit_with_barrier(owner_uuid, generation, rows, checkpoint):
+        if checkpoint["account_id"] == "old-account":
+            reached.set()
+            try:
+                assert release.wait(5)
+                return write_checkpoint(owner_uuid, generation, rows, checkpoint)
+            finally:
+                finished.set()
+        return write_checkpoint(owner_uuid, generation, rows, checkpoint)
+
+    monkeypatch.setattr(store, "commit", commit_with_barrier)
+    old_batch = observer.task = asyncio.create_task(observer.collect(engine, owner, core))
+    detach = None
+    try:
+        assert await asyncio.to_thread(reached.wait, 3)
+        detach = asyncio.create_task(observer.credentials_changed())
+        done, _ = await asyncio.wait({detach}, timeout=0.05)
+        assert not done, "Credentials detached while the old checkpoint writer was still active"
+    finally:
+        release.set()
+        if reached.is_set():
+            assert await asyncio.to_thread(finished.wait, 3)
+        if detach is not None:
+            await detach
+        await asyncio.gather(old_batch, return_exceptions=True)
+
+    assert old_batch.cancelled()
+    assert store.load().get("last_error") == ("TimeoutError" if fail_read else None)
+    await observer.collect(engine, owner, core)
+    assert store.load()["account_id"] == "new-account"
+    with engine.connect() as db:
+        assert set(db.scalars(select(FundingBill.account_id))) == ({"new-account"} if fail_read else {"old-account", "new-account"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subtype", [None, "unknown"], ids=["missing", "unknown"])
+async def test_funding_retries_malformed_in_scope_bill_before_acknowledging_page(funding, subtype):
+    store, owner, engine = funding
+    now = 1_800_000_000_000
+    valid = native_bill(now - 1000)
+    malformed = {**valid, "billId": "9"}
+    if subtype is None:
+        malformed.pop("subType")
+    else:
+        malformed["subType"] = subtype
+    worker = FundingSync(store, funding_reader([valid, malformed]), environment="demo")
+    args = dict(now_ms=now, pairs={"BTC-USDT"}, earliest_ms=now - 2000)
+    with pytest.raises(ValueError, match="funding bill subtype"):
+        await worker.sync(owner.owner_uuid, owner.generation, **args)
+    assert store.load() == {}
+    with engine.connect() as db:
+        assert not db.scalars(select(FundingBill.bill_id)).all()
+
+    unrelated = {**malformed, "billId": "8", "instId": "ETH-USDT-SWAP"}
+    worker.getter = funding_reader([valid, {**malformed, "subType": "174"}, unrelated])
+    await worker.sync(owner.owner_uuid, owner.generation, **args)
+    assert store.load()["covered_until_ms"] == now
+    with engine.connect() as db:
+        assert set(db.scalars(select(FundingBill.bill_id))) == {"9", "10"}
 
 
 @pytest.mark.asyncio

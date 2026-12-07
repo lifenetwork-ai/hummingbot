@@ -21,6 +21,22 @@ def _resume_window(window, floor):
     return {**window, "begin": floor} if window["begin"] < floor else window
 
 
+async def commit_funding_checkpoint(store, owner_uuid, generation, bills, checkpoint):
+    job = asyncio.create_task(asyncio.to_thread(store.commit, owner_uuid, generation, bills, checkpoint))
+    try:
+        await asyncio.shield(job)
+    except asyncio.CancelledError:
+        # Credential changes must wait for the actual writer to finish, even
+        # if its caller was cancelled while PostgreSQL still owned the work.
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        try:
+            await MarketsRecorder._drain_order_job(job)
+        except Exception:
+            pass  # After cancellation, a failed write must not trigger another funding update.
+        raise
+
+
 def public_status(state, *, now_ms=None, error=None):
     until = state.get("covered_until_ms")
     interval_ms = state.get("poll_interval_seconds", 120) * 1000
@@ -173,10 +189,12 @@ class FundingSync:
                     raise ValueError("Funding bill identity unavailable")
                 ids.append(identity)
                 symbol = str(raw.get("instId", "")).removesuffix("-SWAP")
-                subtype = str(raw.get("subType"))
-                if (str(raw.get("type")) != "8" or subtype not in ("173", "174")
+                if (str(raw.get("type")) != "8"
                         or raw.get("instId") != symbol + "-SWAP" or symbol not in state["pairs"]):
                     continue
+                subtype = str(raw.get("subType"))
+                if subtype not in ("173", "174"):
+                    raise ValueError("Invalid funding bill subtype")
                 timestamp = int(raw["ts"])
                 amount = SqliteDecimal._finite_decimal(raw["pnl"])
                 if (not pending["begin"] <= timestamp < pending["end"] or raw.get("ccy") != "USDT"
@@ -208,7 +226,7 @@ class FundingSync:
                 progress["pending"] = pending
             checkpoint.setdefault("recheck_after_ms", now_ms + BILL_RECHECK_MS)
             checkpoint.update(last_success_ms=now_ms, last_error=None)
-            await asyncio.to_thread(self.store.commit, owner_uuid, generation, bills, checkpoint)
+            await commit_funding_checkpoint(self.store, owner_uuid, generation, bills, checkpoint)
             state.clear()
             state.update(checkpoint)
             if len(page) < 100:

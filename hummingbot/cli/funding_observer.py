@@ -40,10 +40,10 @@ class FundingObserver:
     async def collect(self, engine, owner, core):
         from hummingbot.client.config.mm_profiles import MMProfilesConfig
         from hummingbot.client.settings import CONF_DIR_PATH
-        from hummingbot.core.funding_sync import FundingReader, FundingSync
+        from hummingbot.core.funding_sync import FundingReader, FundingSync, commit_funding_checkpoint
         from hummingbot.model.funding_bill import FundingBillStore
         try:
-            row = owner.check_owner()
+            row = await owner.observe_state()
             if self.store is None:
                 self.store = FundingBillStore(engine, self.bot_id,
                                               owner_backend_pid=owner.backend_pid)
@@ -95,8 +95,7 @@ class FundingObserver:
                 try:
                     checkpoint = await asyncio.to_thread(self.store.load)
                     checkpoint = {**checkpoint, "last_error": self.error}
-                    await asyncio.to_thread(self.store.commit, owner.owner_uuid,
-                                            owner.generation, [], checkpoint)
+                    await commit_funding_checkpoint(self.store, owner.owner_uuid, owner.generation, [], checkpoint)
                     self.state = checkpoint
                 except Exception:
                     pass  # Lost ownership/DB failure cannot acknowledge progress.
@@ -114,7 +113,8 @@ class FundingObserver:
     async def credentials_changed(self):
         if self.task is not None and not self.task.done():
             self.task.cancel()
-            done, _ = await asyncio.wait({self.task}, timeout=1)
+            # A cancelled batch can still be draining a bounded PostgreSQL commit.
+            done, _ = await asyncio.wait({self.task}, timeout=5)
             if not done:
                 raise RuntimeError("Funding credential consumer did not detach")
         self.task = self.sync = None
