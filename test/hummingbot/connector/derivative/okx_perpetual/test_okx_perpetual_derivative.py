@@ -125,6 +125,7 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
             okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
             trading_pairs=[pair], trading_required=False)
         connector._last_funding_fee_payment_ts[pair] = timestamp - 1
+        connector.account_uid = "101"
         symbol = f"{pair}-SWAP"
         expense = {"billId": "200", "instId": symbol, "ts": str(timestamp), "type": "8", "pnl": "-0.10"}
         income = {**expense, "billId": "199", "pnl": "0.04"}
@@ -150,6 +151,7 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
         connector = OkxPerpetualDerivative(
             okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
             trading_pairs=[pair], trading_required=False)
+        connector.account_uid = "101"
         symbol = f"{pair}-SWAP"
         expense = {"billId": "200", "instId": symbol, "ts": str(timestamp), "type": "8", "pnl": "-0.10"}
         income = {**expense, "billId": "201", "pnl": "0.04"}
@@ -2008,6 +2010,7 @@ class OkxPerpetualDerivativeTests(
     @aioresponses()
     def test_funding_payment_polling_loop_sends_update_event(self, mock_api):
         self._simulate_trading_rules_initialized()
+        self.exchange.account_uid = "101"
         url = self.funding_payment_url
         history_url = web_utils.get_rest_url_for_endpoint(endpoint=CONSTANTS.REST_FUNDING_RATE_HISTORY)
         history_url = re.compile(rf"^{re.escape(history_url)}\?")

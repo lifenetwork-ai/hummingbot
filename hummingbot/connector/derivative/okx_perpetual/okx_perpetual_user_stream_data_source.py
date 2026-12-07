@@ -152,7 +152,7 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
             # The candidate must release its socket even if the upgrade handshake stalls.
             handshake_timeout = CONSTANTS.SECONDS_TO_WAIT_TO_RECEIVE_MESSAGE if replacing else None
             async with asyncio.timeout(handshake_timeout):
-                ws = await self._get_connected_websocket_assistant(url)
+                ws = await self._get_connected_websocket_assistant(url, schedule_close=schedule_close)
                 await self._subscribe_to_channels(ws, url)
             await self._process_websocket_messages(ws, output, confirmed, upgrade_notice, replacing=replacing)
         finally:
@@ -168,14 +168,16 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
         except Exception:
             self.logger().warning("Failed to finish closing an OKX private WebSocket.")
 
-    async def _get_connected_websocket_assistant(self, ws_url: str) -> WSAssistant:
+    async def _get_connected_websocket_assistant(self, ws_url: str, *, schedule_close=None) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
         try:
             await ws.connect(ws_url=ws_url, message_timeout=CONSTANTS.SECONDS_TO_WAIT_TO_RECEIVE_MESSAGE)
             await self._authenticate(ws)
         except (Exception, asyncio.CancelledError):
-            # The stream listener only owns the assistant after this method returns.
-            await self._on_user_stream_interruption(ws)
+            if schedule_close is None:
+                await self._close_private_socket(ws)
+            else:
+                schedule_close(ws)
             raise
         return ws
 
@@ -211,6 +213,7 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
 
     async def _process_websocket_messages(self, websocket_assistant, queue, confirmed, upgrade_notice, *, replacing):
         pending = set(self._PRIVATE_CHANNELS.items())
+        snapshots = []
         async with asyncio.timeout(self._PRIVATE_SUBSCRIPTION_TIMEOUT) as deadline:
             async for event in iter_websocket_events(websocket_assistant):
                 event_type = event.get("event")
@@ -232,10 +235,20 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                         self._ws_assistants.append(websocket_assistant)
                         confirmed()
                         self.logger().info("Subscribed to private account, positions and orders channels.")
+                if snapshots and (not pending or not self._ws_assistants):
+                    for frame in snapshots:
+                        await self._process_event_message(frame, queue)
+                    snapshots.clear()
                 if replacing and pending and self._ws_assistants:
                     arg = event.get("arg")
-                    # Orders can arrive after an individual ACK. The order tracker deduplicates fills by trade ID.
-                    if not isinstance(arg, dict) or arg.get("channel") != CONSTANTS.WS_ORDERS_CHANNEL or not event.get("data"):
+                    if not isinstance(arg, dict) or not event.get("data"):
+                        continue
+                    channel = arg.get("channel")
+                    if channel in (CONSTANTS.WS_ACCOUNT_CHANNEL, CONSTANTS.WS_POSITIONS_CHANNEL):
+                        snapshots.append(event)
+                        continue
+                    # Forward orders promptly. The tracker deduplicates overlapping fills by trade ID.
+                    if channel != CONSTANTS.WS_ORDERS_CHANNEL:
                         continue
                 await self._process_event_message(event, queue)
         if pending:

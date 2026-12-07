@@ -23,6 +23,7 @@ from hummingbot.connector.okx_account_observations import (
     PositionConfirmation,
     apply_balance_detail,
     apply_private_account_update,
+    observe_account_identity,
     optional_decimal,
     refresh_account_balances,
     venue_update_ms,
@@ -117,6 +118,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self.trading_environment = self.okx_environment.mode
         self._last_trade_history_ms: Dict[str, int] = {}
         self._legacy_funding_settlements: Dict[str, LegacyFundingSettlement] = {}
+        self._legacy_funding_identity_lock = asyncio.Lock()
         self._contract_sizes = {}
         self.account_balance_observations = {}
         self.balance_observation_times = {}
@@ -1276,6 +1278,12 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         return True
 
     async def _update_legacy_funding_settlement(self, trading_pair: str, fire_event_on_new: bool):
+        if not getattr(self, "account_uid", None):
+            async with self._legacy_funding_identity_lock:
+                async with asyncio.timeout(CONSTANTS.FUNDING_SNAPSHOT_TIMEOUT_S):
+                    await observe_account_identity(self)
+        if not getattr(self, "account_uid", None):
+            raise ValueError("OKX account identity unavailable for legacy funding settlement")
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
         timestamp, bills = await self._latest_funding_bills(trading_pair, symbol)
         previous_timestamp = self._last_funding_fee_payment_ts.get(trading_pair, 0)

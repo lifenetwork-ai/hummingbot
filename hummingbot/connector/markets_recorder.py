@@ -13,7 +13,8 @@ from shutil import move
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import pandas as pd
-from sqlalchemy import and_, bindparam, case, column, func, or_, select, text, true, tuple_, union_all, values
+from sqlalchemy import and_, bindparam, case, column, func, or_, select, text, true, tuple_, union_all, update, values
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Query, Session, defer, load_only
@@ -47,7 +48,7 @@ from hummingbot.core.submission_admission import QueuedWrite, SubmissionAdmissio
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.controllers import Controllers
 from hummingbot.model.executors import Executors
-from hummingbot.model.funding_payment import FundingPayment
+from hummingbot.model.funding_payment import FundingPayment, ScopedFundingPayment
 from hummingbot.model.market_data import MarketData
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
@@ -1819,6 +1820,9 @@ class MarketsRecorder:
 
         with self._sql_manager.get_new_session() as session:
             with session.begin():
+                if market.display_name == "okx_perpetual" and session.get_bind().dialect.name == "sqlite":
+                    self._record_scoped_okx_funding_payment(session, market, evt)
+                    return
                 # Try to find the funding payment has been recorded already.
                 payment_record: Optional[FundingPayment] = session.query(FundingPayment).filter(
                     FundingPayment.timestamp == timestamp,
@@ -1842,6 +1846,31 @@ class MarketsRecorder:
                     payment_record.amount = float(settlement_total)
                     if evt.funding_rate != Decimal("-1"):
                         payment_record.rate = evt.funding_rate
+
+    def _record_scoped_okx_funding_payment(self, session, market, evt):
+        uid = getattr(market, "account_uid", None)
+        environment = getattr(market, "trading_environment", None)
+        if not isinstance(uid, str) or not uid or environment not in ("demo", "live"):
+            self.logger().warning("OKX funding settlement has no verified account scope.")
+            return
+
+        table = ScopedFundingPayment.__table__
+        keys = dict(account_id=uid, environment=environment, market=market.display_name,
+                    symbol=evt.trading_pair, timestamp=evt.timestamp)
+        if isinstance(evt, FundingSettlementReconciledEvent):
+            session.execute(update(table).filter_by(**keys).values(amount=float(evt.amount)))
+            return
+
+        amount = float(evt.amount if evt.settlement_total is None else evt.settlement_total)
+        insert = sqlite_insert(table).values(**keys, config_file_path=self.config_file_path, rate=evt.funding_rate, amount=amount)
+        columns = list(table.primary_key.columns)
+        if evt.settlement_total is None:
+            session.execute(insert.on_conflict_do_nothing(index_elements=columns))
+        else:
+            replacements = {"amount": amount}
+            if evt.funding_rate != Decimal("-1"):
+                replacements["rate"] = evt.funding_rate
+            session.execute(insert.on_conflict_do_update(index_elements=columns, set_=replacements))
 
     @staticmethod
     def _csv_matches_header(file_path: str, header: tuple) -> bool:

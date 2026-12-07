@@ -18,7 +18,8 @@ def subscription_ack(channel, inst_type=None):
 
 
 @pytest.mark.asyncio
-async def test_okx_service_upgrade_keeps_old_socket_until_replacement_acknowledges_all_channels():
+@pytest.mark.parametrize("snapshot_channel", ["positions", "account"])
+async def test_okx_service_upgrade_keeps_old_socket_until_replacement_acknowledges_all_channels(snapshot_channel):
     retired = asyncio.Event()
     replacement_pending = asyncio.Event()
     received_during_upgrade = asyncio.Event()
@@ -26,6 +27,10 @@ async def test_okx_service_upgrade_keeps_old_socket_until_replacement_acknowledg
     replacement_ready = asyncio.Event()
     previous_order = {"arg": {"channel": "orders"}, "data": [{"ordId": "during-upgrade"}]}
     early_fill = {"arg": {"channel": "orders"}, "data": [{"ordId": "candidate-fill", "tradeId": "42", "state": "filled"}]}
+    account = {"arg": {"channel": "account"}, "data": [{"details": [{"ccy": "USDT", "availBal": "5"}]}]}
+    positions = {"arg": {"channel": "positions", "instType": "SWAP"}, "data": [{"instId": "BTC-USDT-SWAP", "pos": "2"}]}
+    snapshot = positions if snapshot_channel == "positions" else account
+    final_ack = subscription_ack("account") if snapshot_channel == "positions" else subscription_ack("positions", "SWAP")
     order = {"arg": {"channel": "orders"}, "data": [{"ordId": "after-upgrade"}]}
 
     async def old_messages():
@@ -39,12 +44,13 @@ async def test_okx_service_upgrade_keeps_old_socket_until_replacement_acknowledg
         await asyncio.Event().wait()
 
     async def new_messages():
-        yield subscription_ack("positions", "SWAP")
+        yield subscription_ack(snapshot_channel, "SWAP" if snapshot_channel == "positions" else None)
+        yield SimpleNamespace(data=snapshot)
         yield subscription_ack("orders", "SWAP")
         yield SimpleNamespace(data=early_fill)
         replacement_pending.set()
         await allow_final_ack.wait()
-        yield subscription_ack("account")
+        yield final_ack
         yield SimpleNamespace(data=order)
         replacement_ready.set()
         await asyncio.Event().wait()
@@ -65,9 +71,43 @@ async def test_okx_service_upgrade_keeps_old_socket_until_replacement_acknowledg
         await asyncio.wait_for(replacement_ready.wait(), 2)
         await asyncio.wait_for(retired.wait(), 2)
         assert source.last_recv_time == 2
-        assert [output.get_nowait() for _ in range(output.qsize())][-1] == order
+        assert [event for event in (output.get_nowait() for _ in range(output.qsize())) if event.get("data")] == [snapshot, order]
         source._sleep.assert_not_awaited()
     finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+    first.disconnect.assert_awaited_once()
+    second.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_rejected_login_does_not_wait_for_socket_close_before_next_handshake():
+    closing = asyncio.Event()
+    release_close = asyncio.Event()
+    next_handshake = asyncio.Event()
+
+    async def slow_close():
+        closing.set()
+        await release_close.wait()
+
+    async def next_connect(**_):
+        next_handshake.set()
+        await asyncio.Event().wait()
+
+    first = SimpleNamespace(connect=AsyncMock(), send=AsyncMock(), disconnect=AsyncMock(side_effect=slow_close),
+                            receive=AsyncMock(return_value=SimpleNamespace(data={"event": "error", "code": "60009"})))
+    second = SimpleNamespace(connect=next_connect, disconnect=AsyncMock())
+    factory = SimpleNamespace(get_ws_assistant=AsyncMock(side_effect=[first, second]))
+    source = OkxPerpetualUserStreamDataSource(MagicMock(), factory)
+    source._sleep = AsyncMock()
+    listener = asyncio.create_task(source.listen_for_user_stream(asyncio.Queue()))
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        await asyncio.wait_for(next_handshake.wait(), 2)
+        assert not release_close.is_set()
+        assert source.last_recv_time == 0
+    finally:
+        release_close.set()
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)
     first.disconnect.assert_awaited_once()

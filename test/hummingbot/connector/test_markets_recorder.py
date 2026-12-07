@@ -19,6 +19,7 @@ from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
     FundingPaymentCompletedEvent,
+    FundingSettlementReconciledEvent,
     MarketEvent,
     OrderFilledEvent,
     SellOrderCreatedEvent,
@@ -136,6 +137,7 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
         market = OkxPerpetualDerivative(
             okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
             trading_pairs=[pair], trading_required=False)
+        market.account_uid = "101"
         recorder = MarketsRecorder(
             sql=self.manager, markets=[market], config_file_path=self.config_file_path, strategy_name=self.strategy_name,
             market_data_collection=MarketDataCollectionConfigMap(
@@ -166,6 +168,53 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
             with self.manager.get_new_session() as session:
                 payments = FundingPayment.get_funding_payments(session)
                 self.assertEqual([(timestamp, -0.06, 0.001)], [(row.timestamp, row.amount, row.rate) for row in payments])
+        finally:
+            recorder.stop()
+
+    def test_okx_funding_isolated_by_verified_account_and_environment_with_old_rows_preserved(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        scopes = (("101", "live"), ("202", "live"), ("101", "demo"))
+        markets = [
+            OkxPerpetualDerivative(
+                okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+                trading_pairs=[pair], trading_required=False)
+            for _ in scopes
+        ]
+        for market, (uid, environment) in zip(markets, scopes):
+            market.account_uid = uid
+            market.trading_environment = environment
+        name = markets[0].display_name
+        with self.manager.get_new_session() as session:
+            with session.begin():
+                session.add(FundingPayment(timestamp=timestamp, config_file_path=self.config_file_path,
+                                           market=name, symbol=pair, amount=-0.9, rate=0.001))
+
+        recorder = MarketsRecorder(
+            sql=self.manager, markets=markets, config_file_path=self.config_file_path, strategy_name=self.strategy_name,
+            market_data_collection=MarketDataCollectionConfigMap(
+                market_data_collection_enabled=False, market_data_collection_interval=60, market_data_collection_depth=20,
+            ),
+        )
+        recorder.start()
+        try:
+            for market, amount in zip(markets, ("-0.10", "0.40", "0.70")):
+                market.trigger_event(MarketEvent.FundingPaymentCompleted, FundingPaymentCompletedEvent(
+                    timestamp, name, pair, Decimal(amount), Decimal("0.001"),
+                ))
+            second = markets[1]
+            second.trigger_event(MarketEvent.FundingSettlementReconciled,
+                                 FundingSettlementReconciledEvent(timestamp, pair, Decimal("0.43")))
+            second.account_uid = None
+            second.trigger_event(MarketEvent.FundingSettlementReconciled,
+                                 FundingSettlementReconciledEvent(timestamp, pair, Decimal("99")))
+
+            with self.manager.get_new_session() as session:
+                for (uid, environment), amount in zip(scopes, (-0.10, 0.43, 0.70)):
+                    payments = FundingPayment.get_funding_payments(session, account_id=uid, environment=environment)
+                    self.assertEqual([(timestamp, amount)], [(row.timestamp, row.amount) for row in payments])
+                historical = session.query(FundingPayment).one()
+                self.assertEqual(-0.9, historical.amount)
+                self.assertEqual(4, len(FundingPayment.get_funding_payments(session)))
         finally:
             recorder.stop()
 

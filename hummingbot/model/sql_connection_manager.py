@@ -11,6 +11,7 @@ from sqlalchemy.orm import Query, Session, sessionmaker
 from hummingbot import data_path
 from hummingbot.logger.logger import HummingbotLogger
 from hummingbot.model import get_declarative_base
+from hummingbot.model.funding_payment import ScopedFundingPayment
 from hummingbot.model.metadata import Metadata as LocalMetadata
 from hummingbot.model.transaction_base import TransactionBase
 
@@ -113,6 +114,7 @@ class SQLConnectionManager(TransactionBase):
                     raise ValueError("Configure PostgreSQL through DATABASE_URL; legacy DB modes are unsupported.")
                 self._ensure_nullable_file_cleanup_columns()
                 self._metadata.create_all(self._engine)
+                ScopedFundingPayment.__table__.create(self._engine, checkfirst=True)
 
         self._session_cls = sessionmaker(bind=self._engine)
         self.persistence_healthy = True
