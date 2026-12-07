@@ -69,10 +69,33 @@ class ScopedFundingPage(_FileFundingBase):
     after_bill_id = Column(Text, nullable=False)
 
 
+class FundingRecentProgress(NamedTuple):
+    after_bill_id: Optional[str] = None
+    head_digest: Optional[str] = None
+    completed_ms: Optional[int] = None
+
+
+class ScopedFundingRecent(_FileFundingBase):
+    __tablename__ = "scoped_funding_recent"
+
+    account_id = Column(Text, primary_key=True)
+    environment = Column(Text, primary_key=True)
+    market = Column(Text, primary_key=True)
+    symbol = Column(Text, primary_key=True)
+    after_bill_id = Column(Text)
+    head_digest = Column(Text)
+    completed_ms = Column(BigInteger)
+
+    @property
+    def progress(self):
+        return FundingRecentProgress(self.after_bill_id, self.head_digest, self.completed_ms)
+
+
 class FundingArchiveProgress(NamedTuple):
     covered_before_ms: Optional[int] = None
     end_ms: Optional[int] = None
     after_bill_id: Optional[str] = None
+    recheck_after_ms: Optional[int] = None
 
 
 class ScopedFundingArchive(_FileFundingBase):
@@ -85,10 +108,11 @@ class ScopedFundingArchive(_FileFundingBase):
     covered_before_ms = Column(BigInteger)
     end_ms = Column(BigInteger)
     after_bill_id = Column(Text)
+    recheck_after_ms = Column(BigInteger)
 
     @property
     def progress(self):
-        return FundingArchiveProgress(self.covered_before_ms, self.end_ms, self.after_bill_id)
+        return FundingArchiveProgress(self.covered_before_ms, self.end_ms, self.after_bill_id, self.recheck_after_ms)
 
 
 class FileFundingChange(NamedTuple):

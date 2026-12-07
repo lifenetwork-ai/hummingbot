@@ -115,6 +115,7 @@ class SQLConnectionManager(TransactionBase):
                 self._ensure_nullable_file_cleanup_columns()
                 self._metadata.create_all(self._engine)
                 ScopedFundingPayment.metadata.create_all(self._engine)
+                self._ensure_file_funding_recheck_column()
 
         self._session_cls = sessionmaker(bind=self._engine)
         self.persistence_healthy = True
@@ -145,6 +146,16 @@ class SQLConnectionManager(TransactionBase):
                         connection.execute(text(f'ALTER TABLE orders ADD COLUMN {name} {kind}'))
                 if 'position_applied' not in present:
                     connection.execute(text('ALTER TABLE orders ADD COLUMN position_applied BOOLEAN NOT NULL DEFAULT false'))
+
+    def _ensure_file_funding_recheck_column(self):
+        table = "scoped_funding_archive"
+        if any(column["name"] == "recheck_after_ms" for column in inspect(self._engine).get_columns(table)):
+            return
+        with self._engine.begin() as connection:
+            connection.execute(text("BEGIN IMMEDIATE"))
+            # Another process may have upgraded the same file while we waited for the writer.
+            if not any(column["name"] == "recheck_after_ms" for column in inspect(connection).get_columns(table)):
+                connection.execute(text("ALTER TABLE scoped_funding_archive ADD COLUMN recheck_after_ms BIGINT"))
 
     def get_new_session(self) -> Session:
         return self._session_cls()

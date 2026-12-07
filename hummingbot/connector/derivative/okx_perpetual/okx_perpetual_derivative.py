@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import math
 import time
 from collections import defaultdict
@@ -1309,14 +1311,16 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         await self._publish_unrecorded_funding(trading_pair, symbol, settlements, fire_event_on_new)
 
     async def _update_file_funding_settlement(self, recorder, trading_pair, symbol, fire_event_on_new):
-        scope, baseline, after, archive = await recorder.okx_funding_checkpoint(self, trading_pair)
+        now = int(time.time() * 1000)
+        started = self._file_funding_started_ms.get(trading_pair)
+        scope, baseline, recent, archive = await recorder.okx_funding_checkpoint(
+            self, trading_pair, started_ms=started if started is not None else now,
+        )
         if not self._owns_file_funding_scope(recorder, scope):
             return
         previous_timestamp = self._last_funding_fee_payment_ts.get(trading_pair)
-        started = self._file_funding_started_ms.get(trading_pair)
         observed_timestamp = previous_timestamp if previous_timestamp is not None else (started if fire_event_on_new else None)
         lower = baseline if baseline is not None else observed_timestamp
-        now = int(time.time() * 1000)
         # Use a fixed hourly boundary within the recent endpoint's retention window.
         archive_end = (now - RECENT_MS) // OVERLAP_MS * OVERLAP_MS
 
@@ -1341,21 +1345,29 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 archive_progress=archive_progress, on_commit=committed,
             )
 
+        failures = []
         try:
-            async for settlements, progress in self._file_funding_bill_pages(trading_pair, symbol, lower, after, archive_end):
+            async for settlements, progress in self._file_funding_bill_pages(trading_pair, symbol, lower, recent, now, archive_end):
                 await record_page(settlements, page_progress=progress)
-            if lower is not None:
+        except Exception as error:
+            failures.append(error)
+            if baseline is None and previous_timestamp is None and started is not None:
+                # Keep the start boundary even if the first OKX response never arrives.
+                try:
+                    await recorder.record_okx_funding_bills(self, scope, {}, started, live=False)
+                except Exception as checkpoint_error:
+                    failures.append(checkpoint_error)
+        if lower is not None and self._owns_file_funding_scope(recorder, scope):
+            try:
                 async for settlements, progress in self._file_funding_archive_pages(trading_pair, symbol, lower, now, archive_end, archive):
                     await record_page(settlements, archive_progress=progress)
-        except Exception:
-            try:
-                if baseline is None and previous_timestamp is None and started is not None:
-                    # Keep the start boundary even if the first OKX response never arrives.
-                    await recorder.record_okx_funding_bills(self, scope, {}, started, live=False)
-            finally:
-                await self._recover_file_funding_rates(recorder, scope, trading_pair, symbol)
-            raise
+            except Exception as error:
+                failures.append(error)
         await self._recover_file_funding_rates(recorder, scope, trading_pair, symbol)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise ExceptionGroup("OKX funding poll had multiple failures", failures)
 
     def _owns_file_funding_scope(self, recorder, scope):
         return (self._file_funding_recorder is recorder and self.account_uid == scope["account_id"]
@@ -1419,33 +1431,43 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         page = await self._get_funding_bill_page(trading_pair, symbol)
         return self._group_funding_bills(page, symbol)
 
-    async def _file_funding_bill_pages(self, trading_pair, symbol, baseline, after, archive_end):
+    async def _file_funding_bill_pages(self, trading_pair, symbol, baseline, progress, now, archive_end):
         size = CONSTANTS.FUNDING_BILL_PAGE_SIZE
         params = {"limit": size}
         if baseline is not None:
             params["begin"] = max(baseline, archive_end)
         head = await self._get_funding_bill_page(trading_pair, symbol, **params)
-        cursor = after
-        if cursor is None and baseline is not None:
-            cursor = self._next_funding_cursor(head)
-        yield self._group_funding_bills(head, symbol), (after, cursor)
+        updated = progress
+        if progress.after_bill_id is None and baseline is not None and len(head) == size:
+            digest = hashlib.sha256(json.dumps(head, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+            complete = progress.head_digest == digest and progress.completed_ms is not None
+            if not complete or now - progress.completed_ms >= CONSTANTS.FUNDING_RECHECK_INTERVAL_MS:
+                updated = progress._replace(after_bill_id=self._next_funding_cursor(head), head_digest=digest, completed_ms=None)
+        yield self._group_funding_bills(head, symbol), (progress, updated)
+        progress = updated
         for _ in range(CONSTANTS.FUNDING_BILL_MAX_PAGES - 1):
-            if cursor is None:
+            if progress.after_bill_id is None:
                 return
-            page = await self._get_funding_bill_page(trading_pair, symbol, after=cursor, **params)
-            following = self._next_funding_cursor(page, cursor)
-            yield self._group_funding_bills(page, symbol), (cursor, following)
-            cursor = following
+            page = await self._get_funding_bill_page(trading_pair, symbol, after=progress.after_bill_id, **params)
+            following = self._next_funding_cursor(page, progress.after_bill_id)
+            # Keep the original digest during a resume. A changed head starts a new sweep after this one.
+            updated = progress._replace(after_bill_id=following, completed_ms=now if following is None else None)
+            yield self._group_funding_bills(page, symbol), (progress, updated)
+            progress = updated
 
     async def _file_funding_archive_pages(self, trading_pair, symbol, baseline, now, archive_end, progress):
         covered = progress.covered_before_ms or 0
-        if covered >= archive_end:
-            return
-        begin = max(baseline, now - HISTORY_MS, covered - OVERLAP_MS)
-        resume = progress.end_ms is not None and progress.end_ms > begin
-        end = progress.end_ms if resume else archive_end
+        floor = max(baseline, now - HISTORY_MS)
+        resume = progress.end_ms is not None and progress.end_ms > floor
+        if resume:
+            end = progress.end_ms
+            recheck = end <= covered
+        else:
+            recheck = covered > floor and now >= (progress.recheck_after_ms or 0)
+            end = covered if recheck else archive_end
+        begin = floor if recheck else max(floor, covered - OVERLAP_MS)
         cursor = progress.after_bill_id if resume else None
-        if begin >= end:
+        if begin >= end or (not recheck and end <= covered):
             return
 
         for _ in range(CONSTANTS.FUNDING_ARCHIVE_MAX_PAGES):
@@ -1454,8 +1476,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 params["after"] = cursor
             page = await self._get_funding_bill_page(trading_pair, symbol, archived=True, **params)
             following = self._next_funding_cursor(page, cursor)
-            updated = (progress._replace(end_ms=end, after_bill_id=following) if following is not None
-                       else progress._replace(covered_before_ms=end, end_ms=None, after_bill_id=None))
+            if following is not None:
+                updated = progress._replace(end_ms=end, after_bill_id=following)
+            else:
+                recheck_after = progress.recheck_after_ms
+                if recheck or recheck_after is None:
+                    recheck_after = now + CONSTANTS.FUNDING_RECHECK_INTERVAL_MS
+                updated = progress._replace(covered_before_ms=max(covered, end), end_ms=None, after_bill_id=None,
+                                            recheck_after_ms=recheck_after)
             yield self._group_funding_bills(page, symbol), (progress, updated)
             if following is None:
                 return

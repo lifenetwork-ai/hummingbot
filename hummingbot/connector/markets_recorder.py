@@ -52,9 +52,12 @@ from hummingbot.model.funding_payment import (
     UNKNOWN_FUNDING_RATE,
     FundingArchiveProgress,
     FundingPayment,
+    FundingRecentProgress,
     ScopedFundingArchive,
+    ScopedFundingBaseline,
     ScopedFundingPage,
     ScopedFundingPayment,
+    ScopedFundingRecent,
     apply_file_funding_plan,
     file_funding_baseline,
     plan_file_funding_payments,
@@ -1889,20 +1892,51 @@ class MarketsRecorder:
             raise cancelled
         return result
 
-    async def okx_funding_checkpoint(self, market, trading_pair):
+    @staticmethod
+    def _file_funding_recent_state(session, scope):
+        recent = session.get(ScopedFundingRecent, scope)
+        if recent is not None:
+            return recent.progress, recent, None
+        legacy = session.get(ScopedFundingPage, scope)
+        return FundingRecentProgress(legacy.after_bill_id if legacy is not None else None), None, legacy
+
+    async def okx_funding_checkpoint(self, market, trading_pair, *, started_ms):
         scope = self._okx_funding_scope(market, trading_pair)
         if scope is None:
             raise ValueError("OKX funding settlement has no verified account scope.")
 
+        def snapshot(session):
+            baseline, _ = file_funding_baseline(session, scope)
+            recent, _, _ = self._file_funding_recent_state(session, scope)
+            archive = session.get(ScopedFundingArchive, scope)
+            return scope, baseline, recent, archive.progress if archive is not None else FundingArchiveProgress()
+
         def read():
             with self._sql_manager.get_new_session() as session:
-                baseline, _ = file_funding_baseline(session, scope)
-                page = session.get(ScopedFundingPage, scope)
-                archive = session.get(ScopedFundingArchive, scope)
-                return (scope, baseline, page.after_bill_id if page is not None else None,
-                        archive.progress if archive is not None else FundingArchiveProgress())
+                return snapshot(session)
 
-        return await self._file_funding_db_call(read)
+        checkpoint = await self._file_funding_db_call(read)
+        if checkpoint[1] != 0:
+            return checkpoint
+        self._verify_okx_funding_recorder(market, scope)
+
+        def repair_zero_baseline():
+            with self._sql_manager.get_new_session() as session, session.begin():
+                session.execute(text("BEGIN IMMEDIATE"))
+                baseline = session.get(ScopedFundingBaseline, scope)
+                if baseline is not None and baseline.timestamp == 0:
+                    payment = ScopedFundingPayment
+                    earliest = session.scalar(select(func.min(payment.timestamp)).filter_by(**scope)
+                                              .where(payment.timestamp > 0))
+                    baseline.timestamp = earliest if earliest is not None else started_ms
+                    for model in (ScopedFundingPage, ScopedFundingRecent, ScopedFundingArchive):
+                        old = session.get(model, scope)
+                        if old is not None:
+                            session.delete(old)
+                    session.flush()
+                return snapshot(session)
+
+        return await self._file_funding_db_call(repair_zero_baseline, write=True)
 
     def _verify_okx_funding_recorder(self, market, scope):
         if market._file_funding_recorder is not self or self._okx_funding_scope(market, scope["symbol"]) != scope:
@@ -1922,16 +1956,15 @@ class MarketsRecorder:
                 session.execute(text("BEGIN IMMEDIATE"))
                 plan = plan_file_funding_payments(session, scope, settlements, observed_timestamp, live=live)
                 if advances_page:
-                    page = session.get(ScopedFundingPage, scope)
-                    current = page.after_bill_id if page is not None else None
+                    current, recent, legacy = self._file_funding_recent_state(session, scope)
                     previous, following = page_progress
                     if current == previous:
-                        if page is None:
-                            session.add(ScopedFundingPage(**scope, after_bill_id=following))
-                        elif following is None:
-                            session.delete(page)
+                        if recent is None:
+                            session.add(ScopedFundingRecent(**scope, **following._asdict()))
                         else:
-                            page.after_bill_id = following
+                            recent.after_bill_id, recent.head_digest, recent.completed_ms = following
+                        if legacy is not None:
+                            session.delete(legacy)
                 if archive_progress is not None:
                     archive = session.get(ScopedFundingArchive, scope)
                     current = archive.progress if archive is not None else FundingArchiveProgress()
@@ -1940,7 +1973,8 @@ class MarketsRecorder:
                         if archive is None:
                             session.add(ScopedFundingArchive(**scope, **following._asdict()))
                         else:
-                            archive.covered_before_ms, archive.end_ms, archive.after_bill_id = following
+                            (archive.covered_before_ms, archive.end_ms,
+                             archive.after_bill_id, archive.recheck_after_ms) = following
                 return apply_file_funding_plan(session, scope, self.config_file_path, plan)
 
         advances_page = page_progress is not None and page_progress[0] != page_progress[1]
