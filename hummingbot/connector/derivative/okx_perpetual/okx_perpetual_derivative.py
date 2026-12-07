@@ -3,7 +3,6 @@ import math
 import time
 from collections import defaultdict
 from decimal import Decimal
-from functools import partial
 from time import monotonic_ns
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
@@ -122,6 +121,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self._legacy_funding_identity_lock = asyncio.Lock()
         self._legacy_funding_poll_locks = defaultdict(asyncio.Lock)
         self._file_funding_recorder = None
+        self._file_funding_started_ms: Dict[str, int] = {}
+        self._file_funding_rate_after: Dict[Tuple[str, str, str], int] = {}
         self._contract_sizes = {}
         self.account_balance_observations = {}
         self.balance_observation_times = {}
@@ -290,6 +291,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             await super().stop_network()
         finally:
             self._legacy_funding_settlements.clear()
+            self._file_funding_started_ms.clear()
+            self._file_funding_rate_after.clear()
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -1283,6 +1286,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         return True
 
     async def _update_legacy_funding_settlement(self, trading_pair: str, fire_event_on_new: bool):
+        recorder = self._file_funding_recorder
+        if recorder is not None and not fire_event_on_new:
+            self._file_funding_started_ms.setdefault(trading_pair, int(time.time() * 1000))
         if not getattr(self, "account_uid", None):
             async with self._legacy_funding_identity_lock:
                 async with asyncio.timeout(CONSTANTS.FUNDING_SNAPSHOT_TIMEOUT_S):
@@ -1291,30 +1297,68 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if not uid:
             raise ValueError("OKX account identity unavailable for legacy funding settlement")
         environment = self.trading_environment
-        recorder = self._file_funding_recorder
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
+        if recorder is not None:
+            await self._update_file_funding_settlement(recorder, trading_pair, symbol, fire_event_on_new)
+            return
+
         settlements = await self._funding_bills_by_timestamp(trading_pair, symbol)
-        if (self.account_uid != uid or self.trading_environment != environment
-                or (recorder is not None and recorder is not self._file_funding_recorder)):
+        if self.account_uid != uid or self.trading_environment != environment or self._file_funding_recorder is not None:
             raise ValueError("OKX funding account or recorder changed during polling")
+        await self._publish_unrecorded_funding(trading_pair, symbol, settlements, fire_event_on_new)
 
-        recorder = self._file_funding_recorder
-        if recorder is None:
-            await self._publish_unrecorded_funding(trading_pair, symbol, settlements, fire_event_on_new)
+    async def _update_file_funding_settlement(self, recorder, trading_pair, symbol, fire_event_on_new):
+        scope, baseline, after = await recorder.okx_funding_checkpoint(self, trading_pair)
+        if not self._owns_file_funding_scope(recorder, scope):
             return
-
-        observed_timestamp = self._last_funding_fee_payment_ts.get(trading_pair)
+        previous_timestamp = self._last_funding_fee_payment_ts.get(trading_pair)
+        started = self._file_funding_started_ms.get(trading_pair)
+        observed_timestamp = previous_timestamp if previous_timestamp is not None else (started if fire_event_on_new else None)
+        lower = baseline if baseline is not None else observed_timestamp
+        try:
+            settlements, following = await self._file_funding_bill_pages(trading_pair, symbol, lower, after)
+        except Exception:
+            if baseline is None and previous_timestamp is None and started is not None:
+                # Keep the start boundary even if the first OKX response never arrives.
+                await recorder.record_okx_funding_bills(self, scope, {}, started, live=False)
+            raise
         changes = await recorder.record_okx_funding_bills(
-            self, trading_pair, settlements, observed_timestamp, live=fire_event_on_new,
-            fetch_rate=partial(self._settled_funding_rate, trading_pair, symbol),
+            self, scope, settlements, observed_timestamp, live=fire_event_on_new, page_progress=(after, following),
         )
-        if self._file_funding_recorder is not recorder or self.account_uid != uid or self.trading_environment != environment:
+        if not self._owns_file_funding_scope(recorder, scope):
             return
+        self._file_funding_started_ms.pop(trading_pair, None)
         self._last_funding_fee_payment_ts[trading_pair] = max(observed_timestamp or 0, max(settlements, default=0))
+        rates = await self._recover_file_funding_rates(recorder, scope, trading_pair, symbol)
+        if not self._owns_file_funding_scope(recorder, scope):
+            return
         if fire_event_on_new:
             for timestamp, (added, total, rate) in sorted(changes.items()):
-                self._publish_funding_payment(trading_pair, timestamp, rate, sum(added.values(), s_decimal_0),
+                self._publish_funding_payment(trading_pair, timestamp, rates.get(timestamp, rate), sum(added.values(), s_decimal_0),
                                               settlement_total=total, already_recorded=True)
+
+    def _owns_file_funding_scope(self, recorder, scope):
+        return (self._file_funding_recorder is recorder and self.account_uid == scope["account_id"]
+                and self.trading_environment == scope["environment"])
+
+    async def _recover_file_funding_rates(self, recorder, scope, trading_pair, symbol):
+        key = (scope["account_id"], scope["environment"], trading_pair)
+        rates = {}
+        try:
+            pending = await recorder.pending_okx_funding_rates(
+                scope, self._file_funding_rate_after.get(key), CONSTANTS.FUNDING_RATE_BATCH_SIZE,
+            )
+            if not pending:
+                self._file_funding_rate_after.pop(key, None)
+            elif self._owns_file_funding_scope(recorder, scope):
+                fetched = await safe_gather(*(self._settled_funding_rate(trading_pair, symbol, stamp) for stamp in pending))
+                rates = {stamp: rate for stamp, rate in zip(pending, fetched) if rate != Decimal("-1")}
+                await recorder.record_okx_funding_rates(self, scope, rates)
+                self._file_funding_rate_after[key] = pending[-1]
+        except Exception:
+            # Funding amounts are committed. A later poll can retry the rate metadata.
+            self.logger().warning("Unable to update recorded OKX funding rates for %s.", trading_pair, exc_info=True)
+        return rates
 
     async def _publish_unrecorded_funding(self, trading_pair, symbol, settlements, fire_event_on_new):
         uid, environment = self.account_uid, self.trading_environment
@@ -1352,22 +1396,68 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                                           settlement_total=sum(bills.values(), s_decimal_0))
 
     async def _funding_bills_by_timestamp(self, trading_pair: str, symbol: str) -> Dict[int, Dict[str, Decimal]]:
+        page = await self._get_funding_bill_page(trading_pair, symbol)
+        return self._group_funding_bills(page, symbol)
+
+    async def _file_funding_bill_pages(self, trading_pair, symbol, baseline, after):
+        size = CONSTANTS.FUNDING_BILL_PAGE_SIZE
+        params = {"limit": size}
+        if baseline:
+            params["begin"] = baseline
+        head = await self._get_funding_bill_page(trading_pair, symbol, **params)
+        if len(head) < size and after is None:
+            return self._group_funding_bills(head, symbol), None
+
+        rows = list(head)
+        # With no previous observation, only follow pages at the first settlement boundary.
+        if baseline is None:
+            newest = max(self._group_funding_bills(head, symbol), default=0)
+            if newest:
+                params["begin"] = newest
+        cursor = after or self._funding_page_cursor(head)
+        for _ in range(CONSTANTS.FUNDING_BILL_MAX_PAGES - 1):
+            page = await self._get_funding_bill_page(trading_pair, symbol, after=cursor, **params)
+            following = self._funding_page_cursor(page) if page else None
+            if following is not None and int(following) >= int(cursor):
+                raise ValueError("OKX funding bill cursor did not move backwards")
+            rows.extend(page)
+            if len(page) < size:
+                return self._group_funding_bills(rows, symbol), None
+            cursor = following
+        return self._group_funding_bills(rows, symbol), cursor
+
+    @staticmethod
+    def _funding_page_cursor(page):
+        identities = [str(bill.get("billId", "")) for bill in page]
+        if any(not identity.isascii() or not identity.isdecimal() for identity in identities):
+            raise ValueError("OKX funding page is missing a bill ID")
+        return min(identities, key=int)
+
+    async def _get_funding_bill_page(self, trading_pair, symbol, **pagination):
         params = {
             "instType": "SWAP",
             "instId": symbol,
-            "type": 8
+            "type": 8,
+            **pagination,
         }
-        raw_response: Dict[str, Any] = await self._api_get(
-            path_url=CONSTANTS.REST_BILLS_DETAILS[CONSTANTS.ENDPOINT],
-            params=params,
-            is_auth_required=True,
-            trading_pair=trading_pair,
-        )
+        async with asyncio.timeout(CONSTANTS.FUNDING_SNAPSHOT_TIMEOUT_S):
+            raw_response: Dict[str, Any] = await self._api_get(
+                path_url=CONSTANTS.REST_BILLS_DETAILS[CONSTANTS.ENDPOINT],
+                params=params,
+                is_auth_required=True,
+                trading_pair=trading_pair,
+            )
         if str(raw_response.get("code", "0")) != "0" or not isinstance(raw_response.get("data"), list):
             raise ValueError("Invalid OKX funding bills response")
+        if "limit" in pagination and len(raw_response["data"]) > pagination["limit"]:
+            raise ValueError("OKX funding bill page exceeds its limit")
+        return raw_response["data"]
+
+    @staticmethod
+    def _group_funding_bills(rows, symbol):
         settlements = {}
         identities = {}
-        for bill in raw_response["data"]:
+        for bill in rows:
             if bill.get("instId") != symbol or bill.get("type") != CONSTANTS.FUNDING_PAYMENT_TYPE:
                 continue
             timestamp = venue_update_ms(bill, field="ts")

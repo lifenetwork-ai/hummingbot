@@ -12,6 +12,7 @@ from sqlalchemy import create_engine, text
 
 from hummingbot.client.config.client_config_map import ClientConfigMap, MarketDataCollectionConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
+from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants as okx_constants
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
@@ -272,6 +273,100 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
             self.assertEqual([True, True], result)
         with self.manager.get_new_session() as session:
             self.assertEqual([-0.06], [row.amount for row in FundingPayment.get_funding_payments(session)])
+            self.assertEqual(2, session.query(ScopedFundingReceipt).count())
+
+    async def test_okx_funding_pagination_resumes_after_restart_and_reads_new_head_bills(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        first, recorder = self._record_okx_funding(pair)
+        rows = [{"instId": f"{pair}-SWAP", "billId": str(i), "ts": str(timestamp + i), "pnl": "0.10", "type": "8"}
+                for i in range(6, 0, -1)]
+        visible = rows[1:]
+        page_requests = []
+
+        async def page(*, params, **_):
+            after = params.get("after")
+            page_requests.append(after)
+            matches = [row for row in visible if after is None or int(row["billId"]) < int(after)]
+            return {"data": matches[:params["limit"]]}
+
+        with patch.object(first, "_api_get", return_value={"data": []}):
+            self.assertTrue(await first._update_funding_payment(pair, fire_event_on_new=False))
+        with (patch.object(okx_constants, "FUNDING_BILL_PAGE_SIZE", 2),
+              patch.object(okx_constants, "FUNDING_BILL_MAX_PAGES", 2)):
+            with (patch.object(first, "_api_get", side_effect=page),
+                  patch.object(first, "_settled_funding_rate", return_value=Decimal("0.001"))):
+                self.assertTrue(await first._update_funding_payment(pair, fire_event_on_new=True))
+            with self.manager.get_new_session() as session:
+                self.assertEqual(4, session.query(ScopedFundingReceipt).count())
+            recorder.remove_market(first)
+
+            visible = rows
+            restarted, _ = self._record_okx_funding(pair)
+            with (patch.object(restarted, "_api_get", side_effect=page),
+                  patch.object(restarted, "_settled_funding_rate", return_value=Decimal("0.001"))):
+                self.assertTrue(await restarted._update_funding_payment(pair, fire_event_on_new=False))
+        self.assertEqual([None, "4", None, "2"], page_requests)
+        with self.manager.get_new_session() as session:
+            self.assertEqual([timestamp + i for i in range(1, 7)],
+                             [row.timestamp for row in FundingPayment.get_funding_payments(session)])
+            self.assertEqual(6, session.query(ScopedFundingReceipt).count())
+
+    async def test_okx_first_lookup_failure_preserves_the_start_boundary_across_restart(self):
+        pair, started = "BTC-USDT", int(time.time() * 1000)
+        market, recorder = self._record_okx_funding(pair)
+        with patch.object(market, "_api_get", side_effect=OSError("OKX account bills temporarily unavailable")):
+            self.assertFalse(await market._update_funding_payment(pair, fire_event_on_new=False))
+        recorder.remove_market(market)
+
+        restarted, _ = self._record_okx_funding(pair)
+        rows = [{"instId": f"{pair}-SWAP", "billId": str(i), "ts": str(stamp), "pnl": "0.10", "type": "8"}
+                for i, stamp in enumerate((started - 3_600_000, started + 3_600_000, started + 7_200_000), start=1)]
+        with (patch.object(restarted, "_api_get", return_value={"data": list(reversed(rows))}),
+              patch.object(restarted, "_settled_funding_rate", return_value=Decimal("0.001"))):
+            self.assertTrue(await restarted._update_funding_payment(pair, fire_event_on_new=False))
+        with self.manager.get_new_session() as session:
+            self.assertEqual([int(row["ts"]) for row in rows[1:]],
+                             [row.timestamp for row in FundingPayment.get_funding_payments(session)])
+
+    async def test_okx_commits_cash_before_rate_fetch_and_repairs_rates_without_bill_replay(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        market, recorder = self._record_okx_funding(pair)
+        rows = [{"instId": f"{pair}-SWAP", "billId": str(i), "ts": str(timestamp + i), "pnl": "-0.10", "type": "8"}
+                for i in (1, 2)]
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+        requests = []
+
+        async def slow_rate(pair, symbol, stamp):
+            requests.append(stamp)
+            if len(requests) == 2:
+                waiting.set()
+            await release.wait()
+            return Decimal("-1")
+
+        with (patch.object(market, "_api_get", side_effect=[{"data": []}, {"data": rows}]),
+              patch.object(market, "_settled_funding_rate", side_effect=slow_rate)):
+            self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=False))
+            update = asyncio.create_task(market._update_funding_payment(pair, fire_event_on_new=True))
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=2)
+                with self.manager.get_new_session() as session:
+                    self.assertEqual([(-0.1, -1.0)] * 2,
+                                     [(row.amount, row.rate) for row in FundingPayment.get_funding_payments(session)])
+            finally:
+                release.set()
+                self.assertTrue(await asyncio.wait_for(update, timeout=2))
+        recorder.remove_market(market)
+
+        restarted, _ = self._record_okx_funding(pair)
+        with (patch.object(restarted, "_api_get", return_value={"data": []}),
+              patch.object(restarted, "_settled_funding_rate", return_value=Decimal("0.001")),
+              patch.object(restarted, "trigger_event", wraps=restarted.trigger_event) as emit):
+            self.assertTrue(await restarted._update_funding_payment(pair, fire_event_on_new=True))
+            emit.assert_not_called()
+        with self.manager.get_new_session() as session:
+            self.assertEqual([(-0.1, 0.001)] * 2,
+                             [(row.amount, row.rate) for row in FundingPayment.get_funding_payments(session)])
             self.assertEqual(2, session.query(ScopedFundingReceipt).count())
 
     async def test_okx_funding_catches_up_all_bills_after_a_rolled_back_write(self):

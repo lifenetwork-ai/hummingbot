@@ -13,7 +13,7 @@ from shutil import move
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import pandas as pd
-from sqlalchemy import and_, bindparam, case, column, func, or_, select, text, true, tuple_, union_all, values
+from sqlalchemy import and_, bindparam, case, column, func, or_, select, text, true, tuple_, union_all, update, values
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import OperationalError
@@ -49,9 +49,12 @@ from hummingbot.logger import HummingbotLogger
 from hummingbot.model.controllers import Controllers
 from hummingbot.model.executors import Executors
 from hummingbot.model.funding_payment import (
+    UNKNOWN_FUNDING_RATE,
     FundingPayment,
+    ScopedFundingPage,
     ScopedFundingPayment,
     apply_file_funding_plan,
+    file_funding_baseline,
     plan_file_funding_payments,
 )
 from hummingbot.model.market_data import MarketData
@@ -1870,44 +1873,92 @@ class MarketsRecorder:
             return dict(account_id=uid, environment=environment, market=market.display_name, symbol=trading_pair)
         return None
 
-    async def record_okx_funding_bills(self, market, trading_pair, settlements, observed_timestamp, *, live, fetch_rate):
+    async def _file_funding_db_call(self, operation, *, write=False):
+        # SQLite's default in-memory pool owns a separate database on each thread.
+        if isinstance(self._sql_manager.engine.pool, SingletonThreadPool):
+            return operation()
+        if not write:
+            return await asyncio.to_thread(operation)
+        result, cancelled = await self._drain_order_write(operation)
+        if cancelled is not None:
+            raise cancelled
+        return result
+
+    async def okx_funding_checkpoint(self, market, trading_pair):
         scope = self._okx_funding_scope(market, trading_pair)
         if scope is None:
             raise ValueError("OKX funding settlement has no verified account scope.")
-        # SQLite's default in-memory pool owns a separate database on each thread.
-        thread_local_db = isinstance(self._sql_manager.engine.pool, SingletonThreadPool)
 
-        def inspect():
+        def read():
+            with self._sql_manager.get_new_session() as session:
+                baseline, _ = file_funding_baseline(session, scope)
+                page = session.get(ScopedFundingPage, scope)
+                return scope, baseline, page.after_bill_id if page is not None else None
+
+        return await self._file_funding_db_call(read)
+
+    def _verify_okx_funding_recorder(self, market, scope):
+        if market._file_funding_recorder is not self or self._okx_funding_scope(market, scope["symbol"]) != scope:
+            raise ValueError("OKX funding account or recorder changed during polling")
+
+    async def record_okx_funding_bills(self, market, scope, settlements, observed_timestamp, *, live, page_progress=None):
+        def needs_write():
             with self._sql_manager.get_new_session() as session:
                 plan = plan_file_funding_payments(session, scope, settlements, observed_timestamp, live=live)
-                return plan.baseline_to_save is not None or bool(plan.changes), plan.new_settlements
+                return plan.baseline_to_save is not None or bool(plan.changes)
 
         def commit():
             with self._sql_manager.get_new_session() as session, session.begin():
                 # Recheck under the write lock so two recorders cannot merge stale totals.
                 session.execute(text("BEGIN IMMEDIATE"))
                 plan = plan_file_funding_payments(session, scope, settlements, observed_timestamp, live=live)
-                if plan.new_settlements - rates.keys():
-                    return None  # Another recorder initialized the scope while we were fetching rates.
-                return apply_file_funding_plan(session, scope, self.config_file_path, plan, rates)
+                if advances_page:
+                    page = session.get(ScopedFundingPage, scope)
+                    current = page.after_bill_id if page is not None else None
+                    previous, following = page_progress
+                    if current == previous:
+                        if page is None:
+                            session.add(ScopedFundingPage(**scope, after_bill_id=following))
+                        elif following is None:
+                            session.delete(page)
+                        else:
+                            page.after_bill_id = following
+                return apply_file_funding_plan(session, scope, self.config_file_path, plan)
 
-        rates = {}
-        while True:
-            needs_write, missing = inspect() if thread_local_db else await asyncio.to_thread(inspect)
-            if not needs_write:
-                return {}
-            for timestamp in sorted(missing - rates.keys()):
-                rates[timestamp] = await fetch_rate(timestamp)
-            if market._file_funding_recorder is not self or self._okx_funding_scope(market, trading_pair) != scope:
-                raise ValueError("OKX funding account or recorder changed during polling")
-            if thread_local_db:
-                changes = commit()
-            else:
-                changes, cancelled = await self._drain_order_write(commit)
-                if cancelled is not None:
-                    raise cancelled
-            if changes is not None:
-                return changes
+        advances_page = page_progress is not None and page_progress[0] != page_progress[1]
+        if not advances_page and not await self._file_funding_db_call(needs_write):
+            return {}
+        self._verify_okx_funding_recorder(market, scope)
+        return await self._file_funding_db_call(commit, write=True)
+
+    async def pending_okx_funding_rates(self, scope, after, limit):
+        payment = ScopedFundingPayment
+        query = (select(payment.timestamp).filter_by(**scope).where(payment.rate == float(UNKNOWN_FUNDING_RATE))
+                 .order_by(payment.timestamp).limit(limit))
+
+        def read():
+            with self._sql_manager.get_new_session() as session:
+                if after is None:
+                    return session.scalars(query).all()
+                pending = session.scalars(query.where(payment.timestamp > after)).all()
+                return pending or session.scalars(query).all()
+
+        return await self._file_funding_db_call(read)
+
+    async def record_okx_funding_rates(self, market, scope, rates):
+        if not rates:
+            return
+        self._verify_okx_funding_recorder(market, scope)
+        payment = ScopedFundingPayment.__table__
+        values = {stamp: float(rate) for stamp, rate in rates.items()}
+
+        def commit():
+            with self._sql_manager.get_new_session() as session, session.begin():
+                session.execute(update(payment).filter_by(**scope)
+                                .where(payment.c.timestamp.in_(values), payment.c.rate == float(UNKNOWN_FUNDING_RATE))
+                                .values(rate=case(values, value=payment.c.timestamp)))
+
+        await self._file_funding_db_call(commit, write=True)
 
     @staticmethod
     def _csv_matches_header(file_path: str, header: tuple) -> bool:

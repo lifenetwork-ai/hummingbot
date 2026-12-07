@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, declarative_base
 from . import HummingbotBase
 
 _FileFundingBase = declarative_base()
+UNKNOWN_FUNDING_RATE = Decimal("-1")
 
 
 class _FundingPaymentColumns:
@@ -56,6 +57,18 @@ class ScopedFundingBaseline(_FileFundingBase):
     timestamp = Column(BigInteger, nullable=False)
 
 
+class ScopedFundingPage(_FileFundingBase):
+    """Resume a partially read OKX bill sweep by verified account and instrument."""
+
+    __tablename__ = "scoped_funding_pages"
+
+    account_id = Column(Text, primary_key=True)
+    environment = Column(Text, primary_key=True)
+    market = Column(Text, primary_key=True)
+    symbol = Column(Text, primary_key=True)
+    after_bill_id = Column(Text, nullable=False)
+
+
 class FileFundingChange(NamedTuple):
     payment: Optional[ScopedFundingPayment]
     added: Dict[str, Decimal]
@@ -67,22 +80,22 @@ class FileFundingPlan(NamedTuple):
     baseline_bills: Dict[str, Decimal]
     changes: Dict[int, FileFundingChange]
 
-    @property
-    def new_settlements(self):
-        return {stamp for stamp, change in self.changes.items() if change.payment is None}
+
+def file_funding_baseline(session, scope):
+    saved = session.get(ScopedFundingBaseline, scope)
+    if saved is not None:
+        return saved.timestamp, True
+    return session.scalar(select(func.min(ScopedFundingPayment.timestamp)).filter_by(**scope)), False
 
 
 def plan_file_funding_payments(session, scope, settlements, observed_timestamp, *, live):
-    saved = session.get(ScopedFundingBaseline, scope)
-    baseline = saved.timestamp if saved is not None else session.scalar(
-        select(func.min(ScopedFundingPayment.timestamp)).filter_by(**scope)
-    )
+    baseline, saved = file_funding_baseline(session, scope)
     if baseline is None:
         baseline = observed_timestamp
     fresh = baseline is None
     if fresh:
         baseline = max(settlements, default=0)
-    to_save = baseline if saved is None else None
+    to_save = baseline if not saved else None
 
     if fresh and not live:
         # Remember the bills at the first observation without importing prior account history.
@@ -117,7 +130,7 @@ def plan_file_funding_payments(session, scope, settlements, observed_timestamp, 
     return FileFundingPlan(to_save, {}, changes)
 
 
-def apply_file_funding_plan(session, scope, config_file_path, plan, new_rates):
+def apply_file_funding_plan(session, scope, config_file_path, plan):
     if plan.baseline_to_save is not None:
         session.add(ScopedFundingBaseline(**scope, timestamp=plan.baseline_to_save))
         session.add_all(ScopedFundingReceipt(**scope, timestamp=plan.baseline_to_save, bill_id=identity, amount=str(amount))
@@ -128,7 +141,7 @@ def apply_file_funding_plan(session, scope, config_file_path, plan, new_rates):
         session.add_all(ScopedFundingReceipt(**scope, timestamp=timestamp, bill_id=identity, amount=str(amount))
                         for identity, amount in added.items())
         if payment is None:
-            rate = new_rates[timestamp]
+            rate = UNKNOWN_FUNDING_RATE
             session.add(ScopedFundingPayment(
                 **scope, timestamp=timestamp, config_file_path=config_file_path, rate=float(rate), amount=float(total),
             ))
