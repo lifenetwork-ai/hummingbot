@@ -235,6 +235,21 @@ def test_check_idempotency_and_confirmed_reset_leave_stopped_with_audit(recoveri
     assert {'recovery_check_requested', 'recovery_check_completed', 'recovery_reset_requested', 'recovery_reset_completed'} <= actions
 
 
+@pytest.mark.parametrize('action', ['recovery_check', 'recovery_reset'])
+def test_recovery_idempotency_receipt_belongs_to_requesting_admin(recovering, action):
+    store, owner = recovering
+    payload = {'expected_version': 0}
+    if action == 'recovery_reset':
+        check = ready_check(store, owner)
+        payload.update(check_id=check['id'], confirmation_token=check['result']['confirmation_token'])
+
+    receipt = store.request(action, 'first-admin', payload, ADMIN, 'original')
+    other_admin = Principal('basic:other', 'basic', 'admin')
+    with pytest.raises(ControlConflict, match='recovery_actor_changed'):
+        store.request(action, 'first-admin', payload, other_admin, 'cross-admin-replay')
+    assert store.request(action, 'first-admin', payload, ADMIN, 'retry')['id'] == receipt['id']
+
+
 def test_stale_control_or_tampered_confirmation_never_clears_halt(recovering):
     store, owner = recovering
     check = ready_check(store, owner)

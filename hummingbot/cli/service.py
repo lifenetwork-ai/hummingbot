@@ -1120,7 +1120,7 @@ class ServiceHost:
 
     def _may_retry_credential_load(self, row):
         recovery = row['recovery_state'] or {}
-        return (row['desired_state'] == 'running' and not self.stop.is_set() and not self.halt_requested
+        return (not self.stop.is_set() and not self.halt_requested
                 and not any(recovery.get(key) for key in ('halt', 'pending_mutations', 'credential_operation')))
 
     @trace_runtime('service.observe')
@@ -1296,10 +1296,15 @@ class ServiceHost:
             self.error = None
             self.halt_requested = False
             retryable_load_failure = False
+            operation = (row["recovery_state"] or {}).get("credential_operation") or {}
+            finishing_stop = (row['desired_state'] == 'stopped' and self.mm_session is not None
+                              and self.mm_session.status == 'stopping' and not operation)
             try:
-                if self.managed_credentials is not None:
+                if finishing_stop and self.managed_credentials is not None:
+                    # A proven Stop does not depend on another credential read.
+                    await self.detach_credential_readers(keep_funding=True)
+                elif self.managed_credentials is not None:
                     previous_versions = self.managed_credentials.versions.copy() if keep_market_data else None
-                    operation = (row["recovery_state"] or {}).get("credential_operation") or {}
                     keep_funding = keep_market_data and not operation
                     await self.detach_credential_readers(keep_funding=keep_funding)
                     if operation.get("action") == "credentials_set":
@@ -1371,21 +1376,18 @@ class ServiceHost:
                 if keep_market_data and not await self.stop_core():
                     raise RuntimeError('Prepared market cleanup did not complete.') from error
                 if retryable_load_failure and self._may_retry_credential_load(row):
-                    # The previous runtime is drained; retry the read with the
-                    # current control/session/owner fences before preparing an engine.
+                    # Retry with the current control, session and owner fences.
                     self.owner.allow_new_orders = False
                     delay = self.availability.fail("configuration", "configuration_unavailable", error, retry=True)
                     self._credential_retry_at = time.monotonic() + delay
-                    self.phase = "credential_waiting"
+                    self.phase = "credential_waiting" if row['desired_state'] == 'running' else "stopped"
                     await self.publish_status(version)
                     return
-                if self.managed_credentials is not None:
-                    operation = (row["recovery_state"] or {}).get("credential_operation") or {}
-                    if operation.get("action") == "credentials_set":
-                        from hummingbot.model.credential_store import CredentialStore
-                        code = getattr(error, "code", "credential_load_failed")
-                        await self.managed_credentials.call(CredentialStore(self.store).finish_set,
-                                                            operation["id"], self.owner.owner_uuid, self.owner.generation, versions={}, error=code)
+                if self.managed_credentials is not None and operation.get("action") == "credentials_set":
+                    from hummingbot.model.credential_store import CredentialStore
+                    code = getattr(error, "code", "credential_load_failed")
+                    await self.managed_credentials.call(CredentialStore(self.store).finish_set,
+                                                        operation["id"], self.owner.owner_uuid, self.owner.generation, versions={}, error=code)
                 self.availability.fail("configuration", "configuration_unavailable", error, operator=True)
                 self.phase, self.error = "halted", type(error).__name__
                 self.log.error("Configuration bootstrap failed type=%s version=%s", self.error, version)
@@ -1399,6 +1401,9 @@ class ServiceHost:
                     change=lambda session, now: setattr(session, "status", "stopped"))
             except ControlConflict:
                 return
+            if self.managed_credentials is not None and not self.managed_credentials.loaded:
+                # A cold owner can finish Stop before loading credentials for idle readers.
+                self._credential_retry_at = time.monotonic()
         if self.start_task is not None and self.start_task.done():
             success = not self.start_task.cancelled() and self.start_task.exception() is None and self.start_task.result()
             self.start_task = None

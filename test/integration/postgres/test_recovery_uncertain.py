@@ -1,5 +1,6 @@
 """Expired unknown sends need an explicit, account-bound recovery review."""
 import asyncio
+from datetime import timedelta
 from random import Random
 from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
@@ -12,7 +13,7 @@ from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core.admin_identity import AccessDenied, Principal
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
-from hummingbot.core.recovery import RecoveryBlocked
+from hummingbot.core.recovery import RecoveryBlocked, fingerprint
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.market_state import MarketState
@@ -22,6 +23,37 @@ from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.runtime_journal import RuntimeCheckpoint, RuntimeJournal, SubmissionAttempt, digest
 
 recovering = _recovering
+
+
+def test_scoped_recovery_overview_keeps_each_admins_review(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    identity = seed_uncertain(store, sell_last=True, lost_receipt=True)
+    other_admin = Principal('basic:other', 'basic', 'admin')
+    reviews = {}
+    for actor in (ADMIN, other_admin):
+        store.request('recovery_check', actor.id, dict(expected_version=0, uncertain_order_id=identity), actor, 'review')
+        claimed = store.claim(owner)
+        snapshot = store.operation_snapshot(claimed['payload'])
+        review = dict(stage='review_required', can_recover=True, confirmation_token='a' * 32,
+                      expires_at=(snapshot['state']['database_now'] + timedelta(seconds=120)).isoformat(),
+                      _private={**claimed['result']['_private'], 'fingerprint': fingerprint(snapshot)})
+        with store.engine.begin() as db:
+            store._finish(db, store._state(db, lock=True), claimed, review, actor)
+        reviews[actor] = claimed['id']
+
+    assert store.latest(uncertain_ids=(identity,))['id'] == reviews[other_admin]
+    for actor, review_id in reviews.items():
+        assert store.latest(uncertain_ids=(identity,), actor=actor)['id'] == review_id
+    assert store.latest(uncertain_ids=(identity,), actor=Principal('basic:third', 'basic', 'admin')) is None
+
+    payload = dict(expected_version=0, uncertain_order_id=identity, check_id=reviews[ADMIN],
+                   confirmation_token='a' * 32, confirm_order_changes=True)
+    receipt = store.request('recovery_reset', 'confirm-first', payload, ADMIN, 'confirm')
+    with pytest.raises(ControlConflict, match='recovery_actor_changed'):
+        store.request('recovery_reset', 'confirm-first', payload, other_admin, 'cross-admin-replay')
+    assert store.request('recovery_reset', 'confirm-first', payload, ADMIN, 'retry')['id'] == receipt['id']
 
 
 def seed_uncertain(store, *, existing_binding=False, api_key='offline', count=1, sell_last=False, lost_receipt=False,

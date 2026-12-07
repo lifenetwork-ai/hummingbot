@@ -234,7 +234,7 @@ class AdminRecoveryAPI:
             codes.append('owner_unavailable')
         if (state['recovery_state'] or {}).get('recovery_operation'):
             codes.append('recovery_operation_in_progress')
-        row = await self.run_database(store.latest, uncertain_ids=identities, drawdown=drawdown)
+        row = await self.run_database(store.latest, uncertain_ids=identities, drawdown=drawdown, actor=actor)
         operation = operation_response(row) if row else None
         reset = bool(operation and operation.can_recover and operation.expires_at is not None
                      and operation.expires_at.timestamp() > float(state['database_now'])

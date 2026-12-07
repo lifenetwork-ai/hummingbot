@@ -194,7 +194,7 @@ class RecoveryStore:
                                                             AdminCommand.id == operation_id, AdminCommand.action.in_(ACTIONS))).mappings().first()
         return dict(row) if row else None
 
-    def latest(self, *, uncertain_ids=(), drawdown=False):
+    def latest(self, *, uncertain_ids=(), drawdown=False, actor=None):
         identity = AdminCommand.payload['uncertain_order_id'].as_string()
         batch = AdminCommand.payload['uncertain_order_ids']
         if len(uncertain_ids) > 1:
@@ -203,6 +203,8 @@ class RecoveryStore:
             scope = identity == uncertain_ids[0]
         else:
             scope = identity.is_(None) & batch.as_string().is_(None)
+        if actor is not None and (uncertain_ids or drawdown):
+            scope &= AdminCommand.result['_private']['actor'] == asdict(actor)
         with self.engine.connect() as connection:
             row = connection.execute(select(AdminCommand).where(AdminCommand.bot_id == self.bot_id,
                                                                 AdminCommand.action.in_(drawdown_rearm.ACTIONS if drawdown else TECHNICAL_ACTIONS),
@@ -279,13 +281,15 @@ class RecoveryStore:
         self._validate_preview(check, payload, state, actor, confirmed_at=row['created_at'])
         self._validate_preview_fingerprint(check, {**snapshot, 'state': state})
 
-    def _existing_request(self, connection, key, digest):
+    def _existing_request(self, connection, key, digest, actor):
         prior = connection.execute(select(AdminCommand).where(
             AdminCommand.bot_id == self.bot_id, AdminCommand.idempotency_key == key)).mappings().first()
         if prior is None:
             return None
         if prior['request_hash'] != digest:
             _conflict('idempotency_key_reused')
+        if ((prior['result'] or {}).get('_private') or {}).get('actor') != asdict(actor):
+            _conflict('recovery_actor_changed')
         return dict(prior)
 
     @staticmethod
@@ -326,12 +330,12 @@ class RecoveryStore:
         with self.engine.begin() as connection:
             actor = self.access.authorize(connection, principal, 'admin')
             if action not in CHECK_ACTIONS:
-                prior = self._existing_request(connection, key, digest)
+                prior = self._existing_request(connection, key, digest, actor)
                 if prior is not None:
                     return prior
             state = self._state(connection, lock=True)
             # Another caller can commit the same key while we wait for authority.
-            prior = self._existing_request(connection, key, digest)
+            prior = self._existing_request(connection, key, digest, actor)
             if prior is not None:
                 return prior
             self._validate_request_state(action, state, payload, identities)

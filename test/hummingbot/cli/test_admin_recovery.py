@@ -145,6 +145,8 @@ async def test_overview_only_offers_actor_bound_confirmation_to_original_admin(m
         body = await result.json()
         assert body['check_available']
         assert body['reset_available'] is (scope == 'unscoped' or (actor_id, account_version) == ('u', 1))
+        assert store.latest.call_args.kwargs['actor'] == Principal(
+            'u', 'google', 'admin', email='boss@example.com', account_version=1)
 
 
 @pytest.mark.asyncio

@@ -1197,7 +1197,7 @@ def running_row(host, controllers, now):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('next_intent', ['retry', 'stop', 'halt'])
+@pytest.mark.parametrize('next_intent', ['retry', 'stop', 'stop_cold', 'halt'])
 async def test_profile_handoff_retries_transient_credential_load_only_while_requested(next_intent):
     host, controllers, _ = await setup_host()
     row = running_row(host, controllers, now=1001)
@@ -1206,11 +1206,19 @@ async def test_profile_handoff_retries_transient_credential_load_only_while_requ
     host.profile_switch = SimpleNamespace(promoted=True, identity=target, automatic=False)
     host.running = True
     host.managed_credentials = SimpleNamespace(
-        versions={'okx': 1}, reload=AsyncMock(side_effect=[TimeoutError(), {'okx': 1}]))
+        loaded=next_intent != 'stop_cold', versions={'okx': 1},
+        reload=AsyncMock(side_effect=[TimeoutError(), {'okx': 1} if next_intent == 'retry' else TimeoutError()]))
     host.detach_credential_readers = AsyncMock()
     host.publish_status = AsyncMock()
     host.start_strategy = AsyncMock(return_value=True)
     host.owner.prepare = AsyncMock()
+
+    async def finish_stop(**fields):
+        fields['change'](host.mm_session, row['database_now'])
+        row['mm_session'] = host.mm_session.model_dump(mode='json')
+        return host.mm_session
+
+    host._update_mm_session = AsyncMock(side_effect=finish_stop)
 
     async def stop_core(*, keep_market_data=False):
         host.running = host.owner.allow_new_orders = False
@@ -1233,15 +1241,15 @@ async def test_profile_handoff_retries_transient_credential_load_only_while_requ
     host.start_strategy.assert_not_called()
 
     host._credential_retry_at = time.monotonic() - 1
-    if next_intent == 'stop':
+    if next_intent in ('stop', 'stop_cold'):
         row.update(desired_state='stopped', control_version=2)
-        row['mm_session']['status'] = 'stopped'
+        row['mm_session']['status'] = 'stopping'
     elif next_intent == 'halt':
         row['recovery_state']['halt'] = True
         host.owner.observe_halt.return_value = True
 
     await host.observe_once()
-    assert host._credential_retry_at is None
+    assert (host._credential_retry_at is not None) is (next_intent == 'stop_cold')
     if next_intent == 'retry':
         assert host.phase == 'starting'
         assert await host.start_task
@@ -1252,6 +1260,17 @@ async def test_profile_handoff_retries_transient_credential_load_only_while_requ
         host.owner.prepare.assert_not_awaited()
         host.start_strategy.assert_not_called()
         assert host.phase == ('halted' if next_intent == 'halt' else 'stopped')
+        if next_intent in ('stop', 'stop_cold'):
+            host._update_mm_session.assert_awaited_once()
+            assert row['mm_session']['status'] == 'stopped'
+            host.managed_credentials.reload.assert_awaited_once()
+            assert host.publish_status.await_args.args == (2,)
+        if next_intent == 'stop_cold':
+            await host.observe_once()
+            assert host.managed_credentials.reload.await_count == 2
+            assert host.phase == 'stopped' and host._credential_retry_at > time.monotonic()
+            host._update_mm_session.assert_awaited_once()
+            host.owner.prepare.assert_not_awaited()
 
 
 @pytest.mark.asyncio
