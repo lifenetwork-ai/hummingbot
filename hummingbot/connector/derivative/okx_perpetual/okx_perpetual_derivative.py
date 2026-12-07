@@ -3,6 +3,7 @@ import math
 import time
 from collections import defaultdict
 from decimal import Decimal
+from functools import partial
 from time import monotonic_ns
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
@@ -1293,6 +1294,30 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         recorder = self._file_funding_recorder
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
         settlements = await self._funding_bills_by_timestamp(trading_pair, symbol)
+        if (self.account_uid != uid or self.trading_environment != environment
+                or (recorder is not None and recorder is not self._file_funding_recorder)):
+            raise ValueError("OKX funding account or recorder changed during polling")
+
+        recorder = self._file_funding_recorder
+        if recorder is None:
+            await self._publish_unrecorded_funding(trading_pair, symbol, settlements, fire_event_on_new)
+            return
+
+        observed_timestamp = self._last_funding_fee_payment_ts.get(trading_pair)
+        changes = await recorder.record_okx_funding_bills(
+            self, trading_pair, settlements, observed_timestamp, live=fire_event_on_new,
+            fetch_rate=partial(self._settled_funding_rate, trading_pair, symbol),
+        )
+        if self._file_funding_recorder is not recorder or self.account_uid != uid or self.trading_environment != environment:
+            return
+        self._last_funding_fee_payment_ts[trading_pair] = max(observed_timestamp or 0, max(settlements, default=0))
+        if fire_event_on_new:
+            for timestamp, (added, total, rate) in sorted(changes.items()):
+                self._publish_funding_payment(trading_pair, timestamp, rate, sum(added.values(), s_decimal_0),
+                                              settlement_total=total, already_recorded=True)
+
+    async def _publish_unrecorded_funding(self, trading_pair, symbol, settlements, fire_event_on_new):
+        uid, environment = self.account_uid, self.trading_environment
         if not settlements:
             self._last_funding_fee_payment_ts.setdefault(trading_pair, 0)
             return
@@ -1312,29 +1337,19 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 if timestamp > previous_timestamp and (initialized or timestamp == latest):
                     new_rates[timestamp] = await self._settled_funding_rate(trading_pair, symbol, timestamp)
 
-        if (self.account_uid != uid or self.trading_environment != environment
-                or (recorder is not None and recorder is not self._file_funding_recorder)):
+        if self.account_uid != uid or self.trading_environment != environment or self._file_funding_recorder is not None:
             raise ValueError("OKX funding account or recorder changed during polling")
-        recorder = self._file_funding_recorder
-        if recorder is not None:
-            changes = recorder.record_okx_funding_bills(self, trading_pair, settlements, new_rates)
-        else:
-            changes = {stamp: (settlements[stamp], sum(settlements[stamp].values(), s_decimal_0), rate)
-                       for stamp, rate in new_rates.items()}
-
-        # The SQLite recorder returns only after the receipts and their totals commit together.
         if latest >= previous_timestamp:
             seen = {**previous.bills, **settlements[latest]} if latest == previous_timestamp else settlements[latest]
             rate = new_rates.get(latest, previous.rate if latest == previous_timestamp else Decimal("-1"))
             self._legacy_funding_settlements[trading_pair] = LegacyFundingSettlement(seen, rate)
             self._last_funding_fee_payment_ts[trading_pair] = latest
-        if fire_event_on_new:
-            for timestamp, (added, total, rate) in sorted(changes.items()):
-                if timestamp == previous_timestamp:
-                    added = {identity: amount for identity, amount in added.items() if identity not in previous.bills}
-                if added:
-                    self._publish_funding_payment(trading_pair, timestamp, rate, sum(added.values(), s_decimal_0),
-                                                  settlement_total=total, already_recorded=recorder is not None)
+        for timestamp, rate in new_rates.items():
+            bills = settlements[timestamp]
+            added = bills.keys() - previous.bills.keys() if timestamp == previous_timestamp else bills.keys()
+            self._publish_funding_payment(trading_pair, timestamp, rate,
+                                          sum((bills[identity] for identity in added), s_decimal_0),
+                                          settlement_total=sum(bills.values(), s_decimal_0))
 
     async def _funding_bills_by_timestamp(self, trading_pair: str, symbol: str) -> Dict[int, Dict[str, Decimal]]:
         params = {

@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 from datetime import datetime
 from decimal import Decimal
-from typing import List, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, Union
 
 import pandas as pd
-from sqlalchemy import BigInteger, Column, Float, Index, Text, inspect, select
+from sqlalchemy import BigInteger, Column, Float, Index, Text, func, inspect, select
 from sqlalchemy.orm import Session, declarative_base
 
 from . import HummingbotBase
@@ -44,7 +44,52 @@ class ScopedFundingReceipt(_FileFundingBase):
     amount = Column(Text, nullable=False)
 
 
-def reconcile_file_funding_payments(session, scope, config_file_path, settlements, new_rates):
+class ScopedFundingBaseline(_FileFundingBase):
+    """Oldest boundary for collecting new settlements in a verified file-mode account."""
+
+    __tablename__ = "scoped_funding_baselines"
+
+    account_id = Column(Text, primary_key=True)
+    environment = Column(Text, primary_key=True)
+    market = Column(Text, primary_key=True)
+    symbol = Column(Text, primary_key=True)
+    timestamp = Column(BigInteger, nullable=False)
+
+
+class FileFundingChange(NamedTuple):
+    payment: Optional[ScopedFundingPayment]
+    added: Dict[str, Decimal]
+    total: Decimal
+
+
+class FileFundingPlan(NamedTuple):
+    baseline_to_save: Optional[int]
+    baseline_bills: Dict[str, Decimal]
+    changes: Dict[int, FileFundingChange]
+
+    @property
+    def new_settlements(self):
+        return {stamp for stamp, change in self.changes.items() if change.payment is None}
+
+
+def plan_file_funding_payments(session, scope, settlements, observed_timestamp, *, live):
+    saved = session.get(ScopedFundingBaseline, scope)
+    baseline = saved.timestamp if saved is not None else session.scalar(
+        select(func.min(ScopedFundingPayment.timestamp)).filter_by(**scope)
+    )
+    if baseline is None:
+        baseline = observed_timestamp
+    fresh = baseline is None
+    if fresh:
+        baseline = max(settlements, default=0)
+    to_save = baseline if saved is None else None
+
+    if fresh and not live:
+        # Remember the bills at the first observation without importing prior account history.
+        return FileFundingPlan(to_save, settlements.get(baseline, {}), {})
+    if not settlements:
+        return FileFundingPlan(to_save, {}, {})
+
     timestamps = tuple(settlements)
     payments = {row.timestamp: row for row in session.scalars(
         select(ScopedFundingPayment).filter_by(**scope).where(ScopedFundingPayment.timestamp.in_(timestamps))
@@ -60,16 +105,28 @@ def reconcile_file_funding_payments(session, scope, config_file_path, settlement
         payment = payments.get(timestamp)
         previous = receipts.get(timestamp, {})
         # Old aggregate-only rows have no evidence of which bills they include.
-        if (payment is None and timestamp not in new_rates) or (payment is not None and not previous):
+        if (payment is None and timestamp < baseline) or (payment is not None and not previous):
             continue
         if any(previous.get(identity, amount) != amount for identity, amount in bills.items()):
             raise ValueError("Conflicting amounts for one OKX funding bill")
         added = {identity: amount for identity, amount in bills.items() if identity not in previous}
         if not added:
             continue
+        total = sum(previous.values(), Decimal(0)) + sum(added.values(), Decimal(0))
+        changes[timestamp] = FileFundingChange(payment, added, total)
+    return FileFundingPlan(to_save, {}, changes)
+
+
+def apply_file_funding_plan(session, scope, config_file_path, plan, new_rates):
+    if plan.baseline_to_save is not None:
+        session.add(ScopedFundingBaseline(**scope, timestamp=plan.baseline_to_save))
+        session.add_all(ScopedFundingReceipt(**scope, timestamp=plan.baseline_to_save, bill_id=identity, amount=str(amount))
+                        for identity, amount in plan.baseline_bills.items())
+
+    changes = {}
+    for timestamp, (payment, added, total) in plan.changes.items():
         session.add_all(ScopedFundingReceipt(**scope, timestamp=timestamp, bill_id=identity, amount=str(amount))
                         for identity, amount in added.items())
-        total = sum(previous.values(), Decimal(0)) + sum(added.values(), Decimal(0))
         if payment is None:
             rate = new_rates[timestamp]
             session.add(ScopedFundingPayment(

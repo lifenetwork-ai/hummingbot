@@ -18,6 +18,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Query, Session, defer, load_only
+from sqlalchemy.pool import SingletonThreadPool
 
 from hummingbot import data_path
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
@@ -47,7 +48,12 @@ from hummingbot.core.submission_admission import QueuedWrite, SubmissionAdmissio
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.controllers import Controllers
 from hummingbot.model.executors import Executors
-from hummingbot.model.funding_payment import FundingPayment, ScopedFundingPayment, reconcile_file_funding_payments
+from hummingbot.model.funding_payment import (
+    FundingPayment,
+    ScopedFundingPayment,
+    apply_file_funding_plan,
+    plan_file_funding_payments,
+)
 from hummingbot.model.market_data import MarketData
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
@@ -1864,15 +1870,44 @@ class MarketsRecorder:
             return dict(account_id=uid, environment=environment, market=market.display_name, symbol=trading_pair)
         return None
 
-    def record_okx_funding_bills(self, market, trading_pair, settlements, new_rates):
+    async def record_okx_funding_bills(self, market, trading_pair, settlements, observed_timestamp, *, live, fetch_rate):
         scope = self._okx_funding_scope(market, trading_pair)
         if scope is None:
             raise ValueError("OKX funding settlement has no verified account scope.")
-        with self._sql_manager.get_new_session() as session, session.begin():
-            # Reserve the writer before reading bills so concurrent connections cannot merge stale totals.
-            session.execute(text("BEGIN IMMEDIATE"))
-            changes = reconcile_file_funding_payments(session, scope, self.config_file_path, settlements, new_rates)
-        return changes
+        # SQLite's default in-memory pool owns a separate database on each thread.
+        thread_local_db = isinstance(self._sql_manager.engine.pool, SingletonThreadPool)
+
+        def inspect():
+            with self._sql_manager.get_new_session() as session:
+                plan = plan_file_funding_payments(session, scope, settlements, observed_timestamp, live=live)
+                return plan.baseline_to_save is not None or bool(plan.changes), plan.new_settlements
+
+        def commit():
+            with self._sql_manager.get_new_session() as session, session.begin():
+                # Recheck under the write lock so two recorders cannot merge stale totals.
+                session.execute(text("BEGIN IMMEDIATE"))
+                plan = plan_file_funding_payments(session, scope, settlements, observed_timestamp, live=live)
+                if plan.new_settlements - rates.keys():
+                    return None  # Another recorder initialized the scope while we were fetching rates.
+                return apply_file_funding_plan(session, scope, self.config_file_path, plan, rates)
+
+        rates = {}
+        while True:
+            needs_write, missing = inspect() if thread_local_db else await asyncio.to_thread(inspect)
+            if not needs_write:
+                return {}
+            for timestamp in sorted(missing - rates.keys()):
+                rates[timestamp] = await fetch_rate(timestamp)
+            if market._file_funding_recorder is not self or self._okx_funding_scope(market, trading_pair) != scope:
+                raise ValueError("OKX funding account or recorder changed during polling")
+            if thread_local_db:
+                changes = commit()
+            else:
+                changes, cancelled = await self._drain_order_write(commit)
+                if cancelled is not None:
+                    raise cancelled
+            if changes is not None:
+                return changes
 
     @staticmethod
     def _csv_matches_header(file_path: str, header: tuple) -> bool:
