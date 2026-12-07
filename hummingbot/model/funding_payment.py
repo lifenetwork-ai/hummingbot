@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 from datetime import datetime
+from decimal import Decimal
 from typing import List, Optional, Union
 
 import pandas as pd
-from sqlalchemy import BigInteger, Column, Float, Index, Text, inspect
+from sqlalchemy import BigInteger, Column, Float, Index, Text, inspect, select
 from sqlalchemy.orm import Session, declarative_base
 
 from . import HummingbotBase
@@ -27,6 +28,58 @@ class ScopedFundingPayment(_FundingPaymentColumns, _FileFundingBase):
 
     account_id = Column(Text, primary_key=True, nullable=False)
     environment = Column(Text, primary_key=True, nullable=False)
+
+
+class ScopedFundingReceipt(_FileFundingBase):
+    __tablename__ = "scoped_funding_receipts"
+    __table_args__ = (Index("idx_scoped_funding_receipts_settlement", "account_id", "environment", "market",
+                            "symbol", "timestamp"),)
+
+    account_id = Column(Text, primary_key=True)
+    environment = Column(Text, primary_key=True)
+    market = Column(Text, primary_key=True)
+    symbol = Column(Text, primary_key=True)
+    bill_id = Column(Text, primary_key=True)
+    timestamp = Column(BigInteger, nullable=False)
+    amount = Column(Text, nullable=False)
+
+
+def reconcile_file_funding_payments(session, scope, config_file_path, settlements, new_rates):
+    timestamps = tuple(settlements)
+    payments = {row.timestamp: row for row in session.scalars(
+        select(ScopedFundingPayment).filter_by(**scope).where(ScopedFundingPayment.timestamp.in_(timestamps))
+    )}
+    receipts = {}
+    for row in session.scalars(
+        select(ScopedFundingReceipt).filter_by(**scope).where(ScopedFundingReceipt.timestamp.in_(timestamps))
+    ):
+        receipts.setdefault(row.timestamp, {})[row.bill_id] = Decimal(row.amount)
+
+    changes = {}
+    for timestamp, bills in settlements.items():
+        payment = payments.get(timestamp)
+        previous = receipts.get(timestamp, {})
+        # Old aggregate-only rows have no evidence of which bills they include.
+        if (payment is None and timestamp not in new_rates) or (payment is not None and not previous):
+            continue
+        if any(previous.get(identity, amount) != amount for identity, amount in bills.items()):
+            raise ValueError("Conflicting amounts for one OKX funding bill")
+        added = {identity: amount for identity, amount in bills.items() if identity not in previous}
+        if not added:
+            continue
+        session.add_all(ScopedFundingReceipt(**scope, timestamp=timestamp, bill_id=identity, amount=str(amount))
+                        for identity, amount in added.items())
+        total = sum(previous.values(), Decimal(0)) + sum(added.values(), Decimal(0))
+        if payment is None:
+            rate = new_rates[timestamp]
+            session.add(ScopedFundingPayment(
+                **scope, timestamp=timestamp, config_file_path=config_file_path, rate=float(rate), amount=float(total),
+            ))
+        else:
+            rate = Decimal(str(payment.rate))
+            payment.amount = float(total)
+        changes[timestamp] = (added, total, rate)
+    return changes
 
 
 class FundingPayment(_FundingPaymentColumns, HummingbotBase):

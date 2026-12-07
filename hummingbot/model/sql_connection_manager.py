@@ -114,7 +114,7 @@ class SQLConnectionManager(TransactionBase):
                     raise ValueError("Configure PostgreSQL through DATABASE_URL; legacy DB modes are unsupported.")
                 self._ensure_nullable_file_cleanup_columns()
                 self._metadata.create_all(self._engine)
-                ScopedFundingPayment.__table__.create(self._engine, checkfirst=True)
+                ScopedFundingPayment.metadata.create_all(self._engine)
 
         self._session_cls = sessionmaker(bind=self._engine)
         self.persistence_healthy = True

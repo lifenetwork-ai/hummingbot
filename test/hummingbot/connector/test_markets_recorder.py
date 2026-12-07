@@ -6,7 +6,7 @@ from typing import Awaitable
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import numpy as np
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from hummingbot.client.config.client_config_map import ClientConfigMap, MarketDataCollectionConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
@@ -19,14 +19,13 @@ from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
     FundingPaymentCompletedEvent,
-    FundingSettlementReconciledEvent,
     MarketEvent,
     OrderFilledEvent,
     SellOrderCreatedEvent,
 )
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.executors import Executors
-from hummingbot.model.funding_payment import FundingPayment
+from hummingbot.model.funding_payment import FundingPayment, ScopedFundingReceipt
 from hummingbot.model.market_data import MarketData
 from hummingbot.model.order import Order
 from hummingbot.model.position import Position
@@ -132,8 +131,7 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
             self.assertEqual(1, len(payments))
             self.assertEqual(-0.06, payments[0].amount)
 
-    async def test_okx_bootstrap_reconciles_funding_record_without_creating_historical_payments(self):
-        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+    def _record_okx_funding(self, pair):
         market = OkxPerpetualDerivative(
             okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
             trading_pairs=[pair], trading_required=False)
@@ -145,31 +143,75 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
             ),
         )
         recorder.start()
+        self.addCleanup(recorder.stop)
+        return market, recorder
+
+    async def test_okx_bootstrap_reconciles_funding_record_without_creating_historical_payments(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        market, recorder = self._record_okx_funding(pair)
         expense = {"instId": f"{pair}-SWAP", "billId": "100", "ts": str(timestamp), "pnl": "-0.10", "type": "8"}
         income = {**expense, "billId": "101", "pnl": "0.04"}
-        history_only = {**expense, "billId": "102", "ts": str(timestamp + 1)}
-        try:
-            market.trigger_event(MarketEvent.FundingPaymentCompleted, FundingPaymentCompletedEvent(
-                timestamp=timestamp, market=market.name, trading_pair=pair, amount=Decimal("-0.10"), funding_rate=Decimal("0.001"),
-            ))
-            with (
-                patch.object(market, "_api_get", side_effect=[
-                    {"data": [income, expense]}, {"data": [income, expense]}, {"data": [history_only]},
-                ]),
-                patch.object(market, "trigger_event", wraps=market.trigger_event) as emit,
-            ):
-                self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=False))
-                self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=True))
-                self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=False))
-                self.assertEqual(
-                    [MarketEvent.FundingSettlementReconciled] * 2,
-                    [call.args[0] for call in emit.call_args_list],
-                )
+        late_income = {**income, "billId": "102", "pnl": "0.02"}
+        history_only = {**expense, "billId": "103", "ts": str(timestamp + 3_600_000)}
+        legacy = {**expense, "billId": "104", "ts": str(timestamp - 3_600_000)}
+        market.trigger_event(MarketEvent.FundingPaymentCompleted, FundingPaymentCompletedEvent(
+            int(legacy["ts"]), market.name, pair, Decimal("-0.07"), Decimal("0.001"),
+        ))
+        with (patch.object(market, "_api_get", return_value={"data": [income, expense]}),
+              patch.object(market, "_settled_funding_rate", return_value=Decimal("0.001"))):
+            self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=True))
+        recorder.remove_market(market)
+        self.assertIsNone(market._file_funding_recorder)
+
+        restarted, _ = self._record_okx_funding(pair)
+        with (
+            patch.object(restarted, "_api_get", side_effect=[
+                {"data": [history_only, expense, legacy]}, {"data": [history_only, late_income]}, {"data": [income, late_income]},
+            ]),
+            patch.object(restarted, "trigger_event", wraps=restarted.trigger_event) as emit,
+        ):
+            self.assertTrue(await restarted._update_funding_payment(pair, fire_event_on_new=False))
             with self.manager.get_new_session() as session:
-                payments = FundingPayment.get_funding_payments(session)
-                self.assertEqual([(timestamp, -0.06, 0.001)], [(row.timestamp, row.amount, row.rate) for row in payments])
-        finally:
-            recorder.stop()
+                self.assertEqual([-0.07, -0.06], [row.amount for row in FundingPayment.get_funding_payments(session)])
+            self.assertTrue(await restarted._update_funding_payment(pair, fire_event_on_new=False))
+            self.assertTrue(await restarted._update_funding_payment(pair, fire_event_on_new=True))
+            emit.assert_not_called()
+        with self.manager.get_new_session() as session:
+            payments = FundingPayment.get_funding_payments(session)
+            self.assertEqual([(int(legacy["ts"]), -0.07, 0.001), (timestamp, -0.04, 0.001)],
+                             [(row.timestamp, row.amount, row.rate) for row in payments])
+            self.assertEqual(3, session.query(ScopedFundingReceipt).count())
+
+    async def test_okx_funding_catches_up_all_bills_after_a_rolled_back_write(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        market, _ = self._record_okx_funding(pair)
+        later = timestamp + 3_600_000
+        expense = {"instId": f"{pair}-SWAP", "billId": "100", "ts": str(timestamp), "pnl": "-0.10", "type": "8"}
+        income = {**expense, "billId": "101", "ts": str(later), "pnl": "0.20"}
+        with self.manager.engine.begin() as db:
+            db.execute(text("CREATE TRIGGER deny_later_funding BEFORE INSERT ON scoped_funding_payments "
+                            f"WHEN NEW.timestamp = {later} BEGIN SELECT RAISE(ABORT, 'test funding fault'); END"))
+        with (
+            patch.object(market, "_api_get", side_effect=[{"data": []}, *[{"data": [income, expense]}] * 3]),
+            patch.object(market, "_settled_funding_rate", return_value=Decimal("0.001")),
+            patch.object(market, "trigger_event", wraps=market.trigger_event) as emit,
+        ):
+            self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=False))
+            self.assertFalse(await market._update_funding_payment(pair, fire_event_on_new=True))
+            emit.assert_not_called()
+            self.assertEqual(0, market._last_funding_fee_payment_ts[pair])
+            with self.manager.get_new_session() as session:
+                self.assertEqual([], FundingPayment.get_funding_payments(session))
+                self.assertEqual(0, session.query(ScopedFundingReceipt).count())
+            with self.manager.engine.begin() as db:
+                db.execute(text("DROP TRIGGER deny_later_funding"))
+            self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=True))
+            self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=True))
+            self.assertEqual([timestamp, later], [call.args[1].timestamp for call in emit.call_args_list])
+        with self.manager.get_new_session() as session:
+            payments = FundingPayment.get_funding_payments(session)
+            self.assertEqual([(timestamp, -0.1), (later, 0.2)], [(row.timestamp, row.amount) for row in payments])
+            self.assertEqual(2, session.query(ScopedFundingReceipt).count())
 
     def test_okx_funding_isolated_by_verified_account_and_environment_with_old_rows_preserved(self):
         pair, timestamp = "BTC-USDT", 1_700_000_000_000
@@ -202,14 +244,16 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
                     timestamp, name, pair, Decimal(amount), Decimal("0.001"),
                 ))
             second = markets[1]
-            second.trigger_event(MarketEvent.FundingSettlementReconciled,
-                                 FundingSettlementReconciledEvent(timestamp, pair, Decimal("0.43")))
+            second.trigger_event(MarketEvent.FundingPaymentCompleted, FundingPaymentCompletedEvent(
+                timestamp, name, pair, Decimal("0.03"), Decimal("0.001"), settlement_total=Decimal("0.43"),
+            ))
             second.account_uid = None
-            second.trigger_event(MarketEvent.FundingSettlementReconciled,
-                                 FundingSettlementReconciledEvent(timestamp, pair, Decimal("99")))
+            second.trigger_event(MarketEvent.FundingPaymentCompleted, FundingPaymentCompletedEvent(
+                timestamp, name, pair, Decimal("99"), Decimal("0.001"),
+            ))
 
             with self.manager.get_new_session() as session:
-                for (uid, environment), amount in zip(scopes, (-0.10, 0.43, 0.70)):
+                for (uid, environment), amount in zip(scopes, (-0.10, 0.40, 0.70)):
                     payments = FundingPayment.get_funding_payments(session, account_id=uid, environment=environment)
                     self.assertEqual([(timestamp, amount)], [(row.timestamp, row.amount) for row in payments])
                 historical = session.query(FundingPayment).one()

@@ -549,7 +549,7 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
 
     def _publish_funding_payment(
         self, trading_pair: str, timestamp: int, funding_rate: Decimal, payment_amount: Decimal,
-        *, settlement_total: Optional[Decimal] = None,
+        *, settlement_total: Optional[Decimal] = None, already_recorded: bool = False,
     ):
         action: str = "paid" if payment_amount < s_decimal_0 else "received"
         self.logger().info(f"Funding payment of {abs(payment_amount)} {action} on {trading_pair} market.")
@@ -562,5 +562,6 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
                 trading_pair=trading_pair,
                 amount=payment_amount,
                 settlement_total=settlement_total,
+                already_recorded=already_recorded,
             ),
         )

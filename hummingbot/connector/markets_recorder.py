@@ -13,7 +13,7 @@ from shutil import move
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import pandas as pd
-from sqlalchemy import and_, bindparam, case, column, func, or_, select, text, true, tuple_, union_all, update, values
+from sqlalchemy import and_, bindparam, case, column, func, or_, select, text, true, tuple_, union_all, values
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import OperationalError
@@ -31,7 +31,6 @@ from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
     FundingPaymentCompletedEvent,
-    FundingSettlementReconciledEvent,
     MarketEvent,
     MarketOrderFailureEvent,
     OrderCancelledEvent,
@@ -48,7 +47,7 @@ from hummingbot.core.submission_admission import QueuedWrite, SubmissionAdmissio
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.controllers import Controllers
 from hummingbot.model.executors import Executors
-from hummingbot.model.funding_payment import FundingPayment, ScopedFundingPayment
+from hummingbot.model.funding_payment import FundingPayment, ScopedFundingPayment, reconcile_file_funding_payments
 from hummingbot.model.market_data import MarketData
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
@@ -140,7 +139,6 @@ class MarketsRecorder:
             (MarketEvent.SellOrderCompleted, self._complete_order_forwarder),
             (MarketEvent.OrderExpired, self._expire_order_forwarder),
             (MarketEvent.FundingPaymentCompleted, self._funding_payment_forwarder),
-            (MarketEvent.FundingSettlementReconciled, self._funding_payment_forwarder),
             (MarketEvent.RangePositionLiquidityAdded, self._update_range_position_forwarder),
             (MarketEvent.RangePositionLiquidityRemoved, self._update_range_position_forwarder),
         ]
@@ -508,10 +506,21 @@ class MarketsRecorder:
 
     def start(self):
         for market in self._markets:
-            for event_pair in self._event_pairs:
-                market.add_listener(event_pair[0], event_pair[1])
+            self._attach_market_listeners(market)
         if self._market_data_collection_config.market_data_collection_enabled:
             self._start_market_data_recording()
+
+    def _attach_market_listeners(self, market):
+        for event_tag, listener in self._event_pairs:
+            market.add_listener(event_tag, listener)
+        if market.display_name == "okx_perpetual" and self._sql_manager.engine.dialect.name == "sqlite":
+            market._file_funding_recorder = self
+
+    def _detach_market_listeners(self, market):
+        for event_tag, listener in self._event_pairs:
+            market.remove_listener(event_tag, listener)
+        if getattr(market, "_file_funding_recorder", None) is self:
+            market._file_funding_recorder = None
 
     def _uses_reconstruction_history(self, market):
         # OKX trackers use their in-flight trade identities. PostgreSQL owns
@@ -536,24 +545,17 @@ class MarketsRecorder:
 
             self._restore_reconstruction_history(market)
 
-            # Add event listeners
-            for event_pair in self._event_pairs:
-                market.add_listener(event_pair[0], event_pair[1])
+            self._attach_market_listeners(market)
 
     def remove_market(self, market: ConnectorBase):
         """Remove a market/connector dynamically."""
         if market in self._markets:
-            # Remove event listeners
-            for event_pair in self._event_pairs:
-                market.remove_listener(event_pair[0], event_pair[1])
-
-            # Remove from markets list
+            self._detach_market_listeners(market)
             self._markets.remove(market)
 
     def stop(self):
         for market in self._markets:
-            for event_pair in self._event_pairs:
-                market.remove_listener(event_pair[0], event_pair[1])
+            self._detach_market_listeners(market)
         if self._market_data_collection_task is not None:
             self._market_data_collection_task.cancel()
 
@@ -1806,14 +1808,13 @@ class MarketsRecorder:
     def _did_complete_funding_payment(self,
                                       event_tag: int,
                                       market: ConnectorBase,
-                                      evt: Union[FundingPaymentCompletedEvent, FundingSettlementReconciledEvent]):
+                                      evt: FundingPaymentCompletedEvent):
         if threading.current_thread() != threading.main_thread():
             self._ev_loop.call_soon_threadsafe(self._did_complete_funding_payment, event_tag, market, evt)
             return
 
-        if getattr(market, "funding_bills_managed", False) is True:
-            # The owner service persists identified bills, including idle/backfill
-            # periods. A legacy event must not count that same payment twice.
+        # Identified bills are already persisted by the file recorder or owner service.
+        if evt.already_recorded or getattr(market, "funding_bills_managed", False) is True:
             return
 
         timestamp: float = evt.timestamp
@@ -1828,10 +1829,6 @@ class MarketsRecorder:
                     FundingPayment.timestamp == timestamp,
                     FundingPayment.market == market.display_name,
                     FundingPayment.symbol == evt.trading_pair).one_or_none()
-                if isinstance(evt, FundingSettlementReconciledEvent):
-                    if payment_record is not None:
-                        payment_record.amount = float(evt.amount)
-                    return
                 settlement_total = evt.settlement_total
                 if payment_record is None:
                     funding_payment_record: FundingPayment = FundingPayment(timestamp=timestamp,
@@ -1848,29 +1845,34 @@ class MarketsRecorder:
                         payment_record.rate = evt.funding_rate
 
     def _record_scoped_okx_funding_payment(self, session, market, evt):
-        uid = getattr(market, "account_uid", None)
-        environment = getattr(market, "trading_environment", None)
-        if not isinstance(uid, str) or not uid or environment not in ("demo", "live"):
+        scope = self._okx_funding_scope(market, evt.trading_pair)
+        if scope is None:
             self.logger().warning("OKX funding settlement has no verified account scope.")
             return
 
         table = ScopedFundingPayment.__table__
-        keys = dict(account_id=uid, environment=environment, market=market.display_name,
-                    symbol=evt.trading_pair, timestamp=evt.timestamp)
-        if isinstance(evt, FundingSettlementReconciledEvent):
-            session.execute(update(table).filter_by(**keys).values(amount=float(evt.amount)))
-            return
-
         amount = float(evt.amount if evt.settlement_total is None else evt.settlement_total)
-        insert = sqlite_insert(table).values(**keys, config_file_path=self.config_file_path, rate=evt.funding_rate, amount=amount)
-        columns = list(table.primary_key.columns)
-        if evt.settlement_total is None:
-            session.execute(insert.on_conflict_do_nothing(index_elements=columns))
-        else:
-            replacements = {"amount": amount}
-            if evt.funding_rate != Decimal("-1"):
-                replacements["rate"] = evt.funding_rate
-            session.execute(insert.on_conflict_do_update(index_elements=columns, set_=replacements))
+        insert = sqlite_insert(table).values(**scope, timestamp=evt.timestamp, config_file_path=self.config_file_path,
+                                             rate=evt.funding_rate, amount=amount)
+        session.execute(insert.on_conflict_do_nothing(index_elements=list(table.primary_key.columns)))
+
+    @staticmethod
+    def _okx_funding_scope(market, trading_pair):
+        uid = getattr(market, "account_uid", None)
+        environment = getattr(market, "trading_environment", None)
+        if isinstance(uid, str) and uid and environment in ("demo", "live"):
+            return dict(account_id=uid, environment=environment, market=market.display_name, symbol=trading_pair)
+        return None
+
+    def record_okx_funding_bills(self, market, trading_pair, settlements, new_rates):
+        scope = self._okx_funding_scope(market, trading_pair)
+        if scope is None:
+            raise ValueError("OKX funding settlement has no verified account scope.")
+        with self._sql_manager.get_new_session() as session, session.begin():
+            # Reserve the writer before reading bills so concurrent connections cannot merge stale totals.
+            session.execute(text("BEGIN IMMEDIATE"))
+            changes = reconcile_file_funding_payments(session, scope, self.config_file_path, settlements, new_rates)
+        return changes
 
     @staticmethod
     def _csv_matches_header(file_path: str, header: tuple) -> bool:
