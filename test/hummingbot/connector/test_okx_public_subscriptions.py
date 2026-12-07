@@ -211,7 +211,11 @@ async def test_okx_plain_text_heartbeat_keeps_delivering_json_events(stream):
         source = source_class(["BTC-USDT"], MagicMock(), MagicMock())
     try:
         with pytest.raises(asyncio.CancelledError):
-            if stream.endswith("-private"):
+            if stream == "perpetual-private":
+                output = asyncio.Queue()
+                await source._process_websocket_messages(assistant, output, MagicMock(), asyncio.get_running_loop().create_future(),
+                                                         replacing=False)
+            elif stream == "spot-private":
                 output = asyncio.Queue()
                 await source._process_websocket_messages(assistant, output)
             else:

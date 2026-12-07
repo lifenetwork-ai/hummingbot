@@ -1,5 +1,5 @@
 import asyncio
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 from hummingbot.connector.derivative.okx_perpetual import (
     okx_perpetual_constants as CONSTANTS,
@@ -12,6 +12,12 @@ from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest, 
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 from hummingbot.logger import HummingbotLogger
+
+
+class PrivateStreamConnection(NamedTuple):
+    task: asyncio.Task
+    ready: asyncio.Future
+    upgrade_notice: asyncio.Future
 
 
 class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
@@ -71,14 +77,45 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
             raise
 
     async def _listen_for_user_stream_on_url(self, url: str, output: asyncio.Queue):
+        loop = asyncio.get_running_loop()
+
+        def start_connection(*, replaces=None):
+            ready = loop.create_future()
+            upgrade_notice = loop.create_future()
+
+            def confirmed():
+                ready.set_result(None)
+                if replaces is not None:
+                    replaces.task.cancel()
+
+            task = asyncio.create_task(self._run_private_stream(
+                url, output, confirmed, upgrade_notice, replacing=replaces is not None,
+            ))
+            return PrivateStreamConnection(task, ready, upgrade_notice)
+
         while True:
-            # A failed connection attempt must not clean up the previous
-            # iteration's already-disconnected/removed assistant.
-            ws: Optional[WSAssistant] = None
+            active = start_connection()
+            replacement = None
+            retired = None
             try:
-                ws = await self._get_connected_websocket_assistant(url)
-                await self._subscribe_to_channels(ws, url)
-                await self._process_websocket_messages(websocket_assistant=ws, queue=output)
+                while True:
+                    await asyncio.wait((active.task, active.upgrade_notice), return_when=asyncio.FIRST_COMPLETED)
+                    if active.task.done():
+                        await active.task
+                        break
+
+                    replacement = start_connection(replaces=active)
+                    await asyncio.wait((active.task, replacement.task, replacement.ready), return_when=asyncio.FIRST_COMPLETED)
+                    if replacement.ready.done() or active.task.done():
+                        retired, active, replacement = active, replacement, None
+                        await asyncio.shield(asyncio.gather(retired.task, return_exceptions=True))
+                        retired = None
+                        continue
+
+                    await asyncio.gather(replacement.task, return_exceptions=True)
+                    replacement = None
+                    self.logger().warning("OKX private WebSocket replacement failed. Retrying while the current socket is active.")
+                    await asyncio.wait((active.task,), timeout=5)
                 continue
             except asyncio.CancelledError:
                 raise
@@ -87,10 +124,26 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                     f"Unexpected error while listening to user stream {url}. Retrying after 5 seconds..."
                 )
             finally:
-                if ws in self._ws_assistants:
-                    self._ws_assistants.remove(ws)
-                await self._on_user_stream_interruption(ws)
+                tasks = [connection.task for connection in (active, replacement, retired) if connection is not None]
+                for task in tasks:
+                    if not task.cancelling():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
             await self._sleep(5.0)
+
+    async def _run_private_stream(self, url, output, confirmed, upgrade_notice, *, replacing):
+        ws = None
+        try:
+            # The candidate must release its socket even if the upgrade handshake stalls.
+            handshake_timeout = CONSTANTS.SECONDS_TO_WAIT_TO_RECEIVE_MESSAGE if replacing else None
+            async with asyncio.timeout(handshake_timeout):
+                ws = await self._get_connected_websocket_assistant(url)
+                await self._subscribe_to_channels(ws, url)
+            await self._process_websocket_messages(ws, output, confirmed, upgrade_notice, replacing=replacing)
+        finally:
+            if ws in self._ws_assistants:
+                self._ws_assistants.remove(ws)
+            await self._on_user_stream_interruption(ws)
 
     async def _get_connected_websocket_assistant(self, ws_url: str) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
@@ -133,14 +186,18 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
             )
             raise
 
-    async def _process_websocket_messages(self, websocket_assistant: WSAssistant, queue: asyncio.Queue):
+    async def _process_websocket_messages(self, websocket_assistant, queue, confirmed, upgrade_notice, *, replacing):
         pending = set(self._PRIVATE_CHANNELS.items())
         async with asyncio.timeout(self._PRIVATE_SUBSCRIPTION_TIMEOUT) as deadline:
             async for event in iter_websocket_events(websocket_assistant):
                 event_type = event.get("event")
                 if event_type == "notice" and str(event.get("code")) == "64008":
-                    self.logger().info("OKX announced a private WebSocket upgrade. Reconnecting.")
-                    return
+                    if pending:
+                        raise ConnectionError("OKX private socket will close before subscriptions were confirmed.")
+                    if not upgrade_notice.done():
+                        self.logger().info("OKX announced a private WebSocket upgrade. Preparing a replacement.")
+                        upgrade_notice.set_result(None)
+                    continue
                 if event_type in {"error", "channel-conn-count-error"}:
                     raise ConnectionError(f"OKX private subscription rejected ({event_type}).")
                 if pending and event_type == "subscribe":
@@ -150,8 +207,10 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                     if not pending:
                         deadline.reschedule(None)
                         self._ws_assistants.append(websocket_assistant)
+                        confirmed()
                         self.logger().info("Subscribed to private account, positions and orders channels.")
-                await self._process_event_message(event, queue)
+                if not (replacing and pending and self._ws_assistants):
+                    await self._process_event_message(event, queue)
         if pending:
             raise ConnectionError("OKX private socket ended before subscriptions were confirmed.")
 

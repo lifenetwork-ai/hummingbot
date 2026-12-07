@@ -77,12 +77,9 @@ class OkxPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
             arg["instType"] = "SWAP"
         return json.dumps({"event": "subscribe", "arg": arg})
 
-    def _raise_exception(self, exception_class):
-        raise exception_class
-
-    def _create_exception_and_unlock_test_with_event(self, exception):
+    async def _pause_at_retry(self, _delay):
         self.resume_test_event.set()
-        raise exception
+        await asyncio.Event().wait()
 
     @patch("aiohttp.ClientSession.ws_connect", new_callable=AsyncMock)
     async def test_listening_process_authenticates_and_subscribes_to_events(self, ws_connect_mock):
@@ -144,6 +141,7 @@ class OkxPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
     async def test_listen_for_user_stream_authentication_failure(self, ws_connect_mock):
         messages = asyncio.Queue()
         ws_connect_mock.return_value = self.mocking_assistant.create_websocket_mock()
+        self.data_source._sleep = self._pause_at_retry
 
         self.listening_task = asyncio.get_event_loop().create_task(
             self.data_source._listen_for_user_stream_on_url("test_url", messages))
@@ -151,7 +149,7 @@ class OkxPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
             ws_connect_mock.return_value,
             self._authentication_response(False))
 
-        await self.mocking_assistant.run_until_all_aiohttp_messages_delivered(ws_connect_mock.return_value)
+        await asyncio.wait_for(self.resume_test_event.wait(), 2)
 
         self.assertTrue(self._is_logged("ERROR", "Error authenticating the private websocket connection"))
         self.assertTrue(
@@ -180,15 +178,15 @@ class OkxPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
 
     @patch("aiohttp.ClientSession.ws_connect", new_callable=AsyncMock)
     async def test_listen_for_user_stream_connection_failed(self, mock_ws):
-        mock_ws.side_effect = lambda *arg, **kwars: self._create_exception_and_unlock_test_with_event(
-            Exception("TEST ERROR."))
+        mock_ws.side_effect = OSError("TEST ERROR.")
+        self.data_source._sleep = self._pause_at_retry
 
         msg_queue = asyncio.Queue()
         self.listening_task = self.local_event_loop.create_task(
             self.data_source._listen_for_user_stream_on_url("test_url", msg_queue)
         )
 
-        await self.resume_test_event.wait()
+        await asyncio.wait_for(self.resume_test_event.wait(), 2)
 
         self.assertTrue(
             self._is_logged(

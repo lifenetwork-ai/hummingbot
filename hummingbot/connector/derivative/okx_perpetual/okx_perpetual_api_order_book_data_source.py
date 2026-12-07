@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 
 class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrderBookDataSource):
+    _FUNDING_PRICE_MAX_AGE_MS = 15_000
+    _FUNDING_RATE_MAX_AGE_MS = 120_000
     _PAIR_CHANNELS = (
         CONSTANTS.WS_TRADES_CHANNEL,
         CONSTANTS.WS_ORDER_BOOK_400_DEPTH_100_MS_EVENTS_CHANNEL,
@@ -134,6 +136,15 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
 
     # 3 - Get Funding Info REST
     async def get_funding_info(self, trading_pair: str) -> FundingInfo:
+        try:
+            return await self._get_rest_funding_info(trading_pair)
+        except Exception:
+            cached = self._recent_funding_info(trading_pair)
+            if cached is None:
+                raise
+            return cached
+
+    async def _get_rest_funding_info(self, trading_pair: str) -> FundingInfo:
         funding_info_response = await self._request_complete_funding_info(trading_pair)
         index_data, mark_data, funding_data = (response["data"][0] for response in funding_info_response)
         index = FundingInfoUpdate(trading_pair, index_price=Decimal(str(index_data["idxPx"])))
@@ -153,6 +164,28 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
         if trading_pair in self._trading_pairs:
             index_at, index = self._merge_funding_seed(index, CONSTANTS.WS_INDEX_TICKERS_CHANNEL, index_at)
             funding_at, funding = self._merge_funding_seed(funding, CONSTANTS.WS_FUNDING_INFO_CHANNEL, funding_at)
+        return self._funding_info_from_observations(trading_pair, (index_at, index), (mark_price, mark_at), (funding_at, funding))
+
+    def _recent_funding_info(self, trading_pair: str) -> Optional[FundingInfo]:
+        observations = self._funding_observations.get(trading_pair, {})
+        index = observations.get(CONSTANTS.WS_INDEX_TICKERS_CHANNEL)
+        funding = observations.get(CONSTANTS.WS_FUNDING_INFO_CHANNEL)
+        mark = self.mark_price_observation(trading_pair)
+        if index is None or mark is None or funding is None:
+            return None
+        now_ms = time.time_ns() // 1_000_000
+        if (not 0 <= now_ms - index[0] <= self._FUNDING_PRICE_MAX_AGE_MS
+                or not 0 <= now_ms - mark[1] <= self._FUNDING_PRICE_MAX_AGE_MS
+                or not 0 <= now_ms - funding[0] <= self._FUNDING_RATE_MAX_AGE_MS
+                or funding[1].next_funding_utc_timestamp * 1_000 <= now_ms):
+            return None
+        return self._funding_info_from_observations(trading_pair, index, mark, funding)
+
+    @staticmethod
+    def _funding_info_from_observations(trading_pair, index_observation, mark_observation, rate_observation) -> FundingInfo:
+        index_at, index = index_observation
+        mark_price, mark_at = mark_observation
+        funding_at, funding = rate_observation
         return FundingInfo(
             trading_pair=trading_pair,
             index_price=index.index_price,

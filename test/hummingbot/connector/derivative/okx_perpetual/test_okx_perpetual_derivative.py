@@ -145,6 +145,30 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
             self.assertEqual(symbol, request.await_args_list[0].kwargs["params"]["instId"])
             self.assertEqual(3, request.await_count)
 
+    async def test_late_funding_bill_at_same_timestamp_corrects_the_settlement_once(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[pair], trading_required=False)
+        symbol = f"{pair}-SWAP"
+        expense = {"billId": "200", "instId": symbol, "ts": str(timestamp), "type": "8", "pnl": "-0.10"}
+        income = {**expense, "billId": "201", "pnl": "0.04"}
+        history = {"code": "0", "data": [
+            {"instId": symbol, "fundingTime": str(timestamp), "realizedRate": "0.001"},
+        ]}
+        with (
+            patch.object(connector, "_api_get", side_effect=[
+                {"data": [expense]}, history, {"data": [income]}, {"data": [income, expense]},
+            ]),
+            patch.object(connector, "trigger_event") as emit,
+        ):
+            for _ in range(3):
+                self.assertTrue(await connector._update_funding_payment(pair, fire_event_on_new=True))
+            first, correction = [call.args[1] for call in emit.call_args_list]
+            self.assertEqual((Decimal("-0.10"), Decimal("-0.10")), (first.amount, first.settlement_total))
+            self.assertEqual((Decimal("0.04"), Decimal("-0.06")), (correction.amount, correction.settlement_total))
+            self.assertEqual((timestamp, Decimal("0.001")), (correction.timestamp, correction.funding_rate))
+
     async def test_healthy_pair_receives_live_marks_while_another_pairs_initial_read_is_stalled(self):
         slow, healthy = "BTC-USDT", "ETH-USDT"
         connector = OkxPerpetualDerivative(

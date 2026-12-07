@@ -962,6 +962,32 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
                     funding = await source.get_funding_info(self.trading_pair)
                     self.assertEqual(Decimal("108"), funding.mark_price)
 
+    async def test_funding_rest_failure_requires_a_complete_fresh_cache(self):
+        source = self.data_source
+        timestamp = time.time_ns() // 1_000_000
+        funding_frame = {"fundingRate": "0.001", "fundingTime": str(timestamp + 3_600_000)}
+
+        async def receive(channel, instrument, fields, stamp=timestamp):
+            await source._process_message_for_unknown_channel(
+                {"arg": {"channel": channel, "instId": instrument},
+                 "data": [{"instId": instrument, "ts": str(stamp), **fields}]},
+                None,
+            )
+
+        with patch.object(source, "_request_complete_funding_info", side_effect=OSError("REST unavailable")):
+            await receive("index-tickers", self.trading_pair, {"idxPx": "100"})
+            await receive("funding-rate", self.ex_trading_pair, funding_frame)
+            await receive("mark-price", self.ex_trading_pair, {"markPx": "101"}, timestamp - 30_000)
+            with self.assertRaises(OSError):
+                await source.get_funding_info(self.trading_pair)
+            await receive("mark-price", self.ex_trading_pair, {"markPx": "102"})
+            cached = await source.get_funding_info(self.trading_pair)
+            self.assertEqual((Decimal("100"), Decimal("102"), Decimal("0.001")),
+                             (cached.index_price, cached.mark_price, cached.rate))
+            await receive("funding-rate", self.ex_trading_pair, {**funding_frame, "fundingTime": str(timestamp - 1)})
+            with self.assertRaises(OSError):
+                await source.get_funding_info(self.trading_pair)
+
     async def test_mark_updates_funding_info_without_a_funding_or_index_frame(self):
         timestamp = 1_700_000_000_000
         for price, stamp in (("101", timestamp - 1), ("108", timestamp), ("99", timestamp - 1),

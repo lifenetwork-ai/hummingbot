@@ -541,19 +541,26 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
         prev_timestamp = self._last_funding_fee_payment_ts.get(trading_pair, 0)
 
         if timestamp > prev_timestamp and fire_event_on_new:
-            action: str = "paid" if payment_amount < s_decimal_0 else "received"
-            self.logger().info(f"Funding payment of {abs(payment_amount)} {action} on {trading_pair} market.")
-            self.trigger_event(
-                MarketEvent.FundingPaymentCompleted,
-                FundingPaymentCompletedEvent(
-                    timestamp=timestamp,
-                    market=self.name,
-                    funding_rate=funding_rate,
-                    trading_pair=trading_pair,
-                    amount=payment_amount,
-                ),
-            )
+            self._publish_funding_payment(trading_pair, timestamp, funding_rate, payment_amount)
             self._last_funding_fee_payment_ts[trading_pair] = timestamp
 
         if trading_pair not in self._last_funding_fee_payment_ts:
             self._last_funding_fee_payment_ts[trading_pair] = timestamp
+
+    def _publish_funding_payment(
+        self, trading_pair: str, timestamp: int, funding_rate: Decimal, payment_amount: Decimal,
+        *, settlement_total: Optional[Decimal] = None,
+    ):
+        action: str = "paid" if payment_amount < s_decimal_0 else "received"
+        self.logger().info(f"Funding payment of {abs(payment_amount)} {action} on {trading_pair} market.")
+        self.trigger_event(
+            MarketEvent.FundingPaymentCompleted,
+            FundingPaymentCompletedEvent(
+                timestamp=timestamp,
+                market=self.name,
+                funding_rate=funding_rate,
+                trading_pair=trading_pair,
+                amount=payment_amount,
+                settlement_total=settlement_total,
+            ),
+        )

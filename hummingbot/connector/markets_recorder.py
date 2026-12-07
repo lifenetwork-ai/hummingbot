@@ -1822,14 +1822,19 @@ class MarketsRecorder:
                     FundingPayment.timestamp == timestamp,
                     FundingPayment.market == market.display_name,
                     FundingPayment.symbol == evt.trading_pair).one_or_none()
+                settlement_total = evt.settlement_total
                 if payment_record is None:
                     funding_payment_record: FundingPayment = FundingPayment(timestamp=timestamp,
                                                                             config_file_path=self.config_file_path,
                                                                             market=market.display_name,
                                                                             rate=evt.funding_rate,
                                                                             symbol=evt.trading_pair,
-                                                                            amount=float(evt.amount))
+                                                                            amount=float(evt.amount if settlement_total is None else settlement_total))
                     session.add(funding_payment_record)
+                elif settlement_total is not None:
+                    # Corrections carry the absolute net, so replaying one is idempotent.
+                    payment_record.amount = float(settlement_total)
+                    payment_record.rate = evt.funding_rate
 
     @staticmethod
     def _csv_matches_header(file_path: str, header: tuple) -> bool:

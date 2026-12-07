@@ -17,12 +17,14 @@ from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
+    FundingPaymentCompletedEvent,
     MarketEvent,
     OrderFilledEvent,
     SellOrderCreatedEvent,
 )
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.executors import Executors
+from hummingbot.model.funding_payment import FundingPayment
 from hummingbot.model.market_data import MarketData
 from hummingbot.model.order import Order
 from hummingbot.model.position import Position
@@ -109,6 +111,24 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(self.config_file_path, recorder.config_file_path)
         self.assertEqual(self.strategy_name, recorder.strategy_name)
         self.assertIsInstance(recorder.logger(), HummingbotLogger)
+
+    def test_funding_correction_replaces_net_and_is_idempotent(self):
+        recorder = MarketsRecorder(
+            sql=self.manager, markets=[self], config_file_path=self.config_file_path, strategy_name=self.strategy_name,
+            market_data_collection=MarketDataCollectionConfigMap(
+                market_data_collection_enabled=False, market_data_collection_interval=60, market_data_collection_depth=20,
+            ),
+        )
+        metadata = dict(timestamp=1_700_000_000_000, market=self.display_name, trading_pair=self.trading_pair,
+                        funding_rate=Decimal("0.001"))
+        first = FundingPaymentCompletedEvent(**metadata, amount=Decimal("-0.10"))
+        correction = FundingPaymentCompletedEvent(**metadata, amount=Decimal("0.04"), settlement_total=Decimal("-0.06"))
+        for event in (first, correction, correction):
+            recorder._did_complete_funding_payment(MarketEvent.FundingPaymentCompleted.value, self, event)
+        with self.manager.get_new_session() as session:
+            payments = FundingPayment.get_funding_payments(session)
+            self.assertEqual(1, len(payments))
+            self.assertEqual(-0.06, payments[0].amount)
 
     def test_get_trade_for_config(self):
         recorder = MarketsRecorder(

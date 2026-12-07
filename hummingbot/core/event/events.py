@@ -143,6 +143,7 @@ class FundingPaymentCompletedEvent:
     trading_pair: str
     amount: Decimal
     funding_rate: Decimal
+    settlement_total: Optional[Decimal] = None
 
 
 class OrderBookTradeEvent(NamedTuple):

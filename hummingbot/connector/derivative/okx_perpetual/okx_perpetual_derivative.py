@@ -76,6 +76,11 @@ class HedgeQuantityConflict(NamedTuple):
     confirmed_absent: bool = False
 
 
+class LegacyFundingSettlement(NamedTuple):
+    bills: Dict[str, Decimal]
+    rate: Decimal
+
+
 class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     web_utils = web_utils
@@ -110,6 +115,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self._domain = domain if domain == CONSTANTS.AWS_DOMAIN else self.okx_environment.perpetual_domain
         self.trading_environment = self.okx_environment.mode
         self._last_trade_history_ms: Dict[str, int] = {}
+        self._legacy_funding_settlements: Dict[str, LegacyFundingSettlement] = {}
         self._contract_sizes = {}
         self.account_balance_observations = {}
         self.balance_observation_times = {}
@@ -272,6 +278,12 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             self._throttler.add_rate_limits(pair_rate_limits)
 
         await super().start_network()
+
+    async def stop_network(self):
+        try:
+            await super().stop_network()
+        finally:
+            self._legacy_funding_settlements.clear()
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -1241,20 +1253,64 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         return f"{trading_pair}-SWAP"
 
     async def _fetch_last_fee_payment(self, trading_pair: str) -> Tuple[int, Decimal, Decimal]:
-        """
-        Fetches the last funding fee/payment for the given trading pair.
+        symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
+        timestamp, bills = await self._latest_funding_bills(trading_pair, symbol)
+        if not bills:
+            return 0, Decimal("-1"), Decimal("-1")
+        rate = Decimal("-1")
+        if timestamp > self._last_funding_fee_payment_ts.get(trading_pair, 0):
+            rate = await self._settled_funding_rate(trading_pair, symbol, timestamp)
+        return timestamp, rate, sum(bills.values(), s_decimal_0)
 
-        Type 8 represents funding fee/payment. Subtypes 173 and 174 represent funding fee expense and
-        income respectively.
+    async def _update_funding_payment(self, trading_pair: str, fire_event_on_new: bool) -> bool:
+        try:
+            await self._update_legacy_funding_settlement(trading_pair, fire_event_on_new)
+        except Exception:
+            self.logger().network(
+                f"Unexpected error while fetching last fee payment for {trading_pair}.",
+                exc_info=True,
+                app_warning_msg=f"Could not fetch last fee payment for {trading_pair}. Check network connection."
+            )
+            return False
+        return True
 
-        Funding Fee expense (subType = 173)
+    async def _update_legacy_funding_settlement(self, trading_pair: str, fire_event_on_new: bool):
+        symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
+        timestamp, bills = await self._latest_funding_bills(trading_pair, symbol)
+        previous_timestamp = self._last_funding_fee_payment_ts.get(trading_pair, 0)
+        if not bills or timestamp < previous_timestamp:
+            return
+        rate = Decimal("-1")
+        if fire_event_on_new and timestamp > previous_timestamp:
+            rate = await self._settled_funding_rate(trading_pair, symbol, timestamp)
 
-        You may refer to "pnl" for the fee payment
-        """
-        ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
+        # The history lookup can yield while another poll publishes this settlement.
+        previous_timestamp = self._last_funding_fee_payment_ts.get(trading_pair, 0)
+        if timestamp < previous_timestamp:
+            return
+        previous = self._legacy_funding_settlements.get(trading_pair) if timestamp == previous_timestamp else None
+        previous_bills = previous.bills if previous is not None else {}
+        for identity, amount in bills.items():
+            if identity in previous_bills and previous_bills[identity] != amount:
+                raise ValueError("Conflicting amounts for one OKX funding bill")
+        added = bills.keys() - previous_bills.keys()
+        if not added:
+            return
+        if previous is not None:
+            rate = previous.rate
+        all_bills = {**previous_bills, **bills}
+        if fire_event_on_new:
+            delta = sum((bills[identity] for identity in added), s_decimal_0)
+            self._publish_funding_payment(
+                trading_pair, timestamp, rate, delta, settlement_total=sum(all_bills.values(), s_decimal_0),
+            )
+        self._legacy_funding_settlements[trading_pair] = LegacyFundingSettlement(all_bills, rate)
+        self._last_funding_fee_payment_ts[trading_pair] = timestamp
+
+    async def _latest_funding_bills(self, trading_pair: str, symbol: str) -> Tuple[int, Dict[str, Decimal]]:
         params = {
             "instType": "SWAP",
-            "instId": ex_trading_pair,
+            "instId": symbol,
             "type": 8
         }
         raw_response: Dict[str, Any] = await self._api_get(
@@ -1264,12 +1320,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             trading_pair=trading_pair,
         )
         bills = [(int(item["ts"]), item) for item in raw_response["data"]
-                 if item["instId"] == ex_trading_pair and item.get("type") == CONSTANTS.FUNDING_PAYMENT_TYPE]
+                 if item["instId"] == symbol and item.get("type") == CONSTANTS.FUNDING_PAYMENT_TYPE]
         if not bills:
-            return 0, Decimal("-1"), Decimal("-1")
+            return 0, {}
 
-        # The legacy recorder has one row per market, pair and millisecond.
-        # Net the unique bills for that row before publishing the event.
         timestamp = max(stamp for stamp, _ in bills)
         payments = {}
         for stamp, bill in bills:
@@ -1281,11 +1335,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 raise ValueError("Invalid OKX funding bill identity or amount")
             if payments.setdefault(identity, amount) != amount:
                 raise ValueError("Conflicting amounts for one OKX funding bill")
-        payment = sum(payments.values(), s_decimal_0)
-        funding_rate = Decimal("-1")
-        if timestamp > self._last_funding_fee_payment_ts.get(trading_pair, 0):
-            funding_rate = await self._settled_funding_rate(trading_pair, ex_trading_pair, timestamp)
-        return timestamp, funding_rate, payment
+        return timestamp, payments
 
     async def _settled_funding_rate(self, trading_pair: str, symbol: str, bill_timestamp: int) -> Decimal:
         endpoint = CONSTANTS.REST_FUNDING_RATE_HISTORY
