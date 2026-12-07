@@ -98,6 +98,9 @@ ADMIN_ENDPOINTS += (("POST", "/reconciliation/check", "reconciliation_check"), (
 ADMIN_ENDPOINTS += (("GET", "/sessions/{session_id}/configuration", "session_configuration"),)
 ADMIN_ENDPOINTS += (("GET", "/recovery", "recovery"), ("POST", "/recovery/check", "recovery_check"),
                     ("POST", "/recovery/reset", "recovery_reset"), ("GET", "/recovery/operations/{operation_id}", "recovery_operation"))
+ADMIN_ENDPOINTS += (("GET", "/risk/drawdown", "drawdown_rearm_status"),
+                    ("POST", "/risk/drawdown/check", "drawdown_rearm_check"),
+                    ("POST", "/risk/drawdown/rearm", "drawdown_rearm_confirm"))
 ADMIN_ENDPOINTS += (("GET", "/commands", "commands_history"), ("GET", "/sessions", "sessions"),
                     ("GET", "/reconciliation/{check_id}", "reconciliation_by_id"))
 ADMIN_ENDPOINTS += (("POST", "/access/login", "access_login"), ("GET", "/access/me", "access_me"),
@@ -119,6 +122,7 @@ READ_HANDLERS = frozenset({"profiles", "status", "command", "openapi", "docs", "
 WRITE_HANDLERS = frozenset({"commands", "reconciliation_check", "credentials_set", "credentials_disconnect", "credentials_cleanup_key", "credentials_retry"})
 ACCOUNT_HANDLERS = frozenset({"access_bootstrap", "access_accounts", "access_add_account", "access_change_account"})
 ACCOUNT_HANDLERS |= frozenset({'recovery', 'recovery_check', 'recovery_reset', 'recovery_operation'})
+ACCOUNT_HANDLERS |= frozenset({'drawdown_rearm_status', 'drawdown_rearm_check', 'drawdown_rearm_confirm'})
 ADMIN_PERMISSIONS = {(method, ADMIN_PREFIX + path): "read" if name in READ_HANDLERS else "write" if name in WRITE_HANDLERS else "admin"
                      for method, path, name in ADMIN_ENDPOINTS if name in READ_HANDLERS | WRITE_HANDLERS | ACCOUNT_HANDLERS}
 

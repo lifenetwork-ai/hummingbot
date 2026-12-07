@@ -250,8 +250,7 @@ downgraded into optional reporting errors.
 
 The existing `bot_state.recovery_state.strategy_checkpoints` stores policy,
 stable scope, monotonic peaks and stop/breach state under `life_mm_profiles.yaml`.
-No new table, migration, ledger, cache or reset endpoint is needed. Peak writes
-occur only on changed state. Ownership fencing and command-version checks prevent
+Peak writes occur only on changed state. Ownership fencing and command-version checks prevent
 superseded startup from binding its old policy.
 
 Once armed, the thresholds and scope are bound to that bot's existing checkpoint.
@@ -261,12 +260,33 @@ switch to a legacy runner to bypass it. Policy changes require explicit reviewed
 maintenance with the service stopped and exposure/history reconciled. Do not
 delete checkpoints or clear HALT simply to resume quoting after a breach.
 
+### Re-arm a stopped OKX Demo after a drawdown breach
+
+1. Submit a normal Stop and wait for the owner to acknowledge it.
+   Read `GET /api/v1/admin/risk/drawdown` for the control version and blockers.
+2. Submit `POST /api/v1/admin/risk/drawdown/check` with `expected_version`
+   and an `Idempotency-Key`. Read the receipt at
+   `GET /api/v1/admin/recovery/operations/{operation_id}`.
+   The owner verifies the clean financial checkpoint, orders, fills and
+   exposure against OKX and values the covered ledger from fresh books.
+   A reviewable receipt contains the current drawdown, limits and a confirmation token.
+3. The same administrator submits `POST /api/v1/admin/risk/drawdown/rearm`
+   with `expected_version`, the review's `check_id` and `confirmation_token`,
+   and a fresh `Idempotency-Key`. The owner repeats verification and requires
+   every applicable drawdown to be below its bound limit at finalization.
+   A `rearmed` receipt leaves the bot stopped. Use the normal Start command for a new session.
+
+Re-arm retains peaks, limits, positions, order and fill history, and other risk
+controls. An unsettled ledger, another risk stop, stale prices, or a limit that
+is still reached leaves HALT in place. Ordinary technical Recovery and live
+trading use their existing rules.
+
 ### Drawdown observations
 
 `GET /api/v1/admin/status` adds optional `drawdown`; the existing authenticated
 `/profiles` response exposes the catalogue limits. Swagger includes these DTOs.
 Amounts serialize as decimal strings and observation times as UTC timestamps.
-When disabled, `drawdown` is `null`. No new command or authentication route exists.
+When disabled, `drawdown` is `null`.
 
 The status includes readiness, reason, scope, global/controller peaks, observed
 PnL/drawdown, limits, `operator_action_required` and explicit fee/funding coverage.

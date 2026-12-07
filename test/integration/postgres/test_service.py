@@ -160,6 +160,11 @@ if os.environ.get('HBOT_OFFLINE_RECOVERY_EMPTY') == 'true':
     # subprocess fixture. Any exchange write is a hard failure.
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
     async def recovery_get(self, path_url, **kwargs):
+        if path_url == '/api/v5/market/books' and (book_path := os.environ.get('HBOT_OFFLINE_RECOVERY_BOOK')):
+            import time
+            book = json.loads(pathlib.Path(book_path).read_text())
+            book.setdefault('ts', str(int(time.time() * 1000)))
+            return {'code': '0', 'data': [book]}
         if path_url == '/api/v5/account/config':
             return {'code': '0', 'data': [{'uid': candidate_account}]}
         if path_url == '/api/v5/trade/order' and os.environ.get('HBOT_OFFLINE_RECOVERY_ORDERS'):

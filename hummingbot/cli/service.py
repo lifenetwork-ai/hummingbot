@@ -1667,7 +1667,8 @@ class ServiceHost:
         if self.recovery_coordinator is None:
             self.recovery_coordinator = RecoveryCoordinator(self)
         self.running = False
-        self.phase = 'recovery_checking' if operation['action'] == 'recovery_check' else 'recovering'
+        from hummingbot.model.recovery_store import CHECK_ACTIONS
+        self.phase = 'recovery_checking' if operation['action'] in CHECK_ACTIONS else 'recovering'
         self.recovery_task = asyncio.create_task(self.recovery_coordinator.run(operation['id']))
         return True
 

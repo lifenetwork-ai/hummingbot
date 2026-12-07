@@ -7,6 +7,7 @@ from pydantic import Field, model_validator
 from hummingbot.cli.admin_errors import request_id
 from hummingbot.cli.admin_models import APIModel, HaltCause, UTCDateTime
 from hummingbot.cli.api_documentation import api_operation
+from hummingbot.core import drawdown_rearm
 from hummingbot.core.halt_diagnostics import halt_cause
 from hummingbot.core.recovery import (
     CLIENT_ORDER_ID_PATTERN,
@@ -64,6 +65,15 @@ class RecoveryResetRequest(RecoveryCheckRequest):
     confirmation_token: str = Field(pattern=r'^[a-f0-9]{32}$', strict=True)
     confirm_order_changes: bool = Field(default=False, strict=True,
                                         description='True after reviewing proposed_order_changes, proposed_uncertain_order, proposed_uncertain_orders or pending fill application.')
+
+
+class DrawdownRearmCheckRequest(APIModel):
+    expected_version: int = Field(ge=0, strict=True)
+
+
+class DrawdownRearmRequest(DrawdownRearmCheckRequest):
+    check_id: str = Field(min_length=1, max_length=128, strict=True)
+    confirmation_token: str = Field(pattern=r'^[a-f0-9]{32}$', strict=True)
 
 
 class RecoveryBlocker(APIModel):
@@ -128,7 +138,7 @@ class RecoveryUncertainOrderRepair(APIModel):
 
 class RecoveryOperation(APIModel):
     id: str
-    action: Literal['recovery_check', 'recovery_reset']
+    action: Literal['recovery_check', 'recovery_reset', 'drawdown_rearm_check', 'drawdown_rearm']
     status: Literal['accepted', 'applying', 'succeeded', 'failed']
     stage: str
     label: str
@@ -175,9 +185,12 @@ def operation_response(row):
               'waiting_for_exchange': ('Waiting for exchange verification', 'The exchange read will be retried from saved progress. Trading remains stopped.'),
               'revalidating': ('Recovering', 'Rechecking the reviewed plan before applying verified repairs.'),
               'review_required': ('Ready for review', 'Review the proposed repairs, then confirm recovery. Trading will stay stopped.'),
+              'rearmed': ('Drawdown re-armed', 'Trading remains stopped. Start a new session separately when ready.'),
               'blocked': ('Recovery blocked', 'Resolve the listed reasons before running a new recovery check.'),
               'recovered': ('Recovery complete', 'Trading remains stopped. Start a new session separately when ready.')}
     label, detail = labels.get(stage, labels['blocked'])
+    if stage == 'review_required' and row['action'] == drawdown_rearm.CHECK:
+        label, detail = 'Ready for drawdown review', 'Review the current drawdown before confirming re-arm. Trading will stay stopped.'
     return RecoveryOperation(id=row['id'], action=row['action'], status=row['status'], stage=stage,
                              label=label, detail=detail, can_recover=bool(report.get('can_recover')),
                              blockers=[blocker(code) for code in report.get('blockers', [])],
@@ -201,12 +214,19 @@ class AdminRecoveryAPI:
                    tag='Recovery', response_model=RecoveryOverview, query_model=RecoveryQuery)
     async def recovery(self, request):
         query = self.query(request, RecoveryQuery)
+        return await self._recovery_overview(query.order_ids())
+
+    @api_operation(operation_id='getDrawdownRearm', summary='Read the Demo drawdown re-arm prerequisites and latest review',
+                   tag='Recovery', response_model=RecoveryOverview)
+    async def drawdown_rearm_status(self, request):
+        return await self._recovery_overview((), drawdown=True)
+
+    async def _recovery_overview(self, identities, *, drawdown=False):
         store = self.recovery_store()
         state = await self.run_database(store.state.read)
         if state is None:
             raise ControlConflict('owner_unavailable', code='owner_unavailable')
-        identities = query.order_ids()
-        codes = recovery_blockers(state, uncertain_ids=identities)
+        codes = drawdown_rearm.blockers(state) if drawdown else recovery_blockers(state, uncertain_ids=identities)
         if identities and not await self.run_database(store.uncertain_orders_pending, identities):
             codes.append('recovery_uncertain_order_scope')
         age = state.get('heartbeat_age_s')
@@ -214,13 +234,13 @@ class AdminRecoveryAPI:
             codes.append('owner_unavailable')
         if (state['recovery_state'] or {}).get('recovery_operation'):
             codes.append('recovery_operation_in_progress')
-        row = await self.run_database(store.latest, uncertain_ids=identities)
+        row = await self.run_database(store.latest, uncertain_ids=identities, drawdown=drawdown)
         operation = operation_response(row) if row else None
         reset = bool(operation and operation.can_recover and operation.expires_at is not None
                      and operation.expires_at.timestamp() > float(state['database_now'])
                      and row['expected_version'] == state['control_version']
                      and store._same_owner(state, row['result']['_private']) and not codes)
-        check_allowed = not codes if identities else not any(code in HARD_BLOCKERS for code in codes)
+        check_allowed = not codes if identities or drawdown else not any(code in HARD_BLOCKERS for code in codes)
         model = RecoveryOverview(halted=bool((state['recovery_state'] or {}).get('halt')),
                                  cause=halt_cause(state['recovery_state'] or {}),
                                  control_version=state['control_version'], check_available=check_allowed, reset_available=reset,
@@ -238,6 +258,18 @@ class AdminRecoveryAPI:
                    status=202, headers=('Idempotency-Key',))
     async def recovery_reset(self, request):
         return await self._recovery_request(request, RecoveryResetRequest, 'recovery_reset')
+
+    @api_operation(operation_id='checkDrawdownRearm', summary='Verify stopped Demo ledger, exchange exposure and current drawdown',
+                   tag='Recovery', request_model=DrawdownRearmCheckRequest, response_model=RecoveryOperation,
+                   status=202, headers=('Idempotency-Key',))
+    async def drawdown_rearm_check(self, request):
+        return await self._recovery_request(request, DrawdownRearmCheckRequest, drawdown_rearm.CHECK)
+
+    @api_operation(operation_id='confirmDrawdownRearm', summary='Recheck drawdown, re-arm the existing limits and leave Demo stopped',
+                   tag='Recovery', request_model=DrawdownRearmRequest, response_model=RecoveryOperation,
+                   status=202, headers=('Idempotency-Key',))
+    async def drawdown_rearm_confirm(self, request):
+        return await self._recovery_request(request, DrawdownRearmRequest, drawdown_rearm.REARM)
 
     async def _recovery_request(self, request, model, action):
         payload = await self.access_body(request, model)

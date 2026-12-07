@@ -143,6 +143,18 @@ async def test_unicode_confirmation_is_validation_error_without_storage_call():
 
 
 @pytest.mark.asyncio
+async def test_drawdown_rearm_status_is_blocked_in_live(monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'live')
+    async with client() as (http, store):
+        response = await http.get(ADMIN_PREFIX + '/risk/drawdown')
+        assert response.status == 200
+        body = await response.json()
+        assert not body['check_available'] and not body['reset_available']
+        assert [item['code'] for item in body['blockers']] == ['drawdown_rearm_demo_only']
+        store.request.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('confirmed', [False, True])
 async def test_reset_forwards_explicit_order_review_choice(confirmed):
     async with client() as (http, store):

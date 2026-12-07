@@ -1,0 +1,138 @@
+"""Demo risk re-arm exercises the real API, worker and PostgreSQL proof."""
+import base64
+import json
+from pathlib import Path
+from random import Random
+from test.integration.postgres.test_checkpoint_recovery import seed_checkpoint
+from test.integration.postgres.test_managed_service import call
+from test.integration.postgres.test_service import eventually, start_service, terminate, wait_for_startup
+
+import yaml
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from hummingbot.client.config.mm_profiles import MMProfilesConfig
+from hummingbot.core.mm_session import MMSession, MMSessionRequest
+from hummingbot.model.bot_state import BotState
+from hummingbot.model.bot_state_store import BotStateStore
+from hummingbot.model.position import Position
+from hummingbot.model.recovery_store import RecoveryStore
+from hummingbot.model.runtime_journal import RuntimeCheckpoint, financial_hash
+
+CONFIG = 'life_mm_profiles.yaml'
+
+
+def seed_drawdown(store):
+    template = Path(__file__).resolve().parents[3] / 'deploy' / 'cloudrun' / 'conf' / CONFIG
+    raw = yaml.safe_load(template.read_text())
+    for market in raw['markets'].values():
+        market['trading_pair'] = 'BTC-USDT'
+    raw.update(max_global_drawdown_quote='5000', max_controller_drawdown_quote='2500')
+    catalogue = MMProfilesConfig.model_validate(raw)
+    policy = catalogue.drawdown_policy()
+    identity = next(key for key, market in policy['scope'].items() if market['connector_name'] == 'okx')
+    request = MMSessionRequest(market_mode='spot', selection='fixed', profile_id='sideways', duration_seconds=600)
+    session = MMSession.create(catalogue, request, rng=Random(1))
+    session.status = 'stopped'
+    checkpoint = dict(mm_drawdown_policy=policy, max_global_pnl='2501',
+                      max_pnl_by_controller={key: '2501' if key == identity else '0' for key in policy['scope']},
+                      _is_stop_triggered=True, drawdown_exited_controllers=list(policy['scope']),
+                      mm_drawdown_breach=dict(reason_code='drawdown_controller_limit', controller_id=identity))
+    seed_checkpoint(RecoveryStore(store), orders=1, fills=1, existing_binding=True)
+    with store.engine.begin() as db, Session(bind=db) as sql:
+        sql.execute(update(Position).values(controller_id=identity))
+        runtime = sql.get(RuntimeCheckpoint, CONFIG)
+        runtime.financial_hash = financial_hash(sql)
+        sql.flush()
+        row = db.execute(select(BotState.recovery_state)).scalar_one()
+        row.update(halt=True, halt_kind='manual', reason='drawdown_controller_limit',
+                   halt_diagnostic=dict(reason_code='drawdown_controller_limit', revision='offline-test'),
+                   strategy_checkpoints={CONFIG: checkpoint})
+        db.execute(update(BotState).values(recovery_state=row, mm_session=session.model_dump(mode='json')))
+    return checkpoint
+
+
+def test_drawdown_rearm_requires_fresh_safe_review_and_leaves_the_bot_stopped(pg_engine, tmp_path, monkeypatch):
+    monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
+    monkeypatch.setenv('KMS_PROVIDER', 'local')
+    monkeypatch.setenv('KMS_LOCAL_SECRET_KEY', base64.b64encode(b'K' * 32).decode())
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    monkeypatch.setenv('HBOT_OFFLINE_CREDENTIAL_ACCOUNT', 'offline-account')
+    monkeypatch.setenv('HBOT_OFFLINE_RECOVERY_EMPTY', 'true')
+    book = tmp_path / 'native-book.json'
+    monkeypatch.setenv('HBOT_OFFLINE_RECOVERY_BOOK', str(book))
+
+    def price(bid, ask, **extra):
+        book.write_text(json.dumps(dict(bids=[[str(bid), '1']], asks=[[str(ask), '1']], **extra)))
+
+    def command(path, key, **body):
+        status, result = call(port, '/risk/drawdown/' + path, key=key, body={'expected_version': 1, **body})
+        assert status == 202, result
+
+        def finished():
+            _, latest = call(port, '/recovery/operations/' + result['id'])
+            return latest if latest['status'] in ('succeeded', 'failed') else None
+        return eventually(finished)
+
+    store = BotStateStore(pg_engine, 'hummingbot')
+    process, port, log = start_service(tmp_path / 'drawdown-rearm', admin_enabled=True)
+    try:
+        wait_for_startup(process, port, log)
+        eventually(lambda: store.read()['owner_uuid'])
+        credentials = dict(api_key='DEMO-API', secret_key='DEMO-SECRET', passphrase='DEMO-PASS')
+        status, receipt = call(port, '/credentials/okx/okx', key='save', body=dict(
+            expected_version=0, expected_control_version=0, credentials=credentials))
+        assert status == 202, receipt
+        eventually(lambda: call(port, '/credentials/operations/' + receipt['id'])[1]['status'] == 'succeeded')
+        eventually(lambda: store.read()['acknowledged_version'] == 1)
+        checkpoint = seed_drawdown(store)
+        with Session(pg_engine) as db:
+            ledger = financial_hash(db)
+        eventually(lambda: call(port, '/risk/drawdown')[1].get('check_available'))
+        technical = call(port, '/recovery')[1]
+        assert not technical['reset_available']
+        assert 'recovery_risk_stop' in {item['code'] for item in technical['blockers']}
+
+        price(101, 103, ts='1000')
+        stale = command('check', 'stale')
+        assert [entry['code'] for entry in stale['blockers']] == ['drawdown_rearm_valuation_unavailable']
+        price(99, 101)
+        breach = command('check', 'breach')
+        assert not breach['can_recover'] and breach['verification']['drawdown']['within_limits'] is False
+        assert breach['confirmation_token'] is None
+        assert store.read()['recovery_state']['halt']
+
+        price(102, 104)
+        preview = command('check', 'safe')
+        assert preview['can_recover'] and preview['verification']['drawdown']['within_limits']
+        confirm = dict(check_id=preview['id'], confirmation_token=preview['confirmation_token'])
+        assert call(port, '/recovery/reset', key='technical', body=dict(expected_version=1, **confirm))[0] == 409
+        bad_status, bad = call(port, '/risk/drawdown/rearm', key='wrong-token', body=dict(
+            expected_version=1, check_id=preview['id'], confirmation_token='0' * 32))
+        assert bad_status == 409 and bad['code'] == 'recovery_confirmation_invalid'
+
+        price(99, 101)
+        blocked = command('rearm', 'changed-mark', **confirm)
+        assert blocked['stage'] == 'blocked'
+        assert store.read()['recovery_state']['halt']
+        price(102, 104)
+        preview = command('check', 'safe-again')
+        confirm = dict(check_id=preview['id'], confirmation_token=preview['confirmation_token'])
+        rearmed = command('rearm', 'confirmed', **confirm)
+        assert rearmed['stage'] == 'rearmed'
+        assert call(port, '/risk/drawdown/rearm', key='confirmed', body=dict(expected_version=1, **confirm))[1]['id'] == rearmed['id']
+        eventually(lambda: store.read()['acknowledged_version'] == 2)
+        state = store.read()
+        assert state['desired_state'] == 'stopped' and not state['status']['running']
+        assert not state['recovery_state'].get('halt')
+        assert call(port, '/status')[1]['actions']['start']['allowed']
+        expected = {**checkpoint, '_is_stop_triggered': False, 'drawdown_exited_controllers': [], 'mm_drawdown_breach': None}
+        assert state['recovery_state']['strategy_checkpoints'][CONFIG] == expected
+        with Session(pg_engine) as db:
+            assert financial_hash(db) == ledger
+        _, audit = call(port, '/audit?operation_id=' + rearmed['id'])
+        assert any(row['action'] == 'drawdown_rearm_completed' and row['actor_role'] == 'admin' for row in audit['items'])
+    finally:
+        terminate(process)
+        log.close()

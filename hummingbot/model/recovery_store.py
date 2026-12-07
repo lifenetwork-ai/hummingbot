@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import column, delete, exists, func, or_, select, text, tuple_, update, values
 from sqlalchemy.exc import IntegrityError
 
+from hummingbot.core import drawdown_rearm
 from hummingbot.core.admin_identity import Principal
 from hummingbot.core.halt_diagnostics import halt_cause
 from hummingbot.core.recovery import (
@@ -37,7 +38,9 @@ from hummingbot.model.position import Position
 from hummingbot.model.recovery_proof import RecoveryProofFill
 from hummingbot.model.trade_fill import TradeFill
 
-ACTIONS = ('recovery_check', 'recovery_reset')
+TECHNICAL_ACTIONS = ('recovery_check', 'recovery_reset')
+ACTIONS = (*TECHNICAL_ACTIONS, *drawdown_rearm.ACTIONS)
+CHECK_ACTIONS = ('recovery_check', drawdown_rearm.CHECK)
 
 
 def _conflict(code):
@@ -90,8 +93,52 @@ class RecoveryStore:
                     truncated=len(orders) > MAX_ORDERS or len(fills) > MAX_FILLS or len(positions) > 100)
 
     def operation_snapshot(self, payload, connection=None):
+        if payload.get('drawdown_rearm') is True:
+            if connection is None:
+                with self.engine.connect().execution_options(isolation_level='REPEATABLE READ') as db, db.begin():
+                    return self.operation_snapshot(payload, db)
+            state = self._state(connection)
+            if reasons := drawdown_rearm.blockers(state):
+                raise RecoveryBlocked(reasons[0])
+            snapshot = self.snapshot(connection)
+            if snapshot.get('mode') != 'verified_checkpoint':
+                raise RecoveryBlocked('drawdown_rearm_checkpoint_required')
+            if snapshot.get('terminal_orders') or snapshot.get('pending_fill_transfers'):
+                raise RecoveryBlocked('drawdown_rearm_unsettled')
+            snapshot['drawdown_basis'] = self._drawdown_basis(connection, snapshot)
+            return snapshot
         identities = uncertain_order_ids(payload)
         return self.snapshot(connection, uncertain_ids=identities) if identities else self.snapshot(connection)
+
+    @staticmethod
+    def _drawdown_basis(connection, snapshot):
+        from hummingbot.core.checkpoint_recovery import position_scope
+        from hummingbot.model.checkpoint_recovery import _recovery_read_budget
+        from hummingbot.model.executors import Executors
+        from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
+        from hummingbot.strategy_v2.models.base import RunnableStatus
+        from hummingbot.strategy_v2.models.executors import CloseType
+
+        checkpoint = snapshot['state']['recovery_state']['strategy_checkpoints'][drawdown_rearm.CONFIG]
+        scope = checkpoint['mm_drawdown_policy']['scope']
+        position_scope(snapshot)
+        for row in snapshot['positions']:
+            if decimal(row['amount']) and decimal(row['breakeven_price']) <= 0:
+                raise RecoveryBlocked('recovery_position_scope_ambiguous')
+        totals = dict.fromkeys(scope, decimal(0))
+        rows = select(Executors.controller_id, Executors.status, Executors.close_type,
+                      Executors.net_pnl_quote, Executors.filled_amount_quote).where(
+                          Executors.controller_id.in_(scope),
+                          or_(Executors.status != RunnableStatus.TERMINATED.value, Executors.net_pnl_quote != 0,
+                              Executors.filled_amount_quote != 0))
+        with _recovery_read_budget(connection), connection.execute(rows.execution_options(yield_per=4000)) as records:
+            for row in records:
+                if row.status != RunnableStatus.TERMINATED.value:
+                    raise RecoveryBlocked('drawdown_rearm_unsettled')
+                close_type, pnl, _ = ExecutorOrchestrator._executor_performance_values(row)
+                if close_type != CloseType.POSITION_HOLD:
+                    totals[row.controller_id] += pnl
+        return {identity: str(pnl.normalize()) for identity, pnl in totals.items()}
 
     def checkpoint_fill_rows(self, keys, watermark, *, pending_ids=()):
         from hummingbot.model.checkpoint_recovery import fill_identity
@@ -129,7 +176,7 @@ class RecoveryStore:
             from hummingbot.model.checkpoint_recovery import LEDGER_MODELS
             from hummingbot.model.runtime_journal import RuntimeCheckpoint
             models = (*LEDGER_MODELS, Position, RuntimeCheckpoint, ExchangeCredential)
-            if snapshot.get('pending_fill_transfers'):
+            if snapshot.get('pending_fill_transfers') or 'drawdown_basis' in snapshot:
                 from hummingbot.model.executors import Executors
                 models += (Executors,)
             tables = ', '.join(connection.dialect.identifier_preparer.format_table(model.__table__)
@@ -144,7 +191,7 @@ class RecoveryStore:
                                                             AdminCommand.id == operation_id, AdminCommand.action.in_(ACTIONS))).mappings().first()
         return dict(row) if row else None
 
-    def latest(self, *, uncertain_ids=()):
+    def latest(self, *, uncertain_ids=(), drawdown=False):
         identity = AdminCommand.payload['uncertain_order_id'].as_string()
         batch = AdminCommand.payload['uncertain_order_ids']
         if len(uncertain_ids) > 1:
@@ -155,7 +202,8 @@ class RecoveryStore:
             scope = identity.is_(None) & batch.as_string().is_(None)
         with self.engine.connect() as connection:
             row = connection.execute(select(AdminCommand).where(AdminCommand.bot_id == self.bot_id,
-                                                                AdminCommand.action.in_(ACTIONS), scope).order_by(
+                                                                AdminCommand.action.in_(drawdown_rearm.ACTIONS if drawdown else TECHNICAL_ACTIONS),
+                                                                scope).order_by(
                 AdminCommand.created_at.desc(), AdminCommand.id.desc()).limit(1)).mappings().first()
             return dict(row) if row else None
 
@@ -175,7 +223,8 @@ class RecoveryStore:
         return state['owner_uuid'] == private['owner_uuid'] and state['owner_generation'] == private['owner_generation']
 
     def _validate_preview(self, check, payload, state, actor, confirmed_at=None):
-        if (not check or check['action'] != 'recovery_check' or check['status'] != 'succeeded'
+        expected_check = drawdown_rearm.CHECK if payload.get('drawdown_rearm') is True else 'recovery_check'
+        if (not check or check['action'] != expected_check or check['status'] != 'succeeded'
                 or not (check['result'] or {}).get('can_recover')):
             _conflict('recovery_check_required')
         report = check['result']
@@ -190,7 +239,7 @@ class RecoveryStore:
         identities = uncertain_order_ids(payload)
         if uncertain_order_ids(check['payload']) != identities:
             _conflict('recovery_state_changed')
-        if identities and report['_private']['actor'] != asdict(actor):
+        if (identities or expected_check == drawdown_rearm.CHECK) and report['_private']['actor'] != asdict(actor):
             _conflict('recovery_actor_changed')
         review = (report.get('proposed_order_changes') or report.get('proposed_uncertain_order') or report.get('proposed_uncertain_orders')
                   or (report.get('verification') or {}).get('pending_fill_ids'))
@@ -234,7 +283,8 @@ class RecoveryStore:
         if not isinstance(state['recovery_state'], dict):
             _conflict('recovery_checkpoint_invalid')
         uncertain = bool(identities)
-        blockers = recovery_blockers(state, uncertain_ids=identities)
+        blockers = (drawdown_rearm.blockers(state) if action in drawdown_rearm.ACTIONS
+                    else recovery_blockers(state, uncertain_ids=identities))
         if action == 'recovery_check' and not uncertain:
             blockers = [code for code in blockers if code in ('recovery_stop_required', 'recovery_stop_incomplete',
                                                               'recovery_not_halted', 'credential_operation_in_progress', 'recovery_pending_mutations')]
@@ -251,13 +301,19 @@ class RecoveryStore:
             raise ValueError('Invalid recovery request or Idempotency-Key')
         if type(payload.get('expected_version')) is not int or payload['expected_version'] < 0:
             raise ValueError('Invalid expected control version')
+        if 'drawdown_rearm' in payload:
+            raise ValueError('Drawdown scope is assigned by the operation')
         identities = uncertain_order_ids(payload)
+        if action in drawdown_rearm.ACTIONS:
+            if identities:
+                raise ValueError('Drawdown re-arm does not accept order repairs')
+            payload = {**payload, 'drawdown_rearm': True}
         if len(identities) > 1:
             payload = {**payload, 'uncertain_order_ids': list(identities)}
         digest = hashlib.sha256(json.dumps(dict(action=action, payload=payload), sort_keys=True).encode()).hexdigest()
         with self.engine.begin() as connection:
             actor = self.access.authorize(connection, principal, 'admin')
-            if action == 'recovery_reset':
+            if action not in CHECK_ACTIONS:
                 prior = self._existing_request(connection, key, digest)
                 if prior is not None:
                     return prior
@@ -267,7 +323,7 @@ class RecoveryStore:
             if prior is not None:
                 return prior
             self._validate_request_state(action, state, payload, identities)
-            if action == 'recovery_reset':
+            if action not in CHECK_ACTIONS:
                 preview = self.get(payload['check_id'], connection)
                 self._validate_preview(preview, payload, state, actor)
                 if (preview['result'].get('verification') or {}).get('scope') != 'verified_checkpoint':
@@ -314,7 +370,7 @@ class RecoveryStore:
             retry_at = (row['result'].get('_private') or {}).get('retry_at')
             if retry_at and datetime.fromisoformat(retry_at) > state['database_now']:
                 return None
-            result = deepcopy(row['result']); result['stage'] = 'checking_exchange' if row['action'] == 'recovery_check' else 'revalidating'
+            result = deepcopy(row['result']); result['stage'] = 'checking_exchange' if row['action'] in CHECK_ACTIONS else 'revalidating'
             return dict(connection.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(
                 status='applying', result=result, updated_at=state['database_now']).returning(*AdminCommand.__table__.c)).mappings().one())
 
@@ -332,7 +388,7 @@ class RecoveryStore:
         owner.check_owner()
         try:
             with self.engine.begin() as connection:
-                state, actor = self._operation(connection, owner, row, checking=row['action'] == 'recovery_check')
+                state, actor = self._operation(connection, owner, row, checking=row['action'] in CHECK_ACTIONS)
                 if fingerprint({**snapshot, 'state': state}) != after['fingerprint']:
                     _conflict('recovery_state_changed')
                 validate_progress(after, {**snapshot, 'state': state})
@@ -365,7 +421,7 @@ class RecoveryStore:
         """Retry a GET-only proof from its last durable page, never grant reset."""
         owner.check_owner()
         with self.engine.begin() as connection:
-            state, actor = self._operation(connection, owner, row, checking=row['action'] == 'recovery_check')
+            state, actor = self._operation(connection, owner, row, checking=row['action'] in CHECK_ACTIONS)
             current = self.get(row['id'], connection)
             result = deepcopy(current['result'])
             private = result['_private']
@@ -394,8 +450,9 @@ class RecoveryStore:
         if state['control_version'] != row['expected_version']:
             _conflict('control_version_changed')
         identities = uncertain_order_ids(row['payload'])
-        blockers = recovery_blockers(state, uncertain_ids=identities)
-        if checking and not identities:
+        drawdown = row['action'] in drawdown_rearm.ACTIONS
+        blockers = drawdown_rearm.blockers(state) if drawdown else recovery_blockers(state, uncertain_ids=identities)
+        if checking and not identities and not drawdown:
             blockers = [code for code in blockers if code in ('recovery_stop_required', 'recovery_stop_incomplete',
                                                               'recovery_not_halted', 'credential_operation_in_progress', 'recovery_pending_mutations')]
         if blockers:
@@ -468,6 +525,41 @@ class RecoveryStore:
             self._finish(connection, state, row, result, actor)
             owner.check_owner()
             return True
+
+    def finish_drawdown(self, owner, row, snapshot, verification, read_marks):
+        owner.check_owner()
+        with self.engine.begin() as connection:
+            self._lock_checkpoint_proof(connection, snapshot)
+            current = self.operation_snapshot(row['payload'], connection)
+            if (not verification.get('verified') or not verification.get('segmented')
+                    or fingerprint(current) != fingerprint(snapshot)):
+                _conflict('recovery_state_changed')
+            self._complete_segmented_proof(connection, row, current, verification)
+            # The full ledger read can take seconds. Read the venue again after
+            # it, while financial rows are stable and the control row is unlocked.
+            marks = read_marks()
+            state, actor = self._operation(connection, owner, row)
+            if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
+                _conflict('recovery_state_changed')
+            checking = row['action'] == drawdown_rearm.CHECK
+            if not checking:
+                self._checked_preview(connection, row['payload'], state, actor=actor, current_snapshot=current,
+                                      confirmed_at=row['created_at'])
+            values = drawdown_rearm.valuation({**current, 'state': state}, marks, state['database_now'])
+            safe = values['within_limits']
+            cause = halt_cause(state['recovery_state'])
+            if not checking and safe:
+                state['recovery_state'] = drawdown_rearm.clear_breach(state['recovery_state'])
+            result = dict(stage=('review_required' if checking else 'rearmed') if safe else 'blocked',
+                          can_recover=checking and safe, blockers=[] if safe else ['drawdown_rearm_limit_active'],
+                          verification={**verification, 'drawdown': values}, halt_cause=cause,
+                          confirmation_token=uuid.uuid4().hex if checking and safe else None,
+                          expires_at=(state['database_now'] + timedelta(seconds=PROOF_TTL_SECONDS)).isoformat() if checking and safe else None,
+                          _private={**row['result']['_private'], 'fingerprint': fingerprint(snapshot)})
+            self._finish(connection, state, row, result, actor,
+                         control_version=state['control_version'] + 1 if not checking and safe else None)
+            owner.check_owner()
+            return safe
 
     def finish_reset(self, owner, row, snapshot, plan, verification):
         owner.check_owner()

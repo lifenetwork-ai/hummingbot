@@ -5,6 +5,7 @@ import functools
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError, TimeoutError as PoolTimeout
 
 from hummingbot.cli.admin_database import AdminDatabaseExecutor, DatabaseBusy, retryable_statement_timeout
+from hummingbot.core import drawdown_rearm
 from hummingbot.core.admin_identity import AccessDenied
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.api_throttler.data_types import RateLimit
@@ -36,7 +37,7 @@ class RecoveryReader:
     PATHS = frozenset({'/api/v5/account/config', '/api/v5/public/instruments', '/api/v5/trade/order',
                        '/api/v5/trade/orders-history', '/api/v5/trade/orders-history-archive',
                        '/api/v5/trade/orders-pending', '/api/v5/trade/fills',
-                       '/api/v5/trade/fills-history', '/api/v5/account/positions'})
+                       '/api/v5/trade/fills-history', '/api/v5/account/positions', drawdown_rearm.BOOK_PATH})
     # The venue budgets these reads separately, per user ID. Leave spare
     # capacity and share the same counters between Spot and Perpetual.
     FILL_LIMITS = (RateLimit('/api/v5/trade/fills', 40, 2), RateLimit('/api/v5/trade/fills-history', 8, 2))
@@ -212,7 +213,7 @@ class RecoveryCoordinator:
     async def _read_snapshot_with_retry(self, row, deadline):
         read_limit = deadline.when() + RECOVERY_TIMEOUT_SECONDS
         snapshot = await self._read_recovery_stage(row['id'], deadline, read_limit, self.store.operation_snapshot, row['payload'])
-        if row['action'] == 'recovery_reset':
+        if row['action'] in ('recovery_reset', drawdown_rearm.REARM):
             self.stage = 'confirm_snapshot'
             await self._read_recovery_stage(row['id'], deadline, read_limit, self.store.validate_reset_snapshot, row, snapshot)
         return snapshot
@@ -244,7 +245,9 @@ class RecoveryCoordinator:
             snapshot = await self._read_snapshot_with_retry(row, deadline)
         single = snapshot.get('uncertain_order')
         uncertain = snapshot.get('uncertain_orders') or ([single] if single else [])
-        blockers = recovery_blockers(snapshot['state'], uncertain_ids=tuple(order['id'] for order in uncertain))
+        risk_rearm = row['action'] in drawdown_rearm.ACTIONS
+        blockers = (drawdown_rearm.blockers(snapshot['state']) if risk_rearm
+                    else recovery_blockers(snapshot['state'], uncertain_ids=tuple(order['id'] for order in uncertain)))
         if blockers:
             if row['action'] == 'recovery_check':
                 self.stage = 'finish_check'
@@ -323,20 +326,64 @@ class RecoveryCoordinator:
             deadline.reschedule(max(deadline.when(), asyncio.get_running_loop().time() + CHECKPOINT_FINALIZATION_SECONDS))
         self.finalizing = True  # Never automatically repeat a financial reset.
         self.checkpoint_resume = None
-        if row['action'] == 'recovery_check':
+        if risk_rearm:
+            self.stage = 'finish_check' if row['action'] == drawdown_rearm.CHECK else 'finish_drawdown_rearm'
+            completed = await self.call(self.store.get, row['id'])
+            progress = completed['result']['_private']['proof']
+            loop = asyncio.get_running_loop()
+
+            async def fresh_marks():
+                async with asyncio.timeout(9):
+                    result = await verify_segment(snapshot, self.readers, lookup, progress, save)
+                    if result != proof:
+                        raise RecoveryBlocked('recovery_exchange_changed')
+                    return await self._drawdown_marks(snapshot)
+
+            def read_marks():
+                job = asyncio.run_coroutine_threadsafe(fresh_marks(), loop)
+                try:
+                    return job.result(timeout=10)
+                finally:
+                    job.cancel()
+
+            safe = await self.finish(self.store.finish_drawdown, row, snapshot, proof, read_marks)
+            if not safe or row['action'] == drawdown_rearm.CHECK:
+                return
+        elif row['action'] == 'recovery_check':
             self.stage = 'finish_check'
             await self.finish(self.store.finish_check, row, snapshot, plan, proof, blockers=[])
+            return
         else:
             self.stage = 'finish_reset'
             await self.finish(self.store.finish_reset, row, snapshot, plan, proof)
-            # The reviewed transaction committed while all old work was drained.
-            # Its in-memory resume scope must not survive into a new Start.
-            owner.automatic_recovery = AutomaticOrderRecovery(owner)
-            if uncertain and pending:
-                owner.automatic_recovery.status.update(pending_fill_bootstrap_status())
-            host.error = None
-            host.halt_requested = False
-            host.applied_version = None
+        # The reviewed transaction committed while all old work was drained.
+        # Its in-memory resume scope must not survive into a new Start.
+        owner.automatic_recovery = AutomaticOrderRecovery(owner)
+        if uncertain and pending:
+            owner.automatic_recovery.status.update(pending_fill_bootstrap_status())
+        host.error = None
+        host.halt_requested = False
+        host.applied_version = None
+
+    async def _drawdown_marks(self, snapshot):
+        async def read(identity, connector, pair):
+            reader = self.readers.get(connector)
+            if reader is None:
+                raise RecoveryBlocked('recovery_credentials_unavailable')
+            symbol = pair + '-SWAP' if connector == 'okx_perpetual' else pair
+            limit = ('GET-' if connector == 'okx_perpetual' else '') + drawdown_rearm.BOOK_PATH
+            response = await reader._api_get(path_url=drawdown_rearm.BOOK_PATH, params={'instId': symbol, 'sz': '1'},
+                                             is_auth_required=False, limit_id=limit, return_err=True)
+            return identity, drawdown_rearm.book_mark(response)
+
+        tasks = [asyncio.create_task(read(identity, *market))
+                 for identity, market in drawdown_rearm.markets_for_marks(snapshot).items()]
+        try:
+            return dict(await asyncio.gather(*tasks))
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close(self):
         await self.work.close()
