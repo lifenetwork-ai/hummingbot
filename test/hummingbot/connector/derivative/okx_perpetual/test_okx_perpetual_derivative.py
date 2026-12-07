@@ -1128,7 +1128,7 @@ class OkxPerpetualDerivativeTests(
                     "posBal": "0",
                     "posBalChg": "0",
                     "px": "27105.9",
-                    "subType": CONSTANTS.FUNDING_PAYMENT_EXPENSE_SUBTYPE,
+                    "subType": CONSTANTS.FUNDING_PAYMENT_INCOME_SUBTYPE,
                     "sz": "0.021955779",
                     "tag": "",
                     "to": "",

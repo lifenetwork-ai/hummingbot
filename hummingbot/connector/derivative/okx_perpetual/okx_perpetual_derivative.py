@@ -1536,6 +1536,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             amount = optional_decimal(bill.get("pnl"))
             if timestamp is None or not identity.isascii() or not identity.isdecimal() or amount is None:
                 raise ValueError("Invalid OKX funding bill identity, timestamp or amount")
+            subtype = str(bill.get("subType", ""))
+            if ((subtype == CONSTANTS.FUNDING_PAYMENT_EXPENSE_SUBTYPE and amount > 0)
+                    or (subtype == CONSTANTS.FUNDING_PAYMENT_INCOME_SUBTYPE and amount < 0)):
+                raise ValueError("OKX funding bill amount contradicts its subtype")
             if identities.setdefault(identity, (timestamp, amount)) != (timestamp, amount):
                 raise ValueError("Conflicting data for one OKX funding bill")
             settlements.setdefault(timestamp, {})[identity] = amount

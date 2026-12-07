@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import event, select
 
 from hummingbot.core.bot_ownership import BotOwnership
-from hummingbot.core.funding_sync import BILL_RECHECK_MS, DAY_MS, FundingSync
+from hummingbot.core.funding_sync import BILL_RECHECK_MS, DAY_MS, HISTORY_MS, OVERLAP_MS, RECENT_MS, FundingSync
 from hummingbot.model.bot_state_store import BotStateStore, ControlConflict
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
 from hummingbot.model.funding_bill import FundingBill, FundingBillStore
@@ -51,13 +51,18 @@ def test_exact_bills_replay_same_time_and_account_environment_isolation(funding)
     assert store.load() == before
 
 
-def funding_reader(rows, *, archive_down=False):
+def funding_reader(rows, *, archive_down=False, requests=None):
     async def get(path, params):
         if path.endswith("/config"):
             return {"code": "0", "data": [{"uid": "account"}]}
+        if requests is not None:
+            requests.append((path, params))
         if archive_down and path.endswith("/bills-archive"):
             raise TimeoutError("archive unavailable")
-        return {"code": "0", "data": [row for row in rows if params["begin"] <= int(row["ts"]) <= params["end"]]}
+        after = params.get("after")
+        data = [row for row in rows if params["begin"] <= int(row["ts"]) <= params["end"]
+                and (after is None or int(row["billId"]) < int(after))]
+        return {"code": "0", "data": data[:params["limit"]]}
     return get
 
 
@@ -66,16 +71,48 @@ def native_bill(stamp):
 
 
 @pytest.mark.asyncio
-async def test_funding_recent_bills_commit_while_archive_is_unavailable(funding):
+@pytest.mark.parametrize("archive_down", [False, True], ids=["archive", "recent-fallback"])
+async def test_funding_resumes_durable_pages_when_the_retention_floor_moves(funding, archive_down):
+    store, owner, engine = funding
+    now = 1_800_000_000_000
+    stamp = now - 60_000 if archive_down else now - HISTORY_MS + DAY_MS // 2
+    rows = [{**native_bill(stamp), "billId": str(identity)} for identity in range(101, 0, -1)]
+    requests = []
+    reader = funding_reader(rows, archive_down=archive_down, requests=requests)
+    for poll_time in (now, now + 120_000):
+        worker = FundingSync(store, reader, environment="demo", max_pages=1)
+        sync = worker.sync(owner.owner_uuid, owner.generation, now_ms=poll_time, pairs={"BTC-USDT"},
+                           earliest_ms=now - HISTORY_MS - DAY_MS)
+        if archive_down:
+            with pytest.raises(TimeoutError, match="archive unavailable"):
+                await sync
+        else:
+            await sync
+
+    endpoint = "/bills" if archive_down else "/bills-archive"
+    first, second = [params for path, params in requests if path.endswith(endpoint)]
+    assert first.get("after") is None and second["after"] == "2"
+    assert second["end"] == first["end"]
+    assert second["begin"] == first["begin"] + (0 if archive_down else 120_000)
+    with engine.connect() as db:
+        assert set(db.scalars(select(FundingBill.bill_id))) == {row["billId"] for row in rows}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_overlap", [False, True])
+async def test_funding_recent_bills_commit_while_archive_is_unavailable(funding, in_overlap):
     store, owner, engine = funding
     now = 1_800_000_000_000
     earliest = now - 7 * DAY_MS
+    covered = now - RECENT_MS + OVERLAP_MS // 2 if in_overlap else earliest
+    if in_overlap:
+        commit(store, owner, [], covered_from_ms=earliest, covered_until_ms=covered)
     recent = native_bill(now - 120_000)
     worker = FundingSync(store, funding_reader([recent], archive_down=True), environment="demo")
     with pytest.raises(TimeoutError, match="archive unavailable"):
         await worker.sync(owner.owner_uuid, owner.generation, now_ms=now, pairs={"BTC-USDT"}, earliest_ms=earliest)
     checkpoint = store.load()
-    assert checkpoint["covered_until_ms"] == earliest
+    assert checkpoint["covered_until_ms"] == covered
     assert checkpoint["recent"]["covered_until_ms"] == now
     with engine.connect() as db:
         assert db.scalar(select(FundingBill.timestamp)) == int(recent["ts"])

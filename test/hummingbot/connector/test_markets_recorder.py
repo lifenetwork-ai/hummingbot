@@ -168,6 +168,27 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
             return {"data": [row for row in rows if params.get("begin", 0) <= int(row["ts"]) <= params.get("end", 2**63 - 1)]}
         return reply
 
+    async def test_okx_rejects_funding_amount_with_wrong_subtype_sign_before_recording_page(self):
+        pair, timestamp = "BTC-USDT", int(time.time() * 1000)
+        market, _ = self._record_okx_funding(pair)
+        expense = {"instId": f"{pair}-SWAP", "billId": "100", "ts": str(timestamp), "pnl": "-0.10",
+                   "type": "8", "subType": "173"}
+        income = {**expense, "billId": "101", "pnl": "0.04", "subType": "174"}
+        with (patch.object(market, "_api_get", side_effect=[
+                {"data": [income, {**expense, "pnl": "0.10"}]},
+                {"data": [expense, {**income, "pnl": "-0.04"}]},
+                {"data": [income, expense]},
+        ]), patch.object(market, "_settled_funding_rate", return_value=Decimal("0.001"))):
+            for _ in range(2):
+                self.assertFalse(await market._update_funding_payment(pair, fire_event_on_new=True))
+                with self.manager.get_new_session() as session:
+                    self.assertEqual([], FundingPayment.get_funding_payments(session))
+                    self.assertEqual(0, session.query(ScopedFundingReceipt).count())
+            self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=True))
+        with self.manager.get_new_session() as session:
+            self.assertEqual([-0.06], [row.amount for row in FundingPayment.get_funding_payments(session)])
+            self.assertEqual(2, session.query(ScopedFundingReceipt).count())
+
     async def test_okx_catches_up_after_restart_and_preserves_prior_funding_totals(self):
         pair, timestamp = "BTC-USDT", int(time.time() * 1000) - 3_600_000
         market, recorder = self._record_okx_funding(pair)

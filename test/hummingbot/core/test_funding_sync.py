@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from hummingbot.core.funding_sync import DAY_MS, HISTORY_MS, OVERLAP_MS, FundingSync, public_status
+from hummingbot.core.funding_sync import BILL_RECHECK_MS, DAY_MS, HISTORY_MS, OVERLAP_MS, FundingSync, public_status
 
 
 class Memory:
@@ -82,7 +82,8 @@ async def test_old_gap_uses_history_and_exposes_retention_limit():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('changes', [{'pnl': 'NaN'}, {'ccy': 'BTC'}, {'billId': ''}])
+@pytest.mark.parametrize('changes', [{'pnl': 'NaN'}, {'ccy': 'BTC'}, {'billId': ''},
+                                     {'subType': 173}, {'subType': 174, 'pnl': '-0.01'}])
 async def test_invalid_funding_never_advances_coverage(changes):
     now = 1800000000000
     store = Memory()
@@ -152,8 +153,8 @@ async def test_expired_overlap_does_not_invent_an_inverted_history_gap():
     empty = {'code': '0', 'data': []}
     getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, empty, empty])
     await FundingSync(store, getter, environment='demo').sync('owner', 1, now_ms=now, pairs={'BTC-USDT'})
-    assert getter.call_args_list[1].args[1]['begin'] >= cutoff
-    assert 'after' not in getter.call_args_list[1].args[1]
+    assert getter.call_args_list[1].args[1]['begin'] == cutoff
+    assert getter.call_args_list[1].args[1]['after'] == '3'
     assert store.state.get('history_gap_from_ms') is None
     assert store.state.get('history_gap_until_ms') is None
     assert store.state['covered_from_ms'] == now - 100 * DAY_MS
@@ -172,6 +173,30 @@ async def test_retention_gap_begins_at_last_coverage_not_the_first_old_order():
                                                               pairs={'BTC-USDT'}, earliest_ms=start)
     assert store.state['history_gap_from_ms'] == covered
     assert store.state['history_gap_until_ms'] == now - HISTORY_MS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('expired', [False, True])
+async def test_recheck_resumes_pagination_or_restarts_an_expired_sweep(expired):
+    now = 1800000000000
+    cutoff = now - HISTORY_MS
+    store = Memory()
+    end = cutoff if expired else cutoff + DAY_MS
+    store.state = dict(account_id='account', environment='demo', pairs=['BTC-USDT'],
+                       covered_from_ms=cutoff - DAY_MS, covered_until_ms=now - 120000, pending=None,
+                       recheck_after_ms=now, recheck=dict(until_ms=end, pending=dict(begin=cutoff - 1, end=end, after='3')))
+    empty = {'code': '0', 'data': []}
+    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, empty, empty])
+    await FundingSync(store, getter, environment='demo').sync('owner', 1, now_ms=now, pairs={'BTC-USDT'})
+    path, params = getter.call_args.args
+    assert path.endswith('/bills-archive')
+    assert params['begin'] == cutoff and params['end'] == cutoff + DAY_MS - 1
+    assert params.get('after') == (None if expired else '3')
+    if expired:
+        assert store.state['recheck']['until_ms'] == now
+    else:
+        assert 'recheck' not in store.state
+        assert store.state['recheck_after_ms'] == now + BILL_RECHECK_MS
 
 
 def test_hourly_funding_cadence_is_not_reported_overdue_after_ten_minutes():

@@ -13,6 +13,14 @@ OVERLAP_MS = 3600000
 BILL_RECHECK_MS = OVERLAP_MS
 
 
+def _resume_window(window, floor):
+    if not window or window["end"] <= floor:
+        return None
+    # OKX filters by time before applying the bill ID cursor. A newer lower
+    # bound can remove expired rows without revisiting the pages already read.
+    return {**window, "begin": floor} if window["begin"] < floor else window
+
+
 def public_status(state, *, now_ms=None, error=None):
     until = state.get("covered_until_ms")
     interval_ms = state.get("poll_interval_seconds", 120) * 1000
@@ -57,6 +65,7 @@ class FundingSync:
             state = {}
         state = copy.deepcopy(state)
         cutoff = now_ms - HISTORY_MS
+        archive_boundary = now_ms - RECENT_MS
         gap_from, gap_until = state.get("history_gap_from_ms"), state.get("history_gap_until_ms")
         if gap_from is not None and gap_until is not None and (
                 gap_from >= gap_until or
@@ -84,9 +93,7 @@ class FundingSync:
             # A downtime gap starts where successful coverage ended, not at the
             # first historical order. Persisted old coverage does not expire.
             history_gap(state["covered_until_ms"], cutoff)
-            state.update(covered_from_ms=cutoff, covered_until_ms=cutoff, pending=None)
-        elif (state.get("pending") or {}).get("begin", cutoff) < cutoff:
-            state["pending"] = None  # Only the already-covered overlap expired.
+            state.update(covered_from_ms=cutoff, covered_until_ms=cutoff)
         if earliest_ms is not None and lower < state.get("covered_from_ms", lower):
             # Earlier orders on an existing pair expand the range just like a new pair.
             state.update(pending=None, covered_from_ms=lower, covered_until_ms=lower)
@@ -99,25 +106,28 @@ class FundingSync:
                      pairs=sorted(set(pairs) | set(state.get("pairs", []))))
         state.setdefault("covered_from_ms", lower)
         state.setdefault("covered_until_ms", lower)
-        pending = state.get("pending")
+        pending = _resume_window(state.get("pending"), cutoff)
         if not pending:
             begin = max(state["covered_from_ms"], state["covered_until_ms"] - OVERLAP_MS, cutoff)
             pending = dict(begin=begin, end=min(now_ms, begin + DAY_MS), after=None)
         failures = []
+        archive_failed = False
         if pending["begin"] < pending["end"]:
             try:
                 await self._scan(owner_uuid, generation, state, pending, now_ms, self.max_pages)
             except Exception as error:
                 failures.append(error)
+                archive_failed = pending["begin"] < archive_boundary
 
         # Keep recent money visible while the contiguous archive cursor catches up.
         # Separate progress avoids claiming that the gap between the two reads is covered.
         recent = state.get("recent", {})
-        recent_due = recent.get("pending") or recent.get("covered_until_ms", 0) <= now_ms - self.poll_interval_seconds * 1000
-        if state["covered_until_ms"] < now_ms - RECENT_MS and recent_due:
-            floor = max(lower, now_ms - RECENT_HISTORY_MS + OVERLAP_MS)
-            window = recent.get("pending")
-            if not window or window["begin"] < floor:
+        recent_floor = now_ms - RECENT_HISTORY_MS
+        window = _resume_window(recent.get("pending"), recent_floor)
+        recent_due = recent.get("covered_until_ms", 0) <= now_ms - self.poll_interval_seconds * 1000
+        if window or (recent_due and (archive_failed or state["covered_until_ms"] < archive_boundary)):
+            if not window:
+                floor = max(lower, recent_floor + OVERLAP_MS)
                 begin = max(floor, recent.get("covered_until_ms", floor) - OVERLAP_MS)
                 window = dict(begin=begin, end=now_ms, after=None)
             try:
@@ -127,10 +137,12 @@ class FundingSync:
 
         if now_ms >= state.get("recheck_after_ms", now_ms + 1):
             recheck = state.get("recheck", {})
-            limit = recheck.get("until_ms", state["covered_until_ms"])
             floor = max(cutoff, state["covered_from_ms"])
-            window = recheck.get("pending")
-            if not window or window["begin"] < floor:
+            if recheck.get("until_ms", state["covered_until_ms"]) <= floor:
+                recheck = {}
+            limit = recheck.get("until_ms", state["covered_until_ms"])
+            window = _resume_window(recheck.get("pending"), floor)
+            if not window:
                 begin = max(floor, recheck.get("covered_until_ms", floor))
                 window = dict(begin=begin, end=min(begin + DAY_MS, limit), after=None)
             if window["begin"] < window["end"]:
@@ -161,14 +173,15 @@ class FundingSync:
                     raise ValueError("Funding bill identity unavailable")
                 ids.append(identity)
                 symbol = str(raw.get("instId", "")).removesuffix("-SWAP")
-                if (str(raw.get("type")) != "8" or str(raw.get("subType")) not in ("173", "174")
+                subtype = str(raw.get("subType"))
+                if (str(raw.get("type")) != "8" or subtype not in ("173", "174")
                         or raw.get("instId") != symbol + "-SWAP" or symbol not in state["pairs"]):
                     continue
                 timestamp = int(raw["ts"])
                 amount = SqliteDecimal._finite_decimal(raw["pnl"])
                 if (not pending["begin"] <= timestamp < pending["end"] or raw.get("ccy") != "USDT"
-                        or amount is None or (raw["subType"] == "173" and amount > 0)
-                        or (raw["subType"] == "174" and amount < 0)):
+                        or amount is None or (subtype == "173" and amount > 0)
+                        or (subtype == "174" and amount < 0)):
                     raise ValueError("Invalid funding bill economics or scope")
                 bills.append(dict(account_id=self.account_id, environment=self.environment, bill_id=identity,
                                   symbol=symbol, timestamp=timestamp, currency=raw["ccy"], amount=amount, rate=None))
