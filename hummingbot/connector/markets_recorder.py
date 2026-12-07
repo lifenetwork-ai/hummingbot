@@ -982,13 +982,12 @@ class MarketsRecorder:
             if compact:
                 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 
-                # Keep both branches in one snapshot. Count-only rows do not
-                # need an ordinal. Keep non-finite held rows for validation.
-                # OFFSET 0 keeps the contribution filter above the original
-                # controller scan so it cannot change the Float-to-Decimal
-                # addition order by changing that scan's access path.
+                # Share one narrow controller scan across both branches. Keep
+                # its order for Float-to-Decimal addition, and number only
+                # individual contributions. Non-finite held rows still stream
+                # individually for validation.
                 statement = text("""
-                    WITH scoped AS NOT MATERIALIZED (
+                    WITH scoped AS MATERIALIZED (
                         SELECT controller_id, close_type, net_pnl_quote, filled_amount_quote,
                                (net_pnl_quote = 0 AND filled_amount_quote = 0)
                                OR (close_type IS NOT DISTINCT FROM :held
@@ -1007,7 +1006,7 @@ class MarketsRecorder:
                         UNION ALL
                         SELECT controller_id, close_type,
                                net_pnl_quote, filled_amount_quote, 1 AS history_count, row_number() OVER () AS ordinal
-                        FROM (SELECT * FROM scoped OFFSET 0) AS source
+                        FROM scoped
                         WHERE NOT count_only
                     ) AS history
                     ORDER BY ordinal

@@ -43,7 +43,8 @@ describe('read and polling policies', () => {
 describe('mutation/receipt cache dependencies', () => {
   it.each<WriteOperation>(['submitCommand', 'setExchangeCredentials', 'disconnectExchangeCredentials',
     'repairCleanupCredentials', 'retryCredentialCleanup', 'requestReconciliation', 'adminLogin',
-    'addAdminAccount', 'changeAdminAccount', 'checkRecovery', 'resetRecovery'])('invalidates audit but preserves unrelated daily statistics after %s', async (operation) => {
+    'addAdminAccount', 'changeAdminAccount', 'checkRecovery', 'resetRecovery',
+    'checkDrawdownRearm', 'confirmDrawdownRearm'])('invalidates audit but preserves unrelated daily statistics after %s', async (operation) => {
     const client = createDashboardQueryClient()
     try {
       client.setQueryData(['admin', 'getAdminAudit', {}], {})
@@ -65,15 +66,19 @@ describe('mutation/receipt cache dependencies', () => {
         .toBe(operation !== 'getReconciliationById')
     } finally { client.clear() }
   })
-  it.each(['checkRecovery', 'resetRecovery', 'getRecoveryOperation'] as const)('refreshes recovery state after %s', async (operation) => {
+  it.each(['checkRecovery', 'resetRecovery', 'checkDrawdownRearm', 'confirmDrawdownRearm', 'getRecoveryOperation'] as const)('refreshes recovery state after %s', async (operation) => {
     const client = createDashboardQueryClient()
     try {
       client.setQueryData(['admin', 'getRecovery', {}], {})
+      client.setQueryData(['admin', 'getDrawdownRearm', {}], {})
       client.setQueryData(['admin', 'getPositions', {}], {})
       if (operation === 'getRecoveryOperation') await invalidateAfterReceipt(client, operation)
       else await invalidateAfterMutation(client, operation)
       expect(client.getQueryState(['admin', 'getRecovery', {}])?.isInvalidated).toBe(true)
-      expect(client.getQueryState(['admin', 'getPositions', {}])?.isInvalidated).toBe(operation !== 'checkRecovery')
+      expect(client.getQueryState(['admin', 'getDrawdownRearm', {}])?.isInvalidated)
+        .toBe(['checkDrawdownRearm', 'confirmDrawdownRearm', 'getRecoveryOperation'].includes(operation))
+      expect(client.getQueryState(['admin', 'getPositions', {}])?.isInvalidated)
+        .toBe(operation !== 'checkRecovery' && operation !== 'checkDrawdownRearm')
     } finally { client.clear() }
   })
 })

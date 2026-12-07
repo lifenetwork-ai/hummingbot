@@ -166,6 +166,7 @@ def test_managed_startup_counts_inactive_history_without_streaming_each_row(reco
         plan = connection.exec_driver_sql(explain, parameters).scalar_one()[0]['Plan']
     numbered_rows = sum(node['Actual Rows'] * node['Actual Loops'] for node in nodes(plan) if node['Node Type'] == 'WindowAgg')
     assert numbered_rows <= measured['managed']['rows'], 'Only individual contributions need a scan ordinal'
+    assert sum(node.get('Relation Name') == 'executors' for node in nodes(plan)) == 1
 
 
 def test_managed_history_uses_a_separate_bounded_budget_from_runtime_queries(recording, pg_engine):
@@ -173,7 +174,7 @@ def test_managed_history_uses_a_separate_bounded_budget_from_runtime_queries(rec
     seed_executors(pg_engine)
 
     def delayed_history(connection, cursor, statement, parameters, _context, _executemany):
-        if 'WITH scoped AS NOT MATERIALIZED' in statement:
+        if 'WITH scoped AS MATERIALIZED' in statement:
             statement = 'SELECT history.* FROM (SELECT pg_sleep(2.1)) AS delay CROSS JOIN (' + statement + ') AS history'
         return statement, parameters
 

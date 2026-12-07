@@ -500,7 +500,9 @@ class ServiceHost:
                           extra={"event": "controller_stall_recovered", "scope": "runtime"})
         return problem
 
+    @trace_runtime('service.mm_admission')
     async def admit_mm_session(self):
+        self.mm_readiness_reason = None
         if self.mm_session is None or self.mm_session.status not in ("preparing", "running"):
             return False
         from hummingbot.core.bot_ownership import OwnershipLost
@@ -573,6 +575,7 @@ class ServiceHost:
             controller.admit_session(self.mm_session.id, self.mm_session.generation)
         return True
 
+    @trace_runtime('service.mm_session_write')
     async def _update_mm_session(self, *, bootstrap=None, **fields):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.control_errors import ControlConflict
@@ -1281,8 +1284,9 @@ class ServiceHost:
             try:
                 if self.managed_credentials is not None:
                     previous_versions = self.managed_credentials.versions.copy() if keep_market_data else None
-                    await self.detach_credential_readers()
                     operation = (row["recovery_state"] or {}).get("credential_operation") or {}
+                    keep_funding = keep_market_data and not operation
+                    await self.detach_credential_readers(keep_funding=keep_funding)
                     if operation.get("action") == "credentials_set":
                         from hummingbot.model.credential_store import CredentialStore
                         if not await self.managed_credentials.call(CredentialStore(self.store).claim_set,
@@ -1292,7 +1296,8 @@ class ServiceHost:
                     # remains responsive and does not confuse this with loop stall.
                     self.observer_wait_until = time.monotonic() + 45
                     try:
-                        versions = await self.managed_credentials.reload()
+                        options = {"before_replace": self.funding.credentials_changed} if keep_funding else {}
+                        versions = await self.managed_credentials.reload(**options)
                         if previous_versions is not None and previous_versions != versions:
                             if not await self.stop_core():
                                 raise RuntimeError('Prepared market cleanup did not complete.')
@@ -1399,12 +1404,15 @@ class ServiceHost:
             if self.mm_session is not None and (automatic is None or not automatic.active or automatic.isolated):
                 try:
                     admitted = not (row["recovery_state"] or {}).get("halt") and await self.admit_mm_session()
-                except (ValueError, ControlConflict):
+                except ControlConflict:
+                    self.mm_readiness_reason = 'session_update_pending'
+                    admitted = False
+                except ValueError:
                     admitted = False
                 self.phase = "running" if admitted else "waiting_for_mm_readiness"
                 if not admitted:
                     for controller in self._mm_controllers():
-                        controller.revoke_session()
+                        controller.revoke_session(self.mm_readiness_reason)
                         await controller.send_actions(controller.stop_quote_actions())
                 elif (self.profile_switch is not None and self.profile_switch.promoted
                       and all(controller._startup_stage == 'ready' for controller in self._mm_controllers())):
@@ -1722,8 +1730,9 @@ class ServiceHost:
         self.credential_cleanup_task = asyncio.create_task(coordinator.run(operation["id"]))
         return True
 
-    async def detach_credential_readers(self):
-        await self.funding.credentials_changed()
+    async def detach_credential_readers(self, *, keep_funding=False):
+        if not keep_funding:
+            await self.funding.credentials_changed()
         if self.reconciliation_task is not None and not self.reconciliation_task.done():
             self.reconciliation_task.cancel()
             done, _ = await asyncio.wait({self.reconciliation_task}, timeout=1)

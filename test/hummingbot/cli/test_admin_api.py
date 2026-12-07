@@ -117,3 +117,26 @@ async def test_status_explains_legacy_halt_without_raw_errors_or_fabricated_even
         assert body['operator']['label'] == 'Required trading task stopped'
         assert not body['actions']['start']['allowed']
         assert not body['recovery']['check_available']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('durable_halt', [None, True], ids=['old-observation', 'durable-halt'])
+async def test_status_offers_unscoped_check_only_for_durable_halt(monkeypatch, durable_halt):
+    latest = MagicMock(return_value=None)
+    monkeypatch.setattr(AdminAPI, 'recovery_store', lambda _: SimpleNamespace(latest=latest))
+    state = dict(bot_id='hummingbot', desired_state='stopped', control_version=1, acknowledged_version=1,
+                 heartbeat_age_s=0, owner_uuid='owner', database_now=1200,
+                 status=dict(phase='halted', running=False, mm_session=None),
+                 mm_session=dict(id='stopped-session', status='stopped', generation=1, step_index=0,
+                                 request=dict(market_mode='spot', profile_id='sideways', duration_seconds=60),
+                                 config_hash='config', profile_id='sideways', anchors={},
+                                 started_at=1000, expires_at=1060, step_expires_at=1060),
+                 recovery_summary=dict(halted=durable_halt, start_requires_order_review=True))
+    async with client(state=state) as (http, _):
+        result = await http.get(ADMIN_PREFIX + '/status')
+        status = await result.json()
+        assert result.status == 200, status
+    assert status['actions']['start']['reason_code'] == 'recovery_required'
+    assert status['operator']['next_action'] == ('check_recovery' if durable_halt else 'contact_support')
+    assert status['recovery']['check_available'] is bool(durable_halt)
+    assert latest.call_count == int(bool(durable_halt))

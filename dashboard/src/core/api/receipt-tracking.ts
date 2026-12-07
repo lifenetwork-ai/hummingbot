@@ -21,7 +21,8 @@ export function acceptedReceiptReference(operation: string, response: unknown): 
   if (operation === 'submitCommand') kind = 'command'
   else if (['setExchangeCredentials', 'repairCleanupCredentials', 'disconnectExchangeCredentials', 'retryCredentialCleanup'].includes(operation)) kind = 'credential'
   else if (operation === 'requestReconciliation') kind = 'reconciliation'
-  else if (operation === 'checkRecovery' || operation === 'resetRecovery') kind = 'recovery'
+  else if (operation === 'checkRecovery' || operation === 'resetRecovery'
+    || operation === 'checkDrawdownRearm' || operation === 'confirmDrawdownRearm') kind = 'recovery'
   if (!kind) return undefined
   const fields = receiptFields(candidate)
   const validStatuses: Record<ReceiptKind, readonly string[]> = {

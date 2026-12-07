@@ -424,7 +424,8 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
         if row is None:
             raise APIUnavailable("Bot identity is not ready")
         snapshot = row.get("status") or {}
-        automatic = (row.get('recovery_summary') or {}).get('automatic_recovery') or snapshot.get('automatic_recovery')
+        recovery = row.get('recovery_summary') or {}
+        automatic = recovery.get('automatic_recovery') or snapshot.get('automatic_recovery')
         age = float(row["heartbeat_age_s"]) if row.get("heartbeat_age_s") is not None else None
         owner_available = bool(row.get("owner_uuid")) and age is not None and 0 <= age <= 5
         session = {key: value for key, value in row["mm_session"].items() if key != "catalogue"} if row.get("mm_session") else None
@@ -458,13 +459,15 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
             # Optional projection failure cannot conceal the control/status view.
             model.overview = None
         actor = request.get('admin_principal')
-        if model.recovery and model.recovery.halted and actor and actor.allows('admin'):
-            pending = bool((row.get('recovery_summary') or {}).get('recovery_operation_pending'))
+        # The observer can still report a prior HALT. An unscoped check
+        # requires the durable latch, just as the recovery endpoint does.
+        if model.recovery and recovery.get('halted') is True and actor and actor.allows('admin'):
+            pending = bool(recovery.get('recovery_operation_pending'))
             model.recovery.check_available = (owner_available and row['desired_state'] == 'stopped'
                                               and model.recovery.next_action != 'wait'
                                               and row['acknowledged_version'] == row['control_version'] and not pending
                                               and not model.recovery.pending_mutations
-                                              and not (row.get('recovery_summary') or {}).get('credential_operation_pending'))
+                                              and not recovery.get('credential_operation_pending'))
             if model.recovery.check_available:
                 model.recovery.next_action = 'check_recovery'
                 model.recovery.detail = 'Run a recovery check to see verified repairs or reasons requiring technical review.'

@@ -71,6 +71,8 @@ describe('accepted receipt tracking', () => {
       status: 'accepted', updated_at: '2026-11-10T00:00:00Z',
     } satisfies ResponseBody<'requestReconciliation', 202>, { kind: 'reconciliation', id: 'check-1' }],
     ['checkRecovery', { id: 'recovery-1', status: 'accepted' }, { kind: 'recovery', id: 'recovery-1' }],
+    ['checkDrawdownRearm', { id: 'check-1', status: 'accepted' }, { kind: 'recovery', id: 'check-1' }],
+    ['confirmDrawdownRearm', { id: 'rearm-1', status: 'accepted' }, { kind: 'recovery', id: 'rearm-1' }],
   ] as const)('maps an accepted %s response to its read-only receipt ref', (operation, response, expected) => {
     expect(acceptedReceiptReference(operation, response)).toEqual(expected)
   })

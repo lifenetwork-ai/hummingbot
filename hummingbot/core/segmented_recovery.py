@@ -100,10 +100,21 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
             raise RecoveryBlocked('recovery_exchange_unavailable')
         return result['data']
 
+    async def read_each(read):
+        # The two market families can verify independently inside each proof
+        # boundary. Drain both reads before propagating an error or closing readers.
+        results = await asyncio.gather(*(read(name) for name in names), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results
+
+    async def require_no_open_orders(name):
+        if await BotOwnership._open_orders(readers[name], max_pages=100):
+            raise RecoveryBlocked('recovery_open_orders_present')
+
     async def open_orders():
-        for name in names:
-            if await BotOwnership._open_orders(readers[name], max_pages=100):
-                raise RecoveryBlocked('recovery_open_orders_present')
+        await read_each(require_no_open_orders)
 
     async def exposure():
         if 'okx_perpetual' in active:
@@ -112,19 +123,18 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
         elif any(decimal(r['pos']) for r in await get('okx', '/api/v5/account/positions', {'instType': 'SWAP'})):
             raise RecoveryBlocked('recovery_position_mismatch')
 
-    async def heads():
-        value = {}
-        for name in names:
-            page = await get(name, route, {'instType': 'SPOT' if name == 'okx' else 'SWAP', 'limit': '1'})
-            if len(page) > 1:
-                raise RecoveryBlocked('recovery_exchange_scope_incomplete')
-            value[name] = venue_id(page[0], 'billId') if page else None
-            if page and int(page[0]['ts']) > end:
-                raise RecoveryBlocked('recovery_exchange_changed')
-        return value
+    async def head(name):
+        page = await get(name, route, {'instType': 'SPOT' if name == 'okx' else 'SWAP', 'limit': '1'})
+        if len(page) > 1:
+            raise RecoveryBlocked('recovery_exchange_scope_incomplete')
+        if page and int(page[0]['ts']) > end:
+            raise RecoveryBlocked('recovery_exchange_changed')
+        return venue_id(page[0], 'billId') if page else None
 
-    started = time.monotonic()
-    for name in names:
+    async def heads():
+        return dict(zip(names, await read_each(head)))
+
+    async def verify_account(name):
         account = await get(name, '/api/v5/account/config')
         if len(account) != 1 or str(account[0].get('uid')) != active[name]['account_id'].split(':', 1)[-1]:
             raise RecoveryBlocked('exchange_account_mismatch')
@@ -132,6 +142,9 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
             if account[0].get('posMode') != 'long_short_mode' or account[0].get('acctLv') not in ('2', '3'):
                 raise RecoveryBlocked('unsupported_cleanup_mode')
             await readers[name]._initialize_trading_pair_symbol_map()
+
+    started = time.monotonic()
+    await read_each(verify_account)
     await open_orders()
     current_heads = await heads()
     if progress is None:

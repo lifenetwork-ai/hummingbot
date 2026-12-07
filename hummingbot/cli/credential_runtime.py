@@ -27,14 +27,21 @@ class ManagedCredentialRuntime:
         if self.source is None:
             self.source = self.factory(self.state)
 
-    async def reload(self):
-        await self.call(self.ensure_source)
-        metadata = await self.call(self.source.store.metadata)
-        versions = {row["connector"]: row["version"] for row in metadata if row["state"] == "active"}
+    async def reload(self, *, before_replace=None):
+        try:
+            if self.source is None:
+                await self.call(self.ensure_source)
+            metadata = await self.call(self.source.store.metadata)
+            versions = {row["connector"]: row["version"] for row in metadata if row["state"] == "active"}
+        except Exception:
+            if before_replace is not None:
+                await before_replace()
+            raise
         if self.loaded and versions == self.versions:
             return self.versions.copy()
-        # The caller has already stopped/detached all runtime consumers. Do not
-        # retain a prior authorized bundle as an implicit fallback after commit.
+        # Drain any retained reader before replacing its credential bundle.
+        if before_replace is not None:
+            await before_replace()
         self.install({})
         self.versions, self.configs, self.loaded = {}, {}, False
         configs, versions = await self.call(self.source.load_configs, sorted(versions))

@@ -257,6 +257,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._stops_requested = set()
         self._account_ready = config.connector_name == "okx"
         self._session_admitted = config.mm_session_id is None
+        self._session_admission_reason = None
         self._startup_retry = None
         self._startup_stage = "not_started"
         self._startup_retry_sleep = asyncio.sleep
@@ -286,6 +287,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
     def _quote_reason(self, reason, side=None, *, level_id=None, trace_reason=None):
         if side is None or level_id is not None:
+            if reason == 'session_not_admitted' and trace_reason is None:
+                trace_reason = self._session_admission_reason
             observe_spot_quote_controller(self.config, 'wait', level_id=level_id, reason=trace_reason or reason)
         if self._quote_diagnostics is not None:
             for name in (side.name,) if side is not None else ('BUY', 'SELL'):
@@ -520,13 +523,15 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 and self.executors_update_event.is_set()):
             self._executor_progress.set()
         self._session_admitted = True
+        self._session_admission_reason = None
 
     @property
     def session_admitted(self):
         return self._session_admitted
 
-    def revoke_session(self):
+    def revoke_session(self, reason=None):
         self._session_admitted = False
+        self._session_admission_reason = reason
 
     def notify_spot_outflow_ready(self, trading_pair):
         if (self._executor_progress is not None and self._session_admitted

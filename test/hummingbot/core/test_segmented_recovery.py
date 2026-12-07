@@ -81,6 +81,46 @@ def snapshot(size):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('open_order', [False, True])
+async def test_parallel_market_reads_still_require_both_markets_to_be_clear(monkeypatch, open_order):
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    data, evidence = snapshot(0), Evidence()
+    data['bindings'].append({**data['bindings'][0], 'connector': 'okx_perpetual'})
+    started = {'okx': asyncio.Event(), 'okx_perpetual': asyncio.Event()}
+
+    async def get(name, *, path_url, **kwargs):
+        if path_url.endswith('/config'):
+            started[name].set()
+            other = 'okx_perpetual' if name == 'okx' else 'okx'
+            await asyncio.wait_for(started[other].wait(), 2)
+            rows = [dict(uid='42', posMode='long_short_mode', acctLv='2')]
+        elif path_url.endswith('/orders-pending') and name == 'okx_perpetual' and open_order:
+            rows = [dict(ordId='1')]
+        else:
+            rows = []
+        return dict(code='0', data=rows)
+
+    async def initialize():
+        pass
+
+    async def unexpected_lookup(*_):
+        pytest.fail('Empty exchange history needs no fill lookup')
+
+    readers = {name: SimpleNamespace(name=name, _api_get=lambda n=name, **kw: get(n, **kw),
+                                     _initialize_trading_pair_symbol_map=initialize) for name in started}
+    if open_order:
+        with pytest.raises(RecoveryBlocked, match='recovery_open_orders_present'):
+            await verify_segment(data, readers, unexpected_lookup, None, evidence.save)
+        assert evidence.progress is None
+    else:
+        proof = await verify_segment(data, readers, unexpected_lookup, None, evidence.save)
+        assert proof['verified'] and proof['fills_checked'] == 0 and evidence.progress['scan'] == 2
+
+
+@pytest.mark.asyncio
 async def test_next_venue_page_overlaps_local_verification_without_advancing_progress(monkeypatch):
     from hummingbot.core.segmented_recovery import verify_segment
 

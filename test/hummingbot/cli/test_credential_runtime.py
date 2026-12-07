@@ -23,6 +23,38 @@ async def test_loaded_version_does_not_call_kms_again_on_start_or_provider_outag
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unchanged", "changed", "unavailable"])
+async def test_retained_funding_reader_drains_before_a_credential_replacement(change):
+    metadata = Mock(return_value=[dict(connector="okx", version=1, state="active")])
+    source = SimpleNamespace(store=SimpleNamespace(metadata=metadata),
+                             load_configs=Mock(return_value=({"okx": "old"}, {"okx": 1})),
+                             verify_configs=AsyncMock(), close=Mock())
+    runtime = ManagedCredentialRuntime(SimpleNamespace(), factory=lambda _: source)
+    runtime.install = Mock()
+    detached = AsyncMock()
+    try:
+        await runtime.reload()
+        runtime.install.reset_mock()
+        if change == "unavailable":
+            metadata.side_effect = RuntimeError("credential metadata unavailable")
+            with pytest.raises(RuntimeError, match="metadata unavailable"):
+                await runtime.reload(before_replace=detached)
+            detached.assert_awaited_once()
+            runtime.install.assert_not_called()
+        elif change == "changed":
+            metadata.return_value[0]["version"] = 2
+            source.load_configs.return_value = ({"okx": "new"}, {"okx": 2})
+            runtime.install.side_effect = lambda _: detached.assert_awaited_once()
+            assert await runtime.reload(before_replace=detached) == {"okx": 2}
+        else:
+            assert await runtime.reload(before_replace=detached) == {"okx": 1}
+            detached.assert_not_awaited()
+            runtime.install.assert_not_called()
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_failed_replacement_detaches_old_configs_and_missing_key_keeps_retry_possible():
     attempts = 0
     source = SimpleNamespace(store=SimpleNamespace(metadata=Mock(return_value=[])), load_configs=Mock(return_value=({}, {})),

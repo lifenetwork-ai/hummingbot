@@ -81,6 +81,24 @@ async def test_effective_service_config_reuses_runner_and_binds_session_scope():
 
 
 @pytest.mark.asyncio
+async def test_replacement_diagnostic_records_the_admission_blocker(monkeypatch):
+    host, _, _ = await setup_host()
+    controller = host._mm_controllers()[0]
+    trace = MagicMock()
+    monkeypatch.setattr('controllers.market_making.life_mm.observe_spot_quote_controller', trace)
+    controller.revoke_session('session_update_pending')
+
+    assert controller._create_actions_proposal() == []
+    trace.assert_called_with(controller.config, 'wait', level_id=None, reason='session_update_pending')
+    assert controller.quote_diagnostics['reasons']['SELL'] == ['session_not_admitted']
+
+    controller.admit_session(host.mm_session.id, host.mm_session.generation)
+    controller.revoke_session()
+    assert controller._create_actions_proposal() == []
+    trace.assert_called_with(controller.config, 'wait', level_id=None, reason='session_not_admitted')
+
+
+@pytest.mark.asyncio
 async def test_observer_wakes_when_strategy_start_finishes_without_waiting_for_the_next_poll(monkeypatch):
     host, _, _ = await setup_host()
     host.bootstrap = AsyncMock()

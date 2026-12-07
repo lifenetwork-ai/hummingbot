@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import event, func, select, update
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -360,7 +360,20 @@ def test_bounded_native_lookup_joins_exact_order_trade_and_applied_journal(recov
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
     store, _ = recovering
-    seed_checkpoint(store, orders=12, fills=3)
+    seed_checkpoint(store, orders=1001, fills=1001)
+    # Old unrelated venue orders should not make each recovery page scan
+    # the entire order table.
+    with store.engine.begin() as db:
+        db.execute(text("""
+            INSERT INTO orders (id, config_file_path, strategy, market, symbol, base_asset, quote_asset,
+                                creation_timestamp, order_type, amount, price, last_status,
+                                last_update_timestamp, exchange_order_id, leverage)
+            SELECT 'old-' || n, 'legacy', 'legacy', 'okx', 'BTC-USDT', 'BTC', 'USDT',
+                   n, 'LIMIT_MAKER', 1, 100, 'BuyOrderCompleted', n, n::text, 1
+            FROM generate_series(100000, 120000) n
+        """))
+        for table in ('orders', 'trade_fills', 'runtime_journal'):
+            db.exec_driver_sql('ANALYZE ' + table)
     statements = []
 
     def capture(_connection, _cursor, statement, parameters, _context, _executemany):
@@ -374,6 +387,7 @@ def test_bounded_native_lookup_joins_exact_order_trade_and_applied_journal(recov
         event.remove(store.engine, 'before_cursor_execute', capture)
     assert sorted(row['fill']['exchange_trade_id'] for row in rows) == ['1', '2']
     assert all(row['journal']['exchange_trade_id'] == row['fill']['exchange_trade_id'] for row in rows)
+    assert all(set(row['order']) == {'id', 'exchange_order_id', 'creation_pending'} for row in rows)
     assert store.checkpoint_fill_rows([('okx', 'wrong-order', '1')], 0) == []
     assert store.checkpoint_fill_rows([('okx', '1', '1')], max(row['journal_id'] for row in rows)) == []
     [statement] = statements
@@ -382,6 +396,8 @@ def test_bounded_native_lookup_joins_exact_order_trade_and_applied_journal(recov
         pending_id = db.scalar(update(RuntimeJournal).where(RuntimeJournal.event_key == 'fill:1')
                                .values(applied=False).returning(RuntimeJournal.id))
     assert 'Values Scan' in {node['Node Type'] for node in nodes(plan)}, plan
+    assert all(node['Node Type'] != 'Seq Scan' or node.get('Relation Name') != 'orders'
+               for node in nodes(plan)), plan
     assert store.checkpoint_fill_rows([('okx', '1', '1')], 0) == []
     assert [row['journal_id'] for row in store.checkpoint_fill_rows([('okx', '1', '1')], 0, pending_ids=[pending_id])] == [pending_id]
 

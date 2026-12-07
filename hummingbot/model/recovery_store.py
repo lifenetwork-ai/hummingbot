@@ -153,8 +153,11 @@ class RecoveryStore:
                            column('venue_order_id', Order.exchange_order_id.type),
                            column('trade_id', TradeFill.exchange_trade_id.type), name='requested_fills').data(
             list(dict.fromkeys(tuple(key) for key in keys)))
-        columns = ([column.label('fill_' + column.name) for column in TradeFill.__table__.columns]
-                   + [column.label('order_' + column.name) for column in Order.__table__.columns]
+        fill_fields = ('market', 'exchange_trade_id', 'symbol', 'trade_type', 'position', 'timestamp',
+                       'amount', 'price', 'trade_fee', 'trade_fee_in_quote')
+        order_fields = ('id', 'exchange_order_id', 'creation_pending')
+        columns = ([TradeFill.__table__.c[field].label('fill_' + field) for field in fill_fields]
+                   + [Order.__table__.c[field].label('order_' + field) for field in order_fields]
                    + [RuntimeJournal.payload.label('journal'), RuntimeJournal.id.label('journal_id')])
         statement = (select(*columns).select_from(TradeFill).join(Order, Order.id == TradeFill.order_id)
                      .join(requested, tuple_(TradeFill.market, Order.exchange_order_id, TradeFill.exchange_trade_id)
@@ -164,8 +167,8 @@ class RecoveryStore:
                             or_(RuntimeJournal.applied.is_(True), RuntimeJournal.id.in_(pending_ids))))
         with self.engine.connect() as connection:
             rows = connection.execute(statement).mappings().all()
-        return [dict(fill={c.name: row['fill_' + c.name] for c in TradeFill.__table__.columns},
-                     order={c.name: row['order_' + c.name] for c in Order.__table__.columns},
+        return [dict(fill={field: row['fill_' + field] for field in fill_fields},
+                     order={field: row['order_' + field] for field in order_fields},
                      journal=row['journal'], journal_id=row['journal_id']) for row in rows]
 
     @staticmethod
