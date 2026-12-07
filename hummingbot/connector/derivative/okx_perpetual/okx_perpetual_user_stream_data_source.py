@@ -75,16 +75,18 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                 await self._subscribe_to_channels(ws, url)
                 await ws.ping()  # to update last_recv_timestamp
                 await self._process_websocket_messages(websocket_assistant=ws, queue=output)
+                continue
             except asyncio.CancelledError:
                 raise
             except Exception:
                 self.logger().exception(
                     f"Unexpected error while listening to user stream {url}. Retrying after 5 seconds..."
                 )
-                await self._sleep(5.0)
             finally:
+                if ws is not None:
+                    self._ws_assistants.remove(ws)
                 await self._on_user_stream_interruption(ws)
-                ws and self._ws_assistants.remove(ws)
+            await self._sleep(5.0)
 
     async def _get_connected_websocket_assistant(self, ws_url: str) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
@@ -163,6 +165,9 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant, queue: asyncio.Queue):
         async for event in iter_websocket_events(websocket_assistant):
+            event_type = event.get("event")
+            if event_type in {"error", "channel-conn-count-error"}:
+                raise ConnectionError(f"OKX private subscription rejected ({event_type}).")
             await self._process_event_message(event, queue)
 
     async def _subscribe_channels(self, websocket_assistant: WSAssistant):

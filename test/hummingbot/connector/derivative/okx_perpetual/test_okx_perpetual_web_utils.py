@@ -65,7 +65,16 @@ class OKXPerpetualWebUtilsTest(unittest.TestCase):
     def test_rest_private_pair_specific_rate_limits(self):
         trading_pairs = ["COINALPHA-HBOT"]
         rate_limits = web_utils._build_private_pair_specific_rate_limits(trading_pairs)
-        self.assertEqual(3, len(rate_limits))
+        endpoints = (
+            CONSTANTS.REST_FUNDING_RATE_INFO[CONSTANTS.ENDPOINT],
+            CONSTANTS.REST_FUNDING_RATE_HISTORY,
+            CONSTANTS.REST_MARK_PRICE[CONSTANTS.ENDPOINT],
+            CONSTANTS.REST_INDEX_TICKERS[CONSTANTS.ENDPOINT],
+        )
+        self.assertCountEqual(
+            [web_utils.get_pair_specific_limit_id(CONSTANTS.GET, endpoint, trading_pairs[0]) for endpoint in endpoints],
+            [limit.limit_id for limit in rate_limits],
+        )
 
     @staticmethod
     def push_data_mock_message():

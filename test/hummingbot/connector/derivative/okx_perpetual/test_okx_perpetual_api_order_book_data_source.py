@@ -938,6 +938,22 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             with self.subTest(channel=channel):
                 await self._assert_freshest_funding_frame(channel, field, valid, older)
 
+    async def test_mark_updates_funding_info_without_a_funding_or_index_frame(self):
+        timestamp = 1_700_000_000_000
+        for price, stamp in (("101", timestamp - 1), ("108", timestamp), ("99", timestamp - 1),
+                             ("NaN", timestamp + 1)):
+            await self.data_source._process_message_for_unknown_channel(
+                {"arg": {"channel": "mark-price", "instId": self.ex_trading_pair},
+                 "data": [{"instId": self.ex_trading_pair, "markPx": price, "ts": str(stamp)}]},
+                None,
+            )
+        output = asyncio.Queue()
+        self.listening_task = asyncio.create_task(self.data_source.listen_for_funding_info(output))
+        update = await asyncio.wait_for(output.get(), 2)
+        self.assertEqual(Decimal("108"), update.mark_price)
+        self.assertEqual({"mark_price": timestamp}, update.field_timestamps)
+        self.assertTrue(output.empty())
+
     async def test_rest_funding_seed_supersedes_older_buffered_websocket_updates(self):
         source = self.data_source
         timestamp = time.time_ns() // 1_000_000
@@ -960,7 +976,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         delayed = asyncio.Queue()
         listener = asyncio.create_task(source.listen_for_funding_info(delayed))
         try:
-            queued_before_seed = [await asyncio.wait_for(delayed.get(), 2) for _ in range(2)]
+            queued_before_seed = [await asyncio.wait_for(delayed.get(), 2) for _ in pending]
         finally:
             listener.cancel()
             await asyncio.gather(listener, return_exceptions=True)
@@ -985,7 +1001,8 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.listening_task = asyncio.create_task(source.listen_for_funding_info(output))
         for channel, symbol, values in pending:
             await websocket_event(channel, symbol, values, timestamp - 1)
-        await asyncio.sleep(0)
+        seed.update(await asyncio.wait_for(output.get(), 2))
+        self.assertEqual(Decimal("201"), seed.mark_price)
         self.assertTrue(output.empty())
 
         await websocket_event("index-tickers", self.trading_pair, {"idxPx": "202"}, timestamp + 1)

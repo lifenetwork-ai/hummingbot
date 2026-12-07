@@ -302,10 +302,7 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             for trading_pair, updates in pending.items():
                 if trading_pair not in self._trading_pairs:
                     continue
-                mark = self.mark_price_observation(trading_pair)
                 for update in updates.values():
-                    if mark is not None:
-                        update.mark_price, update.field_timestamps["mark_price"] = mark
                     output.put_nowait(update)
 
     # 6 - Parsers
@@ -404,14 +401,14 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             update.field_timestamps = {"rate": timestamp_ms, "next_funding_utc_timestamp": timestamp_ms}
         observations[channel] = (timestamp_ms, update)
         if message_queue is not None:
-            mark = self.mark_price_observation(trading_pair)
-            if mark is not None:
-                update.mark_price, update.field_timestamps["mark_price"] = mark
             message_queue.put_nowait(update)
         else:
-            # Keep one validated update per channel and pair until the consumer is ready.
-            self._pending_funding_updates.setdefault(trading_pair, {})[channel] = update
-            self._funding_messages_ready.set()
+            self._queue_funding_update(channel, update)
+
+    def _queue_funding_update(self, channel: str, update: FundingInfoUpdate):
+        # Keep one validated update per channel and pair until the consumer is ready.
+        self._pending_funding_updates.setdefault(update.trading_pair, {})[channel] = update
+        self._funding_messages_ready.set()
 
     def _record_mark_price(self, trading_pair, symbol, mark_price_data):
         price = Decimal(str(mark_price_data["markPx"]))
@@ -420,6 +417,9 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             previous = self._mark_price_observations.get(trading_pair)
             if previous is None or timestamp_ms >= previous[1]:
                 self._mark_price_observations[trading_pair] = (price, timestamp_ms)
+                self._queue_funding_update(CONSTANTS.WS_MARK_PRICE_CHANNEL, FundingInfoUpdate(
+                    trading_pair, mark_price=price, field_timestamps={"mark_price": timestamp_ms},
+                ))
 
     @staticmethod
     def _venue_timestamp(stamp):

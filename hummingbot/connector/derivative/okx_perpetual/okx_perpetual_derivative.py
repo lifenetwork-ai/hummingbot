@@ -1259,24 +1259,48 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             is_auth_required=True,
             trading_pair=trading_pair,
         )
-        data: List[Dict[str, Any]] = raw_response.get("data")
         ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
-        trading_pair_data = [bill for bill in data if bill["instId"] == ex_trading_pair]
-        payment = Decimal("-1")
-        if not trading_pair_data:
-            # An empty funding fee/payment is retrieved.
-            timestamp, funding_rate = 0, Decimal("-1")
-        else:
-            timestamp: int = int(trading_pair_data[0]["ts"])
-            try:
-                funding_rate = self.get_funding_info(trading_pair).rate
-            except KeyError:
-                # A first poll can complete before funding information initializes.
-                funding_rate = Decimal("-1")
-            if trading_pair_data[0].get("type") == CONSTANTS.FUNDING_PAYMENT_TYPE:
-                payment: Decimal = Decimal(str(trading_pair_data[0]["pnl"]))
+        bill = next((item for item in raw_response["data"]
+                     if item["instId"] == ex_trading_pair and item.get("type") == CONSTANTS.FUNDING_PAYMENT_TYPE), None)
+        if bill is None:
+            return 0, Decimal("-1"), Decimal("-1")
 
+        timestamp = int(bill["ts"])
+        payment = Decimal(str(bill["pnl"]))
+        funding_rate = Decimal("-1")
+        if timestamp > self._last_funding_fee_payment_ts.get(trading_pair, 0):
+            funding_rate = await self._settled_funding_rate(trading_pair, ex_trading_pair, timestamp)
         return timestamp, funding_rate, payment
+
+    async def _settled_funding_rate(self, trading_pair: str, symbol: str, bill_timestamp: int) -> Decimal:
+        endpoint = CONSTANTS.REST_FUNDING_RATE_HISTORY
+        limit_id = web_utils.get_pair_specific_limit_id(CONSTANTS.GET, endpoint, trading_pair)
+        try:
+            async with asyncio.timeout(CONSTANTS.FUNDING_RATE_HISTORY_TIMEOUT_S):
+                history = await self._api_get(
+                    path_url=endpoint,
+                    params={"instId": symbol, "after": str(bill_timestamp + 1), "limit": "2"},
+                    limit_id=limit_id,
+                )
+        except Exception:
+            # The bill is authoritative even when rate history is unavailable.
+            self.logger().warning("Unable to retrieve OKX settled funding rate for %s.", trading_pair)
+            return Decimal("-1")
+        if not isinstance(history, dict) or str(history.get("code")) != "0" or not isinstance(history.get("data"), list):
+            return Decimal("-1")
+
+        # OKX can post the bill within one minute of the scheduled settlement.
+        rates = set()
+        for item in history["data"]:
+            if not isinstance(item, dict) or item.get("instId") != symbol:
+                continue
+            settlement = venue_update_ms(item, field="fundingTime")
+            if settlement is None or not 0 <= bill_timestamp - settlement <= CONSTANTS.FUNDING_SETTLEMENT_WINDOW_MS:
+                continue
+            rate = optional_decimal(item.get("realizedRate"))
+            if rate is not None:
+                rates.add(rate)
+        return rates.pop() if len(rates) == 1 else Decimal("-1")
 
     async def _api_request(self,
                            path_url,

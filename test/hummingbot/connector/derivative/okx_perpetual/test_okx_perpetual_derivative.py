@@ -5,7 +5,7 @@ from decimal import Decimal
 from test.hummingbot.connector.utilities.okx_order_creation import OKXOrderCreationMock
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Any, Callable, List, Optional, Tuple
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pandas as pd
 from aioresponses import aioresponses
@@ -35,7 +35,7 @@ from hummingbot.core.event.events import (
 
 
 class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
-    async def test_dynamic_pair_fee_uses_the_same_rate_as_published_funding_info(self):
+    async def test_dynamic_pair_publishes_fresh_forecast_and_uses_settled_rate_for_payment(self):
         pair = "ETH-USDT"
         connector = OkxPerpetualDerivative(
             okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
@@ -72,20 +72,52 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
             await source._parse_funding_info_message(stale, output)
             funding = connector.get_funding_info(pair)
             funding.update(output.get_nowait())
-            bill = {"data": [{"instId": f"{pair}-SWAP", "ts": str(timestamp), "type": "8", "pnl": "-0.1"}]}
-            with patch.object(connector, "_api_get", return_value=bill):
-                _, rate, amount = await connector._fetch_last_fee_payment(pair)
+            bill_ts = timestamp + 12_000
+            bill = {"data": [{"instId": f"{pair}-SWAP", "ts": str(bill_ts), "type": "8", "pnl": "-0.1"}]}
+            history = {"code": "0", "data": [
+                {"instId": f"{pair}-SWAP", "fundingTime": str(timestamp + 60_000), "realizedRate": "0.003"},
+                {"instId": f"{pair}-SWAP", "fundingTime": str(timestamp), "realizedRate": "0.0004", "fundingRate": "0.0005"},
+            ]}
+            with patch.object(connector, "_api_get", side_effect=[bill, history]) as request:
+                payment_ts, rate, amount = await connector._fetch_last_fee_payment(pair)
                 self.assertEqual(Decimal("0.002"), funding.rate)
-                self.assertEqual(funding.rate, rate)
+                self.assertEqual(bill_ts, payment_ts)
+                self.assertEqual(Decimal("0.0004"), rate)
                 self.assertEqual(Decimal("-0.1"), amount)
+                self.assertTrue(request.await_args.kwargs["path_url"].endswith("/public/funding-rate-history"))
+                self.assertEqual({"instId": f"{pair}-SWAP", "after": str(bill_ts + 1), "limit": "2"},
+                                 request.await_args.kwargs["params"])
 
-                fresh = {"arg": stale["arg"], "data": [{**stale["data"][0], "ts": str(timestamp + 1), "fundingRate": "0.003"}]}
-                await source._parse_funding_info_message(fresh, output)
-                funding.update(output.get_nowait())
-                _, rate, _ = await connector._fetch_last_fee_payment(pair)
-                self.assertEqual(Decimal("0.003"), rate)
+            fresh = {"arg": stale["arg"], "data": [{**stale["data"][0], "ts": str(timestamp + 1), "fundingRate": "0.003"}]}
+            await source._parse_funding_info_message(fresh, output)
+            funding.update(output.get_nowait())
+            self.assertEqual(Decimal("0.003"), funding.rate)
         finally:
             await connector.stop_network()
+
+    async def test_unavailable_or_unmatched_settlement_keeps_original_bill(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[pair], trading_required=False)
+        connector._perpetual_trading.initialize_funding_info(
+            FundingInfo(pair, Decimal("100"), Decimal("101"), timestamp // 1_000 + 3_600, Decimal("0.002")))
+        bill = {"data": [{"instId": f"{pair}-SWAP", "ts": str(timestamp), "type": "8", "pnl": "-0.1"}]}
+        for history in (
+            OSError("funding history unavailable"),
+            {"code": "0", "data": [
+                {"instId": "ETH-USDT-SWAP", "fundingTime": str(timestamp), "realizedRate": "0.001"},
+                {"instId": f"{pair}-SWAP", "fundingTime": str(timestamp - 60_001), "realizedRate": "0.001"},
+                {"instId": f"{pair}-SWAP", "fundingTime": str(timestamp), "fundingRate": "0.001"},
+            ]},
+        ):
+            with (
+                self.subTest(history=history),
+                patch.object(connector, "exchange_symbol_associated_to_pair", return_value=f"{pair}-SWAP"),
+                patch.object(connector, "_api_get", side_effect=[bill, history]),
+            ):
+                self.assertEqual((timestamp, Decimal("-1"), Decimal("-0.1")),
+                                 await connector._fetch_last_fee_payment(pair))
 
     async def test_startup_funding_failure_retries_while_listening_for_healthy_pairs(self):
         first, healthy = "BTC-USDT", "ETH-USDT"
@@ -1873,40 +1905,44 @@ class OkxPerpetualDerivativeTests(
 
     @aioresponses()
     def test_funding_payment_polling_loop_sends_update_event(self, mock_api):
-        def callback(*args, **kwargs):
-            request_sent_event.set()
-
         self._simulate_trading_rules_initialized()
-        self.exchange._perpetual_trading.initialize_funding_info(FundingInfo(
-            self.trading_pair, Decimal("100"), Decimal("100"),
-            self.target_funding_info_next_funding_utc_timestamp, self.target_funding_payment_funding_rate,
-        ))
-        request_sent_event = asyncio.Event()
         url = self.funding_payment_url
+        history_url = web_utils.get_rest_url_for_endpoint(endpoint=CONSTANTS.REST_FUNDING_RATE_HISTORY)
+        history_url = re.compile(rf"^{re.escape(history_url)}\?")
+        history = {"code": "0", "data": [{
+            "instId": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
+            "fundingTime": str(self.target_funding_payment_timestamp),
+            "realizedRate": str(self.target_funding_payment_funding_rate),
+        }]}
+        history_read = Mock(return_value=None)
+        mock_api.get(history_url, payload=history, callback=history_read)
 
         async def run_test():
-            response = self.empty_funding_payment_mock_response
-            mock_api.get(url, body=json.dumps(response), callback=callback)
-            _ = asyncio.create_task(self.exchange._funding_payment_polling_loop())
+            polled = asyncio.Event()
+            update = self.exchange._update_all_funding_payments
 
-            # Allow task to start - on first pass no event is emitted (initialization)
-            await asyncio.sleep(0.1)
-            self.assertEqual(0, len(self.funding_payment_logger.event_log))
+            async def update_and_notify(fire_event_on_new):
+                await update(fire_event_on_new)
+                polled.set()
 
-            response = self.funding_payment_mock_response
-            mock_api.get(url, body=json.dumps(response), callback=callback, repeat=True)
-
-            request_sent_event.clear()
-            self.exchange._funding_fee_poll_notifier.set()
-            await request_sent_event.wait()
-            self.assertEqual(1, len(self.funding_payment_logger.event_log))
-
-            request_sent_event.clear()
-            self.exchange._funding_fee_poll_notifier.set()
-            await request_sent_event.wait()
+            mock_api.get(url, payload=self.empty_funding_payment_mock_response)
+            with patch.object(self.exchange, "_update_all_funding_payments", side_effect=update_and_notify):
+                poller = asyncio.create_task(self.exchange._funding_payment_polling_loop())
+                try:
+                    await polled.wait()
+                    self.assertEqual(0, len(self.funding_payment_logger.event_log))
+                    mock_api.get(url, payload=self.funding_payment_mock_response, repeat=True)
+                    for _ in range(2):
+                        polled.clear()
+                        self.exchange._funding_fee_poll_notifier.set()
+                        await polled.wait()
+                finally:
+                    poller.cancel()
+                    await asyncio.gather(poller, return_exceptions=True)
 
         self.run_async_with_timeout(run_test())
 
+        history_read.assert_called_once()
         self.assertEqual(1, len(self.funding_payment_logger.event_log))
         funding_event: FundingPaymentCompletedEvent = self.funding_payment_logger.event_log[0]
         self.assertEqual(self.target_funding_payment_timestamp, funding_event.timestamp)

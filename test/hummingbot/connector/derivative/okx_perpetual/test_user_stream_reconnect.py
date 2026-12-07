@@ -77,3 +77,43 @@ async def test_stream_survives_close_then_repeated_handshake_failures_and_delive
         assert source._ws_assistants == []
     calls = [call.args[0] for call in source._on_user_stream_interruption.await_args_list]
     assert calls == [first, None, None, second]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejection", [
+    {"event": "error", "code": "60017"},
+    {"event": "channel-conn-count-error", "channel": "orders", "connCount": "30"},
+])
+async def test_private_subscription_rejection_retires_socket_before_retry(rejection):
+    async def first_messages():
+        yield SimpleNamespace(data={"event": "subscribe", "arg": {"channel": "orders"}})
+        yield SimpleNamespace(data=rejection)
+        await asyncio.Event().wait()
+
+    order = {"arg": {"channel": "orders"}, "data": [{"ordId": "after-reconnect"}]}
+
+    async def second_messages():
+        yield SimpleNamespace(data=order)
+        await asyncio.Event().wait()
+
+    first = SimpleNamespace(last_recv_time=1, ping=AsyncMock(), iter_messages=first_messages, disconnect=AsyncMock())
+    second = SimpleNamespace(last_recv_time=2, ping=AsyncMock(), iter_messages=second_messages, disconnect=AsyncMock())
+    source = OkxPerpetualUserStreamDataSource(MagicMock(), MagicMock())
+    source._get_connected_websocket_assistant = AsyncMock(side_effect=[first, second])
+    source._subscribe_to_channels = AsyncMock()
+
+    async def retry(_delay):
+        first.disconnect.assert_awaited_once()
+        assert source.last_recv_time == 0
+
+    source._sleep = retry
+    output = asyncio.Queue()
+    task = asyncio.create_task(source._listen_for_user_stream_on_url("offline", output))
+    try:
+        assert (await asyncio.wait_for(output.get(), 2))["event"] == "subscribe"
+        assert await asyncio.wait_for(output.get(), 2) == order
+        assert source.last_recv_time == 2
+        source._subscribe_to_channels.assert_awaited_with(second, "offline")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

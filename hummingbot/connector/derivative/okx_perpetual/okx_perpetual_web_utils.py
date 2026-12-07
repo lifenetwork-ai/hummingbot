@@ -215,6 +215,11 @@ def _build_private_pair_specific_rate_limits(trading_pairs: List[str]) -> List[R
                 time_interval=CONSTANTS.TWO_SECONDS,
             ),
             RateLimit(
+                limit_id=get_pair_specific_limit_id(CONSTANTS.GET, CONSTANTS.REST_FUNDING_RATE_HISTORY, trading_pair),
+                limit=CONSTANTS.RATE_LIMIT_FUNDING_RATE_HISTORY,
+                time_interval=CONSTANTS.TWO_SECONDS,
+            ),
+            RateLimit(
                 limit_id=get_pair_specific_limit_id(method=CONSTANTS.REST_MARK_PRICE[CONSTANTS.METHOD],
                                                     endpoint=CONSTANTS.REST_MARK_PRICE[CONSTANTS.ENDPOINT],
                                                     trading_pair=trading_pair),

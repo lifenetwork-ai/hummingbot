@@ -123,6 +123,9 @@ REST_SET_LEVERAGE = {METHOD: POST,
                      ENDPOINT: f"/api/{REST_API_VERSION}/account/set-leverage"}
 REST_FUNDING_RATE_INFO = {METHOD: GET,
                           ENDPOINT: f"/api/{REST_API_VERSION}/public/funding-rate"}
+REST_FUNDING_RATE_HISTORY = f"/api/{REST_API_VERSION}/public/funding-rate-history"
+FUNDING_SETTLEMENT_WINDOW_MS = 60_000
+FUNDING_RATE_HISTORY_TIMEOUT_S = 5
 REST_GET_POSITIONS = {METHOD: GET,
                       ENDPOINT: f"/api/{REST_API_VERSION}/account/positions"}
 REST_PLACE_ACTIVE_ORDER = {METHOD: POST,
@@ -170,6 +173,7 @@ RATE_LIMIT_GET_INSTRUMENTS = 20
 
 # Pair-specific endpoint rate limits (requests per 2 seconds)
 RATE_LIMIT_FUNDING_RATE_INFO = 20
+RATE_LIMIT_FUNDING_RATE_HISTORY = 10
 RATE_LIMIT_MARK_PRICE = 10
 RATE_LIMIT_INDEX_TICKERS = 20
 
