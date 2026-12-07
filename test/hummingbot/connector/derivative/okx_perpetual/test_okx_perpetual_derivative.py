@@ -73,7 +73,7 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
             funding = connector.get_funding_info(pair)
             funding.update(output.get_nowait())
             bill_ts = timestamp + 12_000
-            bill = {"data": [{"instId": f"{pair}-SWAP", "ts": str(bill_ts), "type": "8", "pnl": "-0.1"}]}
+            bill = {"data": [{"billId": "200", "instId": f"{pair}-SWAP", "ts": str(bill_ts), "type": "8", "pnl": "-0.1"}]}
             history = {"code": "0", "data": [
                 {"instId": f"{pair}-SWAP", "fundingTime": str(timestamp + 60_000), "realizedRate": "0.003"},
                 {"instId": f"{pair}-SWAP", "fundingTime": str(timestamp), "realizedRate": "0.0004", "fundingRate": "0.0005"},
@@ -102,7 +102,7 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
             trading_pairs=[pair], trading_required=False)
         connector._perpetual_trading.initialize_funding_info(
             FundingInfo(pair, Decimal("100"), Decimal("101"), timestamp // 1_000 + 3_600, Decimal("0.002")))
-        bill = {"data": [{"instId": f"{pair}-SWAP", "ts": str(timestamp), "type": "8", "pnl": "-0.1"}]}
+        bill = {"data": [{"billId": "200", "instId": f"{pair}-SWAP", "ts": str(timestamp), "type": "8", "pnl": "-0.1"}]}
         for history in (
             OSError("funding history unavailable"),
             {"code": "0", "data": [
@@ -119,13 +119,39 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
                 self.assertEqual((timestamp, Decimal("-1"), Decimal("-0.1")),
                                  await connector._fetch_last_fee_payment(pair))
 
-    async def test_healthy_pair_is_seeded_while_another_pairs_initial_read_is_stalled(self):
+    async def test_legacy_funding_poll_nets_distinct_bills_with_the_same_timestamp(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[pair], trading_required=False)
+        connector._last_funding_fee_payment_ts[pair] = timestamp - 1
+        symbol = f"{pair}-SWAP"
+        expense = {"billId": "200", "instId": symbol, "ts": str(timestamp), "type": "8", "pnl": "-0.10"}
+        income = {**expense, "billId": "199", "pnl": "0.04"}
+        old = {**expense, "billId": "198", "ts": str(timestamp - 1), "pnl": "-99"}
+        bills = {"code": "0", "data": [expense, income, expense, old]}
+        history = {"code": "0", "data": [
+            {"instId": symbol, "fundingTime": str(timestamp), "realizedRate": "0.001"},
+        ]}
+        with (
+            patch.object(connector, "_api_get", side_effect=[bills, history, bills]) as request,
+            patch.object(connector, "trigger_event") as emit,
+        ):
+            self.assertTrue(await connector._update_funding_payment(pair, fire_event_on_new=True))
+            self.assertTrue(await connector._update_funding_payment(pair, fire_event_on_new=True))
+            emit.assert_called_once()
+            event = emit.call_args.args[1]
+            self.assertEqual((timestamp, Decimal("-0.06"), Decimal("0.001")), (event.timestamp, event.amount, event.funding_rate))
+            self.assertEqual(symbol, request.await_args_list[0].kwargs["params"]["instId"])
+            self.assertEqual(3, request.await_count)
+
+    async def test_healthy_pair_receives_live_marks_while_another_pairs_initial_read_is_stalled(self):
         slow, healthy = "BTC-USDT", "ETH-USDT"
         connector = OkxPerpetualDerivative(
             okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
             trading_pairs=[slow, healthy], trading_required=False)
         source = connector.order_book_tracker.data_source
-        fetching, released, canceled, published = (asyncio.Event() for _ in range(4))
+        fetching, released, canceled, published, updated = (asyncio.Event() for _ in range(5))
         info = FundingInfo(healthy, Decimal("100"), Decimal("101"), 1000, Decimal("0.001"))
         initialize = connector._perpetual_trading.initialize_funding_info
 
@@ -142,16 +168,31 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
             initialize(value)
             published.set()
 
+        apply_update = info.update
+
+        def update(value):
+            apply_update(value)
+            updated.set()
+
         with (
             patch.object(source, "get_funding_info", side_effect=funding),
             patch.object(connector._perpetual_trading, "initialize_funding_info", side_effect=publish),
+            patch.object(info, "update", side_effect=update),
         ):
+            connector._perpetual_trading.start()
             connector._funding_info_listener_task = asyncio.create_task(connector._listen_for_funding_info())
             try:
                 await asyncio.wait_for(fetching.wait(), 2)
                 await asyncio.wait_for(published.wait(), 2)
                 self.assertIs(info, connector.get_funding_info(healthy))
                 self.assertFalse(connector.status_dict["funding_info"])
+                await source._process_message_for_unknown_channel(
+                    {"arg": {"channel": "mark-price", "instId": f"{healthy}-SWAP"},
+                     "data": [{"instId": f"{healthy}-SWAP", "markPx": "109", "ts": "1700000000001"}]},
+                    None,
+                )
+                await asyncio.wait_for(updated.wait(), 2)
+                self.assertEqual(Decimal("109"), info.mark_price)
             finally:
                 await connector.stop_network()
             self.assertTrue(canceled.is_set())

@@ -18,6 +18,47 @@ def subscription_ack(channel, inst_type=None):
 
 
 @pytest.mark.asyncio
+async def test_okx_service_upgrade_notice_reconnects_before_old_socket_closes():
+    retired = asyncio.Event()
+    replacement_ready = asyncio.Event()
+    order = {"arg": {"channel": "orders"}, "data": [{"ordId": "after-upgrade"}]}
+
+    async def old_messages():
+        yield subscription_ack("positions", "SWAP")
+        yield subscription_ack("orders", "SWAP")
+        yield subscription_ack("account")
+        yield SimpleNamespace(data={"event": "notice", "code": "64008"})
+        await asyncio.Event().wait()
+
+    async def new_messages():
+        yield subscription_ack("positions", "SWAP")
+        yield subscription_ack("account")
+        yield subscription_ack("orders", "SWAP")
+        yield SimpleNamespace(data=order)
+        replacement_ready.set()
+        await asyncio.Event().wait()
+
+    first = SimpleNamespace(last_recv_time=1, send=AsyncMock(), iter_messages=old_messages, disconnect=AsyncMock(side_effect=retired.set))
+    second = SimpleNamespace(last_recv_time=2, send=AsyncMock(), iter_messages=new_messages, disconnect=AsyncMock())
+    source = OkxPerpetualUserStreamDataSource(MagicMock(), MagicMock())
+    source._get_connected_websocket_assistant = AsyncMock(side_effect=[first, second])
+    source._sleep = AsyncMock()
+    output = asyncio.Queue()
+    listener = asyncio.create_task(source.listen_for_user_stream(output))
+    try:
+        await asyncio.wait_for(replacement_ready.wait(), 2)
+        assert retired.is_set()
+        assert source.last_recv_time == 2
+        assert [output.get_nowait() for _ in range(output.qsize())][-1] == order
+        source._sleep.assert_not_awaited()
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+    first.disconnect.assert_awaited_once()
+    second.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_private_stream_waits_for_all_required_subscription_acks():
     partial = asyncio.Event()
     finish = asyncio.Event()

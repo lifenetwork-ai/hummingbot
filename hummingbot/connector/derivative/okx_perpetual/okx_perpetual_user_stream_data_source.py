@@ -138,6 +138,9 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
         async with asyncio.timeout(self._PRIVATE_SUBSCRIPTION_TIMEOUT) as deadline:
             async for event in iter_websocket_events(websocket_assistant):
                 event_type = event.get("event")
+                if event_type == "notice" and str(event.get("code")) == "64008":
+                    self.logger().info("OKX announced a private WebSocket upgrade. Reconnecting.")
+                    return
                 if event_type in {"error", "channel-conn-count-error"}:
                     raise ConnectionError(f"OKX private subscription rejected ({event_type}).")
                 if pending and event_type == "subscribe":

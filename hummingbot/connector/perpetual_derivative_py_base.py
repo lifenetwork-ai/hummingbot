@@ -24,6 +24,7 @@ from hummingbot.core.utils.async_utils import safe_ensure_future, safe_gather
 
 class PerpetualDerivativePyBase(ExchangePyBase, ABC):
     VALID_POSITION_ACTIONS = [PositionAction.OPEN, PositionAction.CLOSE]
+    _listen_for_funding_during_seed = False
 
     def __init__(self,
                  balance_asset_limit: Optional[Dict[str, Dict[str, Decimal]]] = None,
@@ -395,19 +396,26 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
 
     async def _listen_for_funding_info(self):
         pending = self._initial_funding_pairs = set(self.trading_pairs)
-        retry = None
+        output = self._perpetual_trading.funding_info_stream
+        children = []
         try:
+            listener = None
+            if self._listen_for_funding_during_seed:
+                listener = asyncio.create_task(self._orderbook_ds.listen_for_funding_info(output=output))
+                children.append(listener)
             await self._init_funding_info(pending)
             if pending:
-                retry = asyncio.create_task(self._retry_initial_funding_info(pending))
-            await self._orderbook_ds.listen_for_funding_info(
-                output=self._perpetual_trading.funding_info_stream
-            )
+                children.append(asyncio.create_task(self._retry_initial_funding_info(pending)))
+            if listener is None:
+                await self._orderbook_ds.listen_for_funding_info(output=output)
+            else:
+                await listener
         finally:
             pending.clear()
-            if retry is not None:
-                retry.cancel()
-                await asyncio.gather(retry, return_exceptions=True)
+            for task in children:
+                task.cancel()
+            if children:
+                await asyncio.gather(*children, return_exceptions=True)
 
     async def _init_funding_info(self, pending: set[str]):
         async def initialize_pair(trading_pair: str):

@@ -81,6 +81,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
     web_utils = web_utils
     requires_explicit_order_not_found = True
     uses_exchange_ack_timestamp = True
+    # OKX seeds merge cached, timestamped observations for pairs still initializing.
+    _listen_for_funding_during_seed = True
 
     def __init__(
         self,
@@ -1249,8 +1251,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
         You may refer to "pnl" for the fee payment
         """
+        ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
         params = {
             "instType": "SWAP",
+            "instId": ex_trading_pair,
             "type": 8
         }
         raw_response: Dict[str, Any] = await self._api_get(
@@ -1259,14 +1263,25 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             is_auth_required=True,
             trading_pair=trading_pair,
         )
-        ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
-        bill = next((item for item in raw_response["data"]
-                     if item["instId"] == ex_trading_pair and item.get("type") == CONSTANTS.FUNDING_PAYMENT_TYPE), None)
-        if bill is None:
+        bills = [(int(item["ts"]), item) for item in raw_response["data"]
+                 if item["instId"] == ex_trading_pair and item.get("type") == CONSTANTS.FUNDING_PAYMENT_TYPE]
+        if not bills:
             return 0, Decimal("-1"), Decimal("-1")
 
-        timestamp = int(bill["ts"])
-        payment = Decimal(str(bill["pnl"]))
+        # The legacy recorder has one row per market, pair and millisecond.
+        # Net the unique bills for that row before publishing the event.
+        timestamp = max(stamp for stamp, _ in bills)
+        payments = {}
+        for stamp, bill in bills:
+            if stamp != timestamp:
+                continue
+            identity = str(bill.get("billId", ""))
+            amount = optional_decimal(bill.get("pnl"))
+            if not identity.isascii() or not identity.isdecimal() or amount is None:
+                raise ValueError("Invalid OKX funding bill identity or amount")
+            if payments.setdefault(identity, amount) != amount:
+                raise ValueError("Conflicting amounts for one OKX funding bill")
+        payment = sum(payments.values(), s_decimal_0)
         funding_rate = Decimal("-1")
         if timestamp > self._last_funding_fee_payment_ts.get(trading_pair, 0):
             funding_rate = await self._settled_funding_rate(trading_pair, ex_trading_pair, timestamp)
