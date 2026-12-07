@@ -88,8 +88,13 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
 
     async def _get_connected_websocket_assistant(self, ws_url: str) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
-        await ws.connect(ws_url=ws_url, message_timeout=CONSTANTS.SECONDS_TO_WAIT_TO_RECEIVE_MESSAGE)
-        await self._authenticate(ws)
+        try:
+            await ws.connect(ws_url=ws_url, message_timeout=CONSTANTS.SECONDS_TO_WAIT_TO_RECEIVE_MESSAGE)
+            await self._authenticate(ws)
+        except (Exception, asyncio.CancelledError):
+            # The stream listener only owns the assistant after this method returns.
+            await self._on_user_stream_interruption(ws)
+            raise
         return ws
 
     async def _authenticate(self, ws: WSAssistant):

@@ -510,7 +510,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(self.trading_pair, funding_info.trading_pair)
         self.assertEqual(Decimal(index_price_resp["data"][0]["idxPx"]), funding_info.index_price)
         self.assertEqual(Decimal(mark_price_resp["data"][0]["markPx"]), funding_info.mark_price)
-        self.assertEqual(int(float(funding_info_resp["data"][0]["nextFundingTime"]) * 1e-3), funding_info.next_funding_utc_timestamp)
+        self.assertEqual(int(funding_info_resp["data"][0]["fundingTime"]) // 1_000, funding_info.next_funding_utc_timestamp)
         self.assertEqual(Decimal(funding_info_resp["data"][0]["fundingRate"]), funding_info.rate)
 
     @patch("aiohttp.ClientSession.ws_connect", new_callable=AsyncMock)
@@ -920,17 +920,15 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         rate, index, other_rate = updates
         self.assertEqual(self.trading_pair, rate.trading_pair)
         self.assertEqual(Decimal(funding["data"][0]["fundingRate"]), rate.rate)
-        self.assertEqual(int(funding["data"][0]["nextFundingTime"]) // 1_000, rate.next_funding_utc_timestamp)
+        self.assertEqual(int(funding["data"][0]["fundingTime"]) // 1_000, rate.next_funding_utc_timestamp)
         self.assertEqual(self.trading_pair, index.trading_pair)
         self.assertEqual(Decimal("2000"), index.index_price)
         self.assertIsNone(index.rate)
         self.assertEqual(other_pair, other_rate.trading_pair)
         self.assertEqual(Decimal("-0.001"), other_rate.rate)
         self.assertIsNone(other_rate.index_price)
-        self.assertEqual(rate.rate, self.data_source.last_funding_rate(self.trading_pair))
-        self.assertEqual(other_rate.rate, self.data_source.last_funding_rate(other_pair))
         self.data_source.remove_trading_pair(other_pair)
-        self.assertEqual(Decimal("-1"), self.data_source.last_funding_rate(other_pair))
+        self.assertNotIn(other_pair, self.data_source._funding_observations)
 
     async def test_funding_and_index_preserve_freshest_valid_frame(self):
         for channel, field, valid, older in (
@@ -945,7 +943,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         timestamp = time.time_ns() // 1_000_000
         pending = [
             ("index-tickers", self.trading_pair, {"idxPx": "100"}),
-            ("funding-rate", self.ex_trading_pair, {"fundingRate": "0.001", "nextFundingTime": str(timestamp + 3_600_000)}),
+            ("funding-rate", self.ex_trading_pair, {"fundingRate": "0.001", "fundingTime": str(timestamp + 3_600_000)}),
             ("mark-price", self.ex_trading_pair, {"markPx": "101"}),
         ]
 
@@ -972,7 +970,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         seed_data = [
             {"data": [{"idxPx": "200", "ts": str(timestamp)}]},
             {"data": [{"markPx": "201", "ts": str(timestamp)}]},
-            {"data": [{"fundingRate": "0.002", "nextFundingTime": str(timestamp + 7_200_000), "ts": str(timestamp)}]},
+            {"data": [{"fundingRate": "0.002", "fundingTime": str(timestamp + 7_200_000), "ts": str(timestamp)}]},
         ]
         with patch.object(source, "_request_complete_funding_info", return_value=seed_data):
             seed = await source.get_funding_info(self.trading_pair)
@@ -982,7 +980,6 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             seed.update(update)
         self.assertEqual((Decimal("200"), Decimal("201"), Decimal("0.002")),
                          (seed.index_price, seed.mark_price, seed.rate))
-        self.assertEqual(Decimal("0.002"), source.last_funding_rate(self.trading_pair))
 
         output = asyncio.Queue()
         self.listening_task = asyncio.create_task(source.listen_for_funding_info(output))
@@ -1011,7 +1008,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         def frame(value, stamp):
             return {"arg": {"instId": symbol, "channel": channel},
                     "data": [{"instId": symbol, venue_field: value, "ts": str(stamp),
-                              "nextFundingTime": str(timestamp + 3_600_000)}]}
+                              "fundingTime": str(timestamp + 3_600_000)}]}
 
         socket = MagicMock()
         source = self.data_source

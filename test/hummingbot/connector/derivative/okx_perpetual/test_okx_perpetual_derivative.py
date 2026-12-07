@@ -35,6 +35,58 @@ from hummingbot.core.event.events import (
 
 
 class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
+    async def test_dynamic_pair_fee_uses_the_same_rate_as_published_funding_info(self):
+        pair = "ETH-USDT"
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=["BTC-USDT"], trading_required=False)
+        tracker = connector.order_book_tracker
+        tracker._order_books_initialized.set()
+        source = tracker.data_source
+        timestamp = 1_700_000_000_000
+        snapshot = [
+            {"data": [{"idxPx": "200", "ts": str(timestamp)}]},
+            {"data": [{"markPx": "201", "ts": str(timestamp)}]},
+            {"data": [{"fundingRate": "0.002", "fundingTime": str(timestamp + 60_000),
+                       "nextFundingTime": str(timestamp + 28_860_000), "ts": str(timestamp)}]},
+        ]
+
+        async def subscribe(trading_pair):
+            source.add_trading_pair(trading_pair)
+            return True
+
+        try:
+            with (
+                patch.object(source, "_request_complete_funding_info", return_value=snapshot),
+                patch.object(source, "subscribe_to_trading_pair", side_effect=subscribe),
+                patch.object(tracker, "_initial_order_book_for_trading_pair", return_value=OrderBook()),
+            ):
+                self.assertTrue(await connector.add_trading_pair(pair))
+
+            output = asyncio.Queue()
+            stale = {
+                "arg": {"channel": "funding-rate", "instId": f"{pair}-SWAP"},
+                "data": [{"instId": f"{pair}-SWAP", "ts": str(timestamp - 1), "fundingRate": "0.001",
+                          "fundingTime": str(timestamp + 60_000), "nextFundingTime": str(timestamp + 28_860_000)}],
+            }
+            await source._parse_funding_info_message(stale, output)
+            funding = connector.get_funding_info(pair)
+            funding.update(output.get_nowait())
+            bill = {"data": [{"instId": f"{pair}-SWAP", "ts": str(timestamp), "type": "8", "pnl": "-0.1"}]}
+            with patch.object(connector, "_api_get", return_value=bill):
+                _, rate, amount = await connector._fetch_last_fee_payment(pair)
+                self.assertEqual(Decimal("0.002"), funding.rate)
+                self.assertEqual(funding.rate, rate)
+                self.assertEqual(Decimal("-0.1"), amount)
+
+                fresh = {"arg": stale["arg"], "data": [{**stale["data"][0], "ts": str(timestamp + 1), "fundingRate": "0.003"}]}
+                await source._parse_funding_info_message(fresh, output)
+                funding.update(output.get_nowait())
+                _, rate, _ = await connector._fetch_last_fee_payment(pair)
+                self.assertEqual(Decimal("0.003"), rate)
+        finally:
+            await connector.stop_network()
+
     async def test_startup_funding_failure_retries_while_listening_for_healthy_pairs(self):
         first, healthy = "BTC-USDT", "ETH-USDT"
         connector = OkxPerpetualDerivative(
@@ -965,7 +1017,7 @@ class OkxPerpetualDerivativeTests(
                     "maxFundingRate": "0.00375",
                     "minFundingRate": "-0.00375",
                     "nextFundingRate": "0.0002061194322149",
-                    "nextFundingTime": "1657099053000",
+                    "nextFundingTime": "1703116800000",
                     "settFundingRate": "0.0001418433662153",
                     "settState": "settled",
                     # TODO: Check if use with target_funding_info_next_funding_utc_str
@@ -1019,7 +1071,7 @@ class OkxPerpetualDerivativeTests(
 
     @property
     def target_funding_info_next_funding_utc_timestamp(self):
-        return 1657099053
+        return 1703088000
 
     @property
     def target_funding_info_next_funding_utc_str(self):
@@ -1825,6 +1877,10 @@ class OkxPerpetualDerivativeTests(
             request_sent_event.set()
 
         self._simulate_trading_rules_initialized()
+        self.exchange._perpetual_trading.initialize_funding_info(FundingInfo(
+            self.trading_pair, Decimal("100"), Decimal("100"),
+            self.target_funding_info_next_funding_utc_timestamp, self.target_funding_payment_funding_rate,
+        ))
         request_sent_event = asyncio.Event()
         url = self.funding_payment_url
 
@@ -1849,8 +1905,7 @@ class OkxPerpetualDerivativeTests(
             self.exchange._funding_fee_poll_notifier.set()
             await request_sent_event.wait()
 
-        with patch.object(self.exchange._orderbook_ds, "last_funding_rate", return_value=self.target_funding_payment_funding_rate):
-            self.run_async_with_timeout(run_test())
+        self.run_async_with_timeout(run_test())
 
         self.assertEqual(1, len(self.funding_payment_logger.event_log))
         funding_event: FundingPaymentCompletedEvent = self.funding_payment_logger.event_log[0]

@@ -136,7 +136,8 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
         funding_info_response = await self._request_complete_funding_info(trading_pair)
         index_data, mark_data, funding_data = (response["data"][0] for response in funding_info_response)
         index = FundingInfoUpdate(trading_pair, index_price=Decimal(str(index_data["idxPx"])))
-        funding = FundingInfoUpdate(trading_pair, next_funding_utc_timestamp=int(funding_data["nextFundingTime"]) // 1_000,
+        # The current rate settles at fundingTime. nextFundingTime is the following period.
+        funding = FundingInfoUpdate(trading_pair, next_funding_utc_timestamp=int(funding_data["fundingTime"]) // 1_000,
                                     rate=Decimal(str(funding_data["fundingRate"])))
         mark_price = Decimal(str(mark_data["markPx"]))
         index_at = self._venue_timestamp(index_data.get("ts"))
@@ -396,10 +397,10 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             update.field_timestamps = {"index_price": timestamp_ms}
         else:
             rate = Decimal(str(data["fundingRate"]))
-            next_funding_ms = int(data["nextFundingTime"])
-            if not rate.is_finite() or not 0 < next_funding_ms < 10 ** 16:
+            settlement_ms = int(data["fundingTime"])
+            if not rate.is_finite() or not 0 < settlement_ms < 10 ** 16:
                 raise ValueError("Invalid funding rate or timestamp")
-            update.next_funding_utc_timestamp, update.rate = next_funding_ms // 1_000, rate
+            update.next_funding_utc_timestamp, update.rate = settlement_ms // 1_000, rate
             update.field_timestamps = {"rate": timestamp_ms, "next_funding_utc_timestamp": timestamp_ms}
         observations[channel] = (timestamp_ms, update)
         if message_queue is not None:
@@ -430,10 +431,6 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
 
     def mark_price_observation(self, trading_pair):
         return self._mark_price_observations.get(trading_pair)
-
-    def last_funding_rate(self, trading_pair):
-        observation = self._funding_observations.get(trading_pair, {}).get(CONSTANTS.WS_FUNDING_INFO_CHANNEL)
-        return Decimal("-1") if observation is None else observation[1].rate
 
     def remove_trading_pair(self, trading_pair):
         super().remove_trading_pair(trading_pair)

@@ -1268,7 +1268,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             timestamp, funding_rate = 0, Decimal("-1")
         else:
             timestamp: int = int(trading_pair_data[0]["ts"])
-            funding_rate = self._orderbook_ds.last_funding_rate(trading_pair)
+            try:
+                funding_rate = self.get_funding_info(trading_pair).rate
+            except KeyError:
+                # A first poll can complete before funding information initializes.
+                funding_rate = Decimal("-1")
             if trading_pair_data[0].get("type") == CONSTANTS.FUNDING_PAYMENT_TYPE:
                 payment: Decimal = Decimal(str(trading_pair_data[0]["pnl"]))
 
