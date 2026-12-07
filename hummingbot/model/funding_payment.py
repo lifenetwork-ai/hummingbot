@@ -69,6 +69,28 @@ class ScopedFundingPage(_FileFundingBase):
     after_bill_id = Column(Text, nullable=False)
 
 
+class FundingArchiveProgress(NamedTuple):
+    covered_before_ms: Optional[int] = None
+    end_ms: Optional[int] = None
+    after_bill_id: Optional[str] = None
+
+
+class ScopedFundingArchive(_FileFundingBase):
+    __tablename__ = "scoped_funding_archive"
+
+    account_id = Column(Text, primary_key=True)
+    environment = Column(Text, primary_key=True)
+    market = Column(Text, primary_key=True)
+    symbol = Column(Text, primary_key=True)
+    covered_before_ms = Column(BigInteger)
+    end_ms = Column(BigInteger)
+    after_bill_id = Column(Text)
+
+    @property
+    def progress(self):
+        return FundingArchiveProgress(self.covered_before_ms, self.end_ms, self.after_bill_id)
+
+
 class FileFundingChange(NamedTuple):
     payment: Optional[ScopedFundingPayment]
     added: Dict[str, Decimal]

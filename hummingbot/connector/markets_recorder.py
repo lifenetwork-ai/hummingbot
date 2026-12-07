@@ -50,7 +50,9 @@ from hummingbot.model.controllers import Controllers
 from hummingbot.model.executors import Executors
 from hummingbot.model.funding_payment import (
     UNKNOWN_FUNDING_RATE,
+    FundingArchiveProgress,
     FundingPayment,
+    ScopedFundingArchive,
     ScopedFundingPage,
     ScopedFundingPayment,
     apply_file_funding_plan,
@@ -1873,13 +1875,16 @@ class MarketsRecorder:
             return dict(account_id=uid, environment=environment, market=market.display_name, symbol=trading_pair)
         return None
 
-    async def _file_funding_db_call(self, operation, *, write=False):
+    async def _file_funding_db_call(self, operation, *, write=False, on_commit=None):
         # SQLite's default in-memory pool owns a separate database on each thread.
         if isinstance(self._sql_manager.engine.pool, SingletonThreadPool):
-            return operation()
-        if not write:
+            result, cancelled = operation(), None
+        elif not write:
             return await asyncio.to_thread(operation)
-        result, cancelled = await self._drain_order_write(operation)
+        else:
+            result, cancelled = await self._drain_order_write(operation)
+        if on_commit is not None:
+            on_commit(result)
         if cancelled is not None:
             raise cancelled
         return result
@@ -1893,7 +1898,9 @@ class MarketsRecorder:
             with self._sql_manager.get_new_session() as session:
                 baseline, _ = file_funding_baseline(session, scope)
                 page = session.get(ScopedFundingPage, scope)
-                return scope, baseline, page.after_bill_id if page is not None else None
+                archive = session.get(ScopedFundingArchive, scope)
+                return (scope, baseline, page.after_bill_id if page is not None else None,
+                        archive.progress if archive is not None else FundingArchiveProgress())
 
         return await self._file_funding_db_call(read)
 
@@ -1901,7 +1908,9 @@ class MarketsRecorder:
         if market._file_funding_recorder is not self or self._okx_funding_scope(market, scope["symbol"]) != scope:
             raise ValueError("OKX funding account or recorder changed during polling")
 
-    async def record_okx_funding_bills(self, market, scope, settlements, observed_timestamp, *, live, page_progress=None):
+    async def record_okx_funding_bills(
+        self, market, scope, settlements, observed_timestamp, *, live, page_progress=None, archive_progress=None, on_commit=None,
+    ):
         def needs_write():
             with self._sql_manager.get_new_session() as session:
                 plan = plan_file_funding_payments(session, scope, settlements, observed_timestamp, live=live)
@@ -1923,13 +1932,24 @@ class MarketsRecorder:
                             session.delete(page)
                         else:
                             page.after_bill_id = following
+                if archive_progress is not None:
+                    archive = session.get(ScopedFundingArchive, scope)
+                    current = archive.progress if archive is not None else FundingArchiveProgress()
+                    previous, following = archive_progress
+                    if current == previous:
+                        if archive is None:
+                            session.add(ScopedFundingArchive(**scope, **following._asdict()))
+                        else:
+                            archive.covered_before_ms, archive.end_ms, archive.after_bill_id = following
                 return apply_file_funding_plan(session, scope, self.config_file_path, plan)
 
         advances_page = page_progress is not None and page_progress[0] != page_progress[1]
-        if not advances_page and not await self._file_funding_db_call(needs_write):
+        if not advances_page and archive_progress is None and not await self._file_funding_db_call(needs_write):
+            if on_commit is not None:
+                on_commit({})
             return {}
         self._verify_okx_funding_recorder(market, scope)
-        return await self._file_funding_db_call(commit, write=True)
+        return await self._file_funding_db_call(commit, write=True, on_commit=on_commit)
 
     async def pending_okx_funding_rates(self, scope, after, limit):
         payment = ScopedFundingPayment
