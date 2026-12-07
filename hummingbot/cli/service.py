@@ -32,6 +32,10 @@ STOP_OBSERVER_WAIT_SECONDS = 20
 OBSERVER_INTERVAL_SECONDS = 0.5
 
 
+class ReconciliationDrainTimeout(RuntimeError):
+    pass
+
+
 async def _acquire_observer_write(stack, scope):
     """Yield the observation turn if queued. A granted fence lasts until the worker drains."""
     try:
@@ -1295,18 +1299,22 @@ class ServiceHost:
             self.applied_mm_identity = mm_identity
             self.error = None
             self.halt_requested = False
-            retryable_load_failure = False
+            retryable_credential_failure = False
             operation = (row["recovery_state"] or {}).get("credential_operation") or {}
             finishing_stop = (row['desired_state'] == 'stopped' and self.mm_session is not None
                               and self.mm_session.status == 'stopping' and not operation)
             try:
                 if finishing_stop and self.managed_credentials is not None:
-                    # A proven Stop does not depend on another credential read.
-                    await self.detach_credential_readers(keep_funding=True)
+                    # Stop leaves the credential bundle installed. Let the read-only check drain independently.
+                    await self.detach_credential_readers(keep_funding=True, wait_for_reconciliation=False)
                 elif self.managed_credentials is not None:
                     previous_versions = self.managed_credentials.versions.copy() if keep_market_data else None
                     keep_funding = keep_market_data and not operation
-                    await self.detach_credential_readers(keep_funding=keep_funding)
+                    try:
+                        await self.detach_credential_readers(keep_funding=keep_funding)
+                    except ReconciliationDrainTimeout:
+                        retryable_credential_failure = True
+                        raise
                     if operation.get("action") == "credentials_set":
                         from hummingbot.model.credential_store import CredentialStore
                         if not await self.managed_credentials.call(CredentialStore(self.store).claim_set,
@@ -1321,7 +1329,7 @@ class ServiceHost:
                             versions = await self.managed_credentials.reload(**options)
                         except Exception as error:
                             from hummingbot.cli.credential_runtime import retryable_credential_load
-                            retryable_load_failure = retryable_credential_load(error)
+                            retryable_credential_failure = retryable_credential_load(error)
                             raise
                         if previous_versions is not None and previous_versions != versions:
                             if not await self.stop_core():
@@ -1375,7 +1383,7 @@ class ServiceHost:
             except Exception as error:
                 if keep_market_data and not await self.stop_core():
                     raise RuntimeError('Prepared market cleanup did not complete.') from error
-                if retryable_load_failure and self._may_retry_credential_load(row):
+                if retryable_credential_failure and self._may_retry_credential_load(row):
                     # Retry with the current control, session and owner fences.
                     self.owner.allow_new_orders = False
                     delay = self.availability.fail("configuration", "configuration_unavailable", error, retry=True)
@@ -1702,8 +1710,12 @@ class ServiceHost:
             self.recovery_task.result()
             self.recovery_task = None
             return True  # Read the possibly changed control version on the next tick.
-        operation = (row['recovery_state'] or {}).get('recovery_operation') or {}
+        recovery = row['recovery_state'] or {}
+        operation = recovery.get('recovery_operation')
         if not operation:
+            if (self.phase in ('recovery_checking', 'recovering') and row['desired_state'] == 'stopped'
+                    and not recovery.get('halt')):
+                self.phase, self.error = 'stopped', None
             return False
         from hummingbot.cli.recovery_runtime import RecoveryCoordinator
         if self.recovery_coordinator is None:
@@ -1764,15 +1776,19 @@ class ServiceHost:
         self.credential_cleanup_task = asyncio.create_task(coordinator.run(operation["id"]))
         return True
 
-    async def detach_credential_readers(self, *, keep_funding=False):
+    async def detach_credential_readers(self, *, keep_funding=False, wait_for_reconciliation=True):
         if not keep_funding:
             await self.funding.credentials_changed()
-        if self.reconciliation_task is not None and not self.reconciliation_task.done():
-            self.reconciliation_task.cancel()
-            done, _ = await asyncio.wait({self.reconciliation_task}, timeout=1)
-            if not done:
-                raise RuntimeError("Credential consumers did not detach")
-        self.reconciliation_task = None
+        task = self.reconciliation_task
+        if task is not None and not task.done():
+            if not task.cancelling():
+                task.cancel()
+            if wait_for_reconciliation:
+                done, _ = await asyncio.wait({task}, timeout=1)
+                if not done:
+                    raise ReconciliationDrainTimeout("Credential consumers did not detach")
+        if task is not None and task.done():
+            self.reconciliation_task = None
         if self.hb is not None:
             self.hb.trading_core.before_position_checkpoint = None
             self.hb.trading_core.after_order_cancellation = None

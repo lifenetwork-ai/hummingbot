@@ -352,6 +352,7 @@ class AdminStore:
         engine = status.get("engine") or {}
         session = state["mm_session"] or {}
         if (command["action"] == "stop" and state["desired_state"] == "stopped"
+                and session.get("id") == command["session_id"] and session.get("status") == "stopped"
                 and not status.get("running") and engine.get("strategy_running") is False
                 and engine.get("clock_running") is False):
             result = "succeeded"

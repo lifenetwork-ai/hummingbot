@@ -176,7 +176,7 @@ def blocker(code):
     return dict(code=code, detail=detail, next_action=action)
 
 
-def operation_response(row):
+def operation_response(row, actor):
     report = row.get('result') or {}
     stage = report.get('stage', 'queued')
     labels = {'queued': ('Recovery queued', 'Wait for the trading service to check this request.'),
@@ -191,8 +191,13 @@ def operation_response(row):
     label, detail = labels.get(stage, labels['blocked'])
     if stage == 'review_required' and row['action'] == drawdown_rearm.CHECK:
         label, detail = 'Ready for drawdown review', 'Review the current drawdown before confirming re-arm. Trading will stay stopped.'
+    can_recover = bool(report.get('can_recover'))
+    token = report.get('confirmation_token')
+    if (can_recover or token) and not RecoveryStore.preview_actor_matches(row, actor, uncertain_order_ids(row.get('payload') or {})):
+        detail = 'The administrator who requested this review can confirm it.'
+        can_recover, token = False, None
     return RecoveryOperation(id=row['id'], action=row['action'], status=row['status'], stage=stage,
-                             label=label, detail=detail, can_recover=bool(report.get('can_recover')),
+                             label=label, detail=detail, can_recover=can_recover,
                              blockers=[blocker(code) for code in report.get('blockers', [])],
                              proposed_changes=report.get('proposed_changes', []), repaired_positions=report.get('repaired_positions', []),
                              proposed_order_changes=report.get('proposed_order_changes', []), repaired_orders=report.get('repaired_orders', []),
@@ -200,7 +205,7 @@ def operation_response(row):
                              repaired_uncertain_order=report.get('repaired_uncertain_order'),
                              proposed_uncertain_orders=report.get('proposed_uncertain_orders', []),
                              repaired_uncertain_orders=report.get('repaired_uncertain_orders', []),
-                             confirmation_token=report.get('confirmation_token'), expires_at=report.get('expires_at'),
+                             confirmation_token=token, expires_at=report.get('expires_at'),
                              verification=report.get('verification', {}), created_at=row['created_at'], updated_at=row['updated_at'])
 
 
@@ -235,12 +240,11 @@ class AdminRecoveryAPI:
         if (state['recovery_state'] or {}).get('recovery_operation'):
             codes.append('recovery_operation_in_progress')
         row = await self.run_database(store.latest, uncertain_ids=identities, drawdown=drawdown, actor=actor)
-        operation = operation_response(row) if row else None
+        operation = operation_response(row, actor) if row else None
         reset = bool(operation and operation.can_recover and operation.expires_at is not None
                      and operation.expires_at.timestamp() > float(state['database_now'])
                      and row['expected_version'] == state['control_version']
-                     and store._same_owner(state, row['result']['_private'])
-                     and RecoveryStore.preview_actor_matches(row, actor, identities) and not codes)
+                     and store._same_owner(state, row['result']['_private']) and not codes)
         check_allowed = not codes if identities or drawdown else not any(code in HARD_BLOCKERS for code in codes)
         model = RecoveryOverview(halted=bool((state['recovery_state'] or {}).get('halt')),
                                  cause=halt_cause(state['recovery_state'] or {}),
@@ -277,9 +281,10 @@ class AdminRecoveryAPI:
         key = request.headers.get('Idempotency-Key', '')
         if not 1 <= len(key) <= 128 or any(not 33 <= ord(character) <= 126 for character in key):
             raise ValueError('Idempotency-Key is required')
+        actor = request['admin_principal']
         row = await self.run_control_database(self.recovery_store().request, action,
-                                              key, payload.model_dump(exclude_unset=True), request['admin_principal'], request_id(request))
-        return web.json_response(operation_response(row).model_dump(mode='json'), status=202)
+                                              key, payload.model_dump(exclude_unset=True), actor, request_id(request))
+        return web.json_response(operation_response(row, actor).model_dump(mode='json'), status=202)
 
     @api_operation(operation_id='getRecoveryOperation', summary='Read exact recovery progress or outcome without contacting the exchange',
                    tag='Recovery', response_model=RecoveryOperation, path_parameters=('operation_id',))
@@ -290,4 +295,4 @@ class AdminRecoveryAPI:
         row = await self.run_database(self.recovery_store().get, identity)
         if row is None:
             raise web.HTTPNotFound()
-        return web.json_response(operation_response(row).model_dump(mode='json'))
+        return web.json_response(operation_response(row, request['admin_principal']).model_dump(mode='json'))

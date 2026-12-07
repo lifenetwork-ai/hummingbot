@@ -135,7 +135,7 @@ async def test_overview_only_offers_actor_bound_confirmation_to_original_admin(m
             store.state.read.return_value['recovery_state'] = {}
             store.uncertain_orders_pending.return_value = True
         store._same_owner.return_value = True
-        store.latest.return_value = dict(
+        store.latest.return_value = store.get.return_value = dict(
             id='check', action=drawdown_rearm.CHECK if scope == 'drawdown' else 'recovery_check', status='succeeded',
             expected_version=3, payload=params, created_at=now, updated_at=now,
             result=dict(stage='review_required', can_recover=True, confirmation_token='a' * 32,
@@ -144,9 +144,16 @@ async def test_overview_only_offers_actor_bound_confirmation_to_original_admin(m
         assert result.status == 200
         body = await result.json()
         assert body['check_available']
-        assert body['reset_available'] is (scope == 'unscoped' or (actor_id, account_version) == ('u', 1))
+        can_confirm = scope == 'unscoped' or (actor_id, account_version) == ('u', 1)
+        assert body['reset_available'] is can_confirm
         assert store.latest.call_args.kwargs['actor'] == Principal(
             'u', 'google', 'admin', email='boss@example.com', account_version=1)
+        response = await http.get(ADMIN_PREFIX + '/recovery/operations/check')
+        assert response.status == 200
+        receipt = await response.json()
+        assert receipt['status'] == 'succeeded' and receipt['stage'] == 'review_required'
+        assert receipt['can_recover'] is can_confirm
+        assert receipt['confirmation_token'] == ('a' * 32 if can_confirm else None)
 
 
 @pytest.mark.asyncio

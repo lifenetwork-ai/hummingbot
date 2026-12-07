@@ -83,11 +83,14 @@ async def test_real_http_control_receipts_retry_conflicts_failures_and_market_mo
                 response = await client.post(ADMIN_PREFIX + "/commands", json=stop, headers={"Idempotency-Key": "stop-" + mode})
                 stopped = await response.json()
                 version += 1
-                owner.store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=version,
+                stop_owner = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=version)
+                owner.store.publish(**stop_owner,
                                     status={"running": False, "phase": "stopped", "engine": {"strategy_running": False, "clock_running": False}})
-                # Complete the original stop policy's persisted current session.
-                state.update_mm_session(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=version,
+                assert (await (await client.get(ADMIN_PREFIX + "/commands/" + stopped["id"])).json())["status"] == "applying"
+                state.update_mm_session(**stop_owner,
                                         session_id=receipt["session_id"], generation=1, change=lambda session, now: setattr(session, "status", "stopped"))
+                owner.store.publish(**stop_owner,
+                                    status={"running": False, "phase": "stopped", "engine": {"strategy_running": False, "clock_running": False}})
                 assert (await (await client.get(ADMIN_PREFIX + "/commands/" + receipt["id"])).json())["status"] == "superseded"
                 assert (await (await client.get(ADMIN_PREFIX + "/commands/" + stopped["id"])).json())["status"] == "succeeded"
             bad = dict(action="start", expected_version=version, market_mode="spot", profile_id="follow_market", duration_seconds=60,

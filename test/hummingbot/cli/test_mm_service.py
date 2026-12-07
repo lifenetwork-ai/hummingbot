@@ -1298,6 +1298,86 @@ async def test_stop_retries_only_its_terminal_write_before_acknowledging():
 
 
 @pytest.mark.asyncio
+async def test_managed_stop_finishes_while_observational_reader_drains():
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    row.update(desired_state='stopped', control_version=2)
+    row['mm_session'].update(status='stopping', generation=1)
+    host.managed_credentials = SimpleNamespace(loaded=True, reload=AsyncMock(return_value={'okx': 1}))
+    host.stop_core = AsyncMock(return_value=True)
+    host.publish_status = AsyncMock()
+    host.owner.prepare = AsyncMock()
+    host.start_strategy = AsyncMock(return_value=True)
+    stopped = MMSession.model_validate({**row['mm_session'], 'status': 'stopped'})
+    host._update_mm_session = AsyncMock(return_value=stopped)
+    reader_started, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def read():
+        reader_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+
+    reader = host.reconciliation_task = asyncio.create_task(read())
+    try:
+        await reader_started.wait()
+        await host.observe_once()
+        await asyncio.wait_for(draining.wait(), timeout=1)
+        assert host.phase == 'stopped' and host.mm_session is stopped
+        host.publish_status.assert_awaited_once_with(2)
+        assert host.reconciliation_task is reader and not reader.done()
+        host.managed_credentials.reload.assert_not_awaited()
+
+        next_session = MMSession.create(stopped.catalogue, stopped.request, rng=random.Random(2))
+        row.update(desired_state='running', control_version=3, mm_session=next_session.model_dump(mode='json'))
+        await host.observe_once()
+        assert host.phase == 'credential_waiting' and host._credential_retry_at is not None
+        host.managed_credentials.reload.assert_not_awaited()
+        host.owner.prepare.assert_not_awaited()
+        assert reader.cancelling() == 1
+
+        release.set()
+        await asyncio.gather(reader, return_exceptions=True)
+        host._credential_retry_at = time.monotonic() - 1
+        await host.observe_once()
+        assert host.phase == 'starting' and await host.start_task
+        host.managed_credentials.reload.assert_awaited_once()
+        host.owner.prepare.assert_awaited_once_with(3, 'life_mm_profiles.yaml')
+    finally:
+        release.set()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['recovery_check', 'recovery_reset'])
+async def test_recovery_observer_leaves_completed_operation_phase_on_same_control_version(action):
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    row['desired_state'] = 'stopped'
+    row['mm_session']['status'] = 'stopped'
+    host.hb.trading_core.strategy = None
+    host.phase = 'stopped'
+    host.publish_status = AsyncMock()
+
+    async def complete(_operation_id):
+        row['recovery_state'].pop('recovery_operation')
+
+    host.recovery_coordinator = SimpleNamespace(run=AsyncMock(side_effect=complete))
+    row['recovery_state']['recovery_operation'] = {'action': action, 'id': 'review'}
+    await host.observe_once()
+    assert host.phase == ('recovery_checking' if action == 'recovery_check' else 'recovering')
+    await host.recovery_task
+    await host.observe_once()
+    await host.observe_once()
+
+    assert host.recovery_task is None and host.phase == 'stopped'
+    assert host.applied_version == row['control_version'] == 1
+    assert host.service_status()['reason_code'] == 'operator_stopped'
+
+
+@pytest.mark.asyncio
 async def test_stopped_observer_discards_profile_request_left_by_credential_cleanup():
     host, controllers, _ = await setup_host()
     row = running_row(host, controllers, now=1001)
