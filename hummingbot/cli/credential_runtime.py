@@ -1,11 +1,24 @@
 """Load credentials only between stopped runtimes, using bounded off-loop work."""
 import functools
 
-from hummingbot.cli.admin_database import AdminDatabaseExecutor
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
+
+from hummingbot.cli.admin_database import AdminDatabaseExecutor, DatabaseBusy, retryable_statement_timeout
 from hummingbot.client.config.managed_credentials import create_managed_source
 from hummingbot.client.config.runtime_config import RuntimeConfigurationError
 from hummingbot.client.config.security import Security
+from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.core.credential_encryption import CredentialCryptoError
+from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
+
+
+def retryable_credential_load(error):
+    return (isinstance(error, (TimeoutError, PoolTimeout, DatabaseBusy))
+            or isinstance(error, CredentialAdapterError) and error.status == 503
+            or isinstance(error, CredentialCryptoError) and error.code == "kms_unavailable"
+            or retryable_statement_timeout(error)
+            or isinstance(error, DBAPIError) and (error.connection_invalidated or isinstance(error.orig, DatabaseIOTimeout)
+                                                  or getattr(error.orig, 'pgcode', None) == '55P03'))
 
 
 class ManagedCredentialRuntime:

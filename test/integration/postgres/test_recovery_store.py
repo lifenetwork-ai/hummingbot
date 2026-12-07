@@ -245,6 +245,32 @@ def test_stale_control_or_tampered_confirmation_never_clears_halt(recovering):
     assert owner.check_owner()['recovery_state']['halt']
 
 
+def test_checkpoint_check_for_prior_control_version_never_queues_a_reset(recovering, monkeypatch):
+    from test.integration.postgres.test_checkpoint_recovery import seed_checkpoint
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'req')
+    check = store.claim(owner)
+    snapshot = store.snapshot()
+    proof = dict(verified=True, scope='verified_checkpoint', venue_heads={'okx': '3'})
+    store.finish_check(owner, check, snapshot, [], proof, blockers=[])
+    preview = store.get(check['id'])
+    with store.engine.begin() as db:
+        db.execute(text('UPDATE bot_state SET control_version=1, acknowledged_version=1, heartbeat=clock_timestamp()'))
+
+    payload = dict(expected_version=1, check_id=check['id'], confirmation_token=preview['result']['confirmation_token'])
+    with patch.object(store, 'operation_snapshot', wraps=store.operation_snapshot) as read_snapshot:
+        with pytest.raises(ControlConflict, match='recovery_state_changed'):
+            store.request('recovery_reset', 'stale', payload, ADMIN, 'req')
+        read_snapshot.assert_not_called()
+    state = store.state.read()
+    assert state['recovery_state']['halt'] and 'recovery_operation' not in state['recovery_state']
+    assert store.latest()['id'] == check['id']
+
+
 def test_financial_or_risk_drift_after_preview_requires_new_check(recovering):
     store, owner = recovering
     check = ready_check(store, owner)

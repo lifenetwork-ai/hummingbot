@@ -225,6 +225,13 @@ class RecoveryStore:
     def _same_owner(state, private):
         return state['owner_uuid'] == private['owner_uuid'] and state['owner_generation'] == private['owner_generation']
 
+    @staticmethod
+    def preview_actor_matches(check, actor, uncertain_ids):
+        if not uncertain_ids and check['action'] != drawdown_rearm.CHECK:
+            return True
+        recorded = (check['result'].get('_private') or {}).get('actor')
+        return actor is not None and recorded == asdict(actor)
+
     def _validate_preview(self, check, payload, state, actor, confirmed_at=None):
         expected_check = drawdown_rearm.CHECK if payload.get('drawdown_rearm') is True else 'recovery_check'
         if (not check or check['action'] != expected_check or check['status'] != 'succeeded'
@@ -239,10 +246,12 @@ class RecoveryStore:
             _conflict('recovery_proof_expired')
         if not self._same_owner(state, report['_private']):
             _conflict('recovery_owner_changed')
+        if check['expected_version'] != state['control_version']:
+            _conflict('recovery_state_changed')
         identities = uncertain_order_ids(payload)
         if uncertain_order_ids(check['payload']) != identities:
             _conflict('recovery_state_changed')
-        if (identities or expected_check == drawdown_rearm.CHECK) and report['_private']['actor'] != asdict(actor):
+        if not self.preview_actor_matches(check, actor, identities):
             _conflict('recovery_actor_changed')
         review = (report.get('proposed_order_changes') or report.get('proposed_uncertain_order') or report.get('proposed_uncertain_orders')
                   or (report.get('verification') or {}).get('pending_fill_ids'))

@@ -1197,6 +1197,64 @@ def running_row(host, controllers, now):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('next_intent', ['retry', 'stop', 'halt'])
+async def test_profile_handoff_retries_transient_credential_load_only_while_requested(next_intent):
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    row['mm_session']['generation'] = 1
+    target = (row['mm_session']['id'], 1)
+    host.profile_switch = SimpleNamespace(promoted=True, identity=target, automatic=False)
+    host.running = True
+    host.managed_credentials = SimpleNamespace(
+        versions={'okx': 1}, reload=AsyncMock(side_effect=[TimeoutError(), {'okx': 1}]))
+    host.detach_credential_readers = AsyncMock()
+    host.publish_status = AsyncMock()
+    host.start_strategy = AsyncMock(return_value=True)
+    host.owner.prepare = AsyncMock()
+
+    async def stop_core(*, keep_market_data=False):
+        host.running = host.owner.allow_new_orders = False
+        host.hb.trading_core.strategy = None
+        if not keep_market_data:
+            host.profile_switch = None
+        return True
+
+    host.stop_core = AsyncMock(side_effect=stop_core)
+    await host.observe_once()
+    assert host.phase == 'credential_waiting'
+    assert not host.owner.allow_new_orders
+    host.publish_status.assert_awaited_once()
+    assert host.stop_core.await_args_list[0].kwargs == {'keep_market_data': True}
+    assert host.profile_switch is None
+    assert host.availability.incidents['configuration']['next_retry_at'] is not None
+
+    await host.observe_once()
+    host.managed_credentials.reload.assert_awaited_once()
+    host.start_strategy.assert_not_called()
+
+    host._credential_retry_at = time.monotonic() - 1
+    if next_intent == 'stop':
+        row.update(desired_state='stopped', control_version=2)
+        row['mm_session']['status'] = 'stopped'
+    elif next_intent == 'halt':
+        row['recovery_state']['halt'] = True
+        host.owner.observe_halt.return_value = True
+
+    await host.observe_once()
+    assert host._credential_retry_at is None
+    if next_intent == 'retry':
+        assert host.phase == 'starting'
+        assert await host.start_task
+        host.owner.prepare.assert_awaited_once_with(1, 'life_mm_profiles.yaml')
+        assert host.managed_credentials.reload.await_count == 2
+        assert 'configuration' not in host.availability.incidents
+    else:
+        host.owner.prepare.assert_not_awaited()
+        host.start_strategy.assert_not_called()
+        assert host.phase == ('halted' if next_intent == 'halt' else 'stopped')
+
+
+@pytest.mark.asyncio
 async def test_stop_retries_only_its_terminal_write_before_acknowledging():
     from hummingbot.core.control_errors import ControlConflict
 

@@ -117,6 +117,7 @@ class ServiceHost:
         self.error = None
         self.engine = self.store = self.owner = self.hb = None
         self.managed_credentials = None
+        self._credential_retry_at = None
         self.credential_cleanup_task = None
         self.recovery_task = self.recovery_coordinator = None
         self.applied_version = None
@@ -629,6 +630,7 @@ class ServiceHost:
                   "waiting_for_mm_readiness": "market_data_unavailable", "halted": "recovery_required",
                   "starting": "strategy_initializing", "stopping": "strategy_stopping",
                   "recovery_checking": "recovery_checking", "recovering": "recovery_applying",
+                  "credential_waiting": "configuration_unavailable" if self._credential_retry_at is not None else None,
                   "reconciling_orders": "order_outcome_unknown"}.get(self.phase)
         if self.phase == "waiting_for_mm_readiness":
             reason = self.mm_readiness_reason or reason
@@ -1116,6 +1118,11 @@ class ServiceHost:
                 "reporting_timezone": self.admin_settings.reporting_timezone if hasattr(self, "admin_settings") else "Asia/Ho_Chi_Minh",
                 "format_status": None}
 
+    def _may_retry_credential_load(self, row):
+        recovery = row['recovery_state'] or {}
+        return (row['desired_state'] == 'running' and not self.stop.is_set() and not self.halt_requested
+                and not any(recovery.get(key) for key in ('halt', 'pending_mutations', 'credential_operation')))
+
     @trace_runtime('service.observe')
     async def observe_once(self):
         from hummingbot.core.order_submission_guard import install_guard
@@ -1255,7 +1262,14 @@ class ServiceHost:
         self.owner.mm_quote_check = (self.mm_quote_valid if self.mm_session and any(
             config.spread_policy.enabled for config in self.mm_session.catalogue.markets.values()) else None)
         version = row["control_version"]
-        if version != self.applied_version or mm_identity != self.applied_mm_identity:
+        same_intent = (version, mm_identity) == (self.applied_version, self.applied_mm_identity)
+        retry_credentials = (same_intent and self._credential_retry_at is not None
+                             and self._may_retry_credential_load(row))
+        if retry_credentials and time.monotonic() < self._credential_retry_at:
+            await self.publish_status(version, wait=False)
+            return
+        self._credential_retry_at = None
+        if not same_intent or retry_credentials:
             self.phase = "stopping"
             automatic = self.automatic_order_recovery
             keep_market_data = (self.running and self.profile_switch is not None and self.profile_switch.promoted
@@ -1281,6 +1295,7 @@ class ServiceHost:
             self.applied_mm_identity = mm_identity
             self.error = None
             self.halt_requested = False
+            retryable_load_failure = False
             try:
                 if self.managed_credentials is not None:
                     previous_versions = self.managed_credentials.versions.copy() if keep_market_data else None
@@ -1297,7 +1312,12 @@ class ServiceHost:
                     self.observer_wait_until = time.monotonic() + 45
                     try:
                         options = {"before_replace": self.funding.credentials_changed} if keep_funding else {}
-                        versions = await self.managed_credentials.reload(**options)
+                        try:
+                            versions = await self.managed_credentials.reload(**options)
+                        except Exception as error:
+                            from hummingbot.cli.credential_runtime import retryable_credential_load
+                            retryable_load_failure = retryable_credential_load(error)
+                            raise
                         if previous_versions is not None and previous_versions != versions:
                             if not await self.stop_core():
                                 raise RuntimeError('Prepared market cleanup did not complete.')
@@ -1350,6 +1370,15 @@ class ServiceHost:
             except Exception as error:
                 if keep_market_data and not await self.stop_core():
                     raise RuntimeError('Prepared market cleanup did not complete.') from error
+                if retryable_load_failure and self._may_retry_credential_load(row):
+                    # The previous runtime is drained; retry the read with the
+                    # current control/session/owner fences before preparing an engine.
+                    self.owner.allow_new_orders = False
+                    delay = self.availability.fail("configuration", "configuration_unavailable", error, retry=True)
+                    self._credential_retry_at = time.monotonic() + delay
+                    self.phase = "credential_waiting"
+                    await self.publish_status(version)
+                    return
                 if self.managed_credentials is not None:
                     operation = (row["recovery_state"] or {}).get("credential_operation") or {}
                     if operation.get("action") == "credentials_set":

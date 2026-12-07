@@ -4,8 +4,23 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from hummingbot.cli.credential_runtime import ManagedCredentialRuntime
+from hummingbot.cli.credential_runtime import ManagedCredentialRuntime, retryable_credential_load
 from hummingbot.client.config.runtime_config import RuntimeConfigurationError
+from hummingbot.connector.credential_adapters import CredentialAdapterError
+from hummingbot.core.credential_encryption import CredentialCryptoError
+
+
+@pytest.mark.parametrize('error,retry', [
+    (TimeoutError(), True),
+    (CredentialAdapterError('exchange_unavailable', status=503), True),
+    (CredentialCryptoError('kms_unavailable'), True),
+    (CredentialCryptoError('kms_permission_denied'), False),
+    (CredentialCryptoError(), False),
+    (CredentialAdapterError('exchange_credentials_rejected'), False),
+    (RuntimeConfigurationError('exchange_account_mismatch'), False),
+])
+def test_credential_load_retries_transient_failures_but_requires_review_of_invalid_credentials(error, retry):
+    assert retryable_credential_load(error) is retry
 
 
 @pytest.mark.asyncio

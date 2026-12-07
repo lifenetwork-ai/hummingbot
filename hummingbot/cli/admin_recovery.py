@@ -214,14 +214,14 @@ class AdminRecoveryAPI:
                    tag='Recovery', response_model=RecoveryOverview, query_model=RecoveryQuery)
     async def recovery(self, request):
         query = self.query(request, RecoveryQuery)
-        return await self._recovery_overview(query.order_ids())
+        return await self._recovery_overview(query.order_ids(), request['admin_principal'])
 
     @api_operation(operation_id='getDrawdownRearm', summary='Read the Demo drawdown re-arm prerequisites and latest review',
                    tag='Recovery', response_model=RecoveryOverview)
     async def drawdown_rearm_status(self, request):
-        return await self._recovery_overview((), drawdown=True)
+        return await self._recovery_overview((), request['admin_principal'], drawdown=True)
 
-    async def _recovery_overview(self, identities, *, drawdown=False):
+    async def _recovery_overview(self, identities, actor, *, drawdown=False):
         store = self.recovery_store()
         state = await self.run_database(store.state.read)
         if state is None:
@@ -239,7 +239,8 @@ class AdminRecoveryAPI:
         reset = bool(operation and operation.can_recover and operation.expires_at is not None
                      and operation.expires_at.timestamp() > float(state['database_now'])
                      and row['expected_version'] == state['control_version']
-                     and store._same_owner(state, row['result']['_private']) and not codes)
+                     and store._same_owner(state, row['result']['_private'])
+                     and RecoveryStore.preview_actor_matches(row, actor, identities) and not codes)
         check_allowed = not codes if identities or drawdown else not any(code in HARD_BLOCKERS for code in codes)
         model = RecoveryOverview(halted=bool((state['recovery_state'] or {}).get('halt')),
                                  cause=halt_cause(state['recovery_state'] or {}),

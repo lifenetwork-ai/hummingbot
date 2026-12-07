@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from test.hummingbot.core.test_recovery import drawdown_checkpoint
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -115,6 +116,35 @@ async def test_overview_explains_check_availability_without_querying_exchange():
         body = await result.json()
         assert body['halted'] and body['check_available'] and not body['reset_available']
         assert body['operation'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scope', ['unscoped', 'scoped', 'drawdown'])
+@pytest.mark.parametrize('actor_id,account_version', [('u', 1), ('other', 1), ('u', 2)])
+async def test_overview_only_offers_actor_bound_confirmation_to_original_admin(monkeypatch, scope, actor_id, account_version):
+    from hummingbot.core import drawdown_rearm
+
+    async with client() as (http, store):
+        now = datetime.now(timezone.utc)
+        actor = Principal(actor_id, 'google', 'admin', email='boss@example.com', account_version=account_version)
+        params = {'uncertain_order_id': 'order1'} if scope == 'scoped' else {}
+        path = '/risk/drawdown' if scope == 'drawdown' else '/recovery'
+        if scope == 'drawdown':
+            monkeypatch.setattr(drawdown_rearm, 'blockers', lambda _: [])
+        elif scope == 'scoped':
+            store.state.read.return_value['recovery_state'] = {}
+            store.uncertain_orders_pending.return_value = True
+        store._same_owner.return_value = True
+        store.latest.return_value = dict(
+            id='check', action=drawdown_rearm.CHECK if scope == 'drawdown' else 'recovery_check', status='succeeded',
+            expected_version=3, payload=params, created_at=now, updated_at=now,
+            result=dict(stage='review_required', can_recover=True, confirmation_token='a' * 32,
+                        expires_at=(now + timedelta(minutes=2)).isoformat(), _private=dict(actor=asdict(actor))))
+        result = await http.get(ADMIN_PREFIX + path, params=params)
+        assert result.status == 200
+        body = await result.json()
+        assert body['check_available']
+        assert body['reset_available'] is (scope == 'unscoped' or (actor_id, account_version) == ('u', 1))
 
 
 @pytest.mark.asyncio
