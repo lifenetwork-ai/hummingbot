@@ -30,6 +30,7 @@ from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
     FundingPaymentCompletedEvent,
+    FundingSettlementReconciledEvent,
     MarketEvent,
     MarketOrderFailureEvent,
     OrderCancelledEvent,
@@ -138,6 +139,7 @@ class MarketsRecorder:
             (MarketEvent.SellOrderCompleted, self._complete_order_forwarder),
             (MarketEvent.OrderExpired, self._expire_order_forwarder),
             (MarketEvent.FundingPaymentCompleted, self._funding_payment_forwarder),
+            (MarketEvent.FundingSettlementReconciled, self._funding_payment_forwarder),
             (MarketEvent.RangePositionLiquidityAdded, self._update_range_position_forwarder),
             (MarketEvent.RangePositionLiquidityRemoved, self._update_range_position_forwarder),
         ]
@@ -1803,7 +1805,7 @@ class MarketsRecorder:
     def _did_complete_funding_payment(self,
                                       event_tag: int,
                                       market: ConnectorBase,
-                                      evt: FundingPaymentCompletedEvent):
+                                      evt: Union[FundingPaymentCompletedEvent, FundingSettlementReconciledEvent]):
         if threading.current_thread() != threading.main_thread():
             self._ev_loop.call_soon_threadsafe(self._did_complete_funding_payment, event_tag, market, evt)
             return
@@ -1822,6 +1824,10 @@ class MarketsRecorder:
                     FundingPayment.timestamp == timestamp,
                     FundingPayment.market == market.display_name,
                     FundingPayment.symbol == evt.trading_pair).one_or_none()
+                if isinstance(evt, FundingSettlementReconciledEvent):
+                    if payment_record is not None:
+                        payment_record.amount = float(evt.amount)
+                    return
                 settlement_total = evt.settlement_total
                 if payment_record is None:
                     funding_payment_record: FundingPayment = FundingPayment(timestamp=timestamp,
@@ -1834,7 +1840,8 @@ class MarketsRecorder:
                 elif settlement_total is not None:
                     # Corrections carry the absolute net, so replaying one is idempotent.
                     payment_record.amount = float(settlement_total)
-                    payment_record.rate = evt.funding_rate
+                    if evt.funding_rate != Decimal("-1"):
+                        payment_record.rate = evt.funding_rate
 
     @staticmethod
     def _csv_matches_header(file_path: str, header: tuple) -> bool:

@@ -52,6 +52,7 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
+from hummingbot.core.event.events import FundingSettlementReconciledEvent, MarketEvent
 from hummingbot.core.utils.async_utils import safe_gather
 from hummingbot.core.utils.estimate_fee import build_perpetual_trade_fee
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
@@ -1303,6 +1304,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             delta = sum((bills[identity] for identity in added), s_decimal_0)
             self._publish_funding_payment(
                 trading_pair, timestamp, rate, delta, settlement_total=sum(all_bills.values(), s_decimal_0),
+            )
+        else:
+            self.trigger_event(
+                MarketEvent.FundingSettlementReconciled,
+                FundingSettlementReconciledEvent(timestamp, trading_pair, sum(all_bills.values(), s_decimal_0)),
             )
         self._legacy_funding_settlements[trading_pair] = LegacyFundingSettlement(all_bills, rate)
         self._last_funding_fee_payment_ts[trading_pair] = timestamp

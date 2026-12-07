@@ -10,6 +10,7 @@ from sqlalchemy import create_engine
 
 from hummingbot.client.config.client_config_map import ClientConfigMap, MarketDataCollectionConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
+from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.order_book import OrderBook
@@ -129,6 +130,44 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
             payments = FundingPayment.get_funding_payments(session)
             self.assertEqual(1, len(payments))
             self.assertEqual(-0.06, payments[0].amount)
+
+    async def test_okx_bootstrap_reconciles_funding_record_without_creating_historical_payments(self):
+        pair, timestamp = "BTC-USDT", 1_700_000_000_000
+        market = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[pair], trading_required=False)
+        recorder = MarketsRecorder(
+            sql=self.manager, markets=[market], config_file_path=self.config_file_path, strategy_name=self.strategy_name,
+            market_data_collection=MarketDataCollectionConfigMap(
+                market_data_collection_enabled=False, market_data_collection_interval=60, market_data_collection_depth=20,
+            ),
+        )
+        recorder.start()
+        expense = {"instId": f"{pair}-SWAP", "billId": "100", "ts": str(timestamp), "pnl": "-0.10", "type": "8"}
+        income = {**expense, "billId": "101", "pnl": "0.04"}
+        history_only = {**expense, "billId": "102", "ts": str(timestamp + 1)}
+        try:
+            market.trigger_event(MarketEvent.FundingPaymentCompleted, FundingPaymentCompletedEvent(
+                timestamp=timestamp, market=market.name, trading_pair=pair, amount=Decimal("-0.10"), funding_rate=Decimal("0.001"),
+            ))
+            with (
+                patch.object(market, "_api_get", side_effect=[
+                    {"data": [income, expense]}, {"data": [income, expense]}, {"data": [history_only]},
+                ]),
+                patch.object(market, "trigger_event", wraps=market.trigger_event) as emit,
+            ):
+                self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=False))
+                self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=True))
+                self.assertTrue(await market._update_funding_payment(pair, fire_event_on_new=False))
+                self.assertEqual(
+                    [MarketEvent.FundingSettlementReconciled] * 2,
+                    [call.args[0] for call in emit.call_args_list],
+                )
+            with self.manager.get_new_session() as session:
+                payments = FundingPayment.get_funding_payments(session)
+                self.assertEqual([(timestamp, -0.06, 0.001)], [(row.timestamp, row.amount, row.rate) for row in payments])
+        finally:
+            recorder.stop()
 
     def test_get_trade_for_config(self):
         recorder = MarketsRecorder(

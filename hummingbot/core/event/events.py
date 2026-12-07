@@ -27,6 +27,7 @@ class MarketEvent(Enum):
     SellOrderCreated = 201
     FundingPaymentCompleted = 202
     FundingInfo = 203
+    FundingSettlementReconciled = 204
     RangePositionLiquidityAdded = 300
     RangePositionLiquidityRemoved = 301
     RangePositionUpdateFailure = 303
@@ -144,6 +145,13 @@ class FundingPaymentCompletedEvent:
     amount: Decimal
     funding_rate: Decimal
     settlement_total: Optional[Decimal] = None
+
+
+@dataclass
+class FundingSettlementReconciledEvent:
+    timestamp: int
+    trading_pair: str
+    amount: Decimal
 
 
 class OrderBookTradeEvent(NamedTuple):

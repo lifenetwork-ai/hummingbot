@@ -23,6 +23,7 @@ class PrivateStreamConnection(NamedTuple):
 class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
     _logger: Optional[HummingbotLogger] = None
     _PRIVATE_SUBSCRIPTION_TIMEOUT = 5
+    _PRIVATE_CLOSE_TIMEOUT = 5
     _PRIVATE_CHANNELS = {
         CONSTANTS.WS_POSITIONS_CHANNEL: "SWAP",
         CONSTANTS.WS_ORDERS_CHANNEL: "SWAP",
@@ -77,6 +78,20 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
             raise
 
     async def _listen_for_user_stream_on_url(self, url: str, output: asyncio.Queue):
+        closing = set()
+
+        def schedule_close(ws):
+            task = asyncio.create_task(self._close_private_socket(ws))
+            closing.add(task)
+            task.add_done_callback(closing.discard)
+
+        try:
+            await self._supervise_private_stream(url, output, schedule_close)
+        finally:
+            if closing:
+                await asyncio.gather(*closing)
+
+    async def _supervise_private_stream(self, url, output, schedule_close):
         loop = asyncio.get_running_loop()
 
         def start_connection(*, replaces=None):
@@ -89,7 +104,7 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                     replaces.task.cancel()
 
             task = asyncio.create_task(self._run_private_stream(
-                url, output, confirmed, upgrade_notice, replacing=replaces is not None,
+                url, output, confirmed, upgrade_notice, schedule_close, replacing=replaces is not None,
             ))
             return PrivateStreamConnection(task, ready, upgrade_notice)
 
@@ -131,7 +146,7 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                 await asyncio.gather(*tasks, return_exceptions=True)
             await self._sleep(5.0)
 
-    async def _run_private_stream(self, url, output, confirmed, upgrade_notice, *, replacing):
+    async def _run_private_stream(self, url, output, confirmed, upgrade_notice, schedule_close, *, replacing):
         ws = None
         try:
             # The candidate must release its socket even if the upgrade handshake stalls.
@@ -143,7 +158,15 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
         finally:
             if ws in self._ws_assistants:
                 self._ws_assistants.remove(ws)
-            await self._on_user_stream_interruption(ws)
+            if ws is not None:
+                schedule_close(ws)
+
+    async def _close_private_socket(self, ws):
+        try:
+            async with asyncio.timeout(self._PRIVATE_CLOSE_TIMEOUT):
+                await self._on_user_stream_interruption(ws)
+        except Exception:
+            self.logger().warning("Failed to finish closing an OKX private WebSocket.")
 
     async def _get_connected_websocket_assistant(self, ws_url: str) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
@@ -209,8 +232,12 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                         self._ws_assistants.append(websocket_assistant)
                         confirmed()
                         self.logger().info("Subscribed to private account, positions and orders channels.")
-                if not (replacing and pending and self._ws_assistants):
-                    await self._process_event_message(event, queue)
+                if replacing and pending and self._ws_assistants:
+                    arg = event.get("arg")
+                    # Orders can arrive after an individual ACK. The order tracker deduplicates fills by trade ID.
+                    if not isinstance(arg, dict) or arg.get("channel") != CONSTANTS.WS_ORDERS_CHANNEL or not event.get("data"):
+                        continue
+                await self._process_event_message(event, queue)
         if pending:
             raise ConnectionError("OKX private socket ended before subscriptions were confirmed.")
 
