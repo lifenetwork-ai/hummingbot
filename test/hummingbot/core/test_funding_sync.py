@@ -72,10 +72,11 @@ async def test_full_page_checkpoint_survives_restart_and_api_failure():
 async def test_old_gap_uses_history_and_exposes_retention_limit():
     now = 1800000000000
     store = Memory()
-    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, {'code': '0', 'data': []}])
+    empty = {'code': '0', 'data': []}
+    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, empty, empty])
     worker = FundingSync(store, getter, environment='live', max_pages=1)
     await worker.sync('owner', 1, now_ms=now, pairs={'BTC-USDT'}, earliest_ms=now - 200 * DAY_MS)
-    assert getter.call_args.args[0] == '/api/v5/account/bills-archive'
+    assert [call.args[0] for call in getter.call_args_list[-2:]] == ['/api/v5/account/bills-archive', '/api/v5/account/bills']
     assert store.state['history_gap_until_ms'] > store.state['history_gap_from_ms']
     assert store.state['covered_until_ms'] < now
 
@@ -115,11 +116,12 @@ async def test_downtime_beyond_history_limit_marks_gap_and_does_not_loop_expired
     store.state = dict(account_id='account', environment='demo', pairs=['BTC-USDT'],
                        covered_from_ms=now - 200 * DAY_MS, covered_until_ms=now - 190 * DAY_MS,
                        pending=dict(begin=now - 190 * DAY_MS, end=now - 189 * DAY_MS, after='3'))
-    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, {'code': '0', 'data': []}])
+    empty = {'code': '0', 'data': []}
+    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, empty, empty])
     await FundingSync(store, getter, environment='demo', max_pages=1).sync('owner', 1, now_ms=now, pairs={'BTC-USDT'})
     assert store.state['history_gap_from_ms'] == now - 190 * DAY_MS
-    assert getter.call_args.args[1]['begin'] >= now - 89 * DAY_MS
-    assert 'after' not in getter.call_args.args[1]
+    assert getter.call_args_list[1].args[1]['begin'] >= now - 89 * DAY_MS
+    assert 'after' not in getter.call_args_list[1].args[1]
 
 
 @pytest.mark.asyncio
@@ -147,10 +149,11 @@ async def test_expired_overlap_does_not_invent_an_inverted_history_gap():
     store.state = dict(account_id='account', environment='demo', pairs=['BTC-USDT'],
                        covered_from_ms=now - 100 * DAY_MS, covered_until_ms=covered,
                        pending=dict(begin=covered - OVERLAP_MS, end=covered + DAY_MS, after='3'))
-    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, {'code': '0', 'data': []}])
+    empty = {'code': '0', 'data': []}
+    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, empty, empty])
     await FundingSync(store, getter, environment='demo').sync('owner', 1, now_ms=now, pairs={'BTC-USDT'})
-    assert getter.call_args.args[1]['begin'] >= cutoff
-    assert 'after' not in getter.call_args.args[1]
+    assert getter.call_args_list[1].args[1]['begin'] >= cutoff
+    assert 'after' not in getter.call_args_list[1].args[1]
     assert store.state.get('history_gap_from_ms') is None
     assert store.state.get('history_gap_until_ms') is None
     assert store.state['covered_from_ms'] == now - 100 * DAY_MS
@@ -163,7 +166,8 @@ async def test_retention_gap_begins_at_last_coverage_not_the_first_old_order():
     store = Memory()
     store.state = dict(account_id='account', environment='demo', pairs=['BTC-USDT'],
                        covered_from_ms=start, covered_until_ms=covered, pending=None)
-    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, {'code': '0', 'data': []}])
+    empty = {'code': '0', 'data': []}
+    getter = AsyncMock(side_effect=[{'code': '0', 'data': [{'uid': 'account'}]}, empty, empty])
     await FundingSync(store, getter, environment='demo').sync('owner', 1, now_ms=now,
                                                               pairs={'BTC-USDT'}, earliest_ms=start)
     assert store.state['history_gap_from_ms'] == covered

@@ -57,6 +57,7 @@ from hummingbot.model.funding_payment import (
     ScopedFundingBaseline,
     ScopedFundingPage,
     ScopedFundingPayment,
+    ScopedFundingRateCursor,
     ScopedFundingRecent,
     apply_file_funding_plan,
     file_funding_baseline,
@@ -1985,32 +1986,39 @@ class MarketsRecorder:
         self._verify_okx_funding_recorder(market, scope)
         return await self._file_funding_db_call(commit, write=True, on_commit=on_commit)
 
-    async def pending_okx_funding_rates(self, scope, after, limit):
+    async def pending_okx_funding_rates(self, scope, limit):
         payment = ScopedFundingPayment
         query = (select(payment.timestamp).filter_by(**scope).where(payment.rate == float(UNKNOWN_FUNDING_RATE))
                  .order_by(payment.timestamp).limit(limit))
 
         def read():
             with self._sql_manager.get_new_session() as session:
-                if after is None:
-                    return session.scalars(query).all()
+                cursor = session.get(ScopedFundingRateCursor, scope)
+                if cursor is None:
+                    return session.scalars(query).all(), None
+                after = cursor.after_timestamp
                 pending = session.scalars(query.where(payment.timestamp > after)).all()
-                return pending or session.scalars(query).all()
+                return pending or session.scalars(query).all(), after
 
         return await self._file_funding_db_call(read)
 
-    async def record_okx_funding_rates(self, market, scope, rates):
-        if not rates:
-            return
+    async def record_okx_funding_rates(self, market, scope, rates, *, after, through):
         self._verify_okx_funding_recorder(market, scope)
         payment = ScopedFundingPayment.__table__
         values = {stamp: float(rate) for stamp, rate in rates.items()}
 
         def commit():
             with self._sql_manager.get_new_session() as session, session.begin():
-                session.execute(update(payment).filter_by(**scope)
-                                .where(payment.c.timestamp.in_(values), payment.c.rate == float(UNKNOWN_FUNDING_RATE))
-                                .values(rate=case(values, value=payment.c.timestamp)))
+                session.execute(text("BEGIN IMMEDIATE"))
+                if values:
+                    session.execute(update(payment).filter_by(**scope)
+                                    .where(payment.c.timestamp.in_(values), payment.c.rate == float(UNKNOWN_FUNDING_RATE))
+                                    .values(rate=case(values, value=payment.c.timestamp)))
+                cursor = session.get(ScopedFundingRateCursor, scope)
+                if cursor is None:
+                    session.add(ScopedFundingRateCursor(**scope, after_timestamp=through))
+                elif cursor.after_timestamp == after:
+                    cursor.after_timestamp = through
 
         await self._file_funding_db_call(commit, write=True)
 

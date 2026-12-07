@@ -56,7 +56,7 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
-from hummingbot.core.funding_sync import HISTORY_MS, OVERLAP_MS, RECENT_MS
+from hummingbot.core.funding_sync import HISTORY_MS, OVERLAP_MS, RECENT_HISTORY_MS, RECENT_MS
 from hummingbot.core.utils.async_utils import safe_gather
 from hummingbot.core.utils.estimate_fee import build_perpetual_trade_fee
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
@@ -125,7 +125,6 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self._legacy_funding_poll_locks = defaultdict(asyncio.Lock)
         self._file_funding_recorder = None
         self._file_funding_started_ms: Dict[str, int] = {}
-        self._file_funding_rate_after: Dict[Tuple[str, str, str], int] = {}
         self._contract_sizes = {}
         self.account_balance_observations = {}
         self.balance_observation_times = {}
@@ -295,7 +294,6 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         finally:
             self._legacy_funding_settlements.clear()
             self._file_funding_started_ms.clear()
-            self._file_funding_rate_after.clear()
 
     async def add_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -1326,8 +1324,12 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
         async def record_page(settlements, *, page_progress=None, archive_progress=None):
             first_observation = observed_timestamp
-            if baseline is None and first_observation is None and not settlements:
-                first_observation = started if started is not None else now
+            if baseline is None and first_observation is None:
+                if not settlements:
+                    first_observation = started if started is not None else now
+                elif started is not None and max(settlements) >= started:
+                    # A bill posted while the first GET was in flight belongs to this run.
+                    first_observation = started
 
             def committed(changes):
                 if not self._owns_file_funding_scope(recorder, scope):
@@ -1347,7 +1349,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
         failures = []
         try:
-            async for settlements, progress in self._file_funding_bill_pages(trading_pair, symbol, lower, recent, now, archive_end):
+            async for settlements, progress in self._file_funding_bill_pages(trading_pair, symbol, lower, recent, now):
                 await record_page(settlements, page_progress=progress)
         except Exception as error:
             failures.append(error)
@@ -1374,20 +1376,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 and self.trading_environment == scope["environment"])
 
     async def _recover_file_funding_rates(self, recorder, scope, trading_pair, symbol):
-        key = (scope["account_id"], scope["environment"], trading_pair)
         if not self._owns_file_funding_scope(recorder, scope):
             return
         try:
-            pending = await recorder.pending_okx_funding_rates(
-                scope, self._file_funding_rate_after.get(key), CONSTANTS.FUNDING_RATE_BATCH_SIZE,
-            )
-            if not pending:
-                self._file_funding_rate_after.pop(key, None)
-            elif self._owns_file_funding_scope(recorder, scope):
+            pending, after = await recorder.pending_okx_funding_rates(scope, CONSTANTS.FUNDING_RATE_BATCH_SIZE)
+            if pending and self._owns_file_funding_scope(recorder, scope):
                 fetched = await safe_gather(*(self._settled_funding_rate(trading_pair, symbol, stamp) for stamp in pending))
                 rates = {stamp: rate for stamp, rate in zip(pending, fetched) if rate != Decimal("-1")}
-                await recorder.record_okx_funding_rates(self, scope, rates)
-                self._file_funding_rate_after[key] = pending[-1]
+                await recorder.record_okx_funding_rates(self, scope, rates, after=after, through=pending[-1])
         except Exception:
             # Funding amounts are committed. A later poll can retry the rate metadata.
             self.logger().warning("Unable to update recorded OKX funding rates for %s.", trading_pair, exc_info=True)
@@ -1431,11 +1427,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         page = await self._get_funding_bill_page(trading_pair, symbol)
         return self._group_funding_bills(page, symbol)
 
-    async def _file_funding_bill_pages(self, trading_pair, symbol, baseline, progress, now, archive_end):
+    async def _file_funding_bill_pages(self, trading_pair, symbol, baseline, progress, now):
         size = CONSTANTS.FUNDING_BILL_PAGE_SIZE
         params = {"limit": size}
         if baseline is not None:
-            params["begin"] = max(baseline, archive_end)
+            params["begin"] = max(baseline, now - RECENT_HISTORY_MS + OVERLAP_MS)
         head = await self._get_funding_bill_page(trading_pair, symbol, **params)
         updated = progress
         if progress.after_bill_id is None and baseline is not None and len(head) == size:
@@ -1518,9 +1514,15 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             )
         if str(raw_response.get("code", "0")) != "0" or not isinstance(raw_response.get("data"), list):
             raise ValueError("Invalid OKX funding bills response")
-        if "limit" in pagination and len(raw_response["data"]) > pagination["limit"]:
+        page = raw_response["data"]
+        if "limit" in pagination and len(page) > pagination["limit"]:
             raise ValueError("OKX funding bill page exceeds its limit")
-        return raw_response["data"]
+        if "begin" in pagination or "end" in pagination:
+            for bill in page:
+                stamp = venue_update_ms(bill, field="ts") if isinstance(bill, dict) else None
+                if stamp is None or stamp < pagination.get("begin", stamp) or stamp > pagination.get("end", stamp):
+                    raise ValueError("OKX funding bill timestamp outside requested range")
+        return page
 
     @staticmethod
     def _group_funding_bills(rows, symbol):

@@ -6,9 +6,11 @@ import re
 from hummingbot.model.decimal_type_decorator import SqliteDecimal
 
 DAY_MS = 86400000
+RECENT_HISTORY_MS = 7 * DAY_MS
 RECENT_MS = 6 * DAY_MS  # Leave margin at the recent endpoint's seven-day boundary.
 HISTORY_MS = 89 * DAY_MS
 OVERLAP_MS = 3600000
+BILL_RECHECK_MS = OVERLAP_MS
 
 
 def public_status(state, *, now_ms=None, error=None):
@@ -68,12 +70,14 @@ class FundingSync:
             state["history_gap_from_ms"] = min(begin, state.get("history_gap_from_ms", begin))
             state["history_gap_until_ms"] = max(end, state.get("history_gap_until_ms", end))
 
-        requested = min(earliest_ms if earliest_ms is not None else now_ms - 7 * DAY_MS, now_ms)
+        requested = min(earliest_ms if earliest_ms is not None else now_ms - RECENT_HISTORY_MS, now_ms)
         lower = max(requested, cutoff)
         # A newly introduced pair needs its own bounded historical sweep. Replay
         # existing pairs through the same account pages instead of N pair calls.
         if not set(pairs) <= set(state.get("pairs", [])):
             state.update(pending=None, covered_from_ms=lower, covered_until_ms=lower)
+            for key in ("recent", "recheck", "recheck_after_ms"):
+                state.pop(key, None)
             if requested < lower:
                 history_gap(requested, lower)
         elif state.get("covered_until_ms", cutoff) < cutoff:
@@ -83,6 +87,13 @@ class FundingSync:
             state.update(covered_from_ms=cutoff, covered_until_ms=cutoff, pending=None)
         elif (state.get("pending") or {}).get("begin", cutoff) < cutoff:
             state["pending"] = None  # Only the already-covered overlap expired.
+        if earliest_ms is not None and lower < state.get("covered_from_ms", lower):
+            # Earlier orders on an existing pair expand the range just like a new pair.
+            state.update(pending=None, covered_from_ms=lower, covered_until_ms=lower)
+            state.pop("recheck", None)
+            state.pop("recheck_after_ms", None)
+            if requested < lower:
+                history_gap(requested, lower)
         state.update(account_id=self.account_id, environment=self.environment,
                      poll_interval_seconds=self.poll_interval_seconds,
                      pairs=sorted(set(pairs) | set(state.get("pairs", []))))
@@ -92,10 +103,51 @@ class FundingSync:
         if not pending:
             begin = max(state["covered_from_ms"], state["covered_until_ms"] - OVERLAP_MS, cutoff)
             pending = dict(begin=begin, end=min(now_ms, begin + DAY_MS), after=None)
-        if pending["begin"] >= pending["end"]:
-            return state
-        path = "/api/v5/account/bills-archive" if pending["begin"] < now_ms - RECENT_MS else "/api/v5/account/bills"
-        for _ in range(self.max_pages):
+        failures = []
+        if pending["begin"] < pending["end"]:
+            try:
+                await self._scan(owner_uuid, generation, state, pending, now_ms, self.max_pages)
+            except Exception as error:
+                failures.append(error)
+
+        # Keep recent money visible while the contiguous archive cursor catches up.
+        # Separate progress avoids claiming that the gap between the two reads is covered.
+        recent = state.get("recent", {})
+        recent_due = recent.get("pending") or recent.get("covered_until_ms", 0) <= now_ms - self.poll_interval_seconds * 1000
+        if state["covered_until_ms"] < now_ms - RECENT_MS and recent_due:
+            floor = max(lower, now_ms - RECENT_HISTORY_MS + OVERLAP_MS)
+            window = recent.get("pending")
+            if not window or window["begin"] < floor:
+                begin = max(floor, recent.get("covered_until_ms", floor) - OVERLAP_MS)
+                window = dict(begin=begin, end=now_ms, after=None)
+            try:
+                await self._scan(owner_uuid, generation, state, window, now_ms, 1, lane="recent")
+            except Exception as error:
+                failures.append(error)
+
+        if now_ms >= state.get("recheck_after_ms", now_ms + 1):
+            recheck = state.get("recheck", {})
+            limit = recheck.get("until_ms", state["covered_until_ms"])
+            floor = max(cutoff, state["covered_from_ms"])
+            window = recheck.get("pending")
+            if not window or window["begin"] < floor:
+                begin = max(floor, recheck.get("covered_until_ms", floor))
+                window = dict(begin=begin, end=min(begin + DAY_MS, limit), after=None)
+            if window["begin"] < window["end"]:
+                try:
+                    await self._scan(owner_uuid, generation, state, window, now_ms, 1, lane="recheck", recheck_until=limit)
+                except Exception as error:
+                    failures.append(error)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise ExceptionGroup("Funding reads failed", failures)
+        return state
+
+    async def _scan(self, owner_uuid, generation, state, pending, now_ms, budget, *, lane=None, recheck_until=None):
+        archived = lane != "recent" and pending["begin"] < now_ms - RECENT_MS
+        path = "/api/v5/account/bills-archive" if archived else "/api/v5/account/bills"
+        for _ in range(budget):
             params = dict(instType="SWAP", type="8", begin=pending["begin"], end=pending["end"] - 1, limit=100)
             if pending.get("after"):
                 params["after"] = pending["after"]
@@ -125,20 +177,29 @@ class FundingSync:
                 # must move backwards. Economic duplicates are DB-idempotent.
                 if min(map(int, ids)) >= int(pending["after"]):
                     raise ValueError("Funding pagination did not progress")
+            checkpoint = copy.deepcopy(state)
+            progress = checkpoint if lane is None else checkpoint.setdefault(lane, {})
+            if recheck_until is not None:
+                progress["until_ms"] = recheck_until
             if len(page) < 100:
-                state["covered_until_ms"] = max(state["covered_until_ms"], pending["end"])
-                state["pending"] = None
+                progress["covered_until_ms"] = max(progress.get("covered_until_ms", 0), pending["end"])
+                progress["pending"] = None
+                if recheck_until is not None and pending["end"] >= recheck_until:
+                    checkpoint.pop("recheck")
+                    checkpoint["recheck_after_ms"] = now_ms + BILL_RECHECK_MS
             else:
                 after = ids[-1]
                 if pending.get("after") and int(after) >= int(pending["after"]):
                     raise ValueError("Funding pagination did not progress")
                 pending = {**pending, "after": after}
-                state["pending"] = pending
-            state.update(last_success_ms=now_ms, last_error=None)
-            await asyncio.to_thread(self.store.commit, owner_uuid, generation, bills, copy.deepcopy(state))
-            if state["pending"] is None:
+                progress["pending"] = pending
+            checkpoint.setdefault("recheck_after_ms", now_ms + BILL_RECHECK_MS)
+            checkpoint.update(last_success_ms=now_ms, last_error=None)
+            await asyncio.to_thread(self.store.commit, owner_uuid, generation, bills, checkpoint)
+            state.clear()
+            state.update(checkpoint)
+            if len(page) < 100:
                 break
-        return state
 
 
 class FundingReader:

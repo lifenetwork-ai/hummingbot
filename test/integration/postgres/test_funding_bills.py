@@ -4,6 +4,7 @@ import pytest
 from sqlalchemy import event, select
 
 from hummingbot.core.bot_ownership import BotOwnership
+from hummingbot.core.funding_sync import BILL_RECHECK_MS, DAY_MS, FundingSync
 from hummingbot.model.bot_state_store import BotStateStore, ControlConflict
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
 from hummingbot.model.funding_bill import FundingBill, FundingBillStore
@@ -48,6 +49,65 @@ def test_exact_bills_replay_same_time_and_account_environment_isolation(funding)
     with pytest.raises(ValueError, match="conflict"):
         commit(store, owner, [bill(amount=Decimal("2"))], covered_until_ms=1700000000100)
     assert store.load() == before
+
+
+def funding_reader(rows, *, archive_down=False):
+    async def get(path, params):
+        if path.endswith("/config"):
+            return {"code": "0", "data": [{"uid": "account"}]}
+        if archive_down and path.endswith("/bills-archive"):
+            raise TimeoutError("archive unavailable")
+        return {"code": "0", "data": [row for row in rows if params["begin"] <= int(row["ts"]) <= params["end"]]}
+    return get
+
+
+def native_bill(stamp):
+    return dict(billId="10", ts=str(stamp), instId="BTC-USDT-SWAP", type="8", subType="174", pnl="0.10", ccy="USDT")
+
+
+@pytest.mark.asyncio
+async def test_funding_recent_bills_commit_while_archive_is_unavailable(funding):
+    store, owner, engine = funding
+    now = 1_800_000_000_000
+    earliest = now - 7 * DAY_MS
+    recent = native_bill(now - 120_000)
+    worker = FundingSync(store, funding_reader([recent], archive_down=True), environment="demo")
+    with pytest.raises(TimeoutError, match="archive unavailable"):
+        await worker.sync(owner.owner_uuid, owner.generation, now_ms=now, pairs={"BTC-USDT"}, earliest_ms=earliest)
+    checkpoint = store.load()
+    assert checkpoint["covered_until_ms"] == earliest
+    assert checkpoint["recent"]["covered_until_ms"] == now
+    with engine.connect() as db:
+        assert db.scalar(select(FundingBill.timestamp)) == int(recent["ts"])
+
+
+@pytest.mark.asyncio
+async def test_funding_rechecks_previously_covered_period_for_late_bill_after_restart(funding):
+    store, owner, engine = funding
+    now = 1_800_000_000_000
+    earliest = now - 8 * 3_600_000
+    worker = FundingSync(store, funding_reader([]), environment="demo")
+    await worker.sync(owner.owner_uuid, owner.generation, now_ms=now, pairs={"BTC-USDT"}, earliest_ms=earliest)
+    late = native_bill(now - 3 * 3_600_000)
+    restarted = FundingSync(store, funding_reader([late]), environment="demo")
+    await restarted.sync(owner.owner_uuid, owner.generation, now_ms=now + BILL_RECHECK_MS, pairs={"BTC-USDT"})
+    assert store.load()["covered_until_ms"] == now + BILL_RECHECK_MS
+    with engine.connect() as db:
+        assert db.scalar(select(FundingBill.timestamp)) == int(late["ts"])
+
+
+@pytest.mark.asyncio
+async def test_funding_extends_coverage_for_earlier_orders_on_existing_pair(funding):
+    store, owner, engine = funding
+    now = 1_800_000_000_000
+    worker = FundingSync(store, funding_reader([]), environment="demo")
+    await worker.sync(owner.owner_uuid, owner.generation, now_ms=now, pairs={"BTC-USDT"}, earliest_ms=now - 3_600_000)
+    earlier = native_bill(now - 3 * 3_600_000)
+    worker.getter = funding_reader([earlier])
+    await worker.sync(owner.owner_uuid, owner.generation, now_ms=now, pairs={"BTC-USDT"}, earliest_ms=now - DAY_MS)
+    assert store.load()["covered_from_ms"] == now - DAY_MS
+    with engine.connect() as db:
+        assert db.scalar(select(FundingBill.timestamp)) == int(earlier["ts"])
 
 
 def test_page_and_checkpoint_rollback_and_stale_owner(funding):

@@ -91,6 +91,16 @@ class ScopedFundingRecent(_FileFundingBase):
         return FundingRecentProgress(self.after_bill_id, self.head_digest, self.completed_ms)
 
 
+class ScopedFundingRateCursor(_FileFundingBase):
+    __tablename__ = "scoped_funding_rate_cursors"
+
+    account_id = Column(Text, primary_key=True)
+    environment = Column(Text, primary_key=True)
+    market = Column(Text, primary_key=True)
+    symbol = Column(Text, primary_key=True)
+    after_timestamp = Column(BigInteger, nullable=False)
+
+
 class FundingArchiveProgress(NamedTuple):
     covered_before_ms: Optional[int] = None
     end_ms: Optional[int] = None
