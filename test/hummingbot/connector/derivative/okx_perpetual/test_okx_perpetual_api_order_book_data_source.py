@@ -938,6 +938,30 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             with self.subTest(channel=channel):
                 await self._assert_freshest_funding_frame(channel, field, valid, older)
 
+    async def test_invalid_rest_mark_uses_valid_websocket_mark_or_rejects_seed(self):
+        source = self.data_source
+        timestamp = 1_700_000_000_000
+        for mark_price in ("NaN", "0", "-1", "", None):
+            with self.subTest(mark_price=mark_price):
+                snapshot = [
+                    {"data": [{"idxPx": "102", "ts": str(timestamp + 1)}]},
+                    {"data": [{"markPx": mark_price, "ts": str(timestamp + 1)}]},
+                    {"data": [{"fundingRate": "0.001", "fundingTime": str(timestamp + 3_600_000),
+                               "ts": str(timestamp + 1)}]},
+                ]
+                with patch.object(source, "_request_complete_funding_info", return_value=snapshot):
+                    source.remove_trading_pair(self.trading_pair)
+                    source.add_trading_pair(self.trading_pair)
+                    with self.assertRaisesRegex(ValueError, "Invalid OKX mark price"):
+                        await source.get_funding_info(self.trading_pair)
+                    await source._process_message_for_unknown_channel(
+                        {"arg": {"channel": "mark-price", "instId": self.ex_trading_pair},
+                         "data": [{"instId": self.ex_trading_pair, "markPx": "108", "ts": str(timestamp)}]},
+                        None,
+                    )
+                    funding = await source.get_funding_info(self.trading_pair)
+                    self.assertEqual(Decimal("108"), funding.mark_price)
+
     async def test_mark_updates_funding_info_without_a_funding_or_index_frame(self):
         timestamp = 1_700_000_000_000
         for price, stamp in (("101", timestamp - 1), ("108", timestamp), ("99", timestamp - 1),

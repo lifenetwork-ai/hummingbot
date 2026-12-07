@@ -16,6 +16,12 @@ from hummingbot.logger import HummingbotLogger
 
 class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
     _logger: Optional[HummingbotLogger] = None
+    _PRIVATE_SUBSCRIPTION_TIMEOUT = 5
+    _PRIVATE_CHANNELS = {
+        CONSTANTS.WS_POSITIONS_CHANNEL: "SWAP",
+        CONSTANTS.WS_ORDERS_CHANNEL: "SWAP",
+        CONSTANTS.WS_ACCOUNT_CHANNEL: None,
+    }
 
     def __init__(
         self,
@@ -71,9 +77,7 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
             ws: Optional[WSAssistant] = None
             try:
                 ws = await self._get_connected_websocket_assistant(url)
-                self._ws_assistants.append(ws)
                 await self._subscribe_to_channels(ws, url)
-                await ws.ping()  # to update last_recv_timestamp
                 await self._process_websocket_messages(websocket_assistant=ws, queue=output)
                 continue
             except asyncio.CancelledError:
@@ -83,7 +87,7 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                     f"Unexpected error while listening to user stream {url}. Retrying after 5 seconds..."
                 )
             finally:
-                if ws is not None:
+                if ws in self._ws_assistants:
                     self._ws_assistants.remove(ws)
                 await self._on_user_stream_interruption(ws)
             await self._sleep(5.0)
@@ -116,45 +120,11 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
 
     async def _subscribe_to_channels(self, ws: WSAssistant, url: str):
         try:
-            positions_payload = {
-                "op": "subscribe",
-                "args": [
-                    {
-                        "channel": f"{CONSTANTS.WS_POSITIONS_CHANNEL}",
-                        "instType": "SWAP"
-                    }
-                ],
-            }
-            subscribe_positions_request = WSJSONRequest(positions_payload)
-
-            orders_payload = {
-                "op": "subscribe",
-                "args": [
-                    {
-                        "channel": f"{CONSTANTS.WS_ORDERS_CHANNEL}",
-                        "instType": "SWAP"
-                    }
-                ],
-            }
-            subscribe_orders_request = WSJSONRequest(orders_payload)
-
-            account_payload = {
-                "op": "subscribe",
-                "args": [
-                    {
-                        "channel": f"{CONSTANTS.WS_ACCOUNT_CHANNEL}",
-                    }
-                ],
-            }
-            subscribe_wallet_request = WSJSONRequest(account_payload)
-
-            await ws.send(subscribe_positions_request)
-            await ws.send(subscribe_orders_request)
-            await ws.send(subscribe_wallet_request)
-
-            self.logger().info(
-                f"Subscribed to private account and orders channels {url}..."
-            )
+            for channel, instrument in self._PRIVATE_CHANNELS.items():
+                arg = {"channel": channel}
+                if instrument is not None:
+                    arg["instType"] = instrument
+                await ws.send(WSJSONRequest({"op": "subscribe", "args": [arg]}))
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -164,11 +134,23 @@ class OkxPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
             raise
 
     async def _process_websocket_messages(self, websocket_assistant: WSAssistant, queue: asyncio.Queue):
-        async for event in iter_websocket_events(websocket_assistant):
-            event_type = event.get("event")
-            if event_type in {"error", "channel-conn-count-error"}:
-                raise ConnectionError(f"OKX private subscription rejected ({event_type}).")
-            await self._process_event_message(event, queue)
+        pending = set(self._PRIVATE_CHANNELS.items())
+        async with asyncio.timeout(self._PRIVATE_SUBSCRIPTION_TIMEOUT) as deadline:
+            async for event in iter_websocket_events(websocket_assistant):
+                event_type = event.get("event")
+                if event_type in {"error", "channel-conn-count-error"}:
+                    raise ConnectionError(f"OKX private subscription rejected ({event_type}).")
+                if pending and event_type == "subscribe":
+                    arg = event.get("arg")
+                    if isinstance(arg, dict):
+                        pending.discard((arg.get("channel"), arg.get("instType")))
+                    if not pending:
+                        deadline.reschedule(None)
+                        self._ws_assistants.append(websocket_assistant)
+                        self.logger().info("Subscribed to private account, positions and orders channels.")
+                await self._process_event_message(event, queue)
+        if pending:
+            raise ConnectionError("OKX private socket ended before subscriptions were confirmed.")
 
     async def _subscribe_channels(self, websocket_assistant: WSAssistant):
         pass  # unused

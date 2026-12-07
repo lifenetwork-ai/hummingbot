@@ -1,13 +1,86 @@
 """A failed reconnect must not retire the socket from an earlier iteration."""
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_user_stream_data_source import (
     OkxPerpetualUserStreamDataSource,
 )
+
+
+def subscription_ack(channel, inst_type=None):
+    arg = {"channel": channel}
+    if inst_type is not None:
+        arg["instType"] = inst_type
+    return SimpleNamespace(data={"event": "subscribe", "arg": arg})
+
+
+@pytest.mark.asyncio
+async def test_private_stream_waits_for_all_required_subscription_acks():
+    partial = asyncio.Event()
+    finish = asyncio.Event()
+    confirmed = asyncio.Event()
+    update = {"arg": {"channel": "positions", "instType": "SWAP"}, "data": [{"pos": "1"}]}
+
+    async def frames():
+        yield subscription_ack("positions", "SWAP")
+        yield subscription_ack("account")
+        yield subscription_ack("orders", "SPOT")
+        yield SimpleNamespace(data=update)
+        partial.set()
+        await finish.wait()
+        yield subscription_ack("orders", "SWAP")
+        confirmed.set()
+        await asyncio.Event().wait()
+
+    socket = SimpleNamespace(
+        last_recv_time=1, connect=AsyncMock(), send=AsyncMock(), ping=AsyncMock(),
+        receive=AsyncMock(return_value=SimpleNamespace(data={"event": "login", "code": "0"})),
+        iter_messages=frames, disconnect=AsyncMock(),
+    )
+    source = OkxPerpetualUserStreamDataSource(MagicMock(), SimpleNamespace(get_ws_assistant=AsyncMock(return_value=socket)))
+    output = asyncio.Queue()
+    task = asyncio.create_task(source.listen_for_user_stream(output))
+    try:
+        await asyncio.wait_for(partial.wait(), 2)
+        assert [output.get_nowait() for _ in range(output.qsize())][-1] == update
+        assert source.last_recv_time == 0
+        finish.set()
+        await asyncio.wait_for(confirmed.wait(), 2)
+        assert source.last_recv_time == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert source.last_recv_time == 0
+    socket.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_missing_private_subscription_ack_closes_socket_before_reconnect():
+    disconnected = asyncio.Event()
+
+    async def frames():
+        yield subscription_ack("positions", "SWAP")
+        await asyncio.Event().wait()
+
+    async def disconnect():
+        disconnected.set()
+
+    socket = SimpleNamespace(
+        last_recv_time=1, send=AsyncMock(), ping=AsyncMock(), iter_messages=frames, disconnect=disconnect,
+    )
+    source = OkxPerpetualUserStreamDataSource(MagicMock(), MagicMock())
+    source._get_connected_websocket_assistant = AsyncMock(return_value=socket)
+    with patch.object(source, "_PRIVATE_SUBSCRIPTION_TIMEOUT", 0):
+        task = asyncio.create_task(source.listen_for_user_stream(asyncio.Queue()))
+        try:
+            await asyncio.wait_for(disconnected.wait(), 1)
+            assert source.last_recv_time == 0
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -42,7 +115,6 @@ async def test_private_socket_is_closed_when_login_cannot_finish(cancel_login):
 async def test_stream_survives_close_then_repeated_handshake_failures_and_delivers_again():
     source = OkxPerpetualUserStreamDataSource(MagicMock(), MagicMock())
     first, second = MagicMock(), MagicMock()
-    first.ping, second.ping = AsyncMock(), AsyncMock()
     source._get_connected_websocket_assistant = AsyncMock(side_effect=[
         first, OSError('handshake 502'), OSError('handshake 502'), second])
     source._subscribe_to_channels = AsyncMock()
@@ -51,14 +123,21 @@ async def test_stream_survives_close_then_repeated_handshake_failures_and_delive
     delivered = asyncio.Event()
     output = asyncio.Queue()
 
-    async def messages(websocket_assistant, queue):
-        if websocket_assistant is first:
-            raise ConnectionError('close 1006')
-        await queue.put({'order': 'after-reconnect'})
+    async def closed_messages():
+        yield subscription_ack("orders", "SWAP")
+        yield subscription_ack("positions", "SWAP")
+        yield subscription_ack("account")
+        raise ConnectionError('close 1006')
+
+    async def resumed_messages():
+        yield subscription_ack("orders", "SWAP")
+        yield subscription_ack("positions", "SWAP")
+        yield subscription_ack("account")
+        yield SimpleNamespace(data={'order': 'after-reconnect'})
         delivered.set()
         await asyncio.Event().wait()
 
-    source._process_websocket_messages = messages
+    first.iter_messages, second.iter_messages = closed_messages, resumed_messages
     task = asyncio.create_task(source._listen_for_user_stream_on_url('offline', output))
     waiter = asyncio.create_task(delivered.wait())
     try:
@@ -67,7 +146,7 @@ async def test_stream_survives_close_then_repeated_handshake_failures_and_delive
         if task in done:
             task.result()  # Surface the exact failure instead of a timeout.
         assert delivered.is_set()
-        assert await output.get() == {'order': 'after-reconnect'}
+        assert [output.get_nowait() for _ in range(output.qsize())][-1] == {'order': 'after-reconnect'}
         assert source._ws_assistants == [second]
         assert [call.args for call in source._sleep.await_args_list] == [(5.0,)] * 3
     finally:
@@ -93,6 +172,9 @@ async def test_private_subscription_rejection_retires_socket_before_retry(reject
     order = {"arg": {"channel": "orders"}, "data": [{"ordId": "after-reconnect"}]}
 
     async def second_messages():
+        yield subscription_ack("orders", "SWAP")
+        yield subscription_ack("positions", "SWAP")
+        yield subscription_ack("account")
         yield SimpleNamespace(data=order)
         await asyncio.Event().wait()
 
@@ -111,6 +193,8 @@ async def test_private_subscription_rejection_retires_socket_before_retry(reject
     task = asyncio.create_task(source._listen_for_user_stream_on_url("offline", output))
     try:
         assert (await asyncio.wait_for(output.get(), 2))["event"] == "subscribe"
+        for channel in ("orders", "positions", "account"):
+            assert (await asyncio.wait_for(output.get(), 2))["arg"]["channel"] == channel
         assert await asyncio.wait_for(output.get(), 2) == order
         assert source.last_recv_time == 2
         source._subscribe_to_channels.assert_awaited_with(second, "offline")

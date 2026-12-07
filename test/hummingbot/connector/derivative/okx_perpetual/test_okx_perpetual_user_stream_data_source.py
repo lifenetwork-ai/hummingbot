@@ -72,17 +72,10 @@ class OkxPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
         return json.dumps(message)
 
     def _subscription_response(self, subscription: str) -> str:
-        message = {
-            "op": "subscribe",
-            "args": [
-                {
-                    "channel": subscription,
-                    "instId": self.ex_trading_pair
-                }
-            ]
-        }
-
-        return json.dumps(message)
+        arg = {"channel": subscription}
+        if subscription in (CONSTANTS.WS_POSITIONS_CHANNEL, CONSTANTS.WS_ORDERS_CHANNEL):
+            arg["instType"] = "SWAP"
+        return json.dumps({"event": "subscribe", "arg": arg})
 
     def _raise_exception(self, exception_class):
         raise exception_class
@@ -107,7 +100,7 @@ class OkxPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
             self._subscription_response(CONSTANTS.WS_ORDERS_CHANNEL))
         self.mocking_assistant.add_websocket_aiohttp_message(
             ws_connect_mock.return_value,
-            self._subscription_response(CONSTANTS.WS_BALANCE_AND_POSITIONS_CHANNEL))
+            self._subscription_response(CONSTANTS.WS_ACCOUNT_CHANNEL))
 
         self.listening_task = asyncio.get_event_loop().create_task(
             self.data_source._listen_for_user_stream_on_url("test_url", messages)
@@ -115,7 +108,7 @@ class OkxPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
         await self.mocking_assistant.run_until_all_aiohttp_messages_delivered(ws_connect_mock.return_value)
 
         self.assertTrue(
-            self._is_logged("INFO", "Subscribed to private account and orders channels test_url...")
+            self._is_logged("INFO", "Subscribed to private account, positions and orders channels.")
         )
 
         sent_messages = self.mocking_assistant.json_messages_sent_through_websocket(ws_connect_mock.return_value)

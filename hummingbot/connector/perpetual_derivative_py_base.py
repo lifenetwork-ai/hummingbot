@@ -410,19 +410,23 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
                 await asyncio.gather(retry, return_exceptions=True)
 
     async def _init_funding_info(self, pending: set[str]):
-        for trading_pair in tuple(self.trading_pairs):
-            if trading_pair not in pending:
-                continue
+        async def initialize_pair(trading_pair: str):
             try:
                 funding_info = await self._orderbook_ds.get_funding_info(trading_pair)
             except Exception:
                 self.logger().warning("Initial funding information unavailable for %s. Retrying.", trading_pair, exc_info=True)
-                continue
+                return
             if asyncio.current_task().cancelling():
                 raise asyncio.CancelledError
             if trading_pair in pending and trading_pair in self.trading_pairs:
                 self._perpetual_trading.initialize_funding_info(funding_info)
                 pending.discard(trading_pair)
+
+        async with asyncio.TaskGroup() as tasks:
+            # Preserve the configured order of dispatch while publishing each successful read on completion.
+            for trading_pair in dict.fromkeys(self.trading_pairs):
+                if trading_pair in pending:
+                    tasks.create_task(initialize_pair(trading_pair))
 
     async def _retry_initial_funding_info(self, pending: set[str]):
         delay = 1

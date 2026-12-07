@@ -10,6 +10,7 @@ from hummingbot.connector.derivative.okx_perpetual import (
     okx_perpetual_web_utils as web_utils,
 )
 from hummingbot.connector.exchange.okx.okx_public_subscriptions import OkxPublicSubscriptions
+from hummingbot.connector.okx_account_observations import optional_decimal
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.funding_info import FundingInfo, FundingInfoUpdate
 from hummingbot.core.data_type.order_book import OrderBookMessage
@@ -139,16 +140,19 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
         # The current rate settles at fundingTime. nextFundingTime is the following period.
         funding = FundingInfoUpdate(trading_pair, next_funding_utc_timestamp=int(funding_data["fundingTime"]) // 1_000,
                                     rate=Decimal(str(funding_data["fundingRate"])))
-        mark_price = Decimal(str(mark_data["markPx"]))
         index_at = self._venue_timestamp(index_data.get("ts"))
         funding_at = self._venue_timestamp(funding_data.get("ts"))
+        mark_price = optional_decimal(mark_data.get("markPx"))
         mark_at = self._venue_timestamp(mark_data.get("ts"))
+        valid_mark = mark_price is not None and mark_price > 0
+        observation = self.mark_price_observation(trading_pair)
+        if observation is not None and (not valid_mark or mark_at is None or observation[1] > mark_at):
+            mark_price, mark_at = observation
+        elif not valid_mark:
+            raise ValueError("Invalid OKX mark price in REST funding snapshot")
         if trading_pair in self._trading_pairs:
             index_at, index = self._merge_funding_seed(index, CONSTANTS.WS_INDEX_TICKERS_CHANNEL, index_at)
             funding_at, funding = self._merge_funding_seed(funding, CONSTANTS.WS_FUNDING_INFO_CHANNEL, funding_at)
-            observation = self.mark_price_observation(trading_pair)
-            if observation is not None and (mark_at is None or observation[1] > mark_at):
-                mark_price, mark_at = observation
         return FundingInfo(
             trading_pair=trading_pair,
             index_price=index.index_price,
@@ -240,8 +244,10 @@ class OkxPerpetualAPIOrderBookDataSource(OkxPublicSubscriptions, PerpetualAPIOrd
             method=RESTMethod.GET,
         ))
 
-        responses = await asyncio.gather(*tasks)
-        return responses
+        async with asyncio.timeout(CONSTANTS.FUNDING_SNAPSHOT_TIMEOUT_S):
+            async with asyncio.TaskGroup() as group:
+                requests = [group.create_task(request) for request in tasks]
+        return [request.result() for request in requests]
 
     # 4 - Websocket Connection
     async def _connected_websocket_assistant(self) -> WSAssistant:

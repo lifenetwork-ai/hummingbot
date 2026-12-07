@@ -119,6 +119,43 @@ class OkxPerpetualDynamicPairTests(IsolatedAsyncioWrapperTestCase):
                 self.assertEqual((timestamp, Decimal("-1"), Decimal("-0.1")),
                                  await connector._fetch_last_fee_payment(pair))
 
+    async def test_healthy_pair_is_seeded_while_another_pairs_initial_read_is_stalled(self):
+        slow, healthy = "BTC-USDT", "ETH-USDT"
+        connector = OkxPerpetualDerivative(
+            okx_perpetual_api_key="", okx_perpetual_secret_key="", okx_perpetual_passphrase="",
+            trading_pairs=[slow, healthy], trading_required=False)
+        source = connector.order_book_tracker.data_source
+        fetching, released, canceled, published = (asyncio.Event() for _ in range(4))
+        info = FundingInfo(healthy, Decimal("100"), Decimal("101"), 1000, Decimal("0.001"))
+        initialize = connector._perpetual_trading.initialize_funding_info
+
+        async def funding(pair):
+            if pair == slow:
+                fetching.set()
+                try:
+                    await released.wait()
+                finally:
+                    canceled.set()
+            return info
+
+        def publish(value):
+            initialize(value)
+            published.set()
+
+        with (
+            patch.object(source, "get_funding_info", side_effect=funding),
+            patch.object(connector._perpetual_trading, "initialize_funding_info", side_effect=publish),
+        ):
+            connector._funding_info_listener_task = asyncio.create_task(connector._listen_for_funding_info())
+            try:
+                await asyncio.wait_for(fetching.wait(), 2)
+                await asyncio.wait_for(published.wait(), 2)
+                self.assertIs(info, connector.get_funding_info(healthy))
+                self.assertFalse(connector.status_dict["funding_info"])
+            finally:
+                await connector.stop_network()
+            self.assertTrue(canceled.is_set())
+
     async def test_startup_funding_failure_retries_while_listening_for_healthy_pairs(self):
         first, healthy = "BTC-USDT", "ETH-USDT"
         connector = OkxPerpetualDerivative(
