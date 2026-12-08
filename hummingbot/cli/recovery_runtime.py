@@ -11,6 +11,8 @@ from hummingbot.cli.admin_database import (
     retryable_database_error,
     transient_database_connect_error,
 )
+from hummingbot.cli.recovery_owner import RecoveryOwner, RecoveryOwnerTimeout
+from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.core import drawdown_rearm
 from hummingbot.core.admin_identity import AccessDenied
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
@@ -28,6 +30,10 @@ from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 from hummingbot.model.recovery_store import RecoveryFinalReadFailed, RecoveryStore
 
 CHECKPOINT_FINALIZATION_SECONDS = CHECKPOINT_READ_SECONDS + 15
+
+
+def _retryable_recovery_storage_error(error):
+    return isinstance(error, RecoveryOwnerTimeout) or retryable_database_error(error)
 
 
 class RecoveryReader:
@@ -96,7 +102,6 @@ class RecoveryCoordinator:
         return await self.work.submit(functools.partial(function, *args, **kwargs), heavy=True)
 
     async def finish(self, function, *args, **kwargs):
-        from hummingbot.cli.recovery_owner import RecoveryOwner
         owner = RecoveryOwner(self.host.owner)
         future = self.work.submit(functools.partial(function, owner, *args, **kwargs), heavy=True)
         try:
@@ -131,12 +136,14 @@ class RecoveryCoordinator:
             final_read_failed = isinstance(error, RecoveryFinalReadFailed)
             if final_read_failed:
                 error = error.__cause__
-            retry_storage = retryable_database_error(error)
+            retry_storage = _retryable_recovery_storage_error(error)
             if self.stage == 'claim' and retry_storage:
                 self._wait_for_storage(operation_id, 'claim')
                 return
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
+            if isinstance(error, CredentialAdapterError) and error.status == 503 and self.stage != 'credentials':
+                code = 'recovery_exchange_unavailable'
             await self.host.owner._read_owner_async(identity_only=True)
             retry_snapshot = retry_storage and self.stage in ('snapshot', 'confirm_snapshot')
             retry_check = retry_storage and self.stage == 'finish_check'
@@ -164,8 +171,8 @@ class RecoveryCoordinator:
                     # Resolve the receipt under the owner fence so the observer can continue.
                     self.stage = 'defer_proof'
                     error, code = rejected, rejected.code
-                except (SQLAlchemyError, DatabaseBusy) as defer_error:
-                    if not retryable_database_error(defer_error):
+                except (SQLAlchemyError, DatabaseBusy, RecoveryOwnerTimeout) as defer_error:
+                    if not _retryable_recovery_storage_error(defer_error):
                         raise
                     self._wait_for_storage(operation_id, 'defer_proof')
                     return
@@ -194,8 +201,8 @@ class RecoveryCoordinator:
         # never repeat a financial reset with an uncertain commit outcome.
         try:
             completed = await self.finish(self.store.fail, operation_id, code)
-        except (SQLAlchemyError, DatabaseBusy) as error:
-            if not retryable_database_error(error):
+        except (SQLAlchemyError, DatabaseBusy, RecoveryOwnerTimeout) as error:
+            if not _retryable_recovery_storage_error(error):
                 raise
             self.pending_failure = operation_id, code
             self._wait_for_storage(operation_id, 'record_failure')

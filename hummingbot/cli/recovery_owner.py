@@ -5,6 +5,10 @@ import threading
 OWNER_CHECK_TIMEOUT_SECONDS = 5
 
 
+class RecoveryOwnerTimeout(TimeoutError):
+    """The recovery worker ran out of time to check ownership."""
+
+
 class RecoveryOwner:
     def __init__(self, owner):
         self.owner_uuid, self.generation = owner.owner_uuid, owner.generation
@@ -26,12 +30,14 @@ class RecoveryOwner:
             if self._cancelled.is_set():
                 raise asyncio.CancelledError()
             if self._loop.time() >= deadline:
-                raise TimeoutError('PostgreSQL ownership check timed out')
+                raise TimeoutError()
             return await self._owner._read_owner_async(identity_only=True)
 
         result = asyncio.run_coroutine_threadsafe(check(), self._loop)
         try:
             return result.result(timeout=max(0, deadline - self._loop.time()))
+        except TimeoutError as error:
+            raise RecoveryOwnerTimeout('PostgreSQL ownership check timed out') from error
         finally:
             if not result.done():
                 result.cancel()

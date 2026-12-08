@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from hummingbot.cli import recovery_runtime
 from hummingbot.cli.funding_observer import FundingDrainTimeout
+from hummingbot.cli.recovery_owner import RecoveryOwnerTimeout
 from hummingbot.cli.service import ServiceHost
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.credential_encryption import CredentialCryptoError
@@ -583,7 +584,8 @@ async def test_complete_history_reset_retries_postgres_timeout_before_repair(rec
 
 
 @pytest.mark.asyncio
-async def test_committed_reset_is_settled_after_losing_commit_and_first_readback(recovering, monkeypatch):
+@pytest.mark.parametrize('readback_fault', ['disconnect', 'owner_timeout'])
+async def test_committed_reset_is_settled_after_losing_commit_and_first_readback(recovering, monkeypatch, readback_fault):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     store, owner = recovering
     check, data, venue = begin(store, owner)
@@ -604,7 +606,9 @@ async def test_committed_reset_is_settled_after_losing_commit_and_first_readback
         store.finish_reset(*args, **kwargs)
         raise OperationalError(None, None, OSError(), connection_invalidated=True)
 
-    def disconnect(*args):
+    def fail_readback(*args):
+        if readback_fault == 'owner_timeout':
+            raise RecoveryOwnerTimeout('test ownership timeout before reading receipt')
         raise OperationalError(None, None, OSError(), connection_invalidated=True)
 
     monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
@@ -612,7 +616,7 @@ async def test_committed_reset_is_settled_after_losing_commit_and_first_readback
     monkeypatch.setattr(instance.store, 'finish_reset', reset_writer)
     try:
         original = instance.store.fail
-        monkeypatch.setattr(instance.store, 'fail', disconnect)
+        monkeypatch.setattr(instance.store, 'fail', fail_readback)
         for _ in range(6):
             assert await ServiceHost.observe_recovery_operation(host, store.state.read())
             await host.recovery_task

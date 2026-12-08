@@ -265,7 +265,8 @@ async def test_drawdown_book_preserves_http_status_for_retry(monkeypatch, status
 
 
 @pytest.mark.asyncio
-async def test_recovery_reset_reconciles_success_after_commit_and_receipt_read_disconnect(monkeypatch):
+@pytest.mark.parametrize('readback_fault', ['disconnect', 'owner_timeout'])
+async def test_recovery_reset_reconciles_success_after_commit_and_receipt_read_failure(monkeypatch, readback_fault):
     from hummingbot.cli.service import ServiceHost
 
     instance, store = coordinator(monkeypatch, action='recovery_reset')
@@ -276,12 +277,25 @@ async def test_recovery_reset_reconciles_success_after_commit_and_receipt_read_d
     lost_reply = OperationalError(None, None, OSError(), connection_invalidated=True)
     store.finish_reset.side_effect = lost_reply
     receipt = {'status': 'succeeded', 'action': 'recovery_reset', 'result': {'stage': 'recovered', 'verification': {}}}
-    store.fail.side_effect = [lost_reply, receipt]
+    release = asyncio.Event()
+    if readback_fault == 'owner_timeout':
+        monkeypatch.setattr(recovery_owner, 'OWNER_CHECK_TIMEOUT_SECONDS', .25)
+        host.owner._wait_owner_read.side_effect = release.wait
+
+        def read_receipt(owner, *args):
+            owner.check_owner()
+            return receipt
+
+        store.fail.side_effect = read_receipt
+    else:
+        store.fail.side_effect = [lost_reply, receipt]
     applying = {'recovery_state': {'recovery_operation': {'id': 'op', 'action': 'recovery_reset'}}}
     completed = {'recovery_state': {}, 'desired_state': 'stopped'}
     try:
         assert await ServiceHost.observe_recovery_operation(host, applying)
         await host.recovery_task
+        assert instance.pending_failure is not None and host.halt_requested
+        release.set()
         assert await ServiceHost.observe_recovery_operation(host, completed)
         assert await ServiceHost.observe_recovery_operation(host, completed)
         await host.recovery_task
@@ -293,6 +307,7 @@ async def test_recovery_reset_reconciles_success_after_commit_and_receipt_read_d
         store.finish_reset.assert_called_once()
         assert store.fail.call_count == 2
     finally:
+        release.set()
         await instance.close()
 
 
@@ -498,6 +513,52 @@ async def test_complete_history_recovery_retries_a_transient_exchange_read(monke
         finalizer.assert_called_once()
         store.fail.assert_not_called()
         assert not instance.host.running and not instance.host.owner.allow_new_orders
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [503, 401])
+async def test_perpetual_position_proof_retries_unavailable_exchange_only(monkeypatch, status):
+    from hummingbot.core.recovery_exchange import verify_exchange
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    instance, store = coordinator(monkeypatch)
+    snapshot = store.snapshot.return_value
+    snapshot['state']['database_now'] = datetime.now(timezone.utc)
+    snapshot['bindings'] = [dict(state='active', exchange='okx', connector='okx_perpetual', environment='demo', account_id='www:42')]
+    instance.host.managed_credentials.configs = {'okx_perpetual': {}}
+    positions_reads = 0
+
+    async def get(*, path_url, **kwargs):
+        nonlocal positions_reads
+        if path_url == '/api/v5/account/positions':
+            positions_reads += 1
+            if positions_reads == 1:
+                raise OSError(f'Error executing request GET. HTTP status is {status}.')
+        account = dict(uid='42', acctLv='2', posMode='long_short_mode')
+        return dict(code='0', data=[account] if path_url == '/api/v5/account/config' else [])
+
+    connector = MagicMock(_api_get=AsyncMock(side_effect=get), _initialize_trading_pair_symbol_map=AsyncMock(),
+                          _web_assistants_factory=SimpleNamespace(close=AsyncMock()))
+    connector.name = 'okx_perpetual'
+    monkeypatch.setattr('hummingbot.connector.credential_adapters.read_only_connector', lambda *args: connector)
+    monkeypatch.setattr(module, 'verify_exchange', verify_exchange)
+    try:
+        await instance.run('op')
+        assert positions_reads == 1 and not instance.host.owner.allow_new_orders
+        store.finish_check.assert_not_called()
+        if status == 503:
+            store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_exchange_unavailable',
+                                                      stage='waiting_for_exchange')
+            await instance.run('op')
+            assert positions_reads == 3
+            store.finish_check.assert_called_once()
+            store.fail.assert_not_called()
+        else:
+            store.defer_proof.assert_not_called()
+            store.fail.assert_called_once()
     finally:
         await instance.close()
 

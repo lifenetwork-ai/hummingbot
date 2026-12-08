@@ -1208,14 +1208,7 @@ class ServiceHost:
             if self.profile_switch is not None or (row['recovery_state'] or {}).get('mm_profile_switch'):
                 row = await self.observe_profile_switch(row)
         if await self.observe_recovery_operation(row):
-            from hummingbot.model.bot_state_store import _publication_session_matches
-
-            session = vars(self.mm_session) if self.mm_session is not None else None
-            if _publication_session_matches(session, row.get('mm_session')):
-                await self._publish_observed_status(row)
-            else:
-                # A cold observer may not have adopted the stopped session yet.
-                await self.publish_status(row['control_version'])
+            await self._publish_observed_status(row, recovery=True)
             return
         if await self.observe_credential_operation(row):
             self.mm_liquidity_state = self.liquidity_observer = None
@@ -1635,19 +1628,30 @@ class ServiceHost:
     def _publication_lifecycle(self, version):
         return self.owner.owner_uuid, self.owner.generation, version, self.phase, self.running, self.error
 
-    async def _publish_observed_status(self, row):
+    async def _publish_observed_status(self, row, *, recovery=False):
         version = row['control_version']
+        options = {}
+        if recovery:
+            session = row.get('mm_session')
+            if session is not None and not isinstance(session, dict):
+                await self.publish_status(version)
+                return
+            options['recovery_row'] = row
         # A lifecycle change requires publication even if the version is already acknowledged.
         if row.get('acknowledged_version') == version and self._publication_lifecycle(version) == self._published_lifecycle:
-            await self.publish_status(version, wait=False)
-        else:
-            await self.publish_status(version)
+            options['wait'] = False
+        await self.publish_status(version, **options)
 
-    def _prepare_status_publication(self, version):
+    def _prepare_status_publication(self, version, *, recovery_row=None):
         # Connector/strategy state is loop-owned. Only the detached snapshot
         # and immutable ownership identity may cross to the database worker.
         from hummingbot.core.mm_liquidity import copy_liquidity_checkpoint
         snapshot = self.snapshot()
+        if recovery_row is not None:
+            # Recovery can run before this process has loaded the stopped MM session.
+            session = recovery_row.get('mm_session')
+            observed = {key: value for key, value in session.items() if key != 'catalogue'} if session is not None else None
+            snapshot = {**snapshot, 'mm_session': observed}
         status = deepcopy({key: value for key, value in snapshot.items() if key != 'mm_liquidity'})
         if 'mm_liquidity' in snapshot:
             status['mm_liquidity'] = copy_liquidity_checkpoint(snapshot['mm_liquidity'])
@@ -1737,7 +1741,7 @@ class ServiceHost:
             if published:
                 self.availability.clear('status_publication')
 
-    async def publish_status(self, version, *, wait=True):
+    async def publish_status(self, version, *, wait=True, recovery_row=None):
         # Reuse the existing thread executor, with one physical publication at a
         # time. Cancellation does not release its slot or the process's owner.
         task = self._publication_task
@@ -1749,7 +1753,7 @@ class ServiceHost:
             await self._drain_publication()
             if self._publication_closing:
                 return
-            context = (*self._prepare_status_publication(version), self._publication_lifecycle(version))
+            context = (*self._prepare_status_publication(version, recovery_row=recovery_row), self._publication_lifecycle(version))
             if not wait:
                 context[0]['require_snapshot_session'] = True
             self._publication_context = context
