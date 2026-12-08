@@ -7,6 +7,7 @@ import aiohttp
 from aioresponses import aioresponses
 
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest, RESTResponse, WSRequest
 from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
@@ -61,6 +62,17 @@ class RESTAssistantTest(IsolatedAsyncioWrapperTestCase):
         self.assertTrue(pre_processor_ran)
         self.assertTrue(post_processor_ran)
         await aiohttp_client_session.close()
+
+    @aioresponses()
+    async def test_retry_after_is_available_on_rate_limited_reads(self, mocked_api):
+        url = "https://www.test.com/url"
+        limit = RateLimit("order-status", limit=1, time_interval=1)
+        mocked_api.get(url, status=429, headers={"Retry-After": "10"}, body="rate limited")
+        async with aiohttp.ClientSession() as session:
+            assistant = RESTAssistant(RESTConnection(session), throttler=AsyncThrottler(rate_limits=[limit]))
+            with self.assertRaisesRegex(OSError, "HTTP status is 429") as caught:
+                await assistant.execute_request(url=url, throttler_limit_id="order-status")
+        self.assertEqual(caught.exception.headers, {"Retry-After": "10"})
 
     @patch("hummingbot.core.web_assistant.connections.rest_connection.RESTConnection.call")
     async def test_rest_assistant_authenticates(self, mocked_call):

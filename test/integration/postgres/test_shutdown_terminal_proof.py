@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import text
 
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.connector.okx_order_status import OKX_RATE_LIMIT_CODE, OKXRateLimitError
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -28,7 +29,8 @@ from hummingbot.model.trade_fill import TradeFill
 owned = _owned
 
 
-@pytest.mark.parametrize('failure', ['status', 'fills', 'persistent', 'unauthorized', 'malformed'])
+@pytest.mark.parametrize('failure', ['status', 'fills', 'http-rate-limit', 'okx-rate-limit',
+                                     'persistent', 'unauthorized', 'malformed'])
 def test_prepared_cutover_retries_only_transient_venue_reads(owned, failure):
     core = reconciliation_core(owned)
     core.strategy.executor_orchestrator = object()
@@ -44,6 +46,10 @@ def test_prepared_cutover_retries_only_transient_venue_reads(owned, failure):
         statuses = [OSError('Error executing request GET offline. HTTP status is 401. Error: unauthorized'), status]
     elif failure == 'malformed':
         statuses = [OSError('Malformed OKX order-status data.'), status]
+    elif failure == 'http-rate-limit':
+        statuses = [OSError('HTTP status is 429. rate limited'), status, status]
+    elif failure == 'okx-rate-limit':
+        statuses = [OKXRateLimitError('OKX temporarily rate limited the order status'), status, status]
     else:
         statuses = [unavailable, status, status] if failure == 'status' else [status, status]
     owned.market._request_order_status = AsyncMock(side_effect=statuses)
@@ -57,9 +63,9 @@ def test_prepared_cutover_retries_only_transient_venue_reads(owned, failure):
         return True
 
     core.shutdown = shutdown
-    if failure in ('status', 'fills'):
+    if failure in ('status', 'fills', 'http-rate-limit', 'okx-rate-limit'):
         assert owned.loop.run_until_complete(owned.owner.shutdown_core(core, keep_market_data=True))
-        assert owned.market._request_order_status.await_count == (3 if failure == 'status' else 2)
+        assert owned.market._request_order_status.await_count == (2 if failure == 'fills' else 3)
         assert owned.market._all_trade_updates_for_order.await_count == (3 if failure == 'fills' else 2)
         assert owned.market._order_tracker.process_order_update.await_count == 2
         assert not owned.store.read()['recovery_state'].get('halt')
@@ -346,8 +352,9 @@ def test_terminal_proof_prefetches_fills_and_reloads_a_page_behind_status(owned,
 
 
 @pytest.mark.parametrize('visible_on_retry', [False, True])
-def test_runtime_fill_coverage_rechecks_once_before_backing_off(owned, monkeypatch, visible_on_retry):
-    _, order, _, fills, _ = canceled_buy(owned, monkeypatch)
+@pytest.mark.parametrize('shutdown', [False, True])
+def test_terminal_fill_coverage_rechecks_once_before_backing_off(owned, monkeypatch, visible_on_retry, shutdown):
+    core, order, _, fills, _ = canceled_buy(owned, monkeypatch)
     guard = owned.owner.spot_outflow
     attempts = 0
 
@@ -360,11 +367,65 @@ def test_runtime_fill_coverage_rechecks_once_before_backing_off(owned, monkeypat
         return dict(code='0', data=visible)
 
     owned.market._request_order_fills.side_effect = trades
-    assert owned.loop.run_until_complete(guard.reconcile_terminal()) is visible_on_retry
-    assert attempts == 3  # Speculative page, fresh page, one visibility retry.
+    if shutdown:
+        async def stop(**kwargs):
+            await core.before_position_checkpoint({'a': ('okx', order)})
+            await core.after_order_cancellation()
+            return True
+
+        core.shutdown = stop
+        cutover = owned.owner.shutdown_core(core, timeout=8, keep_market_data=True)
+        if visible_on_retry:
+            assert owned.loop.run_until_complete(cutover)
+            assert order.executed_amount_base == 2
+        else:
+            with pytest.raises(ValueError, match='Terminal cumulative fills are incomplete'):
+                owned.loop.run_until_complete(cutover)
+        assert bool(owned.store.read()['recovery_state'].get('halt')) is not visible_on_retry
+    else:
+        assert owned.loop.run_until_complete(guard.reconcile_terminal()) is visible_on_retry
+    # Speculative page, ordered page, one visibility retry, and a fresh post-checkpoint read.
+    assert attempts == 3 + int(shutdown and visible_on_retry)
     assert (order.client_order_id not in guard.projection.reservations) is visible_on_retry
-    if not visible_on_retry:
+    if not shutdown and not visible_on_retry:
         assert guard.terminal_reason_code() == 'spot_outflow_terminal_fill_coverage'
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == int(visible_on_retry)
+
+
+@pytest.mark.parametrize('limited_read', ['status', 'fills', 'recheck'])
+def test_prepared_cutover_retries_native_rate_limit_in_spot_terminal_proof(owned, monkeypatch, limited_read):
+    core, order, _, _, _ = canceled_buy(owned, monkeypatch)
+    status = owned.market._request_order_update.side_effect
+    fills = owned.market._request_order_fills.side_effect
+    target = [limited_read]
+
+    async def read_status(order):
+        stage = 'status' if owned.market._request_order_update.await_count == 1 else 'recheck'
+        if target == [stage]:
+            target.clear()
+            return dict(code=OKX_RATE_LIMIT_CODE, data=[])
+        return await status(order)
+
+    async def read_fills(*args, **kwargs):
+        if target == ['fills']:
+            target.clear()
+            return dict(code=OKX_RATE_LIMIT_CODE, data=[])
+        return await fills(*args, **kwargs)
+
+    async def stop(**kwargs):
+        await core.before_position_checkpoint({'a': ('okx', order)})
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = stop
+    owned.market._request_order_update.side_effect = read_status
+    owned.market._request_order_fills.side_effect = read_fills
+    assert owned.loop.run_until_complete(owned.owner.shutdown_core(core, timeout=8, keep_market_data=True))
+    assert owned.market._request_order_update.await_count == (3 if limited_read == 'fills' else 4)
+    assert owned.market._request_order_fills.await_count == (3 if limited_read == 'fills' else 2)
+    assert order.executed_amount_base == 2 and not target
+    assert not owned.store.read()['recovery_state'].get('halt')
 
 
 @pytest.mark.parametrize('proof', ['committed', 'zero', 'missing_creation', 'missing_fill', 'mixed_fills', 'conflicting_fee'])

@@ -8,11 +8,13 @@ from email.utils import parsedate_to_datetime
 
 from aiohttp import ClientConnectionError, ClientResponseError
 
+from hummingbot.connector.okx_order_status import OKX_RATE_LIMIT_CODE, OKXRateLimitError
+
 
 def http_status(error):
     if isinstance(error, ClientResponseError):
         return error.status
-    # RESTAssistant's existing error format retains status, but no headers.
+    # RESTAssistant retains the HTTP status in the exception message.
     status = re.search(r"HTTP status is (\d{3})", str(error))
     return int(status[1]) if status else None
 
@@ -37,15 +39,19 @@ def transient_read(error):
 
 
 async def shutdown_order_read(fetch, *args, deadline=None, **kwargs):
-    """Retry brief venue gateway failures inside the existing shutdown deadline."""
-    if deadline is None:
-        return await fetch(*args, **kwargs)
+    """Retry brief gateway failures and rate limits within the shutdown deadline."""
     loop = asyncio.get_running_loop()
-    for delay in (.15, .35, None):
+    for delay in ((.15, .35, None) if deadline is not None else (None,)):
         try:
-            return await fetch(*args, **kwargs)
+            response = await fetch(*args, **kwargs)
+            if isinstance(response, dict) and str(response.get('code')) == OKX_RATE_LIMIT_CODE:
+                raise OKXRateLimitError('OKX rate limited the shutdown order proof.')
+            return response
         except (OSError, ClientResponseError) as error:
-            if delay is None or http_status(error) not in (502, 503, 504) or loop.time() + delay >= deadline:
+            if delay is None or (not isinstance(error, OKXRateLimitError) and http_status(error) not in (429, 502, 503, 504)):
+                raise
+            delay = max(delay, _retry_after(error))
+            if loop.time() + delay >= deadline:
                 raise
             await asyncio.sleep(delay)
             if loop.time() >= deadline:
@@ -54,6 +60,10 @@ async def shutdown_order_read(fetch, *args, deadline=None, **kwargs):
 
 def retry_delay(attempt, error=None):
     delay = min(30, 2 ** min(max(0, attempt - 1), 5)) * random.uniform(.8, 1)
+    return max(delay, _retry_after(error))
+
+
+def _retry_after(error):
     headers = getattr(error, "headers", None)
     value = headers.get("Retry-After") if headers else None
     if value is not None:
@@ -65,5 +75,5 @@ def retry_delay(attempt, error=None):
             except (ValueError, TypeError, OverflowError):
                 minimum = 0
         if math.isfinite(minimum):
-            delay = max(delay, minimum)
-    return delay
+            return minimum
+    return 0

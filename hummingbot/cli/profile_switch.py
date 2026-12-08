@@ -192,7 +192,18 @@ class ProfileSwitchPreparation:
         return tasks
 
     async def close(self):
-        await asyncio.gather(*self.cancel_preparation(), return_exceptions=True)
+        tasks = self.cancel_preparation()
+        history = getattr(self, 'history', None)
+        try:
+            # A database read never acquires or releases a public feed.
+            await asyncio.gather(*(task for task in tasks if history is None or task is not history.task),
+                                 return_exceptions=True)
+            await self._release_market_data()
+        finally:
+            if history is not None:
+                await asyncio.gather(history.task, return_exceptions=True)
+
+    async def _release_market_data(self):
         log = logging.getLogger(__name__)
         stopping_candles = []
         for config in self.candles:

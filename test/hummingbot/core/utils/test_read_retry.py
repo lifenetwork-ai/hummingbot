@@ -23,10 +23,13 @@ def test_retry_delay_caps_jitter_and_respects_available_retry_after():
 
 
 @pytest.mark.asyncio
-async def test_shutdown_retry_preserves_the_error_when_no_retry_fits_in_the_deadline():
-    error = OSError("HTTP status is 503. unavailable")
+@pytest.mark.parametrize('retry_after', [None, '10'])
+async def test_shutdown_retry_preserves_the_error_when_no_retry_fits_in_the_deadline(retry_after):
+    error = OSError("HTTP status is 503. unavailable" if retry_after is None else "HTTP status is 429. rate limited")
+    if retry_after is not None:
+        error.headers = {"Retry-After": retry_after}
     read = AsyncMock(side_effect=error)
-    deadline = asyncio.get_running_loop().time() + .05
+    deadline = asyncio.get_running_loop().time() + (.05 if retry_after is None else 1)
     with pytest.raises(OSError) as caught:
         await shutdown_order_read(read, deadline=deadline)
     assert caught.value is error

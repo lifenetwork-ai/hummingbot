@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from hummingbot.connector.okx_order_status import OKXRateLimitError
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -25,7 +26,7 @@ from hummingbot.core.spot_outflow import (
     SpotOutflowProjection,
 )
 from hummingbot.core.spot_terminal_proof import committed_fill_receipt, committed_full_fill
-from hummingbot.core.utils.read_retry import shutdown_order_read
+from hummingbot.core.utils.read_retry import http_status, shutdown_order_read
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -492,7 +493,7 @@ class SpotOutflowGuard:
         # A known terminal order can fetch the first fill page alongside status.
         # Accept the page only against the final cumulative amount and re-read
         # status after checking fills.
-        fetch = (asyncio.create_task(connector._request_order_fills(order, after=None, limit=100))
+        fetch = (asyncio.create_task(read(connector._request_order_fills, order, after=None, limit=100))
                  if order.exchange_order_id and (apply_terminal or order.is_done) else None)
         prefetched = None
         try:
@@ -513,8 +514,11 @@ class SpotOutflowGuard:
                 self.terminal_stages[client_id] = 'fills_read'
                 try:
                     candidate = await fetch
-                except (ValueError, OSError, KeyError, ArithmeticError):
-                    pass  # The ordered path below makes a fresh request.
+                except (ValueError, OSError, KeyError, ArithmeticError) as error:
+                    # A failed speculative page can fall back to an ordered read.
+                    # An exhausted rate limit already used its read budget.
+                    if isinstance(error, OKXRateLimitError) or http_status(error) == 429:
+                        raise
                 else:
                     if self._complete_first_page(candidate, expected_amount):
                         prefetched = candidate
@@ -524,11 +528,14 @@ class SpotOutflowGuard:
                 await asyncio.gather(fetch, return_exceptions=True)
         fills, total = await self._terminal_fills(connector, order, read, expected_amount, prefetched)
         # Status can expose a terminal match before the fills endpoint does.
-        # Give a short page one fresh read before the service starts backoff.
-        if not apply_terminal and len(fills) < 100 and expected_amount.is_finite() and total < expected_amount:
+        # Give a short page one fresh read, including during a profile cutover.
+        loop = asyncio.get_running_loop()
+        if (len(fills) < 100 and expected_amount.is_finite() and total < expected_amount
+                and (retry_deadline is None or loop.time() + .15 < retry_deadline)):
             self.terminal_stages[client_id] = 'fill_coverage'
             await asyncio.sleep(.15)
-            fills, total = await self._terminal_fills(connector, order, read, expected_amount)
+            if retry_deadline is None or loop.time() < retry_deadline:
+                fills, total = await self._terminal_fills(connector, order, read, expected_amount)
         self.terminal_stages[client_id] = 'fill_coverage'
         if total != expected_amount or (first["state"] == "filled" and total != order.amount):
             raise ValueError("Terminal cumulative fills are incomplete")

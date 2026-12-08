@@ -145,6 +145,7 @@ class ServiceHost:
         self.applied_mm_identity = None
         self.profile_switch = None
         self._profile_cleanup_task = None
+        self._profile_history_tasks = set()
         self.random_repeat = None
         self.catalogue = {}
         self.config_hashes = {}
@@ -846,8 +847,9 @@ class ServiceHost:
                 finally:
                     if not keep_market_data:
                         self._retire_profile_switch()
-                if stopped and self._profile_cleanup_task is not None:
-                    stopped = await self.owner.flush_shutdown_risk(deadline) and await self._wait_profile_cleanup(deadline)
+                if stopped and (self._profile_cleanup_task is not None or (not keep_market_data and self._profile_history_tasks)):
+                    stopped = await self.owner.flush_shutdown_risk(deadline) and await self._wait_profile_cleanup(
+                        deadline, include_history=not keep_market_data)
         finally:
             try:
                 risk_stored = await self.owner.flush_shutdown_risk(deadline)
@@ -925,7 +927,22 @@ class ServiceHost:
     def _retire_profile_switch(self):
         preparation, self.profile_switch = self.profile_switch, None
         if preparation is not None:
+            # Fully drain canceled history before shutdown, independently of market-data reuse.
+            preparation.history_scope = ()
+            history = getattr(preparation, 'history', None)
+            if history is not None:
+                preparation.history = None
+                task = history.task
+                self._profile_history_tasks.add(task)
+                task.add_done_callback(self._finish_profile_history)
+                if not task.done() and not task.cancelling():
+                    task.cancel()
             self._profile_cleanup_task = asyncio.create_task(preparation.close(), context=Context())
+
+    def _finish_profile_history(self, task):
+        self._profile_history_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     def _profile_cleanup_finished(self):
         cleanup = self._profile_cleanup_task
@@ -941,15 +958,16 @@ class ServiceHost:
                              extra={'event': 'mm_profile_cleanup_failed'})
         return True
 
-    async def _wait_profile_cleanup(self, deadline=None):
+    async def _wait_profile_cleanup(self, deadline=None, *, include_history=True):
         cleanup = self._profile_cleanup_task
-        if cleanup is None:
-            return True
-        if not cleanup.done():
+        tasks = {task for task in self._profile_history_tasks if not task.done()} if include_history else set()
+        if cleanup is not None and not cleanup.done():
+            tasks.add(cleanup)
+        if tasks:
             timeout = None if deadline is None else max(0, deadline - asyncio.get_running_loop().time())
-            done, _ = await asyncio.wait({cleanup}, timeout=timeout)
-            if not done:
-                self.log.warning("Profile market-data cleanup is still running at the shutdown deadline.",
+            _, pending = await asyncio.wait(tasks, timeout=timeout)
+            if pending:
+                self.log.warning("Profile cleanup is still running at the shutdown deadline.",
                                  extra={'event': 'mm_profile_cleanup_timeout'})
                 return False
         return self._profile_cleanup_finished()
@@ -2056,7 +2074,8 @@ class ServiceHost:
             if not await self._wait_outflow_stop(outflow_task, deadline):
                 return False
         self._retire_profile_switch()
-        await self._wait_profile_cleanup()
+        if not await self._wait_profile_cleanup(deadline):
+            return False
         install_guard(None)
         if self.managed_credentials is not None:
             await self.managed_credentials.close()

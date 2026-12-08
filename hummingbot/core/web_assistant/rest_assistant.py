@@ -114,8 +114,13 @@ class RESTAssistant:
                         # The status is already known when the body read fails.
                         error_response = "N/A"
                     error_text = "N/A" if "<html" in error_response else error_response
-                    raise IOError(f"Error executing request {method.name} {url}. HTTP status is {response.status}. "
-                                  f"Error: {error_text}")
+                    error = IOError(f"Error executing request {method.name} {url}. HTTP status is {response.status}. "
+                                    f"Error: {error_text}")
+                    if response.status in (429, 503):
+                        retry_after = (getattr(response, "headers", None) or {}).get("Retry-After")
+                        if retry_after is not None:
+                            error.headers = {"Retry-After": retry_after}
+                    raise error
             return response
 
     async def call(self, request: RESTRequest, timeout: Optional[float] = None) -> RESTResponse:

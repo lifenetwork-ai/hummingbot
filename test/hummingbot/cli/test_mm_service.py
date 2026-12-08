@@ -211,6 +211,58 @@ async def test_profile_cleanup_continues_releasing_other_public_feeds():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('retire', [False, True], ids=['close-directly', 'retire-in-service'])
+async def test_profile_feeds_are_released_while_cancelled_history_drains(retire):
+    host, _, _ = await setup_host()
+    provider = SimpleNamespace(release_order_books=AsyncMock(), release_candle_feed=MagicMock())
+    preparation = profile_switch.ProfileSwitchPreparation(host.mm_session, provider, [], history_scope=['life_spot'])
+    preparation.references = {'okx': {'BTC-USDT'}}
+    preparation.candles = ['candle']
+    entered, history_cancelled, release_history, books_released = (asyncio.Event() for _ in range(4))
+
+    async def history_read():
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            history_cancelled.set()
+            await release_history.wait()
+            raise
+
+    async def release_books(*args):
+        books_released.set()
+
+    provider.release_order_books.side_effect = release_books
+    history = asyncio.create_task(history_read())
+    preparation.history = SimpleNamespace(task=history)
+    await asyncio.wait_for(entered.wait(), 2)
+    if retire:
+        host.profile_switch = preparation
+        host._retire_profile_switch()
+        closing = host._profile_cleanup_task
+    else:
+        closing = asyncio.create_task(preparation.close())
+    try:
+        await asyncio.wait_for(history_cancelled.wait(), 2)
+        await asyncio.wait_for(books_released.wait(), 2)
+        provider.release_candle_feed.assert_called_once_with('candle', preparation)
+        provider.release_order_books.assert_awaited_once_with('okx', ['BTC-USDT'], preparation)
+        assert not history.done()
+        if retire:
+            assert await asyncio.wait_for(host._wait_profile_cleanup(include_history=False), 2)
+            assert host._profile_cleanup_finished()
+            assert not await host._wait_profile_cleanup(deadline=asyncio.get_running_loop().time())
+        else:
+            assert not closing.done()
+    finally:
+        release_history.set()
+        await asyncio.wait_for(closing, 2)
+        if retire:
+            assert await asyncio.wait_for(host._wait_profile_cleanup(), 2)
+    assert history.cancelled()
+
+
+@pytest.mark.asyncio
 async def test_profile_cleanup_drains_all_reference_releases_after_a_network_cancellation():
     host, _, _ = await setup_host()
     provider = MarketDataProvider({'okx': SimpleNamespace(trading_pairs=[]),
