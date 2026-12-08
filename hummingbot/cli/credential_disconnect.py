@@ -3,14 +3,14 @@ import asyncio
 import logging
 from decimal import Decimal
 
-from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError
+from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError, ClientSSLError
 from sqlalchemy.exc import SQLAlchemyError
 
 from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, OKXRateLimitError
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.control_errors import ControlConflict
-from hummingbot.core.utils.read_retry import http_status, retryable_http_error
+from hummingbot.core.utils.read_retry import http_status, retry_after, retryable_http_error
 
 DISCONNECT_RETRYABLE_CODES = frozenset({
     "kms_unavailable", "exchange_unavailable", "database_unavailable", "owner_unavailable",
@@ -26,6 +26,8 @@ def disconnect_error_code(error):
         return "database_unavailable"
     if isinstance(error, OKXOrderNotFoundError):
         return "cleanup_orders_pending"
+    if isinstance(error, ClientSSLError):
+        return "exchange_tls_verification_failed"
     if (isinstance(error, (ConnectionError, ClientConnectionError, ClientPayloadError, TimeoutError, OKXRateLimitError))
             or retryable_http_error(error)):
         return "exchange_unavailable"
@@ -126,9 +128,12 @@ class DisconnectCoordinator:
             try:
                 snapshot = await self.snapshot(identity)
                 if snapshot is not None:
+                    next_retry_at = None
+                    if transient:
+                        next_retry_at = float(snapshot["state"]["database_now"]) + max(5, retry_after(error))
                     await self.progress(identity, "waiting_for_dependency" if transient else "action_required", reason_code=code,
                                         operator_action_required=not transient,
-                                        next_retry_at=float(snapshot["state"]["database_now"]) + 5 if transient else None)
+                                        next_retry_at=next_retry_at)
             except Exception:
                 logging.getLogger(__name__).error("Disconnect progress persistence unavailable operation_id=%s", identity,
                                                   extra={"event": "credential_cleanup_publication_failed", "operation_id": identity})

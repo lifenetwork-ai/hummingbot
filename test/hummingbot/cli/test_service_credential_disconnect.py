@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from aiohttp import ClientPayloadError
+from aiohttp import ClientConnectorCertificateError, ClientPayloadError
 
 from hummingbot.cli.credential_cleanup_runtime import CleanupExchangeRuntime
 from hummingbot.cli.credential_disconnect import DisconnectCoordinator
@@ -81,6 +81,53 @@ async def test_disconnect_retries_a_truncated_order_read_and_preserves_peer_proo
     assert verified == ['healthy']
     coordinator.progress.assert_awaited_with('disconnect', 'waiting_for_dependency', reason_code='exchange_unavailable',
                                              operator_action_required=False, next_retry_at=105)
+    runtime.shutdown.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('retry_after,expected_delay', [('45', 45), ('1', 5), ('invalid', 5)])
+@pytest.mark.parametrize('read_stage', ['open_orders', 'readback'])
+async def test_disconnect_schedules_the_longest_venue_backoff(retry_after, expected_delay, read_stage):
+    runtime = CleanupExchangeRuntime(host(), None)
+    short = OSError('HTTP status is 429. rate limited')
+    long = OSError('HTTP status is 503. maintenance')
+    long.headers = {'Retry-After': retry_after}
+
+    async def spot():
+        raise short
+
+    async def perpetual():
+        raise long
+
+    async def refresh(connector, order, deadline):
+        await connector()
+
+    runtime.prepare = AsyncMock()
+    runtime.shutdown = AsyncMock()
+    runtime._refresh_order = refresh
+    if read_stage == 'open_orders':
+        runtime.cancel_orders = lambda: runtime._read_open_orders_together([spot(), perpetual()])
+    else:
+        runtime.cancel_orders = lambda: runtime._refresh_order_batch([(spot, 'a'), (perpetual, 'b')], deadline=10)
+    coordinator = DisconnectCoordinator(None, None, runtime)
+    coordinator.snapshot = AsyncMock(return_value={'operation': {}, 'state': {'database_now': 100}})
+    coordinator.progress = AsyncMock()
+    assert not await coordinator.run('disconnect')
+    coordinator.progress.assert_awaited_with('disconnect', 'waiting_for_dependency', reason_code='exchange_unavailable',
+                                             operator_action_required=False, next_retry_at=100 + expected_delay)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_reports_tls_verification_failure_without_automatic_retry():
+    endpoint = SimpleNamespace(host='offline.invalid', port=443, is_ssl=True)
+    error = ClientConnectorCertificateError(endpoint, ValueError('test certificate hostname mismatch'))
+    runtime = SimpleNamespace(prepare=AsyncMock(), shutdown=AsyncMock(), cancel_orders=AsyncMock(side_effect=error))
+    coordinator = DisconnectCoordinator(None, None, runtime)
+    coordinator.snapshot = AsyncMock(return_value={'operation': {}, 'state': {'database_now': 100}})
+    coordinator.progress = AsyncMock()
+    assert not await coordinator.run('disconnect')
+    coordinator.progress.assert_awaited_with('disconnect', 'action_required', reason_code='exchange_tls_verification_failed',
+                                             operator_action_required=True, next_retry_at=None)
     runtime.shutdown.assert_awaited_once()
 
 

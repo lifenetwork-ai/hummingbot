@@ -517,13 +517,15 @@ async def test_active_trading_core_blocks_without_contacting_exchange(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('action', ['recovery_check', 'recovery_reset'])
-async def test_complete_history_recovery_retries_a_transient_exchange_read(monkeypatch, action):
+@pytest.mark.parametrize('failure,reason', [(TimeoutError, 'recovery_timeout'),
+                                            (ClientPayloadError, 'recovery_check_unavailable')])
+async def test_complete_history_recovery_retries_a_transient_exchange_read(monkeypatch, action, failure, reason):
     instance, store = coordinator(monkeypatch, action=action)
-    module.verify_exchange.side_effect = [TimeoutError(), {'verified': True}]
+    module.verify_exchange.side_effect = [failure(), {'verified': True}]
     finalizer = store.finish_check if action == 'recovery_check' else store.finish_reset
     try:
         await instance.run('op')
-        store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_timeout',
+        store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, reason,
                                                   stage='waiting_for_exchange')
         store.fail.assert_not_called()
         finalizer.assert_not_called()
@@ -588,7 +590,7 @@ async def test_perpetual_position_proof_retries_unavailable_exchange_only(monkey
 @pytest.mark.parametrize('segmented', [False, True])
 @pytest.mark.parametrize('status,venue_code,body_truncated', [
     (401, None, False), (403, None, False), (200, '50113', False),
-    (429, None, False), (504, None, False), (401, None, True), (504, None, True),
+    (429, None, False), (504, None, False), (401, None, True), (504, None, True), (200, None, True),
 ])
 async def test_account_proof_retries_gateway_errors_but_reports_credential_rejections(
         monkeypatch, segmented, status, venue_code, body_truncated):
@@ -620,12 +622,13 @@ async def test_account_proof_retries_gateway_errors_but_reports_credential_rejec
     response = (dict(payload={'code': venue_code, 'msg': 'CANARY-credential-error'}) if venue_code
                 else dict(body='<html>Error</html>', content_type='text/html'))
     if body_truncated:
-        monkeypatch.setattr(RESTResponse, 'text', AsyncMock(side_effect=ClientPayloadError('incomplete error body')))
+        body_method = 'json' if status == 200 else 'text'
+        monkeypatch.setattr(RESTResponse, body_method, AsyncMock(side_effect=ClientPayloadError('CANARY-incomplete-body')))
     try:
         with aioresponses() as exchange:
             exchange.get(url, status=status, **response)
             await instance.run('op')
-        if status in (429, 504):
+        if status in (429, 504) or status == 200 and body_truncated:
             store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_exchange_unavailable',
                                                       stage='waiting_for_exchange')
             store.fail.assert_not_called()
@@ -635,6 +638,7 @@ async def test_account_proof_retries_gateway_errors_but_reports_credential_rejec
         store.finish_check.assert_not_called()
         assert not instance.host.owner.allow_new_orders
         assert 'CANARY-credential-error' not in str(instance.host.log.mock_calls)
+        assert 'CANARY-incomplete-body' not in str(instance.host.log.mock_calls)
     finally:
         await instance.close()
 

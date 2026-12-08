@@ -4,7 +4,7 @@ import functools
 from concurrent.futures import Future
 from contextlib import nullcontext
 
-from aiohttp import ClientError, ClientResponseError
+from aiohttp import ClientError, ClientPayloadError, ClientResponseError
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeout
 
 from hummingbot.cli.admin_database import (
@@ -75,10 +75,10 @@ class RecoveryReader:
         try:
             async with throttle:
                 result = await self.connector._api_get(path_url=path_url, **kwargs)
-        except (OSError, ClientResponseError) as error:
+        except (OSError, ClientPayloadError, ClientResponseError) as error:
             if authenticated and http_status(error) in (401, 403):
                 raise CredentialAdapterError('exchange_credentials_rejected') from None
-            if authenticated and retryable_http_error(error):
+            if authenticated and (isinstance(error, ClientPayloadError) or retryable_http_error(error)):
                 raise CredentialAdapterError('exchange_unavailable', status=503) from None
             raise
         if authenticated and isinstance(result, dict) and str(result.get('code')) in OKX_CREDENTIAL_REJECTION_CODES:

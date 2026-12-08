@@ -24,6 +24,12 @@ def test_retry_delay_caps_jitter_and_respects_available_retry_after():
     assert not transient_read(ValueError("invalid configuration"))
 
 
+def test_truncated_transport_is_transient_but_invalid_tls_fails_closed():
+    endpoint = SimpleNamespace(host="offline.invalid", port=443, ssl=True)
+    assert transient_read(ClientPayloadError("incomplete response"))
+    assert not transient_read(ClientConnectorSSLError(endpoint, ssl.SSLError("invalid certificate")))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('retry_after', [None, '10'])
 async def test_shutdown_retry_preserves_the_error_when_no_retry_fits_in_the_deadline(retry_after):

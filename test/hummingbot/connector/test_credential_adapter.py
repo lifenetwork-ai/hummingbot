@@ -1,8 +1,12 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aioresponses import aioresponses
 
 from hummingbot.connector.credential_adapters import CredentialAdapterError, CredentialAdapters, OKXCredentialAdapter
+from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.core.utils.read_retry import retry_after
 
 VALUES = dict(api_key="CANARY-API", secret_key="CANARY-SECRET", passphrase="CANARY-PASSPHRASE")
 
@@ -31,11 +35,36 @@ async def test_preflight_uses_fresh_uid_read_only_and_checks_each_perpetual_side
     service.reader = lambda *args: reader
     identity = await service.preflight("okx_perpetual", VALUES)
     assert identity == "www:sub-uid"
-    assert reader._api_get.await_args.kwargs == dict(path_url="/api/v5/account/config", is_auth_required=True, return_err=True)
+    request = dict(reader._api_get.await_args.kwargs)
+    accepts_error = request.pop("return_err")
+    assert request == dict(path_url="/api/v5/account/config", is_auth_required=True)
+    assert await accepts_error(SimpleNamespace(status=401))
+    assert not await accepts_error(SimpleNamespace(status=429))
     reader._api_get.return_value["data"][0]["posMode"] = "net_mode"
     with pytest.raises(CredentialAdapterError) as error:
         await service.preflight("okx_perpetual", VALUES)
     assert error.value.code == "unsupported_cleanup_mode"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [429, 503])
+async def test_preflight_preserves_retry_after_from_the_transport(monkeypatch, status):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    service = adapter()
+    connector = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_required=False)
+    connector._time_synchronizer.add_time_offset_ms_sample(0)
+    service.reader = lambda *_: connector
+    url = await connector._api_request_url('/api/v5/account/config', is_auth_required=True)
+    try:
+        with aioresponses() as venue:
+            venue.get(url, status=status, headers={'Retry-After': '45'}, body='CANARY-private-venue-error')
+            with pytest.raises(CredentialAdapterError, match='exchange_unavailable') as caught:
+                await service.preflight('okx', VALUES)
+        assert retry_after(caught.value) == 45
+        assert caught.value.status == 503 and 'CANARY' not in str(caught.value)
+    finally:
+        await connector._web_assistants_factory.close()
 
 
 @pytest.mark.asyncio

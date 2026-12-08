@@ -2,6 +2,7 @@
 import asyncio
 from decimal import Decimal
 
+from aiohttp import ClientSSLError
 from pydantic import ValidationError
 
 from hummingbot.client.config.config_helpers import (
@@ -11,7 +12,7 @@ from hummingbot.client.config.config_helpers import (
 )
 from hummingbot.client.config.environment_credentials import connector_environment_fields
 from hummingbot.connector.okx_environment import OKXEnvironment
-from hummingbot.core.utils.read_retry import http_status
+from hummingbot.core.utils.read_retry import http_status, retry_after
 
 OKX_CREDENTIAL_REJECTION_CODES = frozenset({
     "50101", "50103", "50104", "50105", "50106", "50107", "50108", "50109",
@@ -20,9 +21,16 @@ OKX_CREDENTIAL_REJECTION_CODES = frozenset({
 
 
 class CredentialAdapterError(RuntimeError):
-    def __init__(self, code, *, status=422):
+    def __init__(self, code, *, status=422, retry_after_seconds=None):
         super().__init__(code)
         self.code, self.status = code, status
+        self.retry_after_seconds = retry_after_seconds
+
+
+def exchange_dependency_error(error, *, code="exchange_unavailable"):
+    if isinstance(error, ClientSSLError):
+        return CredentialAdapterError("exchange_tls_verification_failed")
+    return CredentialAdapterError(code, status=503, retry_after_seconds=retry_after(error))
 
 
 def read_only_connector(connector, config):
@@ -74,14 +82,20 @@ class OKXCredentialAdapter:
 
     async def _preflight(self, connector, values):
         config = self.config(connector, values)
+
+        async def read_rejection(response):
+            # Keep native API-key rejection codes, while surfacing Retry-After
+            # from rate limits and service unavailability as transport errors.
+            return response.status not in (429, 503)
+
         try:
             reader = self.reader(connector, config)
             response = await asyncio.wait_for(reader._api_get(
-                path_url="/api/v5/account/config", is_auth_required=True, return_err=True), 10)
+                path_url="/api/v5/account/config", is_auth_required=True, return_err=read_rejection), 10)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            raise CredentialAdapterError("exchange_unavailable", status=503) from None
+        except Exception as error:
+            raise exchange_dependency_error(error) from None
         if not isinstance(response, dict):
             raise CredentialAdapterError("exchange_unavailable", status=503)
         code = str(response.get("code"))
@@ -144,7 +158,7 @@ class OKXCredentialAdapter:
         except Exception as error:
             if http_status(error) in (401, 403):
                 raise CredentialAdapterError("exchange_credentials_rejected") from None
-            raise CredentialAdapterError("exchange_unavailable", status=503) from None
+            raise exchange_dependency_error(error) from None
 
 
 class CredentialAdapters:

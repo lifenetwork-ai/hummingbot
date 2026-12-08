@@ -6,12 +6,13 @@ from decimal import Decimal
 from aiohttp import ClientError
 
 from hummingbot.cli.credential_disconnect import DISCONNECT_RETRYABLE_CODES, disconnect_error_code
-from hummingbot.connector.credential_adapters import CredentialAdapterError
+from hummingbot.connector.credential_adapters import CredentialAdapterError, exchange_dependency_error
 from hummingbot.connector.okx_order_status import OKXFillHistoryIncomplete, OKXOrderNotFoundError
 from hummingbot.core.cleanup_authority import CleanupOrderScope, cleanup_order_scope
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked
+from hummingbot.core.utils.read_retry import retry_after
 
 CLEANUP_CONFIG = "credentials_cleanup"
 
@@ -141,7 +142,8 @@ class CleanupExchangeRuntime:
         if errors:
             # A transient failure on one market must not hide a blocker that
             # requires operator action on the other.
-            raise next((error for error in errors if disconnect_error_code(error) not in DISCONNECT_RETRYABLE_CODES), errors[0])
+            blocker = next((error for error in errors if disconnect_error_code(error) not in DISCONNECT_RETRYABLE_CODES), None)
+            raise blocker or max(errors, key=retry_after)
         return results
 
     async def cancel_orders(self):
@@ -242,7 +244,7 @@ class CleanupExchangeRuntime:
                     # Preserve successful proofs from this pass even when a
                     # different order needs another readback on Retry.
                     if disconnect_error_code(error) in DISCONNECT_RETRYABLE_CODES:
-                        if retryable_error is None:
+                        if retryable_error is None or retry_after(error) > retry_after(retryable_error):
                             retryable_error = error
                     elif action_required_error is None:
                         action_required_error = error
@@ -301,8 +303,8 @@ class CleanupExchangeRuntime:
             price = Decimal(rows[0]["last"])
             if not price.is_finite() or price <= 0 or price * amount < rule.min_notional_size:
                 raise ValueError
-        except Exception:
-            raise CredentialAdapterError("cleanup_price_unavailable", status=503) from None
+        except Exception as error:
+            raise exchange_dependency_error(error, code="cleanup_price_unavailable") from None
         row = self.owner.check_owner()
         scope = CleanupOrderScope(operation["id"], row["control_version"], self.owner.generation, position["id"], pair,
                                   "LONG" if position["side"] == "BUY" else "SHORT", amount, operation["affected_versions"]["okx_perpetual"],

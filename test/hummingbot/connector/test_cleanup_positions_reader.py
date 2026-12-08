@@ -3,8 +3,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import ClientConnectorCertificateError
 
 from hummingbot.connector.credential_adapters import CredentialAdapterError, OKXCredentialAdapter
+from hummingbot.core.utils.read_retry import retry_after
 
 
 def reader(data):
@@ -46,3 +48,21 @@ async def test_positions_preserves_native_credential_rejection():
     connector._api_get.return_value = {"code": "50111", "data": []}
     with pytest.raises(CredentialAdapterError, match="exchange_credentials_rejected"):
         await OKXCredentialAdapter(environ={"OKX_TRADING_ENV": "demo"}).cleanup_positions(connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['rate_limit', 'tls'])
+async def test_positions_preserves_transport_error_classification(fault):
+    connector = reader([])
+    if fault == 'rate_limit':
+        error = OSError('HTTP status is 429. rate limited')
+        error.headers = {'Retry-After': '45'}
+        reason, delay = 'exchange_unavailable', 45
+    else:
+        endpoint = SimpleNamespace(host='offline.invalid', port=443, is_ssl=True)
+        error = ClientConnectorCertificateError(endpoint, ValueError('certificate hostname mismatch'))
+        reason, delay = 'exchange_tls_verification_failed', 0
+    connector._api_get.side_effect = error
+    with pytest.raises(CredentialAdapterError, match=reason) as caught:
+        await OKXCredentialAdapter(environ={'OKX_TRADING_ENV': 'demo'}).cleanup_positions(connector)
+    assert retry_after(caught.value) == delay

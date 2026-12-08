@@ -119,6 +119,45 @@ def test_sideways_rollover_proves_twenty_orders_with_bounded_shared_reads(owned,
     assert not owned.store.read()['recovery_state'].get('halt')
 
 
+@pytest.mark.parametrize('paused_stage', ['initial', 'final'])
+def test_only_one_shutdown_owns_the_checkpoint_lifecycle(owned, monkeypatch, paused_stage):
+    core = reconciliation_core(owned)
+    core.shutdown = AsyncMock(return_value=True)
+    write_checkpoint = owned.owner._write_shutdown_recovery
+
+    async def exercise():
+        paused, resume = asyncio.Event(), asyncio.Event()
+
+        async def hold_checkpoint(change, deadline, *, stage):
+            if stage == paused_stage:
+                paused.set()
+                await resume.wait()
+            return await write_checkpoint(change, deadline, stage=stage)
+
+        write = AsyncMock(side_effect=hold_checkpoint)
+        monkeypatch.setattr(owned.owner, '_write_shutdown_recovery', write)
+        first = asyncio.create_task(owned.owner.shutdown_core(core, timeout=8))
+        try:
+            await asyncio.wait_for(paused.wait(), 2)
+            assert owned.owner._core_shutdown_task is None
+            before = write.await_count
+            assert not await asyncio.wait_for(owned.owner.shutdown_core(core, timeout=8), 1)
+            assert write.await_count == before
+            with pytest.raises(SubmissionBlocked, match='Drain runtime shutdown'):
+                owned.owner.release()
+            resume.set()
+            assert await asyncio.wait_for(first, 2)
+        finally:
+            resume.set()
+            await asyncio.gather(first, return_exceptions=True)
+        core.shutdown.assert_awaited_once()
+        assert [call.kwargs['stage'] for call in write.await_args_list] == ['initial', 'final']
+        recovery = owned.store.read()['recovery_state']
+        assert not recovery.get('halt') and not recovery.get('shutdown_incomplete')
+
+    owned.loop.run_until_complete(exercise())
+
+
 @pytest.mark.parametrize('deadline_expires', [False, True])
 def test_cancelled_shutdown_drains_the_child_without_losing_ownership(owned, deadline_expires):
     core = reconciliation_core(owned)

@@ -155,6 +155,7 @@ class BotOwnership:
         self._pending_halt = ((), None)
         self._shutdown_risk_deadlines = []
         self._shutdown_risk_writer = None
+        self._core_shutdown_lock = asyncio.Lock()
         self._core_shutdown_task = None
         self._halt_write_lock = asyncio.Lock()
         self._on_halt_pending = on_halt_pending
@@ -2589,7 +2590,7 @@ class BotOwnership:
         self.allow_new_orders = False
         if self._owner_read_task is not None:
             raise SubmissionBlocked("Drain the physical ownership read before releasing its session.")
-        if self._core_shutdown_task is not None and not self._core_shutdown_task.done():
+        if self._core_shutdown_lock.locked() or (self._core_shutdown_task is not None and not self._core_shutdown_task.done()):
             raise SubmissionBlocked("Drain runtime shutdown before releasing ownership.")
         if any(not task.done() for task in self.submission_tasks | self.terminal_tasks | set(self.transport_tasks)) or self.account_token:
             raise SubmissionBlocked("Stop all order-producing/transport tasks before releasing ownership.")
@@ -2625,22 +2626,24 @@ class BotOwnership:
         False means the host must exit without returning ownership to standby while
         remaining tasks can act. The service host supplies the process hard deadline.
         """
-        if self._core_shutdown_task is not None and not self._core_shutdown_task.done():
+        if self._core_shutdown_lock.locked() or (self._core_shutdown_task is not None and not self._core_shutdown_task.done()):
             return False
-        self._handoff_spot_outflow = None
-        self.allow_new_orders = False
-        self.reconciling = False
-        now = asyncio.get_running_loop().time()
-        if deadline is None:
-            deadline = now + timeout
-        else:
-            timeout = max(0, deadline - now)
-        async with self.persist_shutdown_risk(deadline):
-            stopped = await self._shutdown_core(core, timeout, deadline, keep_market_data,
-                                                after_initial_checkpoint, after_executor_checkpoint)
-        if stopped and self.has_pending_risk:
-            return await self.flush_shutdown_risk(deadline)
-        return stopped
+        # Only one caller may own the checkpoint callbacks and state transitions.
+        async with self._core_shutdown_lock:
+            self._handoff_spot_outflow = None
+            self.allow_new_orders = False
+            self.reconciling = False
+            now = asyncio.get_running_loop().time()
+            if deadline is None:
+                deadline = now + timeout
+            else:
+                timeout = max(0, deadline - now)
+            async with self.persist_shutdown_risk(deadline):
+                stopped = await self._shutdown_core(core, timeout, deadline, keep_market_data,
+                                                    after_initial_checkpoint, after_executor_checkpoint)
+            if stopped and self.has_pending_risk:
+                return await self.flush_shutdown_risk(deadline)
+            return stopped
 
     def _core_shutdown_finished(self, task):
         if self._core_shutdown_task is task:

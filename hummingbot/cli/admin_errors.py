@@ -14,6 +14,7 @@ CLEANUP_MESSAGES = {
     "cleanup_orders_pending": ("wait", "Waiting for confirmed order outcomes. Keep the saved connection available."),
     "cleanup_ledger_pending": ("wait", "Waiting for fills and position checkpoints to agree with the exchange."),
     "cleanup_runtime_unavailable": ("wait", "The cleanup runtime is temporarily unavailable. Trading remains stopped."),
+    "exchange_tls_verification_failed": ("contact_support", "The bot could not establish a verified TLS connection to the exchange. Ask your maintainer to check the endpoint and certificate."),
     "cleanup_metadata_unavailable": ("wait", "Waiting for exchange instrument metadata before cleanup can continue."),
     "cleanup_price_unavailable": ("wait", "A current price could not be verified for position closure. Trading remains stopped."),
     "cleanup_runtime_stop_incomplete": ("contact_support", "The old runtime has not confirmed shutdown. Cleanup cannot safely continue yet."),

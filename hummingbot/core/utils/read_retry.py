@@ -15,6 +15,8 @@ from hummingbot.connector.okx_order_status import OKX_RATE_LIMIT_CODE, OKXRateLi
 def http_status(error):
     if isinstance(error, ClientResponseError):
         return error.status
+    if isinstance(error, ClientSSLError):
+        return None
     # RESTAssistant retains the HTTP status in the exception message.
     status = re.search(r"HTTP status is (\d{3})", str(error))
     return int(status[1]) if status else None
@@ -29,9 +31,11 @@ def retryable_http_error(error):
 
 
 def transient_read(error):
+    if isinstance(error, ClientSSLError):
+        return False
     if isinstance(error, ClientResponseError):
         return _retryable_http_status(error.status)
-    if isinstance(error, (TimeoutError, ClientConnectionError)):
+    if isinstance(error, (TimeoutError, ClientConnectionError, ClientPayloadError)):
         return True
     if isinstance(error, OSError):
         status = http_status(error)
@@ -70,7 +74,7 @@ async def shutdown_order_read(fetch, *args, deadline=None, timeout=None, limiter
             except (OSError, ClientError) as error:
                 if delay is None or not _retryable_shutdown_read_error(error):
                     raise
-                delay = max(delay, _retry_after(error))
+                delay = max(delay, retry_after(error))
                 if loop.time() + delay >= deadline:
                     raise
                 await asyncio.sleep(delay)
@@ -84,10 +88,13 @@ async def shutdown_order_read(fetch, *args, deadline=None, timeout=None, limiter
 
 def retry_delay(attempt, error=None):
     delay = min(30, 2 ** min(max(0, attempt - 1), 5)) * random.uniform(.8, 1)
-    return max(delay, _retry_after(error))
+    return max(delay, retry_after(error))
 
 
-def _retry_after(error):
+def retry_after(error):
+    minimum = getattr(error, "retry_after_seconds", None)
+    if isinstance(minimum, (int, float)) and math.isfinite(minimum):
+        return minimum
     headers = getattr(error, "headers", None)
     value = headers.get("Retry-After") if headers else None
     if value is not None:
