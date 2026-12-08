@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 import pandas as pd
+from aiohttp import ClientError
 from bidict import bidict
 
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
@@ -455,10 +456,10 @@ class CandlesBase(NetworkBase):
         Connects to the candlestick websocket endpoint and listens to the messages sent by the
         exchange.
         """
-        ws: Optional[WSAssistant] = None
         while True:
+            ws: Optional[WSAssistant] = None
             try:
-                ws: WSAssistant = await self._connected_websocket_assistant()
+                ws = await self._connected_websocket_assistant()
                 await self._subscribe_channels(ws)
                 await self._process_websocket_messages(websocket_assistant=ws)
             except asyncio.CancelledError:
@@ -471,13 +472,23 @@ class CandlesBase(NetworkBase):
                 )
                 await self._sleep(1.0)
             finally:
-                cleanup = asyncio.create_task(self._on_order_stream_interruption(websocket_assistant=ws))
+                cleanup = asyncio.create_task(self._finish_candle_stream(ws))
                 try:
-                    await asyncio.shield(cleanup)
+                    closed = await asyncio.shield(cleanup)
                 except asyncio.CancelledError:
                     # Stop can arrive after a reconnect has already started closing the socket.
                     await cleanup
                     raise
+            if not closed:
+                await self._sleep(1.0)
+
+    async def _finish_candle_stream(self, ws: Optional[WSAssistant]) -> bool:
+        try:
+            await self._on_order_stream_interruption(websocket_assistant=ws)
+        except (OSError, ClientError) as error:
+            self.logger().warning("Could not close candle WebSocket (%s).", type(error).__name__)
+            return False
+        return True
 
     async def _connected_websocket_assistant(self) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
@@ -583,16 +594,19 @@ class CandlesBase(NetworkBase):
         await asyncio.sleep(delay)
 
     async def _on_order_stream_interruption(self, websocket_assistant: Optional[WSAssistant] = None):
-        websocket_assistant and await websocket_assistant.disconnect()
-        history = self._fill_candles_task
-        if history is not None:
-            if not history.done() and not history.cancelling():
-                history.cancel()
-            await asyncio.wait((history,))
-            if self._fill_candles_task is history:
-                self._fill_candles_task = None
-        self._ws_candle_available.clear()
-        self._candles.clear()
+        try:
+            if websocket_assistant is not None:
+                await websocket_assistant.disconnect()
+        finally:
+            history = self._fill_candles_task
+            if history is not None:
+                if not history.done() and not history.cancelling():
+                    history.cancel()
+                await asyncio.wait((history,))
+                if self._fill_candles_task is history:
+                    self._fill_candles_task = None
+            self._ws_candle_available.clear()
+            self._candles.clear()
 
     def get_seconds_from_interval(self, interval: str) -> int:
         """

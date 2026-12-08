@@ -713,7 +713,10 @@ class MarketDataProvider:
                         await self._remove_unused_reference_book(key)
                     finally:
                         self._schedule_reference_release(key)
-        await asyncio.gather(*(release(pair) for pair in dict.fromkeys(trading_pairs)))
+        results = await asyncio.gather(*(release(pair) for pair in dict.fromkeys(trading_pairs)), return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                raise result
 
     def _schedule_reference_release(self, key):
         if key in self._reference_book_owned and key not in self._reference_release_tasks:
@@ -728,6 +731,11 @@ class MarketDataProvider:
                 tracker = getattr(connector, 'order_book_tracker', None)
                 if pair in (connector.trading_pairs or ()) or (tracker is not None and pair in tracker.order_books):
                     return
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            # The tracker retired its network session. Keep the book owned so cleanup can retry.
+            return
         except Exception:
             self.logger().warning("Will retry releasing the %s reference book on %s", pair, name, exc_info=True)
             return

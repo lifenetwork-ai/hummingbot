@@ -211,9 +211,66 @@ async def test_profile_cleanup_continues_releasing_other_public_feeds():
 
 
 @pytest.mark.asyncio
+async def test_profile_cleanup_drains_all_reference_releases_after_a_network_cancellation():
+    host, _, _ = await setup_host()
+    provider = MarketDataProvider({'okx': SimpleNamespace(trading_pairs=[]),
+                                   'okx_perpetual': SimpleNamespace(trading_pairs=[])})
+    preparation = profile_switch.ProfileSwitchPreparation.__new__(profile_switch.ProfileSwitchPreparation)
+    preparation.provider, preparation.candles = provider, []
+    preparation.references = {'okx': {'BTC-USDT', 'ETH-USDT'}, 'okx_perpetual': {'LIFE-USDT'}}
+    preparation.cancel_preparation = lambda: ()
+    slow_entered, other_cancelled, finish, retried = (asyncio.Event() for _ in range(4))
+    attempts = 0
+    slow_release = None
+
+    async def unsubscribe(_connector, pair, **_):
+        nonlocal attempts, slow_release
+        if pair == 'BTC-USDT':
+            slow_release = asyncio.current_task()
+            slow_entered.set()
+            await finish.wait()
+        elif pair == 'ETH-USDT':
+            attempts += 1
+            if attempts <= 2:
+                await slow_entered.wait()
+                other_cancelled.set()
+                # A tracker can cancel a removal when its connection changes.
+                raise asyncio.CancelledError
+            retried.set()
+        return True
+
+    provider.initialize_order_book = AsyncMock(return_value=True)
+    provider.remove_order_book = AsyncMock(side_effect=unsubscribe)
+    for connector, pairs in preparation.references.items():
+        await provider.acquire_order_books(connector, sorted(pairs), preparation)
+    host.profile_switch = preparation
+    host._retire_profile_switch()
+    try:
+        await asyncio.wait_for(other_cancelled.wait(), 2)
+        done, _ = await asyncio.wait({host._profile_cleanup_task}, timeout=.02)
+        assert not done
+        assert not host._profile_cleanup_finished()
+        assert provider._reference_book_lock('okx', 'BTC-USDT').locked()
+        finish.set()
+        assert await asyncio.wait_for(host._wait_profile_cleanup(), 2)
+        assert not provider._reference_book_lock('okx', 'BTC-USDT').locked()
+        assert ('okx_perpetual', 'LIFE-USDT') not in provider._reference_book_owned
+        await asyncio.wait_for(retried.wait(), 5)
+        assert not provider._reference_book_owned
+    finally:
+        finish.set()
+        if slow_release is not None:
+            await asyncio.gather(slow_release, return_exceptions=True)
+        await host._wait_profile_cleanup()
+        provider.stop()
+        await provider.wait_closed()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('close_profile', [True, False], ids=['retired-profile', 'provider-stop'])
 @pytest.mark.parametrize('already_disconnecting', [False, True], ids=['listening', 'disconnecting'])
-async def test_candle_shutdown_waits_for_websocket_disconnect(monkeypatch, close_profile, already_disconnecting):
+@pytest.mark.parametrize('close_fails', [False, True], ids=['close-ok', 'close-error'])
+async def test_candle_shutdown_waits_for_websocket_disconnect(monkeypatch, close_profile, already_disconnecting, close_fails):
     provider = MarketDataProvider({})
     config = CandlesConfig(connector='okx', trading_pair='BTC-USDT', interval='1m', max_records=10)
     feed = OKXSpotCandles(trading_pair=config.trading_pair)
@@ -231,6 +288,8 @@ async def test_candle_shutdown_waits_for_websocket_disconnect(monkeypatch, close
         disconnecting.set()
         await allow_close.wait()
         disconnected.set()
+        if close_fails:
+            raise OSError('candle WebSocket close failed')
 
     monkeypatch.setattr(feed, '_connected_websocket_assistant', AsyncMock(
         return_value=SimpleNamespace(disconnect=disconnect)))

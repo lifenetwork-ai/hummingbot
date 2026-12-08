@@ -1,7 +1,54 @@
+import asyncio
 from test.hummingbot.data_feed.candles_feed.test_candles_base import TestCandlesBase
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from hummingbot.connector.test_support.network_mocking_assistant import NetworkMockingAssistant
+from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.data_feed.candles_feed.okx_spot_candles import OKXSpotCandles
+
+
+@pytest.mark.asyncio
+async def test_failed_disconnect_reconnects_and_discards_previous_candles(monkeypatch):
+    feed = OKXSpotCandles(trading_pair='BTC-USDT', max_records=1)
+    feed._candles.append([1])
+    feed.check_network_interval = .01
+    history_started, history_drained, resumed = (asyncio.Event() for _ in range(3))
+    first_ws = SimpleNamespace(disconnect=AsyncMock(side_effect=OSError('close failed')))
+    next_ws = SimpleNamespace(disconnect=AsyncMock())
+
+    async def load_history():
+        history_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            history_drained.set()
+
+    async def receive(*, websocket_assistant):
+        if websocket_assistant is first_ws:
+            feed._fill_candles_task = asyncio.create_task(load_history())
+            await history_started.wait()
+            raise ConnectionError('socket interrupted')
+        resumed.set()
+        await asyncio.Future()
+
+    health = AsyncMock(return_value=NetworkStatus.CONNECTED)
+    connect = AsyncMock(side_effect=[first_ws, next_ws])
+    monkeypatch.setattr(feed, 'check_network', health)
+    monkeypatch.setattr(feed, '_connected_websocket_assistant', connect)
+    monkeypatch.setattr(feed, '_subscribe_channels', AsyncMock())
+    monkeypatch.setattr(feed, '_process_websocket_messages', receive)
+    feed.start()
+    try:
+        await asyncio.wait_for(resumed.wait(), 3)
+        assert health.await_count >= 2 and feed.network_status is NetworkStatus.CONNECTED
+        assert connect.await_count == 2 and not feed._listen_candles_task.done()
+        assert history_drained.is_set() and feed._fill_candles_task is None
+        assert not feed.ready and not feed._candles
+    finally:
+        await asyncio.wait_for(feed.stop(), 2)
 
 
 class TestOKXSpotCandles(TestCandlesBase):
