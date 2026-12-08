@@ -57,6 +57,7 @@ class CandlesBase(NetworkBase):
         self._candles = deque(maxlen=max_records)
         self._listen_candles_task: Optional[asyncio.Task] = None
         self._fill_candles_task: Optional[asyncio.Task] = None
+        self._close_task: Optional[asyncio.Task] = None
         self._trading_pair = trading_pair
         # Optional reference to the backing connector (same exchange). When present, the feed reuses
         # the connector's public symbol map and cached exchange-data instead of fetching them itself.
@@ -131,15 +132,30 @@ class CandlesBase(NetworkBase):
         await self.initialize_exchange_data()
         self._listen_candles_task = safe_ensure_future(self.listen_for_subscriptions())
 
+    def stop(self) -> asyncio.Task:
+        if self._close_task is None or self._close_task.done():
+            check = self._cancel_network_check()
+            self._close_task = safe_ensure_future(self._close_network(check))
+        return self._close_task
+
+    async def _close_network(self, check):
+        if check is not None:
+            # The network monitor may still be starting or closing the feed.
+            await asyncio.wait((check,))
+        await self.stop_network()
+
     async def stop_network(self):
-        """
-        This method stops the network by canceling the _listen_candles_task task.
-        """
-        if self._listen_candles_task is not None:
-            self._listen_candles_task.cancel()
+        """Drain the WebSocket disconnect and any in-flight history request."""
+        listener, history = self._listen_candles_task, self._fill_candles_task
+        tasks = [task for task in (listener, history) if task is not None]
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
+        if self._listen_candles_task is listener:
             self._listen_candles_task = None
-        if self._fill_candles_task is not None:
-            self._fill_candles_task.cancel()
+        if self._fill_candles_task is history:
             self._fill_candles_task = None
         # Allow exchange data to be refreshed on the next start (e.g. WS tokens that expire).
         self._exchange_data_initialized = False
@@ -455,7 +471,13 @@ class CandlesBase(NetworkBase):
                 )
                 await self._sleep(1.0)
             finally:
-                await self._on_order_stream_interruption(websocket_assistant=ws)
+                cleanup = asyncio.create_task(self._on_order_stream_interruption(websocket_assistant=ws))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    # Stop can arrive after a reconnect has already started closing the socket.
+                    await cleanup
+                    raise
 
     async def _connected_websocket_assistant(self) -> WSAssistant:
         ws: WSAssistant = await self._api_factory.get_ws_assistant()
@@ -562,9 +584,13 @@ class CandlesBase(NetworkBase):
 
     async def _on_order_stream_interruption(self, websocket_assistant: Optional[WSAssistant] = None):
         websocket_assistant and await websocket_assistant.disconnect()
-        if self._fill_candles_task is not None:
-            self._fill_candles_task.cancel()
-            self._fill_candles_task = None
+        history = self._fill_candles_task
+        if history is not None:
+            if not history.done() and not history.cancelling():
+                history.cancel()
+            await asyncio.wait((history,))
+            if self._fill_candles_task is history:
+                self._fill_candles_task = None
         self._ws_candle_available.clear()
         self._candles.clear()
 

@@ -162,6 +162,61 @@ async def test_session_observer_retries_the_same_transition_after_contention(ses
         owner.release()
 
 
+@pytest.mark.asyncio
+async def test_random_cutover_uses_the_committed_row_and_rechecks_stop_after_cleanup(sessions, monkeypatch):
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+
+    store, catalogue = sessions
+    request = MMSessionRequest(market_mode='spot', selection='random', duration_seconds=3600,
+                               profile_ids=['follow_market', 'sideways'], step_duration_seconds=60)
+    receipt = store.request_mm_session(action='start', expected_version=0, catalogue=catalogue, request=request,
+                                       rng=SimpleNamespace(choice=lambda _: 'sideways'))
+    owner = BotOwnership(store.engine, store.bot_id)
+    assert owner.try_acquire()
+    try:
+        version = receipt['control_version']
+        session = store.update_mm_session(
+            owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=version,
+            session_id=receipt['session_id'], generation=0,
+            change=lambda state, now: state.ready(now=now - 61, anchors={'life_spot': {'life': '0.1', 'sources': {}}}))
+        host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                           asyncio.Event(), MagicMock())
+        host.owner, host.store, host.engine = owner, store, store.engine
+        host.hb = SimpleNamespace(trading_core=SimpleNamespace(strategy=object()))
+        host.applied_version, host.applied_mm_identity = version, (session.id, 0)
+        host.running, host.phase = True, 'running'
+        host.mm_startup_pending = lambda: False
+        target = session.model_copy(deep=True)
+        target.advance(now=session.step_expires_at + .01, rng=SimpleNamespace(choice=lambda _: 'follow_market'))
+        host.profile_switch = SimpleNamespace(
+            identity=(target.id, target.generation), session=target, ready=True, guards_ready=True,
+            candles_ready=lambda **_: True, automatic=True, promoted=False)
+
+        observe = AsyncMock(wraps=owner.observe_state)
+        monkeypatch.setattr(owner, 'observe_state', observe)
+        monkeypatch.setattr(owner, 'prepare', AsyncMock())
+        monkeypatch.setattr('hummingbot.core.order_submission_guard.install_guard', MagicMock())
+
+        async def stop_core(*, keep_market_data):
+            observe.assert_awaited_once()
+            assert keep_market_data and host.profile_switch.promoted
+            current = await asyncio.to_thread(store.read)
+            assert current['mm_session']['generation'] == target.generation
+            assert current['mm_session']['profile_id'] == target.profile_id
+            stop_version = await asyncio.to_thread(store.control, expected_version=version, desired_state='stopped')
+            assert stop_version == version + 1
+            return True
+
+        host.stop_core = AsyncMock(side_effect=stop_core)
+        await host.observe_once()
+        assert observe.await_count == 2
+        assert host.start_task is None
+        owner.prepare.assert_not_awaited()
+    finally:
+        owner.release()
+
+
 @pytest.mark.parametrize("fault", ["cancel", "unlock_while_waiting", "disconnect_before_update", "pause_before_commit"])
 def test_random_rollover_drains_worker_and_checks_advisory_lock_after_wait(sessions, fault):
     from hummingbot.cli.service import ServiceHost

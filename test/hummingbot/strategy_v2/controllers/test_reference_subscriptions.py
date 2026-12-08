@@ -321,7 +321,55 @@ async def test_failed_subscription_is_retryable_and_repeated_release_is_idempote
 @pytest.mark.asyncio
 async def test_non_trading_subscription_reports_initialization_timeout():
     provider = MarketDataProvider({})
-    provider.get_connector_with_fallback = MagicMock(return_value=MagicMock())
+    provider.get_connector_with_fallback = MagicMock(return_value=MagicMock(trading_pairs=["BTC-USDT"]))
     provider._ensure_non_trading_connector_started = AsyncMock(return_value=True)
     provider._wait_for_order_book_initialized = AsyncMock(return_value=False)
     assert await provider.initialize_order_book("okx", "BTC-USDT") is False
+
+
+@pytest.mark.asyncio
+async def test_retry_subscribes_after_a_cancelled_fallback_start_releases_its_initial_pair(monkeypatch):
+    pair = 'BTC-USDT'
+    provider = MarketDataProvider({})
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    provider._non_trading_connectors['okx'] = connector
+    tracker = connector.order_book_tracker
+    starting, finish_start = asyncio.Event(), asyncio.Event()
+
+    async def start_network():
+        starting.set()
+        await finish_start.wait()
+        tracker.order_books[pair] = object()
+        tracker._order_books_initialized.set()
+        tracker.data_source._subscriptions_ready.set()
+
+    monkeypatch.setattr(connector, 'start_network', AsyncMock(side_effect=start_network))
+    monkeypatch.setattr(connector, 'stop_network', AsyncMock())
+    monkeypatch.setattr(tracker.data_source, 'unsubscribe_from_trading_pair', AsyncMock(return_value=True))
+    monkeypatch.setattr(connector, 'add_trading_pair', AsyncMock(return_value=True))
+    wait_for_snapshot = AsyncMock(return_value=False)
+    monkeypatch.setattr(provider, '_wait_for_order_book_initialized', wait_for_snapshot)
+    consumer = object()
+    cancelled = asyncio.create_task(provider.acquire_order_books('okx', [pair], consumer))
+    try:
+        await asyncio.wait_for(starting.wait(), 2)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        finish_start.set()
+        startup = provider._non_trading_connector_starts['okx'][2]
+        assert await asyncio.wait_for(startup, 2)
+        await provider.release_order_books('okx', [pair], consumer)
+        assert pair not in tracker.order_books and pair not in connector.trading_pairs
+
+        assert await asyncio.wait_for(provider.acquire_order_books('okx', [pair], object()), 2) == {pair: True}
+        connector.start_network.assert_awaited_once()
+        connector.add_trading_pair.assert_awaited_once_with(pair)
+        wait_for_snapshot.assert_not_awaited()
+    finally:
+        finish_start.set()
+        if not cancelled.done():
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+        provider.stop()
+        await provider.wait_closed()

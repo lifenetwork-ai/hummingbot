@@ -616,7 +616,9 @@ class BotStateStore:
             return dict(observation) if observation is not None else not error
 
     def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change,
-                          risk_change=None, advisory_lock=None, halt_pending=None, rollover_pending=None):
+                          risk_change=None, advisory_lock=None, halt_pending=None, rollover_pending=None,
+                          return_observation=False):
+        """Apply the session update, optionally returning the committed observer row with it."""
         from hummingbot.core.mm_session import MMSession
         with self.engine.begin() as connection:
             locked = select(BotState.mm_session, BotState.recovery_state).where(
@@ -659,11 +661,17 @@ class BotStateStore:
             write = update(BotState).where(BotState.bot_id == self.bot_id).values(**values)
             if advisory_lock is not None:
                 write = write.where(advisory_lock)
-            if connection.execute(write).rowcount != 1:
+            observation = None
+            if return_observation:
+                observation = connection.execute(write.returning(*BOT_STATE_OBSERVATION_COLUMNS)).mappings().first()
+                updated = observation is not None
+            else:
+                updated = connection.execute(write).rowcount == 1
+            if not updated:
                 raise ControlConflict("MM session advisory lock was lost")
             if activating and halt_pending is not None and halt_pending():
                 raise ControlConflict("Recovery HALT blocks session activation or a new draw")
             if rolling and rollover_pending is not None and rollover_pending():
                 # A controller may have observed the breach while this transaction held the row.
                 raise ControlConflict('The current controller is still initializing or recovering.')
-            return session
+            return (session, dict(observation)) if observation is not None else session

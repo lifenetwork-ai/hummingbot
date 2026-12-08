@@ -510,17 +510,27 @@ class TestCandlesBase(IsolatedAsyncioWrapperTestCase, ABC):
             self.assertEqual(result["timestamp"].duplicated().sum(), 0)
 
     async def test_stop_network_cancels_fill_candles_task(self):
-        """Test that stop_network cancels _fill_candles_task when it exists (lines 83-85)"""
+        """Stop waits for history to finish unwinding."""
         # Skip for subclasses that override stop_network (e.g. BtcMarketsSpotCandles)
         if type(self.data_feed).stop_network is not CandlesBase.stop_network:
             return
-        mock_task = MagicMock()
-        self.data_feed._fill_candles_task = mock_task
+        started, cleaned = asyncio.Event(), asyncio.Event()
+
+        async def fill():
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                cleaned.set()
+
+        self.data_feed._fill_candles_task = asyncio.create_task(fill())
         self.data_feed._listen_candles_task = None
+        await started.wait()
 
         await self.data_feed.stop_network()
 
-        mock_task.cancel.assert_called_once()
+        self.assertTrue(cleaned.is_set())
         self.assertIsNone(self.data_feed._fill_candles_task)
 
     async def test_fill_historical_candles_skips_when_candles_empty(self):

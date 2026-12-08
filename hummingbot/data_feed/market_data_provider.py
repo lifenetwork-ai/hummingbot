@@ -70,7 +70,7 @@ class MarketDataProvider:
         self._candle_stop_failures = []
         for candle_feed in (*retry, *self.candles_feeds.values(), *self._prepared_candles.values()):
             try:
-                candle_feed.stop()
+                self._stop_candle(candle_feed)
             except Exception as error:
                 # Preserve the failed feed for another stop attempt and let
                 # the remaining public I/O drain before surfacing the error.
@@ -126,6 +126,13 @@ class MarketDataProvider:
     def _retain_stopping_task(self, task):
         self._stopping_tasks.add(task)
         task.add_done_callback(self._stopping_tasks.discard)
+
+    def _stop_candle(self, feed):
+        task = feed.stop()
+        if isinstance(task, asyncio.Task):
+            self._retain_stopping_task(task)
+            return task
+        return None
 
     async def wait_closed(self):
         """Drain public-network shutdown before the strategy drops this provider."""
@@ -304,10 +311,10 @@ class MarketDataProvider:
             current = self.candles_feeds.get(key)
             if current is not None and (current.max_records > feed.max_records
                                         or current.max_records == feed.max_records and current.ready):
-                feed.stop()
+                self._stop_candle(feed)
             else:
                 if current is not None:
-                    current.stop()
+                    self._stop_candle(current)
                 else:
                     self._owned_candles.add(key)
                     self._optional_candles.add(key)
@@ -319,17 +326,19 @@ class MarketDataProvider:
         key = self._generate_candle_feed_key(config)
         prepared = self._prepared_candles.get((owner, key))
         if prepared is not None:
-            prepared.stop()
+            task = self._stop_candle(prepared)
             del self._prepared_candles[owner, key]
-            return
+            return task
         users = self._candle_users.get(key, set())
         users.discard(owner)
         if not users:
             self._candle_users.pop(key, None)
             if key in self._owned_candles:
-                self.stop_candle_feed(config)
+                task = self.stop_candle_feed(config)
                 self._owned_candles.discard(key)
                 self._optional_candles.discard(key)
+                return task
+        return None
 
     def initialize_candles_feed_list(self, config_list: List[CandlesConfig]):
         """
@@ -356,7 +365,7 @@ class MarketDataProvider:
         candle_feed = self._start_candle_feed(config)
         try:
             if existing_feed and hasattr(existing_feed, 'stop'):
-                existing_feed.stop()
+                self._stop_candle(existing_feed)
         except Exception:
             self._discard_failed_candle_feed(candle_feed)
             raise
@@ -377,7 +386,7 @@ class MarketDataProvider:
     def _discard_failed_candle_feed(self, feed):
         try:
             if hasattr(feed, 'stop'):
-                feed.stop()
+                self._stop_candle(feed)
         except Exception as error:
             self.logger().warning("Could not stop a failed candle feed replacement (%s).", type(error).__name__)
 
@@ -418,8 +427,10 @@ class MarketDataProvider:
         key = self._generate_candle_feed_key(config)
         candle_feed = self.candles_feeds.get(key)
         if candle_feed and hasattr(candle_feed, 'stop'):
-            candle_feed.stop()
+            task = self._stop_candle(candle_feed)
             del self.candles_feeds[key]
+            return task
+        return None
 
     def get_connector(self, connector_name: str) -> ConnectorBase:
         """
@@ -591,7 +602,8 @@ class MarketDataProvider:
             if not self._non_trading_connectors_started.get(connector_name, False):
                 self._non_trading_connectors_started[connector_name] = True
                 self.logger().info(f"Started non-trading connector: {connector_name} with initial pair {initial_pair}")
-            if trading_pair == initial_pair:
+            # A cancelled waiter can release the initial pair before the next request joins this start.
+            if trading_pair == initial_pair and trading_pair in (connector.trading_pairs or ()):
                 return await self._wait_for_order_book_initialized(connector, trading_pair)
 
         # A benchmark can also be the connector's trading target. Borrow that

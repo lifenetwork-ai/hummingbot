@@ -1279,18 +1279,19 @@ class ServiceHost:
                           and self.owner.allow_new_orders else None)
                 advance = self.advance_profile
                 try:
-                    self.mm_session = await self._update_mm_session(
+                    self.mm_session, row = await self._update_mm_session(
                         owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=row["control_version"],
                         session_id=self.mm_session.id, generation=self.mm_session.generation,
                         change=lambda session, now: advance(session, now, rng, prepared, repeat=repeat),
-                        rollover_pending=lambda: self.owner.has_pending_risk or self.mm_startup_pending())
+                        rollover_pending=lambda: self.owner.has_pending_risk or self.mm_startup_pending(),
+                        return_observation=True)
                 except ControlConflict:
                     return
                 self.random_repeat = None
                 if prepared == (self.mm_session.id, self.mm_session.generation, self.mm_session.step_index,
                                 self.mm_session.profile_id) and self.mm_session.status == 'preparing':
                     preparation.promoted = True
-                row = await self.owner.observe_state()
+                self.owner.require_owner_connection()
         else:
             self.mm_session = None
         mm_identity = (self.mm_session.id, self.mm_session.generation) if self.mm_session else None

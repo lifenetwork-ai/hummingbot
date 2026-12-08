@@ -22,6 +22,7 @@ from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
 from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
+from hummingbot.data_feed.candles_feed.okx_spot_candles.okx_spot_candles import OKXSpotCandles
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig, VolatilitySpreadConfig
 from hummingbot.strategy_v2.utils.quote_guard import QuoteGuard
@@ -207,6 +208,63 @@ async def test_profile_cleanup_continues_releasing_other_public_feeds():
     assert [call.args[0] for call in provider.release_candle_feed.call_args_list] == preparation.candles
     assert [call.args[0] for call in provider.release_order_books.await_args_list] == list(preparation.references)
     assert host._profile_cleanup_task is None and host._profile_cleanup_finished()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('close_profile', [True, False], ids=['retired-profile', 'provider-stop'])
+@pytest.mark.parametrize('already_disconnecting', [False, True], ids=['listening', 'disconnecting'])
+async def test_candle_shutdown_waits_for_websocket_disconnect(monkeypatch, close_profile, already_disconnecting):
+    provider = MarketDataProvider({})
+    config = CandlesConfig(connector='okx', trading_pair='BTC-USDT', interval='1m', max_records=10)
+    feed = OKXSpotCandles(trading_pair=config.trading_pair)
+    preparation = profile_switch.ProfileSwitchPreparation.__new__(profile_switch.ProfileSwitchPreparation)
+    preparation.provider, preparation.candles, preparation.references = provider, [config], {}
+    preparation.cancel_preparation = lambda: ()
+    listening, disconnecting, allow_close, disconnected = (asyncio.Event() for _ in range(4))
+
+    async def read(**_):
+        listening.set()
+        if not already_disconnecting:
+            await asyncio.Future()
+
+    async def disconnect():
+        disconnecting.set()
+        await allow_close.wait()
+        disconnected.set()
+
+    monkeypatch.setattr(feed, '_connected_websocket_assistant', AsyncMock(
+        return_value=SimpleNamespace(disconnect=disconnect)))
+    monkeypatch.setattr(feed, '_subscribe_channels', AsyncMock())
+    monkeypatch.setattr(feed, '_process_websocket_messages', read)
+    monkeypatch.setattr(provider, '_start_candle_feed', lambda _: feed)
+    provider.acquire_candle_feed(config, preparation, prepare=True)
+    await feed.start_network()
+    listener = feed._listen_candles_task
+    close = None
+    try:
+        await asyncio.wait_for(listening.wait(), 2)
+        if already_disconnecting:
+            await asyncio.wait_for(disconnecting.wait(), 2)
+        if close_profile:
+            close = asyncio.create_task(preparation.close())
+        else:
+            provider.stop()
+            close = asyncio.create_task(provider.wait_closed())
+        await asyncio.wait_for(disconnecting.wait(), 2)
+        assert not close.done()
+        # A second shutdown waiter can time out without interrupting the socket close.
+        other_waiter = asyncio.create_task(provider.wait_closed())
+        await asyncio.sleep(0)
+        assert not other_waiter.done()
+        other_waiter.cancel()
+        await asyncio.gather(other_waiter, return_exceptions=True)
+        assert not listener.done()
+    finally:
+        allow_close.set()
+        if close is not None:
+            await asyncio.wait_for(close, 2)
+        await asyncio.wait_for(asyncio.gather(listener, return_exceptions=True), 2)
+    assert listener.cancelled() and disconnected.is_set()
 
 
 @pytest.mark.asyncio
@@ -747,26 +805,24 @@ async def test_random_cutover_keeps_the_feed_when_next_profile_preparation_is_st
 
     async def advance(**kwargs):
         kwargs['change'](next_session, 1015)
-        return next_session
-
-    async def observe():
         result = {**expired, 'mm_session': next_session.model_dump(mode='json')}
-        if next_session.generation != session.generation:
-            if concurrent_control == 'stop':
-                result['desired_state'] = 'stopped'
-            elif concurrent_control == 'new-version':
-                result['control_version'] += 1
-            elif concurrent_control == 'pending-mutation':
-                result['recovery_state'] = {'pending_mutations': {'operation': {}}}
-        return result
+        if concurrent_control == 'stop':
+            result['desired_state'] = 'stopped'
+        elif concurrent_control == 'new-version':
+            result['control_version'] += 1
+        elif concurrent_control == 'pending-mutation':
+            result['recovery_state'] = {'pending_mutations': {'operation': {}}}
+        assert kwargs['return_observation']
+        return next_session, result
 
-    host.owner.observe_state = AsyncMock(side_effect=observe)
+    host.owner.observe_state = AsyncMock(return_value=expired)
     host._update_mm_session = AsyncMock(side_effect=advance)
     host.stop_core = AsyncMock(return_value=False)
     try:
         with patch('random.SystemRandom', return_value=SimpleNamespace(choice=lambda pool: 'follow_market')):
             with pytest.raises(RuntimeError, match='Service cleanup did not complete'):
                 await host.observe_once()
+        host.owner.observe_state.assert_awaited_once()
         assert next_session.profile_id == 'sideways'
         assert not session.permits(session_id=session.id, generation=session.generation, now=1015)
         assert not next_session.permits(session_id=next_session.id, generation=next_session.generation, now=1015)
@@ -1574,7 +1630,8 @@ async def test_observer_expires_session_even_when_feed_unready_without_restartin
         row["mm_session"] = session.model_dump(mode="json")
         if session.status == "expired":
             row["desired_state"] = "stopped"
-        return session
+        assert kwargs['return_observation']
+        return session, row.copy()
 
     async def stop():
         host.running = False

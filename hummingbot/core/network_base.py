@@ -107,13 +107,17 @@ class NetworkBase:
         self._network_status = NetworkStatus.NOT_CONNECTED
         self._started = True
 
-    def stop(self):
-        if self._check_network_task is not None:
-            self._check_network_task.cancel()
-            self._check_network_task = None
+    def _cancel_network_check(self):
+        task, self._check_network_task = self._check_network_task, None
+        if task is not None:
+            task.cancel()
         self._network_status = NetworkStatus.STOPPED
-        safe_ensure_future(self.stop_network())
         self._started = False
+        return task
+
+    def stop(self):
+        self._cancel_network_check()
+        safe_ensure_future(self.stop_network())
 
     async def _sleep(self, seconds: float):
         await asyncio.sleep(seconds)
