@@ -145,7 +145,7 @@ class RecoveryCoordinator:
                 from hummingbot.cli.credential_runtime import retryable_credential_load
                 from hummingbot.cli.funding_observer import FundingDrainTimeout
                 retry_credentials = isinstance(error, FundingDrainTimeout) or retryable_credential_load(error)
-            retry_proof = (self.segmented and (not self.finalizing or final_read_failed)
+            retry_proof = ((self.segmented or self.stage == 'exchange_proof') and (not self.finalizing or final_read_failed)
                            and (retry_storage or transient_read(error) or code == 'recovery_exchange_unavailable'))
             if self.active_row is not None and (retry_credentials or retry_snapshot or retry_check or retry_proof):
                 stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_storage
@@ -355,7 +355,7 @@ class RecoveryCoordinator:
             loop = asyncio.get_running_loop()
 
             async def fresh_marks():
-                async with asyncio.timeout(9):
+                async with asyncio.timeout(drawdown_rearm.FINAL_MARKS_TIMEOUT_SECONDS):
                     result = await verify_segment(snapshot, self.readers, lookup, progress, save)
                     if result != proof:
                         raise RecoveryBlocked('recovery_exchange_changed')
@@ -364,7 +364,7 @@ class RecoveryCoordinator:
             def read_marks():
                 job = asyncio.run_coroutine_threadsafe(fresh_marks(), loop)
                 try:
-                    return job.result(timeout=10)
+                    return job.result(timeout=drawdown_rearm.FINAL_MARKS_WORKER_TIMEOUT_SECONDS)
                 except OwnershipLost:
                     raise
                 except Exception as error:

@@ -12,6 +12,8 @@ REARM = 'drawdown_rearm'
 ACTIONS = (CHECK, REARM)
 CONFIG = 'life_mm_profiles.yaml'
 BOOK_PATH = '/api/v5/market/books'
+FINAL_MARKS_TIMEOUT_SECONDS = 9
+FINAL_MARKS_WORKER_TIMEOUT_SECONDS = FINAL_MARKS_TIMEOUT_SECONDS + 1
 BREACH_REASONS = frozenset({'drawdown_controller_limit', 'drawdown_global_limit'})
 
 

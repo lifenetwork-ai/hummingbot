@@ -588,8 +588,11 @@ async def test_committed_reset_is_settled_after_losing_commit_and_first_readback
         assert not committed['recovery_state'].get('halt') and not committed['recovery_state'].get('recovery_operation')
         assert instance.pending_failure and host.halt_requested
         monkeypatch.setattr(instance.store, 'fail', original)
-        assert await ServiceHost.observe_recovery_operation(host, committed)
-        await host.recovery_task
+        with store.engine.begin() as blocker:
+            blocker.execute(select(BotState.bot_id).with_for_update())
+            assert await ServiceHost.observe_recovery_operation(host, committed)
+            await host.recovery_task
+            assert instance.pending_failure is None
         assert await ServiceHost.observe_recovery_operation(host, committed)
         assert not await ServiceHost.observe_recovery_operation(host, committed)
         assert owner.automatic_recovery is not old_recovery and not host.halt_requested

@@ -1,17 +1,24 @@
 """Demo risk re-arm exercises the real API, worker and PostgreSQL proof."""
 import base64
 import json
+import time
+from decimal import Decimal
 from pathlib import Path
 from random import Random
+from test.hummingbot.core.test_segmented_recovery import Venue
 from test.integration.postgres.test_checkpoint_recovery import seed_checkpoint
 from test.integration.postgres.test_managed_service import call
+from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
+from test.integration.postgres.test_segmented_recovery import complete_proof
 from test.integration.postgres.test_service import eventually, start_service, terminate, wait_for_startup
 
+import pytest
 import yaml
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
+from hummingbot.core import drawdown_rearm
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import BotStateStore
@@ -20,9 +27,10 @@ from hummingbot.model.recovery_store import RecoveryStore
 from hummingbot.model.runtime_journal import RuntimeCheckpoint, financial_hash
 
 CONFIG = 'life_mm_profiles.yaml'
+recovering = _recovering
 
 
-def seed_drawdown(store):
+def seed_drawdown(store, *, existing_binding=True):
     template = Path(__file__).resolve().parents[3] / 'deploy' / 'cloudrun' / 'conf' / CONFIG
     raw = yaml.safe_load(template.read_text())
     for market in raw['markets'].values():
@@ -38,7 +46,7 @@ def seed_drawdown(store):
                       max_pnl_by_controller={key: '2501' if key == identity else '0' for key in policy['scope']},
                       _is_stop_triggered=True, drawdown_exited_controllers=list(policy['scope']),
                       mm_drawdown_breach=dict(reason_code='drawdown_controller_limit', controller_id=identity))
-    seed_checkpoint(RecoveryStore(store), orders=1, fills=1, existing_binding=True)
+    seed_checkpoint(RecoveryStore(store), orders=1, fills=1, existing_binding=existing_binding)
     with store.engine.begin() as db, Session(bind=db) as sql:
         sql.execute(update(Position).values(controller_id=identity))
         runtime = sql.get(RuntimeCheckpoint, CONFIG)
@@ -50,6 +58,31 @@ def seed_drawdown(store):
                    strategy_checkpoints={CONFIG: checkpoint})
         db.execute(update(BotState).values(recovery_state=row, mm_session=session.model_dump(mode='json')))
     return checkpoint
+
+
+@pytest.mark.asyncio
+async def test_slow_valid_drawdown_marks_fit_the_postgres_transaction_deadline(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_drawdown(store.state, existing_binding=False)
+    assert store.state.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=0,
+                               status={'phase': 'halted', 'running': False}, save_balances=False)
+    request = store.request(drawdown_rearm.CHECK, 'slow-marks', {'expected_version': 0}, ADMIN, 'slow-marks')
+    row = store.claim(owner)
+    snapshot = store.operation_snapshot(row['payload'])
+    proof = await complete_proof(store, owner, row, snapshot, Venue(0))
+
+    def read_marks():
+        time.sleep(5.25)  # Exceeds the normal PostgreSQL idle-in-transaction limit.
+        return {identity: (Decimal('103'), int(time.time() * 1000)) for identity in drawdown_rearm.markets_for_marks(snapshot)}
+
+    assert store.finish_drawdown(owner, row, snapshot, proof, read_marks)
+    result = store.get(request['id'])
+    assert result['status'] == 'succeeded' and result['result']['stage'] == 'review_required'
+    assert store.state.read()['recovery_state']['halt'] and not owner.allow_new_orders
+    with store.engine.connect() as connection:
+        assert connection.exec_driver_sql('SHOW idle_in_transaction_session_timeout').scalar_one() == '5s'
 
 
 def test_drawdown_rearm_requires_fresh_safe_review_and_leaves_the_bot_stopped(pg_engine, tmp_path, monkeypatch):

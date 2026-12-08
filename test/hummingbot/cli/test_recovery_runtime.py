@@ -383,6 +383,29 @@ async def test_active_trading_core_blocks_without_contacting_exchange(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['recovery_check', 'recovery_reset'])
+async def test_complete_history_recovery_retries_a_transient_exchange_read(monkeypatch, action):
+    instance, store = coordinator(monkeypatch, action=action)
+    module.verify_exchange.side_effect = [TimeoutError(), {'verified': True}]
+    finalizer = store.finish_check if action == 'recovery_check' else store.finish_reset
+    try:
+        await instance.run('op')
+        store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_timeout',
+                                                  stage='waiting_for_exchange')
+        store.fail.assert_not_called()
+        finalizer.assert_not_called()
+        assert instance.host.halt_requested and not instance.host.owner.allow_new_orders
+
+        await instance.run('op')
+        assert module.verify_exchange.await_count == 2
+        finalizer.assert_called_once()
+        store.fail.assert_not_called()
+        assert not instance.host.running and not instance.host.owner.allow_new_orders
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_network_failure_sanitizes_error_and_preserves_halt(monkeypatch):
     instance, store = coordinator(monkeypatch)
     module.verify_exchange.side_effect = RuntimeError('CANARY-secret-transport-message')

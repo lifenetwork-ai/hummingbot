@@ -602,6 +602,9 @@ class RecoveryStore:
                 self._complete_segmented_proof(connection, row, current, verification)
                 # Read the venue again after the ledger scan, while financial
                 # rows are stable and the control row is unlocked.
+                # Leave the transaction open through the bounded marks read.
+                idle_limit = f'{drawdown_rearm.FINAL_MARKS_WORKER_TIMEOUT_SECONDS + 2}s'
+                connection.execute(select(func.set_config('idle_in_transaction_session_timeout', idle_limit, True)))
                 marks = read_marks()
                 state, actor = self._operation(connection, owner, row)
                 if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
@@ -853,12 +856,17 @@ class RecoveryStore:
     def fail(self, owner, operation_id, code):
         owner.check_owner()
         with self.engine.begin() as connection:
-            state = self._state(connection, lock=True)
+            row = self.get(operation_id, connection)
+            pending = row is not None and row['status'] in ('accepted', 'applying')
+            # A terminal receipt only needs owner validation. Lock and reread
+            # when the failure might still have to be written.
+            state = self._state(connection, lock=pending)
             if state['owner_uuid'] != owner.owner_uuid or state['owner_generation'] != owner.generation:
                 _conflict('recovery_owner_changed')
-            row = self.get(operation_id, connection)
-            if row and row['status'] in ('accepted', 'applying'):
-                self._fail(connection, state, row, code)
+            if pending:
+                row = self.get(operation_id, connection)
+                if row and row['status'] in ('accepted', 'applying'):
+                    self._fail(connection, state, row, code)
             owner.check_owner()
             if row and row['status'] == 'succeeded' and self._same_owner(state, row['result']['_private']):
                 return row
