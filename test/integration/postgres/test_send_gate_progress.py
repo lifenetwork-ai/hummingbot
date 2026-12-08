@@ -31,6 +31,7 @@ from hummingbot.model.bot_state import BotState
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import SubmissionAttempt, digest
 from hummingbot.model.trade_fill import TradeFill
+from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
 from hummingbot.strategy_v2.utils.quote_guard import observe_market
 
 owned = owned_fixture
@@ -44,10 +45,10 @@ async def send(rest, identity):
         data=dict(clOrdId=identity, instId='BTC-USDT', side='buy', sz='0.1'))
 
 
-async def cancel_order(rest):
+async def cancel_order(rest, identity='order-1'):
     return await rest.execute_request(
         url='https://offline.invalid/api/v5/trade/cancel-order', method=RESTMethod.POST,
-        throttler_limit_id='cancel', is_auth_required=True, data={'clOrdId': 'order-1'})
+        throttler_limit_id='cancel', is_auth_required=True, data={'clOrdId': identity})
 
 
 def test_final_authority_reads_reduction_mode_without_market_templates(native):
@@ -175,6 +176,146 @@ def test_pooled_cancel_proof_failure_closes_the_attempt_and_keeps_current_owner(
         event.remove(owned.engine, 'before_cursor_execute', fail)
     owned.loop.run_until_complete(cancel_order(rest))
     transport.call.assert_awaited_once()
+
+
+def test_cancelling_a_queued_cancel_does_not_wait_for_the_previous_proof(owned):
+    started, release = asyncio.Event(), threading.Event()
+    rest, transport = assistant()
+    proofs = []
+
+    def pause(connection, cursor, statement, *_):
+        if 'owner_present' in statement:
+            proofs.append(statement)
+            owned.loop.call_soon_threadsafe(started.set)
+            assert release.wait(4)
+
+    async def exercise():
+        first = asyncio.create_task(cancel_order(rest, 'first'))
+        queued = None
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            queued = asyncio.create_task(cancel_order(rest, 'queued'))
+            async with asyncio.timeout(2):
+                while owned.owner._queued_cancel_proof is None:
+                    await asyncio.sleep(0)
+            queued.cancel()
+            done, _ = await asyncio.wait({queued}, timeout=.5)
+            assert done and queued.cancelled() and not first.done()
+            assert owned.owner._queued_cancel_proof is None
+            transport.call.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(first, *((queued,) if queued is not None else ()), return_exceptions=True)
+        assert len(proofs) == 1
+        transport.call.assert_awaited_once()
+
+    event.listen(owned.engine, 'before_cursor_execute', pause)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', pause)
+
+
+@pytest.mark.parametrize('dispatched', [False, True], ids=['ownership-read-failed', 'transport-failed'])
+def test_cancel_only_marks_the_order_uncertain_if_the_request_could_reach_okx(native, dispatched):
+    identity = 'cancel-proof'
+    config = PositionExecutorConfig(
+        id='cancel-executor', timestamp=time.time(), connector_name='okx', trading_pair='LIFE-USDT',
+        side=TradeType.SELL, amount=Decimal('1'), entry_price=Decimal('10'), controller_id='maker',
+        mm_session_id=native.session.id, mm_generation=native.session.generation)
+
+    def fail_proof(connection, cursor, statement, *_):
+        if 'owner_present' in statement:
+            raise SQLTimeout('offline read timeout')
+
+    async def exercise():
+        with session_order_scope(native.session.id, native.session.generation, executor=config.model_dump(mode='json')):
+            await native.market._create_order(TradeType.SELL, identity, 'LIFE-USDT', Decimal('1'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+        order = native.market.in_flight_orders[identity]
+        with native.manager.get_new_session() as db:
+            assert db.get(SubmissionAttempt, identity).state == 'acknowledged'
+        native.transport.call.reset_mock()
+        if dispatched:
+            native.transport.call.side_effect = ConnectionResetError('response lost')
+        else:
+            event.listen(native.engine, 'before_cursor_execute', fail_proof)
+        try:
+            assert await native.market._execute_order_cancel(order) is None
+        finally:
+            if not dispatched:
+                event.remove(native.engine, 'before_cursor_execute', fail_proof)
+        assert native.transport.call.await_count == int(dispatched)
+        assert not native.owner.lost and native.owner.allow_new_orders is not dispatched
+        assert native.owner.automatic_recovery.status.get('reason_code') == ('cancel_outcome_unknown' if dispatched else None)
+        assert order.current_state is OrderState.OPEN
+        with native.manager.get_new_session() as db:
+            assert db.get(SubmissionAttempt, identity).state == ('uncertain' if dispatched else 'acknowledged')
+
+    native.loop.run_until_complete(exercise())
+
+
+@pytest.mark.parametrize('interruption', [None, 'waiter', 'owner'])
+def test_queued_cancels_share_a_proof_but_later_cancels_need_a_fresh_one(owned, interruption):
+    proofs = []
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = [threading.Event(), threading.Event()]
+    rest, transport = assistant()
+    interrupted_waiter = interruption == 'waiter'
+    lost_owner = interruption == 'owner'
+
+    def pause(connection, cursor, statement, *_):
+        if 'owner_present' not in statement:
+            return
+        index = len(proofs)
+        proofs.append(statement)
+        if index < len(entered):
+            owned.loop.call_soon_threadsafe(entered[index].set)
+            assert release[index].wait(4)
+
+    def revoke():
+        with owned.engine.begin() as connection:
+            assert connection.scalar(text('SELECT pg_terminate_backend(:pid)'), {'pid': owned.owner.backend_pid})
+
+    async def exercise():
+        burst = [asyncio.create_task(cancel_order(rest, f'burst-{i}')) for i in range(20)]
+        late = None
+        try:
+            await asyncio.wait_for(entered[0].wait(), 2)
+            if interrupted_waiter:
+                burst[0].cancel()
+            late = asyncio.create_task(cancel_order(rest, 'later'))
+            transport.call.assert_not_awaited()
+            release[0].set()
+            _, pending = await asyncio.wait(burst, timeout=2)
+            assert not pending
+            results = await asyncio.gather(*burst, return_exceptions=True)
+            assert burst[0].cancelled() is interrupted_waiter
+            assert not any(isinstance(result, BaseException) for result in results[int(interrupted_waiter):])
+            await asyncio.wait_for(entered[1].wait(), 2)
+            assert not late.done()
+            assert transport.call.await_count == 20 - int(interrupted_waiter)
+            if lost_owner:
+                await asyncio.to_thread(revoke)
+            release[1].set()
+            if lost_owner:
+                with pytest.raises(OwnershipLost):
+                    await asyncio.wait_for(late, 2)
+            else:
+                await asyncio.wait_for(late, 2)
+        finally:
+            for gate in release:
+                gate.set()
+            if late is not None:
+                burst.append(late)
+            await asyncio.gather(*burst, return_exceptions=True)
+        assert len(proofs) == 2 and transport.call.await_count == 21 - int(interrupted_waiter) - int(lost_owner)
+
+    event.listen(owned.engine, 'before_cursor_execute', pause)
+    try:
+        owned.loop.run_until_complete(exercise())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', pause)
 
 
 @pytest.mark.parametrize('blocked_attempts', [1, 5])

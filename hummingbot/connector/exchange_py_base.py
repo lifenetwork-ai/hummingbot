@@ -387,27 +387,26 @@ class ExchangePyBase(ExchangeBase, ABC):
         """
         incomplete_orders = [order for order in self.in_flight_orders.values()
                              if (order.is_open if ignore_fill_total else not order.is_done)]
-        tasks = [self._execute_cancel(o.trading_pair, o.client_order_id) for o in incomplete_orders]
-        order_id_set = set([o.client_order_id for o in incomplete_orders])
-        successful_cancellations = []
+        acknowledged = set()
+
+        async def cancel_and_record(order):
+            order_id = await self._execute_cancel(order.trading_pair, order.client_order_id)
+            if order_id == order.client_order_id:
+                acknowledged.add(order_id)
 
         try:
             async with timeout(timeout_seconds):
-                cancellation_results = await safe_gather(*tasks, return_exceptions=True)
-                for cr in cancellation_results:
-                    if isinstance(cr, Exception):
-                        continue
-                    client_order_id = cr
-                    if client_order_id is not None:
-                        order_id_set.remove(client_order_id)
-                        successful_cancellations.append(CancellationResult(client_order_id, True))
+                # Keep completed ACKs even if another cancel fails or the batch times out.
+                await safe_gather(*(cancel_and_record(order) for order in incomplete_orders), return_exceptions=True)
         except Exception:
             self.logger().network(
                 "Unexpected error cancelling orders.",
                 exc_info=True,
                 app_warning_msg="Failed to cancel order. Check API key and network connection."
             )
-        failed_cancellations = [CancellationResult(oid, False) for oid in order_id_set]
+        identities = [order.client_order_id for order in incomplete_orders]
+        successful_cancellations = [CancellationResult(oid, True) for oid in identities if oid in acknowledged]
+        failed_cancellations = [CancellationResult(oid, False) for oid in identities if oid not in acknowledged]
         return successful_cancellations + failed_cancellations
 
     @trace_runtime('order.submit', order_parameter='order_id')
@@ -633,14 +632,19 @@ class ExchangePyBase(ExchangeBase, ABC):
 
     @trace_runtime('order.cancel', order_parameter='order')
     async def _execute_order_cancel(self, order: InFlightOrder) -> Optional[str]:
+        from hummingbot.core.order_submission_guard import CancelNotDispatched, cancel_failed
+
         try:
             cancelled = await self._execute_order_cancel_and_process_update(order=order)
             if cancelled:
                 return order.client_order_id
         except asyncio.CancelledError:
             raise
+        except CancelNotDispatched as error:
+            self.logger().warning(
+                'Cancel blocked before reaching the venue: order_id=%s reason=%s', order.client_order_id, str(error),
+                extra={'event': 'order_cancel_not_dispatched', 'reason_code': 'cancel_authority_unavailable'})
         except asyncio.TimeoutError:
-            from hummingbot.core.order_submission_guard import cancel_failed
             if await cancel_failed(self, order):
                 if not order.is_done:
                     self.logger().warning('Cancel outcome awaits reconciliation: order_id=%s', order.client_order_id)
@@ -652,7 +656,6 @@ class ExchangePyBase(ExchangeBase, ABC):
             )
             await self._order_tracker.process_order_not_found(order.client_order_id)
         except Exception as ex:
-            from hummingbot.core.order_submission_guard import cancel_failed
             if await cancel_failed(self, order):
                 if not order.is_done:
                     self.logger().warning('Cancel outcome awaits reconciliation: order_id=%s', order.client_order_id)

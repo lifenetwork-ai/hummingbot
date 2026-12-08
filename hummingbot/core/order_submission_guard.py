@@ -50,6 +50,10 @@ class SubmissionBlocked(RuntimeError):
     pass
 
 
+class CancelNotDispatched(SubmissionBlocked):
+    """The owner check prevented the cancel request from reaching the exchange."""
+
+
 class SessionSubmissionBlocked(SubmissionBlocked):
     """A stopped/superseded session or shutdown no longer permits submission."""
 

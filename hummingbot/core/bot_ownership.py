@@ -188,6 +188,8 @@ class BotOwnership:
         self._order_receipt_writer = None
         self.account_lock = asyncio.Lock()
         self._cancel_proof_lock = asyncio.Lock()
+        self._queued_cancel_proof = None
+        self._queued_cancel_waiters = 0
         self.account_token = None
         self.mm_ready_check = None
         self.mm_order_ready_check = None
@@ -1819,18 +1821,49 @@ class BotOwnership:
             if temporary:
                 self.submission_tasks.discard(task)
 
-    async def _authorize_rest(self, request, *, after_checkpoint_wait=False):
-        from hummingbot.core.order_submission_guard import active_guard
+    async def _read_cancel_proof(self):
+        from hummingbot.core.order_submission_guard import CancelNotDispatched
 
+        # A cohort can join until the read starts. Later requests need a new
+        # proof, and only one cohort at a time can use a pooled connection.
+        async with self._cancel_proof_lock:
+            self._queued_cancel_proof = None
+            try:
+                await self.observe_state(identity_only=True)
+            except OwnershipLost:
+                raise
+            except SubmissionBlocked as error:
+                raise CancelNotDispatched(str(error)) from error
+
+    async def _authorize_cancel(self):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.core.order_submission_guard import CancelNotDispatched, active_guard
+
+        physical = self.require_owner_connection()
+        proof = self._queued_cancel_proof
+        if proof is None or proof.done():
+            self._queued_cancel_proof = proof = asyncio.create_task(self._read_cancel_proof())
+            self._queued_cancel_waiters = 0
+        self._queued_cancel_waiters += 1
+        try:
+            await asyncio.shield(proof)
+        except asyncio.CancelledError:
+            if self._queued_cancel_proof is not proof:
+                await MarketsRecorder._drain_order_job(proof)
+            raise
+        finally:
+            if self._queued_cancel_proof is proof:
+                self._queued_cancel_waiters -= 1
+                if not self._queued_cancel_waiters:
+                    self._queued_cancel_proof = None
+                    proof.cancel()
+        if active_guard() is not self or self.require_owner_connection() is not physical:
+            raise CancelNotDispatched('Trading owner changed before cancel authorization.')
+
+    async def _authorize_rest(self, request, *, after_checkpoint_wait=False):
         path = urlparse(request.url).path
         if path in CANCEL_PATHS:
-            # Read only the current owner row and its physical advisory lock.
-            # Bound pooled reads independently of the order writer so a cancel
-            # burst leaves capacity for commits, observation and shutdown.
-            async with self._cancel_proof_lock:
-                await self.observe_state(identity_only=True)
-                if active_guard() is not self:
-                    raise SubmissionBlocked('Trading owner changed before cancel authorization.')
+            await self._authorize_cancel()
             return None
         if path == ORDER_PATH:
             async with _MMSendConnection() as lease:

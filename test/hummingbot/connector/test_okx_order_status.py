@@ -25,6 +25,29 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('times_out', [False, True], ids=['cancelled-child', 'batch-timeout'])
+async def test_cancel_all_preserves_other_acknowledgments(monkeypatch, times_out):
+    connector = OkxExchange('', '', '', trading_pairs=['BTC-USDT'])
+    for identity in ('first', 'interrupted', 'last'):
+        order = InFlightOrder(identity, 'BTC-USDT', OrderType.LIMIT, TradeType.SELL, Decimal('1'), 100,
+                              Decimal('100'), exchange_order_id='venue-' + identity)
+        order.current_state = OrderState.OPEN
+        connector._order_tracker.start_tracking_order(order)
+
+    async def cancel(_pair, identity):
+        if identity == 'interrupted':
+            if times_out:
+                await asyncio.Future()
+            raise asyncio.CancelledError
+        return identity
+
+    monkeypatch.setattr(connector, '_execute_cancel', cancel)
+    results = await connector.cancel_all(.05 if times_out else 2)
+    assert {result.order_id: result.success for result in results} == {
+        'first': True, 'interrupted': False, 'last': True}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('state, immediate', [('live', False), ('partially_filled', False), ('canceled', True)])
 async def test_private_event_before_ack_only_wakes_an_immediate_poll_for_terminal_evidence(state, immediate):
     exchange = OkxExchange('', '', '', trading_pairs=[])
