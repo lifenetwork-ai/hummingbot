@@ -3,6 +3,7 @@ import copy
 import logging
 import math
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, AsyncIterable, Callable, Dict, List, Optional, Tuple
 
@@ -35,6 +36,12 @@ from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.rest_assistant import RESTErrorPolicy
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.logger import HummingbotLogger
+
+
+@dataclass
+class _CancelAttempt:
+    task: asyncio.Task[Optional[str]]
+    waiters: int = 0
 
 
 class ExchangePyBase(ExchangeBase, ABC):
@@ -90,7 +97,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         self._user_stream_tracker = self._create_user_stream_tracker()
 
         self._order_tracker: ClientOrderTracker = self._create_order_tracker()
-        self._cancel_attempts: Dict[int, asyncio.Future[Optional[str]]] = {}
+        self._cancel_attempts: Dict[int, _CancelAttempt] = {}
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -633,19 +640,35 @@ class ExchangePyBase(ExchangeBase, ABC):
 
     async def _execute_order_cancel(self, order: InFlightOrder) -> Optional[str]:
         identity = id(order)
-        pending = self._cancel_attempts.get(identity)
-        if pending is not None:
-            return await asyncio.shield(pending)
+        attempt = self._cancel_attempts.get(identity)
+        if attempt is None:
+            task = asyncio.create_task(self._send_order_cancel(order))
+            attempt = self._cancel_attempts[identity] = _CancelAttempt(task)
+            task.add_done_callback(lambda finished: self._finish_cancel_attempt(id(order), finished))
+        task = attempt.task
+        if task.cancelling():
+            return None  # The previous request is already draining.
 
-        pending = self._cancel_attempts[identity] = asyncio.get_running_loop().create_future()
-        result = None
+        attempt.waiters += 1
         try:
-            result = await self._send_order_cancel(order)
-            return result
+            return await asyncio.shield(task)
         finally:
-            # Only share an ACK from this attempt. Later callers can retry.
-            pending.set_result(result)
-            del self._cancel_attempts[identity]
+            attempt.waiters -= 1
+            if not attempt.waiters and not task.done():
+                if not task.cancelling():
+                    task.cancel()
+                # Keep the attempt registered while its outcome is recorded.
+                # A second cancellation of the waiter cannot interrupt that write.
+                while not task.done():
+                    try:
+                        await asyncio.wait({task})
+                    except asyncio.CancelledError:
+                        pass
+
+    def _finish_cancel_attempt(self, identity, task):
+        del self._cancel_attempts[identity]
+        if not task.cancelled():
+            task.exception()  # There may be no waiter left to retrieve it.
 
     @trace_runtime('order.cancel', order_parameter='order')
     async def _send_order_cancel(self, order: InFlightOrder) -> Optional[str]:

@@ -203,11 +203,17 @@ class ProfileSwitchPreparation:
             except Exception as error:
                 log.warning("Could not release a profile candle feed (%s).", type(error).__name__,
                             extra={'event': 'mm_profile_feed_release_failed', 'feed_kind': 'candles'})
-        for name, pairs in self.references.items():
+
+        async def release_books(name, pairs):
             try:
                 await self.provider.release_order_books(name, sorted(pairs), self)
             except Exception as error:
                 log.warning("Could not release profile order books for %s (%s).", name, type(error).__name__,
                             extra={'event': 'mm_profile_feed_release_failed', 'feed_kind': 'order_books', 'connector': name})
+
+        # Connectors own independent subscriptions and reference locks.
+        async with asyncio.TaskGroup() as cleanup:
+            for name, pairs in self.references.items():
+                cleanup.create_task(release_books(name, pairs))
         if stopping_candles:
             await asyncio.wait(stopping_candles)

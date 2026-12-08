@@ -219,7 +219,7 @@ async def test_profile_cleanup_drains_all_reference_releases_after_a_network_can
     preparation.provider, preparation.candles = provider, []
     preparation.references = {'okx': {'BTC-USDT', 'ETH-USDT'}, 'okx_perpetual': {'LIFE-USDT'}}
     preparation.cancel_preparation = lambda: ()
-    slow_entered, other_cancelled, finish, retried = (asyncio.Event() for _ in range(4))
+    slow_entered, other_cancelled, finish, retried, other_released = (asyncio.Event() for _ in range(5))
     attempts = 0
     slow_release = None
 
@@ -237,6 +237,8 @@ async def test_profile_cleanup_drains_all_reference_releases_after_a_network_can
                 # A tracker can cancel a removal when its connection changes.
                 raise asyncio.CancelledError
             retried.set()
+        elif pair == 'LIFE-USDT':
+            other_released.set()
         return True
 
     provider.initialize_order_book = AsyncMock(return_value=True)
@@ -251,10 +253,11 @@ async def test_profile_cleanup_drains_all_reference_releases_after_a_network_can
         assert not done
         assert not host._profile_cleanup_finished()
         assert provider._reference_book_lock('okx', 'BTC-USDT').locked()
+        await asyncio.wait_for(other_released.wait(), 2)
+        assert ('okx_perpetual', 'LIFE-USDT') not in provider._reference_book_owned
         finish.set()
         assert await asyncio.wait_for(host._wait_profile_cleanup(), 2)
         assert not provider._reference_book_lock('okx', 'BTC-USDT').locked()
-        assert ('okx_perpetual', 'LIFE-USDT') not in provider._reference_book_owned
         await asyncio.wait_for(retried.wait(), 5)
         assert not provider._reference_book_owned
     finally:

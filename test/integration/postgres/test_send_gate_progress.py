@@ -276,7 +276,7 @@ def test_cancel_only_marks_the_order_uncertain_if_the_request_could_reach_okx(na
     native.loop.run_until_complete(exercise())
 
 
-@pytest.mark.parametrize('cancel_waiter', [False, True])
+@pytest.mark.parametrize('cancel_waiter', [None, 0, 1], ids=['no-timeout', 'first-times-out', 'second-times-out'])
 def test_overlapping_cancels_share_one_native_request(native, cancel_waiter):
     async def exercise():
         order = await acknowledged_sell(native, 'overlapping-cancel')
@@ -296,13 +296,14 @@ def test_overlapping_cancels_share_one_native_request(native, cancel_waiter):
             second = asyncio.create_task(native.market._execute_cancel(order.trading_pair, order.client_order_id))
             tasks.append(second)
             await asyncio.sleep(0)
-            if cancel_waiter:
-                second.cancel()
+            active = tasks.copy()
+            if cancel_waiter is not None:
+                waiting = active.pop(cancel_waiter)
+                waiting.cancel()
                 with pytest.raises(asyncio.CancelledError):
-                    await second
-                assert not first.done()
+                    await waiting
+                assert not active[0].done()
             release.set()
-            active = [first] if cancel_waiter else tasks
             assert await asyncio.wait_for(asyncio.gather(*active), 2) == [order.client_order_id] * len(active)
         finally:
             release.set()
@@ -310,6 +311,48 @@ def test_overlapping_cancels_share_one_native_request(native, cancel_waiter):
         native.transport.call.assert_awaited_once()
         assert not native.owner.automatic_recovery.active
         assert native.owner.allow_new_orders
+
+    native.loop.run_until_complete(exercise())
+
+
+def test_last_cancel_waiter_drains_recovery_before_another_request(native, monkeypatch):
+    async def exercise():
+        order = await acknowledged_sell(native, 'cancel-drain')
+        venue_called, recording, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        recovery = native.owner.automatic_recovery
+        pause = recovery.pause_transports
+
+        async def venue(_request):
+            venue_called.set()
+            await asyncio.Event().wait()
+
+        async def slow_pause(*args, **kwargs):
+            recording.set()
+            await release.wait()
+            return await pause(*args, **kwargs)
+
+        monkeypatch.setattr(recovery, 'pause_transports', slow_pause)
+        native.transport.call.side_effect = venue
+        attempt = asyncio.create_task(native.market._execute_order_cancel(order))
+        try:
+            await asyncio.wait_for(venue_called.wait(), 2)
+            attempt.cancel()
+            await asyncio.wait_for(recording.wait(), 2)
+            attempt.cancel()
+            await asyncio.sleep(0)
+            assert not attempt.done()
+            assert await asyncio.wait_for(native.market._execute_order_cancel(order), 2) is None
+            native.transport.call.assert_awaited_once()
+        finally:
+            release.set()
+            await asyncio.gather(attempt, return_exceptions=True)
+        assert attempt.cancelled()
+        assert recovery.status['reason_code'] == 'cancel_outcome_unknown'
+        with native.manager.get_new_session() as db:
+            assert db.get(SubmissionAttempt, order.client_order_id).state == 'uncertain'
+        native.transport.call.side_effect = accept_native_order
+        assert await native.market._execute_order_cancel(order) == order.client_order_id
+        assert native.transport.call.await_count == 2
 
     native.loop.run_until_complete(exercise())
 
