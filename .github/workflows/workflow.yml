@@ -46,6 +46,12 @@ jobs:
     name: Stable tests and coverage
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUNBUFFERED: '1'
+      PYTHONFAULTHANDLER: '1'
+      # Pytest usually reports the 120s test timeout. If it cannot, dump the stacks and exit.
+      STABLE_PYTEST_OPTS: '-v -rs --durations=20 -o faulthandler_timeout=150 -o faulthandler_exit_on_timeout=true'
     defaults:
       run:
         shell: bash -el {0}
@@ -88,10 +94,8 @@ jobs:
             pre-commit run --files $(git diff --name-only HEAD~1)
           fi
 
-      - name: Run stable tests and calculate coverage
-        env:
-          PYTHONUNBUFFERED: '1'
-          PYTHONFAULTHANDLER: '1'
+      - name: Run stable core tests
+        timeout-minutes: 15
         run: |
           pytest --version
           coverage --version
@@ -99,16 +103,27 @@ jobs:
           df -h .
           coverage erase
 
-          # Collect and run connectors separately to bound the work in each Python process.
-          echo 'Running stable tests outside the connector directory'
-          PYTEST_ADDOPTS="-rs --durations=20 --junitxml=$RUNNER_TEMP/backend-core.xml" \
-            make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=--ignore=test/hummingbot/connector
-          echo 'Running stable connector tests'
-          PYTEST_ADDOPTS="-rs --durations=20 --junitxml=$RUNNER_TEMP/backend-connectors.xml" \
+          PYTEST_ADDOPTS="$STABLE_PYTEST_OPTS --junitxml=$RUNNER_TEMP/backend-core.xml" \
+            make test COVERAGE_RUN_ARGS=--parallel-mode \
+              PYTEST_ARGS='--ignore=test/hummingbot/connector --ignore=test/hummingbot/strategy_v2'
+
+      # Run Strategy V2 in a fresh interpreter to isolate it from the earlier tests.
+      - name: Run stable Strategy V2 tests
+        timeout-minutes: 10
+        run: |
+          PYTEST_ADDOPTS="$STABLE_PYTEST_OPTS --junitxml=$RUNNER_TEMP/backend-strategy-v2.xml" \
+            make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/strategy_v2
+
+      - name: Run stable connector tests
+        timeout-minutes: 15
+        run: |
+          PYTEST_ADDOPTS="$STABLE_PYTEST_OPTS --junitxml=$RUNNER_TEMP/backend-connectors.xml" \
             make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/connector
 
+      - name: Combine coverage and check for skipped tests
+        run: |
           coverage combine
-          python - "$RUNNER_TEMP/backend-core.xml" "$RUNNER_TEMP/backend-connectors.xml" <<'PY'
+          python - "$RUNNER_TEMP/backend-core.xml" "$RUNNER_TEMP/backend-strategy-v2.xml" "$RUNNER_TEMP/backend-connectors.xml" <<'PY'
           import sys
           from xml.etree import ElementTree
 
