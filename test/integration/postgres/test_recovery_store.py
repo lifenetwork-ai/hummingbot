@@ -246,9 +246,13 @@ def test_recovery_idempotency_receipt_belongs_to_requesting_admin(recovering, ac
 
     receipt = store.request(action, 'first-admin', payload, ADMIN, 'original')
     other_admin = Principal('basic:other', 'basic', 'admin')
-    with pytest.raises(ControlConflict, match='recovery_actor_changed'):
-        store.request(action, 'first-admin', payload, other_admin, 'cross-admin-replay')
-    assert store.request(action, 'first-admin', payload, ADMIN, 'retry')['id'] == receipt['id']
+    with store.engine.begin() as blocker:
+        blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+        assert store.request(action, 'first-admin', payload, ADMIN, 'retry')['id'] == receipt['id']
+        with pytest.raises(ControlConflict, match='recovery_actor_changed'):
+            store.request(action, 'first-admin', payload, other_admin, 'cross-admin-replay')
+        with pytest.raises(ControlConflict, match='idempotency_key_reused'):
+            store.request(action, 'first-admin', {**payload, 'expected_version': 1}, ADMIN, 'changed-replay')
 
 
 def test_stale_control_or_tampered_confirmation_never_clears_halt(recovering):

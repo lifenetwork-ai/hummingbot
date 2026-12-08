@@ -352,10 +352,9 @@ class RecoveryStore:
         digest = hashlib.sha256(json.dumps(dict(action=action, payload=payload), sort_keys=True).encode()).hexdigest()
         with self.engine.begin() as connection:
             actor = self.access.authorize(connection, principal, 'admin')
-            if action not in CHECK_ACTIONS:
-                prior = self._existing_request(connection, key, digest, actor)
-                if prior is not None:
-                    return prior
+            prior = self._existing_request(connection, key, digest, actor)
+            if prior is not None:
+                return prior
             state = self._state(connection, lock=True)
             # Another caller can commit the same key while we wait for authority.
             prior = self._existing_request(connection, key, digest, actor)
@@ -547,7 +546,7 @@ class RecoveryStore:
                 _conflict('recovery_pending_fills_unproven')
 
     @contextmanager
-    def _read_for_finalization(self, transaction, snapshot, verification):
+    def _read_for_finalization(self, transaction, snapshot):
         # The caller keeps the transaction open after validation. Financial
         # writes and COMMIT run outside this pre-write error boundary.
         try:
@@ -555,14 +554,12 @@ class RecoveryStore:
             self._lock_checkpoint_proof(connection, snapshot)
             yield connection
         except (DBAPIError, PoolTimeout) as error:
-            if snapshot.get('mode') == 'verified_checkpoint' and verification.get('segmented'):
-                raise RecoveryFinalReadFailed() from error
-            raise
+            raise RecoveryFinalReadFailed() from error
 
     def finish_check(self, owner, row, snapshot, plan, verification, *, blockers):
         owner.check_owner()
         with ExitStack() as transaction:
-            with self._read_for_finalization(transaction, snapshot, verification) as connection:
+            with self._read_for_finalization(transaction, snapshot) as connection:
                 payload = row['payload']
                 checkpoint = snapshot.get('mode') == 'verified_checkpoint'
                 prepared = self.operation_snapshot(payload, connection) if checkpoint else None
@@ -594,7 +591,7 @@ class RecoveryStore:
     def finish_drawdown(self, owner, row, snapshot, verification, read_marks):
         owner.check_owner()
         with ExitStack() as transaction:
-            with self._read_for_finalization(transaction, snapshot, verification) as connection:
+            with self._read_for_finalization(transaction, snapshot) as connection:
                 current = self.operation_snapshot(row['payload'], connection)
                 if (not verification.get('verified') or not verification.get('segmented')
                         or fingerprint(current) != fingerprint(snapshot)):
@@ -632,7 +629,7 @@ class RecoveryStore:
     def finish_reset(self, owner, row, snapshot, plan, verification):
         owner.check_owner()
         with ExitStack() as transaction:
-            with self._read_for_finalization(transaction, snapshot, verification) as connection:
+            with self._read_for_finalization(transaction, snapshot) as connection:
                 payload = row['payload']
                 checkpoint = snapshot.get('mode') == 'verified_checkpoint'
                 prepared = self.operation_snapshot(payload, connection) if checkpoint else None

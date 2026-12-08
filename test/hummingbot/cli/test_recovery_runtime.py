@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
+from aioresponses import aioresponses
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from hummingbot.cli import recovery_runtime as module
@@ -164,6 +165,30 @@ async def test_drawdown_final_read_only_retries_transient_errors(monkeypatch, ac
             assert not instance.host.owner.allow_new_orders
             assert instance.host.halt_requested is (action == drawdown_rearm.CHECK)
     finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status, retryable', [(504, True), (400, False)])
+async def test_drawdown_book_preserves_http_status_for_retry(monkeypatch, status, retryable):
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    instance, _ = coordinator(monkeypatch, action=drawdown_rearm.CHECK)
+    connector = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_required=False)
+    connector._time_synchronizer.add_time_offset_ms_sample(0)
+    reader = RecoveryReader(connector)
+    instance.readers['okx'] = reader
+    snapshot = {'positions': [dict(controller_id='spot', connector_name='okx', trading_pair='BTC-USDT', amount='1')]}
+    url = await connector._api_request_url(path_url=drawdown_rearm.BOOK_PATH, is_auth_required=False)
+    try:
+        with aioresponses() as exchange:
+            exchange.get(url + '?instId=BTC-USDT&sz=1', status=status, body='<html>Error</html>', content_type='text/html')
+            with pytest.raises(OSError, match=f'HTTP status is {status}') as error:
+                await instance._drawdown_marks(snapshot)
+        assert module.transient_read(error.value) is retryable
+    finally:
+        await reader.close()
         await instance.close()
 
 

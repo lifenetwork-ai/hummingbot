@@ -145,7 +145,7 @@ class RecoveryCoordinator:
                 from hummingbot.cli.credential_runtime import retryable_credential_load
                 from hummingbot.cli.funding_observer import FundingDrainTimeout
                 retry_credentials = isinstance(error, FundingDrainTimeout) or retryable_credential_load(error)
-            retry_proof = ((self.segmented or self.stage == 'exchange_proof') and (not self.finalizing or final_read_failed)
+            retry_proof = ((final_read_failed or (not self.finalizing and (self.segmented or self.stage == 'exchange_proof')))
                            and (retry_storage or transient_read(error) or code == 'recovery_exchange_unavailable'))
             if self.active_row is not None and (retry_credentials or retry_snapshot or retry_check or retry_proof):
                 stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_storage
@@ -409,7 +409,7 @@ class RecoveryCoordinator:
             symbol = pair + '-SWAP' if connector == 'okx_perpetual' else pair
             limit = ('GET-' if connector == 'okx_perpetual' else '') + drawdown_rearm.BOOK_PATH
             response = await reader._api_get(path_url=drawdown_rearm.BOOK_PATH, params={'instId': symbol, 'sz': '1'},
-                                             is_auth_required=False, limit_id=limit, return_err=True)
+                                             is_auth_required=False, limit_id=limit)
             return identity, drawdown_rearm.book_mark(response)
 
         tasks = [asyncio.create_task(read(identity, *market))
