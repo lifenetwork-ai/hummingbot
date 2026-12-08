@@ -677,7 +677,17 @@ class MarketDataProvider:
                         # A subscription can succeed before its initial snapshot fails.
                         self._schedule_reference_release(key)
         pairs = list(dict.fromkeys(trading_pairs))
-        return dict(zip(pairs, await asyncio.gather(*(acquire(pair) for pair in pairs))))
+        tasks = [asyncio.create_task(acquire(pair)) for pair in pairs]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            # A failed pair must not leave its peers holding reference locks.
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.wait(tasks)
+            raise
+        return dict(zip(pairs, results))
 
     async def release_order_books(self, connector_name: str, trading_pairs: List[str], consumer: object):
         """Release reference books owned by the given controller."""

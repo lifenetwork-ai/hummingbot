@@ -1038,19 +1038,23 @@ class ServiceHost:
                 # Keep the prepared target until the market pause is durable
                 # and the switch transaction can compare its effective policy.
                 return row
-            promoted, cancelled = await _drain_mm_session_write(partial(
+            observation, cancelled = await _drain_mm_session_write(partial(
                 self.store.finish_profile_switch, owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
                 target_id=target_id, error=error, advisory_lock=self.owner._advisory_lock_exists(),
                 halt_pending=lambda: self.owner.has_pending_risk,
                 candle_deadline=None if error else preparation.candle_deadline,
-                guards_ready=(lambda: preparation.guards_ready) if wait_for_guards else None))
-        if promoted and preparation is not None:
+                guards_ready=(lambda: preparation.guards_ready) if wait_for_guards else None,
+                return_observation=True))
+        if observation and preparation is not None:
             preparation.promoted = True
         if cancelled is not None:
             raise cancelled
-        if promoted is None:
+        if observation is None:
             return row  # Promotion was deferred. Keep the receipt and its prepared market data.
-        if not promoted and preparation is not None:
+        if observation:
+            self.owner.require_owner_connection()
+            return observation  # Cutover rechecks ownership and control again after stopping the old runtime.
+        if preparation is not None:
             self._retire_profile_switch()
         return await self.owner.observe_state()
 

@@ -222,6 +222,34 @@ async def test_failed_profile_cleanup_task_is_reaped_without_stopping_observer()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['trading_rules', 'books'])
+@pytest.mark.parametrize('status', [504, 400])
+async def test_profile_reference_preparation_retries_only_transient_reads(monkeypatch, stage, status):
+    error = OSError(f'HTTP status is {status}.')
+    pair = 'BTC-USDT'
+    refresh_rules = AsyncMock(side_effect=[error, None] if stage == 'trading_rules' else None)
+    connector = SimpleNamespace(is_trading_required=False, trading_rules={}, _update_trading_rules=refresh_rules)
+    acquire = AsyncMock(side_effect=[error, {pair: True}] if stage == 'books' else None,
+                        return_value={pair: True})
+    preparation = profile_switch.ProfileSwitchPreparation.__new__(profile_switch.ProfileSwitchPreparation)
+    preparation.provider = SimpleNamespace(get_connector_with_fallback=lambda _: connector,
+                                           acquire_order_books=acquire)
+    monkeypatch.setattr('hummingbot.core.utils.read_retry.random.uniform', lambda *_: 0)
+
+    operation = preparation._prepare_reference_books('okx', {pair})
+    if status == 504:
+        await asyncio.wait_for(operation, 1)
+        assert refresh_rules.await_count == (2 if stage == 'trading_rules' else 1)
+        assert acquire.await_count == (2 if stage == 'books' else 1)
+    else:
+        with pytest.raises(OSError) as failure:
+            await asyncio.wait_for(operation, 1)
+        assert failure.value is error
+        assert refresh_rules.await_count == 1
+        assert acquire.await_count == int(stage == 'books')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('source', ['guard', 'candles'])
 async def test_manual_switch_keeps_current_orders_if_data_expires_waiting_for_write_scope(source):
     host, controllers, _ = await setup_host()
@@ -286,7 +314,7 @@ async def test_busy_recorder_defers_promotion_but_can_reject_expired_switch(expi
         def promote(**fields):
             assert peer.done() and gate.locked() and fields['error'] is None
             assert fields['candle_deadline'] == 1004
-            return True
+            return {**row, 'control_version': 2}
 
         host.store.finish_profile_switch.side_effect = promote
         await asyncio.wait_for(asyncio.gather(peer, promotion), 2)
@@ -397,7 +425,7 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
     provider.release_order_books = AsyncMock()
     promoted = {**preparing, 'control_version': 2, 'mm_session': next_session.model_dump(mode='json'), 'recovery_state': {}}
     host.owner.check_owner.return_value = promoted
-    host.store.finish_profile_switch.return_value = True
+    host.store.finish_profile_switch.return_value = promoted
     try:
         assert await host.observe_profile_switch(preparing) is preparing
         await asyncio.wait_for(acquired.wait(), 1)
@@ -435,7 +463,7 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
                 entered.set()
                 if calls[0] != loop_thread:
                     assert finish.wait(2)
-                return True
+                return promoted
 
             host.store.finish_profile_switch.side_effect = switch
             switching = asyncio.create_task(host.observe_profile_switch(preparing))
@@ -450,6 +478,46 @@ async def test_profile_preparation_leaves_current_controller_admitted_until_prom
     finally:
         if host.profile_switch is not None:
             await host.profile_switch.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_manual_profile_cutover_supersedes_the_promoted_state(monkeypatch):
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    host.running = True
+    target = MMSession.create(host.mm_session.catalogue, MMSessionRequest(
+        market_mode='both', profile_id='sideways', duration_seconds=3600), rng=random.Random(2))
+    row['recovery_state']['mm_profile_switch'] = dict(
+        version=1, session_id=host.mm_session.id, generation=0, queued_at=1001,
+        target=target.model_dump(mode='json', exclude={'catalogue'}))
+    ready = asyncio.get_running_loop().create_future()
+    ready.set_result(None)
+    preparation = SimpleNamespace(identity=(target.id, 0), task=ready, ready=True, guards_ready=True,
+                                  candles_ready=lambda **_: True, candle_deadline=None,
+                                  promoted=False, automatic=False)
+    host.profile_switch = preparation
+    host.owner.has_pending_risk = False
+    committed = {**row, 'control_version': 2, 'recovery_state': {}, 'mm_session': target.model_dump(mode='json')}
+    stopped = {**committed, 'control_version': 3, 'desired_state': 'stopped'}
+    host.owner.observe_state = AsyncMock(side_effect=[row, stopped])
+    host.owner.prepare = AsyncMock()
+    host.store.finish_profile_switch.return_value = committed
+
+    async def stop_old_runtime(*, keep_market_data):
+        assert keep_market_data and preparation.promoted
+        host.owner.observe_state.assert_awaited_once()
+        host.running = False
+        return True
+
+    host.stop_core = AsyncMock(side_effect=stop_old_runtime)
+    monkeypatch.setattr('hummingbot.core.order_submission_guard.install_guard', MagicMock())
+
+    await host.observe_once()
+
+    host.stop_core.assert_awaited_once_with(keep_market_data=True)
+    assert host.owner.observe_state.await_count == 2
+    assert host.applied_version == 1 and host.start_task is None
+    host.owner.prepare.assert_not_awaited()
 
 
 @pytest.mark.asyncio

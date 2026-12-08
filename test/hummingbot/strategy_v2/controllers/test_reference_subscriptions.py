@@ -11,6 +11,51 @@ from hummingbot.data_feed.market_data_provider import MarketDataProvider
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [OSError, asyncio.CancelledError])
+async def test_reference_acquisition_drains_peer_when_one_pair_fails(failure):
+    provider = MarketDataProvider({'okx': SimpleNamespace(trading_pairs=[])})
+    entered, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    error = failure('reference request interrupted')
+    peer = None
+
+    async def initialize(_name, pair):
+        nonlocal peer
+        if pair == 'BTC-USDT':
+            peer = asyncio.current_task()
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await finish.wait()
+        await entered.wait()
+        raise error
+
+    provider.initialize_order_book = initialize
+    provider.remove_order_book = AsyncMock(return_value=True)
+    pairs = ['BTC-USDT', 'ETH-USDT']
+    consumer = object()
+    batch = asyncio.create_task(provider.acquire_order_books('okx', pairs, consumer))
+    try:
+        await asyncio.wait_for(cleaning.wait(), 1)
+        assert not batch.done()
+        finish.set()
+        with pytest.raises(failure) as result:
+            await asyncio.wait_for(batch, 1)
+        assert result.value is error
+        await asyncio.wait_for(provider.release_order_books('okx', pairs, consumer), 1)
+        assert not provider._reference_book_owned
+    finally:
+        finish.set()
+        if peer is not None and not peer.done():
+            peer.cancel()
+            await asyncio.gather(peer, return_exceptions=True)
+        await asyncio.gather(batch, return_exceptions=True)
+        provider.stop()
+        await provider.wait_closed()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("blocked_channel", "rollback"), [
     ("trades", "ack"), ("books", "ack"), ("books", "write-fails"), ("books", "ack-missing"),
 ], ids=["first-write-already-received", "between-channels", "rollback-write-fails", "rollback-ack-missing"])

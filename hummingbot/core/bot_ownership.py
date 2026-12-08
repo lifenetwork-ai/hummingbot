@@ -48,7 +48,7 @@ from hummingbot.core.order_submission_guard import (
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders, reconcile_open_order_visibility
 from hummingbot.core.submission_admission import QueuedIntent, SubmissionAdmission
 from hummingbot.core.utils.read_retry import shutdown_order_read
-from hummingbot.model.bot_state import BotState
+from hummingbot.model.bot_state import BOT_STATE_OBSERVATION_COLUMNS, BotState
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.db_migration.postgres.connection import (
     IDLE_SESSION_TIMEOUT_SECONDS,
@@ -532,12 +532,7 @@ class BotOwnership:
         elif halt_only:
             columns = (BotState.recovery_state['halt'].label('halt'),)
         else:
-            columns = (
-                BotState.bot_id, BotState.config_file_path, BotState.config_type, BotState.desired_state,
-                BotState.control_version, BotState.acknowledged_version, BotState.owner_uuid, BotState.owner_generation,
-                BotState.heartbeat, BotState.revision, BotState.recovery_state, BotState.mm_session,
-                text('EXTRACT(EPOCH FROM clock_timestamp()) AS database_now'),
-            )
+            columns = BOT_STATE_OBSERVATION_COLUMNS
         statement = select(*columns).where(
             BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
             BotState.owner_generation == self.generation, self._advisory_lock_exists())

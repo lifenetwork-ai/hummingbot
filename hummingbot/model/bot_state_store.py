@@ -15,7 +15,7 @@ from sqlalchemy.exc import OperationalError
 
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.engine_diagnostics import trace_runtime
-from hummingbot.model.bot_state import BotLiquidityCheckpoint, BotState
+from hummingbot.model.bot_state import BOT_STATE_OBSERVATION_COLUMNS, BotLiquidityCheckpoint, BotState
 
 _COVERAGE_BUCKETS = '_coverage_buckets'
 _CHECKPOINT_FIELDS = frozenset((_COVERAGE_BUCKETS, '_coverage_history', '_overview_recovery'))
@@ -523,7 +523,8 @@ class BotStateStore:
         return remaining
 
     def finish_profile_switch(self, *, owner_uuid, owner_generation, target_id, error=None, advisory_lock=None,
-                              halt_pending=None, candle_deadline=None, guards_ready=None):
+                              halt_pending=None, candle_deadline=None, guards_ready=None, return_observation=False):
+        """Settle a switch. The observer can request the state written by a successful promotion."""
         from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS, MMSession
         from hummingbot.model.mm_event import record_transition
 
@@ -597,17 +598,22 @@ class BotStateStore:
                 if candle_deadline is not None:
                     promotion_deadline = min(promotion_deadline, candle_deadline)
                 write = write.where(database_clock < promotion_deadline)
-            updated = connection.execute(write).rowcount
-            if updated != 1 or (not error and halt_pending is not None and halt_pending()):
+            observation = None
+            if return_observation and not error:
+                observation = connection.execute(write.returning(*BOT_STATE_OBSERVATION_COLUMNS)).mappings().first()
+                updated = observation is not None
+            else:
+                updated = connection.execute(write).rowcount == 1
+            if not updated or (not error and halt_pending is not None and halt_pending()):
                 # Roll back the command status or session history along with the switch.
-                stale_candles = (updated != 1 and not error and candle_deadline is not None
+                stale_candles = (not updated and not error and candle_deadline is not None
                                  and connection.scalar(select(database_clock)) >= candle_deadline)
                 connection.rollback()
                 return None if stale_candles else False
             if not error and guards_ready is not None and not guards_ready():
                 connection.rollback()
                 return None
-            return not error
+            return dict(observation) if observation is not None else not error
 
     def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change,
                           risk_change=None, advisory_lock=None, halt_pending=None, rollover_pending=None):

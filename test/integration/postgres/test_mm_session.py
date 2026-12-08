@@ -88,7 +88,7 @@ def test_continued_random_steps_preserve_anchors_and_record_each_boundary(sessio
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["switch", "rollover", "rollover_pending_account"])
-async def test_session_observer_retries_the_same_transition_after_contention(sessions, operation):
+async def test_session_observer_retries_the_same_transition_after_contention(sessions, operation, monkeypatch):
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings
 
@@ -121,8 +121,18 @@ async def test_session_observer_retries_the_same_transition_after_contention(ses
                 assert await host.observe_profile_switch(row) is row
             assert host.profile_switch is preparation and not preparation.promoted
             assert store.read()["mm_session"]["id"] == session.id
-            promoted = await host.observe_profile_switch(await owner.observe_state())
+            row = await owner.observe_state()
+            with store.engine.begin() as db:
+                db.execute(text("UPDATE bot_state SET acknowledged_version = 1"))
+            read_again = AsyncMock(side_effect=AssertionError("Promotion already proved ownership and returned state"))
+            monkeypatch.setattr(owner, 'observe_state', read_again)
+            promoted = await host.observe_profile_switch(row)
             assert promoted["mm_session"]["id"] == target["session_id"] and preparation.promoted
+            assert promoted["acknowledged_version"] == 1 and promoted["control_version"] == 2
+            assert promoted["owner_uuid"] == owner.owner_uuid and promoted["owner_generation"] == owner.generation
+            assert promoted["database_now"] >= row["database_now"]
+            assert 'mm_profile_switch' not in promoted["recovery_state"]
+            read_again.assert_not_awaited()
             assert len(session_events(store, session.id, event_type="session_switched")["items"]) == 1
             return
 

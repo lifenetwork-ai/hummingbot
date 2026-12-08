@@ -1,5 +1,5 @@
 """Current operational state only; strategy configuration stays in YAML."""
-from sqlalchemy import JSON, BigInteger, CheckConstraint, Column, DateTime, Text, text
+from sqlalchemy import JSON, BigInteger, CheckConstraint, Column, DateTime, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from hummingbot.model import HummingbotBase
@@ -26,6 +26,14 @@ class BotState(HummingbotBase):
     recovery_state = Column(JSONB().with_variant(JSON(), "sqlite"), nullable=False, server_default=text("'{}'"))
     # Effective current MM session only; no session-history or attribution ledger.
     mm_session = Column(JSONB().with_variant(JSON(), "sqlite"))
+
+
+BOT_STATE_OBSERVATION_COLUMNS = (
+    BotState.bot_id, BotState.config_file_path, BotState.config_type, BotState.desired_state,
+    BotState.control_version, BotState.acknowledged_version, BotState.owner_uuid, BotState.owner_generation,
+    BotState.heartbeat, BotState.revision, BotState.recovery_state, BotState.mm_session,
+    func.extract('epoch', func.clock_timestamp()).label('database_now'),
+)
 
 
 class BotLiquidityCheckpoint(HummingbotBase):

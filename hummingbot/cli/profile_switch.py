@@ -5,6 +5,7 @@ import logging
 from controllers.market_making.life_mm import LifeMMConfig, LifeMMController
 from hummingbot.core.mm_session import PROFILE_SWITCH_PREPARE_SECONDS as PREPARE_SECONDS
 from hummingbot.core.startup_history import StartupHistoryRead
+from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.strategy_v2.utils.mm_spread import prepare_natr
 
 
@@ -112,14 +113,24 @@ class ProfileSwitchPreparation:
 
     async def _prepare_reference_books(self, name, pairs):
         connector = self.provider.get_connector_with_fallback(name)
-        if not connector.is_trading_required and not pairs.issubset(connector.trading_rules):
-            await connector._update_trading_rules()
+        refresh_rules = not connector.is_trading_required and not pairs.issubset(connector.trading_rules)
         trading_pairs = sorted(pairs)
+        attempt = 0
         while True:
-            results = await self.provider.acquire_order_books(name, trading_pairs, self)
-            if all(results.get(pair) for pair in trading_pairs):
-                return
-            await asyncio.sleep(.2)
+            try:
+                if refresh_rules:
+                    await connector._update_trading_rules()
+                    refresh_rules = False
+                results = await self.provider.acquire_order_books(name, trading_pairs, self)
+            except Exception as error:
+                if not transient_read(error):
+                    raise
+                attempt += 1
+                await asyncio.sleep(retry_delay(attempt, error))
+            else:
+                if all(results.get(pair) for pair in trading_pairs):
+                    return
+                await asyncio.sleep(.2)
 
     async def _prepare_candles(self):
         configs, required = {}, {}
