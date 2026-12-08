@@ -68,3 +68,30 @@ def test_command_completion_requires_actual_state_and_is_preserved_after_later_c
         assert store.command_by_id(receipt["id"])["status"] == "succeeded"
     finally:
         owner.release()
+
+
+def test_committed_stop_is_succeeded_if_new_start_preempts_status_publication(admin):
+    store, catalogue = admin
+    request = MMSessionRequest(market_mode='spot', profile_id='sideways', duration_seconds=60)
+    first = store.command('first', dict(action='start', expected_version=0), catalogue=catalogue, request=request)
+    older_stop = store.command('older-stop', dict(action='stop', expected_version=1, session_id=first['session_id']),
+                               catalogue=catalogue)
+    stop = store.command('stop', dict(action='stop', expected_version=2, session_id=first['session_id']), catalogue=catalogue)
+    owner = BotOwnership(store.engine, store.bot_id)
+    assert owner.try_acquire()
+    try:
+        fence = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation)
+        stopped = store.store.update_mm_session(**fence, version=3, session_id=first['session_id'], generation=2,
+                                                change=lambda session, now: setattr(session, 'status', 'stopped'))
+        assert stopped.status == 'stopped'
+        restart = store.command('restart', dict(action='start', expected_version=3), catalogue=catalogue, request=request)
+        idle_engine = dict(strategy_running=False, clock_running=False)
+        assert not store.store.publish(**fence, version=3, status=dict(phase='stopped', running=False, engine=idle_engine))
+        assert store.store.publish(**fence, version=4, status=dict(phase='starting', running=False, engine=idle_engine))
+
+        assert store.command_by_id(restart['id'])['status'] == 'applying'
+        assert store.command_by_id(older_stop['id'])['status'] == 'superseded'
+        receipt = store.command_by_id(stop['id'])
+        assert receipt['status'] == 'succeeded' and receipt['error'] is None
+    finally:
+        owner.release()

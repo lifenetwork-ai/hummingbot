@@ -4,6 +4,10 @@ import os
 import time
 
 
+class FundingDrainTimeout(RuntimeError):
+    pass
+
+
 class FundingObserver:
     def __init__(self, bot_id, availability, log):
         from hummingbot.client.config.defaults import DEFAULT_ENV_CONFIG
@@ -111,12 +115,14 @@ class FundingObserver:
             await asyncio.gather(self.task, return_exceptions=True)
 
     async def credentials_changed(self):
-        if self.task is not None and not self.task.done():
-            self.task.cancel()
+        task = self.task
+        if task is not None and not task.done():
+            if not task.cancelling():
+                task.cancel()
             # A cancelled batch can still be draining a bounded PostgreSQL commit.
-            done, _ = await asyncio.wait({self.task}, timeout=5)
+            done, _ = await asyncio.wait({task}, timeout=5)
             if not done:
-                raise RuntimeError("Funding credential consumer did not detach")
+                raise FundingDrainTimeout("Funding credential consumer did not detach")
         self.task = self.sync = None
         self.configured = False
         self.next_poll = 0

@@ -7,12 +7,13 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from sqlalchemy import func, select, tuple_, update
+from sqlalchemy import case, func, select, tuple_, update
 from sqlalchemy.orm import Session
 
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
+from hummingbot.model.mm_event import MMEvent
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.trade_fill import TradeFill
@@ -339,13 +340,19 @@ class AdminStore:
         """Persist outcome with the owner's status; acknowledgement alone is not success."""
         pending = (AdminCommand.bot_id == bot_id, AdminCommand.status.in_(("accepted", "applying")),
                    AdminCommand.action.in_(("start", "switch", "stop")))
-        superseded = (update(AdminCommand).where(*pending, AdminCommand.effective_version < version).values(
-            status="superseded", error="newer_control_version", updated_at=func.clock_timestamp())
-            .returning(AdminCommand.id).cte('superseded_commands'))
+        # A new Start can follow the committed terminal transition before the
+        # owner publishes Stop. The matching event proves that Stop completed.
+        completed_stop = ((AdminCommand.action == "stop") & select(MMEvent.id).where(
+            MMEvent.bot_id == AdminCommand.bot_id, MMEvent.session_id == AdminCommand.session_id,
+            MMEvent.control_version == AdminCommand.effective_version, MMEvent.event_type == "session_stopped").exists())
+        older = (update(AdminCommand).where(*pending, AdminCommand.effective_version < version).values(
+            status=case((completed_stop, "succeeded"), else_="superseded"),
+            error=case((completed_stop, None), else_="newer_control_version"), updated_at=func.clock_timestamp())
+            .returning(AdminCommand.id).cte('completed_older_commands'))
         # The older and current versions are disjoint. PostgreSQL can retire
         # older receipts and find the current receipt in one round trip.
         current = (select(AdminCommand.id, AdminCommand.action, AdminCommand.session_id)
-                   .where(*pending, AdminCommand.effective_version == version).add_cte(superseded))
+                   .where(*pending, AdminCommand.effective_version == version).add_cte(older))
         command = connection.execute(current).mappings().first()
         if command is None:
             return

@@ -1274,26 +1274,49 @@ async def test_profile_handoff_retries_transient_credential_load_only_while_requ
 
 
 @pytest.mark.asyncio
-async def test_stop_retries_only_its_terminal_write_before_acknowledging():
+@pytest.mark.parametrize('halt_during_retry', [False, True])
+async def test_stop_retries_only_its_terminal_write_before_acknowledging(halt_during_retry):
     from hummingbot.core.control_errors import ControlConflict
 
     host, controllers, _ = await setup_host()
     row = running_row(host, controllers, now=1001)
     row.update(desired_state='stopped', control_version=2)
     row['mm_session'].update(status='stopping', generation=1)
-    host.stop_core = AsyncMock(return_value=True)
     host.publish_status = AsyncMock()
     stopped = MMSession.model_validate({**row['mm_session'], 'status': 'stopped'})
     host._update_mm_session = AsyncMock(side_effect=[ControlConflict('recorder busy'), stopped])
+
+    async def stop_core():
+        host.running = host.owner.allow_new_orders = False
+        host.hb.trading_core.strategy = None
+        host.hb.trading_core.connector_manager.connectors.clear()
+        host.hb.trading_core._is_running = False
+        return True
+
+    async def flush_halt():
+        host.owner.has_pending_halt = False
+        host.owner.observe_halt.return_value = True
+        row['recovery_state']['halt'] = True
+
+    host.stop_core = AsyncMock(side_effect=stop_core)
+    host.owner.flush_pending_halt = AsyncMock(side_effect=flush_halt)
 
     await host.observe_once()
     host.stop_core.assert_awaited_once()
     host.publish_status.assert_not_awaited()
     assert host.mm_session.status == 'stopping'
+    if halt_during_retry:
+        host.owner.has_pending_halt = True
+        await host.observe_once()
+        host.owner.flush_pending_halt.assert_awaited_once()
+        assert host.phase == 'halted' and row['recovery_state']['halt']
+        host.publish_status.assert_not_awaited()
     await host.observe_once()
     host.stop_core.assert_awaited_once()
     host.validate_selection.assert_awaited_once()
     assert host.mm_session is stopped and host._update_mm_session.await_count == 2
+    assert host.phase == ('halted' if halt_during_retry else 'stopped')
+    assert not host.owner.allow_new_orders
     host.publish_status.assert_awaited_once_with(2)
 
 
@@ -1348,6 +1371,47 @@ async def test_managed_stop_finishes_while_observational_reader_drains():
     finally:
         release.set()
         await asyncio.gather(reader, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_start_retries_after_funding_commit_outlasts_drain_deadline():
+    from hummingbot.core.funding_sync import commit_funding_checkpoint
+
+    host, controllers, _ = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    session = MMSession.create(host.mm_session.catalogue, host.mm_session.request, rng=random.Random(2))
+    row.update(control_version=2, mm_session=session.model_dump(mode='json'))
+    host.managed_credentials = SimpleNamespace(loaded=True, reload=AsyncMock(return_value={'okx': 1}))
+    host.stop_core = AsyncMock(return_value=True)
+    host.publish_status = AsyncMock()
+    host.owner.prepare = AsyncMock()
+    host.start_strategy = AsyncMock(return_value=True)
+    writing, release = threading.Event(), threading.Event()
+
+    def commit(*_):
+        writing.set()
+        assert release.wait(15)
+
+    writer = host.funding.task = asyncio.create_task(
+        commit_funding_checkpoint(SimpleNamespace(commit=commit), 'owner', 1, [], {}))
+    try:
+        assert await asyncio.to_thread(writing.wait, 2)
+        await host.observe_once()
+        assert host.phase == 'credential_waiting' and host._credential_retry_at is not None
+        assert not writer.done()
+        host.owner.prepare.assert_not_awaited()
+        host.managed_credentials.reload.assert_not_awaited()
+
+        release.set()
+        await asyncio.gather(writer, return_exceptions=True)
+        host._credential_retry_at = time.monotonic() - 1
+        await host.observe_once()
+        assert host.phase == 'starting' and await host.start_task
+        host.managed_credentials.reload.assert_awaited_once()
+        host.owner.prepare.assert_awaited_once_with(2, 'life_mm_profiles.yaml')
+    finally:
+        release.set()
+        await asyncio.gather(writer, return_exceptions=True)
 
 
 @pytest.mark.asyncio

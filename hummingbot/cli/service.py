@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
+from hummingbot.cli.funding_observer import FundingDrainTimeout, FundingObserver
 from hummingbot.core.engine_diagnostics import EngineDiagnostics, trace_runtime
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
 from hummingbot.core.reporting import verified_account_identity
@@ -158,7 +159,6 @@ class ServiceHost:
         self._published_lifecycle = None
         self.reconciliation_task = None
         self.next_check_poll = 0
-        from hummingbot.cli.funding_observer import FundingObserver
         from hummingbot.cli.service_observations import ServiceObservations
         self.log = logging.getLogger(__name__)
         self.observations = ServiceObservations()
@@ -1310,11 +1310,7 @@ class ServiceHost:
                 elif self.managed_credentials is not None:
                     previous_versions = self.managed_credentials.versions.copy() if keep_market_data else None
                     keep_funding = keep_market_data and not operation
-                    try:
-                        await self.detach_credential_readers(keep_funding=keep_funding)
-                    except ReconciliationDrainTimeout:
-                        retryable_credential_failure = True
-                        raise
+                    await self.detach_credential_readers(keep_funding=keep_funding)
                     if operation.get("action") == "credentials_set":
                         from hummingbot.model.credential_store import CredentialStore
                         if not await self.managed_credentials.call(CredentialStore(self.store).claim_set,
@@ -1383,7 +1379,8 @@ class ServiceHost:
             except Exception as error:
                 if keep_market_data and not await self.stop_core():
                     raise RuntimeError('Prepared market cleanup did not complete.') from error
-                if retryable_credential_failure and self._may_retry_credential_load(row):
+                reader_draining = isinstance(error, (FundingDrainTimeout, ReconciliationDrainTimeout))
+                if (retryable_credential_failure or reader_draining) and self._may_retry_credential_load(row):
                     # Retry with the current control, session and owner fences.
                     self.owner.allow_new_orders = False
                     delay = self.availability.fail("configuration", "configuration_unavailable", error, retry=True)
@@ -1399,9 +1396,11 @@ class ServiceHost:
                 self.availability.fail("configuration", "configuration_unavailable", error, operator=True)
                 self.phase, self.error = "halted", type(error).__name__
                 self.log.error("Configuration bootstrap failed type=%s version=%s", self.error, version)
-        if (self.phase == "stopped" and row["desired_state"] == "stopped"
+        if (row["desired_state"] == "stopped" and not self.running
+                and (self.applied_version, self.applied_mm_identity) == (version, mm_identity)
                 and self.mm_session is not None and self.mm_session.status == "stopping"):
-            # Cleanup already completed. Retry just its durable transition before acknowledging Stop.
+            # The applied intent already drained the runtime. HALT can change
+            # the service phase while the terminal session write is being retried.
             try:
                 self.mm_session = await self._update_mm_session(
                     owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=version,
