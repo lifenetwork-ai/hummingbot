@@ -1,4 +1,5 @@
 """Demo risk re-arm exercises the real API, worker and PostgreSQL proof."""
+import asyncio
 import base64
 import json
 import time
@@ -9,7 +10,7 @@ from test.hummingbot.core.test_segmented_recovery import Venue
 from test.integration.postgres.test_checkpoint_recovery import seed_checkpoint
 from test.integration.postgres.test_managed_service import call
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
-from test.integration.postgres.test_segmented_recovery import complete_proof
+from test.integration.postgres.test_segmented_recovery import complete_proof, recovery_host
 from test.integration.postgres.test_service import eventually, start_service, terminate, wait_for_startup
 
 import pytest
@@ -17,9 +18,11 @@ import yaml
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from hummingbot.cli import recovery_runtime
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core import drawdown_rearm
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
+from hummingbot.core.segmented_recovery import verify_segment
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.position import Position
@@ -83,6 +86,49 @@ async def test_slow_valid_drawdown_marks_fit_the_postgres_transaction_deadline(r
     assert store.state.read()['recovery_state']['halt'] and not owner.allow_new_orders
     with store.engine.connect() as connection:
         assert connection.exec_driver_sql('SHOW idle_in_transaction_session_timeout').scalar_one() == '5s'
+
+
+@pytest.mark.asyncio
+async def test_cancelled_drawdown_mark_read_releases_financial_locks(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_drawdown(store.state, existing_binding=False)
+    assert store.state.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=0,
+                               status={'phase': 'halted', 'running': False}, save_balances=False)
+    request = store.request(drawdown_rearm.CHECK, 'cancel-marks', {'expected_version': 0}, ADMIN, 'cancel-marks')
+    instance, venue = recovery_host(store, owner).recovery_coordinator, Venue(0)
+    entered, release, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def proof(snapshot, readers, lookup, progress, save, **kwargs):
+        return await verify_segment(snapshot, {'okx': venue}, lookup, progress, save, **kwargs)
+
+    async def marks(snapshot):
+        entered.set()
+        try:
+            await release.wait()
+        finally:
+            drained.set()
+
+    monkeypatch.setattr(recovery_runtime, 'verify_segment', proof)
+    monkeypatch.setattr(instance, '_drawdown_marks', marks)
+    task = asyncio.create_task(instance.run(request['id']))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=2)
+        assert task in done and drained.is_set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with store.engine.begin() as connection:
+            connection.exec_driver_sql('LOCK TABLE orders IN ROW EXCLUSIVE MODE NOWAIT')
+        receipt = store.get(request['id'])
+        assert receipt['status'] == 'applying' and receipt['result'].get('confirmation_token') is None
+        assert store.state.read()['recovery_state']['halt'] and not owner.allow_new_orders
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await instance.close()
 
 
 def test_drawdown_rearm_requires_fresh_safe_review_and_leaves_the_bot_stopped(pg_engine, tmp_path, monkeypatch):

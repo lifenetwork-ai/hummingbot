@@ -4,11 +4,14 @@ import hashlib
 import time
 from copy import deepcopy
 
-from hummingbot.connector.credential_adapters import OKXCredentialAdapter
+from aiohttp import ClientResponseError
+
+from hummingbot.connector.credential_adapters import OKX_CREDENTIAL_REJECTION_CODES, OKXCredentialAdapter
 from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.checkpoint_recovery import checked_trades, checkpoint_history_route, position_scope, venue_id
 from hummingbot.core.recovery import RecoveryBlocked, decimal, fingerprint
+from hummingbot.core.utils.read_retry import http_status, retryable_http_error
 
 PAGE_SIZE = 100
 PAGE_BUDGET = 100
@@ -94,9 +97,19 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
     async def get(name, path, params=None):
         reader = readers[name]
         limit = ('' if name == 'okx' else 'GET-') + '/api/v5/account/config'
-        result = await asyncio.wait_for(reader._api_get(path_url=path, params=params or {},
-                                                        is_auth_required=True, return_err=True, limit_id=limit), 10)
-        if not isinstance(result, dict) or result.get('code') != '0' or not isinstance(result.get('data'), list):
+        try:
+            result = await asyncio.wait_for(reader._api_get(path_url=path, params=params or {},
+                                                            is_auth_required=True, limit_id=limit), 10)
+        except (OSError, ClientResponseError) as error:
+            if http_status(error) in (401, 403):
+                raise RecoveryBlocked('recovery_credentials_unavailable') from None
+            if retryable_http_error(error):
+                raise RecoveryBlocked('recovery_exchange_unavailable') from None
+            raise
+        code = result.get('code') if isinstance(result, dict) else None
+        if str(code) in OKX_CREDENTIAL_REJECTION_CODES:
+            raise RecoveryBlocked('recovery_credentials_unavailable')
+        if code != '0' or not isinstance(result.get('data'), list):
             raise RecoveryBlocked('recovery_exchange_unavailable')
         return result['data']
 

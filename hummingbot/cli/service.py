@@ -2031,7 +2031,8 @@ class ServiceHost:
                     return False
                 row = self.owner.check_owner()
                 self.owner.store.publish(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
-                                         version=row["control_version"], status=json.loads(json.dumps(self.snapshot(), default=str)), revision=self.revision)
+                                         version=row["control_version"], status=json.loads(json.dumps(self.snapshot(), default=str)),
+                                         revision=self.revision, preserve_liquidity=True)
                 self.owner.release()
             except Exception:
                 self.log.error("Service cleanup incomplete; ownership retained until process exit.")

@@ -1,6 +1,7 @@
 """Stopped-engine recovery coordinator with independent GET-only readers."""
 import asyncio
 import functools
+from concurrent.futures import Future
 
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeout
 
@@ -101,7 +102,7 @@ class RecoveryCoordinator:
     async def call(self, function, *args, **kwargs):
         return await self.work.submit(functools.partial(function, *args, **kwargs), heavy=True)
 
-    async def finish(self, function, *args, **kwargs):
+    async def finish(self, function, *args, cancel_read=None, **kwargs):
         owner = RecoveryOwner(self.host.owner)
         future = self.work.submit(functools.partial(function, owner, *args, **kwargs), heavy=True)
         try:
@@ -110,6 +111,8 @@ class RecoveryCoordinator:
             from hummingbot.connector.markets_recorder import MarketsRecorder
 
             owner.cancel()
+            if cancel_read is not None:
+                cancel_read()
             try:
                 await MarketsRecorder._drain_order_job(future)
             except BaseException:
@@ -367,27 +370,45 @@ class RecoveryCoordinator:
         if risk_rearm:
             self.stage = 'finish_check' if row['action'] == drawdown_rearm.CHECK else 'finish_drawdown_rearm'
             loop = asyncio.get_running_loop()
+            marks_requested = asyncio.Event()
+            marks_result = Future()
 
             async def fresh_marks():
+                await marks_requested.wait()
                 async with asyncio.timeout(drawdown_rearm.FINAL_MARKS_TIMEOUT_SECONDS):
                     result = await verify_segment(snapshot, self.readers, lookup, progress, save)
                     if result != proof:
                         raise RecoveryBlocked('recovery_exchange_changed')
                     return await self._drawdown_marks(snapshot)
 
+            def deliver_marks(task):
+                # Signal completion only after the GETs drain.
+                if task.cancelled():
+                    marks_result.cancel()
+                elif (error := task.exception()) is not None:
+                    marks_result.set_exception(error)
+                else:
+                    marks_result.set_result(task.result())
+
+            marks_task = asyncio.create_task(fresh_marks())
+            marks_task.add_done_callback(deliver_marks)
+
             def read_marks():
-                job = asyncio.run_coroutine_threadsafe(fresh_marks(), loop)
+                loop.call_soon_threadsafe(marks_requested.set)
                 try:
-                    return job.result(timeout=drawdown_rearm.FINAL_MARKS_WORKER_TIMEOUT_SECONDS)
+                    return marks_result.result(timeout=drawdown_rearm.FINAL_MARKS_WORKER_TIMEOUT_SECONDS)
                 except OwnershipLost:
                     raise
                 except Exception as error:
                     # The store calls this before applying any drawdown changes.
                     raise RecoveryFinalReadFailed() from error
-                finally:
-                    job.cancel()
 
-            safe = await self.finish(self.store.finish_drawdown, row, snapshot, proof, read_marks)
+            try:
+                safe = await self.finish(self.store.finish_drawdown, row, snapshot, proof, read_marks, cancel_read=marks_task.cancel)
+            finally:
+                if not marks_task.done() and not marks_task.cancelling():
+                    marks_task.cancel()
+                await asyncio.gather(marks_task, return_exceptions=True)
             self.checkpoint_resume = None
             if not safe or row['action'] == drawdown_rearm.CHECK:
                 return

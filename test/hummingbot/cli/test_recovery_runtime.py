@@ -564,6 +564,46 @@ async def test_perpetual_position_proof_retries_unavailable_exchange_only(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('status,venue_code', [(401, None), (403, None), (200, '50113'), (429, None), (504, None)])
+async def test_segmented_proof_retries_gateway_errors_but_reports_credential_rejections(monkeypatch, status, venue_code):
+    from test.hummingbot.core.test_segmented_recovery import snapshot
+
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    instance, store = coordinator(monkeypatch)
+    data = snapshot(0)
+    data['state'].update(store.snapshot.return_value['state'])
+    store.snapshot.return_value = data
+    connector = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_required=False)
+    connector._time_synchronizer.add_time_offset_ms_sample(0)
+    instance.host.managed_credentials.configs = {'okx': {}}
+    monkeypatch.setattr('hummingbot.connector.credential_adapters.read_only_connector', lambda *_: connector)
+    monkeypatch.setattr(module, 'verify_segment', verify_segment)
+    url = await connector._api_request_url('/api/v5/account/config', is_auth_required=True)
+    response = (dict(payload={'code': venue_code, 'msg': 'CANARY-credential-error'}) if venue_code
+                else dict(body='<html>Error</html>', content_type='text/html'))
+    try:
+        with aioresponses() as exchange:
+            exchange.get(url, status=status, **response)
+            await instance.run('op')
+        if status in (429, 504):
+            store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_exchange_unavailable',
+                                                      stage='waiting_for_exchange')
+            store.fail.assert_not_called()
+        else:
+            store.defer_proof.assert_not_called()
+            store.fail.assert_called_once_with(ANY, 'op', 'recovery_credentials_unavailable')
+        store.finish_check.assert_not_called()
+        assert not instance.host.owner.allow_new_orders
+        assert 'CANARY-credential-error' not in str(instance.host.log.mock_calls)
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_network_failure_sanitizes_error_and_preserves_halt(monkeypatch):
     instance, store = coordinator(monkeypatch)
     module.verify_exchange.side_effect = RuntimeError('CANARY-secret-transport-message')
