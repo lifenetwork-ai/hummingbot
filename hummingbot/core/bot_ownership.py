@@ -2414,6 +2414,38 @@ class BotOwnership:
         pending = iter(orders)
         limiter = limiter if limiter is not None else asyncio.Semaphore(worker_limit)
 
+        async def refresh_order(order):
+            if local_rejection is not None and local_rejection(order):
+                return None
+            if terminal_guard is not None and await asyncio.wait_for(
+                    terminal_guard.refresh_canceled_order(connector, order, retry_deadline=retry_deadline), timeout=10):
+                return None  # Strong status/fills/status proof already applied native fills and terminal state.
+            if local_rejection is not None and local_rejection(order):
+                return None
+            try:
+                status = await asyncio.wait_for(
+                    shutdown_order_read(connector._request_order_status, order, deadline=retry_deadline), timeout=5)
+            except OKXOrderNotFoundError as error:
+                return error
+            if status.exchange_order_id:
+                order.update_exchange_order_id(status.exchange_order_id)
+            recorder = MarketsRecorder.service_recorder_for(connector)
+            if recorder is not None and recorder.cleanup_operation_id is not None:
+                await BotOwnership._refresh_cleanup_fills(connector, order, recorder)
+                await connector._order_tracker.process_order_update(status, cleanup_history_checked=True)
+                return None
+            fills = await asyncio.wait_for(
+                shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
+            recorder = MarketsRecorder.service_recorder_for(connector)
+            for fill in fills:
+                if recorder is not None:
+                    await connector._order_tracker.apply_trade_update(fill)
+                else:
+                    connector._order_tracker.process_trade_update(fill)
+            # Apply fills before terminal state for each individual order.
+            await connector._order_tracker.process_order_update(status)
+            return None
+
         async def refresh():
             for order in pending:
                 if cancellation is not None and not (order.is_done and order.exchange_order_id):
@@ -2421,43 +2453,16 @@ class BotOwnership:
                     # barrier. A waiter must not consume a shared read slot.
                     await asyncio.shield(cancellation)
                 async with limiter:
-                    if local_rejection is not None and local_rejection(order):
-                        continue
-                    if terminal_guard is not None and await asyncio.wait_for(
-                            terminal_guard.refresh_canceled_order(connector, order, retry_deadline=retry_deadline), timeout=10):
-                        continue  # Strong status/fills/status proof already applied native fills and terminal state.
-                    if local_rejection is not None and local_rejection(order):
-                        continue
-                    try:
-                        status = await asyncio.wait_for(
-                            shutdown_order_read(connector._request_order_status, order, deadline=retry_deadline), timeout=5)
-                    except OKXOrderNotFoundError:
-                        # The create coroutine may reject this exact object at
-                        # the final send gate while the status GET is awaiting
-                        # a response. Only positive, terminal no-send evidence
-                        # can replace readback; not-found alone proves nothing.
-                        if local_rejection is not None and local_rejection(order):
-                            continue
-                        if wait_for_local_rejection is not None and await wait_for_local_rejection(order):
-                            continue
-                        raise
-                    if status.exchange_order_id:
-                        order.update_exchange_order_id(status.exchange_order_id)
-                    recorder = MarketsRecorder.service_recorder_for(connector)
-                    if recorder is not None and recorder.cleanup_operation_id is not None:
-                        await BotOwnership._refresh_cleanup_fills(connector, order, recorder)
-                        await connector._order_tracker.process_order_update(status, cleanup_history_checked=True)
-                        continue
-                    fills = await asyncio.wait_for(
-                        shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
-                    recorder = MarketsRecorder.service_recorder_for(connector)
-                    for fill in fills:
-                        if recorder is not None:
-                            await connector._order_tracker.apply_trade_update(fill)
-                        else:
-                            connector._order_tracker.process_trade_update(fill)
-                    # Apply fills before terminal state for each individual order.
-                    await connector._order_tracker.process_order_update(status)
+                    not_found = await refresh_order(order)
+                if not_found is None:
+                    continue
+                # The send gate may have rejected this order while the venue read
+                # was in flight. Wait for durable no-send evidence without a REST slot.
+                if local_rejection is not None and local_rejection(order):
+                    continue
+                if wait_for_local_rejection is not None and await wait_for_local_rejection(order):
+                    continue
+                raise not_found
 
         workers = [asyncio.create_task(refresh()) for _ in range(min(worker_limit, len(orders)))]
         try:

@@ -1286,11 +1286,15 @@ class AutomaticOrderRecovery:
         if self.active and self.task is None and time.monotonic() >= self.next_poll:
             self.task = asyncio.create_task(self.step(core))
 
-    async def close(self):
-        if self.task is not None:
-            self.task.cancel()
-            done, pending = await asyncio.wait({self.task}, timeout=1)
+    async def close(self, *, deadline=None):
+        task = self.task
+        if task is not None:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+            timeout = 1 if deadline is None else max(0, deadline - asyncio.get_running_loop().time())
+            done, pending = await asyncio.wait({task}, timeout=timeout)
             if pending:
                 raise RuntimeError('Automatic reconciliation did not drain; retain ownership until process exit')
             await asyncio.gather(*done, return_exceptions=True)
-            self.task = None
+            if self.task is task:
+                self.task = None

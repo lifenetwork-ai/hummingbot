@@ -59,6 +59,36 @@ async def entered(event):
 
 
 @pytest.mark.asyncio
+async def test_recovery_close_keeps_a_draining_task_when_the_deadline_expires():
+    recovery = module.AutomaticOrderRecovery(None)
+    started, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def read():
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+
+    task = recovery.task = asyncio.create_task(read())
+    loop = asyncio.get_running_loop()
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        with pytest.raises(RuntimeError, match='Automatic reconciliation did not drain'):
+            await asyncio.wait_for(recovery.close(deadline=loop.time()), .25)
+        assert draining.is_set() and not task.done() and recovery.task is task
+        release.set()
+        await recovery.close(deadline=loop.time() + 2)
+        assert task.cancelled() and task.cancelling() == 1 and recovery.task is None
+    finally:
+        release.set()
+        if not task.done() and not task.cancelling():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_terminal_read_services_loop_before_database_returns(monkeypatch):
     recovery, owner, connector, order, update, threads, closed = setup(monkeypatch)
     in_read, release = threading.Event(), threading.Event()

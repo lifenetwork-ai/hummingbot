@@ -1380,6 +1380,93 @@ def running_row(host, controllers, now):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('new_version', [1, 2], ids=['same-credentials', 'changed-credentials'])
+async def test_profile_handoff_only_waits_for_read_only_check_before_replacing_credentials(monkeypatch, new_version):
+    from hummingbot.cli.credential_runtime import ManagedCredentialRuntime
+
+    host, controllers, provider = await setup_host()
+    row = running_row(host, controllers, now=1001)
+    row['mm_session']['generation'] = 1
+    host.profile_switch = SimpleNamespace(
+        promoted=True, identity=(row['mm_session']['id'], 1), automatic=False)
+    host.running = True
+    host.publish_status = AsyncMock()
+    host.start_strategy = AsyncMock(return_value=True)
+    host.owner.prepare = AsyncMock()
+    host.funding.credentials_changed = AsyncMock()
+    monkeypatch.setattr('hummingbot.core.order_submission_guard.install_guard', MagicMock())
+    entered, draining, release, metadata_read = (asyncio.Event() for _ in range(4))
+    loop = asyncio.get_running_loop()
+
+    def metadata():
+        loop.call_soon_threadsafe(metadata_read.set)
+        return [dict(connector='okx', state='active', version=new_version)]
+
+    source = SimpleNamespace(store=SimpleNamespace(metadata=metadata),
+                             load_configs=MagicMock(return_value=({'okx': 'replacement'}, {'okx': new_version})),
+                             verify_configs=AsyncMock(), close=MagicMock())
+    credentials = host.managed_credentials = ManagedCredentialRuntime(host.store)
+    credentials.source, credentials.loaded, credentials.versions = source, True, {'okx': 1}
+    credentials.install = MagicMock()
+
+    async def market(*_args):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+
+    monkeypatch.setattr('hummingbot.core.admin_reconciliation.check_market', market)
+    reports = SimpleNamespace(reconciliation_scope=lambda *_: {'fingerprint': 'same'}, finish_check=MagicMock())
+    host.reconciliation_task = reader = asyncio.create_task(host.run_reconciliation(
+        reports, {'id': 'check', 'payload': {'market': 'spot'}}))
+
+    async def stop_core(*, keep_market_data=False):
+        host.running = False
+        core = host.hb.trading_core
+        core.strategy = None
+        core.retained_market_data_provider = provider if keep_market_data else None
+        if not keep_market_data:
+            host.profile_switch = None
+        return True
+
+    host.stop_core = AsyncMock(side_effect=stop_core)
+    cutover = None
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        cutover = asyncio.create_task(host.observe_once())
+        await asyncio.wait_for(draining.wait(), 2)
+        await asyncio.wait_for(metadata_read.wait(), 2)
+        if new_version == 2:
+            assert not cutover.done()
+            credentials.install.assert_not_called()
+            source.load_configs.assert_not_called()
+            host.start_strategy.assert_not_awaited()
+            release.set()
+        await asyncio.wait_for(cutover, 2)
+        assert await host.start_task
+        if new_version == 1:
+            assert not reader.done()
+            assert host.hb.trading_core.retained_market_data_provider is provider
+            host.stop_core.assert_awaited_once_with(keep_market_data=True)
+            credentials.install.assert_not_called()
+            host.funding.credentials_changed.assert_not_awaited()
+        else:
+            assert reader.cancelled()
+            assert credentials.versions == {'okx': 2}
+            assert host.hb.trading_core.retained_market_data_provider is None
+            assert [entry.kwargs for entry in host.stop_core.await_args_list] == [{'keep_market_data': True}, {}]
+            host.funding.credentials_changed.assert_awaited_once()
+    finally:
+        release.set()
+        if cutover is not None:
+            await asyncio.gather(cutover, return_exceptions=True)
+        await asyncio.gather(reader, return_exceptions=True)
+        await credentials.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('next_intent', ['retry', 'stop', 'stop_cold', 'halt'])
 async def test_profile_handoff_retries_transient_credential_load_only_while_requested(next_intent):
     host, controllers, _ = await setup_host()

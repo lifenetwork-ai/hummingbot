@@ -877,7 +877,7 @@ class ServiceHost:
         self.owner.allow_new_orders = False
         outflow_task = self._cancel_outflow()
         if self.automatic_order_recovery is not None:
-            await self.automatic_order_recovery.close()
+            await self.automatic_order_recovery.close(deadline=deadline)
         strategy = self.hb.trading_core.strategy
         if strategy is not None and isinstance(getattr(getattr(strategy, "config", None), "mm_drawdown_scope", None), dict):
             self.observations.capture_drawdown(strategy, self.availability)
@@ -1344,7 +1344,8 @@ class ServiceHost:
                 elif self.managed_credentials is not None:
                     previous_versions = self.managed_credentials.versions.copy() if keep_market_data else None
                     keep_funding = keep_market_data and not operation
-                    await self.detach_credential_readers(keep_funding=keep_funding)
+                    # A cancelling read-only Check can drain during a same-bundle handoff.
+                    await self.detach_credential_readers(keep_funding=keep_funding, wait_for_reconciliation=not keep_funding)
                     credential_io = True
                     storage = None
                     if operation.get("action") == "credentials_set":
@@ -1358,7 +1359,7 @@ class ServiceHost:
                     # remains responsive and does not confuse this with loop stall.
                     self.observer_wait_until = time.monotonic() + 45
                     try:
-                        options = {"before_replace": self.funding.credentials_changed} if keep_funding else {}
+                        options = {"before_replace": self.detach_credential_readers} if keep_funding else {}
                         versions = await self.managed_credentials.reload(**options)
                         credential_io = False
                         if previous_versions is not None and previous_versions != versions:
@@ -2005,7 +2006,7 @@ class ServiceHost:
     async def _close(self, deadline):
         from hummingbot.core.order_submission_guard import install_guard
         if self.automatic_order_recovery is not None:
-            await self.automatic_order_recovery.close()
+            await self.automatic_order_recovery.close(deadline=deadline)
         if self.recovery_task is not None:
             self.recovery_task.cancel()
             await asyncio.gather(self.recovery_task, return_exceptions=True)

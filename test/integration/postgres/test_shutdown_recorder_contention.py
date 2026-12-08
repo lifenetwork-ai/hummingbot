@@ -32,6 +32,43 @@ def shutdown_host(owned, core):
     return host
 
 
+def test_stop_gives_an_in_flight_automatic_recovery_read_the_shared_deadline(owned, monkeypatch):
+    core = reconciliation_core(owned)
+    core.shutdown = AsyncMock(return_value=True)
+    host = shutdown_host(owned, core)
+    recovery = host.owner.automatic_recovery
+    entered, release = asyncio.Event(), threading.Event()
+
+    def read(connection, *_args, **_kwargs):
+        assert connection.scalar(text('SELECT 1')) == 1
+        owned.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return True
+
+    monkeypatch.setattr('hummingbot.core.automatic_recovery.durable_fills', read)
+
+    async def exercise():
+        recovery.task = reading = asyncio.create_task(recovery._read_durable_fills('order', [], missing_ok=True))
+        stopping = None
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            stopping = asyncio.create_task(host.stop_core(deadline=owned.loop.time() + 8))
+            done, _ = await asyncio.wait({stopping}, timeout=1.1)
+            assert not done and not reading.done()
+            core.shutdown.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(reading, return_exceptions=True)
+            if stopping is not None:
+                outcome, = await asyncio.gather(stopping, return_exceptions=True)
+        assert outcome is True
+        assert recovery.task is None
+        core.shutdown.assert_awaited_once()
+        assert not host.owner.allow_new_orders
+
+    owned.loop.run_until_complete(exercise())
+
+
 async def disconnect_owner_session(owned):
     owner = owned.owner
     physical, owner.connection = owner.connection, None

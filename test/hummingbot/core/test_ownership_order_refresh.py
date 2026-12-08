@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from hummingbot.core.bot_ownership import BotOwnership
+from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
+from hummingbot.core.bot_ownership import PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY, BotOwnership
 
 
 def fixture_orders(count):
@@ -159,3 +160,41 @@ async def test_shutdown_local_rejection_is_rechecked_after_waiting_for_a_read_sl
     connector._request_order_status.assert_not_awaited()
     connector._all_trade_updates_for_order.assert_not_awaited()
     connector._order_tracker.process_order_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('confirmed_unsent', [True, False])
+async def test_waiting_for_local_rejections_leaves_rest_slots_free(confirmed_unsent):
+    count = PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY
+    orders, connector = fixture_orders(count)
+    other_orders, other_connector = fixture_orders(1)
+    limiter = asyncio.Semaphore(count)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    waiters = set()
+    connector._request_order_status = AsyncMock(side_effect=OKXOrderNotFoundError('order not found'))
+    connector._all_trade_updates_for_order = AsyncMock(return_value=[])
+    other_connector._request_order_status = AsyncMock(return_value=SimpleNamespace(exchange_order_id='venue-order'))
+    other_connector._all_trade_updates_for_order = AsyncMock(return_value=[])
+
+    async def wait_for_rejection(order):
+        waiters.add(order.client_order_id)
+        if len(waiters) == count:
+            waiting.set()
+        await release.wait()
+        return confirmed_unsent
+
+    first = asyncio.create_task(BotOwnership._refresh_orders(
+        connector, orders, limiter=limiter, worker_limit=count, wait_for_local_rejection=wait_for_rejection))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        await asyncio.wait_for(BotOwnership._refresh_orders(other_connector, other_orders, limiter=limiter), 2)
+        assert not first.done()
+    finally:
+        release.set()
+        outcome, = await asyncio.gather(first, return_exceptions=True)
+    if confirmed_unsent:
+        assert outcome is None
+    else:
+        assert isinstance(outcome, OKXOrderNotFoundError)
+    connector._all_trade_updates_for_order.assert_not_awaited()
+    other_connector._order_tracker.process_order_update.assert_awaited_once()
