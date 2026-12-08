@@ -4,6 +4,7 @@ import hmac
 import json
 import uuid
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -514,27 +515,39 @@ class RecoveryStore:
             if set(proved) != {(scan, order_id, trade_id) for scan in (0, 1) for order_id, trade_id in keys}:
                 _conflict('recovery_pending_fills_unproven')
 
+    @contextmanager
+    def _read_for_finalization(self, transaction, snapshot, verification):
+        # The caller keeps the transaction open after validation. Financial
+        # writes and COMMIT run outside this pre-write error boundary.
+        try:
+            connection = transaction.enter_context(self.engine.begin())
+            self._lock_checkpoint_proof(connection, snapshot)
+            yield connection
+        except (DBAPIError, PoolTimeout) as error:
+            if snapshot.get('mode') == 'verified_checkpoint' and verification.get('segmented'):
+                raise RecoveryFinalReadFailed() from error
+            raise
+
     def finish_check(self, owner, row, snapshot, plan, verification, *, blockers):
         owner.check_owner()
-        with self.engine.begin() as connection:
-            self._lock_checkpoint_proof(connection, snapshot)
-            # SHARE locks keep the financial snapshot stable while its hash
-            # is streamed. Status publication remains free to update BotState.
-            payload = row['payload']
-            prepared = self.operation_snapshot(payload, connection) if snapshot.get('mode') == 'verified_checkpoint' else None
-            state, actor = self._operation(connection, owner, row, checking=True)
-            if not blockers and (not verification.get('verified')
-                                 or snapshot.get('mode') == 'verified_checkpoint' and
-                                 (plan != snapshot.get('pending_fill_plan', []) or verification.get('scope') != 'verified_checkpoint')):
-                _conflict('recovery_check_unavailable')
-            current = self.operation_snapshot(payload, connection) if prepared is None else prepared
-            if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
-                _conflict('recovery_state_changed')
-            if not blockers:
-                self._complete_segmented_proof(connection, row, snapshot, verification)
-                from hummingbot.core.recovery_terminal import validate_changes
-                validate_changes(snapshot, verification.get('terminal_order_changes', []))
-                self._verified_uncertain_change(snapshot, verification)
+        with ExitStack() as transaction:
+            with self._read_for_finalization(transaction, snapshot, verification) as connection:
+                payload = row['payload']
+                checkpoint = snapshot.get('mode') == 'verified_checkpoint'
+                prepared = self.operation_snapshot(payload, connection) if checkpoint else None
+                state, actor = self._operation(connection, owner, row, checking=True)
+                if not blockers and (not verification.get('verified')
+                                     or checkpoint and (plan != snapshot.get('pending_fill_plan', [])
+                                                        or verification.get('scope') != 'verified_checkpoint')):
+                    _conflict('recovery_check_unavailable')
+                current = self.operation_snapshot(payload, connection) if prepared is None else prepared
+                if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
+                    _conflict('recovery_state_changed')
+                if not blockers:
+                    self._complete_segmented_proof(connection, row, snapshot, verification)
+                    from hummingbot.core.recovery_terminal import validate_changes
+                    validate_changes(snapshot, verification.get('terminal_order_changes', []))
+                    self._verified_uncertain_change(snapshot, verification)
             result = dict(stage='blocked' if blockers else 'review_required', can_recover=not blockers,
                           blockers=blockers, proposed_changes=plan, verification=verification,
                           proposed_order_changes=verification.get('terminal_order_changes', []) if not blockers else [],
@@ -549,23 +562,23 @@ class RecoveryStore:
 
     def finish_drawdown(self, owner, row, snapshot, verification, read_marks):
         owner.check_owner()
-        with self.engine.begin() as connection:
-            self._lock_checkpoint_proof(connection, snapshot)
-            current = self.operation_snapshot(row['payload'], connection)
-            if (not verification.get('verified') or not verification.get('segmented')
-                    or fingerprint(current) != fingerprint(snapshot)):
-                _conflict('recovery_state_changed')
-            self._complete_segmented_proof(connection, row, current, verification)
-            # The full ledger read can take seconds. Read the venue again after
-            # it, while financial rows are stable and the control row is unlocked.
-            marks = read_marks()
-            state, actor = self._operation(connection, owner, row)
-            if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
-                _conflict('recovery_state_changed')
-            checking = row['action'] == drawdown_rearm.CHECK
-            if not checking:
-                self._checked_preview(connection, row['payload'], state, actor=actor, current_snapshot=current,
-                                      confirmed_at=row['created_at'])
+        with ExitStack() as transaction:
+            with self._read_for_finalization(transaction, snapshot, verification) as connection:
+                current = self.operation_snapshot(row['payload'], connection)
+                if (not verification.get('verified') or not verification.get('segmented')
+                        or fingerprint(current) != fingerprint(snapshot)):
+                    _conflict('recovery_state_changed')
+                self._complete_segmented_proof(connection, row, current, verification)
+                # Read the venue again after the ledger scan, while financial
+                # rows are stable and the control row is unlocked.
+                marks = read_marks()
+                state, actor = self._operation(connection, owner, row)
+                if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
+                    _conflict('recovery_state_changed')
+                checking = row['action'] == drawdown_rearm.CHECK
+                if not checking:
+                    self._checked_preview(connection, row['payload'], state, actor=actor, current_snapshot=current,
+                                          confirmed_at=row['created_at'])
             values = drawdown_rearm.valuation({**current, 'state': state}, marks, state['database_now'])
             safe = values['within_limits']
             cause = halt_cause(state['recovery_state'])
@@ -584,11 +597,10 @@ class RecoveryStore:
 
     def finish_reset(self, owner, row, snapshot, plan, verification):
         owner.check_owner()
-        with self.engine.begin() as connection:
-            payload = row['payload']
-            checkpoint = snapshot.get('mode') == 'verified_checkpoint'
-            try:
-                self._lock_checkpoint_proof(connection, snapshot)
+        with ExitStack() as transaction:
+            with self._read_for_finalization(transaction, snapshot, verification) as connection:
+                payload = row['payload']
+                checkpoint = snapshot.get('mode') == 'verified_checkpoint'
                 prepared = self.operation_snapshot(payload, connection) if checkpoint else None
                 state, actor = self._operation(connection, owner, row)
                 # A segmented reset was confirmed when queued. Its separately
@@ -602,12 +614,6 @@ class RecoveryStore:
                         or fill_ids(snapshot) != (check['result'].get('verification') or {}).get('pending_fill_ids', [])):
                     _conflict('recovery_state_changed')
                 self._complete_segmented_proof(connection, row, snapshot, verification)
-            except (DBAPIError, PoolTimeout) as error:
-                if checkpoint and verification.get('segmented'):
-                    raise RecoveryFinalReadFailed() from error
-                raise
-            # Only failures from the reads above can retry. The following
-            # writes and transaction commit can have an uncertain outcome.
             if snapshot.get('uncertain_order') or snapshot.get('uncertain_orders'):
                 self._finish_uncertain_reset(connection, state, row, snapshot, verification, check, actor)
                 owner.check_owner()

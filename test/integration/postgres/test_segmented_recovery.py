@@ -1,4 +1,5 @@
 """Durable paged evidence is never authority until both scans commit fully."""
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from test.hummingbot.core.test_segmented_recovery import Venue
@@ -7,7 +8,7 @@ from test.integration.postgres.test_recovery_store import ADMIN, recovering as _
 
 import pytest
 from sqlalchemy import func, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.recovery import RecoveryBlocked
@@ -15,6 +16,7 @@ from hummingbot.core.segmented_recovery import verify_segment
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
+from hummingbot.model.db_migration.postgres.connection import without_pool_wait
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 from hummingbot.model.recovery_proof import RecoveryProofFill
 from hummingbot.model.recovery_store import RecoveryFinalReadFailed
@@ -270,17 +272,25 @@ async def test_final_reset_rechecks_review_expiry_and_completed_proof(recovering
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('lock', ['ledger', 'control'])
-async def test_reset_preserves_completed_proof_after_postgres_checkpoint_lock_timeout(recovering, monkeypatch, lock):
+@pytest.mark.parametrize('action,fault', [('reset', 'ledger'), ('reset', 'control'), ('reset', 'pool'), ('check', 'ledger')])
+async def test_recovery_preserves_completed_proof_after_postgres_contention(recovering, monkeypatch, action, fault):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     store, owner = recovering
     row, data, venue = begin(store, owner)
     proof = await complete_proof(store, owner, row, data, venue)
-    store.finish_check(owner, row, data, [], proof, blockers=[])
-    token = store.get(row['id'])['result']['confirmation_token']
-    store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'], confirmation_token=token), ADMIN, 'reset')
-    row, data = store.claim(owner), store.snapshot()
-    proof = await complete_proof(store, owner, row, data, venue)
+
+    def finish(row, proof):
+        if action == 'check':
+            store.finish_check(owner, row, data, [], proof, blockers=[])
+        else:
+            store.finish_reset(owner, row, data, [], proof)
+
+    if action == 'reset':
+        store.finish_check(owner, row, data, [], proof, blockers=[])
+        token = store.get(row['id'])['result']['confirmation_token']
+        store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'], confirmation_token=token), ADMIN, 'reset')
+        row, data = store.claim(owner), store.snapshot()
+        proof = await complete_proof(store, owner, row, data, venue)
     progress = store.get(row['id'])['result']['_private']['proof']
     lock_checkpoint = store._lock_checkpoint_proof
 
@@ -288,15 +298,25 @@ async def test_reset_preserves_completed_proof_after_postgres_checkpoint_lock_ti
         connection.execute(text("SET LOCAL lock_timeout = '50ms'"))
         lock_checkpoint(connection, snapshot)
 
-    with monkeypatch.context() as local, store.engine.begin() as blocker:
-        local.setattr(store, '_lock_checkpoint_proof', lock_with_deadline)
-        if lock == 'ledger':
-            blocker.execute(text('LOCK TABLE orders IN ROW EXCLUSIVE MODE'))
-        else:
-            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
-        with pytest.raises(RecoveryFinalReadFailed) as failed:
-            store.finish_reset(owner, row, data, [], proof)
-    assert failed.value.__cause__.orig.pgcode == '55P03'
+    if fault == 'pool':
+        pool = store.engine.pool
+        with ExitStack() as held:
+            for _ in range(pool.size() - pool.checkedout()):
+                held.enter_context(store.engine.connect())
+            assert pool.checkedout() == pool.size()
+            with without_pool_wait(store.engine), pytest.raises(RecoveryFinalReadFailed) as failed:
+                finish(row, proof)
+        assert isinstance(failed.value.__cause__, PoolTimeout)
+    else:
+        with monkeypatch.context() as local, store.engine.begin() as blocker:
+            local.setattr(store, '_lock_checkpoint_proof', lock_with_deadline)
+            if fault == 'ledger':
+                blocker.execute(text('LOCK TABLE orders IN ROW EXCLUSIVE MODE'))
+            else:
+                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            with pytest.raises(RecoveryFinalReadFailed) as failed:
+                finish(row, proof)
+        assert failed.value.__cause__.orig.pgcode == '55P03'
     assert owner.check_owner()['recovery_state']['halt']
     store.defer_proof(owner, row, 'recovery_check_unavailable', waiting_for_storage=True)
     receipt = store.get(row['id'])
@@ -310,9 +330,9 @@ async def test_reset_preserves_completed_proof_after_postgres_checkpoint_lock_ti
     retry = store.claim(owner)
     assert retry['id'] == row['id']
     proof = await complete_proof(store, owner, retry, data, venue)
-    store.finish_reset(owner, retry, data, [], proof)
+    finish(retry, proof)
     assert store.get(row['id'])['status'] == 'succeeded' and evidence_count(store) == 0
-    assert not owner.check_owner()['recovery_state'].get('halt')
+    assert bool(owner.check_owner()['recovery_state'].get('halt')) is (action == 'check')
 
 
 @pytest.mark.asyncio

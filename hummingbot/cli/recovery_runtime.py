@@ -27,6 +27,10 @@ def _io_timeout(error):
     return isinstance(error, DBAPIError) and isinstance(error.orig, DatabaseIOTimeout)
 
 
+def _lost_database_reply(error):
+    return _io_timeout(error) or (isinstance(error, DBAPIError) and error.connection_invalidated)
+
+
 def _retryable_storage_error(error):
     return (_io_timeout(error) or isinstance(error, (PoolTimeout, DatabaseBusy)) or retryable_statement_timeout(error)
             or (isinstance(error, DBAPIError) and not error.connection_invalidated
@@ -140,8 +144,8 @@ class RecoveryCoordinator:
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
             await self.host.owner._read_owner_async(identity_only=True)
-            check_reply_lost = self.stage == 'finish_check' and _io_timeout(error)
-            retry_final_read = final_read_failed and _retryable_storage_error(error)
+            check_reply_lost = self.stage == 'finish_check' and not final_read_failed and _lost_database_reply(error)
+            retry_final_read = final_read_failed and (_retryable_storage_error(error) or _lost_database_reply(error))
             if (self.segmented and (not self.finalizing or check_reply_lost or retry_final_read) and self.active_row is not None
                     and (isinstance(error, (asyncio.TimeoutError, OSError, SQLAlchemyError)) or code == 'recovery_exchange_unavailable')):
                 try:
@@ -149,6 +153,7 @@ class RecoveryCoordinator:
                         # The review may have committed before the connection closed.
                         current = await self.call(self.store.get, operation_id)
                         if current is None or current['status'] != 'applying':
+                            self.checkpoint_resume = None
                             return
                     await self.finish(self.store.defer_proof, self.active_row, code, waiting_for_storage=retry_final_read)
                 except (AccessDenied, ControlConflict) as rejected:
@@ -157,7 +162,8 @@ class RecoveryCoordinator:
                     self.stage = 'defer_proof'
                     error, code = rejected, rejected.code
                 except (SQLAlchemyError, DatabaseBusy) as defer_error:
-                    if not _retryable_storage_error(defer_error):
+                    if not (_retryable_storage_error(defer_error)
+                            or ((retry_final_read or check_reply_lost) and _lost_database_reply(defer_error))):
                         raise
                     self._wait_for_storage(operation_id, 'defer_proof')
                     return
@@ -333,7 +339,6 @@ class RecoveryCoordinator:
             deadline.reschedule(max(deadline.when(), asyncio.get_running_loop().time() + CHECKPOINT_FINALIZATION_SECONDS))
         self.finalizing = True  # A reset can retry only a proven pre-write read failure.
         if risk_rearm:
-            self.checkpoint_resume = None
             self.stage = 'finish_check' if row['action'] == drawdown_rearm.CHECK else 'finish_drawdown_rearm'
             completed = await self.call(self.store.get, row['id'])
             progress = completed['result']['_private']['proof']
@@ -354,12 +359,13 @@ class RecoveryCoordinator:
                     job.cancel()
 
             safe = await self.finish(self.store.finish_drawdown, row, snapshot, proof, read_marks)
+            self.checkpoint_resume = None
             if not safe or row['action'] == drawdown_rearm.CHECK:
                 return
         elif row['action'] == 'recovery_check':
-            self.checkpoint_resume = None
             self.stage = 'finish_check'
             await self.finish(self.store.finish_check, row, snapshot, plan, proof, blockers=[])
+            self.checkpoint_resume = None
             return
         else:
             self.stage = 'finish_reset'

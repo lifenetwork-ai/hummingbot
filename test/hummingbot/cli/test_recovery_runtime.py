@@ -635,13 +635,12 @@ async def test_snapshot_and_confirmation_each_get_an_independent_retry(monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('durable_status', ['applying', 'succeeded', 'read_timeout'])
-async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkeypatch, durable_status):
-    from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
-
+@pytest.mark.parametrize('cause', [DatabaseIOTimeout, OSError], ids=['io-timeout', 'connection-closed'])
+async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkeypatch, durable_status, cause):
     instance, store = coordinator(monkeypatch)
     store.snapshot.return_value['mode'] = 'verified_checkpoint'
     monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value={'verified': True, 'segmented': True}))
-    lost_reply = OperationalError('', {}, DatabaseIOTimeout(), connection_invalidated=True)
+    lost_reply = OperationalError('', {}, cause(), connection_invalidated=True)
     store.finish_check.side_effect = lost_reply
     store.get.return_value = {'status': durable_status}
     if durable_status == 'read_timeout':
@@ -657,9 +656,11 @@ async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', ['response-timeout', 'statement-timeout', 'user-cancel', 'control-lock-timeout'])
-async def test_reset_reuses_completed_proof_after_retryable_final_read_timeout(monkeypatch, fault):
-    instance, store = coordinator(monkeypatch, action='recovery_reset')
+@pytest.mark.parametrize('fault', ['response-timeout', 'statement-timeout', 'user-cancel', 'control-lock-timeout',
+                                   'pool-checkout', 'disconnect-during-read', 'check-ledger-lock'])
+async def test_recovery_reuses_completed_proof_after_retryable_final_read_error(monkeypatch, fault):
+    checking = fault == 'check-ledger-lock'
+    instance, store = coordinator(monkeypatch, action='recovery_check' if checking else 'recovery_reset')
     snapshot = store.snapshot.return_value
     snapshot['mode'] = 'verified_checkpoint'
     progress = {'scan': 2}
@@ -668,28 +669,36 @@ async def test_reset_reuses_completed_proof_after_retryable_final_read_timeout(m
     monkeypatch.setattr(module, 'verify_segment', verifier)
     lost_response = fault == 'response-timeout'
     cause = DatabaseIOTimeout('private detail') if lost_response else RuntimeError('private detail')
-    if fault == 'control-lock-timeout':
+    if fault in ('control-lock-timeout', 'check-ledger-lock'):
         cause.pgcode = '55P03'
-    elif not lost_response:
+    elif fault in ('statement-timeout', 'user-cancel'):
         cause.pgcode = '57014'
         reason = 'user request' if fault == 'user-cancel' else 'statement timeout'
         cause.diag = SimpleNamespace(message_primary=f'canceling statement due to {reason}')
-    error = OperationalError('private query', {}, cause, connection_invalidated=lost_response)
+    error = OperationalError('private query', {}, cause, connection_invalidated=lost_response or fault == 'disconnect-during-read')
 
     def read(payload, connection=None):
         if connection is not None and fault != 'control-lock-timeout':
             raise error
         return snapshot
 
-    def finish(*args):
-        if store.finish_reset.call_count == 1:
-            return RecoveryStore.finish_reset(store, *args)
+    finalizer = store.finish_check if checking else store.finish_reset
+    finalize = RecoveryStore.finish_check if checking else RecoveryStore.finish_reset
+
+    def finish(*args, **kwargs):
+        if finalizer.call_count == 1:
+            return finalize(store, *args, **kwargs)
         return True
 
     store.operation_snapshot.side_effect = read
-    store.finish_reset.side_effect = finish
+    store._read_for_finalization.side_effect = lambda *args: RecoveryStore._read_for_finalization(store, *args)
+    finalizer.side_effect = finish
     if fault == 'control-lock-timeout':
         store._operation.side_effect = error
+    if fault == 'pool-checkout':
+        store.engine.begin.side_effect = PoolTimeout('checkout timed out')
+    if checking:
+        store._lock_checkpoint_proof.side_effect = error
     try:
         await instance.run('op')
         assert store._operation.call_count == (1 if fault == 'control-lock-timeout' else 0)
@@ -699,13 +708,15 @@ async def test_reset_reuses_completed_proof_after_retryable_final_read_timeout(m
             assert store.defer_proof.call_args.kwargs == {'waiting_for_storage': True}
             store.fail.assert_not_called()
             await instance.run('op')
-            assert store.finish_reset.call_count == 2 and store.operation_snapshot.call_count == 2
+            assert finalizer.call_count == 2
+            assert store.operation_snapshot.call_count == (1 if checking or fault == 'pool-checkout' else 2)
             assert verifier.await_args_list[-1].args[3] == progress
-            assert instance.host.applied_version is None
+            if not checking:
+                assert instance.host.applied_version is None
         else:
             store.fail.assert_called_once()
             store.defer_proof.assert_not_called()
-            store.finish_reset.assert_called_once()
+            finalizer.assert_called_once()
         assert 'private detail' not in str(instance.host.log.mock_calls)
     finally:
         await instance.close()

@@ -161,7 +161,8 @@ def test_only_current_owner_can_complete_loading_and_normal_commands_cannot_supe
         assert len(connection.execute(select(AdminAuditEvent).where(AdminAuditEvent.operation_id == receipt["id"])).all()) == 2
 
 
-@pytest.mark.parametrize('fault', ['funding-drain', 'claim-timeout', 'claim-reply-lost', 'finish-timeout', 'finish-reply-lost', 'readback-timeout'])
+@pytest.mark.parametrize('fault', ['funding-drain', 'claim-timeout', 'claim-reply-lost', 'finish-timeout', 'finish-reply-lost', 'readback-timeout',
+                                   'failure-timeout', 'failure-reply-lost', 'failure-readback-timeout'])
 def test_credential_rotation_resumes_same_receipt_after_a_transient_failure(managed, fault):
     import asyncio
     import time
@@ -171,6 +172,7 @@ def test_credential_rotation_resumes_same_receipt_after_a_transient_failure(mana
 
     from hummingbot.cli.funding_observer import FundingDrainTimeout
     from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.credential_encryption import CredentialCryptoError
 
     store, actor, cipher = managed
     owner = BotOwnership(store.engine, store.bot_id)
@@ -181,12 +183,17 @@ def test_credential_rotation_resumes_same_receipt_after_a_transient_failure(mana
         assert store.store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=1,
                                    status={'running': False}, save_balances=False)
         rotation = save(store, actor, cipher, key='rotate', expected_version=1, expected_control_version=1)
+        rejected = fault.startswith('failure-')
         injected = set()
 
         async def call(function, *args, **kwargs):
             name = function.__name__
-            before = {'claim-timeout': 'claim_set', 'finish-timeout': 'finish_set', 'readback-timeout': 'operation'}
-            after = {'claim-reply-lost': 'claim_set', 'finish-reply-lost': 'finish_set', 'readback-timeout': 'finish_set'}
+            before = {'claim-timeout': 'claim_set', 'finish-timeout': 'finish_set', 'readback-timeout': 'operation',
+                      'failure-timeout': 'finish_set', 'failure-readback-timeout': 'operation'}
+            after = {'claim-reply-lost': 'claim_set', 'finish-reply-lost': 'finish_set', 'readback-timeout': 'finish_set',
+                     'failure-reply-lost': 'finish_set', 'failure-readback-timeout': 'finish_set'}
+            if rejected and name == 'finish_set':
+                assert kwargs['error'] == 'credential_decryption_failed'
             if name not in injected and before.get(fault) == name:
                 injected.add(name)
                 raise OperationalError(None, None, DatabaseIOTimeout(), connection_invalidated=True)
@@ -201,6 +208,8 @@ def test_credential_rotation_resumes_same_receipt_after_a_transient_failure(mana
             host, _, _ = await setup_host()
 
             async def load():
+                if rejected:
+                    raise CredentialCryptoError()
                 host.managed_credentials.versions = {'okx': 2}
                 return host.managed_credentials.versions.copy()
 
@@ -221,13 +230,14 @@ def test_credential_rotation_resumes_same_receipt_after_a_transient_failure(mana
 
             await host.observe_once()
             expected_status = {'funding-drain': 'accepted', 'claim-timeout': 'accepted', 'claim-reply-lost': 'applying',
-                               'finish-timeout': 'applying', 'finish-reply-lost': 'succeeded', 'readback-timeout': 'succeeded'}[fault]
+                               'finish-timeout': 'applying', 'finish-reply-lost': 'succeeded', 'readback-timeout': 'succeeded',
+                               'failure-timeout': 'applying', 'failure-reply-lost': 'failed', 'failure-readback-timeout': 'failed'}[fault]
             assert store.operation(rotation['id'])['status'] == expected_status
             reload_count = 0 if fault in ('funding-drain', 'claim-timeout', 'claim-reply-lost') else 1
             assert host.managed_credentials.reload.await_count == reload_count
-            if fault != 'finish-reply-lost':
+            if fault not in ('finish-reply-lost', 'failure-reply-lost'):
                 assert host.phase == 'credential_waiting' and not host.owner.allow_new_orders
-                if expected_status != 'succeeded':
+                if expected_status in ('accepted', 'applying'):
                     assert store.store.read()['recovery_state']['credential_operation']['id'] == rotation['id']
                 assert host._credential_retry_at is not None
                 host._credential_retry_at = time.monotonic() + 60
@@ -235,16 +245,18 @@ def test_credential_rotation_resumes_same_receipt_after_a_transient_failure(mana
                 assert host.managed_credentials.reload.await_count == reload_count
                 host._credential_retry_at = time.monotonic() - 1
                 await host.observe_once()
-            assert host.phase == 'stopped' and not host.owner.allow_new_orders
-            assert host.managed_credentials.versions == {'okx': 2}
-            assert store.operation(rotation['id'])['status'] == 'succeeded'
+            assert host.phase == ('halted' if rejected else 'stopped') and not host.owner.allow_new_orders
+            assert host.managed_credentials.versions == {'okx': 1 if rejected else 2}
+            final = store.operation(rotation['id'])
+            assert final['status'] == ('failed' if rejected else 'succeeded')
+            assert final['error'] == ('credential_decryption_failed' if rejected else None)
             assert not store.store.read()['recovery_state'].get('credential_operation')
             with store.engine.connect() as connection:
                 audit = connection.execute(select(AdminAuditEvent.outcome).where(AdminAuditEvent.operation_id == rotation['id'])).scalars()
-                assert sorted(audit) == ['accepted', 'succeeded']
+                assert sorted(audit) == ['accepted', final['status']]
 
         asyncio.run(observe())
         replay = save(store, actor, cipher, key='rotate', expected_version=1, expected_control_version=1)
-        assert replay['id'] == rotation['id'] and replay['status'] == 'succeeded'
+        assert replay['id'] == rotation['id'] and replay['status'] == ('failed' if rejected else 'succeeded')
     finally:
         owner.release()

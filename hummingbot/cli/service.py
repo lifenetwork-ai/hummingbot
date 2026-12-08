@@ -1129,21 +1129,32 @@ class ServiceHost:
                 and not any(recovery.get(key) for key in ('halt', 'pending_mutations'))
                 and (not operation or (operation.get('action') == 'credentials_set' and row['desired_state'] == 'stopped')))
 
-    async def _finish_credential_set(self, storage, operation, versions):
+    async def _finish_credential_set(self, storage, operation, versions, *, error=None):
         from hummingbot.cli.credential_runtime import retryable_credential_load
 
         try:
             return await self.managed_credentials.call(storage.finish_set, operation['id'], self.owner.owner_uuid,
-                                                       self.owner.generation, versions=versions)
-        except Exception as error:
-            if not retryable_credential_load(error):
+                                                       self.owner.generation, versions=versions, error=error)
+        except Exception as storage_error:
+            if not retryable_credential_load(storage_error):
                 raise
             # On a lost COMMIT reply, the same receipt can already be complete.
             receipt = await self.managed_credentials.call(storage.operation, operation['id'])
-            if (receipt and receipt['status'] == 'succeeded'
-                    and receipt['result']['credential_version'] == operation['version'] == versions.get(operation['connector'])):
-                return True
+            if receipt and receipt['result']['credential_version'] == operation['version']:
+                if error is not None and receipt['status'] == 'failed' and receipt['error'] == error:
+                    return True
+                if error is None and receipt['status'] == 'succeeded' and versions.get(operation['connector']) == operation['version']:
+                    return True
             raise
+
+    async def _wait_for_credential_load(self, row, error):
+        # Recheck the control version and operation before the next attempt.
+        self.owner.allow_new_orders = False
+        delay = self.availability.fail('configuration', 'configuration_unavailable', error, retry=True)
+        self._credential_retry_at = time.monotonic() + delay
+        operation = (row['recovery_state'] or {}).get('credential_operation')
+        self.phase = 'credential_waiting' if operation or row['desired_state'] == 'running' else 'stopped'
+        await self.publish_status(row['control_version'])
 
     @trace_runtime('service.observe')
     async def observe_once(self):
@@ -1403,18 +1414,23 @@ class ServiceHost:
                 from hummingbot.cli.credential_runtime import retryable_credential_load
                 reader_draining = isinstance(error, (FundingDrainTimeout, ReconciliationDrainTimeout))
                 if (reader_draining or (credential_io and retryable_credential_load(error))) and self._may_retry_credential_load(row):
-                    # Retry with the current control, session and owner fences.
-                    self.owner.allow_new_orders = False
-                    delay = self.availability.fail("configuration", "configuration_unavailable", error, retry=True)
-                    self._credential_retry_at = time.monotonic() + delay
-                    self.phase = "credential_waiting" if operation or row['desired_state'] == 'running' else "stopped"
-                    await self.publish_status(version)
+                    await self._wait_for_credential_load(row, error)
                     return
                 if self.managed_credentials is not None and operation.get("action") == "credentials_set":
                     from hummingbot.model.credential_store import CredentialStore
                     code = getattr(error, "code", "credential_load_failed")
-                    await self.managed_credentials.call(CredentialStore(self.store).finish_set,
-                                                        operation["id"], self.owner.owner_uuid, self.owner.generation, versions={}, error=code)
+                    try:
+                        finalized = await self._finish_credential_set(CredentialStore(self.store), operation, {}, error=code)
+                    except Exception as storage_error:
+                        if not retryable_credential_load(storage_error):
+                            raise
+                        if self._may_retry_credential_load(row):
+                            await self._wait_for_credential_load(row, storage_error)
+                            return
+                    else:
+                        if not finalized:
+                            self.applied_version = None
+                            return
                 self.availability.fail("configuration", "configuration_unavailable", error, operator=True)
                 self.phase, self.error = "halted", type(error).__name__
                 self.log.error("Configuration bootstrap failed type=%s version=%s", self.error, version)
