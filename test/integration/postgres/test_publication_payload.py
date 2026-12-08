@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from hummingbot.model.bot_state import BotLiquidityCheckpoint, BotState
@@ -132,6 +133,64 @@ def test_publication_excludes_private_history_before_driver_json_decode(pg_engin
     # publication read does not rewrite or truncate durable restart evidence.
     assert store.read()['status'] == status
     assert store.read_liquidity_checkpoint() == status['mm_liquidity']
+
+
+def test_failed_checkpoint_restore_can_retry_after_normal_publication(pg_engine, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.mm_liquidity import liquidity_view
+
+    status = large_status()
+    frame = status['mm_liquidity']
+    frame['observed_at'] = time.time()
+    session = dict(id=frame['session_id'], generation=frame['generation'], status='stopped')
+    store = prepare(pg_engine, {})
+    with pg_engine.begin() as connection:
+        connection.execute(update(BotState).values(mm_session=session))
+    previous = BotOwnership(pg_engine, 'hummingbot')
+    assert previous.try_acquire()
+    try:
+        assert store.publish(owner_uuid=previous.owner_uuid, owner_generation=previous.generation,
+                             version=0, status=status, save_balances=False)
+    finally:
+        previous.release()
+
+    def fail_checkpoint_read(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith('SELECT') and 'bot_liquidity_checkpoints' in statement:
+            raise OperationalError(statement, None, OSError('transient test checkpoint read'))
+
+    async def observe():
+        host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                           asyncio.Event(), MagicMock())
+        host.owner = BotOwnership(pg_engine, 'hummingbot')
+        assert host.owner.try_acquire()
+        host.phase, host.mm_session = 'stopped', SimpleNamespace(**session)
+        host.snapshot = lambda: dict(phase=host.phase, mm_session=session, mm_liquidity=host.mm_liquidity_state)
+        row = dict(control_version=0, acknowledged_version=0, mm_session=session)
+        try:
+            event.listen(pg_engine, 'before_cursor_execute', fail_checkpoint_read)
+            try:
+                await host.capture_liquidity_observation()
+                assert 'liquidity' in host.availability.incidents
+            finally:
+                event.remove(pg_engine, 'before_cursor_execute', fail_checkpoint_read)
+            await host._publish_observed_status(row)
+            assert store.read_liquidity_checkpoint() == frame
+            assert liquidity_view(store.read(publication=True))['state'] == 'unavailable'
+            await host.capture_liquidity_observation()
+            assert host.mm_liquidity_state == frame and 'liquidity' not in host.availability.incidents
+            host.mm_liquidity_state = {**frame, 'observed_at': time.time()}
+            await host._publish_observed_status(row)
+            await host._drain_publication()
+            assert liquidity_view(store.read(publication=True))['state'] == 'observed'
+        finally:
+            host.owner.release()
+
+    monkeypatch.setattr('hummingbot.core.mm_liquidity.capture_liquidity', lambda host: host.liquidity_observer.frame)
+    asyncio.run(observe())
 
 
 @pytest.mark.parametrize('previous', ['packed', 'inline', 'other_session'])

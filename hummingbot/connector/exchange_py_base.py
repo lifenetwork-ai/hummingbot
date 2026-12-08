@@ -32,6 +32,7 @@ from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.utils.async_utils import safe_ensure_future, safe_gather
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+from hummingbot.core.web_assistant.rest_assistant import RESTErrorPolicy
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.logger import HummingbotLogger
 
@@ -1065,7 +1066,7 @@ class ExchangePyBase(ExchangeBase, ABC):
             params: Optional[Dict[str, Any]] = None,
             data: Optional[Dict[str, Any]] = None,
             is_auth_required: bool = False,
-            return_err: bool = False,
+            return_err: RESTErrorPolicy = False,
             limit_id: Optional[str] = None,
             headers: Optional[Dict[str, Any]] = None,
             **kwargs,

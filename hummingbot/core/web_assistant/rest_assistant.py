@@ -2,7 +2,7 @@ import json
 from asyncio import wait_for
 from contextlib import nullcontext
 from copy import deepcopy
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
 from urllib.parse import urlsplit
 
 from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBase
@@ -16,6 +16,8 @@ from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RES
 from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
 from hummingbot.core.web_assistant.rest_post_processors import RESTPostProcessorBase
 from hummingbot.core.web_assistant.rest_pre_processors import RESTPreProcessorBase
+
+RESTErrorPolicy = Union[bool, Callable[[RESTResponse], Awaitable[bool]]]
 
 
 class RESTAssistant:
@@ -48,7 +50,7 @@ class RESTAssistant:
         data: Optional[Dict[str, Any]] = None,
         method: RESTMethod = RESTMethod.GET,
         is_auth_required: bool = False,
-        return_err: bool = False,
+        return_err: RESTErrorPolicy = False,
         timeout: Optional[float] = None,
         headers: Optional[Dict[str, Any]] = None,
     ) -> Union[str, Dict[str, Any]]:
@@ -74,7 +76,7 @@ class RESTAssistant:
             data: Optional[Dict[str, Any]] = None,
             method: RESTMethod = RESTMethod.GET,
             is_auth_required: bool = False,
-            return_err: bool = False,
+            return_err: RESTErrorPolicy = False,
             timeout: Optional[float] = None,
             headers: Optional[Dict[str, Any]] = None,
     ) -> RESTResponse:
@@ -102,7 +104,8 @@ class RESTAssistant:
             response = await self.call(request=request, timeout=timeout)
 
             if 400 <= response.status:
-                if not return_err:
+                accept_error = await return_err(response) if callable(return_err) else return_err
+                if not accept_error:
                     error_response = await response.text()
                     error_text = "N/A" if "<html" in error_response else error_response
                     raise IOError(f"Error executing request {method.name} {url}. HTTP status is {response.status}. "

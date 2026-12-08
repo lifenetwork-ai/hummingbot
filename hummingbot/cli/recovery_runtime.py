@@ -2,7 +2,9 @@
 import asyncio
 import functools
 from concurrent.futures import Future
+from contextlib import nullcontext
 
+from aiohttp import ClientResponseError
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeout
 
 from hummingbot.cli.admin_database import (
@@ -13,7 +15,8 @@ from hummingbot.cli.admin_database import (
     transient_database_connect_error,
 )
 from hummingbot.cli.recovery_owner import RecoveryOwner, RecoveryOwnerTimeout
-from hummingbot.connector.credential_adapters import CredentialAdapterError
+from hummingbot.connector.credential_adapters import OKX_CREDENTIAL_REJECTION_CODES, CredentialAdapterError
+from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_PATH
 from hummingbot.core import drawdown_rearm
 from hummingbot.core.admin_identity import AccessDenied
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
@@ -24,7 +27,7 @@ from hummingbot.core.recovery_exchange import verify_exchange
 from hummingbot.core.recovery_pending_fills import fill_ids, pending_fill_bootstrap_status, verify_pending_fills
 from hummingbot.core.recovery_terminal import verify_terminal_orders
 from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES, verify_segment
-from hummingbot.core.utils.read_retry import transient_read
+from hummingbot.core.utils.read_retry import http_status, retryable_http_error, transient_read
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.checkpoint_recovery import CHECKPOINT_READ_SECONDS
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
@@ -58,15 +61,39 @@ class RecoveryReader:
     async def _api_get(self, *, path_url, **kwargs):
         if path_url not in self.PATHS:
             raise RecoveryBlocked('recovery_read_scope_invalid')
+        authenticated = kwargs.get('is_auth_required', False)
+        if authenticated and kwargs.get('return_err'):
+            kwargs['return_err'] = self._accept_missing_order if path_url == OKX_ORDER_DETAILS_PATH else False
+        throttle = nullcontext()
         if path_url in self.FILL_PATHS:
             kwargs['limit_id'] = path_url
-            async with self.fill_throttle.execute_task(path_url):
-                return await self.connector._api_get(path_url=path_url, **kwargs)
-        if self.name == 'okx' and path_url == '/api/v5/account/positions':
+            throttle = self.fill_throttle.execute_task(path_url)
+        elif self.name == 'okx' and path_url == '/api/v5/account/positions':
             # Spot has no positions bucket; reuse the existing conservative
             # account-config bucket, as the credential cleanup adapter does.
             kwargs['limit_id'] = '/api/v5/account/config'
-        return await self.connector._api_get(path_url=path_url, **kwargs)
+        try:
+            async with throttle:
+                result = await self.connector._api_get(path_url=path_url, **kwargs)
+        except (OSError, ClientResponseError) as error:
+            if authenticated and http_status(error) in (401, 403):
+                raise CredentialAdapterError('exchange_credentials_rejected') from None
+            if authenticated and retryable_http_error(error):
+                raise CredentialAdapterError('exchange_unavailable', status=503) from None
+            raise
+        if authenticated and isinstance(result, dict) and str(result.get('code')) in OKX_CREDENTIAL_REJECTION_CODES:
+            raise CredentialAdapterError('exchange_credentials_rejected')
+        return result
+
+    @staticmethod
+    async def _accept_missing_order(response):
+        if response.status not in (400, 404):
+            return False
+        try:
+            result = await response.json()
+        except (ValueError, ClientResponseError):
+            return False
+        return isinstance(result, dict) and result.get('code') == '51603' and result.get('data') == []
 
     async def _request_recovery_order_history(self, order, *, after=None, archive=False):
         from hummingbot.connector.exchange.okx.okx_web_utils import request_recovery_order_history
@@ -145,8 +172,11 @@ class RecoveryCoordinator:
                 return
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
-            if isinstance(error, CredentialAdapterError) and error.status == 503 and self.stage != 'credentials':
-                code = 'recovery_exchange_unavailable'
+            if isinstance(error, CredentialAdapterError) and self.stage != 'credentials':
+                if error.code == 'exchange_credentials_rejected':
+                    code = 'recovery_credentials_unavailable'
+                elif error.status == 503:
+                    code = 'recovery_exchange_unavailable'
             await self.host.owner._read_owner_async(identity_only=True)
             retry_snapshot = retry_storage and self.stage in ('snapshot', 'confirm_snapshot')
             retry_check = retry_storage and self.stage == 'finish_check'

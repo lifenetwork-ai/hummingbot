@@ -60,6 +60,7 @@ from hummingbot.core.funding_sync import HISTORY_MS, OVERLAP_MS, RECENT_HISTORY_
 from hummingbot.core.utils.async_utils import safe_gather
 from hummingbot.core.utils.estimate_fee import build_perpetual_trade_fee
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+from hummingbot.core.web_assistant.rest_assistant import RESTErrorPolicy
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 s_decimal_NaN = Decimal("nan")
@@ -1581,7 +1582,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                            params: Optional[Dict[str, Any]] = None,
                            data: Optional[Dict[str, Any]] = None,
                            is_auth_required: bool = False,
-                           return_err: bool = False,
+                           return_err: RESTErrorPolicy = False,
                            limit_id: Optional[str] = None,
                            trading_pair: Optional[str] = None,
                            **kwargs) -> Dict[str, Any]:

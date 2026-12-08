@@ -398,10 +398,10 @@ class BotStateStore:
             value = cast(bindparam("prepared_status_json", prepared_status), JSONB).op("||")(
                 cast(bindparam("publication_status_metadata", serialize(metadata)), JSONB))
             if preserve_liquidity and frame is None:
-                # Recovery can publish before restoring the observer. Keep the
-                # saved frame and its token together for the same MM session.
+                # Publication can precede a successful observer restore.
+                # Retain the frame and its token together for the same session.
                 liquidity = BotState.status['mm_liquidity']
-                retained = func.jsonb_build_object('mm_liquidity', liquidity)
+                retained = func.jsonb_build_object('mm_liquidity', liquidity, '_liquidity_retained', True)
                 if previous_token is not None:
                     retained = retained.op('||')(func.jsonb_build_object(_CHECKPOINT_REF, previous_token))
                 value = case((liquidity['session_id'].astext == session['id'].astext,

@@ -564,24 +564,32 @@ async def test_perpetual_position_proof_retries_unavailable_exchange_only(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('segmented', [False, True])
 @pytest.mark.parametrize('status,venue_code', [(401, None), (403, None), (200, '50113'), (429, None), (504, None)])
-async def test_segmented_proof_retries_gateway_errors_but_reports_credential_rejections(monkeypatch, status, venue_code):
+async def test_account_proof_retries_gateway_errors_but_reports_credential_rejections(monkeypatch, segmented, status, venue_code):
     from test.hummingbot.core.test_segmented_recovery import snapshot
 
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+    from hummingbot.core.recovery_exchange import verify_exchange
     from hummingbot.core.segmented_recovery import verify_segment
 
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
     instance, store = coordinator(monkeypatch)
-    data = snapshot(0)
-    data['state'].update(store.snapshot.return_value['state'])
-    store.snapshot.return_value = data
+    if segmented:
+        data = snapshot(0)
+        data['state'].update(store.snapshot.return_value['state'])
+        store.snapshot.return_value = data
+    else:
+        data = store.snapshot.return_value
+        data['state']['database_now'] = datetime.now(timezone.utc)
+        data['bindings'] = snapshot(0)['bindings']
     connector = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_required=False)
     connector._time_synchronizer.add_time_offset_ms_sample(0)
     instance.host.managed_credentials.configs = {'okx': {}}
     monkeypatch.setattr('hummingbot.connector.credential_adapters.read_only_connector', lambda *_: connector)
     monkeypatch.setattr(module, 'verify_segment', verify_segment)
+    monkeypatch.setattr(module, 'verify_exchange', verify_exchange)
     url = await connector._api_request_url('/api/v5/account/config', is_auth_required=True)
     response = (dict(payload={'code': venue_code, 'msg': 'CANARY-credential-error'}) if venue_code
                 else dict(body='<html>Error</html>', content_type='text/html'))
@@ -601,6 +609,51 @@ async def test_segmented_proof_retries_gateway_errors_but_reports_credential_rej
         assert 'CANARY-credential-error' not in str(instance.host.log.mock_calls)
     finally:
         await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scope,status', [('terminal', 504), ('pending_fill', 504), ('uncertain', 401), ('uncertain', 404), ('uncertain', 504)])
+async def test_order_proof_preserves_http_failure_and_native_absence(monkeypatch, scope, status):
+    from test.hummingbot.core.test_recovery_pending_fills import pending_orders
+    from test.hummingbot.core.test_recovery_terminal import evidence
+
+    from hummingbot.connector.credential_adapters import CredentialAdapterError
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+    from hummingbot.core.recovery_pending_fills import verify_pending_fills
+    from hummingbot.core.recovery_terminal import verify_terminal_orders
+    from hummingbot.core.recovery_uncertain import verify_uncertain_order
+    from hummingbot.model.runtime_journal import credential_fingerprint
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    connector = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_required=False)
+    connector._time_synchronizer.add_time_offset_ms_sample(0)
+    reader = RecoveryReader(connector)
+    if scope == 'pending_fill':
+        _, data, _ = pending_orders(1)
+        verifier, client_id, venue_id = verify_pending_fills, 'client-0', '1'
+    elif scope == 'terminal':
+        data, _, _, _, _ = evidence(monkeypatch)
+        verifier, client_id, venue_id = verify_terminal_orders, 'order', 'venue-order'
+    else:
+        data = dict(id='order', pair='BTC-USDT', credential_fingerprint=credential_fingerprint(connector))
+        verifier, client_id, venue_id = verify_uncertain_order, 'order', None
+    url = await connector._api_request_url('/api/v5/trade/order', is_auth_required=True)
+    params = f'?instId=BTC-USDT&clOrdId={client_id}' + (f'&ordId={venue_id}' if venue_id else '')
+    response = (dict(payload={'code': '51603', 'data': []}) if scope == 'uncertain'
+                else dict(body='<html>Gateway timeout</html>', content_type='text/html'))
+    try:
+        with aioresponses() as exchange:
+            exchange.get(url + params, status=status, **response)
+            if status == 404:
+                assert await reader._api_get(path_url='/api/v5/trade/order', params={'instId': 'BTC-USDT', 'clOrdId': client_id},
+                                             is_auth_required=True, return_err=True) == response['payload']
+            else:
+                code = 'exchange_credentials_rejected' if status == 401 else 'exchange_unavailable'
+                with pytest.raises(CredentialAdapterError, match=code):
+                    await verifier(data, {'okx': reader})
+    finally:
+        await reader.close()
 
 
 @pytest.mark.asyncio

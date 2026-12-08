@@ -358,14 +358,16 @@ def _liquidity_view(row, *, session_id=None, market='all'):
     if market not in ('all', 'spot', 'perpetual'):
         raise ValueError('Unknown liquidity market')
     now = float(row['database_now'])
-    snapshot = deepcopy((row.get('status') or {}).get('mm_liquidity'))
+    status = row.get('status') or {}
+    snapshot = deepcopy(status.get('mm_liquidity'))
     current = row.get('mm_session') or {}
     if (not snapshot or snapshot.get('session_id') != current.get('id')
             or session_id is not None and session_id != snapshot['session_id']):
         return dict(state='unavailable', session_id=session_id or current.get('id'), markets={}, measurement='sampled_owner_observations')
     observed = snapshot.get('observed_at', 0)
     age = row.get('heartbeat_age_s')
-    stale = (not row.get('owner_uuid') or age is None or not 0 <= float(age) <= 5 or not 0 <= now - observed <= 5
+    stale = (status.get('_liquidity_retained') is True or not row.get('owner_uuid') or age is None
+             or not 0 <= float(age) <= 5 or not 0 <= now - observed <= 5
              or snapshot.get('generation') != current.get('generation'))
     snapshot.pop('_coverage_history', None)
     snapshot.pop('_coverage_buckets', None)
