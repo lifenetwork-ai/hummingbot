@@ -137,16 +137,18 @@ class RecoveryCoordinator:
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
             await self.host.owner._read_owner_async(identity_only=True)
-            check_reply_lost = self.stage == 'finish_check' and not final_read_failed and retry_storage and lost_database_reply(error)
+            retry_snapshot = retry_storage and self.stage in ('snapshot', 'confirm_snapshot')
+            retry_check = retry_storage and self.stage == 'finish_check'
+            check_reply_lost = retry_check and not final_read_failed and lost_database_reply(error)
             retry_credentials = False
             if self.stage == 'credentials':
                 from hummingbot.cli.credential_runtime import retryable_credential_load
                 from hummingbot.cli.funding_observer import FundingDrainTimeout
                 retry_credentials = isinstance(error, FundingDrainTimeout) or retryable_credential_load(error)
-            retry_proof = (self.segmented and (check_reply_lost or (final_read_failed and retry_storage)
-                           or (not self.finalizing and (retry_storage or transient_read(error) or code == 'recovery_exchange_unavailable'))))
-            if self.active_row is not None and (retry_credentials or retry_proof):
-                stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_storage or check_reply_lost
+            retry_proof = (self.segmented and (not self.finalizing or final_read_failed)
+                           and (retry_storage or transient_read(error) or code == 'recovery_exchange_unavailable'))
+            if self.active_row is not None and (retry_credentials or retry_snapshot or retry_check or retry_proof):
+                stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_storage
                          else 'waiting_for_exchange')
                 try:
                     if check_reply_lost:
@@ -363,6 +365,11 @@ class RecoveryCoordinator:
                 job = asyncio.run_coroutine_threadsafe(fresh_marks(), loop)
                 try:
                     return job.result(timeout=10)
+                except OwnershipLost:
+                    raise
+                except Exception as error:
+                    # The store calls this before applying any drawdown changes.
+                    raise RecoveryFinalReadFailed() from error
                 finally:
                     job.cancel()
 

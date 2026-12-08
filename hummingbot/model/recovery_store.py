@@ -63,7 +63,7 @@ def _conflict(code):
 
 
 class RecoveryFinalReadFailed(RuntimeError):
-    """The final checkpoint read failed before any financial write."""
+    """Final verification failed before any financial write."""
 
 
 class RecoveryStore:

@@ -1,4 +1,5 @@
 """Durable paged evidence is never authority until both scans commit fully."""
+import asyncio
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -484,6 +485,61 @@ async def test_exchange_backoff_disconnect_keeps_the_recovery_owner_and_cursor(r
         await instance.run(row['id'])
         assert store.get(row['id'])['status'] == 'succeeded' and evidence_count(store) == 0
         assert owner.check_owner()['recovery_state']['halt'] and not owner.lost
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['recovery_check', 'recovery_reset'])
+async def test_recovery_resumes_same_receipt_after_transient_postgres_failures(recovering, monkeypatch, action):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    row, data, venue = begin(store, owner, size=3)
+    proof = await complete_proof(store, owner, row, data, venue)
+    checking = action == 'recovery_check'
+    if not checking:
+        store.finish_check(owner, row, data, [], proof, blockers=[])
+        token = store.get(row['id'])['result']['confirmation_token']
+        row = store.request(action, 'reset', dict(expected_version=0, check_id=row['id'],
+                                                  confirmation_token=token), ADMIN, 'reset')
+    operation_id = row['id']
+    progress = store.get(operation_id)['result']['_private'].get('proof')
+    evidence = evidence_count(store)
+    instance = recovery_host(store, owner).recovery_coordinator
+
+    async def read_exchange(snapshot, readers, lookup, saved, persist, **kwargs):
+        return await verify_segment(snapshot, {'okx': venue}, lookup, saved, persist, **kwargs)
+
+    def abort_receipt(connection, *args, **kwargs):
+        store._finish(connection, *args, **kwargs)
+        connection.execute(text('DO $$ BEGIN RAISE serialization_failure; END $$'))
+
+    monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
+    try:
+        with monkeypatch.context() as faults:
+            if checking:
+                faults.setattr(instance.store, '_finish', abort_receipt)
+            else:
+                reader = MagicMock(side_effect=PoolTimeout('pool temporarily busy'))
+                faults.setattr(instance.store, 'operation_snapshot', reader)
+            await instance.run(operation_id)
+            if not checking:
+                assert reader.call_count == 2
+        waiting = store.get(operation_id)
+        assert waiting['status'] == 'applying' and waiting['result']['stage'] == 'waiting_for_storage'
+        assert waiting['result']['_private'].get('proof') == progress and evidence_count(store) == evidence
+        state = store.state.read()
+        assert state['recovery_state']['halt'] and state['control_version'] == 0 and not owner.allow_new_orders
+
+        await asyncio.sleep(2.05)  # Let the first persisted retry become eligible.
+        await instance.run(operation_id)
+        completed = store.get(operation_id)
+        assert completed['status'] == 'succeeded' and evidence_count(store) == 0
+        assert completed['result']['stage'] == ('review_required' if checking else 'recovered')
+        assert bool(store.state.read()['recovery_state'].get('halt')) is checking and not owner.allow_new_orders
+        with store.engine.connect() as connection:
+            audits = connection.execute(select(AdminAuditEvent.action).where(AdminAuditEvent.operation_id == operation_id)).scalars()
+            assert sorted(audits) == [action + '_completed', action + '_requested']
     finally:
         await instance.close()
 

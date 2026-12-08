@@ -3,7 +3,7 @@ import asyncio
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
@@ -121,6 +121,48 @@ async def test_drawdown_rearm_keeps_proof_if_read_before_finalization_disconnect
         store.defer_proof.assert_called_once()
         assert store.defer_proof.call_args.kwargs == {'stage': 'waiting_for_storage'}
         store.finish_drawdown.assert_not_called()
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', drawdown_rearm.ACTIONS)
+@pytest.mark.parametrize('code', ['timeout', 'recovery_exchange_unavailable', 'recovery_exchange_changed'])
+async def test_drawdown_final_read_only_retries_transient_errors(monkeypatch, action, code):
+    instance, store = coordinator(monkeypatch, action=action)
+    snapshot = store.snapshot.return_value
+    snapshot['mode'] = 'verified_checkpoint'
+    progress = {'scan': 2}
+    proof = {'verified': True, 'segmented': True}
+    row = store.claim.return_value
+    row.update(result={'_private': {'proof': progress}}, updated_at=datetime.now(timezone.utc))
+    store.get.return_value = row
+    monkeypatch.setattr(drawdown_rearm, 'blockers', lambda state: [])
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value=proof))
+    mark = AsyncMock(side_effect=[TimeoutError() if code == 'timeout' else RecoveryBlocked(code), {}])
+    monkeypatch.setattr(instance, '_drawdown_marks', mark)
+
+    def finalize(owner, row, snapshot, verification, read_marks):
+        read_marks()
+        return True
+
+    store.finish_drawdown.side_effect = finalize
+    try:
+        await instance.run('op')
+        assert mark.await_count == 1 and instance.host.halt_requested
+        assert not instance.host.owner.allow_new_orders
+        if code == 'recovery_exchange_changed':
+            store.defer_proof.assert_not_called()
+            store.fail.assert_called_once_with(ANY, 'op', code)
+        else:
+            reason = 'recovery_timeout' if code == 'timeout' else code
+            store.defer_proof.assert_called_once_with(ANY, row, reason, stage='waiting_for_exchange')
+            store.fail.assert_not_called()
+            await instance.run('op')
+            assert mark.await_count == 2 and store.finish_drawdown.call_count == 2
+            store.operation_snapshot.assert_called_once()
+            assert not instance.host.owner.allow_new_orders
+            assert instance.host.halt_requested is (action == drawdown_rearm.CHECK)
     finally:
         await instance.close()
 
@@ -615,17 +657,23 @@ async def test_only_transient_snapshot_timeout_retries_before_proof(monkeypatch,
     try:
         await instance.run('op')
         assert store.operation_snapshot.call_count == (2 if fault.endswith(('timeout', 'disconnect')) else 1)
-        store.defer_proof.assert_not_called()
         assert not instance.host.running and not instance.host.owner.allow_new_orders
         assert 'CANARY' not in str(instance.host.log.mock_calls)
         if succeeds:
             module.verify_exchange.assert_awaited_once()
             final.assert_called_once()
             store.fail.assert_not_called()
+            store.defer_proof.assert_not_called()
         else:
             module.verify_exchange.assert_not_awaited()
             final.assert_not_called()
-            store.fail.assert_called_once()
+            if fault in ('repeated_timeout', 'repeated_io_timeout', 'repeated_disconnect'):
+                store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_check_unavailable',
+                                                          stage='waiting_for_storage')
+                store.fail.assert_not_called()
+            else:
+                store.fail.assert_called_once()
+                store.defer_proof.assert_not_called()
             assert instance.host.halt_requested
     finally:
         await instance.close()
@@ -653,8 +701,13 @@ async def test_reset_confirmation_retries_only_transient_reads_before_exchange(m
         else:
             instance.host.managed_credentials.reload.assert_not_awaited()
             store.finish_reset.assert_not_called()
-            code = 'recovery_state_changed' if failure == 'changed_state' else 'recovery_check_unavailable'
-            assert store.fail.call_args.args[2:] == (code,)
+            if failure == 'changed_state':
+                assert store.fail.call_args.args[2:] == ('recovery_state_changed',)
+                store.defer_proof.assert_not_called()
+            else:
+                store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_check_unavailable',
+                                                          stage='waiting_for_storage')
+                store.fail.assert_not_called()
     finally:
         await instance.close()
 
@@ -667,18 +720,21 @@ async def test_reset_retries_pool_timeout_for_snapshot_and_confirmation(monkeypa
     timeout = PoolTimeout('temporary reader pool exhaustion')
     reader = getattr(store, read)
     second = store.snapshot.return_value if read == 'operation_snapshot' else None
-    reader.side_effect = [timeout, timeout if persistent else second]
+    reader.side_effect = [timeout, timeout, second] if persistent else [timeout, second]
     try:
         await instance.run('op')
         assert reader.call_count == 2
         if persistent:
             module.verify_exchange.assert_not_awaited()
             store.finish_reset.assert_not_called()
-            assert store.fail.call_args.args[2:] == ('recovery_check_unavailable',)
-        else:
-            module.verify_exchange.assert_awaited_once()
-            store.finish_reset.assert_called_once()
-            store.fail.assert_not_called()
+            store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_check_unavailable',
+                                                      stage='waiting_for_storage')
+            await instance.run('op')
+            assert reader.call_count == 3
+        module.verify_exchange.assert_awaited_once()
+        store.finish_reset.assert_called_once()
+        store.fail.assert_not_called()
+        assert not instance.host.owner.allow_new_orders
     finally:
         await instance.close()
 
@@ -720,6 +776,27 @@ async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkey
         store.fail.assert_not_called()
         assert store.defer_proof.call_count == (durable_status == 'applying')
         assert not instance.host.owner.allow_new_orders
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_check_resumes_after_receipt_transaction_rolls_back(monkeypatch):
+    instance, store = coordinator(monkeypatch)
+    store.snapshot.return_value['mode'] = 'verified_checkpoint'
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value={'verified': True, 'segmented': True}))
+    cause = RuntimeError('serialization rollback')
+    cause.pgcode = '40001'
+    store.finish_check.side_effect = [OperationalError('', {}, cause), True]
+    try:
+        await instance.run('op')
+        store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_check_unavailable',
+                                                  stage='waiting_for_storage')
+        store.fail.assert_not_called()
+        store.get.assert_not_called()  # The server reported rollback, so there is no lost receipt to read back.
+        await instance.run('op')
+        assert store.finish_check.call_count == 2
+        assert instance.host.halt_requested and not instance.host.owner.allow_new_orders
     finally:
         await instance.close()
 
