@@ -119,6 +119,66 @@ def test_sideways_rollover_proves_twenty_orders_with_bounded_shared_reads(owned,
     assert not owned.store.read()['recovery_state'].get('halt')
 
 
+@pytest.mark.parametrize('deadline_expires', [False, True])
+def test_cancelled_shutdown_drains_the_child_without_losing_ownership(owned, deadline_expires):
+    core = reconciliation_core(owned)
+
+    async def exercise():
+        entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        completed = False
+        child = None
+
+        async def shutdown(**kwargs):
+            nonlocal child, completed
+            child = asyncio.current_task()
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                draining.set()
+                await release.wait()
+                completed = True
+                raise
+
+        core.shutdown = AsyncMock(side_effect=shutdown)
+        parent = asyncio.create_task(owned.owner.shutdown_core(core, timeout=1.5 if deadline_expires else 8))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            parent.cancel()
+            await asyncio.wait_for(draining.wait(), 2)
+            parent.cancel()
+            await asyncio.sleep(0)
+            assert not parent.done()
+            assert not await owned.owner.shutdown_core(core, timeout=8)
+            with pytest.raises(SubmissionBlocked, match='Drain runtime shutdown'):
+                owned.owner.release()
+            assert owned.store.read()['recovery_state']['shutdown_incomplete']
+            if not deadline_expires:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(parent), 3)
+            if deadline_expires:
+                assert not child.done()
+                with pytest.raises(SubmissionBlocked, match='Drain runtime shutdown'):
+                    owned.owner.release()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await child
+            assert completed and owned.owner._core_shutdown_task is None
+            core.shutdown.assert_awaited_once()
+        finally:
+            release.set()
+            if not parent.done() and not parent.cancelling():
+                parent.cancel()
+            await asyncio.gather(parent, return_exceptions=True)
+            if child is not None:
+                if not child.done() and not child.cancelling():
+                    child.cancel()
+                await asyncio.gather(child, return_exceptions=True)
+
+    owned.loop.run_until_complete(exercise())
+
+
 def canceled_buy(owned, monkeypatch, *, delayed=False):
     session, _ = setup(owned, window_seconds=3600)
     order = buy(owned, session)
@@ -635,6 +695,44 @@ def test_spot_terminal_proof_releases_read_slot_before_recording(owned, monkeypa
         finally:
             release.set()
             await proof
+
+    owned.loop.run_until_complete(run())
+    assert order.executed_amount_base == 2
+    assert order.client_order_id not in owned.owner.spot_outflow.orders
+
+
+def test_spot_terminal_proof_releases_read_slot_during_retry_backoff(owned, monkeypatch):
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    _, order, _, _, _ = canceled_buy(owned, monkeypatch)
+    limited, retrying = asyncio.Event(), asyncio.Event()
+    native_status = owned.market._request_order_update.side_effect
+
+    async def status(order):
+        if not limited.is_set():
+            limited.set()
+            error = OSError('HTTP status is 429. rate limited')
+            error.headers = {'Retry-After': '1'}
+            raise error
+        retrying.set()
+        return await native_status(order)
+
+    owned.market._request_order_update.side_effect = status
+
+    async def run():
+        limiter = asyncio.Semaphore(1)
+        proof = asyncio.create_task(BotOwnership._refresh_orders(
+            owned.market, [order], limiter=limiter, terminal_guard=owned.owner.spot_outflow,
+            retry_deadline=asyncio.get_running_loop().time() + 4))
+        try:
+            await asyncio.wait_for(limited.wait(), 2)
+            await asyncio.wait_for(limiter.acquire(), .7)
+            limiter.release()
+            assert not retrying.is_set()
+            await asyncio.wait_for(proof, 3)
+        finally:
+            proof.cancel()
+            await asyncio.gather(proof, return_exceptions=True)
 
     owned.loop.run_until_complete(run())
     assert order.executed_amount_base == 2

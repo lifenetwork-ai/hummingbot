@@ -17,6 +17,60 @@ def fixture_orders(count):
 
 
 @pytest.mark.asyncio
+async def test_rate_limited_connector_leaves_read_slots_free_for_its_peer():
+    count = PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY
+    orders, spot = fixture_orders(count)
+    other_orders, perpetual = fixture_orders(1)
+    limiter = asyncio.Semaphore(count)
+    rate_limited, retries_started = asyncio.Event(), asyncio.Event()
+    attempts = set()
+
+    async def spot_status(order):
+        if order.client_order_id not in attempts:
+            attempts.add(order.client_order_id)
+            if len(attempts) == count:
+                rate_limited.set()
+            error = OSError('HTTP status is 429. rate limited')
+            error.headers = {'Retry-After': '1'}
+            raise error
+        retries_started.set()
+        return SimpleNamespace(exchange_order_id='spot')
+
+    spot._request_order_status = AsyncMock(side_effect=spot_status)
+    spot._all_trade_updates_for_order = AsyncMock(return_value=[])
+    perpetual._request_order_status = AsyncMock(return_value=SimpleNamespace(exchange_order_id='perpetual'))
+    perpetual._all_trade_updates_for_order = AsyncMock(return_value=[])
+    deadline = asyncio.get_running_loop().time() + 5
+    first = asyncio.create_task(BotOwnership._refresh_orders(
+        spot, orders, limiter=limiter, worker_limit=count, retry_deadline=deadline))
+    try:
+        await asyncio.wait_for(rate_limited.wait(), 2)
+        await asyncio.wait_for(BotOwnership._refresh_orders(
+            perpetual, other_orders, limiter=limiter, retry_deadline=deadline), .7)
+        assert not retries_started.is_set()
+        perpetual._order_tracker.process_order_update.assert_awaited_once()
+        await asyncio.wait_for(first, 3)
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_retry_after_must_fit_the_individual_read_timeout():
+    orders, connector = fixture_orders(1)
+    error = OSError('HTTP status is 429. rate limited')
+    error.headers = {'Retry-After': '6'}
+    connector._request_order_status = AsyncMock(side_effect=error)
+    connector._all_trade_updates_for_order = AsyncMock(return_value=[])
+    deadline = asyncio.get_running_loop().time() + 8
+    with pytest.raises(OSError) as caught:
+        await asyncio.wait_for(BotOwnership._refresh_orders(connector, orders, retry_deadline=deadline), 1)
+    assert caught.value is error
+    connector._request_order_status.assert_awaited_once()
+    connector._all_trade_updates_for_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_slow_terminal_reads_make_progress_without_exceeding_three_requests():
     orders, connector = fixture_orders(15)
     release, three_entered = asyncio.Event(), asyncio.Event()

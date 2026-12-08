@@ -3,7 +3,7 @@ import asyncio
 import logging
 from decimal import Decimal
 
-from aiohttp import ClientConnectionError, ClientResponseError
+from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError
 from sqlalchemy.exc import SQLAlchemyError
 
 from hummingbot.connector.credential_adapters import CredentialAdapterError
@@ -26,7 +26,8 @@ def disconnect_error_code(error):
         return "database_unavailable"
     if isinstance(error, OKXOrderNotFoundError):
         return "cleanup_orders_pending"
-    if isinstance(error, (ConnectionError, ClientConnectionError, TimeoutError, OKXRateLimitError)) or retryable_http_error(error):
+    if (isinstance(error, (ConnectionError, ClientConnectionError, ClientPayloadError, TimeoutError, OKXRateLimitError))
+            or retryable_http_error(error)):
         return "exchange_unavailable"
     if isinstance(error, (OSError, ClientResponseError)) and http_status(error) in (401, 403):
         return "exchange_credentials_rejected"

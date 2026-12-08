@@ -4,6 +4,7 @@ import math
 import random
 import re
 import time
+from contextlib import nullcontext
 from email.utils import parsedate_to_datetime
 
 from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponseError, ClientSSLError
@@ -46,15 +47,24 @@ def _retryable_shutdown_read_error(error):
     return isinstance(error, (OSError, ClientResponseError)) and http_status(error) in (408, 429, 502, 503, 504)
 
 
-async def shutdown_order_read(fetch, *args, deadline=None, **kwargs):
+async def shutdown_order_read(fetch, *args, deadline=None, timeout=None, limiter=None, **kwargs):
     """Retry transient venue reads within a single shutdown deadline."""
     loop = asyncio.get_running_loop()
-    if deadline is not None and loop.time() >= deadline:
-        raise TimeoutError('Shutdown order read deadline expired.')
-    async with asyncio.timeout_at(deadline):
-        for delay in ((.15, .35, None) if deadline is not None else (None,)):
+    delays = (.15, .35, None) if deadline is not None else (None,)
+    async with asyncio.timeout_at(deadline) as budget:
+        for delay in delays:
             try:
-                response = await fetch(*args, **kwargs)
+                # Only a live read uses a shared slot. The local budget starts
+                # at first admission and covers subsequent attempts and backoff.
+                async with limiter if limiter is not None else nullcontext():
+                    if timeout is not None:
+                        limit = loop.time() + timeout
+                        deadline = limit if deadline is None else min(deadline, limit)
+                        timeout = None
+                        budget.reschedule(deadline)
+                    if deadline is not None and loop.time() >= deadline:
+                        raise TimeoutError('Shutdown order read deadline expired.')
+                    response = await fetch(*args, **kwargs)
                 if isinstance(response, dict) and str(response.get('code')) == OKX_RATE_LIMIT_CODE:
                     raise OKXRateLimitError('OKX rate limited the shutdown order proof.')
             except (OSError, ClientError) as error:

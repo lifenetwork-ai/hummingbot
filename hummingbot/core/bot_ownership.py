@@ -155,6 +155,7 @@ class BotOwnership:
         self._pending_halt = ((), None)
         self._shutdown_risk_deadlines = []
         self._shutdown_risk_writer = None
+        self._core_shutdown_task = None
         self._halt_write_lock = asyncio.Lock()
         self._on_halt_pending = on_halt_pending
         self.lost = False
@@ -2454,6 +2455,12 @@ class BotOwnership:
         # historical attempt; connector throttling still controls both endpoints.
         pending = iter(orders)
         limiter = limiter if limiter is not None else asyncio.Semaphore(worker_limit)
+        rejected = object()
+
+        async def read_status(order):
+            if local_rejection is not None and local_rejection(order):
+                return rejected
+            return await connector._request_order_status(order)
 
         async def refresh_order(order):
             if local_rejection is not None and local_rejection(order):
@@ -2461,26 +2468,22 @@ class BotOwnership:
             if terminal_guard is not None and await terminal_guard.refresh_canceled_order(
                     connector, order, retry_deadline=retry_deadline, limiter=limiter):
                 return None  # Strong status/fills/status proof already applied native fills and terminal state.
-            async with limiter:
-                if local_rejection is not None and local_rejection(order):
-                    return None
-                try:
-                    status = await asyncio.wait_for(
-                        shutdown_order_read(connector._request_order_status, order, deadline=retry_deadline), timeout=5)
-                except OKXOrderNotFoundError as error:
-                    return error
-                if status.exchange_order_id:
-                    order.update_exchange_order_id(status.exchange_order_id)
-                recorder = MarketsRecorder.service_recorder_for(connector)
-                cleanup = recorder is not None and recorder.cleanup_operation_id is not None
-                if not cleanup:
-                    fills = await asyncio.wait_for(
-                        shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
+            try:
+                status = await shutdown_order_read(read_status, order, deadline=retry_deadline, timeout=5, limiter=limiter)
+            except OKXOrderNotFoundError as error:
+                return error
+            if status is rejected:
+                return None  # Proven local rejection while waiting for the read slot.
+            if status.exchange_order_id:
+                order.update_exchange_order_id(status.exchange_order_id)
+            recorder = MarketsRecorder.service_recorder_for(connector)
             # Recorder and tracker work must not occupy a shared REST slot.
-            if cleanup:
+            if recorder is not None and recorder.cleanup_operation_id is not None:
                 await BotOwnership._refresh_cleanup_fills(connector, order, recorder, limiter)
                 await connector._order_tracker.process_order_update(status, cleanup_history_checked=True)
                 return None
+            fills = await shutdown_order_read(connector._all_trade_updates_for_order, order,
+                                              deadline=retry_deadline, timeout=5, limiter=limiter)
             recorder = MarketsRecorder.service_recorder_for(connector)
             for fill in fills:
                 if recorder is not None:
@@ -2586,6 +2589,8 @@ class BotOwnership:
         self.allow_new_orders = False
         if self._owner_read_task is not None:
             raise SubmissionBlocked("Drain the physical ownership read before releasing its session.")
+        if self._core_shutdown_task is not None and not self._core_shutdown_task.done():
+            raise SubmissionBlocked("Drain runtime shutdown before releasing ownership.")
         if any(not task.done() for task in self.submission_tasks | self.terminal_tasks | set(self.transport_tasks)) or self.account_token:
             raise SubmissionBlocked("Stop all order-producing/transport tasks before releasing ownership.")
         if ((self.has_pending_risk or self._shutdown_risk_writer is not None) and self.connection is not None and not self.lost
@@ -2620,6 +2625,8 @@ class BotOwnership:
         False means the host must exit without returning ownership to standby while
         remaining tasks can act. The service host supplies the process hard deadline.
         """
+        if self._core_shutdown_task is not None and not self._core_shutdown_task.done():
+            return False
         self._handoff_spot_outflow = None
         self.allow_new_orders = False
         self.reconciling = False
@@ -2634,6 +2641,12 @@ class BotOwnership:
         if stopped and self.has_pending_risk:
             return await self.flush_shutdown_risk(deadline)
         return stopped
+
+    def _core_shutdown_finished(self, task):
+        if self._core_shutdown_task is task:
+            self._core_shutdown_task = None
+        if not task.cancelled():
+            task.exception()
 
     async def _shutdown_core(self, core, timeout, deadline, keep_market_data,
                              after_initial_checkpoint, after_executor_checkpoint):
@@ -2850,11 +2863,27 @@ class BotOwnership:
         market_data = {'keep_market_data': True} if keep_market_data else {}
         if keep_market_data and after_executor_checkpoint is not None:
             market_data['after_executor_checkpoint'] = after_executor_checkpoint
-        shutdown = asyncio.create_task(core.shutdown(keep_positions=True, shutdown_timeout=timeout / 3, **market_data))
-        done, pending = await asyncio.wait({shutdown}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+        shutdown = self._core_shutdown_task = asyncio.create_task(
+            core.shutdown(keep_positions=True, shutdown_timeout=timeout / 3, **market_data))
+        shutdown.add_done_callback(self._core_shutdown_finished)
+        loop = asyncio.get_running_loop()
+        try:
+            _, pending = await asyncio.wait({shutdown}, timeout=max(0, deadline - loop.time()))
+        except asyncio.CancelledError:
+            if not shutdown.done() and not shutdown.cancelling():
+                shutdown.cancel()
+            # Drain cooperative cleanup without giving back the owner fence or
+            # exceeding the shared process deadline when a dependency stalls.
+            while not shutdown.done() and loop.time() < deadline:
+                try:
+                    await asyncio.wait({shutdown}, timeout=max(0, deadline - loop.time()))
+                except asyncio.CancelledError:
+                    continue
+            raise
         if pending:
             stages = active_shutdown_stages()
-            shutdown.cancel()
+            if not shutdown.cancelling():
+                shutdown.cancel()
             logging.getLogger(__name__).error(
                 "Runtime shutdown exceeded deadline timeout_s=%.3f tracked_orders=%d stages=%s; ownership and recovery fence retained.",
                 timeout, sum(len(orders) for _, orders in tracked), stages,

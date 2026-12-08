@@ -1,7 +1,6 @@
 """Owner adapter for spot cashflow; recorder rows remain the only fill ledger."""
 import asyncio
 import logging
-from contextlib import AsyncExitStack, nullcontext
 from decimal import Decimal
 from functools import partial
 from itertools import islice
@@ -485,9 +484,9 @@ class SpotOutflowGuard:
         except (ValueError, TypeError, KeyError, ArithmeticError):
             return False
 
-    async def _read_terminal_proof(self, connector, order, *, apply_terminal, retry_deadline):
+    async def _read_terminal_proof(self, connector, order, *, apply_terminal, retry_deadline, limiter):
         client_id = order.client_order_id
-        read = partial(shutdown_order_read, deadline=retry_deadline)
+        read = partial(shutdown_order_read, deadline=retry_deadline, limiter=limiter)
         self.terminal_stages[client_id] = 'order_read'
         # A known terminal order can fetch the first fill page alongside status.
         # Accept the page only against the final cumulative amount and re-read
@@ -546,16 +545,12 @@ class SpotOutflowGuard:
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         connector, order = self.orders[client_id]
-        async with AsyncExitStack() as proof_budget:
-            async with limiter if limiter is not None else nullcontext():
-                if limiter is not None:
-                    # Shutdown bounds the queue. Start the per-order proof budget at admission.
-                    await proof_budget.enter_async_context(asyncio.timeout(10))
-                    if client_id not in self.orders:
-                        return False
-                proof = await self._read_terminal_proof(connector, order, apply_terminal=apply_terminal,
-                                                        retry_deadline=retry_deadline)
-            if proof is None:
+        async with asyncio.timeout(10 if limiter is not None else None) as budget:
+            if retry_deadline is not None and budget.when() is not None:
+                retry_deadline = min(retry_deadline, budget.when())
+            proof = await self._read_terminal_proof(connector, order, apply_terminal=apply_terminal,
+                                                    retry_deadline=retry_deadline, limiter=limiter)
+            if proof is None or client_id not in self.orders:
                 return False
             await self._record_terminal_proof(MarketsRecorder._shared_instance, connector, order, proof, apply_terminal)
             return True

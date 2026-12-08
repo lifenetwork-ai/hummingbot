@@ -3,7 +3,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aiohttp import ClientPayloadError
 
+from hummingbot.cli.credential_cleanup_runtime import CleanupExchangeRuntime
+from hummingbot.cli.credential_disconnect import DisconnectCoordinator
 from hummingbot.cli.service import ServiceHost
 from hummingbot.client.config.runtime_config import RuntimeSettings
 from hummingbot.core.bot_ownership import BotOwnership
@@ -47,6 +50,38 @@ async def test_blocked_cleanup_waits_for_retry_instead_of_spinning_or_losing_its
     assert await service.observe_credential_operation(row)
     assert service.credential_cleanup_task is None
     assert service.phase == "credential_action_required"
+
+
+@pytest.mark.asyncio
+async def test_disconnect_retries_a_truncated_order_read_and_preserves_peer_proof():
+    runtime = CleanupExchangeRuntime(host(), None)
+    truncated = ClientPayloadError('incomplete response body')
+    peer_entered, release_peer = asyncio.Event(), asyncio.Event()
+    verified = []
+
+    async def refresh(connector, order, deadline):
+        if order == 'truncated':
+            await peer_entered.wait()
+            release_peer.set()
+            raise truncated
+        peer_entered.set()
+        await release_peer.wait()
+        await asyncio.sleep(0)
+        verified.append(order)
+
+    runtime._refresh_order = refresh
+    runtime.prepare = AsyncMock()
+    runtime.shutdown = AsyncMock()
+    runtime.cancel_orders = lambda: runtime._refresh_order_batch(
+        [('spot', 'truncated'), ('perpetual', 'healthy')], asyncio.get_running_loop().time() + 2)
+    coordinator = DisconnectCoordinator(None, None, runtime)
+    coordinator.snapshot = AsyncMock(return_value={'operation': {}, 'state': {'database_now': 100}})
+    coordinator.progress = AsyncMock()
+    assert not await asyncio.wait_for(coordinator.run('disconnect'), 2)
+    assert verified == ['healthy']
+    coordinator.progress.assert_awaited_with('disconnect', 'waiting_for_dependency', reason_code='exchange_unavailable',
+                                             operator_action_required=False, next_retry_at=105)
+    runtime.shutdown.assert_awaited_once()
 
 
 @pytest.mark.asyncio

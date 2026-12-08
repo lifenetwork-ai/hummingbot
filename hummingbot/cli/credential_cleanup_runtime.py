@@ -3,7 +3,7 @@ import asyncio
 import time
 from decimal import Decimal
 
-from aiohttp import ClientResponseError
+from aiohttp import ClientError
 
 from hummingbot.cli.credential_disconnect import DISCONNECT_RETRYABLE_CODES, disconnect_error_code
 from hummingbot.connector.credential_adapters import CredentialAdapterError
@@ -238,7 +238,7 @@ class CleanupExchangeRuntime:
             for connector, order in pending:
                 try:
                     await self._refresh_order(connector, order, deadline)
-                except (OSError, ClientResponseError, CredentialAdapterError) as error:
+                except (OSError, ClientError, CredentialAdapterError) as error:
                     # Preserve successful proofs from this pass even when a
                     # different order needs another readback on Retry.
                     if disconnect_error_code(error) in DISCONNECT_RETRYABLE_CODES:
