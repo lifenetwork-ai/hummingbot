@@ -18,7 +18,7 @@ from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES, verify_segment
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.checkpoint_recovery import CHECKPOINT_READ_SECONDS
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
-from hummingbot.model.recovery_store import RecoveryStore
+from hummingbot.model.recovery_store import RecoveryFinalReadFailed, RecoveryStore
 
 CHECKPOINT_FINALIZATION_SECONDS = CHECKPOINT_READ_SECONDS + 15
 
@@ -131,6 +131,9 @@ class RecoveryCoordinator:
         except OwnershipLost:
             raise
         except Exception as error:
+            final_read_failed = isinstance(error, RecoveryFinalReadFailed)
+            if final_read_failed:
+                error = error.__cause__
             if self.stage == 'claim' and _retryable_storage_error(error):
                 self._wait_for_storage(operation_id, 'claim')
                 return
@@ -138,7 +141,8 @@ class RecoveryCoordinator:
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
             await self.host.owner._read_owner_async(identity_only=True)
             check_reply_lost = self.stage == 'finish_check' and _io_timeout(error)
-            if (self.segmented and (not self.finalizing or check_reply_lost) and self.active_row is not None
+            retry_final_read = final_read_failed and _retryable_storage_error(error)
+            if (self.segmented and (not self.finalizing or check_reply_lost or retry_final_read) and self.active_row is not None
                     and (isinstance(error, (asyncio.TimeoutError, OSError, SQLAlchemyError)) or code == 'recovery_exchange_unavailable')):
                 try:
                     if check_reply_lost:
@@ -146,7 +150,7 @@ class RecoveryCoordinator:
                         current = await self.call(self.store.get, operation_id)
                         if current is None or current['status'] != 'applying':
                             return
-                    await self.finish(self.store.defer_proof, self.active_row, code)
+                    await self.finish(self.store.defer_proof, self.active_row, code, waiting_for_storage=retry_final_read)
                 except (AccessDenied, ControlConflict) as rejected:
                     # Authority may change while exchange verification is in flight.
                     # Resolve the receipt under the owner fence so the observer can continue.
@@ -158,7 +162,10 @@ class RecoveryCoordinator:
                     self._wait_for_storage(operation_id, 'defer_proof')
                     return
                 else:
+                    if retry_final_read:
+                        self._wait_for_storage(operation_id, self.stage)
                     return
+            self.checkpoint_resume = None
             await self._record_failure(operation_id, code)
             sqlstate = getattr(getattr(error, 'orig', None), 'pgcode', None) if isinstance(error, SQLAlchemyError) else None
             self.host.log.warning('Recovery operation blocked code=%s stage=%s type=%s sqlstate=%s',
@@ -324,9 +331,9 @@ class RecoveryCoordinator:
             # Finalization independently scans the ledger under SHARE locks.
             # Reserve its bounded I/O window after the segmented exchange reads.
             deadline.reschedule(max(deadline.when(), asyncio.get_running_loop().time() + CHECKPOINT_FINALIZATION_SECONDS))
-        self.finalizing = True  # Never automatically repeat a financial reset.
-        self.checkpoint_resume = None
+        self.finalizing = True  # A reset can retry only a proven pre-write read failure.
         if risk_rearm:
+            self.checkpoint_resume = None
             self.stage = 'finish_check' if row['action'] == drawdown_rearm.CHECK else 'finish_drawdown_rearm'
             completed = await self.call(self.store.get, row['id'])
             progress = completed['result']['_private']['proof']
@@ -350,12 +357,14 @@ class RecoveryCoordinator:
             if not safe or row['action'] == drawdown_rearm.CHECK:
                 return
         elif row['action'] == 'recovery_check':
+            self.checkpoint_resume = None
             self.stage = 'finish_check'
             await self.finish(self.store.finish_check, row, snapshot, plan, proof, blockers=[])
             return
         else:
             self.stage = 'finish_reset'
             await self.finish(self.store.finish_reset, row, snapshot, plan, proof)
+            self.checkpoint_resume = None
         # The reviewed transaction committed while all old work was drained.
         # Its in-memory resume scope must not survive into a new Start.
         owner.automatic_recovery = AutomaticOrderRecovery(owner)

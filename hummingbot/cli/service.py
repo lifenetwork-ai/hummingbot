@@ -1124,8 +1124,10 @@ class ServiceHost:
 
     def _may_retry_credential_load(self, row):
         recovery = row['recovery_state'] or {}
+        operation = recovery.get('credential_operation') or {}
         return (not self.stop.is_set() and not self.halt_requested
-                and not any(recovery.get(key) for key in ('halt', 'pending_mutations', 'credential_operation')))
+                and not any(recovery.get(key) for key in ('halt', 'pending_mutations'))
+                and (not operation or (operation.get('action') == 'credentials_set' and row['desired_state'] == 'stopped')))
 
     @trace_runtime('service.observe')
     async def observe_once(self):
@@ -1385,7 +1387,7 @@ class ServiceHost:
                     self.owner.allow_new_orders = False
                     delay = self.availability.fail("configuration", "configuration_unavailable", error, retry=True)
                     self._credential_retry_at = time.monotonic() + delay
-                    self.phase = "credential_waiting" if row['desired_state'] == 'running' else "stopped"
+                    self.phase = "credential_waiting" if operation or row['desired_state'] == 'running' else "stopped"
                     await self.publish_status(version)
                     return
                 if self.managed_credentials is not None and operation.get("action") == "credentials_set":

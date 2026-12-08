@@ -105,7 +105,7 @@ def test_proven_local_sell_cannot_mask_external_depth_or_restart_guard_recovery(
     assert not guard.evaluate(possibly_sent, Decimal('100'), 4, sample=True)['ready']
 
 
-def test_proven_local_quote_cannot_hide_uncertain_tracker_evidence_or_exceed_order_limit():
+def test_proven_local_quote_cannot_hide_uncertain_tracker_evidence():
     local = order(state=OrderState.PENDING_CREATE, exchange_id=None)
     local._managed_before_transport = True
     uncertain = order(state=OrderState.FAILED, exchange_id=None)
@@ -114,7 +114,21 @@ def test_proven_local_quote_cannot_hide_uncertain_tracker_evidence_or_exceed_ord
     value = observe_market(connector, book(bids=[(99, 10)]), 'LIFE-USDT', now=1000, max_age_seconds=10,
                            max_levels=5, max_orders=1)
     assert value.market_mid is None
-    assert observation([local, order('second')], max_orders=1).detail == 'own_order_limit'
+    assert observation([local, order('second')], max_orders=1).market_mid == Decimal('100')
+
+
+def test_proven_unsent_failures_do_not_exhaust_the_venue_order_budget():
+    limit = QuoteGuardConfig().max_own_orders
+    cached = {}
+    for index in range(limit + 1):
+        local = order(str(index), state=OrderState.FAILED, exchange_id=None)
+        local._managed_before_transport = True
+        cached[local.client_order_id] = local
+    connector = SimpleNamespace(name='okx', in_flight_orders={},
+                                _order_tracker=SimpleNamespace(cached_orders=cached, lost_orders={}))
+    value = observe_market(connector, book(), 'LIFE-USDT', now=1000, max_age_seconds=10,
+                           max_levels=5, max_orders=limit)
+    assert value.market_mid == Decimal('100') and value.detail is None
 
 
 def test_book_before_private_ack_masks_ambiguous_price_and_missing_competitive_own_level_blocks():

@@ -157,3 +157,65 @@ def test_only_current_owner_can_complete_loading_and_normal_commands_cannot_supe
     assert "credential_operation" not in store.store.read()["recovery_state"]
     with store.engine.connect() as connection:
         assert len(connection.execute(select(AdminAuditEvent).where(AdminAuditEvent.operation_id == receipt["id"])).all()) == 2
+
+
+def test_credential_rotation_resumes_same_receipt_after_a_funding_drain_timeout(managed):
+    import asyncio
+    import time
+    from test.hummingbot.cli.test_mm_service import setup_host
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from hummingbot.cli.funding_observer import FundingDrainTimeout
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    store, actor, cipher = managed
+    owner = BotOwnership(store.engine, store.bot_id)
+    assert owner.try_acquire()
+    try:
+        original = save(store, actor, cipher)
+        assert store.finish_set(original['id'], owner.owner_uuid, owner.generation, versions={'okx': 1})
+        assert store.store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=1,
+                                   status={'running': False}, save_balances=False)
+        rotation = save(store, actor, cipher, key='rotate', expected_version=1, expected_control_version=1)
+
+        async def call(function, *args, **kwargs):
+            return await asyncio.to_thread(function, *args, **kwargs)
+
+        async def observe():
+            host, _, _ = await setup_host()
+
+            async def load():
+                host.managed_credentials.versions = {'okx': 2}
+                return host.managed_credentials.versions.copy()
+
+            host.store = store.store
+            host.owner.owner_uuid, host.owner.generation = owner.owner_uuid, owner.generation
+            host.owner.check_owner.side_effect = store.store.read
+            host.publish_status = AsyncMock()
+            host.stop_core = AsyncMock(return_value=True)
+            host.poll_reconciliation = AsyncMock()
+            host.poll_funding = lambda: None
+            host.funding.credentials_changed = AsyncMock(side_effect=[FundingDrainTimeout('funding write pending'), None])
+            host.managed_credentials = SimpleNamespace(versions={'okx': 1}, reload=AsyncMock(side_effect=load), call=call)
+
+            await host.observe_once()
+            assert host.phase == 'credential_waiting' and not host.owner.allow_new_orders
+            assert store.operation(rotation['id'])['status'] == 'accepted'
+            assert store.store.read()['recovery_state']['credential_operation']['id'] == rotation['id']
+            assert host.managed_credentials.versions == {'okx': 1}
+            await host.observe_once()
+            host.managed_credentials.reload.assert_not_awaited()
+
+            host._credential_retry_at = time.monotonic() - 1
+            await host.observe_once()
+            assert host.phase == 'stopped' and not host.owner.allow_new_orders
+            host.managed_credentials.reload.assert_awaited_once()
+            assert store.operation(rotation['id'])['status'] == 'succeeded'
+            assert not store.store.read()['recovery_state'].get('credential_operation')
+
+        asyncio.run(observe())
+        replay = save(store, actor, cipher, key='rotate', expected_version=1, expected_control_version=1)
+        assert replay['id'] == rotation['id'] and replay['status'] == 'succeeded'
+    finally:
+        owner.release()

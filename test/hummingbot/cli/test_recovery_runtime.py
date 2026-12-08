@@ -14,6 +14,7 @@ from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
+from hummingbot.model.recovery_store import RecoveryStore
 
 
 def coordinator(monkeypatch, *, action='recovery_check'):
@@ -651,6 +652,56 @@ async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkey
         store.fail.assert_not_called()
         assert store.defer_proof.call_count == (durable_status == 'applying')
         assert not instance.host.owner.allow_new_orders
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['response-timeout', 'statement-timeout', 'user-cancel'])
+async def test_reset_reuses_completed_proof_after_retryable_final_snapshot_timeout(monkeypatch, fault):
+    instance, store = coordinator(monkeypatch, action='recovery_reset')
+    snapshot = store.snapshot.return_value
+    snapshot['mode'] = 'verified_checkpoint'
+    progress = {'scan': 2}
+    store.claim.return_value.update(result={'_private': {'proof': progress}}, updated_at=datetime.now(timezone.utc))
+    verifier = AsyncMock(return_value={'verified': True, 'segmented': True})
+    monkeypatch.setattr(module, 'verify_segment', verifier)
+    lost_response = fault == 'response-timeout'
+    cause = DatabaseIOTimeout('private detail') if lost_response else RuntimeError('private detail')
+    if not lost_response:
+        cause.pgcode = '57014'
+        reason = 'user request' if fault == 'user-cancel' else 'statement timeout'
+        cause.diag = SimpleNamespace(message_primary=f'canceling statement due to {reason}')
+
+    def read(payload, connection=None):
+        if connection is not None:
+            raise OperationalError('private query', {}, cause, connection_invalidated=lost_response)
+        return snapshot
+
+    def finish(*args):
+        if store.finish_reset.call_count == 1:
+            return RecoveryStore.finish_reset(store, *args)
+        return True
+
+    store.operation_snapshot.side_effect = read
+    store.finish_reset.side_effect = finish
+    try:
+        await instance.run('op')
+        store._operation.assert_not_called()
+        assert not instance.host.owner.allow_new_orders
+        if fault != 'user-cancel':
+            store.defer_proof.assert_called_once()
+            assert store.defer_proof.call_args.kwargs == {'waiting_for_storage': True}
+            store.fail.assert_not_called()
+            await instance.run('op')
+            assert store.finish_reset.call_count == 2 and store.operation_snapshot.call_count == 2
+            assert verifier.await_args_list[-1].args[3] == progress
+            assert instance.host.applied_version is None
+        else:
+            store.fail.assert_called_once()
+            store.defer_proof.assert_not_called()
+            store.finish_reset.assert_called_once()
+        assert 'private detail' not in str(instance.host.log.mock_calls)
     finally:
         await instance.close()
 

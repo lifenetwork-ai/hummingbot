@@ -17,6 +17,7 @@ from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 from hummingbot.model.recovery_proof import RecoveryProofFill
+from hummingbot.model.recovery_store import RecoveryFinalReadFailed
 
 recovering = _recovering
 
@@ -266,6 +267,48 @@ async def test_final_reset_rechecks_review_expiry_and_completed_proof(recovering
     assert store.get(row['id'])['status'] == 'applying' and evidence_count(store) == 202
     store.fail(owner, row['id'], 'recovery_check_unavailable')
     assert evidence_count(store) == 0
+
+
+@pytest.mark.asyncio
+async def test_reset_preserves_completed_proof_after_postgres_checkpoint_lock_timeout(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    row, data, venue = begin(store, owner)
+    proof = await complete_proof(store, owner, row, data, venue)
+    store.finish_check(owner, row, data, [], proof, blockers=[])
+    token = store.get(row['id'])['result']['confirmation_token']
+    store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'], confirmation_token=token), ADMIN, 'reset')
+    row, data = store.claim(owner), store.snapshot()
+    proof = await complete_proof(store, owner, row, data, venue)
+    progress = store.get(row['id'])['result']['_private']['proof']
+    lock_checkpoint = store._lock_checkpoint_proof
+
+    def lock_with_deadline(connection, snapshot):
+        connection.execute(text("SET LOCAL lock_timeout = '50ms'"))
+        lock_checkpoint(connection, snapshot)
+
+    with monkeypatch.context() as local, store.engine.begin() as blocker:
+        local.setattr(store, '_lock_checkpoint_proof', lock_with_deadline)
+        blocker.execute(text('LOCK TABLE orders IN ROW EXCLUSIVE MODE'))
+        with pytest.raises(RecoveryFinalReadFailed) as failed:
+            store.finish_reset(owner, row, data, [], proof)
+    assert failed.value.__cause__.orig.pgcode == '55P03'
+    assert owner.check_owner()['recovery_state']['halt']
+    store.defer_proof(owner, row, 'recovery_check_unavailable', waiting_for_storage=True)
+    receipt = store.get(row['id'])
+    assert receipt['status'] == 'applying' and receipt['result']['stage'] == 'waiting_for_storage'
+    assert receipt['result']['_private']['proof'] == progress and evidence_count(store) == 202
+    assert store.claim(owner) is None
+    report = receipt['result']
+    report['_private']['retry_at'] = datetime.fromtimestamp(0, timezone.utc).isoformat()
+    with store.engine.begin() as db:
+        db.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(result=report))
+    retry = store.claim(owner)
+    assert retry['id'] == row['id']
+    proof = await complete_proof(store, owner, retry, data, venue)
+    store.finish_reset(owner, retry, data, [], proof)
+    assert store.get(row['id'])['status'] == 'succeeded' and evidence_count(store) == 0
+    assert not owner.check_owner()['recovery_state'].get('halt')
 
 
 @pytest.mark.asyncio

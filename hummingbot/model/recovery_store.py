@@ -9,7 +9,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta
 
 from sqlalchemy import column, delete, exists, func, or_, select, text, tuple_, update, values
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, TimeoutError as PoolTimeout
 
 from hummingbot.core import drawdown_rearm
 from hummingbot.core.admin_identity import Principal
@@ -45,6 +45,10 @@ CHECK_ACTIONS = ('recovery_check', drawdown_rearm.CHECK)
 
 def _conflict(code):
     raise ControlConflict(code, code=code)
+
+
+class RecoveryFinalReadFailed(RuntimeError):
+    """The final checkpoint read failed before any financial write."""
 
 
 class RecoveryStore:
@@ -433,8 +437,8 @@ class RecoveryStore:
         except IntegrityError:
             _conflict('recovery_unrecorded_or_duplicate_venue_fill')
 
-    def defer_proof(self, owner, row, code):
-        """Retry a GET-only proof from its last durable page, never grant reset."""
+    def defer_proof(self, owner, row, code, *, waiting_for_storage=False):
+        """Retry verification from its last durable page, with trading stopped."""
         owner.check_owner()
         with self.engine.begin() as connection:
             state, actor = self._operation(connection, owner, row, checking=row['action'] in CHECK_ACTIONS)
@@ -447,7 +451,8 @@ class RecoveryStore:
             else:
                 private.update(read_retries=attempts,
                                retry_at=(state['database_now'] + timedelta(seconds=min(30, 2 ** attempts))).isoformat())
-                result.update(stage='waiting_for_exchange', can_recover=False, confirmation_token=None, expires_at=None)
+                stage = 'waiting_for_storage' if waiting_for_storage else 'waiting_for_exchange'
+                result.update(stage=stage, can_recover=False, confirmation_token=None, expires_at=None)
                 result['verification'] = {**result.get('verification', {}), 'verified': False,
                                           'retry_count': attempts, 'next_retry_at': private['retry_at']}
                 connection.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(
@@ -580,9 +585,15 @@ class RecoveryStore:
     def finish_reset(self, owner, row, snapshot, plan, verification):
         owner.check_owner()
         with self.engine.begin() as connection:
-            self._lock_checkpoint_proof(connection, snapshot)
             payload = row['payload']
-            prepared = self.operation_snapshot(payload, connection) if snapshot.get('mode') == 'verified_checkpoint' else None
+            checkpoint = snapshot.get('mode') == 'verified_checkpoint'
+            try:
+                self._lock_checkpoint_proof(connection, snapshot)
+                prepared = self.operation_snapshot(payload, connection) if checkpoint else None
+            except (DBAPIError, PoolTimeout) as error:
+                if checkpoint and verification.get('segmented'):
+                    raise RecoveryFinalReadFailed() from error
+                raise
             state, actor = self._operation(connection, owner, row)
             # A segmented reset was confirmed when queued. Its separately
             # expiring, fresh exchange proof regulates execution duration.

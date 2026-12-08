@@ -12,6 +12,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 
@@ -90,23 +91,23 @@ def _decimal(value):
 def _orders(connector, pair, maximum):
     tracker = getattr(connector, "_order_tracker", None)
     sources = (connector.in_flight_orders, getattr(tracker, "cached_orders", {}), getattr(tracker, "lost_orders", {}))
-    values, seen = [], {}
-    for order in chain.from_iterable(source.values() for source in sources):
-        identity = order.client_order_id
-        if seen.get(identity):
-            continue
-        seen.setdefault(identity, False)
-        if len(seen) > maximum:
+    values, seen = [], set()
+    scan_limit = maximum + ClientOrderTracker.MAX_CACHE_SIZE
+    for scanned, order in enumerate(chain.from_iterable(source.values() for source in sources), 1):
+        if scanned > scan_limit:
             raise ValueError("own_order_limit")
+        identity = order.client_order_id
+        if order.trading_pair != pair or identity in seen:
+            continue
         # A process-local proof applies only to this object. A second tracker
         # entry for the same identity can still carry transport evidence.
         if (getattr(order, '_managed_before_transport', False) is True
                 and order.exchange_order_id is None and order.executed_amount_base == 0
                 and order.current_state in (OrderState.PENDING_CREATE, OrderState.FAILED, OrderState.CANCELED)):
             continue
-        seen[identity] = True
-        if order.trading_pair != pair:
-            continue
+        if len(seen) >= maximum:
+            raise ValueError("own_order_limit")
+        seen.add(identity)
         values.append((identity, order.exchange_order_id, order.trade_type, order.current_state,
                        _decimal(order.price), _decimal(order.amount), _decimal(order.executed_amount_base),
                        float(_decimal(order.last_update_timestamp))))
@@ -114,7 +115,7 @@ def _orders(connector, pair, maximum):
 
 
 def observe_market(connector, book, pair, *, now, max_age_seconds, max_levels, max_orders):
-    """Read at most max_levels per side and max_orders known identities.
+    """Read at most max_levels per side and max_orders potentially visible own orders.
 
     Stable acknowledged, unfilled orders contribute their remaining base quantity.
     Pending, partially filled and recently terminal orders contribute their full
