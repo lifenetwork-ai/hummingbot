@@ -200,6 +200,50 @@ async def test_close_drains_periodic_publication_before_disposing_pool_after_own
 
 
 @pytest.mark.asyncio
+async def test_slow_liquidity_restore_does_not_delay_normal_observer_ticks(monkeypatch):
+    item = host(monkeypatch)
+    session = SimpleNamespace(id='mm', generation=1, status='stopped', expires_at=None, step_expires_at=None,
+                              step_index=0, catalogue=SimpleNamespace(markets={}))
+    item.applied_mm_identity = (session.id, session.generation)
+    item.owner.check_owner.return_value.update(config_type='mm-session', mm_session={'id': session.id},
+                                               database_now=time.time(), acknowledged_version=0)
+    item._validated_mm_session = lambda value: session
+    item.capture_overview_observation = MagicMock()
+    entered, release = threading.Event(), threading.Event()
+    frame = {'session_id': session.id, '_overview_recovery': {'markets': {}}}
+
+    def read():
+        entered.set()
+        assert release.wait(3)
+        return frame
+
+    item.owner.store.read_liquidity_checkpoint.side_effect = read
+    monkeypatch.setattr('hummingbot.core.mm_liquidity.capture_liquidity', lambda item: item.liquidity_observer.frame)
+    observation = asyncio.create_task(item.observe_once())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        await asyncio.wait_for(asyncio.shield(observation), .5)
+        await asyncio.wait_for(item.observe_once(), .5)
+        item.owner.store.read_liquidity_checkpoint.assert_called_once()
+        assert item.owner.store.publish.call_count >= 1
+        assert item.poll_reconciliation.await_count == 2
+        item.capture_overview_observation.assert_not_called()
+        assert item.mm_liquidity_state is None
+
+        release.set()
+        await asyncio.wait_for(item._observer_wakeup.wait(), 1)
+        await item.observe_once()
+        assert item.mm_liquidity_state == frame
+        item.capture_overview_observation.assert_called_once()
+    finally:
+        release.set()
+        await asyncio.gather(observation, return_exceptions=True)
+        if item._liquidity_restore_task is not None:
+            await asyncio.gather(item._liquidity_restore_task, return_exceptions=True)
+        await item._drain_publication()
+
+
+@pytest.mark.asyncio
 async def test_close_drains_checkpoint_restore_after_observer_cancellation(monkeypatch):
     item = host(monkeypatch)
     item.engine = MagicMock()

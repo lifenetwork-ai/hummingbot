@@ -4,7 +4,7 @@ import functools
 from concurrent.futures import Future
 from contextlib import nullcontext
 
-from aiohttp import ClientResponseError
+from aiohttp import ClientError, ClientResponseError
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeout
 
 from hummingbot.cli.admin_database import (
@@ -91,7 +91,7 @@ class RecoveryReader:
             return False
         try:
             result = await response.json()
-        except (ValueError, ClientResponseError):
+        except (ClientError, OSError, ValueError):
             return False
         return isinstance(result, dict) and result.get('code') == '51603' and result.get('data') == []
 
@@ -121,6 +121,7 @@ class RecoveryCoordinator:
         self.fill_throttle = AsyncThrottler(RecoveryReader.FILL_LIMITS)
         self.checkpoint_resume = None
         self.pending_failure = None
+        self.pending_deferral = None
         self.active_row = None
         self.segmented = False
         self.finalizing = False
@@ -153,6 +154,11 @@ class RecoveryCoordinator:
                 await self._record_failure(operation_id, code)
                 return
             self.pending_failure = None  # The observer supplied a different durable operation.
+        pending, self.pending_deferral = self.pending_deferral, None
+        if pending is not None and pending[0]['id'] == operation_id:
+            self.stage = 'defer_proof'
+            await self._defer_retry(*pending, readback=True)
+            return
         self.active_row, self.segmented, self.finalizing = None, False, False
         self.stage = 'claim'
         try:
@@ -195,36 +201,9 @@ class RecoveryCoordinator:
             if self.active_row is not None and (retry_credentials or retry_snapshot or retry_check or retry_proof):
                 stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_storage
                          else 'waiting_for_exchange')
-                try:
-                    if check_reply_lost:
-                        # The review may have committed before the connection closed.
-                        current = await self.call(self.store.get, operation_id)
-                        if current is None or current['status'] != 'applying':
-                            self.checkpoint_resume = None
-                            return
-                    await self.finish(self.store.defer_proof, self.active_row, code, stage=stage)
-                except (AccessDenied, ControlConflict) as rejected:
-                    # Authority may change while exchange verification is in flight.
-                    # Resolve the receipt under the owner fence so the observer can continue.
-                    self.stage = 'defer_proof'
-                    error, code = rejected, rejected.code
-                except (SQLAlchemyError, DatabaseBusy, RecoveryOwnerTimeout) as defer_error:
-                    if not _retryable_recovery_storage_error(defer_error):
-                        raise
-                    self._wait_for_storage(operation_id, 'defer_proof')
-                    return
-                else:
-                    if stage == 'waiting_for_storage':
-                        self._wait_for_storage(operation_id, self.stage)
-                    return
-            self.checkpoint_resume = None
-            if await self._record_failure(operation_id, code):
+                await self._defer_retry(self.active_row, code, stage, readback=check_reply_lost)
                 return
-            sqlstate = getattr(getattr(error, 'orig', None), 'pgcode', None) if isinstance(error, SQLAlchemyError) else None
-            self.host.log.warning('Recovery operation blocked code=%s stage=%s type=%s sqlstate=%s',
-                                  code, self.stage, type(error).__name__, sqlstate,
-                                  extra={'event': 'recovery_blocked', 'operation_id': operation_id, 'reason_code': code,
-                                         'recovery_stage': self.stage, 'error_type': type(error).__name__, 'sqlstate': sqlstate})
+            await self._block_recovery(operation_id, code, error)
         finally:
             readers, self.readers = self.readers, {}
             await asyncio.gather(*(reader.close() for reader in readers.values()), return_exceptions=True)
@@ -232,6 +211,42 @@ class RecoveryCoordinator:
     def _wait_for_storage(self, operation_id, stage):
         self.host.log.info('Recovery waiting for PostgreSQL at stage=%s', stage,
                            extra={'event': 'recovery_storage_wait', 'operation_id': operation_id, 'recovery_stage': stage})
+
+    async def _defer_retry(self, row, code, stage, *, readback):
+        operation_id = row['id']
+        try:
+            if readback:
+                current = await self.call(self.store.get, operation_id)
+                if current is None or current['status'] != 'applying':
+                    self.checkpoint_resume = None
+                    return
+                # The claim clears the waiting stage. If it has returned, the
+                # retry schedule already committed before its reply was lost.
+                if (current.get('result') or {}).get('stage') == stage:
+                    return
+            await self.finish(self.store.defer_proof, row, code, stage=stage)
+        except (AccessDenied, ControlConflict) as error:
+            # Authority may change while exchange verification is in flight.
+            self.stage = 'defer_proof'
+            await self._block_recovery(operation_id, error.code, error)
+        except (SQLAlchemyError, DatabaseBusy, RecoveryOwnerTimeout) as error:
+            if not _retryable_recovery_storage_error(error):
+                raise
+            self.pending_deferral = row, code, stage
+            self._wait_for_storage(operation_id, 'defer_proof')
+        else:
+            if stage == 'waiting_for_storage':
+                self._wait_for_storage(operation_id, self.stage)
+
+    async def _block_recovery(self, operation_id, code, error):
+        self.checkpoint_resume = None
+        if await self._record_failure(operation_id, code):
+            return
+        sqlstate = getattr(getattr(error, 'orig', None), 'pgcode', None) if isinstance(error, SQLAlchemyError) else None
+        self.host.log.warning('Recovery operation blocked code=%s stage=%s type=%s sqlstate=%s',
+                              code, self.stage, type(error).__name__, sqlstate,
+                              extra={'event': 'recovery_blocked', 'operation_id': operation_id, 'reason_code': code,
+                                     'recovery_stage': self.stage, 'error_type': type(error).__name__, 'sqlstate': sqlstate})
 
     async def _record_failure(self, operation_id, code):
         # The next observer tick may retry publishing the failure. It must

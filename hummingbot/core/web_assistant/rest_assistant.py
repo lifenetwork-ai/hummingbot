@@ -5,6 +5,8 @@ from copy import deepcopy
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
 from urllib.parse import urlsplit
 
+from aiohttp import ClientError
+
 from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBase
 from hummingbot.core.engine_diagnostics import (
     observe_spot_quote_dispatch,
@@ -106,7 +108,11 @@ class RESTAssistant:
             if 400 <= response.status:
                 accept_error = await return_err(response) if callable(return_err) else return_err
                 if not accept_error:
-                    error_response = await response.text()
+                    try:
+                        error_response = await response.text()
+                    except (ClientError, OSError, UnicodeError):
+                        # The status is already known when the body read fails.
+                        error_response = "N/A"
                     error_text = "N/A" if "<html" in error_response else error_response
                     raise IOError(f"Error executing request {method.name} {url}. HTTP status is {response.status}. "
                                   f"Error: {error_text}")

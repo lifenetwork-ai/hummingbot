@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientPayloadError
 from aioresponses import aioresponses
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
@@ -565,13 +566,18 @@ async def test_perpetual_position_proof_retries_unavailable_exchange_only(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('segmented', [False, True])
-@pytest.mark.parametrize('status,venue_code', [(401, None), (403, None), (200, '50113'), (429, None), (504, None)])
-async def test_account_proof_retries_gateway_errors_but_reports_credential_rejections(monkeypatch, segmented, status, venue_code):
+@pytest.mark.parametrize('status,venue_code,body_truncated', [
+    (401, None, False), (403, None, False), (200, '50113', False),
+    (429, None, False), (504, None, False), (401, None, True), (504, None, True),
+])
+async def test_account_proof_retries_gateway_errors_but_reports_credential_rejections(
+        monkeypatch, segmented, status, venue_code, body_truncated):
     from test.hummingbot.core.test_segmented_recovery import snapshot
 
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
     from hummingbot.core.recovery_exchange import verify_exchange
     from hummingbot.core.segmented_recovery import verify_segment
+    from hummingbot.core.web_assistant.connections.data_types import RESTResponse
 
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
@@ -593,6 +599,8 @@ async def test_account_proof_retries_gateway_errors_but_reports_credential_rejec
     url = await connector._api_request_url('/api/v5/account/config', is_auth_required=True)
     response = (dict(payload={'code': venue_code, 'msg': 'CANARY-credential-error'}) if venue_code
                 else dict(body='<html>Error</html>', content_type='text/html'))
+    if body_truncated:
+        monkeypatch.setattr(RESTResponse, 'text', AsyncMock(side_effect=ClientPayloadError('incomplete error body')))
     try:
         with aioresponses() as exchange:
             exchange.get(url, status=status, **response)

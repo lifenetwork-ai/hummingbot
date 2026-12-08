@@ -476,12 +476,17 @@ async def test_exchange_backoff_disconnect_keeps_the_recovery_owner_and_cursor(r
         assert receipt['status'] == 'applying' and evidence_count(store) == 100
         assert receipt['result']['_private']['proof'] == progress
         assert (receipt['result']['stage'] == 'waiting_for_exchange') is committed
-        if committed:
-            result = receipt['result']
-            assert result['_private']['read_retries'] == 1
-            result['_private']['retry_at'] = datetime.fromtimestamp(0, timezone.utc).isoformat()
-            with store.engine.begin() as connection:
-                connection.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(result=result))
+        verify = AsyncMock(side_effect=AssertionError('Retry scheduling must finish before querying the exchange again'))
+        monkeypatch.setattr(recovery_runtime, 'verify_segment', verify)
+        await instance.run(row['id'])
+        verify.assert_not_awaited()
+        receipt = store.get(row['id'])
+        assert receipt['status'] == 'applying' and receipt['result']['stage'] == 'waiting_for_exchange'
+        result = receipt['result']
+        assert result['_private']['proof'] == progress and result['_private']['read_retries'] == 1
+        result['_private']['retry_at'] = datetime.fromtimestamp(0, timezone.utc).isoformat()
+        with store.engine.begin() as connection:
+            connection.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(result=result))
         monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
         await instance.run(row['id'])
         assert store.get(row['id'])['status'] == 'succeeded' and evidence_count(store) == 0

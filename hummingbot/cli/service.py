@@ -1537,8 +1537,9 @@ class ServiceHost:
                 self.running, self.phase, self.error = False, "starting", "RecoveryRequired"
             else:
                 await self._stop_for_halt()
-        await self.capture_liquidity_observation()
-        self.capture_overview_observation()
+        await self.capture_liquidity_observation(wait=False)
+        if self.mm_session is None or self.liquidity_observer is not None:
+            self.capture_overview_observation()
         await self._publish_observed_status(row)
         await self.poll_reconciliation()
         self.poll_funding()
@@ -1593,7 +1594,7 @@ class ServiceHost:
                     await owner.flush_pending_halt()
         self.outflow_task = asyncio.create_task(observe(), context=Context() if terminal_guard is not None else None)
 
-    async def capture_liquidity_observation(self):
+    async def capture_liquidity_observation(self, *, wait=True):
         from hummingbot.core.mm_liquidity import LiquidityObserver, capture_liquidity
 
         try:
@@ -1602,8 +1603,9 @@ class ServiceHost:
                     read_checkpoint = self.owner.store.read_liquidity_checkpoint
                     self._liquidity_restore_task = asyncio.create_task(
                         asyncio.to_thread(lambda: LiquidityObserver(read_checkpoint())))
-                # Restore before the first publication can replace the previous
-                # owner's checkpoint. Only the detached reporting state crosses threads.
+                    self._liquidity_restore_task.add_done_callback(self._liquidity_restore_finished)
+                if not wait and not self._liquidity_restore_task.done():
+                    return  # Publication keeps the saved frame until this observer can sample.
                 self.liquidity_observer = await asyncio.shield(self._liquidity_restore_task)
                 self._liquidity_restore_task = None
             self.mm_liquidity_state = capture_liquidity(self)
@@ -1613,6 +1615,11 @@ class ServiceHost:
             self.mm_liquidity_state = self.liquidity_observer = None
             self.mm_overview_state = self.overview_recovery_observer = None
             self.availability.fail("liquidity", "liquidity_observation_unavailable", error)
+
+    def _liquidity_restore_finished(self, task):
+        if not task.cancelled():
+            task.exception()  # The observer can consume a failed read on a later tick.
+        self._observer_wakeup.set()
 
     def capture_overview_observation(self):
         # Optional reporting cannot change admission, order state or lifecycle.
