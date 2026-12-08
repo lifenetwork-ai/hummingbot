@@ -262,7 +262,8 @@ class BotStateStore:
 
     @trace_runtime('service.publication')
     def publish(self, *, owner_uuid: str, owner_generation: int, version: int, status: dict,
-                revision: Optional[str] = None, save_balances: bool = True, require_snapshot_session: bool = False) -> bool:
+                revision: Optional[str] = None, save_balances: bool = True, require_snapshot_session: bool = False,
+                preserve_liquidity: bool = False) -> bool:
         """Atomically publish only fresh authority; yield to financial writers.
 
         Optional projections run before the authority row is locked. Their
@@ -396,6 +397,15 @@ class BotStateStore:
                 metadata[_CHECKPOINT_REF] = token
             value = cast(bindparam("prepared_status_json", prepared_status), JSONB).op("||")(
                 cast(bindparam("publication_status_metadata", serialize(metadata)), JSONB))
+            if preserve_liquidity and frame is None:
+                # Recovery can publish before restoring the observer. Keep the
+                # saved frame and its token together for the same MM session.
+                liquidity = BotState.status['mm_liquidity']
+                retained = func.jsonb_build_object('mm_liquidity', liquidity)
+                if previous_token is not None:
+                    retained = retained.op('||')(func.jsonb_build_object(_CHECKPOINT_REF, previous_token))
+                value = case((liquidity['session_id'].astext == session['id'].astext,
+                              value.op('||')(retained)), else_=value)
             target = fence.with_for_update(skip_locked=True).cte('publication_target')
             # A local recorder can obtain the financial fence first. Hold
             # this slot through COMMIT, with optional SQL already completed.

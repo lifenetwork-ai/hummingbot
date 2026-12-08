@@ -134,6 +134,59 @@ def test_publication_excludes_private_history_before_driver_json_decode(pg_engin
     assert store.read_liquidity_checkpoint() == status['mm_liquidity']
 
 
+@pytest.mark.parametrize('previous', ['packed', 'inline', 'other_session'])
+def test_cold_recovery_publication_retains_matching_checkpoint(pg_engine, previous):
+    from unittest.mock import MagicMock
+
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    status = large_status()
+    frame = status['mm_liquidity']
+    row = dict(control_version=0, acknowledged_version=0,
+               mm_session=dict(id='different' if previous == 'other_session' else frame['session_id'],
+                               generation=8, status='stopped'))
+    store = prepare(pg_engine, status if previous == 'inline' else {})
+    with pg_engine.begin() as connection:
+        connection.execute(update(BotState).values(mm_session=row['mm_session']))
+    owner = BotOwnership(pg_engine, 'hummingbot')
+    assert owner.try_acquire()
+    try:
+        if previous != 'inline':
+            assert store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
+                                 version=0, status=status, save_balances=False)
+        assert store.read_liquidity_checkpoint() == frame
+    finally:
+        owner.release()
+
+    successor = BotOwnership(pg_engine, 'hummingbot')
+    assert successor.try_acquire()
+
+    async def publish():
+        host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                           asyncio.Event(), MagicMock())
+        host.owner, host.phase = successor, 'recovery_checking'
+        host.snapshot = lambda: dict(phase=host.phase, mm_liquidity=host.mm_liquidity_state)
+        for _ in range(2):  # First lifecycle publication, then the background refresh.
+            await host._publish_observed_status(row, recovery=True)
+            await host._drain_publication()
+            assert store.read()['status']['phase'] == 'recovery_checking'
+            expected = None if previous == 'other_session' else frame
+            assert store.read_liquidity_checkpoint() == expected
+            assert host.mm_session is None and host.liquidity_observer is None
+        fresh = dict(session_id=row['mm_session']['id'], generation=8, markets={}, _coverage_history={})
+        host.mm_liquidity_state = fresh
+        await host._publish_observed_status(row, recovery=True)
+        await host._drain_publication()
+        assert store.read_liquidity_checkpoint() == fresh
+
+    try:
+        asyncio.run(publish())
+    finally:
+        successor.release()
+
+
 @pytest.mark.parametrize('liquidity', [None, 'legacy', [], [1], {}, {'public': 3}])
 def test_publication_preserves_missing_and_non_object_checkpoints(pg_engine, liquidity):
     status = dict(phase='stopped', mm_liquidity=liquidity, other={'_coverage_buckets': 'unrelated'})

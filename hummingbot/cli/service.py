@@ -1682,6 +1682,8 @@ class ServiceHost:
                and (now >= self._daily_next_write_at or signature != self._daily_signature))
         fields = dict(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
                       version=version, status=status, revision=self.revision, save_balances=due)
+        if recovery_row is not None and recovery_row.get('mm_session') and status.get('mm_liquidity') is None:
+            fields['preserve_liquidity'] = True
         return fields, now, signature, due
 
     def _write_status_publication(self, fields):

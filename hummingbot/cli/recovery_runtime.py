@@ -153,7 +153,11 @@ class RecoveryCoordinator:
                 from hummingbot.cli.credential_runtime import retryable_credential_load
                 from hummingbot.cli.funding_observer import FundingDrainTimeout
                 retry_credentials = isinstance(error, FundingDrainTimeout) or retryable_credential_load(error)
-            retry_proof = ((final_read_failed or (not self.finalizing and (self.segmented or self.stage == 'exchange_proof')))
+            # The final owner's check runs before COMMIT. Its timeout either
+            # prevented the transaction from opening or rolled back its writes.
+            owner_check_rolled_back = self.finalizing and isinstance(error, RecoveryOwnerTimeout)
+            retry_proof = ((final_read_failed or owner_check_rolled_back
+                            or (not self.finalizing and (self.segmented or self.stage == 'exchange_proof')))
                            and (retry_storage or transient_read(error) or code == 'recovery_exchange_unavailable'))
             if self.active_row is not None and (retry_credentials or retry_snapshot or retry_check or retry_proof):
                 stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_storage
@@ -359,7 +363,7 @@ class RecoveryCoordinator:
         if risk_rearm:
             completed = await self.call(self.store.get, row['id'])
             progress = completed['result']['_private']['proof']
-        self.finalizing = True  # A reset can retry only a proven pre-write read failure.
+        self.finalizing = True  # Finalization may retry only when COMMIT could not have happened.
         if risk_rearm:
             self.stage = 'finish_check' if row['action'] == drawdown_rearm.CHECK else 'finish_drawdown_rearm'
             loop = asyncio.get_running_loop()

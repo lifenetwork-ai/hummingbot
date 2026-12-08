@@ -983,6 +983,31 @@ async def test_checkpoint_check_resumes_after_receipt_transaction_rolls_back(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['recovery_reset', drawdown_rearm.REARM])
+async def test_recovery_retries_ownership_timeout_before_opening_final_transaction(monkeypatch, action):
+    instance, store = coordinator(monkeypatch, action=action)
+    instance.host.owner._wait_owner_read.side_effect = [recovery_owner.RecoveryOwnerTimeout(), None]
+    finalizer, finish = store.finish_reset, RecoveryStore.finish_reset
+    if action == drawdown_rearm.REARM:
+        monkeypatch.setattr(drawdown_rearm, 'blockers', lambda state: [])
+        monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value={'verified': True}))
+        store.snapshot.return_value['mode'] = 'verified_checkpoint'
+        store.get.return_value = {'result': {'_private': {'proof': {}}}}
+        finalizer, finish = store.finish_drawdown, RecoveryStore.finish_drawdown
+    finalizer.side_effect = lambda *args: finish(store, *args) if finalizer.call_count == 1 else True
+    try:
+        await instance.run('op')
+        store.engine.begin.assert_not_called()
+        store.fail.assert_not_called()
+        store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_timeout', stage='waiting_for_storage')
+        assert instance.host.halt_requested and not instance.host.owner.allow_new_orders
+        await instance.run('op')
+        assert finalizer.call_count == 2 and not instance.host.halt_requested
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('fault', ['response-timeout', 'statement-timeout', 'user-cancel', 'control-lock-timeout',
                                    'pool-checkout', 'disconnect-during-read', 'check-ledger-lock'])
 async def test_recovery_reuses_completed_proof_after_retryable_final_read_error(monkeypatch, fault):

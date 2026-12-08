@@ -546,7 +546,8 @@ async def test_recovery_resumes_same_receipt_after_transient_postgres_failures(r
 
 
 @pytest.mark.asyncio
-async def test_complete_history_reset_retries_postgres_timeout_before_repair(recovering, monkeypatch):
+@pytest.mark.parametrize('fault', ['preview_statement', 'owner_before_write', 'owner_before_commit'])
+async def test_complete_history_reset_retries_when_postgres_could_not_commit(recovering, monkeypatch, fault):
     store, owner = recovering
     check = ready_check(store, owner)
     payload = dict(expected_version=0, check_id=check['id'], confirmation_token=check['result']['confirmation_token'])
@@ -560,14 +561,36 @@ async def test_complete_history_reset_retries_postgres_timeout_before_repair(rec
         connection.exec_driver_sql("SET LOCAL statement_timeout = '35ms'")
         connection.execute(text('SELECT pg_sleep(0.2)'))
 
+    finish_reset = instance.store.finish_reset
+
+    def reset_with_owner_timeout(worker, *args):
+        check_owner = worker.check_owner
+        skip_first_check = fault == 'owner_before_commit'
+
+        def fail_on_check():
+            nonlocal skip_first_check
+            if skip_first_check:
+                skip_first_check = False
+                return check_owner()
+            raise RecoveryOwnerTimeout('test timeout before COMMIT')
+
+        worker.check_owner = fail_on_check
+        return finish_reset(worker, *args)
+
     try:
         with monkeypatch.context() as faults:
-            faults.setattr(instance.store, '_checked_preview', time_out_preview)
+            if fault == 'preview_statement':
+                faults.setattr(instance.store, '_checked_preview', time_out_preview)
+            else:
+                faults.setattr(instance.store, 'finish_reset', reset_with_owner_timeout)
             await instance.run(row['id'])
         waiting = store.get(row['id'])
         assert waiting['status'] == 'applying' and waiting['result']['stage'] == 'waiting_for_storage'
         state = store.state.read()
         assert state['control_version'] == 0 and state['recovery_state']['halt'] and not owner.allow_new_orders
+        with store.engine.connect() as connection:
+            audits = connection.execute(select(AdminAuditEvent.action).where(AdminAuditEvent.operation_id == row['id'])).scalars()
+            assert list(audits) == ['recovery_reset_requested']
 
         await asyncio.sleep(2.05)  # Let the persisted retry become eligible.
         await instance.run(row['id'])
