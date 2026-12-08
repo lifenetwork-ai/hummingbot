@@ -73,11 +73,31 @@ async def test_recovery_retries_unavailable_new_postgres_connection(monkeypatch)
 @pytest.mark.parametrize('statement, message, retry', [
     (None, 'connection to server failed: Connection refused', True),
     (None, 'connection to server failed: timeout expired', True),
+    (None, 'connection to server failed: FATAL:  the database system is starting up', True),
+    (None, 'connection to server failed: FATAL:  the database system is in recovery mode', True),
     (None, 'connection to server failed: FATAL: password authentication failed for user test', False),
     ('SELECT 1', 'connection to server failed: Connection refused', False),
 ])
 def test_recovery_only_retries_transient_connect_failures(statement, message, retry):
     assert retryable_database_error(OperationalError(statement, {}, OSError(message))) is retry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pgcode', [None, '57P03'])
+async def test_recovery_waits_for_new_postgres_sessions_during_startup(monkeypatch, pgcode):
+    instance, store = coordinator(monkeypatch)
+    error = RuntimeError('connection to server failed: FATAL:  the database system is starting up')
+    error.pgcode = pgcode
+    store.claim.side_effect = [OperationalError(None, None, error), store.claim.return_value]
+    try:
+        await instance.run('op')
+        store.fail.assert_not_called()
+        module.verify_exchange.assert_not_awaited()
+        await instance.run('op')
+        store.finish_check.assert_called_once()
+        assert not instance.host.owner.allow_new_orders
+    finally:
+        await instance.close()
 
 
 @pytest.mark.asyncio
@@ -615,6 +635,46 @@ async def test_account_proof_retries_gateway_errors_but_reports_credential_rejec
         store.finish_check.assert_not_called()
         assert not instance.host.owner.allow_new_orders
         assert 'CANARY-credential-error' not in str(instance.host.log.mock_calls)
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spot_status,perpetual_status', [(504, 401), (403, 504), (504, 503)])
+async def test_parallel_account_proof_prefers_credential_failure_over_gateway_retry(monkeypatch, spot_status, perpetual_status):
+    from test.hummingbot.core.test_segmented_recovery import snapshot
+
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    instance, store = coordinator(monkeypatch)
+    data = snapshot(0)
+    data['state'].update(store.snapshot.return_value['state'])
+    data['bindings'].append({**data['bindings'][0], 'connector': 'okx_perpetual'})
+    store.snapshot.return_value = data
+    connectors = {}
+    for name, status in [('okx', spot_status), ('okx_perpetual', perpetual_status)]:
+        read = AsyncMock(side_effect=OSError(f'Error executing request GET. HTTP status is {status}.'))
+        connectors[name] = SimpleNamespace(name=name, _api_get=read, throttler=MagicMock(),
+                                           _web_assistants_factory=SimpleNamespace(close=AsyncMock()))
+    instance.host.managed_credentials.configs = dict.fromkeys(connectors)
+    monkeypatch.setattr('hummingbot.connector.credential_adapters.read_only_connector', lambda name, _: connectors[name])
+    monkeypatch.setattr(module, 'verify_segment', verify_segment)
+    try:
+        await instance.run('op')
+        for connector in connectors.values():
+            connector._api_get.assert_awaited_once()
+            connector._web_assistants_factory.close.assert_awaited_once()
+        if spot_status >= 500 and perpetual_status >= 500:
+            store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_exchange_unavailable',
+                                                      stage='waiting_for_exchange')
+            store.fail.assert_not_called()
+        else:
+            store.fail.assert_called_once_with(ANY, 'op', 'recovery_credentials_unavailable')
+            store.defer_proof.assert_not_called()
+        store.finish_check.assert_not_called()
+        assert not instance.host.owner.allow_new_orders
     finally:
         await instance.close()
 

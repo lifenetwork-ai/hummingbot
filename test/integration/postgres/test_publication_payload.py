@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 from decimal import Decimal
 from test.integration.postgres.test_ownership import owned as _owned
@@ -191,6 +192,66 @@ def test_failed_checkpoint_restore_can_retry_after_normal_publication(pg_engine,
 
     monkeypatch.setattr('hummingbot.core.mm_liquidity.capture_liquidity', lambda host: host.liquidity_observer.frame)
     asyncio.run(observe())
+
+
+@pytest.mark.parametrize('checkout_race', [False, True])
+def test_optional_checkpoint_yields_last_connection_to_status_publication(owned, monkeypatch, checkout_race):
+    from unittest.mock import MagicMock
+
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.client.config.runtime_config import RuntimeSettings
+    from hummingbot.model.db_migration.postgres import connection as postgres_connection
+
+    status = large_status()
+    frame = status['mm_liquidity']
+    session = dict(id=frame['session_id'], generation=frame['generation'], status='stopped')
+    with owned.engine.begin() as connection:
+        connection.execute(update(BotState).values(mm_session=session))
+    args = dict(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation, version=1)
+    assert owned.store.publish(**args, status=status)
+    checkpoint_reads = []
+
+    def measure(connection, cursor, statement, parameters, context, executemany):
+        if 'LEFT OUTER JOIN bot_liquidity_checkpoints' in statement:
+            checkpoint_reads.append(statement)
+
+    async def observe():
+        host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                           asyncio.Event(), MagicMock())
+        host.owner, host.phase = owned.owner, 'stopped'
+        host.mm_session = SimpleNamespace(**session)
+        host.snapshot = lambda: dict(phase=host.phase, mm_session=session, mm_liquidity=host.mm_liquidity_state)
+        pool = owned.engine.pool
+        with ExitStack() as held:
+            slots_to_leave = 2 if checkout_race else 1
+            for _ in range(pool.size() - pool.checkedout() - slots_to_leave):
+                held.enter_context(owned.engine.connect())
+            with monkeypatch.context() as pressure:
+                if checkout_race:
+                    checkout = postgres_connection.checkout_for_observation
+
+                    def checkout_after_another_worker(engine):
+                        held.enter_context(engine.connect())
+                        return checkout(engine)
+
+                    pressure.setattr(postgres_connection, 'checkout_for_observation', checkout_after_another_worker)
+                await host.capture_liquidity_observation(wait=False)
+                await asyncio.wait_for(host._observer_wakeup.wait(), 2)
+                await host.capture_liquidity_observation()
+            assert not checkpoint_reads and host.liquidity_observer is None
+            assert 'liquidity' in host.availability.incidents
+            await asyncio.wait_for(host._publish_observed_status(dict(control_version=1, acknowledged_version=1)), 2)
+            assert host._published_lifecycle == host._publication_lifecycle(1)
+        await host.capture_liquidity_observation()
+        assert host.mm_liquidity_state == frame and len(checkpoint_reads) == 1
+        assert 'liquidity' not in host.availability.incidents
+
+    monkeypatch.setattr('hummingbot.core.mm_liquidity.capture_liquidity', lambda host: host.liquidity_observer.frame)
+    event.listen(owned.engine, 'before_cursor_execute', measure)
+    try:
+        owned.loop.run_until_complete(observe())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', measure)
 
 
 @pytest.mark.parametrize('previous', ['packed', 'inline', 'other_session'])

@@ -4,11 +4,12 @@ import hashlib
 import time
 from copy import deepcopy
 
-from hummingbot.connector.credential_adapters import OKXCredentialAdapter
+from hummingbot.connector.credential_adapters import CredentialAdapterError, OKXCredentialAdapter
 from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.checkpoint_recovery import checked_trades, checkpoint_history_route, position_scope, venue_id
 from hummingbot.core.recovery import RecoveryBlocked, decimal, fingerprint
+from hummingbot.core.utils.read_retry import transient_read
 
 PAGE_SIZE = 100
 PAGE_BUDGET = 100
@@ -17,6 +18,12 @@ SEGMENT_SECONDS = 90  # The unchanged 120s job retains a finalization margin.
 MAX_PROOF_FILLS = 250000
 MAX_PROOF_AGE_MS = 30 * 60 * 1000
 EMPTY_DIGEST = hashlib.sha256(b'checkpoint-proof-v1').hexdigest()
+
+
+def _retryable_venue_read(error):
+    return (transient_read(error)
+            or isinstance(error, CredentialAdapterError) and error.status == 503
+            or isinstance(error, RecoveryBlocked) and error.code == 'recovery_exchange_unavailable')
 
 
 def public_progress(progress):
@@ -104,9 +111,10 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
         # The two market families can verify independently inside each proof
         # boundary. Drain both reads before propagating an error or closing readers.
         results = await asyncio.gather(*(read(name) for name in names), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            # An operator-action failure on either market takes precedence over a retry.
+            raise next((error for error in errors if not _retryable_venue_read(error)), errors[0])
         return results
 
     async def require_no_open_orders(name):

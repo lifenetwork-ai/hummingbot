@@ -33,13 +33,20 @@ def lost_database_reply(error):
 
 
 def transient_database_connect_error(error):
-    # libpq can report connect failures before receiving a PostgreSQL SQLSTATE.
-    if not (isinstance(error, OperationalError) and error.statement is None and getattr(error.orig, 'pgcode', None) is None):
+    # psycopg2 may expose only libpq's message for a failed startup handshake.
+    if not isinstance(error, OperationalError) or error.statement is not None:
         return False
+    sqlstate = getattr(error.orig, 'pgcode', None)
+    if sqlstate is not None:
+        return sqlstate == '57P03'
     detail = str(error.orig).partition('\n')[0]
-    return (isinstance(error.orig, (ConnectionRefusedError, TimeoutError))
-            or (detail.startswith(('connection to server ', 'could not connect to server:'))
-                and (': Connection refused' in detail or detail.endswith(': timeout expired'))))
+    if isinstance(error.orig, (ConnectionRefusedError, TimeoutError)):
+        return True
+    if not detail.startswith(('connection to server ', 'could not connect to server:')):
+        return False
+    fatal = detail.partition('FATAL:')[2].strip()
+    return (': Connection refused' in detail or detail.endswith(': timeout expired')
+            or fatal in ('the database system is starting up', 'the database system is in recovery mode'))
 
 
 def retryable_database_error(error):

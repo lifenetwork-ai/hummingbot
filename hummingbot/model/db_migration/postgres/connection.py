@@ -4,6 +4,7 @@ from contextvars import ContextVar
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.pool import QueuePool
 
 from hummingbot.client.config.runtime_config import RuntimeSettings
@@ -51,6 +52,22 @@ def connect_for_observation(engine: Engine):
     """Use the observer's immediate SELECT as the pooled connection probe."""
     connection = checkout_for_observation(engine)
     with connection:
+        yield connection
+
+
+@contextmanager
+def connect_for_optional_observation(engine: Engine):
+    """Defer optional reads when only the runtime's last connection is free."""
+    pool = engine.pool
+    bounded = isinstance(pool, _PostgresQueuePool)
+    if bounded and pool.checkedout() + 1 >= pool.size():
+        raise PoolTimeout('No spare PostgreSQL connection for optional observation.')
+    with without_pool_wait(engine):
+        connection = checkout_for_observation(engine)
+    with connection:
+        # Another checkout may have won the race since the capacity check.
+        if bounded and pool.checkedout() >= pool.size():
+            raise PoolTimeout('No spare PostgreSQL connection for optional observation.')
         yield connection
 
 

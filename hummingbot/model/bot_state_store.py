@@ -152,11 +152,13 @@ class BotStateStore:
     @trace_runtime('service.liquidity_restore')
     def read_liquidity_checkpoint(self):
         """Restore the published liquidity frame without decoding unrelated status or session data."""
+        from hummingbot.model.db_migration.postgres.connection import connect_for_optional_observation
+
         statement = select(BotState.status['mm_liquidity'], BotLiquidityCheckpoint.payload).outerjoin(
             BotLiquidityCheckpoint, (BotLiquidityCheckpoint.bot_id == BotState.bot_id)
             & (BotLiquidityCheckpoint.token == BotState.status[_CHECKPOINT_REF].astext),
         ).where(BotState.bot_id == self.bot_id)
-        with self.engine.connect() as connection:
+        with connect_for_optional_observation(self.engine) as connection:
             row = connection.execute(statement).first()
         return _restore_liquidity_checkpoint(*row) if row is not None else None
 
