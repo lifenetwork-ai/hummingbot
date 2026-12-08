@@ -146,8 +146,16 @@ class RecoveryCoordinator:
             await self.host.owner._read_owner_async(identity_only=True)
             check_reply_lost = self.stage == 'finish_check' and not final_read_failed and _lost_database_reply(error)
             retry_final_read = final_read_failed and (_retryable_storage_error(error) or _lost_database_reply(error))
-            if (self.segmented and (not self.finalizing or check_reply_lost or retry_final_read) and self.active_row is not None
-                    and (isinstance(error, (asyncio.TimeoutError, OSError, SQLAlchemyError)) or code == 'recovery_exchange_unavailable')):
+            retry_credentials = False
+            if self.stage == 'credentials':
+                from hummingbot.cli.credential_runtime import retryable_credential_load
+                from hummingbot.cli.funding_observer import FundingDrainTimeout
+                retry_credentials = isinstance(error, FundingDrainTimeout) or retryable_credential_load(error)
+            retry_proof = (self.segmented and (not self.finalizing or check_reply_lost or retry_final_read)
+                           and (isinstance(error, (asyncio.TimeoutError, OSError, SQLAlchemyError)) or code == 'recovery_exchange_unavailable'))
+            if self.active_row is not None and (retry_credentials or retry_proof):
+                stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_final_read
+                         else 'waiting_for_exchange')
                 try:
                     if check_reply_lost:
                         # The review may have committed before the connection closed.
@@ -155,7 +163,7 @@ class RecoveryCoordinator:
                         if current is None or current['status'] != 'applying':
                             self.checkpoint_resume = None
                             return
-                    await self.finish(self.store.defer_proof, self.active_row, code, waiting_for_storage=retry_final_read)
+                    await self.finish(self.store.defer_proof, self.active_row, code, stage=stage)
                 except (AccessDenied, ControlConflict) as rejected:
                     # Authority may change while exchange verification is in flight.
                     # Resolve the receipt under the owner fence so the observer can continue.
@@ -163,7 +171,7 @@ class RecoveryCoordinator:
                     error, code = rejected, rejected.code
                 except (SQLAlchemyError, DatabaseBusy) as defer_error:
                     if not (_retryable_storage_error(defer_error)
-                            or ((retry_final_read or check_reply_lost) and _lost_database_reply(defer_error))):
+                            or ((retry_credentials or retry_final_read or check_reply_lost) and _lost_database_reply(defer_error))):
                         raise
                     self._wait_for_storage(operation_id, 'defer_proof')
                     return
@@ -192,7 +200,7 @@ class RecoveryCoordinator:
         try:
             await self.finish(self.store.fail, operation_id, code)
         except (SQLAlchemyError, DatabaseBusy) as error:
-            if not _retryable_storage_error(error):
+            if not (_retryable_storage_error(error) or _lost_database_reply(error)):
                 raise
             self.pending_failure = operation_id, code
             self._wait_for_storage(operation_id, 'record_failure')

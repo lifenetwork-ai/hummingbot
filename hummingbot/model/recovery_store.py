@@ -9,7 +9,21 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timedelta
 
-from sqlalchemy import column, delete, exists, func, or_, select, text, tuple_, update, values
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    cast,
+    column,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    text,
+    tuple_,
+    update,
+    values,
+)
 from sqlalchemy.exc import DBAPIError, IntegrityError, TimeoutError as PoolTimeout
 
 from hummingbot.core import drawdown_rearm
@@ -57,13 +71,17 @@ class RecoveryStore:
         self.state, self.engine, self.bot_id = store, store.engine, store.bot_id
         self.access = AdminAccessStore(self.engine, self.bot_id)
 
-    def _state(self, connection, *, lock=False):
+    def _state(self, connection, *, lock=False, eligible=None):
         statement = select(BotState).where(BotState.bot_id == self.bot_id)
+        if eligible is not None:
+            statement = statement.where(eligible)
         if lock:
             # PostgreSQL can evaluate a SELECT expression before FOR UPDATE finishes waiting.
             locked = statement.with_for_update().cte('locked_recovery_state').prefix_with('MATERIALIZED', dialect='postgresql')
             statement = select(locked)
-        return dict(connection.execute(statement.add_columns(func.clock_timestamp().label('database_now'))).mappings().one())
+        rows = connection.execute(statement.add_columns(func.clock_timestamp().label('database_now'))).mappings()
+        row = rows.one() if eligible is None else rows.one_or_none()
+        return dict(row) if row is not None else None
 
     def snapshot(self, connection=None, *, uncertain_ids=()):
         if connection is None:
@@ -375,8 +393,22 @@ class RecoveryStore:
         return current
 
     def claim(self, owner):
+        private = AdminCommand.result['_private']
+        retry_at = cast(private['retry_at'].as_string(), DateTime(timezone=True))
+        # Check eligibility before locking the control row. A new owner can
+        # resolve an inherited request even when its retry is still deferred.
+        eligible = (select(AdminCommand.id).where(
+            AdminCommand.bot_id == BotState.bot_id,
+            AdminCommand.id == BotState.recovery_state['recovery_operation']['id'].as_string(),
+            AdminCommand.action.in_(ACTIONS), AdminCommand.status.in_(('accepted', 'applying')),
+            or_(retry_at.is_(None), retry_at <= func.clock_timestamp(),
+                private['owner_uuid'].as_string().is_distinct_from(BotState.owner_uuid),
+                cast(private['owner_generation'].as_string(), BigInteger).is_distinct_from(BotState.owner_generation))
+        ).correlate(BotState).exists())
         with self.engine.begin() as connection:
-            state = self._state(connection, lock=True)
+            state = self._state(connection, lock=True, eligible=eligible)
+            if state is None:
+                return None
             operation = (state['recovery_state'] or {}).get('recovery_operation') or {}
             row = self.get(operation.get('id', ''), connection)
             if not row or row['status'] not in ('accepted', 'applying'):
@@ -438,7 +470,7 @@ class RecoveryStore:
         except IntegrityError:
             _conflict('recovery_unrecorded_or_duplicate_venue_fill')
 
-    def defer_proof(self, owner, row, code, *, waiting_for_storage=False):
+    def defer_proof(self, owner, row, code, *, stage='waiting_for_exchange'):
         """Retry verification from its last durable page, with trading stopped."""
         owner.check_owner()
         with self.engine.begin() as connection:
@@ -452,7 +484,6 @@ class RecoveryStore:
             else:
                 private.update(read_retries=attempts,
                                retry_at=(state['database_now'] + timedelta(seconds=min(30, 2 ** attempts))).isoformat())
-                stage = 'waiting_for_storage' if waiting_for_storage else 'waiting_for_exchange'
                 result.update(stage=stage, can_recover=False, confirmation_token=None, expires_at=None)
                 result['verification'] = {**result.get('verification', {}), 'verified': False,
                                           'retry_count': attempts, 'next_retry_at': private['retry_at']}

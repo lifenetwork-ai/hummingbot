@@ -5,12 +5,17 @@ from datetime import datetime, timedelta, timezone
 from test.hummingbot.core.test_segmented_recovery import Venue
 from test.integration.postgres.test_checkpoint_recovery import publish_heartbeat, seed_checkpoint
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
+from hummingbot.cli import recovery_runtime
+from hummingbot.cli.funding_observer import FundingDrainTimeout
 from hummingbot.core.bot_ownership import OwnershipLost
+from hummingbot.core.credential_encryption import CredentialCryptoError
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.core.segmented_recovery import verify_segment
 from hummingbot.model.admin_command import AdminCommand
@@ -318,7 +323,7 @@ async def test_recovery_preserves_completed_proof_after_postgres_contention(reco
                 finish(row, proof)
         assert failed.value.__cause__.orig.pgcode == '55P03'
     assert owner.check_owner()['recovery_state']['halt']
-    store.defer_proof(owner, row, 'recovery_check_unavailable', waiting_for_storage=True)
+    store.defer_proof(owner, row, 'recovery_check_unavailable', stage='waiting_for_storage')
     receipt = store.get(row['id'])
     assert receipt['status'] == 'applying' and receipt['result']['stage'] == 'waiting_for_storage'
     assert receipt['result']['_private']['proof'] == progress and evidence_count(store) == 202
@@ -348,7 +353,10 @@ async def test_transient_get_backoff_is_bounded_and_preserves_last_durable_curso
         if attempt <= 5:
             assert current['result']['stage'] == 'waiting_for_exchange'
             assert current['result']['_private']['proof'] == progress
-            assert not current['result']['can_recover'] and store.claim(owner) is None
+            assert not current['result']['can_recover']
+            with store.engine.begin() as blocker:
+                blocker.execute(select(BotState.bot_id).with_for_update())
+                assert store.claim(owner) is None
             result = deepcopy(current['result'])
             result['_private']['retry_at'] = datetime.fromtimestamp(0, timezone.utc).isoformat()
             with store.engine.begin() as db:
@@ -357,6 +365,73 @@ async def test_transient_get_backoff_is_bounded_and_preserves_last_durable_curso
         else:
             assert current['status'] == 'failed' and evidence_count(store) == 0
     assert owner.check_owner()['recovery_state']['halt']
+
+
+def test_new_owner_resolves_recovery_receipt_during_backoff(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    publish_heartbeat(store, owner)
+    store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'req')
+    row = store.claim(owner)
+    store.defer_proof(owner, row, 'recovery_exchange_unavailable')
+    owner.release()
+    assert owner.try_acquire()
+
+    result = store.get(row['id'])['result']
+    result['_private']['retry_at'] = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+    with store.engine.begin() as connection:
+        connection.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(result=result))
+
+    assert store.claim(owner) is None
+    receipt = store.get(row['id'])
+    assert receipt['status'] == 'failed' and receipt['error'] == 'recovery_owner_changed'
+    assert owner.check_owner()['recovery_state']['halt']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('dependency', ['funding', 'kms', 'invalid-key'])
+async def test_recovery_keeps_proof_while_waiting_for_transient_credential_dependency(recovering, monkeypatch, dependency):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    row, data, venue = begin(store, owner)
+    await segment(store, owner, row, data, venue, budget=1)
+    progress = store.get(row['id'])['result']['_private']['proof']
+    core = SimpleNamespace(strategy=None, _is_running=False, connector_manager=SimpleNamespace(connectors={}))
+    host = SimpleNamespace(store=store.state, owner=owner, running=False, start_task=None,
+                           hb=SimpleNamespace(trading_core=core), funding=SimpleNamespace(credentials_changed=AsyncMock()),
+                           managed_credentials=SimpleNamespace(configs={}, reload=AsyncMock()), log=MagicMock())
+    instance = recovery_runtime.RecoveryCoordinator(host)
+    instance.checkpoint_resume = row['id'], data
+    if dependency == 'funding':
+        host.funding.credentials_changed.side_effect = [FundingDrainTimeout('funding still draining'), None]
+    else:
+        code = 'kms_unavailable' if dependency == 'kms' else 'credential_decryption_failed'
+        host.managed_credentials.reload.side_effect = [CredentialCryptoError(code), None]
+
+    async def read_exchange(snapshot, readers, lookup, saved, persist, **kwargs):
+        assert saved == progress
+        return await verify_segment(snapshot, {'okx': venue}, lookup, saved, persist, **kwargs)
+
+    monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
+    try:
+        await instance.run(row['id'])
+        receipt = store.get(row['id'])
+        if dependency == 'invalid-key':
+            assert receipt['status'] == 'failed' and evidence_count(store) == 0
+        else:
+            assert receipt['status'] == 'applying' and receipt['result']['stage'] == 'waiting_for_credentials'
+            assert evidence_count(store) == 100 and receipt['result']['_private']['proof'] == progress
+            result = receipt['result']
+            result['_private']['retry_at'] = datetime.fromtimestamp(0, timezone.utc).isoformat()
+            with store.engine.begin() as connection:
+                connection.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(result=result))
+            await instance.run(row['id'])
+            receipt = store.get(row['id'])
+            assert receipt['status'] == 'succeeded' and receipt['result']['stage'] == 'review_required'
+            assert evidence_count(store) == 0
+        assert owner.check_owner()['recovery_state']['halt'] and not owner.allow_new_orders
+    finally:
+        await instance.close()
 
 
 def test_migration_023_upgrades_v22_and_replays_without_changing_financial_rows(pg_engine):

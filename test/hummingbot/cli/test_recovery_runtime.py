@@ -63,7 +63,8 @@ async def test_recovery_retries_storage_contention_without_replaying_a_reset(mon
 
 
 @pytest.mark.asyncio
-async def test_observer_retries_failure_receipt_after_io_timeout_without_repeating_reset(monkeypatch):
+@pytest.mark.parametrize('cause', [DatabaseIOTimeout, OSError], ids=['io-timeout', 'connection-closed'])
+async def test_observer_retries_failure_receipt_after_lost_reply_without_repeating_reset(monkeypatch, cause):
     from hummingbot.cli.service import ServiceHost
 
     instance, store = coordinator(monkeypatch, action='recovery_reset')
@@ -73,7 +74,7 @@ async def test_observer_retries_failure_receipt_after_io_timeout_without_repeati
     monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value={'verified': True}))
     timeout = OperationalError('', {}, DatabaseIOTimeout(), connection_invalidated=True)
     store.finish_reset.side_effect = timeout
-    store.fail.side_effect = [timeout, None]
+    store.fail.side_effect = [OperationalError('', {}, cause(), connection_invalidated=True), None]
     row = {'recovery_state': {'recovery_operation': {'id': 'op', 'action': 'recovery_reset'}}}
     try:
         await ServiceHost.observe_recovery_operation(host, row)
@@ -705,7 +706,7 @@ async def test_recovery_reuses_completed_proof_after_retryable_final_read_error(
         assert not instance.host.owner.allow_new_orders
         if fault != 'user-cancel':
             store.defer_proof.assert_called_once()
-            assert store.defer_proof.call_args.kwargs == {'waiting_for_storage': True}
+            assert store.defer_proof.call_args.kwargs == {'stage': 'waiting_for_storage'}
             store.fail.assert_not_called()
             await instance.run('op')
             assert finalizer.call_count == 2
