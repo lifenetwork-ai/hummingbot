@@ -321,6 +321,7 @@ async def test_queued_order_is_blocked_after_task_failure_but_cancellation_is_al
     from hummingbot.core.bot_ownership import BotOwnership
     from hummingbot.core.order_submission_guard import SubmissionBlocked
     owner = BotOwnership(MagicMock(), "hummingbot")
+    owner.connection = SimpleNamespace(closed=False, invalidated=False)
     monkeypatch.setattr(gates, 'active_guard', lambda: owner)
     owner.allow_new_orders = True
     owner.version, owner.config_file_path = 1, 'test.yml'

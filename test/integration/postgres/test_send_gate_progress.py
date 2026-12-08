@@ -5,7 +5,13 @@ import threading
 import time
 from copy import deepcopy
 from decimal import Decimal
-from test.integration.postgres.test_ownership import Throttler, assistant, intent, owned as owned_fixture
+from test.integration.postgres.test_ownership import (
+    Throttler,
+    accept_native_order,
+    assistant,
+    intent,
+    owned as owned_fixture,
+)
 from test.integration.postgres.test_performance import queries, report
 from test.integration.postgres.test_submission_admission_fairness import native as native_fixture
 from types import SimpleNamespace
@@ -216,28 +222,39 @@ def test_cancelling_a_queued_cancel_does_not_wait_for_the_previous_proof(owned):
         event.remove(owned.engine, 'before_cursor_execute', pause)
 
 
-@pytest.mark.parametrize('dispatched', [False, True], ids=['ownership-read-failed', 'transport-failed'])
-def test_cancel_only_marks_the_order_uncertain_if_the_request_could_reach_okx(native, dispatched):
-    identity = 'cancel-proof'
+async def acknowledged_sell(native, identity):
     config = PositionExecutorConfig(
         id='cancel-executor', timestamp=time.time(), connector_name='okx', trading_pair='LIFE-USDT',
         side=TradeType.SELL, amount=Decimal('1'), entry_price=Decimal('10'), controller_id='maker',
         mm_session_id=native.session.id, mm_generation=native.session.generation)
+    with session_order_scope(native.session.id, native.session.generation, executor=config.model_dump(mode='json')):
+        await native.market._create_order(TradeType.SELL, identity, 'LIFE-USDT', Decimal('1'),
+                                          OrderType.LIMIT_MAKER, Decimal('10'))
+    with native.manager.get_new_session() as db:
+        assert db.get(SubmissionAttempt, identity).state == 'acknowledged'
+    native.transport.call.reset_mock()
+    return native.market.in_flight_orders[identity]
+
+
+@pytest.mark.parametrize('failure', ['ownership', 'transport', 'http'])
+def test_cancel_only_marks_the_order_uncertain_if_the_request_could_reach_okx(native, monkeypatch, failure):
+    identity = 'cancel-proof'
+    dispatched = failure != 'ownership'
+    recovery = native.owner.automatic_recovery
+    pause = AsyncMock(wraps=recovery.pause_transports)
+    monkeypatch.setattr(recovery, 'pause_transports', pause)
 
     def fail_proof(connection, cursor, statement, *_):
         if 'owner_present' in statement:
             raise SQLTimeout('offline read timeout')
 
     async def exercise():
-        with session_order_scope(native.session.id, native.session.generation, executor=config.model_dump(mode='json')):
-            await native.market._create_order(TradeType.SELL, identity, 'LIFE-USDT', Decimal('1'),
-                                              OrderType.LIMIT_MAKER, Decimal('10'))
-        order = native.market.in_flight_orders[identity]
-        with native.manager.get_new_session() as db:
-            assert db.get(SubmissionAttempt, identity).state == 'acknowledged'
-        native.transport.call.reset_mock()
-        if dispatched:
+        order = await acknowledged_sell(native, identity)
+        if failure == 'transport':
             native.transport.call.side_effect = ConnectionResetError('response lost')
+        elif failure == 'http':
+            native.transport.call.side_effect = None
+            native.transport.call.return_value = SimpleNamespace(status=503, text=AsyncMock(return_value='unavailable'))
         else:
             event.listen(native.engine, 'before_cursor_execute', fail_proof)
         try:
@@ -246,11 +263,53 @@ def test_cancel_only_marks_the_order_uncertain_if_the_request_could_reach_okx(na
             if not dispatched:
                 event.remove(native.engine, 'before_cursor_execute', fail_proof)
         assert native.transport.call.await_count == int(dispatched)
+        if dispatched:
+            pause.assert_awaited_once_with((identity,), cancel=True)
+        else:
+            pause.assert_not_awaited()
         assert not native.owner.lost and native.owner.allow_new_orders is not dispatched
         assert native.owner.automatic_recovery.status.get('reason_code') == ('cancel_outcome_unknown' if dispatched else None)
         assert order.current_state is OrderState.OPEN
         with native.manager.get_new_session() as db:
             assert db.get(SubmissionAttempt, identity).state == ('uncertain' if dispatched else 'acknowledged')
+
+    native.loop.run_until_complete(exercise())
+
+
+@pytest.mark.parametrize('cancel_waiter', [False, True])
+def test_overlapping_cancels_share_one_native_request(native, cancel_waiter):
+    async def exercise():
+        order = await acknowledged_sell(native, 'overlapping-cancel')
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def venue(request):
+            assert request.url.endswith('/cancel-order')
+            entered.set()
+            await release.wait()
+            return await accept_native_order(request)
+
+        native.transport.call.side_effect = venue
+        first = asyncio.create_task(native.market._execute_cancel(order.trading_pair, order.client_order_id))
+        tasks = [first]
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            second = asyncio.create_task(native.market._execute_cancel(order.trading_pair, order.client_order_id))
+            tasks.append(second)
+            await asyncio.sleep(0)
+            if cancel_waiter:
+                second.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await second
+                assert not first.done()
+            release.set()
+            active = [first] if cancel_waiter else tasks
+            assert await asyncio.wait_for(asyncio.gather(*active), 2) == [order.client_order_id] * len(active)
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        native.transport.call.assert_awaited_once()
+        assert not native.owner.automatic_recovery.active
+        assert native.owner.allow_new_orders
 
     native.loop.run_until_complete(exercise())
 

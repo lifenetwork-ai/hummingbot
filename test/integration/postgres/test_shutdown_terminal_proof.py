@@ -2,7 +2,7 @@
 import asyncio
 import copy
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from decimal import Decimal
 from test.hummingbot.strategy_v2.controllers.test_quote_guard import order as make_order
 from test.integration.postgres.test_ownership import owned as _owned, reconciliation_core
@@ -513,6 +513,42 @@ def test_cancelled_shared_proof_drains_its_request_without_releasing_reservation
     assert active == 0
     assert 'a' in owned.owner.spot_outflow.orders and 'a' in owned.owner.spot_outflow.terminal_pending
     assert owned.owner.spot_outflow.projection.reservations['a'].committed == 0
+
+
+def test_spot_terminal_proof_releases_read_slot_before_recording(owned, monkeypatch):
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    _, order, _, _, requests = canceled_buy(owned, monkeypatch)
+    record = owned.recorder.native_order_write
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        limiter = asyncio.Semaphore(1)
+
+        @asynccontextmanager
+        async def pause_recording(connector, *, operation):
+            if operation == 'outflow_terminal_proof':
+                entered.set()
+                await release.wait()
+            async with record(connector, operation=operation):
+                yield
+
+        monkeypatch.setattr(owned.recorder, 'native_order_write', pause_recording)
+        proof = asyncio.create_task(BotOwnership._refresh_orders(
+            owned.market, [order], limiter=limiter, terminal_guard=owned.owner.spot_outflow))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert requests.count('status') == 2 and requests.count('fills') == 1
+            await asyncio.wait_for(limiter.acquire(), 2)
+            limiter.release()
+            assert not proof.done()
+        finally:
+            release.set()
+            await proof
+
+    owned.loop.run_until_complete(run())
+    assert order.executed_amount_base == 2
+    assert order.client_order_id not in owned.owner.spot_outflow.orders
 
 
 @pytest.mark.parametrize('fault', ['binding', 'owner', 'native_quantity'])

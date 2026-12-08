@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.bot_ownership import PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY, BotOwnership
 
@@ -198,3 +199,53 @@ async def test_waiting_for_local_rejections_leaves_rest_slots_free(confirmed_uns
         assert isinstance(outcome, OKXOrderNotFoundError)
     connector._all_trade_updates_for_order.assert_not_awaited()
     other_connector._order_tracker.process_order_update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('paused_write', ['fill', 'terminal', 'cleanup_fill'])
+async def test_recorder_wait_leaves_rest_slot_free(monkeypatch, paused_write):
+    orders, connector = fixture_orders(1)
+    other_orders, other_connector = fixture_orders(1)
+    limiter = asyncio.Semaphore(1)
+    entered, release = asyncio.Event(), asyncio.Event()
+    status = SimpleNamespace(exchange_order_id='venue-order')
+    fill = SimpleNamespace(trade_id='fill')
+    cleanup = paused_write == 'cleanup_fill'
+    recorder = SimpleNamespace(cleanup_operation_id='cleanup' if cleanup else None)
+    monkeypatch.setattr(MarketsRecorder, 'service_recorder_for', lambda market: recorder if market is connector else None)
+    connector._request_order_status = AsyncMock(return_value=status)
+    connector._all_trade_updates_for_order = AsyncMock(return_value=[fill])
+    connector._order_tracker.apply_trade_update = AsyncMock()
+    other_connector._request_order_status = AsyncMock(return_value=status)
+    other_connector._all_trade_updates_for_order = AsyncMock(return_value=[])
+    orders[0].order_fills = {}
+
+    async def pages(order, *, strict):
+        assert strict and order is orders[0]
+        yield [fill]
+        assert connector._order_tracker.apply_trade_update.await_count == 1
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    connector._trade_update_pages = pages
+    if paused_write == 'terminal':
+        connector._order_tracker.process_order_update.side_effect = blocked
+    else:
+        connector._order_tracker.apply_trade_update.side_effect = blocked
+    first = asyncio.create_task(BotOwnership._refresh_orders(connector, orders, limiter=limiter))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(BotOwnership._refresh_orders(other_connector, other_orders, limiter=limiter), 2)
+        assert not first.done()
+    finally:
+        release.set()
+        await first
+    other_connector._order_tracker.process_order_update.assert_awaited_once_with(status)
+    if cleanup:
+        connector._all_trade_updates_for_order.assert_not_awaited()
+        connector._order_tracker.process_order_update.assert_awaited_once_with(status, cleanup_history_checked=True)
+    else:
+        connector._order_tracker.apply_trade_update.assert_awaited_once_with(fill)
+        connector._order_tracker.process_order_update.assert_awaited_once_with(status)

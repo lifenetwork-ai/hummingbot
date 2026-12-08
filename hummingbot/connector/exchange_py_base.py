@@ -90,6 +90,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         self._user_stream_tracker = self._create_user_stream_tracker()
 
         self._order_tracker: ClientOrderTracker = self._create_order_tracker()
+        self._cancel_attempts: Dict[int, asyncio.Future[Optional[str]]] = {}
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -630,8 +631,24 @@ class ExchangePyBase(ExchangeBase, ABC):
         )
         return self._order_tracker.process_order_update(order_update)
 
-    @trace_runtime('order.cancel', order_parameter='order')
     async def _execute_order_cancel(self, order: InFlightOrder) -> Optional[str]:
+        identity = id(order)
+        pending = self._cancel_attempts.get(identity)
+        if pending is not None:
+            return await asyncio.shield(pending)
+
+        pending = self._cancel_attempts[identity] = asyncio.get_running_loop().create_future()
+        result = None
+        try:
+            result = await self._send_order_cancel(order)
+            return result
+        finally:
+            # Only share an ACK from this attempt. Later callers can retry.
+            pending.set_result(result)
+            del self._cancel_attempts[identity]
+
+    @trace_runtime('order.cancel', order_parameter='order')
+    async def _send_order_cancel(self, order: InFlightOrder) -> Optional[str]:
         from hummingbot.core.order_submission_guard import CancelNotDispatched, cancel_failed
 
         try:

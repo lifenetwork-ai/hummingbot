@@ -1,6 +1,7 @@
 """Owner adapter for spot cashflow; recorder rows remain the only fill ledger."""
 import asyncio
 import logging
+from contextlib import AsyncExitStack, nullcontext
 from decimal import Decimal
 from functools import partial
 from itertools import islice
@@ -416,7 +417,7 @@ class SpotOutflowGuard:
         self.projection.confirm_terminal(client_id, order.amount)
         return True
 
-    async def refresh_canceled_order(self, connector, order, *, retry_deadline=None):
+    async def refresh_canceled_order(self, connector, order, *, retry_deadline=None, limiter=None):
         """One fresh strong proof can serve shutdown and this cash reservation.
 
         Only an exact retained Spot BUY with a venue ID is supported. A cancel
@@ -431,7 +432,8 @@ class SpotOutflowGuard:
             return False
         await self._check_terminal_identity(connector, order)
         self.mark_terminal_pending(order.client_order_id)
-        if not await self._confirm(order.client_order_id, apply_terminal=True, retry_deadline=retry_deadline):
+        if not await self._confirm(order.client_order_id, apply_terminal=True, retry_deadline=retry_deadline,
+                                   limiter=limiter):
             return False  # Stale/nonterminal venue data retains the native polling path.
         self._forget_terminal_order(order.client_order_id)
         return True
@@ -483,9 +485,8 @@ class SpotOutflowGuard:
         except (ValueError, TypeError, KeyError, ArithmeticError):
             return False
 
-    async def _confirm(self, client_id, *, apply_terminal=False, retry_deadline=None):
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-        connector, order = self.orders[client_id]
+    async def _read_terminal_proof(self, connector, order, *, apply_terminal, retry_deadline):
+        client_id = order.client_order_id
         read = partial(shutdown_order_read, deadline=retry_deadline)
         self.terminal_stages[client_id] = 'order_read'
         # A known terminal order can fetch the first fill page alongside status.
@@ -501,7 +502,7 @@ class SpotOutflowGuard:
             first = response["data"][0]
             self.terminal_stages[client_id] = 'order_terminal'
             if first.get("state") not in ("filled", "canceled"):
-                return False
+                return None
             self.terminal_stages[client_id] = 'order_identity'
             if (first.get("clOrdId") != client_id or str(first.get("ordId")) != order.exchange_order_id
                     or first.get("instId") != order.trading_pair or first.get("side") != "buy"
@@ -538,8 +539,30 @@ class SpotOutflowGuard:
                 or any(final["data"][0].get(key) != first.get(key) for key in keys)):
             raise ValueError("Order changed during terminal proof")
         proved_fills = [connector._trade_update_from_fill(order, raw) for raw in fills.values()]
+        return first, final['data'][0], proved_fills, total
+
+    async def _confirm(self, client_id, *, apply_terminal=False, retry_deadline=None, limiter=None):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        connector, order = self.orders[client_id]
+        async with AsyncExitStack() as proof_budget:
+            async with limiter if limiter is not None else nullcontext():
+                if limiter is not None:
+                    # Shutdown bounds the queue. Start the per-order proof budget at admission.
+                    await proof_budget.enter_async_context(asyncio.timeout(10))
+                    if client_id not in self.orders:
+                        return False
+                proof = await self._read_terminal_proof(connector, order, apply_terminal=apply_terminal,
+                                                        retry_deadline=retry_deadline)
+            if proof is None:
+                return False
+            await self._record_terminal_proof(MarketsRecorder._shared_instance, connector, order, proof, apply_terminal)
+            return True
+
+    async def _record_terminal_proof(self, recorder, connector, order, proof, apply_terminal):
+        client_id = order.client_order_id
+        first, final, proved_fills, total = proof
         self.terminal_stages[client_id] = 'recording'
-        recorder = MarketsRecorder._shared_instance
         async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
             await self._check_terminal_identity(connector, order)
             recorded_order, recorded_terms = self._recorded_creations.get(client_id, (None, None))
@@ -574,12 +597,11 @@ class SpotOutflowGuard:
             # Keep native fill-before-terminal ordering. The converter is the
             # connector's normal polling converter; it performs no second GET.
             await connector._order_tracker.process_order_update(
-                connector._order_update_from_data(order, final['data'][0]))
+                connector._order_update_from_data(order, final))
             await self._check_terminal_identity(connector, order)
             if order.executed_amount_base != total:
                 raise ValueError('Native terminal fill quantity does not match the proof')
         self.projection.confirm_terminal(client_id, total)
-        return True
 
     async def _terminal_fills(self, connector, order, read, expected_amount, prefetched=None):
         fills, after, cursors = {}, None, set()

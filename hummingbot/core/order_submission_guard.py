@@ -211,6 +211,8 @@ async def cancel_failed(connector, order):
     guard = _guard
     if not postgres_requested() or guard is None:
         return False
+    if guard.consume_handled_cancel_failure(order.client_order_id):
+        return True
     async with guard.order_write_scope():
         return _guard is not guard or await guard.cancel_failed(connector, order)
 

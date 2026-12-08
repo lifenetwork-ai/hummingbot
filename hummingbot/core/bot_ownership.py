@@ -184,6 +184,7 @@ class BotOwnership:
         self.terminal_tasks = set()
         self.transport_tasks = {}
         self._handled_transport_failures = weakref.WeakKeyDictionary()
+        self._handled_cancel_transport_failures = weakref.WeakKeyDictionary()
         self._order_receipts = deque()
         self._order_receipt_writer = None
         self.account_lock = asyncio.Lock()
@@ -1399,11 +1400,16 @@ class BotOwnership:
                 data = json.loads(request.data)
                 rows = data if isinstance(data, list) else [data]
                 if 0 < len(rows) <= 20 and all(isinstance(row, dict) and row.get('clOrdId') for row in rows):
-                    if await self.automatic_recovery.pause_transports(tuple(row['clOrdId'] for row in rows), cancel=True):
+                    identities = tuple(row['clOrdId'] for row in rows)
+                    if await self.automatic_recovery.pause_transports(identities, cancel=True):
+                        self._handled_cancel_transport_failures[asyncio.current_task()] = identities
                         return
         except Exception:
             pass
         await self._require_recovery_async('An exchange mutation transport ended without a confirmed outcome.')
+
+    def consume_handled_cancel_failure(self, identity):
+        return identity in self._handled_cancel_transport_failures.pop(asyncio.current_task(), ())
 
     async def cancel_failed(self, connector, order):
         if self.cleanup_operation_id is not None:
@@ -1839,6 +1845,7 @@ class BotOwnership:
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import CancelNotDispatched, active_guard
 
+        self._handled_cancel_transport_failures.pop(asyncio.current_task(), None)
         physical = self.require_owner_connection()
         proof = self._queued_cancel_proof
         if proof is None or proof.done():
@@ -2413,7 +2420,7 @@ class BotOwnership:
                 self.spot_outflow.reason_code = "spot_outflow_fill_invalid"
 
     @staticmethod
-    async def _refresh_cleanup_fills(connector, order, recorder):
+    async def _refresh_cleanup_fills(connector, order, recorder, limiter):
         loop = asyncio.get_running_loop()
         remaining_read = 5
         # A restored tracker can remember an execution without its ledger row.
@@ -2422,12 +2429,13 @@ class BotOwnership:
         missing = tracked - await recorder.cleanup_fill_ids(connector, order.client_order_id) if tracked else set()
         async with aclosing(connector._trade_update_pages(order, strict=True)) as pages:
             while True:
-                started = loop.time()
-                try:
-                    page = await asyncio.wait_for(anext(pages), remaining_read)
-                except StopAsyncIteration:
-                    return
-                remaining_read -= loop.time() - started
+                async with limiter:
+                    started = loop.time()
+                    try:
+                        page = await asyncio.wait_for(anext(pages), remaining_read)
+                    except StopAsyncIteration:
+                        return
+                    remaining_read -= loop.time() - started
                 # Commit each validated page before fetching the next one.
                 # A later transport failure leaves these fills available to Retry.
                 for fill in page:
@@ -2450,25 +2458,29 @@ class BotOwnership:
         async def refresh_order(order):
             if local_rejection is not None and local_rejection(order):
                 return None
-            if terminal_guard is not None and await asyncio.wait_for(
-                    terminal_guard.refresh_canceled_order(connector, order, retry_deadline=retry_deadline), timeout=10):
+            if terminal_guard is not None and await terminal_guard.refresh_canceled_order(
+                    connector, order, retry_deadline=retry_deadline, limiter=limiter):
                 return None  # Strong status/fills/status proof already applied native fills and terminal state.
-            if local_rejection is not None and local_rejection(order):
-                return None
-            try:
-                status = await asyncio.wait_for(
-                    shutdown_order_read(connector._request_order_status, order, deadline=retry_deadline), timeout=5)
-            except OKXOrderNotFoundError as error:
-                return error
-            if status.exchange_order_id:
-                order.update_exchange_order_id(status.exchange_order_id)
-            recorder = MarketsRecorder.service_recorder_for(connector)
-            if recorder is not None and recorder.cleanup_operation_id is not None:
-                await BotOwnership._refresh_cleanup_fills(connector, order, recorder)
+            async with limiter:
+                if local_rejection is not None and local_rejection(order):
+                    return None
+                try:
+                    status = await asyncio.wait_for(
+                        shutdown_order_read(connector._request_order_status, order, deadline=retry_deadline), timeout=5)
+                except OKXOrderNotFoundError as error:
+                    return error
+                if status.exchange_order_id:
+                    order.update_exchange_order_id(status.exchange_order_id)
+                recorder = MarketsRecorder.service_recorder_for(connector)
+                cleanup = recorder is not None and recorder.cleanup_operation_id is not None
+                if not cleanup:
+                    fills = await asyncio.wait_for(
+                        shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
+            # Recorder and tracker work must not occupy a shared REST slot.
+            if cleanup:
+                await BotOwnership._refresh_cleanup_fills(connector, order, recorder, limiter)
                 await connector._order_tracker.process_order_update(status, cleanup_history_checked=True)
                 return None
-            fills = await asyncio.wait_for(
-                shutdown_order_read(connector._all_trade_updates_for_order, order, deadline=retry_deadline), timeout=5)
             recorder = MarketsRecorder.service_recorder_for(connector)
             for fill in fills:
                 if recorder is not None:
@@ -2485,8 +2497,7 @@ class BotOwnership:
                     # Live or unacknowledged orders still need the cancel
                     # barrier. A waiter must not consume a shared read slot.
                     await asyncio.shield(cancellation)
-                async with limiter:
-                    not_found = await refresh_order(order)
+                not_found = await refresh_order(order)
                 if not_found is None:
                     continue
                 # The send gate may have rejected this order while the venue read
