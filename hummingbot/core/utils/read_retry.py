@@ -6,7 +6,7 @@ import re
 import time
 from email.utils import parsedate_to_datetime
 
-from aiohttp import ClientConnectionError, ClientResponseError
+from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponseError, ClientSSLError
 
 from hummingbot.connector.okx_order_status import OKX_RATE_LIMIT_CODE, OKXRateLimitError
 
@@ -38,24 +38,38 @@ def transient_read(error):
     return False
 
 
+def _retryable_shutdown_read_error(error):
+    if isinstance(error, ClientSSLError):
+        return False
+    if isinstance(error, (ConnectionError, TimeoutError, ClientConnectionError, ClientPayloadError, OKXRateLimitError)):
+        return True
+    return isinstance(error, (OSError, ClientResponseError)) and http_status(error) in (408, 429, 502, 503, 504)
+
+
 async def shutdown_order_read(fetch, *args, deadline=None, **kwargs):
-    """Retry brief gateway failures and rate limits within the shutdown deadline."""
+    """Retry transient venue reads within a single shutdown deadline."""
     loop = asyncio.get_running_loop()
-    for delay in ((.15, .35, None) if deadline is not None else (None,)):
-        try:
-            response = await fetch(*args, **kwargs)
-            if isinstance(response, dict) and str(response.get('code')) == OKX_RATE_LIMIT_CODE:
-                raise OKXRateLimitError('OKX rate limited the shutdown order proof.')
-            return response
-        except (OSError, ClientResponseError) as error:
-            if delay is None or (not isinstance(error, OKXRateLimitError) and http_status(error) not in (429, 502, 503, 504)):
-                raise
-            delay = max(delay, _retry_after(error))
-            if loop.time() + delay >= deadline:
-                raise
-            await asyncio.sleep(delay)
-            if loop.time() >= deadline:
-                raise
+    if deadline is not None and loop.time() >= deadline:
+        raise TimeoutError('Shutdown order read deadline expired.')
+    async with asyncio.timeout_at(deadline):
+        for delay in ((.15, .35, None) if deadline is not None else (None,)):
+            try:
+                response = await fetch(*args, **kwargs)
+                if isinstance(response, dict) and str(response.get('code')) == OKX_RATE_LIMIT_CODE:
+                    raise OKXRateLimitError('OKX rate limited the shutdown order proof.')
+            except (OSError, ClientError) as error:
+                if delay is None or not _retryable_shutdown_read_error(error):
+                    raise
+                delay = max(delay, _retry_after(error))
+                if loop.time() + delay >= deadline:
+                    raise
+                await asyncio.sleep(delay)
+                if loop.time() >= deadline:
+                    raise
+            else:
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError('Shutdown order read deadline expired.')
+                return response
 
 
 def retry_delay(attempt, error=None):

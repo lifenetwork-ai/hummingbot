@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from hummingbot.connector.okx_order_status import OKXRateLimitError
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -26,7 +25,7 @@ from hummingbot.core.spot_outflow import (
     SpotOutflowProjection,
 )
 from hummingbot.core.spot_terminal_proof import committed_fill_receipt, committed_full_fill
-from hummingbot.core.utils.read_retry import http_status, shutdown_order_read
+from hummingbot.core.utils.read_retry import shutdown_order_read
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -512,16 +511,11 @@ class SpotOutflowGuard:
             expected_amount = Decimal(first["accFillSz"])
             if fetch is not None:
                 self.terminal_stages[client_id] = 'fills_read'
-                try:
-                    candidate = await fetch
-                except (ValueError, OSError, KeyError, ArithmeticError) as error:
-                    # A failed speculative page can fall back to an ordered read.
-                    # An exhausted rate limit already used its read budget.
-                    if isinstance(error, OKXRateLimitError) or http_status(error) == 429:
-                        raise
-                else:
-                    if self._complete_first_page(candidate, expected_amount):
-                        prefetched = candidate
+                # Only an incomplete response can fall back to an ordered read.
+                # A failed request has already used its transport retry budget.
+                candidate = await fetch
+                if self._complete_first_page(candidate, expected_amount):
+                    prefetched = candidate
         finally:
             if fetch is not None:
                 fetch.cancel()

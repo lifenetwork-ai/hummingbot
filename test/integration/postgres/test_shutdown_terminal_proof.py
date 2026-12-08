@@ -198,6 +198,35 @@ def test_cutover_retries_the_same_canceled_buy_recheck_without_replaying_fills(o
     assert not owned.store.read()['recovery_state'].get('halt')
 
 
+@pytest.mark.parametrize('status,retry_after,attempts', [(503, None, 3), (503, '30', 1), (401, None, 1)])
+def test_cutover_prefetch_does_not_restart_an_exhausted_read_budget(owned, monkeypatch, status, retry_after, attempts):
+    core, order, _, fills, _ = canceled_buy(owned, monkeypatch)
+    unavailable = OSError(f'HTTP status is {status}. fills unavailable')
+    if retry_after is not None:
+        unavailable.headers = {'Retry-After': retry_after}
+
+    async def fetch_fills(*args, **kwargs):
+        if owned.market._request_order_fills.await_count <= attempts:
+            raise unavailable
+        return dict(code='0', data=fills)
+
+    owned.market._request_order_fills.side_effect = fetch_fills
+
+    async def shutdown(**kwargs):
+        await core.before_position_checkpoint({'a': ('okx', order)})
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = shutdown
+    with pytest.raises(OSError) as caught:
+        owned.loop.run_until_complete(owned.owner.shutdown_core(core, timeout=8, keep_market_data=True))
+    assert caught.value is unavailable
+    assert owned.market._request_order_fills.await_count == attempts
+    assert owned.store.read()['recovery_state']['halt']
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 0
+
+
 @pytest.mark.parametrize('native_state', [OrderState.CANCELED, OrderState.PENDING_CANCEL, OrderState.OPEN, OrderState.PARTIALLY_FILLED])
 def test_one_strong_canceled_buy_proof_per_phase_fits_native_shutdown_deadline(owned, monkeypatch, native_state):
     core, order, _, _, requests = canceled_buy(owned, monkeypatch, delayed=True)

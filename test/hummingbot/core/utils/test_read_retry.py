@@ -1,9 +1,11 @@
 """Read retries are bounded and never classify a mutation for the caller."""
 import asyncio
+import ssl
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import ClientConnectorSSLError, ClientPayloadError, ServerDisconnectedError
 
 from hummingbot.cli.service_availability import ServiceAvailability
 from hummingbot.core.utils.read_retry import retry_delay, shutdown_order_read, transient_read
@@ -34,6 +36,67 @@ async def test_shutdown_retry_preserves_the_error_when_no_retry_fits_in_the_dead
         await shutdown_order_read(read, deadline=deadline)
     assert caught.value is error
     read.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ConnectionResetError(), ServerDisconnectedError(), ClientPayloadError(),
+                                   TimeoutError(), OSError("HTTP status is 408. request timeout")])
+async def test_shutdown_read_retries_a_transient_disconnect(error):
+    read = AsyncMock(side_effect=[error, "readback"])
+    deadline = asyncio.get_running_loop().time() + 2
+    assert await shutdown_order_read(read, deadline=deadline) == "readback"
+    assert read.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_shutdown_read_does_not_retry_tls_failure():
+    connection = SimpleNamespace(host="offline.invalid", port=443, ssl=True)
+    error = ClientConnectorSSLError(connection, ssl.SSLError("invalid certificate"))
+    read = AsyncMock(side_effect=error)
+    with pytest.raises(ClientConnectorSSLError):
+        await shutdown_order_read(read, deadline=asyncio.get_running_loop().time() + 2)
+    read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_read_does_not_dispatch_at_an_expired_deadline():
+    read = AsyncMock(return_value="late result")
+    with pytest.raises(TimeoutError):
+        await shutdown_order_read(read, deadline=asyncio.get_running_loop().time() - 1)
+    read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_read_cancels_an_inflight_request_at_the_deadline():
+    cancelled = False
+
+    async def read():
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(.2)
+            return "late result"
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    with pytest.raises(TimeoutError):
+        await shutdown_order_read(read, deadline=asyncio.get_running_loop().time() + .05)
+    assert cancelled
+
+
+@pytest.mark.asyncio
+async def test_shutdown_read_rejects_a_result_delivered_past_deadline(monkeypatch):
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, 'time', lambda: now)
+
+    async def read():
+        nonlocal now
+        now += 2
+        return "late result"
+
+    with pytest.raises(TimeoutError):
+        await shutdown_order_read(read, deadline=now + 1)
 
 
 def test_incident_collections_are_bounded_and_recovery_clears_old_failures():
