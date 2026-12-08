@@ -4,7 +4,10 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from test.integration.postgres.test_ownership import intent, owned as _owned
-from test.integration.postgres.test_service_availability import publication as _publication
+from test.integration.postgres.test_service_availability import (
+    publication_owner as _publication_owner,
+    stop_publication as _stop_publication,
+)
 
 import pytest
 from sqlalchemy import create_engine, event, func, select, text, update
@@ -15,7 +18,8 @@ from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent
 from hummingbot.model.order import Order
 
 owned = _owned
-publication = _publication
+publication_owner = _publication_owner
+stop_publication = _stop_publication
 
 
 def test_positive_venue_receipt_survives_create_ack_fence_timeout(owned):
@@ -234,12 +238,13 @@ def test_speculative_balance_write_rolls_back_when_final_basis_changes(owned, mo
 
 
 @pytest.mark.parametrize('change', ['busy', 'stop'])
-def test_speculative_receipt_and_balances_never_escape_a_rejected_publication(publication, monkeypatch, change):
+def test_speculative_receipt_and_balances_never_escape_a_rejected_publication(stop_publication, monkeypatch, change):
     from hummingbot.model.admin_reporting import save_daily_balances
     from hummingbot.model.admin_store import AdminStore
     from hummingbot.model.daily_balance_snapshot import DailyBalanceSnapshot
 
-    store, owner, status = publication
+    store, owner, status, receipt = stop_publication
+    version = receipt['effective_version']
     status.update(reporting_timezone='UTC', reporting={'accounts': [dict(
         identity_verified=True, account_id='verified-account', environment='demo', balances=[dict(
             currency='USDT', connector='okx', source='okx_account_balance', cash_balance='100',
@@ -257,7 +262,7 @@ def test_speculative_receipt_and_balances_never_escape_a_rejected_publication(pu
     before = store.read()
     with ThreadPoolExecutor(max_workers=1) as work:
         task = work.submit(store.publish, owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
-                           version=1, status=status)
+                           version=version, status=status)
         try:
             assert entered.wait(3)
             if change == 'busy':
@@ -266,7 +271,7 @@ def test_speculative_receipt_and_balances_never_escape_a_rejected_publication(pu
                     release.set()
                     assert task.result(timeout=3) is False
             else:
-                store.control(expected_version=1, desired_state='stopped')
+                store.control(expected_version=version, desired_state='stopped')
                 release.set()
                 assert task.result(timeout=3) is False
         finally:
@@ -275,31 +280,31 @@ def test_speculative_receipt_and_balances_never_escape_a_rejected_publication(pu
     row = store.read()
     assert (row['acknowledged_version'], row['status'], row['heartbeat']) == (
         before['acknowledged_version'], before['status'], before['heartbeat'])
-    assert AdminStore(store).command_by_id('stop-command')['status'] == 'accepted'
+    assert AdminStore(store).command_by_id(receipt['id'])['status'] == 'accepted'
     with store.engine.connect() as connection:
         assert connection.scalar(select(func.count()).select_from(DailyBalanceSnapshot)) == 0
 
 
-def test_publication_does_not_overwrite_a_concurrently_finalized_receipt(publication):
+def test_publication_does_not_overwrite_a_concurrently_finalized_receipt(stop_publication):
     from hummingbot.model.admin_command import AdminCommand
     from hummingbot.model.admin_store import AdminStore
 
-    store, owner, status = publication
+    store, owner, status, receipt = stop_publication
 
     def finalize(connection, cursor, statement, parameters, context, executemany):
         if 'SELECT admin_commands.id, admin_commands.action' in statement:
             with store.engine.begin() as writer:
-                writer.execute(update(AdminCommand).where(AdminCommand.id == 'stop-command')
+                writer.execute(update(AdminCommand).where(AdminCommand.id == receipt['id'])
                                .values(status='failed', error='service_stop_incomplete'))
 
     event.listen(store.engine, 'after_cursor_execute', finalize)
     try:
         assert store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
-                             version=1, status=status, save_balances=False)
+                             version=receipt['effective_version'], status=status, save_balances=False)
     finally:
         event.remove(store.engine, 'after_cursor_execute', finalize)
-    receipt = AdminStore(store).command_by_id('stop-command')
-    assert (receipt['status'], receipt['error']) == ('failed', 'service_stop_incomplete')
+    result = AdminStore(store).command_by_id(receipt['id'])
+    assert (result['status'], result['error']) == ('failed', 'service_stop_incomplete')
 
 
 def test_publication_keeps_large_catalogue_off_the_wire_before_locking_authority(owned):

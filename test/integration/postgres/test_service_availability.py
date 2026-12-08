@@ -1,30 +1,26 @@
 """A bad optional balance sample cannot roll back a healthy control receipt."""
+import asyncio
 from datetime import datetime, timezone
+from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
 
 import pytest
 from sqlalchemy.exc import DataError, OperationalError
 
+from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core.bot_ownership import BotOwnership
-from hummingbot.model.admin_command import AdminCommand
+from hummingbot.core.mm_session import MMSessionRequest
 from hummingbot.model.admin_store import AdminStore
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
 
 
 @pytest.fixture
-def publication(pg_engine):
+def publication_owner(pg_engine):
     bootstrap_postgres(pg_engine, auto_migrate=True)
     store = BotStateStore(pg_engine, "hummingbot")
     store.ensure()
-    store.control(expected_version=0, desired_state="stopped")
     owner = BotOwnership(pg_engine, "hummingbot")
     assert owner.try_acquire()
-    now = datetime.now(timezone.utc)
-    with pg_engine.begin() as connection:
-        connection.execute(AdminCommand.__table__.insert().values(
-            id="stop-command", bot_id="hummingbot", idempotency_key="stop-key", request_hash="hash",
-            action="stop", expected_version=0, effective_version=1, status="accepted", payload={},
-            created_at=now, updated_at=now))
     status = dict(running=False, engine=dict(strategy_running=False, clock_running=False), reporting={"accounts": []})
     try:
         yield store, owner, status
@@ -32,38 +28,63 @@ def publication(pg_engine):
         owner.release()
 
 
-def publish(store, owner, status):
-    return store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=1, status=status)
+@pytest.fixture
+def publication(publication_owner):
+    store, owner, status = publication_owner
+    store.control(expected_version=0, desired_state="stopped")
+    return store, owner, status
+
+
+@pytest.fixture
+def stop_publication(publication_owner):
+    store, owner, status = publication_owner
+    catalogue = asyncio.run(MMProfilesConfig.load(CATALOGUE))
+    request = MMSessionRequest(market_mode="spot", profile_id="sideways", duration_seconds=60)
+    session = store.request_mm_session(action="start", expected_version=0, catalogue=catalogue, request=request)
+    receipt = AdminStore(store).command("stop-key", dict(action="stop", expected_version=session["control_version"],
+                                                         session_id=session["session_id"]), catalogue=None)
+    stopped = store.update_mm_session(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
+                                      version=receipt["effective_version"], session_id=session["session_id"], generation=1,
+                                      change=lambda session, _: setattr(session, "status", "stopped"))
+    status["mm_session"] = stopped.model_dump(mode="json", exclude={"catalogue"})
+    return store, owner, status, receipt
+
+
+def publish(store, owner, status, *, version=1):
+    return store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=version, status=status)
 
 
 @pytest.mark.parametrize("error", [ValueError("bad snapshot"), DataError("sample", {}, ValueError("invalid numeric"))])
-def test_optional_daily_snapshot_failure_commits_real_control_outcome(publication, monkeypatch, error):
-    store, owner, status = publication
+def test_optional_daily_snapshot_failure_commits_real_control_outcome(stop_publication, monkeypatch, error):
+    store, owner, status, receipt = stop_publication
+    version = receipt["effective_version"]
 
     def broken(*args):
         raise error
 
     monkeypatch.setattr("hummingbot.model.admin_reporting.save_daily_balances", broken)
-    assert publish(store, owner, status)
-    assert store.read()["acknowledged_version"] == 1
-    assert AdminStore(store).command_by_id("stop-command")["status"] == "succeeded"
+    assert publish(store, owner, status, version=version)
+    assert store.read()["acknowledged_version"] == version
+    assert AdminStore(store).command_by_id(receipt["id"])["status"] == "succeeded"
     assert store.read()["status"]["daily_snapshot_error"] == type(error).__name__
 
 
-def test_actual_bad_pg_value_is_rolled_back_to_savepoint_only(publication):
-    store, owner, status = publication
+def test_actual_bad_pg_value_is_rolled_back_to_savepoint_only(stop_publication):
+    store, owner, status, receipt = stop_publication
+    version = receipt["effective_version"]
     status["reporting"] = dict(accounts=[dict(account_id="account", environment="demo", identity_verified=True, balances=[dict(
         currency="USDT", connector="okx", source="okx_account_balance", observed_at=datetime.now(timezone.utc).timestamp(),
         cash_balance="not-a-number")])])
-    assert publish(store, owner, status)
-    assert store.read()["acknowledged_version"] == 1
+    assert publish(store, owner, status, version=version)
+    assert store.read()["acknowledged_version"] == version
     assert store.read()["status"]["daily_snapshot_error"]
-    assert AdminStore(store).command_by_id("stop-command")["status"] == "succeeded"
+    assert AdminStore(store).command_by_id(receipt["id"])["status"] == "succeeded"
 
 
-def test_skipping_optional_snapshot_avoids_savepoint_and_keeps_required_control_commit(publication, monkeypatch):
+def test_skipping_optional_snapshot_avoids_savepoint_and_keeps_required_control_commit(stop_publication, monkeypatch):
     from sqlalchemy import event
-    store, owner, status = publication
+    store, owner, status, receipt = stop_publication
+    version = receipt["effective_version"]
     statements = []
 
     def statement(connection, cursor, sql, parameters, context, many):
@@ -75,18 +96,18 @@ def test_skipping_optional_snapshot_avoids_savepoint_and_keeps_required_control_
     monkeypatch.setattr("hummingbot.model.admin_reporting.save_daily_balances", broken)
     event.listen(store.engine, "before_cursor_execute", statement)
     try:
-        assert store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=1,
+        assert store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=version,
                              status=status, save_balances=False)
     finally:
         event.remove(store.engine, "before_cursor_execute", statement)
     assert not any("SAVEPOINT" in sql for sql in statements)
-    assert store.read()["acknowledged_version"] == 1
-    assert AdminStore(store).command_by_id("stop-command")["status"] == "succeeded"
+    assert store.read()["acknowledged_version"] == version
+    assert AdminStore(store).command_by_id(receipt["id"])["status"] == "succeeded"
 
 
 @pytest.mark.parametrize("target", ["snapshot", "receipt"])
-def test_critical_publication_failure_still_rolls_back_and_propagates(publication, monkeypatch, target):
-    store, owner, status = publication
+def test_critical_publication_failure_still_rolls_back_and_propagates(stop_publication, monkeypatch, target):
+    store, owner, status, receipt = stop_publication
 
     def broken(*args):
         raise OperationalError("critical-query", {}, RuntimeError("connection lost"))
@@ -94,20 +115,20 @@ def test_critical_publication_failure_still_rolls_back_and_propagates(publicatio
     monkeypatch.setattr("hummingbot.model.admin_reporting.save_daily_balances" if target == "snapshot" else
                         "hummingbot.model.admin_store.AdminStore.record_observation", broken)
     with pytest.raises(OperationalError):
-        publish(store, owner, status)
+        publish(store, owner, status, version=receipt["effective_version"])
     assert store.read()["acknowledged_version"] == 0
-    assert AdminStore(store).command_by_id("stop-command")["status"] == "accepted"
+    assert AdminStore(store).command_by_id(receipt["id"])["status"] == "accepted"
 
 
-def test_background_publication_cannot_acknowledge_superseding_stop(publication, monkeypatch):
-    import asyncio
+def test_background_publication_cannot_acknowledge_superseding_stop(stop_publication, monkeypatch):
     import threading
     from unittest.mock import MagicMock
 
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings
 
-    store, owner, status = publication
+    store, owner, status, receipt = stop_publication
+    version = receipt["effective_version"]
     entered, release = threading.Event(), threading.Event()
     original = owner.store.publish
 
@@ -123,19 +144,19 @@ def test_background_publication_cannot_acknowledge_superseding_stop(publication,
                            asyncio.Event(), MagicMock())
         host.owner = owner
         host.snapshot = lambda: dict(status)
-        await host.publish_status(1, wait=False)
+        await host.publish_status(version, wait=False)
         try:
             assert await asyncio.to_thread(entered.wait, 2)
-            store.control(expected_version=1, desired_state='stopped')
+            newer = store.control(expected_version=version, desired_state='stopped')
             release.set()
             await host._drain_publication()
             row = store.read()
-            assert row['control_version'] == 2 and row['acknowledged_version'] == 0
-            assert AdminStore(store).command_by_id('stop-command')['status'] == 'accepted'
+            assert row['control_version'] == newer and row['acknowledged_version'] == 0
+            assert AdminStore(store).command_by_id(receipt['id'])['status'] == 'accepted'
             assert host._daily_next_write_at == 0
-            await host.publish_status(2)
-            assert store.read()['acknowledged_version'] == 2
-            assert AdminStore(store).command_by_id('stop-command')['status'] == 'superseded'
+            await host.publish_status(newer)
+            assert store.read()['acknowledged_version'] == newer
+            assert AdminStore(store).command_by_id(receipt['id'])['status'] == 'succeeded'
         finally:
             release.set()
             await host._drain_publication()
