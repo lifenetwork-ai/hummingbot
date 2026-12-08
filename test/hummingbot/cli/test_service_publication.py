@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from hummingbot.cli.service import ServiceHost
 from hummingbot.client.config.runtime_config import RuntimeSettings
+from hummingbot.core.bot_ownership import OwnershipLost
 
 
 def host(monkeypatch):
@@ -35,6 +37,35 @@ def host(monkeypatch):
     item.stop_core = AsyncMock(return_value=True)
     monkeypatch.setattr('hummingbot.core.order_submission_guard.install_guard', lambda owner: None)
     return item
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('wait', [False, True])
+async def test_status_publication_disconnect_retries_with_current_snapshot(monkeypatch, wait):
+    item = host(monkeypatch)
+    item.owner._read_owner_async = AsyncMock()
+    item.owner.store.publish.side_effect = [OperationalError(None, None, OSError(), connection_invalidated=True), True]
+    item.snapshot.return_value = {'phase': 'recovering'}
+    await item.publish_status(0, wait=wait)
+    await item._drain_publication()
+    assert item._publication_task is None and item._published_lifecycle is None
+    assert 'status_publication' in item.availability.incidents
+
+    item.snapshot.return_value = {'phase': 'stopped'}
+    await item.publish_status(1)
+    assert 'status_publication' not in item.availability.incidents
+    assert [call.kwargs['version'] for call in item.owner.store.publish.call_args_list] == [0, 1]
+    assert [call.kwargs['status']['phase'] for call in item.owner.store.publish.call_args_list] == ['recovering', 'stopped']
+
+
+@pytest.mark.asyncio
+async def test_status_publication_disconnect_does_not_hide_ownership_loss(monkeypatch):
+    item = host(monkeypatch)
+    item.owner._read_owner_async = AsyncMock(side_effect=OwnershipLost('ownership lost'))
+    item.owner.store.publish.side_effect = OperationalError(None, None, OSError(), connection_invalidated=True)
+    with pytest.raises(OwnershipLost):
+        await item.publish_status(0)
+    assert item._publication_task is None and item._published_lifecycle is None
 
 
 @pytest.mark.asyncio

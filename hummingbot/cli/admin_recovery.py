@@ -184,7 +184,7 @@ def operation_response(row, actor):
               'checking_exchange_segment': ('Checking recovery in batches', 'Verification is incomplete. More exchange history is being checked; trading remains stopped.'),
               'waiting_for_exchange': ('Waiting for exchange verification', 'The exchange read will be retried from saved progress. Trading remains stopped.'),
               'waiting_for_credentials': ('Waiting for exchange credentials', 'Recovery will retry loading credentials and resume saved verification. Trading remains stopped.'),
-              'waiting_for_storage': ('Waiting for PostgreSQL', 'Recovery will retry the final checkpoint read using saved verification. Trading remains stopped.'),
+              'waiting_for_storage': ('Waiting for PostgreSQL', 'Recovery will retry PostgreSQL work from saved progress. Trading remains stopped.'),
               'revalidating': ('Recovering', 'Rechecking the reviewed plan before applying verified repairs.'),
               'review_required': ('Ready for review', 'Review the proposed repairs, then confirm recovery. Trading will stay stopped.'),
               'rearmed': ('Drawdown re-armed', 'Trading remains stopped. Start a new session separately when ready.'),

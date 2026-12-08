@@ -11,7 +11,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
+
+from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 
 
 def retryable_statement_timeout(error):
@@ -24,6 +26,22 @@ def retryable_statement_timeout(error):
 
 class DatabaseBusy(RuntimeError):
     """Safe backpressure: callers may retry with their existing request identity."""
+
+
+def lost_database_reply(error):
+    return isinstance(error, DBAPIError) and (error.connection_invalidated or isinstance(error.orig, DatabaseIOTimeout))
+
+
+def retryable_database_error(error):
+    """Recognize transient failures for reads and writes with a safe retry contract."""
+    if isinstance(error, (PoolTimeout, DatabaseBusy)):
+        return True
+    if not isinstance(error, DBAPIError):
+        return False
+    sqlstate = getattr(error.orig, 'pgcode', None)
+    if sqlstate == '57014':
+        return retryable_statement_timeout(error)
+    return lost_database_reply(error) or sqlstate in ('55P03', '40001', '40P01')
 
 
 class DatabaseWorkTiming:

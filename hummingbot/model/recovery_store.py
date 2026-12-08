@@ -860,3 +860,5 @@ class RecoveryStore:
             if row and row['status'] in ('accepted', 'applying'):
                 self._fail(connection, state, row, code)
             owner.check_owner()
+            if row and row['status'] == 'succeeded' and self._same_owner(state, row['result']['_private']):
+                return row

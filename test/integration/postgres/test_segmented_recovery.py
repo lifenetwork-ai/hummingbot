@@ -14,10 +14,12 @@ from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from hummingbot.cli import recovery_runtime
 from hummingbot.cli.funding_observer import FundingDrainTimeout
+from hummingbot.cli.service import ServiceHost
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.credential_encryption import CredentialCryptoError
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.core.segmented_recovery import verify_segment
+from hummingbot.model.admin_access import AdminAuditEvent
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
@@ -75,6 +77,15 @@ async def complete_proof(store, owner, row, data, venue):
 def evidence_count(store):
     with store.engine.connect() as db:
         return db.scalar(select(func.count()).select_from(RecoveryProofFill))
+
+
+def recovery_host(store, owner):
+    core = SimpleNamespace(strategy=None, _is_running=False, connector_manager=SimpleNamespace(connectors={}))
+    host = SimpleNamespace(store=store.state, owner=owner, running=False, start_task=None, recovery_task=None,
+                           hb=SimpleNamespace(trading_core=core), funding=SimpleNamespace(credentials_changed=AsyncMock()),
+                           managed_credentials=SimpleNamespace(configs={}, reload=AsyncMock()), log=MagicMock())
+    host.recovery_coordinator = recovery_runtime.RecoveryCoordinator(host)
+    return host
 
 
 @pytest.mark.asyncio
@@ -396,11 +407,8 @@ async def test_recovery_keeps_proof_while_waiting_for_transient_credential_depen
     row, data, venue = begin(store, owner)
     await segment(store, owner, row, data, venue, budget=1)
     progress = store.get(row['id'])['result']['_private']['proof']
-    core = SimpleNamespace(strategy=None, _is_running=False, connector_manager=SimpleNamespace(connectors={}))
-    host = SimpleNamespace(store=store.state, owner=owner, running=False, start_task=None,
-                           hb=SimpleNamespace(trading_core=core), funding=SimpleNamespace(credentials_changed=AsyncMock()),
-                           managed_credentials=SimpleNamespace(configs={}, reload=AsyncMock()), log=MagicMock())
-    instance = recovery_runtime.RecoveryCoordinator(host)
+    host = recovery_host(store, owner)
+    instance = host.recovery_coordinator
     instance.checkpoint_resume = row['id'], data
     if dependency == 'funding':
         host.funding.credentials_changed.side_effect = [FundingDrainTimeout('funding still draining'), None]
@@ -430,6 +438,110 @@ async def test_recovery_keeps_proof_while_waiting_for_transient_credential_depen
             assert receipt['status'] == 'succeeded' and receipt['result']['stage'] == 'review_required'
             assert evidence_count(store) == 0
         assert owner.check_owner()['recovery_state']['halt'] and not owner.allow_new_orders
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('committed', [False, True], ids=['before-commit', 'reply-lost'])
+async def test_exchange_backoff_disconnect_keeps_the_recovery_owner_and_cursor(recovering, monkeypatch, committed):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    row, data, venue = begin(store, owner)
+    await segment(store, owner, row, data, venue, budget=1)
+    progress = store.get(row['id'])['result']['_private']['proof']
+    host = recovery_host(store, owner)
+    instance = host.recovery_coordinator
+    instance.checkpoint_resume = row['id'], data
+
+    def disconnected(*args, **kwargs):
+        if committed:
+            store.defer_proof(*args, **kwargs)
+        raise OperationalError(None, None, OSError(), connection_invalidated=True)
+
+    async def read_exchange(snapshot, readers, lookup, saved, persist, **kwargs):
+        assert saved == progress
+        return await verify_segment(snapshot, {'okx': venue}, lookup, saved, persist, **kwargs)
+
+    try:
+        with monkeypatch.context() as faults:
+            faults.setattr(instance.store, 'defer_proof', disconnected)
+            faults.setattr(recovery_runtime, 'verify_segment', AsyncMock(side_effect=RecoveryBlocked('recovery_exchange_unavailable')))
+            assert await ServiceHost.observe_recovery_operation(host, store.state.read())
+            await host.recovery_task
+            assert await ServiceHost.observe_recovery_operation(host, store.state.read())
+        receipt = store.get(row['id'])
+        assert receipt['status'] == 'applying' and evidence_count(store) == 100
+        assert receipt['result']['_private']['proof'] == progress
+        assert (receipt['result']['stage'] == 'waiting_for_exchange') is committed
+        if committed:
+            result = receipt['result']
+            assert result['_private']['read_retries'] == 1
+            result['_private']['retry_at'] = datetime.fromtimestamp(0, timezone.utc).isoformat()
+            with store.engine.begin() as connection:
+                connection.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(result=result))
+        monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
+        await instance.run(row['id'])
+        assert store.get(row['id'])['status'] == 'succeeded' and evidence_count(store) == 0
+        assert owner.check_owner()['recovery_state']['halt'] and not owner.lost
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_committed_reset_is_settled_after_losing_commit_and_first_readback(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    check, data, venue = begin(store, owner)
+    proof = await complete_proof(store, owner, check, data, venue)
+    store.finish_check(owner, check, data, [], proof, blockers=[])
+    token = store.get(check['id'])['result']['confirmation_token']
+    reset = store.request('recovery_reset', 'reset', {'expected_version': 0, 'check_id': check['id'],
+                          'confirmation_token': token}, ADMIN, 'reset')
+    host = recovery_host(store, owner)
+    host.halt_requested, host.applied_version, host.error = True, 0, 'RecoveryRequired'
+    instance = host.recovery_coordinator
+    old_recovery = owner.automatic_recovery
+
+    async def read_exchange(snapshot, readers, lookup, progress, persist, **kwargs):
+        return await verify_segment(snapshot, {'okx': venue}, lookup, progress, persist, **kwargs)
+
+    def commit_and_disconnect(*args, **kwargs):
+        store.finish_reset(*args, **kwargs)
+        raise OperationalError(None, None, OSError(), connection_invalidated=True)
+
+    def disconnect(*args):
+        raise OperationalError(None, None, OSError(), connection_invalidated=True)
+
+    monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
+    reset_writer = MagicMock(side_effect=commit_and_disconnect)
+    monkeypatch.setattr(instance.store, 'finish_reset', reset_writer)
+    try:
+        original = instance.store.fail
+        monkeypatch.setattr(instance.store, 'fail', disconnect)
+        for _ in range(6):
+            assert await ServiceHost.observe_recovery_operation(host, store.state.read())
+            await host.recovery_task
+            assert await ServiceHost.observe_recovery_operation(host, store.state.read())
+            status = store.get(reset['id'])['status']
+            if status == 'succeeded':
+                break
+            assert status == 'applying'
+        committed = store.state.read()
+        assert store.get(reset['id'])['status'] == 'succeeded'
+        assert not committed['recovery_state'].get('halt') and not committed['recovery_state'].get('recovery_operation')
+        assert instance.pending_failure and host.halt_requested
+        monkeypatch.setattr(instance.store, 'fail', original)
+        assert await ServiceHost.observe_recovery_operation(host, committed)
+        await host.recovery_task
+        assert await ServiceHost.observe_recovery_operation(host, committed)
+        assert not await ServiceHost.observe_recovery_operation(host, committed)
+        assert owner.automatic_recovery is not old_recovery and not host.halt_requested
+        assert not owner.allow_new_orders and host.applied_version is None and host.phase == 'stopped'
+        reset_writer.assert_called_once()
+        with store.engine.connect() as connection:
+            actions = connection.execute(select(AdminAuditEvent.action).where(AdminAuditEvent.operation_id == reset['id'])).scalars()
+            assert sorted(actions) == ['recovery_reset_completed', 'recovery_reset_requested']
     finally:
         await instance.close()
 

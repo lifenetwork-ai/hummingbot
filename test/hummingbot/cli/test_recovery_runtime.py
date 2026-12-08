@@ -10,6 +10,7 @@ from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from hummingbot.cli import recovery_runtime as module
 from hummingbot.cli.recovery_runtime import RecoveryCoordinator, RecoveryReader
+from hummingbot.core import drawdown_rearm
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.recovery import RecoveryBlocked
@@ -87,6 +88,70 @@ async def test_observer_retries_failure_receipt_after_lost_reply_without_repeati
         assert instance.pending_failure is None and host.recovery_task is None
         store.finish_reset.assert_called_once()
         store.claim.assert_called_once()
+        assert store.fail.call_count == 2
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_exchange_backoff_disconnect_does_not_drop_recovery_proof(monkeypatch):
+    instance, store = coordinator(monkeypatch)
+    store.snapshot.return_value['mode'] = 'verified_checkpoint'
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(side_effect=RecoveryBlocked('recovery_exchange_unavailable')))
+    store.defer_proof.side_effect = OperationalError(None, None, OSError(), connection_invalidated=True)
+    try:
+        await instance.run('op')
+        store.fail.assert_not_called()
+        store.defer_proof.assert_called_once()
+        assert instance.checkpoint_resume == ('op', store.snapshot.return_value)
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_drawdown_rearm_keeps_proof_if_read_before_finalization_disconnects(monkeypatch):
+    instance, store = coordinator(monkeypatch, action=drawdown_rearm.REARM)
+    store.snapshot.return_value['mode'] = 'verified_checkpoint'
+    monkeypatch.setattr(drawdown_rearm, 'blockers', lambda state: [])
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value={'verified': True, 'segmented': True}))
+    store.get.side_effect = OperationalError(None, None, OSError(), connection_invalidated=True)
+    try:
+        await instance.run('op')
+        store.fail.assert_not_called()
+        store.defer_proof.assert_called_once()
+        assert store.defer_proof.call_args.kwargs == {'stage': 'waiting_for_storage'}
+        store.finish_drawdown.assert_not_called()
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_reset_reconciles_success_after_commit_and_receipt_read_disconnect(monkeypatch):
+    from hummingbot.cli.service import ServiceHost
+
+    instance, store = coordinator(monkeypatch, action='recovery_reset')
+    host = instance.host
+    host.recovery_task, host.recovery_coordinator, host.applied_version = None, instance, 1
+    host.phase = 'recovering'
+    old_recovery = host.owner.automatic_recovery
+    lost_reply = OperationalError(None, None, OSError(), connection_invalidated=True)
+    store.finish_reset.side_effect = lost_reply
+    receipt = {'status': 'succeeded', 'action': 'recovery_reset', 'result': {'stage': 'recovered', 'verification': {}}}
+    store.fail.side_effect = [lost_reply, receipt]
+    applying = {'recovery_state': {'recovery_operation': {'id': 'op', 'action': 'recovery_reset'}}}
+    completed = {'recovery_state': {}, 'desired_state': 'stopped'}
+    try:
+        assert await ServiceHost.observe_recovery_operation(host, applying)
+        await host.recovery_task
+        assert await ServiceHost.observe_recovery_operation(host, completed)
+        assert await ServiceHost.observe_recovery_operation(host, completed)
+        await host.recovery_task
+        assert await ServiceHost.observe_recovery_operation(host, completed)
+        assert not await ServiceHost.observe_recovery_operation(host, completed)
+        assert host.owner.automatic_recovery is not old_recovery and not host.halt_requested
+        assert host.phase == 'stopped' and host.error is None and host.applied_version is None
+        assert not host.owner.allow_new_orders
+        store.finish_reset.assert_called_once()
         assert store.fail.call_count == 2
     finally:
         await instance.close()
@@ -528,7 +593,7 @@ async def test_verified_checkpoint_has_time_to_finalize_after_a_long_scan(monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize('action', ['recovery_check', 'recovery_reset'])
 @pytest.mark.parametrize('fault', ['one_timeout', 'repeated_timeout', 'one_io_timeout', 'repeated_io_timeout',
-                                   'user_cancel', 'lost_connection', 'database_error'])
+                                   'user_cancel', 'invalidated_statement', 'one_disconnect', 'repeated_disconnect', 'database_error'])
 async def test_only_transient_snapshot_timeout_retries_before_proof(monkeypatch, action, fault):
     from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 
@@ -540,13 +605,16 @@ async def test_only_transient_snapshot_timeout_retries_before_proof(monkeypatch,
                                     else 'canceling statement due to statement timeout')
     if fault.endswith('io_timeout'):
         original = DatabaseIOTimeout('CANARY-private-response-timeout')
-    error = OperationalError('CANARY', {}, original, connection_invalidated=fault == 'lost_connection' or fault.endswith('io_timeout'))
-    succeeds = fault in ('one_timeout', 'one_io_timeout')
+    if fault.endswith('disconnect'):
+        original = OSError('CANARY-private-disconnect')
+    invalidated = fault == 'invalidated_statement' or fault.endswith(('io_timeout', 'disconnect'))
+    error = OperationalError('CANARY', {}, original, connection_invalidated=invalidated)
+    succeeds = fault.startswith('one_')
     store.operation_snapshot.side_effect = [error, snapshot if succeeds else error]
     final = getattr(store, 'finish_check' if action == 'recovery_check' else 'finish_reset')
     try:
         await instance.run('op')
-        assert store.operation_snapshot.call_count == (2 if fault.endswith('timeout') else 1)
+        assert store.operation_snapshot.call_count == (2 if fault.endswith(('timeout', 'disconnect')) else 1)
         store.defer_proof.assert_not_called()
         assert not instance.host.running and not instance.host.owner.allow_new_orders
         assert 'CANARY' not in str(instance.host.log.mock_calls)
@@ -731,7 +799,7 @@ async def test_segmented_worker_retries_only_read_evidence_and_never_financial_f
     instance, store = coordinator(monkeypatch, action='recovery_reset')
     store.snapshot.return_value['mode'] = 'verified_checkpoint'
     cases = dict(timeout=TimeoutError(), network=OSError('CANARY-secret'),
-                 commit_ack=OperationalError('CANARY', {}, Exception()),
+                 commit_ack=OperationalError('CANARY', {}, OSError(), connection_invalidated=True),
                  invalid_evidence=RecoveryBlocked('recovery_fill_mismatch'))
     verifier = AsyncMock(return_value=None if fault == 'partial' else {'verified': True})
     if fault in cases:

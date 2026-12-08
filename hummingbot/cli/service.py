@@ -1697,6 +1697,8 @@ class ServiceHost:
             task.exception()  # A disconnected/cancelled waiter must not lose an exception.
 
     async def _drain_publication(self):
+        from hummingbot.cli.admin_database import retryable_database_error
+
         task, context = self._publication_task, self._publication_context
         if task is None:
             return
@@ -1707,13 +1709,22 @@ class ServiceHost:
             # Keep even a completed task so shutdown can observe its result or
             # failure before releasing ownership.
             raise
-        except BaseException:
+        except Exception as error:
             if task.done() and self._publication_task is task:
                 self._publication_task = self._publication_context = None
+            if retryable_database_error(error):
+                # Retry using a fresh snapshot and fence on the next tick. A
+                # failed status write alone cannot invalidate the physical owner.
+                if self.owner.connection is not None:
+                    await self.owner._read_owner_async(identity_only=True)
+                self.availability.fail('status_publication', 'status_publication_unavailable', error)
+                return
             raise
         if self._publication_task is task:
             self._publication_task = self._publication_context = None
             self._complete_status_publication(published, context)
+            if published:
+                self.availability.clear('status_publication')
 
     async def publish_status(self, version, *, wait=True):
         # Reuse the existing thread executor, with one physical publication at a
@@ -1747,6 +1758,12 @@ class ServiceHost:
             self.recovery_task.result()
             self.recovery_task = None
             return True  # Read the possibly changed control version on the next tick.
+        pending = getattr(self.recovery_coordinator, 'pending_failure', None)
+        if pending is not None:
+            # A committed reset can clear the operation before the receipt
+            # readback succeeds. Settle it before applying any new Start.
+            self.recovery_task = asyncio.create_task(self.recovery_coordinator.run(pending[0]))
+            return True
         recovery = row['recovery_state'] or {}
         operation = recovery.get('recovery_operation')
         if not operation:

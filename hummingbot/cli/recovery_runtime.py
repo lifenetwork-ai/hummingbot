@@ -2,9 +2,14 @@
 import asyncio
 import functools
 
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError, TimeoutError as PoolTimeout
+from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeout
 
-from hummingbot.cli.admin_database import AdminDatabaseExecutor, DatabaseBusy, retryable_statement_timeout
+from hummingbot.cli.admin_database import (
+    AdminDatabaseExecutor,
+    DatabaseBusy,
+    lost_database_reply,
+    retryable_database_error,
+)
 from hummingbot.core import drawdown_rearm
 from hummingbot.core.admin_identity import AccessDenied
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
@@ -15,26 +20,13 @@ from hummingbot.core.recovery_exchange import verify_exchange
 from hummingbot.core.recovery_pending_fills import fill_ids, pending_fill_bootstrap_status, verify_pending_fills
 from hummingbot.core.recovery_terminal import verify_terminal_orders
 from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES, verify_segment
+from hummingbot.core.utils.read_retry import transient_read
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.checkpoint_recovery import CHECKPOINT_READ_SECONDS
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 from hummingbot.model.recovery_store import RecoveryFinalReadFailed, RecoveryStore
 
 CHECKPOINT_FINALIZATION_SECONDS = CHECKPOINT_READ_SECONDS + 15
-
-
-def _io_timeout(error):
-    return isinstance(error, DBAPIError) and isinstance(error.orig, DatabaseIOTimeout)
-
-
-def _lost_database_reply(error):
-    return _io_timeout(error) or (isinstance(error, DBAPIError) and error.connection_invalidated)
-
-
-def _retryable_storage_error(error):
-    return (_io_timeout(error) or isinstance(error, (PoolTimeout, DatabaseBusy)) or retryable_statement_timeout(error)
-            or (isinstance(error, DBAPIError) and not error.connection_invalidated
-                and getattr(error.orig, 'pgcode', None) == '55P03'))
 
 
 class RecoveryReader:
@@ -138,23 +130,23 @@ class RecoveryCoordinator:
             final_read_failed = isinstance(error, RecoveryFinalReadFailed)
             if final_read_failed:
                 error = error.__cause__
-            if self.stage == 'claim' and _retryable_storage_error(error):
+            retry_storage = retryable_database_error(error)
+            if self.stage == 'claim' and retry_storage:
                 self._wait_for_storage(operation_id, 'claim')
                 return
             code = (error.code if isinstance(error, (RecoveryBlocked, ControlConflict, AccessDenied)) else
                     'recovery_timeout' if isinstance(error, asyncio.TimeoutError) else 'recovery_check_unavailable')
             await self.host.owner._read_owner_async(identity_only=True)
-            check_reply_lost = self.stage == 'finish_check' and not final_read_failed and _lost_database_reply(error)
-            retry_final_read = final_read_failed and (_retryable_storage_error(error) or _lost_database_reply(error))
+            check_reply_lost = self.stage == 'finish_check' and not final_read_failed and retry_storage and lost_database_reply(error)
             retry_credentials = False
             if self.stage == 'credentials':
                 from hummingbot.cli.credential_runtime import retryable_credential_load
                 from hummingbot.cli.funding_observer import FundingDrainTimeout
                 retry_credentials = isinstance(error, FundingDrainTimeout) or retryable_credential_load(error)
-            retry_proof = (self.segmented and (not self.finalizing or check_reply_lost or retry_final_read)
-                           and (isinstance(error, (asyncio.TimeoutError, OSError, SQLAlchemyError)) or code == 'recovery_exchange_unavailable'))
+            retry_proof = (self.segmented and (check_reply_lost or (final_read_failed and retry_storage)
+                           or (not self.finalizing and (retry_storage or transient_read(error) or code == 'recovery_exchange_unavailable'))))
             if self.active_row is not None and (retry_credentials or retry_proof):
-                stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_final_read
+                stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_storage or check_reply_lost
                          else 'waiting_for_exchange')
                 try:
                     if check_reply_lost:
@@ -170,17 +162,17 @@ class RecoveryCoordinator:
                     self.stage = 'defer_proof'
                     error, code = rejected, rejected.code
                 except (SQLAlchemyError, DatabaseBusy) as defer_error:
-                    if not (_retryable_storage_error(defer_error)
-                            or ((retry_credentials or retry_final_read or check_reply_lost) and _lost_database_reply(defer_error))):
+                    if not retryable_database_error(defer_error):
                         raise
                     self._wait_for_storage(operation_id, 'defer_proof')
                     return
                 else:
-                    if retry_final_read:
+                    if stage == 'waiting_for_storage':
                         self._wait_for_storage(operation_id, self.stage)
                     return
             self.checkpoint_resume = None
-            await self._record_failure(operation_id, code)
+            if await self._record_failure(operation_id, code):
+                return
             sqlstate = getattr(getattr(error, 'orig', None), 'pgcode', None) if isinstance(error, SQLAlchemyError) else None
             self.host.log.warning('Recovery operation blocked code=%s stage=%s type=%s sqlstate=%s',
                                   code, self.stage, type(error).__name__, sqlstate,
@@ -198,34 +190,40 @@ class RecoveryCoordinator:
         # The next observer tick may retry publishing the failure. It must
         # never repeat a financial reset with an uncertain commit outcome.
         try:
-            await self.finish(self.store.fail, operation_id, code)
+            completed = await self.finish(self.store.fail, operation_id, code)
         except (SQLAlchemyError, DatabaseBusy) as error:
-            if not (_retryable_storage_error(error) or _lost_database_reply(error)):
+            if not retryable_database_error(error):
                 raise
             self.pending_failure = operation_id, code
             self._wait_for_storage(operation_id, 'record_failure')
         else:
             self.pending_failure = None
+            if completed and completed['status'] == 'succeeded':
+                result = completed['result']
+                if result['stage'] in ('recovered', 'rearmed'):
+                    self._settle_reset(result['verification'])
+                return True
+        return False
 
     async def _read_recovery_stage(self, operation_id, deadline, read_limit, function, *args):
         try:
             return await self.call(function, *args)
         except (SQLAlchemyError, DatabaseBusy) as error:
-            if not _retryable_storage_error(error):
+            if not retryable_database_error(error):
                 raise
             await self.host.owner._read_owner_async(identity_only=True)
-            if _io_timeout(error):
+            if lost_database_reply(error):
                 # Share one extension across both reads, even if both lose a connection.
                 deadline.reschedule(min(read_limit, asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS))
-                reason_code = 'postgres_io_timeout'
+                reason_code = 'postgres_io_timeout' if isinstance(error.orig, DatabaseIOTimeout) else 'postgres_connection_lost'
             elif isinstance(error, PoolTimeout):
                 reason_code = 'postgres_pool_timeout'
             elif isinstance(error, DatabaseBusy):
                 reason_code = 'postgres_worker_busy'
-            elif retryable_statement_timeout(error):
+            elif getattr(error.orig, 'pgcode', None) == '57014':
                 reason_code = 'statement_timeout'
             else:
-                reason_code = 'lock_timeout'
+                reason_code = 'lock_timeout' if getattr(error.orig, 'pgcode', None) == '55P03' else 'postgres_transaction_retry'
             self.host.log.warning('Transient PostgreSQL read failure during recovery at stage=%s; retrying once', self.stage,
                                   extra={'event': 'recovery_snapshot_retry', 'operation_id': operation_id,
                                          'recovery_stage': self.stage, 'reason_code': reason_code})
@@ -257,6 +255,7 @@ class RecoveryCoordinator:
         self.stage = 'snapshot'
         cached = self.checkpoint_resume
         progress = ((row.get('result') or {}).get('_private') or {}).get('proof')
+        self.segmented = progress is not None
         if cached is not None and cached[0] == row['id'] and progress:
             # Each persisted segment still checks the current control fence.
             # Finalization rereads the full ledger under financial table locks.
@@ -345,11 +344,12 @@ class RecoveryCoordinator:
             # Finalization independently scans the ledger under SHARE locks.
             # Reserve its bounded I/O window after the segmented exchange reads.
             deadline.reschedule(max(deadline.when(), asyncio.get_running_loop().time() + CHECKPOINT_FINALIZATION_SECONDS))
+        if risk_rearm:
+            completed = await self.call(self.store.get, row['id'])
+            progress = completed['result']['_private']['proof']
         self.finalizing = True  # A reset can retry only a proven pre-write read failure.
         if risk_rearm:
             self.stage = 'finish_check' if row['action'] == drawdown_rearm.CHECK else 'finish_drawdown_rearm'
-            completed = await self.call(self.store.get, row['id'])
-            progress = completed['result']['_private']['proof']
             loop = asyncio.get_running_loop()
 
             async def fresh_marks():
@@ -378,11 +378,17 @@ class RecoveryCoordinator:
         else:
             self.stage = 'finish_reset'
             await self.finish(self.store.finish_reset, row, snapshot, plan, proof)
-            self.checkpoint_resume = None
+        self._settle_reset(proof)
+
+    def _settle_reset(self, verification):
+        from hummingbot.core.automatic_recovery import AutomaticOrderRecovery
+
         # The reviewed transaction committed while all old work was drained.
         # Its in-memory resume scope must not survive into a new Start.
+        self.checkpoint_resume = None
+        host, owner = self.host, self.host.owner
         owner.automatic_recovery = AutomaticOrderRecovery(owner)
-        if uncertain and pending:
+        if verification.get('pending_fill_application') == 'startup':
             owner.automatic_recovery.status.update(pending_fill_bootstrap_status())
         host.error = None
         host.halt_requested = False

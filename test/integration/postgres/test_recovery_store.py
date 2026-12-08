@@ -67,7 +67,8 @@ def test_recovery_observer_resumes_same_receipt_after_postgres_claim_lock_timeou
 
 
 @pytest.mark.parametrize('committed', [False, True], ids=['before-commit', 'lost-commit-reply'])
-def test_recovery_observer_resumes_same_check_after_claim_io_timeout(recovering, monkeypatch, committed):
+@pytest.mark.parametrize('cause', [DatabaseIOTimeout, OSError], ids=['io-timeout', 'connection-closed'])
+def test_recovery_observer_resumes_same_check_after_claim_disconnect(recovering, monkeypatch, committed, cause):
     from hummingbot.cli.recovery_runtime import RecoveryCoordinator
     from hummingbot.cli.service import ServiceHost
 
@@ -87,7 +88,7 @@ def test_recovery_observer_resumes_same_check_after_claim_io_timeout(recovering,
         def lose_reply(owner_view):
             if committed:
                 claim(owner_view)
-            raise OperationalError('', {}, DatabaseIOTimeout(), connection_invalidated=True)
+            raise OperationalError('', {}, cause(), connection_invalidated=True)
 
         try:
             with monkeypatch.context() as isolated:
