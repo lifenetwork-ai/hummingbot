@@ -270,7 +270,8 @@ async def test_final_reset_rechecks_review_expiry_and_completed_proof(recovering
 
 
 @pytest.mark.asyncio
-async def test_reset_preserves_completed_proof_after_postgres_checkpoint_lock_timeout(recovering, monkeypatch):
+@pytest.mark.parametrize('lock', ['ledger', 'control'])
+async def test_reset_preserves_completed_proof_after_postgres_checkpoint_lock_timeout(recovering, monkeypatch, lock):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     store, owner = recovering
     row, data, venue = begin(store, owner)
@@ -289,7 +290,10 @@ async def test_reset_preserves_completed_proof_after_postgres_checkpoint_lock_ti
 
     with monkeypatch.context() as local, store.engine.begin() as blocker:
         local.setattr(store, '_lock_checkpoint_proof', lock_with_deadline)
-        blocker.execute(text('LOCK TABLE orders IN ROW EXCLUSIVE MODE'))
+        if lock == 'ledger':
+            blocker.execute(text('LOCK TABLE orders IN ROW EXCLUSIVE MODE'))
+        else:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
         with pytest.raises(RecoveryFinalReadFailed) as failed:
             store.finish_reset(owner, row, data, [], proof)
     assert failed.value.__cause__.orig.pgcode == '55P03'

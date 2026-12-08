@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select, text, update
+from sqlalchemy.exc import OperationalError
 
 from hummingbot.core.admin_identity import AccessDenied, Principal
 from hummingbot.core.credential_encryption import CredentialCipher, CredentialContext, LocalKeyProvider
@@ -11,6 +12,7 @@ from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import BotStateStore, ControlConflict
 from hummingbot.model.credential_store import CredentialStore
+from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
 from hummingbot.model.exchange_credential import ExchangeCredential
 
@@ -159,7 +161,8 @@ def test_only_current_owner_can_complete_loading_and_normal_commands_cannot_supe
         assert len(connection.execute(select(AdminAuditEvent).where(AdminAuditEvent.operation_id == receipt["id"])).all()) == 2
 
 
-def test_credential_rotation_resumes_same_receipt_after_a_funding_drain_timeout(managed):
+@pytest.mark.parametrize('fault', ['funding-drain', 'claim-timeout', 'claim-reply-lost', 'finish-timeout', 'finish-reply-lost', 'readback-timeout'])
+def test_credential_rotation_resumes_same_receipt_after_a_transient_failure(managed, fault):
     import asyncio
     import time
     from test.hummingbot.cli.test_mm_service import setup_host
@@ -178,9 +181,21 @@ def test_credential_rotation_resumes_same_receipt_after_a_funding_drain_timeout(
         assert store.store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=1,
                                    status={'running': False}, save_balances=False)
         rotation = save(store, actor, cipher, key='rotate', expected_version=1, expected_control_version=1)
+        injected = set()
 
         async def call(function, *args, **kwargs):
-            return await asyncio.to_thread(function, *args, **kwargs)
+            name = function.__name__
+            before = {'claim-timeout': 'claim_set', 'finish-timeout': 'finish_set', 'readback-timeout': 'operation'}
+            after = {'claim-reply-lost': 'claim_set', 'finish-reply-lost': 'finish_set', 'readback-timeout': 'finish_set'}
+            if name not in injected and before.get(fault) == name:
+                injected.add(name)
+                raise OperationalError(None, None, DatabaseIOTimeout(), connection_invalidated=True)
+            result = await asyncio.to_thread(function, *args, **kwargs)
+            if name not in injected and after.get(fault) == name:
+                assert result is True
+                injected.add(name)
+                raise OperationalError(None, None, DatabaseIOTimeout(), connection_invalidated=True)
+            return result
 
         async def observe():
             host, _, _ = await setup_host()
@@ -189,30 +204,44 @@ def test_credential_rotation_resumes_same_receipt_after_a_funding_drain_timeout(
                 host.managed_credentials.versions = {'okx': 2}
                 return host.managed_credentials.versions.copy()
 
+            async def stop():
+                host.owner.allow_new_orders = False
+                return True
+
             host.store = store.store
             host.owner.owner_uuid, host.owner.generation = owner.owner_uuid, owner.generation
             host.owner.check_owner.side_effect = store.store.read
             host.publish_status = AsyncMock()
-            host.stop_core = AsyncMock(return_value=True)
+            host.stop_core = AsyncMock(side_effect=stop)
             host.poll_reconciliation = AsyncMock()
             host.poll_funding = lambda: None
-            host.funding.credentials_changed = AsyncMock(side_effect=[FundingDrainTimeout('funding write pending'), None])
+            if fault == 'funding-drain':
+                host.funding.credentials_changed = AsyncMock(side_effect=[FundingDrainTimeout('funding write pending'), None])
             host.managed_credentials = SimpleNamespace(versions={'okx': 1}, reload=AsyncMock(side_effect=load), call=call)
 
             await host.observe_once()
-            assert host.phase == 'credential_waiting' and not host.owner.allow_new_orders
-            assert store.operation(rotation['id'])['status'] == 'accepted'
-            assert store.store.read()['recovery_state']['credential_operation']['id'] == rotation['id']
-            assert host.managed_credentials.versions == {'okx': 1}
-            await host.observe_once()
-            host.managed_credentials.reload.assert_not_awaited()
-
-            host._credential_retry_at = time.monotonic() - 1
-            await host.observe_once()
+            expected_status = {'funding-drain': 'accepted', 'claim-timeout': 'accepted', 'claim-reply-lost': 'applying',
+                               'finish-timeout': 'applying', 'finish-reply-lost': 'succeeded', 'readback-timeout': 'succeeded'}[fault]
+            assert store.operation(rotation['id'])['status'] == expected_status
+            reload_count = 0 if fault in ('funding-drain', 'claim-timeout', 'claim-reply-lost') else 1
+            assert host.managed_credentials.reload.await_count == reload_count
+            if fault != 'finish-reply-lost':
+                assert host.phase == 'credential_waiting' and not host.owner.allow_new_orders
+                if expected_status != 'succeeded':
+                    assert store.store.read()['recovery_state']['credential_operation']['id'] == rotation['id']
+                assert host._credential_retry_at is not None
+                host._credential_retry_at = time.monotonic() + 60
+                await host.observe_once()
+                assert host.managed_credentials.reload.await_count == reload_count
+                host._credential_retry_at = time.monotonic() - 1
+                await host.observe_once()
             assert host.phase == 'stopped' and not host.owner.allow_new_orders
-            host.managed_credentials.reload.assert_awaited_once()
+            assert host.managed_credentials.versions == {'okx': 2}
             assert store.operation(rotation['id'])['status'] == 'succeeded'
             assert not store.store.read()['recovery_state'].get('credential_operation')
+            with store.engine.connect() as connection:
+                audit = connection.execute(select(AdminAuditEvent.outcome).where(AdminAuditEvent.operation_id == rotation['id'])).scalars()
+                assert sorted(audit) == ['accepted', 'succeeded']
 
         asyncio.run(observe())
         replay = save(store, actor, cipher, key='rotate', expected_version=1, expected_control_version=1)

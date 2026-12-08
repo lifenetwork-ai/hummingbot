@@ -590,22 +590,24 @@ class RecoveryStore:
             try:
                 self._lock_checkpoint_proof(connection, snapshot)
                 prepared = self.operation_snapshot(payload, connection) if checkpoint else None
+                state, actor = self._operation(connection, owner, row)
+                # A segmented reset was confirmed when queued. Its separately
+                # expiring, fresh exchange proof regulates execution duration.
+                confirmed_at = row['created_at'] if prepared is not None and verification.get('segmented') else None
+                check = self._checked_preview(connection, payload, state, current_snapshot=prepared, actor=actor,
+                                              confirmed_at=confirmed_at)
+                # The preview matched the ledger under the state lock.
+                if (not verification.get('verified') or check['result']['_private']['fingerprint'] != fingerprint(snapshot)
+                        or plan != check['result']['proposed_changes']
+                        or fill_ids(snapshot) != (check['result'].get('verification') or {}).get('pending_fill_ids', [])):
+                    _conflict('recovery_state_changed')
+                self._complete_segmented_proof(connection, row, snapshot, verification)
             except (DBAPIError, PoolTimeout) as error:
                 if checkpoint and verification.get('segmented'):
                     raise RecoveryFinalReadFailed() from error
                 raise
-            state, actor = self._operation(connection, owner, row)
-            # A segmented reset was confirmed when queued. Its separately
-            # expiring, fresh exchange proof regulates execution duration.
-            confirmed_at = row['created_at'] if prepared is not None and verification.get('segmented') else None
-            check = self._checked_preview(connection, payload, state, current_snapshot=prepared, actor=actor,
-                                          confirmed_at=confirmed_at)
-            # _checked_preview just verified the current ledger against this digest under the state lock.
-            if (not verification.get('verified') or check['result']['_private']['fingerprint'] != fingerprint(snapshot)
-                    or plan != check['result']['proposed_changes']
-                    or fill_ids(snapshot) != (check['result'].get('verification') or {}).get('pending_fill_ids', [])):
-                _conflict('recovery_state_changed')
-            self._complete_segmented_proof(connection, row, snapshot, verification)
+            # Only failures from the reads above can retry. The following
+            # writes and transaction commit can have an uncertain outcome.
             if snapshot.get('uncertain_order') or snapshot.get('uncertain_orders'):
                 self._finish_uncertain_reset(connection, state, row, snapshot, verification, check, actor)
                 owner.check_owner()

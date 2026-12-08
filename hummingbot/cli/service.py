@@ -1129,6 +1129,22 @@ class ServiceHost:
                 and not any(recovery.get(key) for key in ('halt', 'pending_mutations'))
                 and (not operation or (operation.get('action') == 'credentials_set' and row['desired_state'] == 'stopped')))
 
+    async def _finish_credential_set(self, storage, operation, versions):
+        from hummingbot.cli.credential_runtime import retryable_credential_load
+
+        try:
+            return await self.managed_credentials.call(storage.finish_set, operation['id'], self.owner.owner_uuid,
+                                                       self.owner.generation, versions=versions)
+        except Exception as error:
+            if not retryable_credential_load(error):
+                raise
+            # On a lost COMMIT reply, the same receipt can already be complete.
+            receipt = await self.managed_credentials.call(storage.operation, operation['id'])
+            if (receipt and receipt['status'] == 'succeeded'
+                    and receipt['result']['credential_version'] == operation['version'] == versions.get(operation['connector'])):
+                return True
+            raise
+
     @trace_runtime('service.observe')
     async def observe_once(self):
         from hummingbot.core.order_submission_guard import install_guard
@@ -1301,7 +1317,7 @@ class ServiceHost:
             self.applied_mm_identity = mm_identity
             self.error = None
             self.halt_requested = False
-            retryable_credential_failure = False
+            credential_io = False
             operation = (row["recovery_state"] or {}).get("credential_operation") or {}
             finishing_stop = (row['desired_state'] == 'stopped' and self.mm_session is not None
                               and self.mm_session.status == 'stopping' and not operation)
@@ -1313,29 +1329,32 @@ class ServiceHost:
                     previous_versions = self.managed_credentials.versions.copy() if keep_market_data else None
                     keep_funding = keep_market_data and not operation
                     await self.detach_credential_readers(keep_funding=keep_funding)
+                    credential_io = True
+                    storage = None
                     if operation.get("action") == "credentials_set":
                         from hummingbot.model.credential_store import CredentialStore
-                        if not await self.managed_credentials.call(CredentialStore(self.store).claim_set,
+                        storage = CredentialStore(self.store)
+                        if not await self.managed_credentials.call(storage.claim_set,
                                                                    operation["id"], self.owner.owner_uuid, self.owner.generation):
+                            self.applied_version = None
                             return
                     # Explicit bounded dependency wait while stopped; health
                     # remains responsive and does not confuse this with loop stall.
                     self.observer_wait_until = time.monotonic() + 45
                     try:
                         options = {"before_replace": self.funding.credentials_changed} if keep_funding else {}
-                        try:
-                            versions = await self.managed_credentials.reload(**options)
-                        except Exception as error:
-                            from hummingbot.cli.credential_runtime import retryable_credential_load
-                            retryable_credential_failure = retryable_credential_load(error)
-                            raise
+                        versions = await self.managed_credentials.reload(**options)
+                        credential_io = False
                         if previous_versions is not None and previous_versions != versions:
                             if not await self.stop_core():
                                 raise RuntimeError('Prepared market cleanup did not complete.')
-                        if operation.get("action") == "credentials_set":
-                            from hummingbot.model.credential_store import CredentialStore
-                            await self.managed_credentials.call(CredentialStore(self.store).finish_set,
-                                                                operation["id"], self.owner.owner_uuid, self.owner.generation, versions=versions)
+                        if storage is not None:
+                            credential_io = True
+                            completed = await self._finish_credential_set(storage, operation, versions)
+                            credential_io = False
+                            if not completed:
+                                self.applied_version = None
+                                return
                     finally:
                         self.observer_wait_until = None
                 # Recovery must remain reachable even if the old trading
@@ -1381,8 +1400,9 @@ class ServiceHost:
             except Exception as error:
                 if keep_market_data and not await self.stop_core():
                     raise RuntimeError('Prepared market cleanup did not complete.') from error
+                from hummingbot.cli.credential_runtime import retryable_credential_load
                 reader_draining = isinstance(error, (FundingDrainTimeout, ReconciliationDrainTimeout))
-                if (retryable_credential_failure or reader_draining) and self._may_retry_credential_load(row):
+                if (reader_draining or (credential_io and retryable_credential_load(error))) and self._may_retry_credential_load(row):
                     # Retry with the current control, session and owner fences.
                     self.owner.allow_new_orders = False
                     delay = self.availability.fail("configuration", "configuration_unavailable", error, retry=True)

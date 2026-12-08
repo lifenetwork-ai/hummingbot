@@ -657,8 +657,8 @@ async def test_checkpoint_check_resumes_after_a_lost_final_database_reply(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', ['response-timeout', 'statement-timeout', 'user-cancel'])
-async def test_reset_reuses_completed_proof_after_retryable_final_snapshot_timeout(monkeypatch, fault):
+@pytest.mark.parametrize('fault', ['response-timeout', 'statement-timeout', 'user-cancel', 'control-lock-timeout'])
+async def test_reset_reuses_completed_proof_after_retryable_final_read_timeout(monkeypatch, fault):
     instance, store = coordinator(monkeypatch, action='recovery_reset')
     snapshot = store.snapshot.return_value
     snapshot['mode'] = 'verified_checkpoint'
@@ -668,14 +668,17 @@ async def test_reset_reuses_completed_proof_after_retryable_final_snapshot_timeo
     monkeypatch.setattr(module, 'verify_segment', verifier)
     lost_response = fault == 'response-timeout'
     cause = DatabaseIOTimeout('private detail') if lost_response else RuntimeError('private detail')
-    if not lost_response:
+    if fault == 'control-lock-timeout':
+        cause.pgcode = '55P03'
+    elif not lost_response:
         cause.pgcode = '57014'
         reason = 'user request' if fault == 'user-cancel' else 'statement timeout'
         cause.diag = SimpleNamespace(message_primary=f'canceling statement due to {reason}')
+    error = OperationalError('private query', {}, cause, connection_invalidated=lost_response)
 
     def read(payload, connection=None):
-        if connection is not None:
-            raise OperationalError('private query', {}, cause, connection_invalidated=lost_response)
+        if connection is not None and fault != 'control-lock-timeout':
+            raise error
         return snapshot
 
     def finish(*args):
@@ -685,9 +688,11 @@ async def test_reset_reuses_completed_proof_after_retryable_final_snapshot_timeo
 
     store.operation_snapshot.side_effect = read
     store.finish_reset.side_effect = finish
+    if fault == 'control-lock-timeout':
+        store._operation.side_effect = error
     try:
         await instance.run('op')
-        store._operation.assert_not_called()
+        assert store._operation.call_count == (1 if fault == 'control-lock-timeout' else 0)
         assert not instance.host.owner.allow_new_orders
         if fault != 'user-cancel':
             store.defer_proof.assert_called_once()
