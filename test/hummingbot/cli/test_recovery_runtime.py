@@ -1,5 +1,6 @@
 """Stopped recovery never owns a trading loop or an exchange write transport."""
 import asyncio
+import socket
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -7,13 +8,15 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from aioresponses import aioresponses
+from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
-from hummingbot.cli import recovery_runtime as module
+from hummingbot.cli import recovery_owner, recovery_runtime as module
+from hummingbot.cli.admin_database import lost_database_reply, retryable_database_error
 from hummingbot.cli.recovery_runtime import RecoveryCoordinator, RecoveryReader
 from hummingbot.core import drawdown_rearm
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
-from hummingbot.core.bot_ownership import OwnershipLost
+from hummingbot.core.bot_ownership import BotOwnership, OwnershipLost
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 from hummingbot.model.recovery_store import RecoveryStore
@@ -36,6 +39,75 @@ def coordinator(monkeypatch, *, action='recovery_check'):
     instance = RecoveryCoordinator(host)
     monkeypatch.setattr(module, 'verify_exchange', AsyncMock(return_value={'verified': True}))
     return instance, store
+
+
+@pytest.mark.asyncio
+async def test_recovery_retries_unavailable_new_postgres_connection(monkeypatch):
+    instance, store = coordinator(monkeypatch, action='recovery_reset')
+    try:
+        with socket.socket() as port:
+            port.bind(('127.0.0.1', 0))  # Reserve the port without a listener.
+            engine = create_engine(f'postgresql+psycopg2://postgres@127.0.0.1:{port.getsockname()[1]}/hbot_test_unavailable',
+                                   connect_args={'connect_timeout': 1})
+            try:
+                with pytest.raises(OperationalError) as refused:
+                    engine.connect()
+            finally:
+                engine.dispose()
+        assert refused.value.statement is None and not refused.value.connection_invalidated
+        assert not lost_database_reply(refused.value)
+        store.operation_snapshot.side_effect = [refused.value, store.snapshot.return_value]
+
+        await instance.run('op')
+
+        assert store.operation_snapshot.call_count == 2
+        store.fail.assert_not_called()
+        store.finish_reset.assert_called_once()
+        assert instance.host.log.warning.call_args.kwargs['extra']['reason_code'] == 'postgres_connect_unavailable'
+        assert not instance.host.owner.allow_new_orders
+    finally:
+        await instance.close()
+
+
+@pytest.mark.parametrize('statement, message, retry', [
+    (None, 'connection to server failed: Connection refused', True),
+    (None, 'connection to server failed: timeout expired', True),
+    (None, 'connection to server failed: FATAL: password authentication failed for user test', False),
+    ('SELECT 1', 'connection to server failed: Connection refused', False),
+])
+def test_recovery_only_retries_transient_connect_failures(statement, message, retry):
+    assert retryable_database_error(OperationalError(statement, {}, OSError(message))) is retry
+
+
+@pytest.mark.asyncio
+async def test_owner_check_timeout_cancels_waiter_without_starting_another_read(monkeypatch):
+    monkeypatch.setattr(recovery_owner, 'OWNER_CHECK_TIMEOUT_SECONDS', .25)
+    entered, release, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    prior_read = asyncio.create_task(release.wait())
+    owner = SimpleNamespace(owner_uuid='owner', generation=1, _owner_read_task=prior_read, _read_owner_async=AsyncMock())
+
+    async def wait_for_prior_read():
+        entered.set()
+        try:
+            return await BotOwnership._wait_owner_read(owner)
+        finally:
+            exited.set()
+
+    owner._wait_owner_read = wait_for_prior_read
+    worker = recovery_owner.RecoveryOwner(owner)
+    check = asyncio.create_task(asyncio.to_thread(worker.check_owner))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        with pytest.raises(TimeoutError):
+            await check
+        assert not prior_read.done()
+        release.set()
+        await asyncio.wait_for(exited.wait(), 1)
+        assert await prior_read
+        owner._read_owner_async.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(check, prior_read, return_exceptions=True)
 
 
 @pytest.mark.asyncio

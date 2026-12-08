@@ -11,7 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
+from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as PoolTimeout
 
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
 
@@ -32,6 +32,16 @@ def lost_database_reply(error):
     return isinstance(error, DBAPIError) and (error.connection_invalidated or isinstance(error.orig, DatabaseIOTimeout))
 
 
+def transient_database_connect_error(error):
+    # libpq can report connect failures before receiving a PostgreSQL SQLSTATE.
+    if not (isinstance(error, OperationalError) and error.statement is None and getattr(error.orig, 'pgcode', None) is None):
+        return False
+    detail = str(error.orig).partition('\n')[0]
+    return (isinstance(error.orig, (ConnectionRefusedError, TimeoutError))
+            or (detail.startswith(('connection to server ', 'could not connect to server:'))
+                and (': Connection refused' in detail or detail.endswith(': timeout expired'))))
+
+
 def retryable_database_error(error):
     """Recognize transient failures for reads and writes with a safe retry contract."""
     if isinstance(error, (PoolTimeout, DatabaseBusy)):
@@ -41,7 +51,7 @@ def retryable_database_error(error):
     sqlstate = getattr(error.orig, 'pgcode', None)
     if sqlstate == '57014':
         return retryable_statement_timeout(error)
-    return lost_database_reply(error) or sqlstate in ('55P03', '40001', '40P01')
+    return lost_database_reply(error) or transient_database_connect_error(error) or sqlstate in ('55P03', '40001', '40P01')
 
 
 class DatabaseWorkTiming:

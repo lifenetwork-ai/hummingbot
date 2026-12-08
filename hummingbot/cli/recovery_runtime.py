@@ -9,6 +9,7 @@ from hummingbot.cli.admin_database import (
     DatabaseBusy,
     lost_database_reply,
     retryable_database_error,
+    transient_database_connect_error,
 )
 from hummingbot.core import drawdown_rearm
 from hummingbot.core.admin_identity import AccessDenied
@@ -218,6 +219,8 @@ class RecoveryCoordinator:
                 # Share one extension across both reads, even if both lose a connection.
                 deadline.reschedule(min(read_limit, asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS))
                 reason_code = 'postgres_io_timeout' if isinstance(error.orig, DatabaseIOTimeout) else 'postgres_connection_lost'
+            elif transient_database_connect_error(error):
+                reason_code = 'postgres_connect_unavailable'
             elif isinstance(error, PoolTimeout):
                 reason_code = 'postgres_pool_timeout'
             elif isinstance(error, DatabaseBusy):

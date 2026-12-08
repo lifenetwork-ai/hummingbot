@@ -1208,7 +1208,14 @@ class ServiceHost:
             if self.profile_switch is not None or (row['recovery_state'] or {}).get('mm_profile_switch'):
                 row = await self.observe_profile_switch(row)
         if await self.observe_recovery_operation(row):
-            await self.publish_status(row['control_version'])
+            from hummingbot.model.bot_state_store import _publication_session_matches
+
+            session = vars(self.mm_session) if self.mm_session is not None else None
+            if _publication_session_matches(session, row.get('mm_session')):
+                await self._publish_observed_status(row)
+            else:
+                # A cold observer may not have adopted the stopped session yet.
+                await self.publish_status(row['control_version'])
             return
         if await self.observe_credential_operation(row):
             self.mm_liquidity_state = self.liquidity_observer = None
@@ -1539,11 +1546,7 @@ class ServiceHost:
                 await self._stop_for_halt()
         await self.capture_liquidity_observation()
         self.capture_overview_observation()
-        # Startup and recovery can change phase under an already-acknowledged version.
-        if row.get('acknowledged_version') == version and self._publication_lifecycle(version) == self._published_lifecycle:
-            await self.publish_status(version, wait=False)
-        else:
-            await self.publish_status(version)
+        await self._publish_observed_status(row)
         await self.poll_reconciliation()
         self.poll_funding()
         self.poll_outflow()
@@ -1631,6 +1634,14 @@ class ServiceHost:
 
     def _publication_lifecycle(self, version):
         return self.owner.owner_uuid, self.owner.generation, version, self.phase, self.running, self.error
+
+    async def _publish_observed_status(self, row):
+        version = row['control_version']
+        # A lifecycle change requires publication even if the version is already acknowledged.
+        if row.get('acknowledged_version') == version and self._publication_lifecycle(version) == self._published_lifecycle:
+            await self.publish_status(version, wait=False)
+        else:
+            await self.publish_status(version)
 
     def _prepare_status_publication(self, version):
         # Connector/strategy state is loop-owned. Only the detached snapshot

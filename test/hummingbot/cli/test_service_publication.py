@@ -106,6 +106,60 @@ async def test_slow_status_write_leaves_health_and_observation_polls_responsive(
 
 
 @pytest.mark.asyncio
+async def test_slow_recovery_status_write_does_not_block_unchanged_observer_ticks(monkeypatch):
+    item = host(monkeypatch)
+    row = item.owner.check_owner.return_value
+    row['acknowledged_version'] = 0
+    row['recovery_state'] = {'halt': True, 'recovery_operation': {'id': 'op', 'action': 'recovery_check'}}
+    item.recovery_coordinator = SimpleNamespace(run=AsyncMock(), pending_failure=None)
+    item.snapshot.side_effect = lambda: {'phase': item.phase}
+    item.owner.store.publish.return_value = True
+    await item.observe_once()
+    assert item.phase == 'recovery_checking'
+    assert item._published_lifecycle == item._publication_lifecycle(0)
+    first = item.owner.store.publish.call_args.kwargs
+    assert first['status']['phase'] == 'recovery_checking' and not first.get('require_snapshot_session')
+    entered, release = threading.Event(), threading.Event()
+
+    def write(**fields):
+        entered.set()
+        assert release.wait(3)
+        return True
+
+    item.owner.store.publish.side_effect = write
+    task = asyncio.create_task(item.observe_once())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        await asyncio.wait_for(asyncio.shield(task), .5)
+        await asyncio.wait_for(item.observe_once(), .5)
+        assert item.owner.store.publish.call_count == 2
+        assert item.owner.store.publish.call_args.kwargs['require_snapshot_session']
+        assert item._publication_task is not None and not item._publication_task.done()
+    finally:
+        release.set()
+        await task
+        await item._drain_publication()
+
+
+@pytest.mark.asyncio
+async def test_recovery_observer_can_publish_before_adopting_the_database_session(monkeypatch):
+    item = host(monkeypatch)
+    row = item.owner.check_owner.return_value
+    row['acknowledged_version'] = 0
+    row['mm_session'] = {'id': 'stopped-session', 'status': 'stopped'}
+    row['recovery_state'] = {'halt': True, 'recovery_operation': {'id': 'op', 'action': 'recovery_check'}}
+    item.recovery_coordinator = SimpleNamespace(run=AsyncMock(), pending_failure=None)
+    item.phase = 'recovery_checking'
+    item._published_lifecycle = item._publication_lifecycle(0)
+    item.publish_status = AsyncMock()
+
+    await item.observe_once()
+
+    item.publish_status.assert_awaited_once_with(0)
+    await item.recovery_task
+
+
+@pytest.mark.asyncio
 async def test_same_version_lifecycle_transition_retries_until_published(monkeypatch):
     item = host(monkeypatch)
     row = item.owner.check_owner.return_value
