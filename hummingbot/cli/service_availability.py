@@ -2,7 +2,18 @@
 import logging
 import time
 
+from hummingbot.core.mm_readiness import MM_READINESS_REASONS
 from hummingbot.core.utils.read_retry import retry_delay
+
+ENGINE_HEALTH_REASONS = MM_READINESS_REASONS | {
+    'engine_stopping', 'engine_bootstrapping', 'observer_stalled', 'trading_not_ready',
+    'session_update_pending', 'insufficient_collateral', 'invalid_market_configuration',
+}
+ENGINE_HEALTH_PHASES = frozenset({
+    'bootstrapping', 'standby', 'migrating', 'waiting_for_mm_readiness', 'halted', 'stopped',
+    'starting', 'stopping', 'running', 'recovery_checking', 'recovering', 'credential_waiting',
+    'reconciling_orders', 'disconnecting', 'credential_action_required',
+})
 
 
 class ServiceAvailability:

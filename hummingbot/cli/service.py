@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 from aiohttp import web
 
 from hummingbot.cli.funding_observer import FundingDrainTimeout, FundingObserver
+from hummingbot.cli.service_availability import ENGINE_HEALTH_REASONS
 from hummingbot.core.engine_diagnostics import EngineDiagnostics, trace_runtime
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
 from hummingbot.core.reporting import verified_account_identity
@@ -613,15 +614,21 @@ class ServiceHost:
 
     async def health(self, request):
         path = request.path
-        healthy = not self.stop.is_set()
-        if path == "/startup":
-            healthy = healthy and self.bootstrapped
-        elif path == "/ready":
-            healthy = healthy and self.running and self.phase == "running"
-        if self.observer_progress_at is not None:
-            healthy = healthy and (time.monotonic() <= max(
-                self.observer_progress_at + 5, self.observer_wait_until or 0))
-        return web.json_response({"state": self.phase}, status=200 if healthy else 503)
+        body = {"state": self.phase}
+        if self.stop.is_set():
+            reason = 'engine_stopping'
+        elif path == '/startup' and not self.bootstrapped:
+            reason = 'engine_bootstrapping'
+        elif (self.observer_progress_at is not None and time.monotonic() > max(
+                self.observer_progress_at + 5, self.observer_wait_until or 0)):
+            reason = 'observer_stalled'
+        elif path == '/ready' and (not self.running or self.phase != 'running'):
+            reason = 'trading_not_ready'
+            if self.phase == 'waiting_for_mm_readiness' and self.mm_readiness_reason in ENGINE_HEALTH_REASONS:
+                reason = self.mm_readiness_reason
+        else:
+            return web.json_response(body)
+        return web.json_response({**body, 'engine_reason_code': reason}, status=503)
 
     def service_status(self, *, persisted=False):
         status = self.availability.snapshot()

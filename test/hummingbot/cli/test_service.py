@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import select
 import subprocess
@@ -40,6 +41,29 @@ async def test_health_separates_valid_standby_startup_from_trading_readiness():
     assert (await host.health(SimpleNamespace(path="/ready"))).status == 503
     host.stop.set()
     assert (await host.health(SimpleNamespace(path="/startup"))).status == 503
+
+
+@pytest.mark.asyncio
+async def test_health_distinguishes_market_readiness_from_stalled_observer(monkeypatch):
+    settings = RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'})
+    host = ServiceHost(settings, asyncio.Event(), MagicMock())
+    monkeypatch.setattr('hummingbot.cli.service.time', SimpleNamespace(monotonic=lambda: 20))
+    host.bootstrapped, host.running = True, True
+    host.phase, host.mm_readiness_reason = 'waiting_for_mm_readiness', 'guard_recovering'
+    host.observer_progress_at = 20
+    request = SimpleNamespace(path='/ready')
+    response = await host.health(request)
+    assert response.status == 503
+    assert json.loads(response.text)['engine_reason_code'] == 'guard_recovering'
+
+    host.phase, host.observer_progress_at = 'running', 14
+    response = await host.health(request)
+    assert response.status == 503
+    assert json.loads(response.text)['engine_reason_code'] == 'observer_stalled'
+
+    host.observer_wait_until = 21
+    response = await host.health(request)
+    assert response.status == 200 and 'engine_reason_code' not in json.loads(response.text)
 
 
 def test_process_deadline_exits_even_when_main_thread_is_in_blocking_cleanup(tmp_path):

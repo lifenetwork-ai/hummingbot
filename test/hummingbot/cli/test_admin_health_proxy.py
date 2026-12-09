@@ -8,12 +8,14 @@ import pytest
 from aiohttp import ClientSession, ClientTimeout, web
 
 from hummingbot.cli.admin_service import AdminService
+from hummingbot.logger.service_logging import ServiceFormatter
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure,reason', [
     ('timeout', 'engine_probe_timeout'), ('invalid', 'engine_probe_invalid_response'),
     ('not_ready', 'engine_probe_http_status'), ('redirect', 'engine_probe_http_status'),
+    ('unknown_reason', 'engine_probe_http_status'),
 ])
 async def test_real_engine_readiness_failure_is_bounded_observable_and_recovers_without_a_restart(caplog, failure, reason):
     mode, release = [failure], asyncio.Event()
@@ -26,8 +28,11 @@ async def test_real_engine_readiness_failure_is_bounded_observable_and_recovers_
             return web.Response(text='private upstream response')
         if mode[0] == 'redirect':
             return web.json_response({'state': 'redirecting'}, status=302, headers={'Location': '/unrelated'})
-        return web.json_response({'state': 'halted' if mode[0] == 'not_ready' else 'running'},
-                                 status=503 if mode[0] == 'not_ready' else 200)
+        if mode[0] == 'not_ready':
+            return web.json_response({'state': 'waiting_for_mm_readiness', 'engine_reason_code': 'guard_recovering'}, status=503)
+        if mode[0] == 'unknown_reason':
+            return web.json_response({'state': 'private upstream phase', 'engine_reason_code': 'private upstream reason'}, status=503)
+        return web.json_response({'state': 'running'})
 
     async def unrelated(request):
         redirected.append(request.path)
@@ -50,7 +55,10 @@ async def test_real_engine_readiness_failure_is_bounded_observable_and_recovers_
                     response = await host.health(SimpleNamespace(path='/ready'))
                     assert response.status == 503
                     assert response.headers.get('X-Hbot-Health-Source') == 'api'
-                    assert json.loads(response.text)['reason_code'] == reason
+                    body = json.loads(response.text)
+                    assert body['reason_code'] == reason
+                    if failure == 'unknown_reason':
+                        assert 'engine_reason_code' not in body
                 # Reporting/readiness loss is not liveness loss or a trading
                 # mutation. The subsequent actual probe must succeed afresh.
                 assert (await host.health(SimpleNamespace(path='/live'))).status == 200
@@ -63,7 +71,12 @@ async def test_real_engine_readiness_failure_is_bounded_observable_and_recovers_
             recoveries = [r for r in caplog.records if getattr(r, 'event', None) == 'engine_health_proxy_recovered']
             assert len(failures) == len(recoveries) == 1
             assert failures[0].reason_code == reason and 'elapsed_ms=' in failures[0].getMessage()
+            if failure == 'not_ready':
+                logged = json.loads(ServiceFormatter('json', {}).format(failures[0]))
+                assert logged['engine_phase'] == 'waiting_for_mm_readiness'
+                assert logged['engine_reason_code'] == 'guard_recovering'
             assert 'private upstream response' not in caplog.text
+            assert 'private upstream' not in failures[0].getMessage()
             assert not redirected
     finally:
         release.set()

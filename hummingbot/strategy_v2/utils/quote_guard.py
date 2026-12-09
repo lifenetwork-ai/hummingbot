@@ -208,6 +208,10 @@ class QuoteGuard:
         self.valid_samples = 0
         self._own_depth_recovery_after = None
 
+    @property
+    def recovering_own_depth(self):
+        return self._own_depth_recovery_after is not None
+
     def evaluate(self, observation, reference, monotonic_now, *, sample=False):
         reason, deviation = None, None
         inner = True

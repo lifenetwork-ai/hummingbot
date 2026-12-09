@@ -111,6 +111,56 @@ async def test_strict_managed_guard_reevaluates_at_its_recovery_deadline(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_managed_guard_checks_newer_books_quickly_after_own_depth_skew(monkeypatch):
+    from test.hummingbot.strategy_v2.controllers.test_quote_guard import observation, order
+
+    from controllers.market_making import life_mm
+
+    controller, _ = make_controller(configuration(runtime_config_managed=True, mm_session_id='session', mm_generation=1,
+                                                  quote_guards=dict(enabled=True, max_deviation_bps='200',
+                                                                    resume_deviation_bps='100', recovery_delay_seconds='5')))
+    current = 10.0
+    monkeypatch.setattr(life_mm, 'time', SimpleNamespace(monotonic=lambda: current))
+    intervals = []
+
+    async def timeout(awaitable, timeout):
+        awaitable.close()
+        intervals.append(timeout)
+        raise TimeoutError()
+
+    monkeypatch.setattr(life_mm.asyncio, 'wait_for', timeout)
+    reference = Decimal('100')
+    controller._evaluate_guard(observation(), reference, True)
+    current = 15.0
+    assert controller._evaluate_guard(observation(timestamp=1001, now=1001), reference, True)['ready']
+    assert not controller._evaluate_guard(observation([order(price='100')], bids=[(99, 100)], timestamp=1002, now=1002),
+                                          reference, True)['ready']
+    await controller._wait_for_control_tick()
+    assert intervals[-1] < controller.update_interval / 2
+
+    # Reinterpreting the same book after a private-order update earns no sample.
+    current += intervals[-1]
+    same_book = observation(timestamp=1002, now=1002)
+    assert controller._evaluate_guard(same_book, reference, True)['recovery_valid_samples'] == 0
+    first_new_book = observation(timestamp=1003, now=1003)
+    assert not controller._evaluate_guard(first_new_book, reference, True)['ready']
+    await controller._wait_for_control_tick()
+    assert intervals[-1] < controller.update_interval / 2
+    current += intervals[-1]
+    second_new_book = observation(timestamp=1004, now=1004)
+    assert controller._evaluate_guard(second_new_book, reference, True)['ready']
+    assert current - 15.0 <= .25
+    await controller._wait_for_control_tick()
+    assert intervals[-1] == controller.update_interval
+
+    assert not controller._evaluate_guard(observation([order(price='100')], bids=[(99, 100)], timestamp=1005, now=1005),
+                                          reference, True)['ready']
+    current += 2
+    await controller._wait_for_control_tick()
+    assert intervals[-1] == controller.update_interval
+
+
+@pytest.mark.asyncio
 async def test_preparing_shared_anchors_copies_the_basket_without_admitting_quotes():
     config = configuration(runtime_config_managed=True, mm_session_id='session', mm_generation=1, scenario='follow_market',
                            references=[{'pair': 'BTC-USDT', 'weight': '1'}])

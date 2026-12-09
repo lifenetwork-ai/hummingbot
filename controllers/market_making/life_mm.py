@@ -231,6 +231,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     # Allow the bounded PostgreSQL checkout retries and the in-flight transaction
     # to finish. The watchdog still stops a checkpoint stuck beyond this window.
     VOLATILITY_CHECKPOINT_TIMEOUT = 12
+    OWN_DEPTH_RECHECK_INTERVAL = .125
+    OWN_DEPTH_RECHECK_WINDOW = 1.0
     manages_account_settings = True
 
     def __init__(self, config: LifeMMConfig, *args, **kwargs):
@@ -262,6 +264,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._startup_stage = "not_started"
         self._startup_retry_sleep = asyncio.sleep
         self._quote_guard = QuoteGuard(config.quote_guards, config.sideways_range)
+        self._own_depth_recheck_until = 0.
         self.quote_guard_recovered: Optional[asyncio.Event] = None
         self._profile_guard_sample: Optional[ProfileGuardSample] = None
         self._spread_policy = SpreadPolicy(config.spread_policy)
@@ -449,7 +452,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self._bootstrap is None:
             guard = self._quote_guard
             was_ready = not guard.blocked
-            status = guard.evaluate(observation, reference, time.monotonic(), sample=sample)
+            now = time.monotonic()
+            status = guard.evaluate(observation, reference, now, sample=sample)
+            if was_ready and guard.recovering_own_depth:
+                # Brief public/private stream skew needs newer books, not the
+                # normal control interval. Do not extend this window on misses.
+                self._own_depth_recheck_until = now + self.OWN_DEPTH_RECHECK_WINDOW
             if not sample and was_ready and guard.blocked and self._executor_progress is not None:
                 self._executor_progress.set()
             if not was_ready and not guard.blocked and not self._session_admitted and self.quote_guard_recovered is not None:
@@ -906,7 +914,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 or (not report_ready and not self.exposure_within_caps()
                     and not (self.reduction_enabled and self.reduction_ready()))):
             self._reset_quote_diagnostics()
-            self._quote_reason(self._quote_readiness_reason() or 'inventory_limit')
+            reason = self._quote_readiness_reason() or 'inventory_limit'
+            trace_reason = ('own_depth_recovering' if self._quote_guard.recovering_own_depth
+                            and reason in ('market_price_unavailable', 'guard_recovering') else None)
+            self._quote_reason(reason, trace_reason=trace_reason)
             await self.send_actions(self.stop_quote_actions())
         elif report_ready:
             await self.send_actions(self.determine_executor_actions())
@@ -924,7 +935,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return await super()._wait_for_control_tick()
         delay = self.update_interval
         guard = self._quote_guard
-        if self._bootstrap is None and guard.blocked and guard.good_since is not None:
+        if guard.recovering_own_depth and time.monotonic() < self._own_depth_recheck_until:
+            delay = min(delay, self.OWN_DEPTH_RECHECK_INTERVAL)
+        elif self._bootstrap is None and guard.blocked and guard.good_since is not None:
             remaining = guard.good_since + float(guard.config.recovery_delay_seconds) - time.monotonic()
             if remaining <= 0 and guard.valid_samples >= 2:
                 await asyncio.sleep(0)

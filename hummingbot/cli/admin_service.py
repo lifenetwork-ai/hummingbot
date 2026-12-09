@@ -6,6 +6,7 @@ import time
 
 from aiohttp import ClientError, ClientPayloadError, ClientSession, ClientTimeout, ContentTypeError, web
 
+from hummingbot.cli.service_availability import ENGINE_HEALTH_PHASES, ENGINE_HEALTH_REASONS
 from hummingbot.core.operational_warnings import OperationalWarnings
 
 
@@ -46,12 +47,20 @@ class AdminService:
         logger = logging.getLogger(__name__)
         if reason is not None:
             body = {**body, 'reason_code': reason}
+            engine_reason = body.pop('engine_reason_code', None)
+            if not isinstance(engine_reason, str) or engine_reason not in ENGINE_HEALTH_REASONS:
+                engine_reason = None
+            else:
+                body['engine_reason_code'] = engine_reason
+            phase = body.get('state')
+            engine_phase = phase if isinstance(phase, str) and phase in ENGINE_HEALTH_PHASES else None
             emit, summary = self._health_warnings.observe(probe)
             if emit:
-                logger.warning('Engine health proxy unavailable probe=%s status=%s elapsed_ms=%.3f summary=%s',
-                               probe, status, (time.monotonic() - started) * 1000, summary,
+                logger.warning('Engine health proxy unavailable probe=%s status=%s phase=%s engine_reason=%s elapsed_ms=%.3f summary=%s',
+                               probe, status, engine_phase, engine_reason, (time.monotonic() - started) * 1000, summary,
                                extra={'event': 'engine_health_proxy_unavailable', 'scope': 'api',
-                                      'reason_code': reason, 'error_type': error_type})
+                                      'reason_code': reason, 'error_type': error_type,
+                                      'engine_phase': engine_phase, 'engine_reason_code': engine_reason})
         else:
             summary = self._health_warnings.recover(probe)
             if summary is not None:
