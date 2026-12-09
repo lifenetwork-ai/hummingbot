@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
+from aiohttp import ClientPayloadError
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
@@ -402,6 +403,31 @@ def test_cold_recovery_retries_checkout_without_setting_halt(owned, monkeypatch,
     assert len(attempts) == 2 and all(thread != threading.get_ident() for thread in attempts)
     assert not owned.store.read()['recovery_state'].get('halt')
     assert not owner.lost and owner.allow_new_orders
+
+
+@pytest.mark.parametrize('transient', [False, True])
+def test_cold_order_proof_retries_payload_loss_but_not_auth_rejection(owned, monkeypatch, transient):
+    recovery = owned.owner.automatic_recovery
+    order = SimpleNamespace(client_order_id='bootstrap')
+    attempt = {'context': {'executor': {'connector_name': 'okx'}}}
+    recovery.bootstrap_orders = {order.client_order_id: (attempt, order)}
+    error = ClientPayloadError('truncated response') if transient else OSError('GET returned HTTP status is 401.')
+    merge = AsyncMock(side_effect=[error, None])
+    waiting = AsyncMock()
+    monkeypatch.setattr(recovery, '_merge', merge)
+    monkeypatch.setattr(recovery, 'note_bootstrap_wait', waiting)
+    proof = asyncio.wait_for(recovery._prove_bootstrap_orders(SimpleNamespace()), 4)
+
+    if transient:
+        owned.loop.run_until_complete(proof)
+        assert merge.await_count == 2
+        waiting.assert_awaited_once()
+    else:
+        with pytest.raises(OSError) as caught:
+            owned.loop.run_until_complete(proof)
+        assert caught.value is error
+        merge.assert_awaited_once()
+        waiting.assert_not_awaited()
 
 
 def test_recovery_retries_an_initial_pool_timeout_without_exiting_the_observer(managed_native):

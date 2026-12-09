@@ -9,7 +9,7 @@ from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.checkpoint_recovery import checked_trades, checkpoint_history_route, position_scope, venue_id
 from hummingbot.core.recovery import RecoveryBlocked, decimal, fingerprint
-from hummingbot.core.utils.read_retry import transient_read
+from hummingbot.core.utils.read_retry import retry_after, transient_read
 
 PAGE_SIZE = 100
 PAGE_BUDGET = 100
@@ -114,7 +114,8 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
         errors = [result for result in results if isinstance(result, BaseException)]
         if errors:
             # An operator-action failure on either market takes precedence over a retry.
-            raise next((error for error in errors if not _retryable_venue_read(error)), errors[0])
+            blocker = next((error for error in errors if not _retryable_venue_read(error)), None)
+            raise blocker or max(errors, key=retry_after)
         return results
 
     async def require_no_open_orders(name):

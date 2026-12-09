@@ -624,13 +624,16 @@ async def test_account_proof_retries_gateway_errors_but_reports_credential_rejec
     if body_truncated:
         body_method = 'json' if status == 200 else 'text'
         monkeypatch.setattr(RESTResponse, body_method, AsyncMock(side_effect=ClientPayloadError('CANARY-incomplete-body')))
+    if status == 429:
+        response['headers'] = {'Retry-After': '45'}
     try:
         with aioresponses() as exchange:
             exchange.get(url, status=status, **response)
             await instance.run('op')
         if status in (429, 504) or status == 200 and body_truncated:
+            delay = {'minimum_delay': 45} if status == 429 else {}
             store.defer_proof.assert_called_once_with(ANY, store.claim.return_value, 'recovery_exchange_unavailable',
-                                                      stage='waiting_for_exchange')
+                                                      stage='waiting_for_exchange', **delay)
             store.fail.assert_not_called()
         else:
             store.defer_proof.assert_not_called()

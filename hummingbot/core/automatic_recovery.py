@@ -12,6 +12,7 @@ from copy import deepcopy
 from decimal import Decimal
 from functools import partial
 
+from aiohttp import ClientError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 
@@ -25,6 +26,7 @@ from hummingbot.connector.okx_order_status import (
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.engine_diagnostics import trace_runtime
 from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
+from hummingbot.core.utils.read_retry import retry_after, transient_read
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import (
     SubmissionAttempt,
@@ -877,10 +879,12 @@ class AutomaticOrderRecovery:
             connector = self.owner.connectors[attempt['context']['executor']['connector_name']]
             try:
                 await self._merge(core, connector, attempt, order)
-            except (IOError, asyncio.TimeoutError) as error:
+            except (OSError, ClientError) as error:
+                if not transient_read(error):
+                    raise
                 previous = retries[identity][1] if identity in retries else 0
                 failures = min(previous + 1, 5)
-                delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
+                delay = max(min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2), retry_after(error))
                 retries[identity] = (time.monotonic() + delay, failures, error)
             else:
                 pending.pop(identity)

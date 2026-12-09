@@ -17,6 +17,7 @@ from hummingbot.cli import recovery_runtime
 from hummingbot.cli.funding_observer import FundingDrainTimeout
 from hummingbot.cli.recovery_owner import RecoveryOwnerTimeout
 from hummingbot.cli.service import ServiceHost
+from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.credential_encryption import CredentialCryptoError
 from hummingbot.core.recovery import RecoveryBlocked
@@ -468,7 +469,8 @@ async def test_exchange_backoff_disconnect_keeps_the_recovery_owner_and_cursor(r
     try:
         with monkeypatch.context() as faults:
             faults.setattr(instance.store, 'defer_proof', disconnected)
-            faults.setattr(recovery_runtime, 'verify_segment', AsyncMock(side_effect=RecoveryBlocked('recovery_exchange_unavailable')))
+            throttled = CredentialAdapterError('exchange_unavailable', status=503, retry_after_seconds=45)
+            faults.setattr(recovery_runtime, 'verify_segment', AsyncMock(side_effect=throttled))
             assert await ServiceHost.observe_recovery_operation(host, store.state.read())
             await host.recovery_task
             assert await ServiceHost.observe_recovery_operation(host, store.state.read())
@@ -484,6 +486,7 @@ async def test_exchange_backoff_disconnect_keeps_the_recovery_owner_and_cursor(r
         assert receipt['status'] == 'applying' and receipt['result']['stage'] == 'waiting_for_exchange'
         result = receipt['result']
         assert result['_private']['proof'] == progress and result['_private']['read_retries'] == 1
+        assert datetime.fromisoformat(result['verification']['next_retry_at']) - receipt['updated_at'] == timedelta(seconds=45)
         result['_private']['retry_at'] = datetime.fromtimestamp(0, timezone.utc).isoformat()
         with store.engine.begin() as connection:
             connection.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(result=result))

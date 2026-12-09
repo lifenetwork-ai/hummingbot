@@ -43,7 +43,7 @@ def transient_read(error):
     return False
 
 
-def _retryable_shutdown_read_error(error):
+def retryable_order_read_error(error):
     if isinstance(error, ClientSSLError):
         return False
     if isinstance(error, (ConnectionError, TimeoutError, ClientConnectionError, ClientPayloadError, OKXRateLimitError)):
@@ -72,7 +72,7 @@ async def shutdown_order_read(fetch, *args, deadline=None, timeout=None, limiter
                 if isinstance(response, dict) and str(response.get('code')) == OKX_RATE_LIMIT_CODE:
                     raise OKXRateLimitError('OKX rate limited the shutdown order proof.')
             except (OSError, ClientError) as error:
-                if delay is None or not _retryable_shutdown_read_error(error):
+                if delay is None or not retryable_order_read_error(error):
                     raise
                 delay = max(delay, retry_after(error))
                 if loop.time() + delay >= deadline:

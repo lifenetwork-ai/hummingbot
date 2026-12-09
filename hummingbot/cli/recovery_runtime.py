@@ -15,7 +15,11 @@ from hummingbot.cli.admin_database import (
     transient_database_connect_error,
 )
 from hummingbot.cli.recovery_owner import RecoveryOwner, RecoveryOwnerTimeout
-from hummingbot.connector.credential_adapters import OKX_CREDENTIAL_REJECTION_CODES, CredentialAdapterError
+from hummingbot.connector.credential_adapters import (
+    OKX_CREDENTIAL_REJECTION_CODES,
+    CredentialAdapterError,
+    exchange_dependency_error,
+)
 from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_PATH
 from hummingbot.core import drawdown_rearm
 from hummingbot.core.admin_identity import AccessDenied
@@ -27,7 +31,7 @@ from hummingbot.core.recovery_exchange import verify_exchange
 from hummingbot.core.recovery_pending_fills import fill_ids, pending_fill_bootstrap_status, verify_pending_fills
 from hummingbot.core.recovery_terminal import verify_terminal_orders
 from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES, verify_segment
-from hummingbot.core.utils.read_retry import http_status, retryable_http_error, transient_read
+from hummingbot.core.utils.read_retry import http_status, retry_after, retryable_http_error, transient_read
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.checkpoint_recovery import CHECKPOINT_READ_SECONDS
 from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
@@ -79,7 +83,7 @@ class RecoveryReader:
             if authenticated and http_status(error) in (401, 403):
                 raise CredentialAdapterError('exchange_credentials_rejected') from None
             if authenticated and (isinstance(error, ClientPayloadError) or retryable_http_error(error)):
-                raise CredentialAdapterError('exchange_unavailable', status=503) from None
+                raise exchange_dependency_error(error) from None
             raise
         if authenticated and isinstance(result, dict) and str(result.get('code')) in OKX_CREDENTIAL_REJECTION_CODES:
             raise CredentialAdapterError('exchange_credentials_rejected')
@@ -201,7 +205,7 @@ class RecoveryCoordinator:
             if self.active_row is not None and (retry_credentials or retry_snapshot or retry_check or retry_proof):
                 stage = ('waiting_for_credentials' if retry_credentials else 'waiting_for_storage' if retry_storage
                          else 'waiting_for_exchange')
-                await self._defer_retry(self.active_row, code, stage, readback=check_reply_lost)
+                await self._defer_retry(self.active_row, code, stage, retry_after(error), readback=check_reply_lost)
                 return
             await self._block_recovery(operation_id, code, error)
         finally:
@@ -212,7 +216,7 @@ class RecoveryCoordinator:
         self.host.log.info('Recovery waiting for PostgreSQL at stage=%s', stage,
                            extra={'event': 'recovery_storage_wait', 'operation_id': operation_id, 'recovery_stage': stage})
 
-    async def _defer_retry(self, row, code, stage, *, readback):
+    async def _defer_retry(self, row, code, stage, minimum_delay, *, readback):
         operation_id = row['id']
         try:
             if readback:
@@ -224,7 +228,8 @@ class RecoveryCoordinator:
                 # retry schedule already committed before its reply was lost.
                 if (current.get('result') or {}).get('stage') == stage:
                     return
-            await self.finish(self.store.defer_proof, row, code, stage=stage)
+            schedule = {'minimum_delay': minimum_delay} if minimum_delay > 0 else {}
+            await self.finish(self.store.defer_proof, row, code, stage=stage, **schedule)
         except (AccessDenied, ControlConflict) as error:
             # Authority may change while exchange verification is in flight.
             self.stage = 'defer_proof'
@@ -232,7 +237,7 @@ class RecoveryCoordinator:
         except (SQLAlchemyError, DatabaseBusy, RecoveryOwnerTimeout) as error:
             if not _retryable_recovery_storage_error(error):
                 raise
-            self.pending_deferral = row, code, stage
+            self.pending_deferral = row, code, stage, minimum_delay
             self._wait_for_storage(operation_id, 'defer_proof')
         else:
             if stage == 'waiting_for_storage':

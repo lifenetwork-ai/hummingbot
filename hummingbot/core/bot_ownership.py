@@ -14,6 +14,7 @@ from decimal import Decimal
 from functools import partial
 from urllib.parse import urlparse
 
+from aiohttp import ClientError
 from psycopg2 import Error as PostgreSQLError
 from sqlalchemy import Text, case, column, func, select, text, update, values
 from sqlalchemy.dialects.postgresql import JSONB
@@ -47,7 +48,12 @@ from hummingbot.core.order_submission_guard import (
 )
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders, reconcile_open_order_visibility
 from hummingbot.core.submission_admission import QueuedIntent, SubmissionAdmission
-from hummingbot.core.utils.read_retry import shutdown_order_read
+from hummingbot.core.utils.read_retry import (
+    retry_after,
+    retryable_order_read_error,
+    shutdown_order_read,
+    transient_read,
+)
 from hummingbot.model.bot_state import BOT_STATE_OBSERVATION_COLUMNS, BotState
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.db_migration.postgres.connection import (
@@ -2208,35 +2214,53 @@ class BotOwnership:
         automatic_bootstrap = (self.automatic_recovery.status['phase'] == 'bootstrapping_recovery'
                                or self.automatic_recovery.isolated)
 
+        async def retry_startup_read(operation, *args, proof=False, venue=True):
+            while True:
+                try:
+                    return await operation(*args)
+                except (PoolTimeout, OSError, ClientError) as error:
+                    storage_busy = isinstance(error, PoolTimeout)
+                    retryable = (automatic_bootstrap if storage_busy else venue and (
+                        retryable_order_read_error(error) or automatic_bootstrap and proof and transient_read(error)))
+                    if not retryable:
+                        raise
+                    await self._read_owner_async(identity_only=True)
+                    core.trade_fill_db.assert_persistence_healthy()
+                    delay = max(.25 if storage_busy else 1, retry_after(error))
+                    if automatic_bootstrap:
+                        await self.automatic_recovery.note_bootstrap_wait(error, delay)
+                await asyncio.sleep(delay)
+
         async def perform():
             nonlocal may_have_exchange_effects
             # Query the dedicated account's complete open-order set. Unknown client
             # IDs require reconciliation; never cancel another writer's orders blindly.
             known = {order_id for connector in self.connectors.values() for order_id in connector.in_flight_orders}
-            reads = [(connector, asyncio.create_task(self._open_orders(connector)))
-                     for connector in self.connectors.values()]
-            try:
-                refresh = False
-                for connector, read in reads:
-                    if refresh:
-                        # A wait for cancel visibility can leave subsequent
-                        # snapshots older than the completed proof.
-                        read.cancel()
-                        await asyncio.gather(read, return_exceptions=True)
-                        open_orders = await self._open_orders(connector)
-                    else:
-                        open_orders = await read
-                    waited = await reconcile_open_order_visibility(self, core.trade_fill_db, connector, open_orders, known)
-                    refresh = refresh or waited
-            finally:
-                for _, read in reads:
-                    read.cancel()
-                await asyncio.gather(*(read for _, read in reads), return_exceptions=True)
+            connectors = tuple(self.connectors.values())
+
+            async def read_open_orders():
+                results = await asyncio.gather(*(self._open_orders(connector) for connector in connectors),
+                                               return_exceptions=True)
+                errors = [result for result in results if isinstance(result, BaseException)]
+                if errors:
+                    blocker = next((error for error in errors if not retryable_order_read_error(error)), None)
+                    raise blocker or max(errors, key=retry_after)
+                return results
+
+            snapshots = await retry_startup_read(read_open_orders)
+            refresh = False
+            for connector, open_orders in zip(connectors, snapshots):
+                if refresh:
+                    # A wait for cancel visibility can leave subsequent
+                    # snapshots older than the completed proof.
+                    open_orders = await retry_startup_read(self._open_orders, connector)
+                waited = await reconcile_open_order_visibility(self, core.trade_fill_db, connector, open_orders, known)
+                refresh = refresh or waited
             for connector in self.connectors.values():
                 restored = [order for order in connector.in_flight_orders.values()
                             if not (self.automatic_recovery.isolated
                                     and order.client_order_id in self.automatic_recovery.quarantined)]
-                await self._refresh_orders(connector, restored)
+                await retry_startup_read(self._refresh_orders, connector, restored, proof=True)
                 if any(not order.is_done for order in restored):
                     # Once a cancellation may have reached the exchange, an
                     # interrupted reconciliation still requires recovery.
@@ -2249,12 +2273,15 @@ class BotOwnership:
                         await connector.cancel_all(5)
                     while any(not order.is_done for order in restored):
                         await self._read_owner_async(identity_only=True)
-                        await self._refresh_orders(connector, [order for order in restored if not order.is_done])
+                        # Retry readback in place so a failed GET never replays
+                        # the cancellation batch while terminal evidence settles.
+                        await retry_startup_read(self._refresh_orders, connector,
+                                                 [order for order in restored if not order.is_done], proof=True)
                         await asyncio.sleep(0.1)
                 if hasattr(connector, "_update_positions"):
-                    await connector._update_positions()
+                    await retry_startup_read(connector._update_positions)
             if automatic_bootstrap:
-                await self.automatic_recovery.project(core)
+                await retry_startup_read(self.automatic_recovery.project, core, proof=True)
             for connector in self.connectors.values():
                 if hasattr(connector, '_update_positions'):
                     self._verify_positions(core, connector)
@@ -2264,22 +2291,6 @@ class BotOwnership:
             authority = await self._read_owner_async(include_pending=True)
             self._check_intents(core.markets_recorder, pending=authority['pending_intents'])
             return authority
-
-        async def retry_bootstrap(operation, *, retry_venue=False):
-            while True:
-                try:
-                    return await operation()
-                except (PoolTimeout, IOError, asyncio.TimeoutError) as error:
-                    storage_busy = isinstance(error, PoolTimeout)
-                    if not storage_busy and not retry_venue:
-                        raise
-                    await self._read_owner_async(identity_only=True)
-                    core.trade_fill_db.assert_persistence_healthy()
-                    # A missed checkout has no write outcome to reconcile. A
-                    # recorder failure or a lost owner still stops bootstrap.
-                    delay = .25 if storage_busy else 1
-                    await self.automatic_recovery.note_bootstrap_wait(error, delay)
-                await asyncio.sleep(delay)
 
         try:
             # Native connector tasks reconnect in the background. Waiting for
@@ -2293,10 +2304,10 @@ class BotOwnership:
                 # Each venue request/work unit is bounded. Unknown outcomes may
                 # outlast startup's ordinary drain deadline without inventing a
                 # terminal order or requiring a process restart.
-                await retry_bootstrap(partial(self.automatic_recovery.restore, core))
+                await retry_startup_read(self.automatic_recovery.restore, core, venue=False)
                 if self.automatic_recovery.isolated:
                     self.automatic_recovery.attach_quarantined_entries(core)
-                final_row = await retry_bootstrap(perform, retry_venue=True)
+                final_row = await perform()
             else:
                 final_row = await asyncio.wait_for(perform(), timeout=30)
         except asyncio.CancelledError:

@@ -469,7 +469,7 @@ class RecoveryStore:
         except IntegrityError:
             _conflict('recovery_unrecorded_or_duplicate_venue_fill')
 
-    def defer_proof(self, owner, row, code, *, stage='waiting_for_exchange'):
+    def defer_proof(self, owner, row, code, *, stage='waiting_for_exchange', minimum_delay=0):
         """Retry verification from its last durable page, with trading stopped."""
         owner.check_owner()
         with self.engine.begin() as connection:
@@ -478,11 +478,12 @@ class RecoveryStore:
             result = deepcopy(current['result'])
             private = result['_private']
             attempts = private.get('read_retries', 0) + 1
-            if attempts > 5 or (state['database_now'] - row['created_at']).total_seconds() > 1800:
+            age = (state['database_now'] - row['created_at']).total_seconds()
+            if attempts > 5 or age + minimum_delay > 1800:
                 self._fail(connection, state, current, code)
             else:
-                private.update(read_retries=attempts,
-                               retry_at=(state['database_now'] + timedelta(seconds=min(30, 2 ** attempts))).isoformat())
+                delay = max(min(30, 2 ** attempts), minimum_delay)
+                private.update(read_retries=attempts, retry_at=(state['database_now'] + timedelta(seconds=delay)).isoformat())
                 result.update(stage=stage, can_recover=False, confirmation_token=None, expires_at=None)
                 result['verification'] = {**result.get('verification', {}), 'verified': False,
                                           'retry_count': attempts, 'next_retry_at': private['retry_at']}

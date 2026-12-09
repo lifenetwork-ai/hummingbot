@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from aiohttp import ClientPayloadError
 from sqlalchemy import event, text
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
@@ -22,6 +23,7 @@ from hummingbot.core.bot_ownership import (
     OwnershipLost,
 )
 from hummingbot.core.control_errors import ControlConflict
+from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked, install_guard, session_order_scope
@@ -1206,6 +1208,85 @@ def test_reconciliation_reads_back_cancellation_before_enabling_strategy(owned):
     assert owned.market.cancel_all.await_count == 1
     assert len(observed) == 2 and not any(observed)
     assert owned.owner.allow_new_orders
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+@pytest.mark.parametrize('fault', ['gateway', 'truncated_body'])
+def test_startup_recovers_a_transient_open_orders_read(owned, monkeypatch, automatic, fault):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    if automatic:
+        owner.automatic_recovery.status['phase'] = 'bootstrapping_recovery'
+        monkeypatch.setattr(owner.automatic_recovery, 'restore', AsyncMock())
+        monkeypatch.setattr(owner.automatic_recovery, 'project', AsyncMock())
+    error = OSError('GET returned HTTP status is 503.') if fault == 'gateway' else ClientPayloadError('truncated response')
+    owner._open_orders = AsyncMock(side_effect=[error, []])
+    owned.market.cancel_all = AsyncMock()
+
+    owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 4))
+
+    assert owner._open_orders.await_count == 2 and owner.allow_new_orders
+    owned.market.cancel_all.assert_not_awaited()
+    assert not owned.store.read()['recovery_state'].get('halt')
+
+
+@pytest.mark.parametrize('mixed_failures', [False, True])
+def test_automatic_startup_fails_closed_on_rejected_exchange_credentials(owned, monkeypatch, mixed_failures):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    owner.automatic_recovery.status['phase'] = 'bootstrapping_recovery'
+    monkeypatch.setattr(owner.automatic_recovery, 'restore', AsyncMock())
+    monkeypatch.setattr(owner.automatic_recovery, 'project', AsyncMock())
+    rejected = OSError('GET returned HTTP status is 401.')
+    if mixed_failures:
+        core.connector_manager.connectors['okx_perpetual'] = SimpleNamespace(ready=True, in_flight_orders={})
+        owner._open_orders = AsyncMock(side_effect=[OSError('GET returned HTTP status is 503.'), rejected])
+    else:
+        owner._open_orders = AsyncMock(side_effect=rejected)
+    owned.market.cancel_all = AsyncMock()
+
+    with pytest.raises(OSError) as caught:
+        owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 3))
+
+    assert caught.value is rejected
+    assert owner._open_orders.await_count == 1 + int(mixed_failures)
+    owned.market.cancel_all.assert_not_awaited()
+    assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_startup_readback_retry_keeps_the_original_cancel_ack(owned, monkeypatch, automatic):
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    order = intent(owned)
+    order.current_state = OrderState.OPEN
+    with owned.manager.get_new_session() as session, session.begin():
+        session.get(Order, order.client_order_id).creation_pending = False
+    if automatic:
+        owner.automatic_recovery.status['phase'] = 'bootstrapping_recovery'
+        monkeypatch.setattr(owner.automatic_recovery, 'restore', AsyncMock())
+        monkeypatch.setattr(owner.automatic_recovery, 'project', AsyncMock())
+    owner._open_orders = AsyncMock(return_value=[{'clOrdId': order.client_order_id}])
+    owned.market.cancel_all = AsyncMock(return_value=[CancellationResult(order.client_order_id, True)])
+    reads = 0
+
+    async def refresh(connector, orders):
+        nonlocal reads
+        reads += 1
+        assert not owner.allow_new_orders
+        if reads == 2:
+            raise OSError('GET returned HTTP status is 503.')
+        if reads == 3:
+            assert connector.cancel_all.await_count == 1
+            order.current_state = OrderState.CANCELED
+
+    owner._refresh_orders = AsyncMock(side_effect=refresh)
+    owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 4))
+
+    assert reads == 3 and order.is_done and owner.allow_new_orders
+    owned.market.cancel_all.assert_awaited_once()
+    owner._open_orders.assert_awaited_once()
+    assert not owned.store.read()['recovery_state'].get('halt')
 
 
 def test_cold_reconciliation_waits_for_owner_read_while_cancellations_settle(owned, monkeypatch):
