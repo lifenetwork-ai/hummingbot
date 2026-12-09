@@ -13,6 +13,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
+from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.bot_ownership import (
     ACCOUNT_PATHS,
@@ -523,10 +524,10 @@ def test_stop_checkpoints_before_waiting_for_profile_reference_cleanup(owned, mo
         release_started.set()
         return await original_release(*args)
 
-    async def wait_cleanup(deadline=None):
+    async def wait_cleanup(deadline=None, *, include_history=True):
         if deadline is not None:
             waiting_cleanup.set()
-        return await original_wait(deadline)
+        return await original_wait(deadline, include_history=include_history)
 
     async def shutdown(**kwargs):
         recovery = owned.store.read()['recovery_state']
@@ -1228,6 +1229,49 @@ def test_startup_recovers_a_transient_open_orders_read(owned, monkeypatch, autom
     assert owner._open_orders.await_count == 2 and owner.allow_new_orders
     owned.market.cancel_all.assert_not_awaited()
     assert not owned.store.read()['recovery_state'].get('halt')
+
+
+@pytest.mark.parametrize('fault', ['temporary', 'rejected', 'incomplete', 'stream_race'])
+def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, fault):
+    class ReadyOKX(OkxPerpetualDerivative):
+        @property
+        def ready(self):
+            return True
+
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    connector = ReadyOKX(trading_pairs=['BTC-USDT'])
+    core.connector_manager.connectors = {connector.name: connector}
+    owner._open_orders = AsyncMock(return_value=[])
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
+    connector.position_snapshot_times['BTC-USDT'] = time.time()  # A cached proof from an earlier read.
+    reads = 0
+
+    async def read_positions(**request):
+        nonlocal reads
+        reads += 1
+        assert request['path_url'] == '/api/v5/account/positions'
+        assert request['is_auth_required'] and not owner.allow_new_orders
+        if reads == 1:
+            if fault == 'temporary':
+                raise OSError('GET returned HTTP status is 503.')
+            if fault == 'rejected':
+                raise OSError('GET returned HTTP status is 401.')
+            if fault == 'incomplete':
+                return {'code': '0', 'data': None}
+            connector._position_event_versions['BTC-USDT'] = 1
+        return {'code': '0', 'data': []}
+
+    connector._api_get = AsyncMock(side_effect=read_positions)
+    if fault in ('rejected', 'incomplete'):
+        with pytest.raises((OSError, ValueError)):
+            owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
+        assert reads == 1 and not owner.allow_new_orders
+        assert owned.store.read()['recovery_state']['halt']
+    else:
+        owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
+        assert reads == 2 and owner.allow_new_orders
+        assert not owned.store.read()['recovery_state'].get('halt')
 
 
 @pytest.mark.parametrize('mixed_failures', [False, True])

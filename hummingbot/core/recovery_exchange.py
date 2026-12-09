@@ -6,7 +6,7 @@ from decimal import Decimal
 from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, order_status_data
 from hummingbot.core.bot_ownership import BotOwnership
-from hummingbot.core.recovery import MAX_FILLS, RecoveryBlocked, decimal
+from hummingbot.core.recovery import MAX_FILLS, RecoveryBlocked, decimal, gather_venue_proof_reads
 
 PAGE_LIMIT = 100
 MAX_PAGES = MAX_FILLS // PAGE_LIMIT + 1
@@ -122,13 +122,7 @@ async def verify_exchange(snapshot, plan, readers):
 
     ordered = list(orders.values())
     for offset in range(0, len(ordered), 4):
-        tasks = [asyncio.create_task(check_order(row)) for row in ordered[offset:offset + 4]]
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await gather_venue_proof_reads(*(check_order(row) for row in ordered[offset:offset + 4]))
 
     async def venue_fills():
         observed = {}

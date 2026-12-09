@@ -101,6 +101,8 @@ async def test_startup_reads_both_open_order_lists_before_touching_orders(readin
     active = set()
     started = asyncio.Event()
     first, second = asyncio.Event(), asyncio.Event()
+    first_finished = asyncio.Event()
+    read_failure = OSError('order list read failed')
 
     async def open_orders(connector):
         active.add(connector.name)
@@ -112,10 +114,12 @@ async def test_startup_reads_both_open_order_lists_before_touching_orders(readin
                 if outcome == 'untracked':
                     return [{'clOrdId': 'unknown'}]
                 if outcome == 'read_failed':
-                    raise OSError('order list read failed')
+                    raise read_failure
             return []
         finally:
             active.remove(connector.name)
+            if connector is item.connector:
+                first_finished.set()
 
     item.owner._open_orders.side_effect = open_orders
     task = asyncio.create_task(item.owner.reconcile(item.core))
@@ -129,15 +133,18 @@ async def test_startup_reads_both_open_order_lists_before_touching_orders(readin
                 await task
         else:
             first.set()
+            await asyncio.wait_for(first_finished.wait(), timeout=5)
+            item.owner._refresh_orders.assert_not_awaited()
+            assert perpetual.name in active and not task.done()
+            second.set()
             if outcome == 'ready':
-                await asyncio.sleep(0)
-                item.owner._refresh_orders.assert_not_awaited()
-                second.set()
                 await task
             else:
                 error = UntrackedOpenOrders if outcome == 'untracked' else OSError
-                with pytest.raises(error):
+                with pytest.raises(error) as caught:
                     await task
+                if outcome == 'read_failed':
+                    assert caught.value is read_failure
         assert not active
         assert item.owner.allow_new_orders is (outcome == 'ready')
         assert item.owner._refresh_orders.await_count == (2 if outcome == 'ready' else 0)
@@ -167,7 +174,7 @@ async def test_startup_refreshes_later_order_list_after_waiting_for_cancel_visib
         early_read.set()
         return []
 
-    async def visibility(owner, manager, connector, orders, known):
+    async def visibility(owner, manager, connector, orders, known, *, read):
         if connector is item.connector:
             await asyncio.wait_for(early_read.wait(), timeout=5)
             return True

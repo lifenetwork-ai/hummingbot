@@ -1,11 +1,15 @@
 """Venue evidence must be complete and GET-only before any recovery write."""
+import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiohttp import ClientResponseError
 
+from hummingbot.cli.recovery_runtime import RecoveryReader
+from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.core.recovery_exchange import verify_exchange
@@ -63,6 +67,36 @@ async def test_complete_order_and_original_fee_proof_uses_reads_only():
     assert sum(path.endswith('/fills') for path, _ in reader.calls) == 2
     assert all(path in {'/api/v5/account/config', '/api/v5/trade/orders-pending', '/api/v5/trade/order',
                         '/api/v5/trade/fills', '/api/v5/account/positions'} for path, _ in reader.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reject_credentials', [True, False])
+async def test_order_read_batch_keeps_blocker_or_longest_retry_after(reject_credentials):
+    native, data = Reader(), snapshot()
+    native.throttler = Mock()
+    data['orders'].append(dict(data['orders'][0], id='b', exchange_order_id='20'))
+    get = native._api_get
+    second_read = asyncio.Event()
+
+    async def response(**kwargs):
+        if not kwargs['path_url'].endswith('/order'):
+            return await get(**kwargs)
+        if kwargs['params']['clOrdId'] == 'a':
+            await second_read.wait()
+            raise ClientResponseError(None, (), status=429, headers={'Retry-After': '2'})
+        second_read.set()
+        await asyncio.sleep(.01)
+        if reject_credentials:
+            return {'code': '50113', 'data': []}
+        raise ClientResponseError(None, (), status=429, headers={'Retry-After': '9'})
+
+    native._api_get = response
+    with pytest.raises(CredentialAdapterError) as error:
+        await asyncio.wait_for(verify_exchange(data, [], {'okx': RecoveryReader(native)}), 2)
+    if reject_credentials:
+        assert error.value.code == 'exchange_credentials_rejected'
+    else:
+        assert error.value.retry_after_seconds == 9
 
 
 @pytest.mark.asyncio

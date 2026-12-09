@@ -1,4 +1,5 @@
 """Conservative recovery proofs over immutable fills; no exchange or DB writes."""
+import asyncio
 import hashlib
 import json
 import re
@@ -8,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 
 from hummingbot.core.halt_diagnostics import halt_cause, is_risk_halt
+from hummingbot.core.utils.read_retry import retry_after, transient_read
 
 MAX_FILLS = 2000
 MAX_ORDERS = 5000
@@ -34,6 +36,23 @@ class RecoveryBlocked(RuntimeError):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+
+
+async def gather_venue_proof_reads(*reads):
+    """Drain a bounded GET batch before choosing an operator blocker or retry delay."""
+    from hummingbot.connector.credential_adapters import CredentialAdapterError
+
+    def retryable(error):
+        return (transient_read(error)
+                or isinstance(error, CredentialAdapterError) and error.status == 503
+                or isinstance(error, RecoveryBlocked) and error.code == 'recovery_exchange_unavailable')
+
+    results = await asyncio.gather(*reads, return_exceptions=True)
+    errors = [result for result in results if isinstance(result, BaseException)]
+    if errors:
+        blocker = next((error for error in errors if not retryable(error)), None)
+        raise blocker if blocker is not None else max(errors, key=retry_after)
+    return results
 
 
 def uncertain_order_ids(payload):

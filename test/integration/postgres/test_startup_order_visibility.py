@@ -77,6 +77,35 @@ def test_cancel_ack_then_cold_restore_waits_for_pending_view_to_catch_up(owned, 
     assert financial_rows(owned) == persisted
 
 
+@pytest.mark.parametrize('failed_read', ['pending', 'details', 'fills'])
+def test_cancel_visibility_retries_temporary_read_in_place(owned, monkeypatch, failed_read):
+    monkeypatch.setattr(visibility, 'CANCEL_VISIBILITY_INTERVAL', 0)
+    core = reconciliation_core(owned)
+    pending, _ = cancelled_restart(owned)
+    outage = OSError('GET returned HTTP status is 503.')
+    reads = [[pending], outage, []] if failed_read == 'pending' else [[pending], []]
+    owned.owner._open_orders = AsyncMock(side_effect=reads)
+    read = owned.market._api_get
+    original = read.side_effect
+    failed = False
+
+    async def get(**kwargs):
+        nonlocal failed
+        suffix = '/order' if failed_read == 'details' else '/fills'
+        if failed_read != 'pending' and not failed and kwargs['path_url'].endswith(suffix):
+            failed = True
+            raise outage
+        return await original(**kwargs)
+
+    read.side_effect = get
+    owned.loop.run_until_complete(asyncio.wait_for(owned.owner.reconcile(core), 5))
+
+    assert owned.owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
+    assert owned.owner._open_orders.await_count == len(reads)
+    assert read.await_count == 4 + int(failed_read != 'pending')
+    owned.market.cancel_all.assert_not_awaited()
+
+
 @pytest.mark.parametrize('field,value', [
     ('state', 'live'), ('state', 'filled'), ('accFillSz', '0.01'), ('accFillSz', 'NaN'),
     ('ordId', 'different'), ('clOrdId', 'different'), ('instId', 'ETH-USDT'),

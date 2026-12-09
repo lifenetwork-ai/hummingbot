@@ -34,8 +34,10 @@ from hummingbot.connector.okx_account_observations import (
 from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
+    OKX_RATE_LIMIT_CODE,
     OKXFillHistoryIncomplete,
     OKXOrderNotFoundError,
+    OKXRateLimitError,
     apply_order_event,
     cancel_status_code,
     check_order_submission,
@@ -59,6 +61,7 @@ from hummingbot.core.data_type.user_stream_tracker_data_source import UserStream
 from hummingbot.core.funding_sync import HISTORY_MS, OVERLAP_MS, RECENT_HISTORY_MS, RECENT_MS
 from hummingbot.core.utils.async_utils import safe_gather
 from hummingbot.core.utils.estimate_fee import build_perpetual_trade_fee
+from hummingbot.core.utils.read_retry import retry_after, retryable_order_read_error
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.rest_assistant import RESTErrorPolicy
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -751,20 +754,25 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if complete and latest:
             self._last_trade_history_ms[trading_pair] = max(latest, self._last_trade_history_ms.get(trading_pair, 0))
 
-    async def _update_positions(self):
+    async def reconcile_position_snapshot(self):
+        """Require a fresh, complete signed read before comparing restored exposure."""
+        await self._update_positions(require_snapshot=True)
+
+    async def _update_positions(self, *, require_snapshot=False):
         # Startup/recovery callers share the same native reader as polling.
         # An older REST response must not arrive after a newer one and renew
         # its obsolete absence evidence.
         async with self._position_read_lock:
             self._fill_confirmation_pending = False
-            await self._read_positions()
+            await self._read_positions(require_snapshot=require_snapshot)
 
-    async def _read_positions(self):
+    async def _read_positions(self, *, require_snapshot=False):
         """
         Retrieves all positions using the REST API.
         """
         pairs = tuple(self._trading_pairs)
         versions = {pair: self._position_event_versions.get(pair, 0) for pair in pairs}
+        mode = self.position_mode
         mode_versions = self._position_mode_versions.copy()
         key_versions = self._position_key_versions.copy()
         started_ns = monotonic_ns()
@@ -774,9 +782,31 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             is_auth_required=True, trading_pair=pair) for pair, symbol in symbols.items()), return_exceptions=True)
 
         active_pairs = set(self._trading_pairs)
+        if require_snapshot:
+            failures = []
+            for response in responses:
+                if isinstance(response, BaseException):
+                    failures.append(response)
+                elif isinstance(response, dict) and str(response.get("code")) == OKX_RATE_LIMIT_CODE:
+                    failures.append(OKXRateLimitError("OKX rate limited the position snapshot."))
+                elif (not isinstance(response, dict) or response.get("code") != CONSTANTS.RET_CODE_OK
+                      or not isinstance(response.get("data"), list)):
+                    failures.append(ValueError("OKX perpetual position snapshot is invalid."))
+            if failures:
+                blocker = next((error for error in failures if not retryable_order_read_error(error)), None)
+                raise blocker if blocker is not None else max(failures, key=retry_after)
+            if not pairs:
+                raise ValueError("OKX perpetual position snapshot has no configured instruments.")
+            if active_pairs != set(pairs):
+                raise TimeoutError("OKX perpetual position scope changed during reconciliation.")
+            if self.position_mode != mode:
+                raise TimeoutError("OKX perpetual position mode changed during reconciliation.")
+
         for (trading_pair, symbol), resp in zip(symbols.items(), responses):
             if (trading_pair not in active_pairs
                     or self._position_mode_versions.get(trading_pair) is not mode_versions.get(trading_pair)):
+                if require_snapshot:
+                    raise TimeoutError("OKX perpetual position mode changed during reconciliation.")
                 continue
             if not isinstance(resp, dict) or resp.get("code") not in (None, CONSTANTS.RET_CODE_OK):
                 self.logger().error(f"Error fetching positions for {trading_pair}")
@@ -787,6 +817,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 continue
             rows = result if isinstance(result, list) else [result] if result else []
             complete = resp.get("code") == CONSTANTS.RET_CODE_OK and isinstance(result, list)
+            raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
             try:
                 positions = []
                 for row in rows:
@@ -797,6 +828,12 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                         raise ValueError("Net position in hedge mode")
                     side, position = self._parse_position(trading_pair, row)
                     positions.append((row, side, self._position_key(trading_pair, side, row), position))
+                if require_snapshot:
+                    if len({key for _, _, key, _ in positions}) != len(positions):
+                        raise ValueError("Duplicate positions in snapshot")
+                    if raced or any(not self._accept_position_time(key, row, complete=True)
+                                    for row, _, key, _ in positions):
+                        raise TimeoutError("OKX perpetual position snapshot was superseded.")
                 if mode_observation and mode_observation.awaiting_snapshot and (
                         not complete or any(not self._accept_position_time(key, row, complete=True)
                                             for row, _, key, _ in positions)):
@@ -807,8 +844,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 # Quantities and absence must come from the same complete pair response.
                 self._invalidate_position_evidence(trading_pair, key_versions)
                 self.logger().warning(f"Invalid position snapshot for {trading_pair}: {error}")
+                if require_snapshot:
+                    raise ValueError("OKX perpetual position snapshot is invalid.") from None
                 continue
-            raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
             observed_keys = set()
             for row, side, key, position in positions:
                 observed_keys.add(key)

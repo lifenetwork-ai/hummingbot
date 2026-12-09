@@ -2214,7 +2214,7 @@ class BotOwnership:
         automatic_bootstrap = (self.automatic_recovery.status['phase'] == 'bootstrapping_recovery'
                                or self.automatic_recovery.isolated)
 
-        async def retry_startup_read(operation, *args, proof=False, venue=True):
+        async def retry_startup_read(operation, *args, proof=False, venue=True, retries=None):
             while True:
                 try:
                     return await operation(*args)
@@ -2222,8 +2222,10 @@ class BotOwnership:
                     storage_busy = isinstance(error, PoolTimeout)
                     retryable = (automatic_bootstrap if storage_busy else venue and (
                         retryable_order_read_error(error) or automatic_bootstrap and proof and transient_read(error)))
-                    if not retryable:
+                    if not retryable or retries == 0:
                         raise
+                    if retries is not None:
+                        retries -= 1
                     await self._read_owner_async(identity_only=True)
                     core.trade_fill_db.assert_persistence_healthy()
                     delay = max(.25 if storage_busy else 1, retry_after(error))
@@ -2233,6 +2235,8 @@ class BotOwnership:
 
         async def perform():
             nonlocal may_have_exchange_effects
+            from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+
             # Query the dedicated account's complete open-order set. Unknown client
             # IDs require reconciliation; never cancel another writer's orders blindly.
             known = {order_id for connector in self.connectors.values() for order_id in connector.in_flight_orders}
@@ -2248,13 +2252,15 @@ class BotOwnership:
                 return results
 
             snapshots = await retry_startup_read(read_open_orders)
+            read_visibility = partial(retry_startup_read, retries=2)
             refresh = False
             for connector, open_orders in zip(connectors, snapshots):
                 if refresh:
                     # A wait for cancel visibility can leave subsequent
                     # snapshots older than the completed proof.
                     open_orders = await retry_startup_read(self._open_orders, connector)
-                waited = await reconcile_open_order_visibility(self, core.trade_fill_db, connector, open_orders, known)
+                waited = await reconcile_open_order_visibility(
+                    self, core.trade_fill_db, connector, open_orders, known, read=read_visibility)
                 refresh = refresh or waited
             for connector in self.connectors.values():
                 restored = [order for order in connector.in_flight_orders.values()
@@ -2278,11 +2284,13 @@ class BotOwnership:
                         await retry_startup_read(self._refresh_orders, connector,
                                                  [order for order in restored if not order.is_done], proof=True)
                         await asyncio.sleep(0.1)
-                if hasattr(connector, "_update_positions"):
+                if hasattr(connector, "_update_positions") and not isinstance(connector, OkxPerpetualDerivative):
                     await retry_startup_read(connector._update_positions)
             if automatic_bootstrap:
                 await retry_startup_read(self.automatic_recovery.project, core, proof=True)
             for connector in self.connectors.values():
+                if isinstance(connector, OkxPerpetualDerivative):
+                    await retry_startup_read(connector.reconcile_position_snapshot)
                 if hasattr(connector, '_update_positions'):
                     self._verify_positions(core, connector)
             core.trade_fill_db.assert_persistence_healthy()
