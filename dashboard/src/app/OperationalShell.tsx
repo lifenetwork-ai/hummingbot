@@ -108,7 +108,7 @@ export function OperationalShell() {
       <Outlet />
 
       {/* Single global emergency stop — floating above the ContextBar, visible from any page.
-          Solid red circle with a power-off icon, like the stop/shutdown button on everyday devices.
+          Label the control on desktop and keep it compact on mobile.
           Luôn bấm được (CTA availability, UX_MOTION): lock reason và trạng thái submitting
           hiển thị bên trong StopConfirmationDialog, không giấu sau nút disabled. */}
       <button
@@ -116,9 +116,10 @@ export function OperationalShell() {
         onClick={() => setStopDialogOpen(true)}
         aria-label="Emergency stop"
         aria-haspopup="dialog"
-        className="fixed bottom-14 right-4 z-40 grid h-14 w-14 place-items-center rounded-full bg-app-danger text-white shadow-lg transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-danger focus-visible:ring-offset-2 active:scale-95 sm:right-6"
+        className="fixed bottom-14 right-4 z-40 inline-flex h-12 w-12 items-center justify-center gap-2 rounded-full bg-app-danger text-white shadow-lg transition-colors hover:bg-app-danger/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-danger focus-visible:ring-offset-2 sm:right-6 sm:h-11 sm:w-auto sm:rounded-button sm:px-4"
       >
-        <Power size={26} strokeWidth={2.5} className="shrink-0" />
+        <Power size={20} strokeWidth={2.5} className="shrink-0" aria-hidden="true" />
+        <span className="hidden text-sm font-semibold sm:inline">Emergency stop</span>
       </button>
 
       {/* Operational Context persistent footer bar */}

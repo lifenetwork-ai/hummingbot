@@ -33,7 +33,7 @@
   input,
   textarea,
   select {
-    font: inherit;
+    @apply font-sans;
   }
 
   ::selection {

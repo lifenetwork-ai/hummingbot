@@ -1,7 +1,12 @@
+import type { ReactNode } from 'react'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import * as history from '../features/history/useHistoryQueries'
 import { OrdersPage } from './OrdersPage'
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children, to, hash }: { children: ReactNode; to: string; hash: string }) => <a href={`${to}#${hash}`}>{children}</a>,
+}))
 
 describe('OrdersPage', () => {
   it('renders orders page and allows tab switching', () => {
@@ -58,16 +63,21 @@ describe('OrdersPage', () => {
 
     render(<OrdersPage />)
 
-    expect(screen.getByText('Order Book & Trade History (Orders & Fills)')).toBeInTheDocument()
-    expect(screen.getByText('Open Orders in Bot Data')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Orders & fills' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Open orders in bot data' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('link', { name: 'View current working orders in Overview' })).toHaveAttribute('href', '/#working-orders')
+    expect(screen.queryByRole('combobox', { name: 'Recorded state' })).not.toBeInTheDocument()
     expect(screen.getByText('0.0450')).toBeInTheDocument()
 
     // Switch to Recorded Orders
     fireEvent.click(screen.getByRole('button', { name: /Recorded Order History/i }))
     expect(screen.getByText('Order ID')).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Recorded state' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /current working orders/i })).not.toBeInTheDocument()
 
     // Switch to Fills
     fireEvent.click(screen.getByRole('button', { name: /Fill History/i }))
+    expect(screen.queryByRole('combobox', { name: 'Recorded state' })).not.toBeInTheDocument()
     expect(screen.getByText(/No fills recorded in this session./i)).toBeInTheDocument()
   })
 })

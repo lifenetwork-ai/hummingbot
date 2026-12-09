@@ -146,7 +146,8 @@ describe('HomePage (Overview)', () => {
     // Vùng 3 — liquidity verdict per market; vùng 4 — capital & risk; vùng 5 — assessment & actions
     expect(screen.getByText('LIFE-USDT')).toBeInTheDocument()
     expect(screen.getByText('Positions & inventory')).toBeInTheDocument()
-    expect(screen.getByText('Assessment & actions')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Current operation' })).toBeInTheDocument()
+    expect(screen.queryByText('Adjust configuration')).not.toBeInTheDocument()
 
     // Risk guards dialog: opens only on purpose — no rule is shown on the page itself
     expect(screen.queryByText('Rule 1 · Drawdown')).not.toBeInTheDocument()

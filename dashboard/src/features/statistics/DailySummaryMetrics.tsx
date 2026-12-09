@@ -1,27 +1,54 @@
 import type { summarizeReporting } from '../reporting/series'
 import { Surface } from '../../shared/components/Surface'
+import { sumDecimalStrings } from '../../shared/utils/decimal'
 import { formatPercentage, formatPrice, formatUsdt } from '../../shared/utils/formatters'
 
 export interface DailySummaryMetricsProps { summary: ReturnType<typeof summarizeReporting>; isLoading?: boolean }
+
 export function DailySummaryMetrics({ summary, isLoading }: DailySummaryMetricsProps) {
-  return <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-    <Surface className="p-4"><span className="text-xs text-app-muted">Recorded Volume</span>
-      <p className="mt-2 font-mono text-xs" title={summary.buy ?? undefined}>Buy: {isLoading ? '...' : formatUsdt(summary.buy)}</p>
-      <p className="font-mono text-xs" title={summary.sell ?? undefined}>Sell: {formatUsdt(summary.sell)}</p>
-      <span className="text-[11px] text-app-muted">{summary.fillCount ?? '—'}  fills; recorder scope</span>
-    </Surface>
-    <Surface className="p-4"><span className="text-xs text-app-muted">Fees Paid / Rebates by Currency</span>
-      {summary.fees.length === 0 ? <p className="mt-2">—</p> : summary.fees.map((fee) => <p key={fee.currency} className="mt-2 font-mono text-xs">{fee.currency}: paid {formatPrice(fee.paid)} / rebate {formatPrice(fee.rebates)}</p>)}
-      <span className="text-[11px] text-app-muted">Different currencies are not aggregated.</span>
-    </Surface>
-    <Surface className="p-4"><span className="text-xs text-app-muted">Funding Fee (Perpetual)</span>
-      <p className="mt-2 font-mono text-xs" title={summary.fundingReceived ?? undefined}>Received: {formatUsdt(summary.fundingReceived)}</p>
-      <p className="font-mono text-xs" title={summary.fundingPaid ?? undefined}>Paid: {formatUsdt(summary.fundingPaid)}</p>
-      <span className="text-[11px] text-app-muted">Entries without a settlement basis remain unknown.</span>
-    </Surface>
-    <Surface className="p-4"><span className="text-xs text-app-muted">Fill Conversion Rate</span>
-      <p className="mt-2 font-mono text-xl font-bold">{formatPercentage(summary.conversionFraction)}</p>
-      <span className="text-[11px] text-app-muted">Converted fills / recorded fills ratio.</span>
-    </Surface>
-  </div>
+  const volume = sumDecimalStrings([summary.buy, summary.sell])
+
+  return (
+    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <Surface className="min-w-0 space-y-2 p-4">
+        <h3 className="text-sm font-semibold text-app-muted">Recorded trading volume</h3>
+        <p className="break-words font-mono text-lg font-bold tabular-nums" title={volume ?? undefined}>
+          {isLoading ? 'Loading…' : formatUsdt(volume)}
+        </p>
+        <dl className="space-y-1 text-xs text-app-muted">
+          <div className="flex flex-wrap justify-between gap-x-2">
+            <dt>Buy</dt><dd className="break-words font-mono tabular-nums text-app-text" title={summary.buy ?? undefined}>{formatUsdt(summary.buy)}</dd>
+          </div>
+          <div className="flex flex-wrap justify-between gap-x-2">
+            <dt>Sell</dt><dd className="break-words font-mono tabular-nums text-app-text" title={summary.sell ?? undefined}>{formatUsdt(summary.sell)}</dd>
+          </div>
+        </dl>
+      </Surface>
+      <Surface className="min-w-0 space-y-2 p-4">
+        <h3 className="text-sm font-semibold text-app-muted">Recorded fills</h3>
+        <p className="font-mono text-lg font-bold tabular-nums">{summary.fillCount?.toLocaleString() ?? '—'}</p>
+        <p className="text-xs text-app-muted">{formatPercentage(summary.conversionFraction)} of recorded fills converted</p>
+      </Surface>
+      <Surface className="min-w-0 space-y-2 p-4">
+        <h3 className="text-sm font-semibold text-app-muted">Fees by currency</h3>
+        {summary.fees.length === 0 ? <p>—</p> : summary.fees.map((fee) => (
+          <p key={fee.currency} className="break-words text-xs tabular-nums">
+            <span className="font-semibold">{fee.currency}</span> · Paid {formatPrice(fee.paid)} · Rebates {formatPrice(fee.rebates)}
+          </p>
+        ))}
+      </Surface>
+      <Surface className="min-w-0 space-y-2 p-4">
+        <h3 className="text-sm font-semibold text-app-muted">Perpetual funding</h3>
+        <dl className="space-y-1 text-xs text-app-muted">
+          <div className="flex flex-wrap justify-between gap-x-2">
+            <dt>Received</dt><dd className="break-words font-mono tabular-nums text-app-text" title={summary.fundingReceived ?? undefined}>{formatUsdt(summary.fundingReceived)}</dd>
+          </div>
+          <div className="flex flex-wrap justify-between gap-x-2">
+            <dt>Paid</dt><dd className="break-words font-mono tabular-nums text-app-text" title={summary.fundingPaid ?? undefined}>{formatUsdt(summary.fundingPaid)}</dd>
+          </div>
+        </dl>
+        <p className="text-xs text-app-muted">Entries without a settlement basis remain unknown.</p>
+      </Surface>
+    </div>
+  )
 }

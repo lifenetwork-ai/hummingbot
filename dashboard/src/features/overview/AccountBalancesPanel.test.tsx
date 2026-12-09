@@ -24,23 +24,22 @@ const data: ReadResponse<'getBalances'> = {
 const ready = { phase: 'ready' as const, data, error: null, refreshing: false }
 
 describe('AccountBalancesPanel', () => {
-  it('shows visual bars by default and allows switching to table view with all four balance columns', async () => {
+  it('shows the asset table by default and keeps visual bars available', async () => {
     render(<AccountBalancesPanel open onClose={vi.fn()} source={ready} onRefresh={vi.fn()} />)
     expect(screen.getByText('Account demo-account')).toBeInTheDocument()
     expect(screen.getByText('demo')).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: 'Visual bars' })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByRole('img', { name: 'Cash allocation for BTC' })).toBeInTheDocument()
-
-    // Chuyển sang Table view để kiểm tra bảng số liệu 4 cột
-    await userEvent.click(screen.getByRole('tab', { name: 'Table' }))
+    expect(screen.getByRole('tab', { name: 'Table' })).toHaveAttribute('aria-selected', 'true')
     const table = screen.getByRole('table')
-    expect(within(table).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Currency', 'Cash balance', 'Available cash', 'Equity', 'Available equity'])
+    expect(within(table).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Asset', 'Cash balance', 'Available cash', 'Equity', 'Available equity'])
     const row = within(table).getByRole('rowheader', { name: 'BTC' }).closest('tr')!
     expect(within(row).getAllByRole('cell').map((cell) => cell.textContent)).toEqual(['0.57092', '0', '—', '0.57048'])
     expect(within(row).getByText('0.57092')).toBeVisible()
     expect(within(row).getByText('0.57048')).toBeVisible()
     expect(screen.getByRole('list', { name: 'Balance observation details' })).toHaveTextContent('okx_account_balance')
     expect(screen.queryByText('Stale / unverified')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('tab', { name: 'Visual bars' }))
+    expect(screen.getByRole('img', { name: 'Cash allocation for BTC' })).toBeInTheDocument()
+    expect(screen.queryByText(/In Orders:/)).not.toBeInTheDocument()
   })
 
   it('keeps accounts separate and marks outdated currencies', async () => {
@@ -56,7 +55,7 @@ describe('AccountBalancesPanel', () => {
     const props = { open: true, onClose: vi.fn(), onRefresh }
     const { rerender } = render(<AccountBalancesPanel {...props} source={{ ...ready, phase: 'error', error: new Error('offline') }} />)
     expect(screen.getByRole('alert')).toHaveTextContent('Showing the last snapshot')
-    expect(screen.getByRole('img', { name: 'Cash allocation for BTC' })).toBeInTheDocument()
+    expect(screen.getByRole('table')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     expect(onRefresh).toHaveBeenCalledOnce()
     rerender(<AccountBalancesPanel {...props} source={{ ...ready, refreshing: true }} />)

@@ -75,7 +75,7 @@ describe('ControllerPerformanceView', () => {
   it('renders ready rows with controller details, metrics, and disclaimers', () => {
     render(<ControllerPerformanceView model={readyModel} />)
 
-    expect(screen.getByText('Standalone Controller Performance')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Controller Performance · Lifetime' })).toBeInTheDocument()
     expect(screen.getByText('Scope: controller_lifetime_and_active_exposure')).toBeInTheDocument()
     expect(screen.getByText('Runtime Owner: Available')).toBeInTheDocument()
 

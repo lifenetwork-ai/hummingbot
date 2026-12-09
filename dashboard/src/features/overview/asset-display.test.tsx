@@ -98,8 +98,14 @@ it('uses the BE two-sided spread plan and does not round before comparison', () 
   expect(screen.getByText('Own spreads wider than planned width')).toBeInTheDocument()
   market.spread_target!.stale = true
   expect(deriveLiquidity(completionOverview, data)[0].spreadTargetBps).toBeNull()
-  rerender(<OverviewKpiStripV2 capital={deriveCapitalRisk(completionOverview, null)} liquidity={liquidity.map(m => ({ ...m, fullWindow: false, rollingCoverageAvailable: true, why: { ...m.why, elapsedSeconds: 845 } }))} />)
-  expect(screen.getByText('Spot: collecting 14 / 30 min')).toBeInTheDocument()
+  rerender(<OverviewKpiStripV2 capital={deriveCapitalRisk(completionOverview, null)} liquidity={liquidity.map(m => ({ ...m, fullWindow: false, rollingCoverageAvailable: true, coverageFraction: 0.8, coverageTargetFraction: 0.99, why: { ...m.why, elapsedSeconds: 845 } }))} />)
+  expect(screen.getByText('Collecting 14 / 30 min')).toBeInTheDocument()
+  expect(screen.getByRole('progressbar', { name: 'Spot coverage window' })).toHaveAttribute('aria-valuenow', '14')
+  expect(screen.getByText('Provisional 80.0% · target 99%')).toBeInTheDocument()
+  expect(screen.queryByText(/pp above|pp below/)).not.toBeInTheDocument()
+  rerender(<OverviewKpiStripV2 capital={deriveCapitalRisk(completionOverview, null)} liquidity={liquidity.map(m => ({ ...m, fullWindow: true, rollingCoverageAvailable: true, measurementReady: true, eligibleSeconds: 500, coverageFraction: 0.995, coverageTargetFraction: 0.99 }))} />)
+  expect(screen.getByText('99.5%')).toBeInTheDocument()
+  expect(screen.getByText('0.5 pp above target')).toBeInTheDocument()
 })
 
 it('names the current Perp BUY restriction beside the guard and unqualified coverage', () => {

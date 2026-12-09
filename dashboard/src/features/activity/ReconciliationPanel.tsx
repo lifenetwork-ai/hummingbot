@@ -1,177 +1,132 @@
-import { AlertCircle, CheckCircle2, Clock, GitCompare, Loader2, RefreshCw } from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import type { components } from '../../core/api/schema'
 import { Badge } from '../../shared/components/Badge'
 import { Button } from '../../shared/components/Button'
 import { Surface } from '../../shared/components/Surface'
 
+type CheckReceipt = components['schemas']['ReconciliationReceiptOutput']
+type CheckState = components['schemas']['ReconciliationReportOutput']['state']
+
 export interface ReconciliationPanelProps {
   reconciliation?: components['schemas']['ReconciliationResponseOutput'] | null
-  receipt?: components['schemas']['ReconciliationReceiptOutput'] | null
+  receipt?: CheckReceipt | null
   canRequest?: boolean
   isChecking?: boolean
+  isLoading?: boolean
+  statusUnavailable?: boolean
   onRequestCheck?: () => void
+  onViewSessionEvents?: () => void
 }
 
-const STATE_CONFIG: Record<
-  string,
-  { label: string; tone: 'success' | 'danger' | 'warning' | 'neutral'; description: string }
-> = {
-  matched: {
-    label: 'Fully Matched',
-    tone: 'success',
-    description: 'Data matches within inspected scope and timestamp; does not prove entire exchange account is reconciled.',
-  },
-  mismatch: {
-    label: 'Discrepancy Detected',
-    tone: 'danger',
-    description: 'Discrepancy detected between bot-recorded orders/positions and actual state on the exchange.',
-  },
-  incomplete: {
-    label: 'Incomplete',
-    tone: 'warning',
-    description: 'Reconciliation did not complete the full scope or exceeded query pagination limit.',
-  },
-  unavailable: {
-    label: 'Unavailable',
-    tone: 'neutral',
-    description: 'Unable to connect to the exchange for reconciliation at this time.',
-  },
-  not_checked: {
-    label: 'Not Checked',
-    tone: 'neutral',
-    description: 'No reconciliation request has been executed in the current session.',
-  },
-  checking: {
-    label: 'Reconciling',
-    tone: 'warning',
-    description: 'Submitting request and comparing reconciliation data with the exchange…',
-  },
+const states: Record<CheckState | 'loading' | 'read_error', {
+  label: string
+  tone: 'success' | 'danger' | 'warning' | 'neutral'
+  description: string
+}> = {
+  matched: { label: 'Fully Matched', tone: 'success', description: 'Bot-owned orders and configured perpetual exposure matched within the inspected scope.' },
+  mismatch: { label: 'Discrepancy Detected', tone: 'danger', description: 'Bot records differ from the exchange within the inspected scope.' },
+  incomplete: { label: 'Incomplete', tone: 'warning', description: 'The check did not cover the full requested scope.' },
+  unavailable: { label: 'Unavailable', tone: 'warning', description: 'The exchange could not be reached for this check.' },
+  not_checked: { label: 'Not Checked', tone: 'neutral', description: 'No reconciliation result is available yet.' },
+  checking: { label: 'Reconciling', tone: 'warning', description: 'The check is comparing bot records with exchange data.' },
+  loading: { label: 'Loading', tone: 'neutral', description: 'Reading the latest reconciliation status.' },
+  read_error: { label: 'Status unavailable', tone: 'warning', description: 'The latest reconciliation status could not be loaded.' },
+}
+
+function CheckTime({ timestamp }: { timestamp: string }) {
+  return <time dateTime={timestamp}>{new Date(timestamp).toLocaleString()}</time>
 }
 
 export function ReconciliationPanel({
   reconciliation,
   receipt,
   isChecking = false,
+  isLoading = false,
+  statusUnavailable = false,
   canRequest = false,
   onRequestCheck,
+  onViewSessionEvents,
 }: ReconciliationPanelProps) {
-  const report = receipt?.report || reconciliation?.report
-  const state = isChecking ? 'checking' : (report?.state || 'not_checked')
-  const stateMeta = STATE_CONFIG[state] || STATE_CONFIG.not_checked
-  const markets = report?.markets ?? []
+  const latestReport = reconciliation?.check?.report ?? reconciliation?.report
+  const report = receipt?.report ?? latestReport
+  const state = isChecking ? 'checking' : receipt ? receipt.report.state
+    : statusUnavailable ? 'read_error' : isLoading ? 'loading' : report?.state ?? 'not_checked'
+  const current = states[state]
+  const receiptFinishedAt = receipt?.report.finished_at
+  const latestFinishedAt = latestReport?.finished_at
+  const completedReport = latestFinishedAt && (!receiptFinishedAt || Date.parse(latestFinishedAt) > Date.parse(receiptFinishedAt))
+    ? latestReport : receiptFinishedAt ? receipt?.report : null
+  const markets = completedReport?.markets ?? []
 
   return (
-    <Surface className="p-5 md:p-6">
-      <div className="flex flex-col justify-between gap-3 border-b border-app-border/80 pb-4 sm:flex-row sm:items-center">
-        <div>
-          <div className="flex items-center gap-2">
-            <GitCompare size={18} className="text-app-action" />
-            <h3 className="font-heavy text-lg font-bold text-app-text">
-              Exchange Data Reconciliation
-            </h3>
+    <div className="space-y-5">
+      <Surface className="p-4 sm:p-6" role="region" aria-labelledby="current-check-heading">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 id="current-check-heading" className="text-lg font-bold text-app-text">Current check</h2>
+              <Badge tone={current.tone}>{current.label}</Badge>
+            </div>
+            <p className="text-sm text-app-muted">{current.description}</p>
+            {(state === 'matched' || state === 'mismatch' || state === 'incomplete' || state === 'unavailable') && report?.finished_at && (
+              <p className="text-xs text-app-muted">Completed <CheckTime timestamp={report.finished_at} /></p>
+            )}
           </div>
-          <p className="mt-1 text-xs text-app-muted">
-            Independent comparison between internal bot records and actual state on the exchange.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2.5">
-          <Badge tone={stateMeta.tone} className="px-3 py-1 text-xs font-semibold">
-            {stateMeta.label}
-          </Badge>
-          {onRequestCheck && (
-            <Button
-              variant="secondary"
-              onClick={onRequestCheck}
-              disabled={isChecking || !canRequest}
-              className="h-8 px-3 text-xs gap-1.5 font-bold"
-            >
-              {isChecking ? (
-                <>
-                  <Loader2 size={13} className="animate-spin" />
-                  <span>Reconciling…</span>
-                </>
-              ) : (
-                <>
-                  <RefreshCw size={13} />
-                  <span>Request Reconciliation</span>
-                </>
-              )}
-            </Button>
-          )}
-        </div>
-      </div>
-
-      {/* State banner */}
-      <div className="mt-4 rounded-card border border-app-border/80 bg-app-surface-muted/40 p-4">
-        <div className="flex items-start gap-3">
-          {state === 'matched' ? (
-            <CheckCircle2 size={18} className="text-app-success mt-0.5 shrink-0" />
-          ) : state === 'mismatch' ? (
-            <AlertCircle size={18} className="text-app-danger mt-0.5 shrink-0" />
-          ) : (
-            <Clock size={18} className="text-app-muted mt-0.5 shrink-0" />
-          )}
-          <div>
-            <h4 className="text-xs font-bold text-app-text">
-              Status: {stateMeta.label}
-            </h4>
-            <p className="mt-0.5 text-xs text-app-muted leading-relaxed">
-              {stateMeta.description}
-            </p>
+          <div className="flex flex-wrap gap-2">
+            {onViewSessionEvents && <Button variant="ghost" onClick={onViewSessionEvents}>View session events</Button>}
+            {onRequestCheck && (
+              <Button variant="secondary" onClick={onRequestCheck} disabled={isChecking || !canRequest}>
+                {isChecking && <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
+                {isChecking ? 'Reconciling…' : 'Request Reconciliation'}
+              </Button>
+            )}
           </div>
         </div>
+        <p className="mt-4 border-t border-app-border pt-3 text-xs text-app-muted">
+          Checks compare bot-owned orders and configured perpetual exposure with exchange records. They do not modify exchange orders or positions.
+        </p>
+      </Surface>
 
-        <div className="mt-3 flex flex-wrap items-center justify-between border-t border-app-border/40 pt-2.5 text-[11px] text-app-muted">
-          <span>Scope: <strong className="text-app-text">bot_owned_orders_and_perpetual_exposure</strong></span>
-          <span>Completed at: <span className="font-mono text-app-text">{report?.finished_at ? new Date(report.finished_at).toLocaleString() : '—'}</span></span>
+      <Surface className="p-4 sm:p-6" role="region" aria-labelledby="completed-check-heading">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 id="completed-check-heading" className="text-lg font-bold text-app-text">Latest completed check</h2>
+          {completedReport?.finished_at && <p className="text-xs text-app-muted"><CheckTime timestamp={completedReport.finished_at} /></p>}
         </div>
-      </div>
-
-      {/* Markets checked table */}
-      {markets.length > 0 && (
-        <div className="mt-5 overflow-hidden rounded-card border border-app-border">
-          <div className="bg-app-surface-muted/60 px-3 py-2 text-xs font-bold text-app-text border-b border-app-border">
-            Inspected Markets Detail ({markets.length})
-          </div>
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-app-border bg-app-surface-muted/30 text-app-muted font-semibold">
-                <th className="p-2.5">Market</th>
-                <th className="p-2.5">Status</th>
-                <th className="p-2.5">Orders Checked</th>
-                <th className="p-2.5">Fills Checked</th>
-                <th className="p-2.5">Positions</th>
-                <th className="p-2.5">Discrepancy Reason</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-app-border/60">
-              {markets.map((m) => (
-                <tr key={m.market}>
-                  <td className="p-2.5 font-bold uppercase text-app-text">{m.market}</td>
-                  <td className="p-2.5">
-                    <Badge tone={m.state === 'matched' ? 'success' : 'danger'} className="text-[10px]">
-                      {m.state === 'matched' ? 'Match' : 'Mismatch'}
-                    </Badge>
-                  </td>
-                  <td className="p-2.5 font-mono">{m.orders_checked}</td>
-                  <td className="p-2.5 font-mono">{m.fills_checked}</td>
-                  <td className="p-2.5 font-mono">{m.positions_checked}</td>
-                  <td className="p-2.5 text-app-muted font-mono text-[11px]">
-                    {m.reasons.length > 0 ? m.reasons.join(', ') : '—'}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {/* Operator notice */}
-      <div className="mt-4 rounded-button bg-app-surface-muted/60 p-3 text-xs text-app-muted">
-        <strong>Notice: </strong>
-        Reconciliation is a read-only operation. The system does not automatically modify, cancel, or intervene in exchange positions upon detecting discrepancies.
-      </div>
-    </Surface>
+        {completedReport ? (
+          <>
+            <p className="mt-2 text-sm text-app-muted">Outcome: {states[completedReport.state].label}</p>
+            {markets.length > 0 && (
+              <div className="mt-4 overflow-x-auto rounded-card border border-app-border">
+                <table className="w-full min-w-[620px] text-left text-xs">
+                  <caption className="sr-only">Markets inspected in the latest completed check</caption>
+                  <thead className="bg-app-surface-muted text-app-muted">
+                    <tr>
+                      <th scope="col" className="p-3">Market</th>
+                      <th scope="col" className="p-3">Outcome</th>
+                      <th scope="col" className="p-3 text-right">Orders</th>
+                      <th scope="col" className="p-3 text-right">Fills</th>
+                      <th scope="col" className="p-3 text-right">Positions</th>
+                      <th scope="col" className="p-3">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-app-border">
+                    {markets.map((market) => (
+                      <tr key={market.market}>
+                        <th scope="row" className="p-3 font-semibold text-app-text">{market.market === 'spot' ? 'Spot' : 'Perpetual'}</th>
+                        <td className="p-3"><Badge tone={states[market.state].tone}>{states[market.state].label}</Badge></td>
+                        <td className="p-3 text-right tabular-nums">{market.orders_checked}</td>
+                        <td className="p-3 text-right tabular-nums">{market.fills_checked}</td>
+                        <td className="p-3 text-right tabular-nums">{market.positions_checked}</td>
+                        <td className="p-3 text-app-muted">{market.reasons.length > 0 ? market.reasons.join(', ') : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        ) : <p className="mt-2 text-sm text-app-muted">No completed check is available.</p>}
+      </Surface>
+    </div>
   )
 }

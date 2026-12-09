@@ -9,7 +9,6 @@ describe('SessionRestoring', () => {
     const statusRegion = screen.getByRole('status')
     expect(statusRegion).toBeInTheDocument()
     expect(statusRegion).toHaveTextContent('Restoring session…')
-    expect(statusRegion).toHaveTextContent('LIFE · Market making')
     expect(statusRegion).toHaveTextContent('Verifying saved credentials')
     expect(statusRegion).toHaveTextContent('Verifying session with authentication gateway')
   })

@@ -70,10 +70,15 @@ describe('deriveDecision', () => {
   })
 
   it('flags a one-sided market', () => {
-    const d = deriveDecision([metMarket({ twoSided: false })], baseCapital)
+    const d = deriveDecision([metMarket({ twoSided: false, buyOrderCount: 0 })], baseCapital)
     const quoting = d.issues.find((issue) => issue.area === 'Spot quoting')
     expect(quoting?.kind).toBe('problem')
     expect(quoting?.detail).toContain('one-sided')
+  })
+
+  it('does not classify an unverified quote count as one-sided', () => {
+    const decision = deriveDecision([metMarket({ twoSided: false, buyOrderCount: null, sellOrderCount: null })], baseCapital)
+    expect(decision.issues.find((issue) => issue.area === 'Spot quoting')).toBeUndefined()
   })
 
   it('reports fees as a data gap when unavailable', () => {

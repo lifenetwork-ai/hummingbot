@@ -249,20 +249,21 @@ export function deriveLiquidity(model: OverviewModel, supp: Supplement | null): 
     const rollingValue = rolling.available ? rolling.value : null
     const buy = market.sides.find((s) => s.side === 'buy')
     const sell = market.sides.find((s) => s.side === 'sell')
-    const diagnosisSide = [buy, sell].find((s) => s?.diagnosis?.next_action)
+    const quotesCurrent = market.observation === 'fresh'
+    const diagnosisSide = quotesCurrent ? [buy, sell].find((s) => s?.diagnosis?.next_action) : undefined
     const spreadPlan = suppMarket?.spread_target ? observe(suppMarket.spread_target) : { available: false as const, reason: null }
     return {
       market: market.market,
       pair: market.sample.pair,
-      twoSided: market.sample.two_sided,
+      twoSided: quotesCurrent && market.sample.two_sided,
       spreadActualBps: parseAmount(market.ownSpreadBps ?? null),
       spreadTargetBps: spreadPlan.available ? parseAmount(spreadPlan.value.target_bps) : null,
       bestBid: buy?.price ?? null,
       bestAsk: sell?.price ?? null,
       bidNotional: buy?.notional ?? null,
       askNotional: sell?.notional ?? null,
-      buyOrderCount: buy?.orderCount ?? null,
-      sellOrderCount: sell?.orderCount ?? null,
+      buyOrderCount: quotesCurrent ? buy?.orderCount ?? null : null,
+      sellOrderCount: quotesCurrent ? sell?.orderCount ?? null : null,
       coverageFraction: rollingValue?.conservative_eligible_fraction ?? null,
       totalTimeCoverageFraction: rollingValue?.rolling_30m_fraction ?? null,
       coverageTargetFraction: rollingValue?.target_fraction ?? null,
@@ -278,11 +279,11 @@ export function deriveLiquidity(model: OverviewModel, supp: Supplement | null): 
         eligibleSeconds: rollingValue?.eligible_seconds ?? market.coverageWindow.eligibleSeconds,
         notEligibleSeconds: rollingValue?.restricted_seconds ?? market.coverageWindow.readinessIneligibleObservedSeconds,
         unknownSeconds: rollingValue?.eligibility_unknown_seconds ?? market.coverageWindow.unknownSeconds,
-        quotingAbsentSeconds: market.noQuoteSeconds,
+        quotingAbsentSeconds: quotesCurrent ? market.noQuoteSeconds : null,
         diagnosis: diagnosisSide?.diagnosis?.next_action ?? null,
         perMinute: rollingValue?.per_minute ?? null,
       },
-      depth: suppMarket ? observe(suppMarket.depth) : { available: false as const, reason: null },
+      depth: suppMarket && quotesCurrent ? observe(suppMarket.depth) : { available: false as const, reason: null },
       slippage: suppMarket ? observe(suppMarket.slippage_estimate) : { available: false as const, reason: null },
     }
   })

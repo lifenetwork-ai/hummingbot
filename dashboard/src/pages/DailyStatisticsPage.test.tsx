@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { http, HttpResponse } from 'msw'
 import type { ReadResponse } from '../core/api/admin'
@@ -44,7 +44,12 @@ describe('DailyStatisticsPage integrated reporting', () => {
     server.use(http.get(`${pageApiUrl}/statistics/daily`, ({ request }) => { urls.push(request.url); return HttpResponse.json(daily) }))
     render(<DailyStatisticsPage />, { wrapper: pageWrapper() })
     await screen.findByText('Reporting timezone: UTC')
-    expect(screen.getByRole('button', { name: 'Last 7 days' })).toHaveAttribute('aria-pressed', 'true')
+    const dailyReport = screen.getByRole('region', { name: 'Daily trading report' })
+    const lifetimeReport = screen.getByRole('region', { name: 'Lifetime controller report' })
+    expect(within(dailyReport).getByRole('button', { name: 'Last 7 days' })).toHaveAttribute('aria-pressed', 'true')
+    expect(within(dailyReport).getByText('Report range: 2026-11-10 to 2026-11-12 (exclusive)')).toBeInTheDocument()
+    expect(within(lifetimeReport).getByRole('heading', { name: 'Controller Performance · Lifetime' })).toBeInTheDocument()
+    expect(within(lifetimeReport).queryByRole('button', { name: 'Last 7 days' })).not.toBeInTheDocument()
     expect(urls.length).toBeGreaterThan(0)
     for (const url of urls) {
       expect(new URL(url).searchParams.has('from')).toBe(false)

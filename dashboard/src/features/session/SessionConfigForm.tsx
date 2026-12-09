@@ -5,35 +5,20 @@ import type { components } from '../../core/api/schema'
 import type { FormFeedbackModel } from '../../core/api/operation-feedback'
 import { Badge } from '../../shared/components/Badge'
 import { Button } from '../../shared/components/Button'
-import { CopyableId } from '../../shared/components/CopyableId'
 import { Input } from '../../shared/components/Input'
 import { Select } from '../../shared/components/Select'
 import { Surface } from '../../shared/components/Surface'
 import { cn } from '../../shared/utils/cn'
 import { FeedbackDetailsView } from './FeedbackDetailsView'
 
-/**
- * Segmented track container for mutually exclusive option groups.
- * Provides a recessed, unified trough that reinforces the mental model
- * of a switch/selector rather than standalone action buttons.
- */
-function SegmentedTrack({
-  children,
-  className,
-}: {
-  children: ReactNode
-  className?: string
-}) {
+function SegmentedTrack({ children, label }: { children: ReactNode; label: string }) {
   return (
-    <div
-      role="group"
-      className={cn(
-        'flex w-full items-center rounded-lg border border-app-border/70 bg-app-surface-muted/40 p-1 gap-1',
-        className,
-      )}
-    >
-      {children}
-    </div>
+    <fieldset className="min-w-0">
+      <legend className="mb-2 text-xs font-semibold text-app-text">{label}</legend>
+      <div className="flex items-center gap-1 rounded-lg border border-app-border/70 bg-app-surface-muted/40 p-1">
+        {children}
+      </div>
+    </fieldset>
   )
 }
 
@@ -61,10 +46,10 @@ function ChoiceCard({
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        'group relative flex min-h-10 flex-1 items-center justify-center rounded-md px-3 py-2 text-xs font-medium transition-all duration-150',
+        'group relative flex min-h-10 min-w-0 flex-1 items-center justify-center rounded-md px-1.5 py-2 sm:px-3 text-xs font-medium transition-all duration-150',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
         active
-          ? 'border border-app-border/80 bg-app-surface text-app-text font-semibold shadow-xs dark:border-white/10 dark:bg-[#252430]'
+          ? 'border border-app-border/80 bg-app-surface text-app-text font-semibold shadow-xs dark:bg-app-surface-muted'
           : 'border border-transparent text-app-muted hover:bg-app-surface/60 hover:text-app-text',
         disabled && 'cursor-not-allowed opacity-40 hover:bg-transparent hover:text-app-muted',
       )}
@@ -84,20 +69,6 @@ function ChoiceCard({
         <span>{children}</span>
       </span>
     </button>
-  )
-}
-
-/** Section heading with an optional step number to guide the operator through the form top to bottom. */
-function StepHeading({ step, title }: { step?: number; title: string }) {
-  return (
-    <span className="mb-2 flex items-center gap-2 text-xs font-semibold text-app-text">
-      {step !== undefined && (
-        <span className="flex h-5 w-5 items-center justify-center rounded-pill bg-app-action/10 text-[10px] font-bold text-app-action">
-          {step}
-        </span>
-      )}
-      {title}
-    </span>
   )
 }
 
@@ -207,25 +178,14 @@ export function SessionConfigForm({
   }
 
   return (
-    <Surface className="p-5 md:p-6 mt-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app-border/80 pb-3">
-        <div>
-          <h3 className="font-heavy text-lg font-bold text-app-text">
-            Market Making Session Configuration
-          </h3>
-        </div>
-        {activeSessionId && (
-          <div className="flex items-center gap-1.5 text-xs text-app-muted shrink-0">
-            <span>Active session:</span>
-            <CopyableId id={activeSessionId} truncateLength={10} copyLabel="Copy active session ID" />
-          </div>
-        )}
-      </div>
+    <Surface className="min-w-0 p-5 md:p-6">
+      <h2 className="border-b border-app-border pb-3 font-heavy text-lg font-bold text-app-text">
+        Proposed session
+      </h2>
 
       <form onSubmit={handleValidateAndSubmit} className="mt-5 space-y-5">
         <div>
-          <StepHeading title="Session Action" />
-          <SegmentedTrack>
+          <SegmentedTrack label="Session action">
             {(['start', 'switch'] as const).map((intent) => (
               <ChoiceCard
                 key={intent}
@@ -250,8 +210,7 @@ export function SessionConfigForm({
         </div>
         {/* 1. Market Mode */}
         <div>
-          <StepHeading step={1} title="Market Mode" />
-          <SegmentedTrack>
+          <SegmentedTrack label="Market">
             {marketModes.map((id) => (
               <ChoiceCard key={id} active={marketMode === id} onClick={() => setMarketMode(id)}>
                 {id === 'both' ? 'Both (Spot & Perp)' : id === 'spot' ? 'Spot' : 'Perpetual (Perp)'}
@@ -265,8 +224,7 @@ export function SessionConfigForm({
 
         {/* 2. Profile Selection */}
         <div>
-          <StepHeading step={2} title="Profile Selection" />
-          <SegmentedTrack>
+          <SegmentedTrack label="Profile mode">
             <ChoiceCard active={selection === 'fixed'} onClick={() => setSelection('fixed')}>
               Fixed Profile
             </ChoiceCard>
@@ -299,8 +257,7 @@ export function SessionConfigForm({
 
         {/* 3. Duration Mode */}
         <div>
-          <StepHeading step={3} title="Duration Mode" />
-          <SegmentedTrack>
+          <SegmentedTrack label="Duration">
             {durationModes.map((mode) => (
               <ChoiceCard
                 key={mode}
@@ -352,14 +309,14 @@ export function SessionConfigForm({
         )}
 
         {/* Submit review */}
-        <div className="pt-2">
+        <div className="border-t border-app-border pt-4 sm:text-right">
           {(Object.keys(validationErrors).length > 0 || operationBlockedReason) && !fieldErrors.action && (
             <p role="alert" className="mb-2 text-xs text-app-danger">{operationBlockedReason || Object.values(validationErrors).join(' ')}</p>
           )}
           <Button
             type="submit"
             disabled={isLoading || isSubmitting || !actionAvailability[action].allowed || Boolean(operationBlockedReason)}
-            className="w-full font-bold h-12 text-sm shadow-md shadow-app-action/20 hover:shadow-lg hover:shadow-app-action/30 flex items-center justify-center gap-2"
+            className="w-full justify-center text-sm sm:w-auto"
           >
             <span>Continue: Review Configuration Diff</span>
             <ArrowRight size={16} />

@@ -43,45 +43,20 @@ function computeBalanceMetrics(balance: BalanceItem) {
     frozenCash,
     cashAvailRatio,
     cashFrozenRatio,
+    hasCashAvailability: balance.cash_balance !== null && balance.available_cash !== null,
     eq,
     availEq,
     usedMargin,
     eqAvailRatio,
     eqMarginRatio,
+    hasEquityAvailability: balance.equity !== null && balance.available_equity !== null,
     hasPnl,
     pnl,
   }
 }
 
-function computeAccountSummary(balances: BalanceItem[]) {
-  let totalCashUsdt = 0
-  let totalAvailCashUsdt = 0
-  let usdtFound = false
-
-  for (const b of balances) {
-    const cash = parseAmount(b.cash_balance) ?? 0
-    const avail = parseAmount(b.available_cash) ?? 0
-
-    if (b.currency.toUpperCase() === 'USDT') {
-      usdtFound = true
-      totalCashUsdt += cash
-      totalAvailCashUsdt += avail
-    }
-  }
-
-  const usdtFreePct = totalCashUsdt > 0 ? Math.round((totalAvailCashUsdt / totalCashUsdt) * 100) : null
-
-  return {
-    count: balances.length,
-    usdtFound,
-    totalCashUsdt,
-    totalAvailCashUsdt,
-    usdtFreePct,
-  }
-}
-
 export function AccountBalancesPanel({ open, onClose, source, onRefresh, changesScope }: Props) {
-  const [viewMode, setViewMode] = useState<'visual' | 'table' | 'changes'>('visual')
+  const [viewMode, setViewMode] = useState<'visual' | 'table' | 'changes'>('table')
   const viewId = useId()
   return (
     <Dialog
@@ -94,8 +69,8 @@ export function AccountBalancesPanel({ open, onClose, source, onRefresh, changes
     >
       <div className="flex flex-wrap border-b border-app-border" role="tablist" aria-label="Balance view tabs">
         {([
-          ['visual', 'Visual bars', BarChart3],
           ['table', 'Table', LayoutList],
+          ['visual', 'Visual bars', BarChart3],
           ['changes', 'Balance changes', TrendingUp],
         ] as const).map(([mode, label, Icon], index, tabs) => (
           <button
@@ -170,8 +145,6 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
 
       <div className="mt-5 space-y-8">
         {accounts.map((account, index) => {
-          const summary = computeAccountSummary(account.balances)
-
           return (
             <section key={`${account.account_id ?? 'unknown'}-${index}`} aria-label={`Account ${account.account_id ?? 'unverified'}`}>
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -179,35 +152,6 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                 <span className="rounded-pill bg-app-surface-muted px-2 py-1 text-app-muted">{account.environment}</span>
               </div>
               {!account.identity_verified && <p className="mb-3 text-xs text-app-muted">Account identity unverified</p>}
-
-              {/* Account Quick Summary Cards */}
-              {account.balances.length > 0 && (
-                <div className="mb-4 grid grid-cols-2 gap-3">
-                  <div className="rounded-button border border-app-border/80 bg-app-surface-muted/30 p-2.5">
-                    <div className="text-[10px] font-medium uppercase tracking-wider text-app-muted">Reported Assets</div>
-                    <div className="mt-1 flex items-baseline gap-1.5">
-                      <span className="font-mono text-sm font-bold text-app-text">{summary.count}</span>
-                      <span className="text-[11px] text-app-muted">{summary.count === 1 ? 'currency' : 'currencies'}</span>
-                    </div>
-                  </div>
-
-                  <div className="rounded-button border border-app-border/80 bg-app-surface-muted/30 p-2.5">
-                    <div className="text-[10px] font-medium uppercase tracking-wider text-app-muted">
-                      {summary.usdtFound ? 'USDT Free Capital' : 'Cash Liquidity'}
-                    </div>
-                    <div className="mt-1 flex items-baseline gap-1.5">
-                      {summary.usdtFound && summary.usdtFreePct !== null ? (
-                        <>
-                          <span className="font-mono text-sm font-bold text-app-text">{summary.usdtFreePct}%</span>
-                          <span className="text-[11px] text-app-muted">available</span>
-                        </>
-                      ) : (
-                        <span className="font-mono text-sm font-semibold text-app-text">Active</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
 
               {account.balances.length === 0 && <p className="text-sm text-app-muted">No currencies reported.</p>}
 
@@ -219,11 +163,11 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                     const m = computeBalanceMetrics(balance)
                     const cashSegments = [
                       { key: 'avail', fraction: m.cashAvailRatio, label: `Available: ${formatQuantityForDisplay(balance.available_cash)}`, colorClass: 'bg-emerald-500' },
-                      { key: 'frozen', fraction: m.cashFrozenRatio, label: `In Orders: ${formatQuantityForDisplay(String(m.frozenCash))}`, colorClass: 'bg-emerald-600/60', hatched: true },
+                      { key: 'frozen', fraction: m.cashFrozenRatio, label: `Cash less available: ${formatQuantityForDisplay(String(m.frozenCash))}`, colorClass: 'bg-emerald-600/60' },
                     ]
                     const equitySegments = [
-                      { key: 'availEq', fraction: m.eqAvailRatio, label: `Free Eq: ${formatQuantityForDisplay(balance.available_equity)}`, colorClass: 'bg-sky-500' },
-                      { key: 'margin', fraction: m.eqMarginRatio, label: `Used Margin: ${formatQuantityForDisplay(String(m.usedMargin))}`, colorClass: 'bg-sky-600/60', hatched: true },
+                      { key: 'availEq', fraction: m.eqAvailRatio, label: `Available equity: ${formatQuantityForDisplay(balance.available_equity)}`, colorClass: 'bg-sky-500' },
+                      { key: 'margin', fraction: m.eqMarginRatio, label: `Equity less available: ${formatQuantityForDisplay(String(m.usedMargin))}`, colorClass: 'bg-sky-600/60' },
                     ]
 
                     return (
@@ -249,13 +193,13 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                               <span className="font-semibold text-app-text">Cash Balance</span>
                               <span className="font-mono font-bold text-app-text">{formatQuantityForDisplay(balance.cash_balance) ?? '—'}</span>
                             </div>
-                            {m.cashBal > 0 ? (
+                            {balance.cash_balance === null ? <p className="mt-1 text-[11px] text-app-muted">Cash balance unavailable</p> : m.cashBal > 0 && m.hasCashAvailability ? (
                               <AllocationBar
                                 segments={cashSegments}
                                 className="mt-1.5"
                                 aria-label={`Cash allocation for ${balance.currency}`}
                               />
-                            ) : (
+                            ) : m.cashBal > 0 ? <p className="mt-1 text-[11px] text-app-muted">Available cash detail unavailable</p> : (
                               <p className="mt-1 text-[11px] text-app-muted">No cash balance recorded</p>
                             )}
                           </div>
@@ -266,13 +210,13 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                               <span className="font-semibold text-app-text">Total Equity</span>
                               <span className="font-mono font-bold text-app-text">{formatQuantityForDisplay(balance.equity) ?? '—'}</span>
                             </div>
-                            {m.eq > 0 ? (
+                            {balance.equity === null ? <p className="mt-1 text-[11px] text-app-muted">Equity unavailable</p> : m.eq > 0 && m.hasEquityAvailability ? (
                               <AllocationBar
                                 segments={equitySegments}
                                 className="mt-1.5"
                                 aria-label={`Equity allocation for ${balance.currency}`}
                               />
-                            ) : (
+                            ) : m.eq > 0 ? <p className="mt-1 text-[11px] text-app-muted">Available equity detail unavailable</p> : (
                               <p className="mt-1 text-[11px] text-app-muted">No equity / derivative balance recorded</p>
                             )}
                           </div>
@@ -294,7 +238,7 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                     <caption className="sr-only">Balances in native currency units</caption>
                     <thead className="bg-app-surface-muted text-app-muted">
                       <tr>
-                        {['Currency', 'Cash balance', 'Available cash', 'Equity', 'Available equity'].map((label, colIndex) => (
+                        {['Asset', 'Cash balance', 'Available cash', 'Equity', 'Available equity'].map((label, colIndex) => (
                           <th
                             key={label}
                             scope="col"

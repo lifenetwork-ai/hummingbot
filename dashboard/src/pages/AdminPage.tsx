@@ -1,13 +1,12 @@
 import { useEffect, useState, type ReactElement } from 'react'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useOperationalContext } from '../features/operational-context/useOperationalContext'
-import { FileText, KeyRound, ShieldAlert, Users, Wrench } from 'lucide-react'
+import { FileText, KeyRound, ShieldAlert, Users } from 'lucide-react'
 import { ConnectionsUnit } from '../features/connections/ConnectionsUnit'
 import { RecoveryUnit } from '../features/recovery/RecoveryUnit'
 import { AccountsUnit } from '../features/accounts/AccountsUnit'
 import { AuditUnit } from '../features/audit/AuditUnit'
 import { useAuditState } from '../features/audit/useAuditState'
-import { SectionLabel } from '../shared/components/SectionLabel'
 import { MotionPage } from '../shared/motion/MotionPage'
 
 export type AdminTab = 'connections' | 'recovery' | 'accounts' | 'audit'
@@ -33,16 +32,7 @@ export function AdminPage(): ReactElement {
   return (
     <MotionPage>
       <div className="mx-auto w-full max-w-[1536px] px-4 pb-16 pt-4 sm:px-6 sm:pt-6 md:px-8 lg:px-10">
-        <div className="mb-6">
-          <SectionLabel tone="brand">System & Security</SectionLabel>
-          <h1 className="mt-1 font-heavy text-2xl font-bold tracking-tight text-app-text md:text-3xl flex items-center gap-2.5">
-            <Wrench size={26} className="text-app-action" />
-            <span>Administration</span>
-          </h1>
-          <p className="mt-2 text-sm text-app-muted">
-            Manage exchange connections, recovery checks, accounts, and audit logs according to your granted permissions.
-          </p>
-        </div>
+        <h1 className="mb-6 font-heavy text-2xl font-bold tracking-tight text-app-text md:text-3xl">Administration</h1>
 
         <div className="mb-6 border-b border-app-border">
           <nav className="flex space-x-2 overflow-x-auto pb-1" aria-label="Admin tabs">
@@ -52,7 +42,7 @@ export function AdminPage(): ReactElement {
               return (
                 <button key={tab.id} type="button" onClick={() => { setActiveTab(tab.id); void navigate({ to: '/admin', search: { tab: tab.id } }) }}
                   aria-current={selected ? 'page' : undefined}
-                  className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-bold transition-colors whitespace-nowrap ${selected ? 'border-app-action text-app-action' : 'border-transparent text-app-muted hover:border-app-border hover:text-app-text'}`}>
+                  className={`inline-flex min-h-11 shrink-0 items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap ${selected ? 'border-app-action text-app-action' : 'border-transparent text-app-muted hover:border-app-border hover:text-app-text'}`}>
                   <Icon size={15} /><span>{tab.label}</span>
                 </button>
               )

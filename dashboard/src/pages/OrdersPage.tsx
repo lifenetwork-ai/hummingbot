@@ -1,15 +1,21 @@
 import { useState } from 'react'
-import { BookOpen, CheckSquare, Layers, ListOrdered } from 'lucide-react'
+import { Link } from '@tanstack/react-router'
 import { useOrderDetail, useOrders, useFills } from '../features/history/useHistoryQueries'
 import { FillsTable } from '../features/orders/FillsTable'
 import { OrderDetailDrawer } from '../features/orders/OrderDetailDrawer'
 import { OrderFiltersBar, type OrderFilters } from '../features/orders/OrderFiltersBar'
 import { RecordedOrdersTable } from '../features/orders/RecordedOrdersTable'
 import { WorkingOrdersTable } from '../features/orders/WorkingOrdersTable'
-import { SectionLabel } from '../shared/components/SectionLabel'
 import { MotionPage } from '../shared/motion/MotionPage'
+import { cn } from '../shared/utils/cn'
 
 export type OrdersTab = 'working' | 'recorded' | 'fills'
+
+const orderTabs: { id: OrdersTab; label: string }[] = [
+  { id: 'working', label: 'Open orders in bot data' },
+  { id: 'recorded', label: 'Recorded order history' },
+  { id: 'fills', label: 'Fill history' },
+]
 
 export function OrdersPage() {
   const [activeTab, setActiveTab] = useState<OrdersTab>('working')
@@ -36,75 +42,57 @@ export function OrdersPage() {
   return (
     <MotionPage>
       <div className="mx-auto w-full max-w-[1536px] px-4 pb-16 pt-4 sm:px-6 sm:pt-6 md:px-8 lg:px-10">
-        {/* Header */}
-        <div className="mb-6">
-          <SectionLabel tone="brand">Orders & Fills</SectionLabel>
-          <h1 className="mt-1 font-heavy text-2xl font-bold tracking-tight text-app-text md:text-3xl flex items-center gap-2.5">
-            <ListOrdered size={26} className="text-app-action" />
-            <span>Order Book & Trade History (Orders & Fills)</span>
-          </h1>
-          <p className="mt-2 text-sm text-app-muted">
-            Look up orders and fills recorded by the bot. An open status in history does not confirm the order is currently resting on the exchange.
-          </p>
-        </div>
+        <h1 className="mb-5 font-heavy text-2xl font-bold tracking-tight text-app-text md:text-3xl">Orders &amp; fills</h1>
 
-        {/* Filters */}
-        <div className="mb-4">
-          <OrderFiltersBar filters={filters} onFiltersChange={(next) => { setSelectedOrderId(null); setFilters(next) }} />
-        </div>
+        <div className="mb-4 space-y-4">
+          <div className="flex flex-wrap gap-x-4 border-b border-app-border" role="group" aria-label="Orders views">
+            {orderTabs.map(({ id, label }) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={activeTab === id}
+                onClick={() => { setSelectedOrderId(null); setActiveTab(id) }}
+                className={cn(
+                  'min-h-11 border-b-2 px-1 text-left text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action sm:px-2',
+                  activeTab === id
+                    ? 'border-app-action text-app-action'
+                    : 'border-transparent text-app-muted hover:text-app-text',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
-        {/* Tab selection */}
-        <div className="mb-4 border-b border-app-border">
-          <nav className="flex space-x-2" aria-label="Orders tabs">
-            <button
-              type="button"
-              onClick={() => setActiveTab('working')}
-              className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-bold transition-colors ${
-                activeTab === 'working'
-                  ? 'border-app-action text-app-action'
-                  : 'border-transparent text-app-muted hover:border-app-border hover:text-app-text'
-              }`}
-            >
-              <Layers size={14} />
-            <span>Open Orders in Bot Data</span>
-            </button>
+          <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
+            <p className="max-w-prose text-app-muted">
+              {activeTab === 'fills' ? 'Source: fills recorded by the bot.' : 'Source: bot order records. An open record can differ from the exchange’s current state.'}
+            </p>
+            {activeTab === 'working' && (
+              <Link to="/" hash="working-orders" className="rounded-sm font-semibold text-app-action underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action">
+                View current working orders in Overview
+              </Link>
+            )}
+          </div>
 
-            <button
-              type="button"
-              onClick={() => setActiveTab('recorded')}
-              className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-bold transition-colors ${
-                activeTab === 'recorded'
-                  ? 'border-app-action text-app-action'
-                  : 'border-transparent text-app-muted hover:border-app-border hover:text-app-text'
-              }`}
-            >
-              <BookOpen size={14} />
-            <span>Recorded Order History</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('fills')}
-              className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-bold transition-colors ${
-                activeTab === 'fills'
-                  ? 'border-app-action text-app-action'
-                  : 'border-transparent text-app-muted hover:border-app-border hover:text-app-text'
-              }`}
-            >
-              <CheckSquare size={14} />
-              <span>Fill History</span>
-            </button>
-          </nav>
+          <OrderFiltersBar
+            filters={filters}
+            showState={activeTab === 'recorded'}
+            onFiltersChange={(next) => { setSelectedOrderId(null); setFilters(next) }}
+          />
         </div>
 
         {/* Tab Views */}
         {activeTab === 'working' && (
-          <>
-            <p className="mb-3 text-xs text-app-muted">Orders with an open status in the bot order book; this API is not a snapshot of orders currently resting on the exchange.</p>
-            <WorkingOrdersTable orders={workingOrders} isLoading={workingOrdersQuery.isLoading} error={workingOrdersQuery.error}
-              nextCursor={workingOrdersQuery.hasNextPage} isFetchingNextPage={workingOrdersQuery.isFetchingNextPage}
-              onNextPage={() => void workingOrdersQuery.fetchNextPage()} onSelectOrder={(order) => setSelectedOrderId(order.id)} />
-          </>
+          <WorkingOrdersTable
+            orders={workingOrders}
+            isLoading={workingOrdersQuery.isLoading}
+            error={workingOrdersQuery.error}
+            nextCursor={workingOrdersQuery.hasNextPage}
+            isFetchingNextPage={workingOrdersQuery.isFetchingNextPage}
+            onNextPage={() => void workingOrdersQuery.fetchNextPage()}
+            onSelectOrder={(order) => setSelectedOrderId(order.id)}
+          />
         )}
 
         {activeTab === 'recorded' && (

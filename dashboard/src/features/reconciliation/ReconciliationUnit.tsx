@@ -7,7 +7,7 @@ import { useReconciliationOperation, useReconciliationReadLease } from './useRec
 
 const checkBody = { lookback_seconds: 3600, market: 'all' as const, max_orders: 100, max_pages: 5, pair: null }
 
-export function ReconciliationUnit({ active }: { active: boolean }) {
+export function ReconciliationUnit({ active, onViewSessionEvents }: { active: boolean; onViewSessionEvents?: () => void }) {
   useReconciliationReadLease(active)
   const reconciliation = useReconciliationOperation()
   const [checkError, setCheckError] = useState<string | null>(null)
@@ -40,8 +40,11 @@ export function ReconciliationUnit({ active }: { active: boolean }) {
       <ReconciliationPanel
         reconciliation={reconciliation.latest.data}
         receipt={exactCheck.data}
+        isLoading={reconciliation.latest.isPending}
+        statusUnavailable={reconciliation.latest.isError}
+        onViewSessionEvents={onViewSessionEvents}
         isChecking={reconciliation.submitting || reconciliation.receipt?.status === 'accepted' || reconciliation.receipt?.status === 'applying'}
-        canRequest={reconciliation.access.allowed && !reconciliation.pendingRetry}
+        canRequest={reconciliation.access.allowed && reconciliation.latest.isSuccess && !reconciliation.pendingRetry}
         onRequestCheck={() => { void requestCheck() }}
       />
     </section>

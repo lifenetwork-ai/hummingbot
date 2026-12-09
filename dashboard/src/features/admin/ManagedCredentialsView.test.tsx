@@ -46,10 +46,21 @@ describe('ManagedCredentialsView', () => {
   it('renders credential slots with advertised input fields and friendly connection labels', () => {
     renderView([sampleSlot])
 
-    expect(screen.getByText('okx · okx')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'OKX Spot' })).toBeInTheDocument()
     expect(screen.getByText('Connected')).toBeInTheDocument()
     expect(screen.getByText('postgres_kms')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Disconnect/ })).toBeInTheDocument()
+  })
+
+  it('uses the connector identity to label Spot and Perpetual and keeps the raw IDs in details', () => {
+    renderView([sampleSlot, { ...sampleSlot, connector: 'okx_perpetual', connectionState: 'checking' }])
+
+    expect(screen.getByRole('heading', { name: 'OKX Spot' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'OKX Perpetual' })).toBeInTheDocument()
+    expect(screen.getByText('Checking connection')).toBeInTheDocument()
+    const disclosures = screen.getAllByText('Connection details')
+    expect(disclosures[1].closest('details')).not.toHaveAttribute('open')
+    expect(disclosures[1].closest('details')).toHaveTextContent('okx_perpetual')
   })
 
   it('shows runtime recovery guidance beside a backend credential lock', () => {

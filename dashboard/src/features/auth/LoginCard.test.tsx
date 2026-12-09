@@ -20,7 +20,7 @@ describe('LoginCard', () => {
     render(<LoginCard status="anonymous" error={null} onLogin={onLogin} />)
 
     expect(screen.getByRole('heading', { name: 'Sign in' })).toBeInTheDocument()
-    expect(screen.getByText('LIFE · Market making')).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'LIFE AI' })).toBeInTheDocument()
     const btn = screen.getByTestId('google-signin-btn')
     expect(btn).toBeInTheDocument()
     expect(btn).not.toBeDisabled()
