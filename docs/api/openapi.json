@@ -2526,6 +2526,19 @@
       "DrawdownRearmCheckRequest": {
         "additionalProperties": false,
         "properties": {
+          "expected_catalogue_hash": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hash from /profiles to review and explicitly apply the deployed Demo controller drawdown limit.",
+            "title": "Expected Catalogue Hash"
+          },
           "expected_version": {
             "minimum": 0,
             "title": "Expected Version",
@@ -2551,6 +2564,19 @@
             "pattern": "^[a-f0-9]{32}$",
             "title": "Confirmation Token",
             "type": "string"
+          },
+          "expected_catalogue_hash": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hash from /profiles to review and explicitly apply the deployed Demo controller drawdown limit.",
+            "title": "Expected Catalogue Hash"
           },
           "expected_version": {
             "minimum": 0,

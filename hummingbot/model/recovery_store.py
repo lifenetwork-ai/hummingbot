@@ -129,6 +129,8 @@ class RecoveryStore:
                 raise RecoveryBlocked('drawdown_rearm_checkpoint_required')
             if snapshot.get('terminal_orders') or snapshot.get('pending_fill_transfers'):
                 raise RecoveryBlocked('drawdown_rearm_unsettled')
+            if change := drawdown_rearm.policy_change(snapshot['state'], payload):
+                snapshot['drawdown_policy_change'] = change
             snapshot['drawdown_basis'] = self._drawdown_basis(connection, snapshot)
             return snapshot
         if checked_snapshot is None and (check_id := payload.get('check_id')):
@@ -278,6 +280,9 @@ class RecoveryStore:
             _conflict('recovery_owner_changed')
         if check['expected_version'] != state['control_version']:
             _conflict('recovery_state_changed')
+        if expected_check == drawdown_rearm.CHECK and any(
+                check['payload'].get(key) != payload.get(key) for key in ('expected_catalogue_hash', 'deployed_drawdown_policy')):
+            _conflict('recovery_state_changed')
         identities = uncertain_order_ids(payload)
         if uncertain_order_ids(check['payload']) != identities:
             _conflict('recovery_state_changed')
@@ -334,6 +339,11 @@ class RecoveryStore:
                                                               'recovery_not_halted', 'credential_operation_in_progress', 'recovery_pending_mutations')]
         if blockers:
             _conflict(blockers[0])
+        if action in drawdown_rearm.ACTIONS:
+            try:
+                drawdown_rearm.policy_change(state, payload)
+            except RecoveryBlocked as error:
+                _conflict(error.code)
         if (not state['owner_uuid'] or state['heartbeat'] is None
                 or not 0 <= (state['database_now'] - state['heartbeat']).total_seconds() <= 5):
             _conflict('owner_unavailable')
@@ -624,8 +634,11 @@ class RecoveryStore:
             values = drawdown_rearm.valuation({**current, 'state': state}, marks, state['database_now'])
             safe = values['within_limits']
             cause = halt_cause(state['recovery_state'])
+            change = current.get('drawdown_policy_change')
+            if change is not None:
+                verification = {**verification, 'drawdown_policy_change': change}
             if not checking and safe:
-                state['recovery_state'] = drawdown_rearm.clear_breach(state['recovery_state'])
+                state['recovery_state'] = drawdown_rearm.clear_breach(state['recovery_state'], change=change)
             result = dict(stage=('review_required' if checking else 'rearmed') if safe else 'blocked',
                           can_recover=checking and safe, blockers=[] if safe else ['drawdown_rearm_limit_active'],
                           verification={**verification, 'drawdown': values}, halt_cause=cause,

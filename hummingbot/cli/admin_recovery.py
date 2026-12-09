@@ -69,6 +69,9 @@ class RecoveryResetRequest(RecoveryCheckRequest):
 
 class DrawdownRearmCheckRequest(APIModel):
     expected_version: int = Field(ge=0, strict=True)
+    expected_catalogue_hash: Optional[str] = Field(
+        default_factory=lambda: None, pattern=r'^[a-f0-9]{64}$',
+        description='Hash from /profiles to review and explicitly apply the deployed Demo controller drawdown limit.')
 
 
 class DrawdownRearmRequest(DrawdownRearmCheckRequest):
@@ -284,8 +287,17 @@ class AdminRecoveryAPI:
         if not 1 <= len(key) <= 128 or any(not 33 <= ord(character) <= 126 for character in key):
             raise ValueError('Idempotency-Key is required')
         actor = request['admin_principal']
+        values = payload.model_dump(exclude_unset=True)
+        if action in drawdown_rearm.ACTIONS:
+            if catalogue_hash := values.get('expected_catalogue_hash'):
+                catalogue = await self.deployed_profiles()
+                if catalogue.catalogue_hash() != catalogue_hash:
+                    raise ControlConflict('Drawdown catalogue changed. Refresh the deployed profiles.', code='catalogue_changed')
+                values['deployed_drawdown_policy'] = catalogue.drawdown_policy()
+            else:
+                values.pop('expected_catalogue_hash', None)
         row = await self.run_control_database(self.recovery_store().request, action,
-                                              key, payload.model_dump(exclude_unset=True), actor, request_id(request))
+                                              key, values, actor, request_id(request))
         return web.json_response(operation_response(row, actor).model_dump(mode='json'), status=202)
 
     @api_operation(operation_id='getRecoveryOperation', summary='Read exact recovery progress or outcome without contacting the exchange',

@@ -312,6 +312,16 @@ class RecoveryCoordinator:
         if row is None:
             return
         self.active_row = row
+        if expected_catalogue := row['payload'].get('expected_catalogue_hash'):
+            from hummingbot.client.config.mm_profiles import load_deployed_mm_profiles
+
+            try:
+                deployed = await load_deployed_mm_profiles()
+            except (OSError, ValueError):
+                raise RecoveryBlocked('catalogue_changed') from None
+            if (deployed.catalogue_hash() != expected_catalogue
+                    or deployed.drawdown_policy() != row['payload'].get('deployed_drawdown_policy')):
+                raise RecoveryBlocked('catalogue_changed')
         core = host.hb.trading_core
         from hummingbot.core.automatic_recovery import AutomaticOrderRecovery
         automatic = owner.automatic_recovery

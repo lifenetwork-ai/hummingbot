@@ -220,7 +220,7 @@ def fingerprint(snapshot):
     data = {key: snapshot.get(key, []) for key in ('orders', 'fills', 'positions', 'bindings')}
     state = snapshot['state']
     for key in ('mode', 'checkpoint', 'ledger_hash', 'pending_intents', 'terminal_orders', 'uncertain_order', 'uncertain_orders',
-                'pending_fill_transfers', 'pending_fill_plan', 'drawdown_basis'):
+                'pending_fill_transfers', 'pending_fill_plan', 'drawdown_basis', 'drawdown_policy_change'):
         if key in snapshot:
             data[key] = snapshot[key]
     data['state'] = {key: state.get(key) for key in (

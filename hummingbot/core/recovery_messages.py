@@ -16,6 +16,8 @@ RECOVERY_MESSAGES = {
     'recovery_risk_stop': ('contact_support', 'A risk protection is active. Recovery cannot reset risk limits, peaks or stop latches.'),
     'drawdown_rearm_demo_only': ('contact_support', 'Drawdown re-arm is available only in OKX Demo.'),
     'drawdown_rearm_scope': ('contact_support', 'This stop is outside the reviewed Demo drawdown scope.'),
+    'drawdown_rearm_policy_scope': ('contact_support', 'Drawdown re-arm can change only the enabled controller limit for the same Demo markets and global limit.'),
+    'catalogue_changed': ('refresh_state', 'The deployed catalogue changed. Refresh the profiles and run a new drawdown check.'),
     'drawdown_rearm_checkpoint_required': ('contact_support', 'A verified clean financial checkpoint is required to review the drawdown stop.'),
     'drawdown_rearm_unsettled': ('contact_support', 'Orders, fills or executors still require reconciliation. Trading remains stopped.'),
     'drawdown_rearm_valuation_unavailable': ('wait', 'OKX prices are missing, stale or invalid. Run a new drawdown check.'),

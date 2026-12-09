@@ -69,7 +69,7 @@ from hummingbot.cli.admin_overview_models import OverviewObservation, OverviewSe
 from hummingbot.cli.admin_recovery import AdminRecoveryAPI
 from hummingbot.cli.api_documentation import api_operation
 from hummingbot.cli.overview_fee_cache import OverviewFeeCache
-from hummingbot.client.config.mm_profiles import MMProfilesConfig
+from hummingbot.client.config.mm_profiles import load_deployed_mm_profiles
 from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.core.admin_identity import AccessDenied, Principal
 from hummingbot.core.control_errors import RequestError
@@ -315,12 +315,8 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
 
     async def deployed_profiles(self):
         if self.catalogue is None:
-            from hummingbot.client.settings import CONF_DIR_PATH
-            path = CONF_DIR_PATH / "life_mm_profiles.yaml"
-            if not path.is_file():
-                path = Path(__file__).resolve().parents[2] / "deploy/cloudrun/conf/life_mm_profiles.yaml"
             try:
-                self.catalogue = await MMProfilesConfig.load(path)
+                self.catalogue = await load_deployed_mm_profiles()
             except Exception:
                 raise APIUnavailable("Deployed profiles are unavailable") from None
         return self.catalogue

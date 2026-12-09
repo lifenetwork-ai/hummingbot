@@ -67,12 +67,14 @@ def wait_for_startup(process, port, log):
     pytest.fail(f'{reason}\nLast service logs\n{output}')
 
 
-def start_service(tmp_path, *, auto_migrate=True, admin_enabled=False, basic_enabled=None):
+def start_service(tmp_path, *, auto_migrate=True, admin_enabled=False, basic_enabled=None, mm_profiles=None):
     tmp_path.mkdir()
     conf = tmp_path / "conf"
     for name in ("strategies", "scripts", "controllers", "connectors"):
         (conf / name).mkdir(parents=True, exist_ok=True)
     (conf / "conf_client.yml").write_text("anonymized_metrics_mode: anonymized_metrics_disabled\n")
+    if mm_profiles is not None:
+        (conf / 'life_mm_profiles.yaml').write_text(mm_profiles)
     for path in conf.rglob("*"):
         path.chmod(0o555 if path.is_dir() else 0o444)
     conf.chmod(0o555)

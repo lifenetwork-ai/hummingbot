@@ -1703,6 +1703,11 @@ export interface components {
         };
         /** DrawdownRearmCheckRequest */
         DrawdownRearmCheckRequest: {
+            /**
+             * Expected Catalogue Hash
+             * @description Hash from /profiles to review and explicitly apply the deployed Demo controller drawdown limit.
+             */
+            expected_catalogue_hash?: string | null;
             /** Expected Version */
             expected_version: number;
         };
@@ -1712,6 +1717,11 @@ export interface components {
             check_id: string;
             /** Confirmation Token */
             confirmation_token: string;
+            /**
+             * Expected Catalogue Hash
+             * @description Hash from /profiles to review and explicitly apply the deployed Demo controller drawdown limit.
+             */
+            expected_catalogue_hash?: string | null;
             /** Expected Version */
             expected_version: number;
         };

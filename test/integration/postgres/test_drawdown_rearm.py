@@ -33,13 +33,17 @@ CONFIG = 'life_mm_profiles.yaml'
 recovering = _recovering
 
 
-def seed_drawdown(store, *, existing_binding=True):
+def drawdown_catalogue(controller_limit='2500'):
     template = Path(__file__).resolve().parents[3] / 'deploy' / 'cloudrun' / 'conf' / CONFIG
     raw = yaml.safe_load(template.read_text())
     for market in raw['markets'].values():
         market['trading_pair'] = 'BTC-USDT'
-    raw.update(max_global_drawdown_quote='5000', max_controller_drawdown_quote='2500')
-    catalogue = MMProfilesConfig.model_validate(raw)
+    raw.update(max_global_drawdown_quote='5000', max_controller_drawdown_quote=controller_limit)
+    return MMProfilesConfig.model_validate(raw)
+
+
+def seed_drawdown(store, *, existing_binding=True):
+    catalogue = drawdown_catalogue()
     policy = catalogue.drawdown_policy()
     identity = next(key for key, market in policy['scope'].items() if market['connector_name'] == 'okx')
     request = MMSessionRequest(market_mode='spot', selection='fixed', profile_id='sideways', duration_seconds=600)
@@ -131,7 +135,8 @@ async def test_cancelled_drawdown_mark_read_releases_financial_locks(recovering,
         await instance.close()
 
 
-def test_drawdown_rearm_requires_fresh_safe_review_and_leaves_the_bot_stopped(pg_engine, tmp_path, monkeypatch):
+@pytest.mark.parametrize('apply_deployed_limit', [False, True])
+def test_drawdown_rearm_requires_fresh_safe_review_and_leaves_the_bot_stopped(pg_engine, tmp_path, monkeypatch, apply_deployed_limit):
     monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
     monkeypatch.setenv('KMS_PROVIDER', 'local')
     monkeypatch.setenv('KMS_LOCAL_SECRET_KEY', base64.b64encode(b'K' * 32).decode())
@@ -155,7 +160,9 @@ def test_drawdown_rearm_requires_fresh_safe_review_and_leaves_the_bot_stopped(pg
         return eventually(finished)
 
     store = BotStateStore(pg_engine, 'hummingbot')
-    process, port, log = start_service(tmp_path / 'drawdown-rearm', admin_enabled=True)
+    deployed = drawdown_catalogue('2502') if apply_deployed_limit else None
+    process, port, log = start_service(tmp_path / 'drawdown-rearm', admin_enabled=True,
+                                       mm_profiles=yaml.safe_dump(deployed.model_dump(mode='json')) if deployed else None)
     try:
         wait_for_startup(process, port, log)
         eventually(lambda: store.read()['owner_uuid'])
@@ -182,22 +189,42 @@ def test_drawdown_rearm_requires_fresh_safe_review_and_leaves_the_bot_stopped(pg
         assert breach['confirmation_token'] is None
         assert store.read()['recovery_state']['halt']
 
-        price(102, 104)
-        preview = command('check', 'safe')
+        review_payload = {}
+        if apply_deployed_limit:
+            review_payload['expected_catalogue_hash'] = deployed.catalogue_hash()
+            status, rejected = call(port, '/risk/drawdown/check', key='stale-catalogue', body=dict(
+                expected_version=1, expected_catalogue_hash='0' * 64))
+            assert status == 409 and rejected['code'] == 'catalogue_changed'
+        else:
+            deployed_hash = call(port, '/profiles')[1]['catalogue_hash']
+            status, rejected = call(port, '/risk/drawdown/check', key='disabled-policy', body=dict(
+                expected_version=1, expected_catalogue_hash=deployed_hash))
+            assert status == 409 and rejected['code'] == 'drawdown_rearm_policy_scope'
+        safe_book = (99, 101) if apply_deployed_limit else (102, 104)
+        price(*safe_book)
+        preview = command('check', 'safe', **review_payload)
         assert preview['can_recover'] and preview['verification']['drawdown']['within_limits']
         confirm = dict(check_id=preview['id'], confirmation_token=preview['confirmation_token'])
         assert call(port, '/recovery/reset', key='technical', body=dict(expected_version=1, **confirm))[0] == 409
+        if apply_deployed_limit:
+            change = dict(previous_controller_limit_quote='2500', controller_limit_quote='2502',
+                          catalogue_hash=deployed.catalogue_hash())
+            assert preview['verification']['drawdown_policy_change'] == change
+            assert store.read()['recovery_state']['strategy_checkpoints'][CONFIG] == checkpoint
+            status, rejected = call(port, '/risk/drawdown/rearm', key='unreviewed-policy', body=dict(expected_version=1, **confirm))
+            assert status == 409 and rejected['code'] == 'recovery_state_changed'
         bad_status, bad = call(port, '/risk/drawdown/rearm', key='wrong-token', body=dict(
-            expected_version=1, check_id=preview['id'], confirmation_token='0' * 32))
+            expected_version=1, check_id=preview['id'], confirmation_token='0' * 32, **review_payload))
         assert bad_status == 409 and bad['code'] == 'recovery_confirmation_invalid'
 
-        price(99, 101)
-        blocked = command('rearm', 'changed-mark', **confirm)
+        price(97, 99)
+        blocked = command('rearm', 'changed-mark', **confirm, **review_payload)
         assert blocked['stage'] == 'blocked'
         assert store.read()['recovery_state']['halt']
-        price(102, 104)
-        preview = command('check', 'safe-again')
-        confirm = dict(check_id=preview['id'], confirmation_token=preview['confirmation_token'])
+        assert store.read()['recovery_state']['strategy_checkpoints'][CONFIG] == checkpoint
+        price(*safe_book)
+        preview = command('check', 'safe-again', **review_payload)
+        confirm = dict(check_id=preview['id'], confirmation_token=preview['confirmation_token'], **review_payload)
         rearmed = command('rearm', 'confirmed', **confirm)
         assert rearmed['stage'] == 'rearmed'
         assert call(port, '/risk/drawdown/rearm', key='confirmed', body=dict(expected_version=1, **confirm))[1]['id'] == rearmed['id']
@@ -207,11 +234,19 @@ def test_drawdown_rearm_requires_fresh_safe_review_and_leaves_the_bot_stopped(pg
         assert not state['recovery_state'].get('halt')
         assert call(port, '/status')[1]['actions']['start']['allowed']
         expected = {**checkpoint, '_is_stop_triggered': False, 'drawdown_exited_controllers': [], 'mm_drawdown_breach': None}
+        if apply_deployed_limit:
+            expected['mm_drawdown_policy'] = deployed.drawdown_policy()
+            assert rearmed['verification']['drawdown_policy_change'] == change
         assert state['recovery_state']['strategy_checkpoints'][CONFIG] == expected
         with Session(pg_engine) as db:
             assert financial_hash(db) == ledger
         _, audit = call(port, '/audit?operation_id=' + rearmed['id'])
         assert any(row['action'] == 'drawdown_rearm_completed' and row['actor_role'] == 'admin' for row in audit['items'])
+        if apply_deployed_limit:
+            status, start = call(port, '/commands', key='start-new-policy', body=dict(
+                action='start', expected_version=2, expected_catalogue_hash=deployed.catalogue_hash(),
+                market_mode='spot', profile_id='sideways'))
+            assert status == 202, start
     finally:
         terminate(process)
         log.close()

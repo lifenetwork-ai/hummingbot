@@ -2,6 +2,7 @@
 import hashlib
 import json
 from decimal import Decimal
+from pathlib import Path
 from typing import Dict, List, Literal, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
@@ -18,6 +19,15 @@ Scenario = Literal["follow_market", "sideways", "follow_token"]
 Market = Literal["spot", "perpetual"]
 MarketMode = Literal["spot", "perpetual", "both"]
 DurationMode = Literal['timed', 'until_stopped']
+
+
+async def load_deployed_mm_profiles():
+    from hummingbot.client.settings import CONF_DIR_PATH
+
+    path = CONF_DIR_PATH / 'life_mm_profiles.yaml'
+    if not path.is_file():
+        path = Path(__file__).resolve().parents[3] / 'deploy/cloudrun/conf/life_mm_profiles.yaml'
+    return await MMProfilesConfig.load(path)
 
 
 class MMQuoteLevel(BaseModel):

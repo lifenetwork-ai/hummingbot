@@ -15,6 +15,7 @@ BOOK_PATH = '/api/v5/market/books'
 FINAL_MARKS_TIMEOUT_SECONDS = 9
 FINAL_MARKS_WORKER_TIMEOUT_SECONDS = FINAL_MARKS_TIMEOUT_SECONDS + 1
 BREACH_REASONS = frozenset({'drawdown_controller_limit', 'drawdown_global_limit'})
+CONTROLLER_LIMIT = 'max_controller_drawdown_quote'
 
 
 def blockers(state):
@@ -61,10 +62,26 @@ def blockers(state):
     return recovery_blockers({**state, 'recovery_state': projected})
 
 
-def clear_breach(recovery):
+def policy_change(state, payload):
+    if 'expected_catalogue_hash' not in payload:
+        return None
+    current = state['recovery_state']['strategy_checkpoints'][CONFIG]['mm_drawdown_policy']
+    deployed = payload.get('deployed_drawdown_policy') or {}
+    limit = deployed.get(CONTROLLER_LIMIT)
+    if (current.get(CONTROLLER_LIMIT) is None or limit is None
+            or {**current, CONTROLLER_LIMIT: limit} != deployed
+            or decimal(limit) <= 0):
+        raise RecoveryBlocked('drawdown_rearm_policy_scope')
+    return dict(previous_controller_limit_quote=current[CONTROLLER_LIMIT],
+                controller_limit_quote=limit, catalogue_hash=payload['expected_catalogue_hash'])
+
+
+def clear_breach(recovery, *, change=None):
     recovery = deepcopy(recovery)
     checkpoint = recovery['strategy_checkpoints'][CONFIG]
     checkpoint.update(_is_stop_triggered=False, drawdown_exited_controllers=[], mm_drawdown_breach=None)
+    if change is not None:
+        checkpoint['mm_drawdown_policy'][CONTROLLER_LIMIT] = change['controller_limit_quote']
     for key in ('halt', 'halt_kind', 'halt_diagnostic', 'reason'):
         recovery.pop(key, None)
     return recovery
@@ -120,7 +137,9 @@ def valuation(snapshot, marks, database_now):
                     limit_quote=str(limit) if limit is not None else None,
                     within_limit=limit is None or peak - value < limit)
 
-    controllers = {identity: metric(value, checkpoint['max_pnl_by_controller'][identity], policy['max_controller_drawdown_quote'])
+    change = snapshot.get('drawdown_policy_change')
+    controller_limit = change['controller_limit_quote'] if change is not None else policy[CONTROLLER_LIMIT]
+    controllers = {identity: metric(value, checkpoint['max_pnl_by_controller'][identity], controller_limit)
                    for identity, value in pnl.items()}
     global_value = metric(sum(pnl.values(), Decimal(0)), checkpoint['max_global_pnl'], policy['max_global_drawdown_quote'])
     return dict(controllers=controllers, global_drawdown=global_value,

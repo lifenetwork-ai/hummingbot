@@ -276,10 +276,19 @@ delete checkpoints or clear HALT simply to resume quoting after a breach.
    every applicable drawdown to be below its bound limit at finalization.
    A `rearmed` receipt leaves the bot stopped. Use the normal Start command for a new session.
 
-Re-arm retains peaks, limits, positions, order and fill history, and other risk
-controls. An unsettled ledger, another risk stop, stale prices, or a limit that
+Re-arm retains peaks, positions, order and fill history, and other risk controls.
+It also retains the limits by default. An unsettled ledger, another risk stop, stale prices, or a limit that
 is still reached leaves HALT in place. Ordinary technical Recovery and live
 trading use their existing rules.
+
+To apply a deployed controller limit to a stopped Demo checkpoint after a drawdown
+breach, include `expected_catalogue_hash` from `GET /api/v1/admin/profiles` in both
+Check and Re-arm. The Check receipt reports the old and proposed controller
+limits in `verification.drawdown_policy_change` and values the ledger against the
+proposed limit. Review it before confirming. Only the enabled controller limit
+can change through this flow. The deployed global limit and market scope must
+match the checkpoint. After final exchange verification, Re-arm saves the new
+limit and clears the breach in the same transaction, leaving trading stopped.
 
 ### Drawdown observations
 
