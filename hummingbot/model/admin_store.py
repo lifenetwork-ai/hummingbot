@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from sqlalchemy import case, func, select, tuple_, update
+from sqlalchemy import case, func, literal, select, tuple_, update
 from sqlalchemy.orm import Session
 
 from hummingbot.model.admin_command import AdminCommand
@@ -265,7 +265,9 @@ class AdminStore:
         with Session(self.engine) as session:
             query = self._history_query(session, Order, Order.creation_timestamp, market, pair, start_ms, end_ms)
             if state != "all":
-                closed = Order.last_status.in_(TERMINAL_STATUSES)
+                # Keep the open-page predicate identical to the PostgreSQL partial index,
+                # even when the driver or server reuses a generic parameterized plan.
+                closed = Order.last_status.in_([literal(status, literal_execute=True) for status in TERMINAL_STATUSES])
                 query = query.filter(closed if state == "closed" else ~closed)
             if point:
                 query = query.filter(tuple_(Order.creation_timestamp, Order.id) < tuple(point))

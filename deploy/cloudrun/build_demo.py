@@ -164,13 +164,31 @@ def build_finished(project, location, build):
 def deploy_and_tag(project, region, image, digest, runtime_digest):
     reference = f"{image}@{digest}"
     flags = [f"--region={region}", f"--project={project}"]
-    result = subprocess.run(["gcloud", "run", "services", "update", "hummingbot-demo",
-                             f"--image={reference}", *flags, "--quiet"])
+    service = ["gcloud", "run", "services"]
+    result = subprocess.run([*service, "update", "hummingbot-demo", f"--image={reference}", "--no-traffic",
+                             *flags, "--quiet", "--format=value(status.latestCreatedRevisionName)"],
+                            stdout=subprocess.PIPE, text=True)
     if result.returncode:
         subprocess.run(["gcloud", "run", "revisions", "list", "--service=hummingbot-demo", *flags,
                         f"--filter=spec.containers.image={reference}", "--limit=1", "--sort-by=~metadata.creationTimestamp",
                         "--format=yaml(metadata.name,status.conditions)"])
         result.check_returncode()
+    revision = result.stdout.strip()
+    if not re.fullmatch(r"hummingbot-demo-[a-z0-9-]+", revision):
+        raise RuntimeError("Cloud Run did not identify the updated Demo revision")
+    deployed_image = subprocess.check_output(
+        ["gcloud", "run", "revisions", "describe", revision, *flags,
+         "--format=value(spec.containers[0].image)"], text=True).strip()
+    if deployed_image != reference:
+        raise RuntimeError(f"Cloud Run revision {revision} did not use the selected Demo image")
+    subprocess.run([*service, "update-traffic", "hummingbot-demo", f"--to-revisions={revision}=100",
+                    *flags, "--quiet"], check=True)
+    serving = json.loads(subprocess.check_output([*service, "describe", "hummingbot-demo", *flags,
+                                                  "--format=json(status.traffic)"], text=True))
+    traffic = serving["status"].get("traffic", [])
+    active = {(target.get("revisionName"), target["percent"]) for target in traffic if target.get("percent", 0) > 0}
+    if active != {(revision, 100)}:
+        raise RuntimeError(f"Cloud Run did not route all Demo traffic to {revision}")
     for tag, manifest in (("runtime", runtime_digest), ("latest", digest)):
         subprocess.run(["gcloud", "artifacts", "docker", "tags", "add", f"{image}@{manifest}", f"{image}:{tag}",
                         f"--project={project}", "--quiet"], check=True)

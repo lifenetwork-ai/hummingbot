@@ -12,9 +12,10 @@ configuration, logging, verification and deployment.
 ## Demo Cloud Build
 
 Each build uploads its candidate images by digest. The deploy step selects a
-commit in Git history order, updates Cloud Run with the selected digest, waits for
-the update to succeed, then tags its native base as `hummingbot-demo:runtime` and
-the deployed image as `hummingbot-demo:latest` under the same promotion lock. The
+commit in Git history order and creates a revision with the selected digest.
+It routes 100% of Demo traffic to that revision and verifies the routing before
+tagging its native base as `hummingbot-demo:runtime` and the serving image as
+`hummingbot-demo:latest` under the same promotion lock. The
 build log and image metadata record the commit SHA. For a long-lived rollback,
 retain a tag on the digest of the revision serving traffic. [Cloud Build configuration](cloudbuild.yaml)
 

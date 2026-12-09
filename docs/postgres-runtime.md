@@ -185,6 +185,9 @@ A role with schema usage, table DML and sequence usage/select can run an existin
 compatible schema. Missing objects or incompatible definitions fail before trading.
 Migrations require object ownership/appropriate DDL privileges in the dedicated
 database, not superuser privileges.
+Migration 027 adds the partial index for open-order history. A DML-only
+deployment can serve reads on the prior schema, and gains the faster paging
+plan after the migration is applied.
 
 Explicitly apply SQL regardless of the automatic flag or local trading backend:
 

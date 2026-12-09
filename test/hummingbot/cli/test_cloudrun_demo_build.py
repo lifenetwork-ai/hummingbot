@@ -16,8 +16,10 @@ from deploy.cloudrun.build_demo import RUNTIME_KEY, input_key, matching_runtime
 from deploy.cloudrun.preview_legacy_images import candidates
 
 
-@pytest.mark.parametrize("deploy_exit", [0, 23])
-def test_cloud_build_passes_bake_digest_to_slim_deployer(tmp_path, deploy_exit):
+@pytest.mark.parametrize("deploy_exit,traffic_revision", [
+    (23, "hummingbot-demo-new"), (0, "hummingbot-demo-new"), (0, "hummingbot-demo-old"),
+])
+def test_cloud_build_promotes_bake_digest_and_checks_serving_traffic(tmp_path, deploy_exit, traffic_revision):
     config = Path(__file__).resolve().parents[3] / "deploy/cloudrun/cloudbuild.yaml"
     steps = {step["id"]: step for step in yaml.safe_load(config.read_text())["steps"]}
     digest = "sha256:" + "a" * 64
@@ -42,10 +44,15 @@ def test_cloud_build_passes_bake_digest_to_slim_deployer(tmp_path, deploy_exit):
     gcloud = tmp_path / "gcloud"
     gcloud.write_text('#!/bin/sh\nif [ "$1" = info ]; then echo "$SDK_PYTHON"; exit 0; fi\n'
                       'printf "%s\\n" "$*" >> calls\n'
-                      'if [ "$2" = services ]; then exit "$UPDATE_EXIT"; fi\n')
+                      'case "$2:$3" in\n'
+                      'services:update) [ "$UPDATE_EXIT" = 0 ] || exit "$UPDATE_EXIT"; echo hummingbot-demo-new ;;\n'
+                      'revisions:describe) echo "$IMAGE_REF" ;;\n'
+                      'services:describe) printf \'{"status":{"traffic":[{"revisionName":"%s","percent":100}]}}\\n\' "$ROUTED_REVISION" ;;\n'
+                      'esac\n')
     gcloud.chmod(0o755)
     env = dict(os.environ, COMMIT_SHA="e" * 40, BRANCH_NAME="dev", BUILD_ID="job", LOCATION="global", HBOT_IMAGE="registry/demo",
                PROJECT_ID="test", _REGION="test", UPDATE_EXIT=str(deploy_exit), SDK_PYTHON=sys.executable,
+               IMAGE_REF=f"registry/demo@{digest}", ROUTED_REVISION=traffic_revision,
                PYTHONPATH=str(config.parents[2]))
     bash = shutil.which("bash")
 
@@ -56,14 +63,22 @@ def test_cloud_build_passes_bake_digest_to_slim_deployer(tmp_path, deploy_exit):
 
     run_step("build", str(tmp_path) + os.pathsep + env["PATH"]).check_returncode()
     result = run_step("deploy", str(tmp_path))
-    assert result.returncode == deploy_exit, result.stderr
+    expected_exit = deploy_exit or int(traffic_revision != "hummingbot-demo-new")
+    assert result.returncode == expected_exit, result.stderr
     calls = (tmp_path / "calls").read_text().splitlines()
     assert f"--image=registry/demo@{digest}" in calls[0].split()
+    assert "--no-traffic" in calls[0].split()
     if deploy_exit:
         assert len(calls) == 2
         assert f"--filter=spec.containers.image=registry/demo@{digest}" in calls[1].split()
     else:
-        assert [call.split()[:6] for call in calls[1:]] == [
+        assert calls[1].startswith("run revisions describe hummingbot-demo-new ")
+        assert "--to-revisions=hummingbot-demo-new=100" in calls[2].split()
+        assert calls[3].startswith("run services describe hummingbot-demo ")
+        if expected_exit:
+            assert len(calls) == 4
+            return
+        assert [call.split()[:6] for call in calls[4:]] == [
             ["artifacts", "docker", "tags", "add", f"registry/demo@{runtime_digest}", "registry/demo:runtime"],
             ["artifacts", "docker", "tags", "add", f"registry/demo@{digest}", "registry/demo:latest"],
         ]

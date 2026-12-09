@@ -1197,7 +1197,9 @@ async def test_recovery_reuses_completed_proof_after_retryable_final_read_error(
         cause.diag = SimpleNamespace(message_primary=f'canceling statement due to {reason}')
     error = OperationalError('private query', {}, cause, connection_invalidated=lost_response or fault == 'disconnect-during-read')
 
-    def read(payload, connection=None):
+    def read(payload, connection=None, *, checked_snapshot=None):
+        if connection is not None:
+            assert checked_snapshot['mode'] == 'verified_checkpoint'
         if connection is not None and fault != 'control-lock-timeout':
             raise error
         return snapshot

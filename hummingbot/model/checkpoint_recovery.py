@@ -118,14 +118,14 @@ def unresolved_attempts(connection, *, excluding=()):
         and_(SubmissionAttempt.state == 'rejected', or_(~failed_order, fills)))))))
 
 
-def snapshot(connection, state, positions, bindings, *, uncertain_ids=()):
+def snapshot(connection, state, positions, bindings, *, uncertain_ids=(), checked_snapshot=None):
     if state.get('config_type') != 'mm-session' or not state.get('config_file_path'):
         return None
     with _recovery_read_budget(connection):
-        return _snapshot(connection, state, positions, bindings, uncertain_ids)
+        return _snapshot(connection, state, positions, bindings, uncertain_ids, checked_snapshot)
 
 
-def _snapshot(connection, state, positions, bindings, uncertain_ids):
+def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_snapshot):
     with Session(bind=connection) as session:
         checkpoint = session.get(RuntimeCheckpoint, state['config_file_path'])
         if (checkpoint is None or checkpoint.financial_hash != financial_hash(session)
@@ -156,25 +156,33 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids):
         pending = pending_candidates(connection, state, positions, bindings, checkpoint, anchor, defer_application=bool(uncertain))
         if pending is None:
             return None
-        # Count each native fill with no matching journal entry. The anti-join
-        # has the same duplicate handling as EXCEPT without sorting both ledgers.
-        journaled = exists(select(1).select_from(RuntimeJournal).where(fill_identity()).correlate(TradeFill))
-        unjournaled = connection.scalar(select(func.count()).select_from(TradeFill).where(~journaled))
-        if unjournaled != anchor['prefix_unjournaled_fills']:
-            return None
-        work = and_(RuntimeJournal.kind == 'fill', RuntimeJournal.id > anchor['journal_watermark'])
-        # The match uses the full TradeFill primary key, so unmatched journal
-        # entries can be detected while counting the suffix in one pass.
-        expected, covered = connection.execute(select(func.count(), func.count(TradeFill.order_id))
-                                               .select_from(RuntimeJournal).outerjoin(TradeFill, fill_identity())
-                                               .where(work)).one()
-        if expected != covered:
-            return None
+        digest = None
+        if checked_snapshot is not None and anchor == checked_snapshot['checkpoint']['anchor']:
+            # The caller reads under REPEATABLE READ or keeps the ledger
+            # tables locked until finalization. The same full digest and
+            # anchor prove both fill coverage queries would give the same counts.
+            digest = _stream_ledger_hash(connection)
+        if digest is not None and digest == checked_snapshot['ledger_hash']:
+            unjournaled = checked_snapshot['checkpoint']['prefix_unjournaled_fills']
+            expected = checked_snapshot['checkpoint']['expected_fills']
+        else:
+            # Count each native fill with no matching journal entry and each
+            # unmatched journal entry using the complete trade identity.
+            journaled = exists(select(1).select_from(RuntimeJournal).where(fill_identity()).correlate(TradeFill))
+            unjournaled = connection.scalar(select(func.count()).select_from(TradeFill).where(~journaled))
+            if unjournaled != anchor['prefix_unjournaled_fills']:
+                return None
+            work = and_(RuntimeJournal.kind == 'fill', RuntimeJournal.id > anchor['journal_watermark'])
+            expected, covered = connection.execute(select(func.count(), func.count(TradeFill.order_id))
+                                                   .select_from(RuntimeJournal).outerjoin(TradeFill, fill_identity())
+                                                   .where(work)).one()
+            if expected != covered:
+                return None
         value = dict(financial_hash=checkpoint.financial_hash, bindings_hash=checkpoint.bindings_hash,
                      watermark=checkpoint.watermark, payload=checkpoint.payload, anchor=anchor,
                      expected_fills=expected, prefix_unjournaled_fills=unjournaled)
     result = dict(mode=MODE, state=state, positions=positions, bindings=bindings, orders=[], fills=[], truncated=False,
-                  checkpoint=value, ledger_hash=_stream_ledger_hash(connection), terminal_orders=terminal_orders)
+                  checkpoint=value, ledger_hash=digest or _stream_ledger_hash(connection), terminal_orders=terminal_orders)
     if len(uncertain) == 1:
         result['uncertain_order'] = uncertain[0]  # Preserve existing single-order receipts and fingerprints.
     elif uncertain:

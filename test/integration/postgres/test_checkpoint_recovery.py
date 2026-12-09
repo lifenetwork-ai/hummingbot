@@ -138,6 +138,46 @@ def test_recovery_ledger_stream_projects_fixed_size_hashes_and_detects_edits(rec
         assert ledger_hash(db) != before
 
 
+@pytest.mark.parametrize('changed', [False, True])
+@pytest.mark.parametrize('from_receipt', [False, True])
+def test_checkpoint_reuses_fill_coverage_only_for_identical_ledger(recovering, monkeypatch, changed, from_receipt):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    original = store.operation_snapshot({})
+    if from_receipt:
+        publish_heartbeat(store, owner)
+        receipt = store.request('recovery_check', 'coverage-check', {'expected_version': 0}, ADMIN, 'test')
+        row = store.claim(owner)
+        store.finish_check(owner, row, original, [],
+                           dict(verified=True, scope='verified_checkpoint', venue_heads={'okx': '2'}), blockers=[])
+        assert store.get(receipt['id'])['status'] == 'succeeded'
+    coverage = []
+
+    def capture(_db, _cursor, statement, _parameters, _context, _many):
+        if statement.startswith('SELECT count(') and 'trade_fills' in statement and 'runtime_journal' in statement:
+            coverage.append(statement)
+
+    if changed:
+        with store.engine.begin() as db:
+            db.execute(update(Order).where(Order.id == 'o00000').values(price=101))
+    event.listen(store.engine, 'before_cursor_execute', capture)
+    try:
+        if from_receipt:
+            final = store.operation_snapshot({'check_id': receipt['id']})
+        else:
+            with store.engine.begin() as db:
+                store._lock_checkpoint_proof(db, original)
+                final = store.operation_snapshot({}, db, checked_snapshot=original)
+    finally:
+        event.remove(store.engine, 'before_cursor_execute', capture)
+
+    assert len(coverage) == (2 if changed else 0)
+    assert final['checkpoint'] == original['checkpoint']
+    assert (final['ledger_hash'] != original['ledger_hash']) is changed
+
+
 def test_recovery_ledger_fetch_uses_a_bounded_budget_and_restores_the_runtime_timeout(recovering):
     from hummingbot.model.checkpoint_recovery import ledger_hash
 

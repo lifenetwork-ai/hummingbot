@@ -83,10 +83,10 @@ class RecoveryStore:
         row = rows.one() if eligible is None else rows.one_or_none()
         return dict(row) if row is not None else None
 
-    def snapshot(self, connection=None, *, uncertain_ids=()):
+    def snapshot(self, connection=None, *, uncertain_ids=(), checked_snapshot=None):
         if connection is None:
             with self.engine.connect().execution_options(isolation_level='REPEATABLE READ') as connection, connection.begin():
-                return self.snapshot(connection, uncertain_ids=uncertain_ids)
+                return self.snapshot(connection, uncertain_ids=uncertain_ids, checked_snapshot=checked_snapshot)
         state = self._state(connection)
         from hummingbot.model.checkpoint_recovery import snapshot as checkpoint_snapshot
         positions = [dict(row) for row in connection.execute(select(Position).order_by(Position.id).limit(101)).mappings()]
@@ -95,7 +95,8 @@ class RecoveryStore:
             ExchangeCredential.account_id, ExchangeCredential.version, ExchangeCredential.state).where(
                 ExchangeCredential.bot_id == self.bot_id).order_by(ExchangeCredential.exchange, ExchangeCredential.connector, ExchangeCredential.environment)).mappings()]
         if len(positions) <= 100:
-            current = checkpoint_snapshot(connection, state, positions, bindings, uncertain_ids=uncertain_ids)
+            current = checkpoint_snapshot(connection, state, positions, bindings, uncertain_ids=uncertain_ids,
+                                          checked_snapshot=checked_snapshot)
             if current is not None:
                 return current
         if uncertain_ids:
@@ -115,11 +116,11 @@ class RecoveryStore:
                     pending_intents=bool(connection.scalar(select(exists().where(Order.creation_pending.is_(True))))),
                     truncated=len(orders) > MAX_ORDERS or len(fills) > MAX_FILLS or len(positions) > 100)
 
-    def operation_snapshot(self, payload, connection=None):
+    def operation_snapshot(self, payload, connection=None, *, checked_snapshot=None):
+        if connection is None:
+            with self.engine.connect().execution_options(isolation_level='REPEATABLE READ') as db, db.begin():
+                return self.operation_snapshot(payload, db, checked_snapshot=checked_snapshot)
         if payload.get('drawdown_rearm') is True:
-            if connection is None:
-                with self.engine.connect().execution_options(isolation_level='REPEATABLE READ') as db, db.begin():
-                    return self.operation_snapshot(payload, db)
             state = self._state(connection)
             if reasons := drawdown_rearm.blockers(state):
                 raise RecoveryBlocked(reasons[0])
@@ -130,8 +131,12 @@ class RecoveryStore:
                 raise RecoveryBlocked('drawdown_rearm_unsettled')
             snapshot['drawdown_basis'] = self._drawdown_basis(connection, snapshot)
             return snapshot
+        if checked_snapshot is None and (check_id := payload.get('check_id')):
+            check = self.get(check_id, connection)
+            if check and check['action'] == 'recovery_check' and check['status'] == 'succeeded':
+                checked_snapshot = (check['result'].get('_private') or {}).get('checked_fill_coverage')
         identities = uncertain_order_ids(payload)
-        return self.snapshot(connection, uncertain_ids=identities) if identities else self.snapshot(connection)
+        return self.snapshot(connection, uncertain_ids=identities, checked_snapshot=checked_snapshot)
 
     @staticmethod
     def _drawdown_basis(connection, snapshot):
@@ -563,7 +568,7 @@ class RecoveryStore:
             with self._read_for_finalization(transaction, snapshot) as connection:
                 payload = row['payload']
                 checkpoint = snapshot.get('mode') == 'verified_checkpoint'
-                prepared = self.operation_snapshot(payload, connection) if checkpoint else None
+                prepared = self.operation_snapshot(payload, connection, checked_snapshot=snapshot) if checkpoint else None
                 state, actor = self._operation(connection, owner, row, checking=True)
                 if not blockers and (not verification.get('verified')
                                      or checkpoint and (plan != snapshot.get('pending_fill_plan', [])
@@ -577,6 +582,11 @@ class RecoveryStore:
                     from hummingbot.core.recovery_terminal import validate_changes
                     validate_changes(snapshot, verification.get('terminal_order_changes', []))
                     self._verified_uncertain_change(snapshot, verification)
+            private = {**row['result']['_private'], 'fingerprint': fingerprint(snapshot)}
+            if checkpoint and not blockers:
+                coverage = snapshot['checkpoint']
+                private['checked_fill_coverage'] = dict(ledger_hash=snapshot['ledger_hash'], checkpoint={
+                    key: coverage[key] for key in ('anchor', 'expected_fills', 'prefix_unjournaled_fills')})
             result = dict(stage='blocked' if blockers else 'review_required', can_recover=not blockers,
                           blockers=blockers, proposed_changes=plan, verification=verification,
                           proposed_order_changes=verification.get('terminal_order_changes', []) if not blockers else [],
@@ -584,7 +594,7 @@ class RecoveryStore:
                           proposed_uncertain_orders=verification.get('uncertain_order_changes', []) if not blockers else [],
                           confirmation_token=None if blockers else uuid.uuid4().hex,
                           expires_at=(state['database_now'] + timedelta(seconds=PROOF_TTL_SECONDS)).isoformat(),
-                          _private={**row['result']['_private'], 'fingerprint': fingerprint(snapshot)})
+                          _private=private)
             self._finish(connection, state, row, result, actor)
             owner.check_owner()
             return True
@@ -633,7 +643,7 @@ class RecoveryStore:
             with self._read_for_finalization(transaction, snapshot) as connection:
                 payload = row['payload']
                 checkpoint = snapshot.get('mode') == 'verified_checkpoint'
-                prepared = self.operation_snapshot(payload, connection) if checkpoint else None
+                prepared = self.operation_snapshot(payload, connection, checked_snapshot=snapshot) if checkpoint else None
                 state, actor = self._operation(connection, owner, row)
                 # A segmented reset was confirmed when queued. Its separately
                 # expiring, fresh exchange proof regulates execution duration.
