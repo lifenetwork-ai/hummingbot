@@ -21,7 +21,7 @@ from hummingbot.connector.okx_order_status import (
 )
 from hummingbot.core.api_throttler.data_types import TaskLog
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
 
 @pytest.mark.asyncio
@@ -58,7 +58,8 @@ async def test_private_event_before_ack_only_wakes_an_immediate_poll_for_termina
     states = dict(live=OrderState.OPEN, partially_filled=OrderState.PARTIALLY_FILLED, canceled=OrderState.CANCELED)
     parser = AsyncMock()
 
-    await apply_order_event(exchange, dict(clOrdId='order', ordId='111', state=state), states, parser)
+    row = dict(clOrdId='order', ordId='111', instId='BTC-USDT', side='buy', state=state)
+    await apply_order_event(exchange, row, states, parser)
 
     assert exchange._poll_notifier.is_set() is immediate
     assert order.exchange_order_id is None and not order.order_fills
@@ -84,8 +85,9 @@ async def test_private_fill_write_timeout_keeps_processing_other_order_updates(c
         inst = 'BTC-USDT' if spot else 'BTC-USDT-SWAP'
         fill = dict(clOrdId='fill', ordId='101', state='filled', uTime='101000', instId=inst, side='buy',
                     posSide='long', tradeId='1', fillSz='1', fillPx='100', fillFee='-.01', fillFeeCcy='USDT')
-        cancel = dict(clOrdId='cancel', ordId='102', instId=inst, state='canceled', uTime='101001')
-        following = dict(clOrdId='next', ordId='103', instId=inst, state='canceled', uTime='101002')
+        cancel = dict(clOrdId='cancel', ordId='102', instId=inst, side='buy', posSide='long',
+                      state='canceled', uTime='101001', accFillSz='0')
+        following = dict(cancel, clOrdId='next', ordId='103', uTime='101002')
         yield dict(arg={'channel': 'orders'}, data=[fill, cancel])
         yield dict(arg={'channel': 'orders'}, data=[following])
 
@@ -108,7 +110,9 @@ async def test_cancel_and_status_target_native_id_when_client_id_was_reused(conn
     exchange._set_trading_pair_symbol_map(bidict({symbol: 'BTC-USDT'}))
     order = InFlightOrder('reused', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
                           Decimal('100'), exchange_order_id='111')
-    old = dict(clOrdId='reused', ordId='111', instId=symbol, state='canceled', uTime='101000')
+    old = dict(clOrdId='reused', ordId='111', instId=symbol, side='buy', state='canceled', uTime='101000', accFillSz='0')
+    if not spot:
+        old['posSide'] = 'net'
     newer = dict(old, ordId='222', state='live')
 
     async def get(*, params, **kwargs):
@@ -346,23 +350,30 @@ async def test_pending_ack_status_does_not_wait_for_unrelated_fill_requests():
 async def test_urgent_order_status_reads_are_concurrent_and_bounded(perpetual, pending_state):
     exchange = (OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False) if perpetual
                 else OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False))
+    if perpetual:
+        exchange._contract_sizes['BTC-USDT'] = Decimal('1')
     ids = ('slow', 'ready', 'peer', 'queued')
     started = asyncio.Queue()
     release = {identity: asyncio.Event() for identity in ids}
     canceling = pending_state is OrderState.PENDING_CANCEL
     confirmed_state = OrderState.CANCELED if canceling else OrderState.OPEN
+    venue_state = 'canceled' if canceling else 'live'
     for index, identity in enumerate(ids, 11):
         exchange._order_tracker.start_tracking_order(InFlightOrder(
             identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100, Decimal('100'),
             exchange_order_id=str(index) if canceling else None, initial_state=pending_state))
 
-    async def status(tracked_order):
-        identity = tracked_order.client_order_id
+    async def status(order):
+        identity = order.client_order_id
         started.put_nowait(identity)
         await release[identity].wait()
-        if identity == 'ready':
-            return OrderUpdate('BTC-USDT', 100.001, confirmed_state, identity, '12')
-        raise asyncio.TimeoutError
+        if identity != 'ready':
+            raise asyncio.TimeoutError
+        row = dict(clOrdId=identity, ordId='12', instId=order.trading_pair, side='buy',
+                   state=venue_state, uTime='100001', accFillSz='0')
+        if perpetual:
+            row.update(instId=order.trading_pair + '-SWAP', posSide='net')
+        return {'code': '0', 'data': [row]}
 
     confirmed = asyncio.Event()
     tracker = exchange._order_tracker
@@ -375,7 +386,8 @@ async def test_urgent_order_status_reads_are_concurrent_and_bounded(perpetual, p
         return task
 
     tracker.process_order_update = track_confirmation
-    exchange._request_order_status = AsyncMock(side_effect=status)
+    exchange._request_order_update = AsyncMock(side_effect=status)
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
     poll = asyncio.create_task(exchange._update_order_status())
     try:
         assert {await asyncio.wait_for(started.get(), 2) for _ in range(3)} == set(ids[:3])
@@ -390,13 +402,14 @@ async def test_urgent_order_status_reads_are_concurrent_and_bounded(perpetual, p
         for event in release.values():
             event.set()
         await asyncio.wait_for(poll, 2)
-    assert exchange._request_order_status.await_count == len(ids)
+    assert exchange._request_order_update.await_count == len(ids)
 
 
 @pytest.mark.asyncio
 async def test_pending_cancel_status_does_not_wait_for_the_perpetual_fills_budget(monkeypatch):
     exchange = OkxPerpetualDerivative(trading_pairs=['BTC-USDT'], trading_required=False)
     exchange._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT'}))
+    exchange._contract_sizes['BTC-USDT'] = Decimal('1')
     order = InFlightOrder('pending', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
                           Decimal('100'), exchange_order_id='1', initial_state=OrderState.PENDING_CANCEL)
     exchange._order_tracker.start_tracking_order(order)
@@ -412,7 +425,9 @@ async def test_pending_cancel_status_does_not_wait_for_the_perpetual_fills_budge
             if throttler_limit_id == fill_limit_id:
                 return dict(code='0', data=[])
             status_read.set()
-            return dict(code='0', data=[dict(clOrdId='pending', ordId='1', state='canceled', uTime='101000')])
+            row = dict(clOrdId='pending', ordId='1', instId='BTC-USDT-SWAP', side='buy',
+                       posSide='net', state='canceled', uTime='101000', accFillSz='0')
+            return {'code': '0', 'data': [row]}
 
     rest = SimpleNamespace(execute_request=read)
     monkeypatch.setattr(exchange._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest))
@@ -422,6 +437,7 @@ async def test_pending_cancel_status_does_not_wait_for_the_perpetual_fills_budge
         throttle._task_logs.clear()
         await asyncio.wait_for(poll, 2)
         assert (fill_limit.limit, fill_limit.time_interval) == (60, 2)
+        assert order.current_state is OrderState.CANCELED
     finally:
         poll.cancel()
         await asyncio.gather(poll, return_exceptions=True)

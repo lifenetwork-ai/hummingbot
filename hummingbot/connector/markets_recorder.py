@@ -1418,8 +1418,6 @@ class MarketsRecorder:
             if proof is None:
                 raise ValueError("Local rejection requires a durable submission intent.")
             order, attempt = proof
-            if attempt.state != 'prepared' or attempt.payload_hash is not None or attempt.receipt is not None:
-                raise ValueError("Local rejection requires a prepared order with no durable transport attempt.")
         else:
             order = session.get(Order, order_id, with_for_update=True)
             attempt = None
@@ -1439,8 +1437,21 @@ class MarketsRecorder:
             if ((not order.creation_pending and not already_rejected) or order.exchange_order_id
                     or order.market != market_name or order.config_file_path != self._config_file_path):
                 raise ValueError("Unsent rejection conflicts with acknowledged order history.")
+            locally_canceled = not exchange_rejected and order.last_status == MarketEvent.OrderCancelled.name
+            if locally_canceled:
+                # The cancel event reached the recorder before the send gate.
+                # Retire its creation intent without overwriting that outcome.
+                if attempt is None:
+                    attempt = session.get(SubmissionAttempt, order_id, with_for_update=True)
+                if (attempt is None or attempt.state != 'terminal' or attempt.payload_hash is not None
+                        or attempt.receipt is not None
+                        or session.query(TradeFill.order_id).filter_by(order_id=order_id).first() is not None):
+                    raise ValueError('Local cancellation requires a terminal order with no durable transport attempt or fill.')
+            else:
+                if prepared_only and (attempt.state != 'prepared' or attempt.payload_hash is not None or attempt.receipt is not None):
+                    raise ValueError('Local rejection requires a prepared order with no durable transport attempt.')
+                order.last_status = MarketEvent.OrderFailure.name
             order.creation_pending = False
-            order.last_status = MarketEvent.OrderFailure.name
             if exchange_rejected and not already_rejected:
                 from hummingbot.core.admin_identity import Principal
                 from hummingbot.model.admin_access import AdminAccessStore
@@ -1449,10 +1460,11 @@ class MarketsRecorder:
                     action='automatic_recovery_order_rejected', outcome='succeeded',
                     request_id='automatic:' + order_id, target_id=order_id,
                     reason_code=reason, details={'order_id': order_id})
-            if attempt is not None:
-                attempt.state = 'rejected'
-            else:
-                self._attempt_observation(session, order_id, 'rejected')
+            if not locally_canceled:
+                if attempt is not None:
+                    attempt.state = 'rejected'
+                else:
+                    self._attempt_observation(session, order_id, 'rejected')
         saved = self._get_market_states(session, self._config_file_path, market_name)
         if saved is not None:
             state = dict(saved.saved_state)

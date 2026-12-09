@@ -31,6 +31,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, T
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.event.events import MarketEvent, OrderCancelledEvent
 from hummingbot.core.order_submission_guard import SubmissionBlocked, session_order_scope
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.model.bot_state import BotState
@@ -1542,11 +1543,40 @@ def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(n
     with patch.object(native.market._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)):
         native.loop.run_until_complete(run())
     with native.manager.get_new_session() as db:
-        assert not db.get(Order, 'cancel-at-send').creation_pending
+        order = db.get(Order, 'cancel-at-send')
+        assert not order.creation_pending
+        assert order.last_status == ('OrderCancelled' if retirement == 'tracker_cancel' else 'OrderFailure')
         row = db.get(SubmissionAttempt, 'cancel-at-send')
         assert row.state == ('rejected' if retirement == 'task_cancel' else 'terminal')
         assert row.payload_hash is None and row.receipt is None
     assert not native.store.read()['recovery_state'].get('halt')
+
+
+@pytest.mark.parametrize('transport_marked', [False, True])
+def test_prepared_rejection_preserves_local_cancel_only_without_a_send_marker(owned, transport_marked):
+    order = intent(owned)
+    identity = order.client_order_id
+    if transport_marked:
+        owned.owner._record_send_attempt(identity, dict(clOrdId=identity), 123456, {})
+    event = OrderCancelledEvent(1700000001, identity)
+    owned.recorder._did_cancel_order(MarketEvent.OrderCancelled.value, owned.market, event)
+
+    async def retire():
+        async with owned.owner.order_write_scope():
+            await owned.recorder.reject_prepared_order(owned.market, identity)
+
+    if transport_marked:
+        with pytest.raises(ValueError, match='no durable transport attempt or fill'):
+            owned.loop.run_until_complete(retire())
+    else:
+        owned.loop.run_until_complete(retire())
+
+    with owned.manager.get_new_session() as db:
+        saved = db.get(Order, identity)
+        attempt = db.get(SubmissionAttempt, identity)
+        assert saved.last_status == 'OrderCancelled' and attempt.state == 'terminal'
+        assert saved.creation_pending is transport_marked
+        assert (attempt.payload_hash is not None) is transport_marked
 
 
 def test_missing_tracker_with_a_durable_send_marker_still_requires_reconciliation(owned):

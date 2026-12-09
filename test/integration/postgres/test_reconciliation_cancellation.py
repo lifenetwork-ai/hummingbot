@@ -1,9 +1,11 @@
 import asyncio
-from test.integration.postgres.test_ownership import owned as _owned, reconciliation_core
-from types import SimpleNamespace
+from test.integration.postgres.test_ownership import intent, owned as _owned, reconciliation_core
 from unittest.mock import AsyncMock
 
 import pytest
+
+from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent
 
 owned = _owned
 
@@ -76,19 +78,43 @@ def test_durable_recovery_is_only_added_for_interrupted_exchange_effects(owned, 
         elif phase == 'open_orders_read':
             owned.owner._open_orders = blocked
         else:
-            owned.market.in_flight_orders = {'order-1': SimpleNamespace(is_done=False)}
-            owned.owner._open_orders = AsyncMock(return_value=[{'clOrdId': 'order-1'}])
+            order = intent(owned)
+            order.update_exchange_order_id('123')
+            order.current_state = OrderState.OPEN
+            owned.market.tracking_states[order.client_order_id] = order.to_json()
+            owned.recorder._did_create_order(MarketEvent.BuyOrderCreated.value, owned.market, BuyOrderCreatedEvent(
+                timestamp=order.creation_timestamp, type=order.order_type, trading_pair=order.trading_pair,
+                amount=order.amount, price=order.price, order_id=order.client_order_id,
+                creation_timestamp=order.creation_timestamp, exchange_order_id=order.exchange_order_id,
+            ))
+            owned.owner._open_orders = AsyncMock(return_value=[dict(
+                clOrdId=order.client_order_id, ordId=order.exchange_order_id, instId=order.trading_pair,
+                side=order.trade_type.name.lower(), state='live',
+            )])
             owned.owner._refresh_orders = AsyncMock()
-            owned.market.cancel_all = blocked
+            owned.market.cancel_all = AsyncMock(side_effect=blocked)
         task = asyncio.create_task(owned.owner.reconcile(core))
-        if phase == 'readiness':
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-        else:
-            await asyncio.wait_for(entered.wait(), timeout=2)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        tasks = [task]
+        try:
+            if phase == 'readiness':
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            else:
+                waiter = asyncio.create_task(entered.wait())
+                tasks.append(waiter)
+                done, _ = await asyncio.wait(tasks, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+                if task in done:
+                    await task  # Surface an early reconciliation error before testing cancellation.
+                assert waiter in done, f'Reconciliation did not enter {phase}.'
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            for pending in tasks:
+                pending.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if phase == 'cancel_orders':
+            owned.market.cancel_all.assert_awaited_once_with(5)
     owned.loop.run_until_complete(exercise())
     state = owned.owner.check_owner()['recovery_state']
     assert bool(state.get('halt')) is expected_halt

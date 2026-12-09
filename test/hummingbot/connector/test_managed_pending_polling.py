@@ -1,4 +1,4 @@
-"""Missing terminal WS evidence must not leave a managed cancel on a120s poll."""
+"""Missing terminal WS evidence must not leave an OKX cancel on a 120s poll."""
 import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
@@ -38,12 +38,18 @@ def track(exchange, *, managed=True, state=OrderState.PENDING_CANCEL, proof_pend
     return order
 
 
+def live_status(exchange, order):
+    row = dict(state='live', ordId=order.exchange_order_id, instId=order.trading_pair,
+               clOrdId=order.client_order_id, side=order.trade_type.name.lower(), uTime='125000')
+    if exchange.name == 'okx_perpetual':
+        row.update(instId=order.trading_pair + '-SWAP', posSide='net')
+    return {'code': '0', 'data': [row]}
+
+
 async def test_only_consecutive_explicit_absence_counts_towards_lost_order(connector):
     order = track(connector, managed=False, state=OrderState.OPEN)
     absent = {'code': '51603', 'data': []}
-    instrument = order.trading_pair + ('-SWAP' if connector.name == 'okx_perpetual' else '')
-    live = {'code': '0', 'data': [dict(state='live', ordId=order.exchange_order_id, instId=instrument, uTime='125000')]}
-    connector._request_order_update = AsyncMock(side_effect=[absent, TimeoutError(), live, absent])
+    connector._request_order_update = AsyncMock(side_effect=[absent, TimeoutError(), live_status(connector, order), absent])
     for expected_count in (1, 1, 0, 1):
         await connector._update_orders()
         await asyncio.sleep(0)
@@ -56,11 +62,14 @@ async def test_only_consecutive_explicit_absence_counts_towards_lost_order(conne
     assert order.client_order_id in connector._order_tracker.lost_orders
 
 
-@pytest.mark.parametrize('proof_pending', [False, True])
-async def test_live_stream_with_missing_terminal_evidence_polls_within_five_seconds(connector, proof_pending):
+@pytest.mark.parametrize('managed,state,proof_pending', [
+    (False, OrderState.PENDING_CANCEL, False),
+    (True, OrderState.PENDING_CANCEL, False),
+    (True, OrderState.OPEN, True),
+])
+async def test_live_stream_with_missing_terminal_evidence_polls_within_five_seconds(connector, managed, state, proof_pending):
     # An unrelated WS message is fresh; the particular order event never arrives.
-    order = track(connector, state=OrderState.OPEN if proof_pending else OrderState.PENDING_CANCEL,
-                  proof_pending=proof_pending)
+    order = track(connector, managed=managed, state=state, proof_pending=proof_pending)
     assert connector._get_poll_interval(125) == 5
     for stamp in range(122, 126):
         connector.tick(stamp)
@@ -68,7 +77,7 @@ async def test_live_stream_with_missing_terminal_evidence_polls_within_five_seco
     assert not order.is_done and 'cancel' in connector.in_flight_orders
 
 
-@pytest.mark.parametrize('managed,state', [(False, OrderState.PENDING_CANCEL), (True, OrderState.OPEN),
+@pytest.mark.parametrize('managed,state', [(False, OrderState.OPEN), (True, OrderState.OPEN),
                                            (True, OrderState.CANCELED)])
 async def test_ordinary_or_finished_orders_keep_the_native_healthy_stream_interval(connector, managed, state):
     track(connector, managed=managed, state=state)
@@ -102,9 +111,7 @@ async def test_unknown_status_of_an_acknowledged_managed_order_is_retried_until_
         await connector._update_orders()
     assert connector.in_flight_orders.get(order.client_order_id) is order
     assert connector._get_poll_interval(125) == 5
-    instrument = order.trading_pair + ('-SWAP' if connector.name == 'okx_perpetual' else '')
-    connector._request_order_update.return_value = dict(code='0', data=[
-        dict(state='live', ordId=order.exchange_order_id, instId=instrument, uTime='125000')])
+    connector._request_order_update.return_value = live_status(connector, order)
     await connector._update_orders()
     assert connector._get_poll_interval(125) == 120
 
