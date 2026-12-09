@@ -1,12 +1,15 @@
 """Real service processes and HTTP/PG lifecycle; full trading image E2E is separate."""
+import errno
 import json
 import os
 import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from http.client import HTTPException
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
@@ -15,20 +18,20 @@ import pytest
 from hummingbot.model.bot_state_store import BotStateStore
 
 
-def free_port(*, with_engine=False):
+@contextmanager
+def reserve_service_listeners():
     while True:
-        with socket.socket() as connection:
-            connection.bind(("127.0.0.1", 0))
-            port = connection.getsockname()[1]
-            if not with_engine:
-                return port
-            # The supervisor binds a second listener next to the API port.
-            with socket.socket() as engine:
-                try:
-                    engine.bind(("127.0.0.1", port + 1 if port < 65535 else 65534))
-                except OSError:
-                    continue
-                return port
+        with socket.socket() as api, socket.socket() as engine:
+            api.bind(("127.0.0.1", 0))
+            port = api.getsockname()[1]
+            try:
+                engine.bind(("127.0.0.1", port + 1 if port < 65535 else 65534))
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            yield api, engine
+            return
 
 
 def eventually(check, timeout=25):
@@ -73,9 +76,8 @@ def start_service(tmp_path, *, auto_migrate=True, admin_enabled=False, basic_ena
     for path in conf.rglob("*"):
         path.chmod(0o555 if path.is_dir() else 0o444)
     conf.chmod(0o555)
-    port = free_port(with_engine=True)
     env = {**os.environ, "DATABASE_URL": os.environ["HBOT_TEST_POSTGRES_URL"], "K_SERVICE": "offline-test",
-           "K_REVISION": tmp_path.name, "BOT_ID": "hummingbot", "PORT": str(port),
+           "K_REVISION": tmp_path.name, "BOT_ID": "hummingbot",
            "ENABLE_AUTO_MIGRATION": str(auto_migrate).lower(), "PYTHONDONTWRITEBYTECODE": "1",
            "PYTHONPATH": str(Path(__file__).resolve().parents[3])}
     env.update(ADMIN_API_ENABLED=str(admin_enabled).lower(),
@@ -84,7 +86,7 @@ def start_service(tmp_path, *, auto_migrate=True, admin_enabled=False, basic_ena
     for key in list(env):
         if key == "HBOT_ENV_FILE" or key.startswith("HBOT_OKX"):
             env.pop(key)
-    # Override configuration input locations only. Run the real bootstrap,
+    # Use isolated configuration and sockets. Run the real bootstrap,
     # migrations, schema checks, advisory owner, observer and signal handlers.
     program = """
 import pathlib, socket, sys
@@ -188,14 +190,37 @@ if os.environ.get('HBOT_OFFLINE_RECOVERY_EMPTY') == 'true':
     OkxExchange._api_post = forbidden_write
 from hummingbot.cli import service_processes
 from hummingbot.cli.service import main
-# Repeat the test's isolated config paths and network prohibition in both real
-# children. Keep the shipping supervisor; no test wrapper owns recovery policy.
-service_processes.child_command = lambda role: [sys.executable, '-c', sys.orig_argv[2], str(conf), '--role', role]
-main(sys.argv[2:])
+listeners = dict(zip(('api', 'engine'), map(int, sys.argv[2:4])))
+args = sys.argv[4:]
+if args:
+    from aiohttp import web
+    listener = socket.socket(fileno=listeners[args[-1]])
+    def reserved_site(runner, host, port):
+        if listener.getsockname()[1] != port:
+            raise ValueError('Inherited listener does not match the service role')
+        return web.SockSite(runner, listener)
+    web.TCPSite = reserved_site
+else:
+    import subprocess
+    from types import SimpleNamespace
+    # The supervisor holds both reservations across child restarts. Each
+    # child inherits only its own socket and repeats the offline fixtures.
+    service_processes.child_command = lambda role: [sys.executable, '-c', sys.orig_argv[2], *sys.argv[1:4], '--role', role]
+    def launch_child(command, *, env):
+        return subprocess.Popen(command, env=env, pass_fds=(listeners[command[-1]],))
+    service_processes.subprocess = SimpleNamespace(Popen=launch_child)
+main(args)
 """
     log = (tmp_path / "captured-test.log").open("w+")
-    process = subprocess.Popen([sys.executable, "-c", program, str(conf)], cwd=tmp_path, env=env,
-                               stdout=log, stderr=subprocess.STDOUT)
+    try:
+        with reserve_service_listeners() as (api, engine):
+            port = api.getsockname()[1]
+            fds = (api.fileno(), engine.fileno())
+            process = subprocess.Popen([sys.executable, "-c", program, str(conf), *map(str, fds)], cwd=tmp_path,
+                                       env={**env, "PORT": str(port)}, stdout=log, stderr=subprocess.STDOUT, pass_fds=fds)
+    except BaseException:
+        log.close()
+        raise
     return process, port, log
 
 
@@ -208,6 +233,34 @@ def terminate(process):
             process.kill()
             process.wait(timeout=3)
             pytest.fail("Service did not exit within the process shutdown budget.")
+
+
+def test_service_keeps_both_ports_reserved_during_process_launch(pg_engine, tmp_path):
+    claims = []
+    launch = subprocess.Popen
+
+    with socket.socket() as competing_api, socket.socket() as competing_engine:
+        def launch_while_another_process_claims_ports(*args, **kwargs):
+            port = int(kwargs['env']['PORT'])
+            engine_port = port + 1 if port < 65535 else 65534
+            for listener, candidate in ((competing_api, port), (competing_engine, engine_port)):
+                try:
+                    listener.bind(('127.0.0.1', candidate))
+                    listener.listen()
+                except OSError as error:
+                    assert error.errno == errno.EADDRINUSE
+                else:
+                    claims.append(candidate)
+            return launch(*args, **kwargs)
+
+        with patch.object(subprocess, 'Popen', side_effect=launch_while_another_process_claims_ports):
+            process, port, log = start_service(tmp_path / 'reserved-ports')
+        try:
+            assert not claims, f'Another process could take service ports during launch: {claims}'
+            wait_for_startup(process, port, log)
+        finally:
+            terminate(process)
+            log.close()
 
 
 def test_stopped_service_bootstrap_standby_handover_and_durable_control(pg_engine, tmp_path):

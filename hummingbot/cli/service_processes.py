@@ -1,5 +1,6 @@
 """One foreground service supervising independent API and trading processes."""
 import asyncio
+import errno
 import logging
 import os
 import subprocess
@@ -105,6 +106,8 @@ def failure_reason(error):
         return 'bot_identity_mismatch'
     if isinstance(error, PostgreSQLBootstrapError):
         return 'bootstrap_unavailable' if error.retryable else 'schema_incompatible'
+    if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
+        return 'service_address_in_use'
     return 'service_internal_failure'
 
 

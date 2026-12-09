@@ -325,8 +325,11 @@ async def test_queued_order_is_blocked_after_task_failure_but_cancellation_is_al
     monkeypatch.setattr(gates, 'active_guard', lambda: owner)
     owner.allow_new_orders = True
     owner.version, owner.config_file_path = 1, 'test.yml'
-    owner._read_owner = MagicMock(return_value=dict(desired_state='running', control_version=owner.version,
-                                                    config_file_path=owner.config_file_path, recovery_state={}))
+    row = dict(desired_state='running', control_version=owner.version, config_file_path=owner.config_file_path,
+               recovery_state={})
+    owner._read_owner = MagicMock(return_value=row)
+    reader = owner.engine.connect.return_value
+    reader.execute.return_value.mappings.return_value.first.return_value = row
     owner.observe_state = AsyncMock(return_value={'owner_present': 1})
     owner.runtime_ready_check = lambda: False
     order = SimpleNamespace(client_order_id='queued', is_pending_create=True)
@@ -334,7 +337,10 @@ async def test_queued_order_is_blocked_after_task_failure_but_cancellation_is_al
     with pytest.raises(SubmissionBlocked, match='runtime task is not healthy'):
         owner.before_order(connector, order)
     with pytest.raises(SubmissionBlocked, match='runtime task is not healthy'):
-        await owner.authorize_rest(SimpleNamespace(url="https://www.okx.com/api/v5/trade/order"))
+        await owner.authorize_rest(SimpleNamespace(url="https://www.okx.com/api/v5/trade/order",
+                                                   data=json.dumps({'clOrdId': order.client_order_id}), headers={}))
+    reader.execute.assert_called_once()
+    assert not owner.sent_intents
     owner.observe_state.assert_not_awaited()
     assert await owner.authorize_rest(SimpleNamespace(url="https://www.okx.com/api/v5/trade/cancel-order")) is None
     owner.observe_state.assert_awaited_once_with(identity_only=True)

@@ -1,6 +1,7 @@
 """Process shutdown closes new risk before optional cleanup yields."""
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,6 +26,8 @@ def service(monkeypatch):
     owner.connection = MagicMock()
     owner.connection.closed = owner.connection.invalidated = False
     owner.connection.execute.return_value.mappings.return_value.first.return_value = row
+    owner.engine.connect.return_value.execute.return_value.mappings.return_value.first.return_value = dict(
+        row, prepared_send_context={'order': {'id': 'queued'}})
     owner.backend_pid, owner.version, owner.config_file_path = 31, 1, 'controller.yml'
     owner.allow_new_orders = owner.reconciling = True
     owner._check_intents = MagicMock()
@@ -77,9 +80,32 @@ async def test_signal_blocks_order_even_before_close_and_after_inflight_db_check
     item, owner = service(monkeypatch)
     # Same wiring used when constructing the process owner.
     owner.stopping = item.stop.is_set
-    owner.connection.commit.side_effect = item.stop.set
-    with pytest.raises(SubmissionBlocked, match='shutdown'):
-        await owner.authorize_rest(SimpleNamespace(url='https://www.okx.com' + ORDER_PATH,
-                                                   data=json.dumps({'clOrdId': 'queued'}), headers={}))
+    loop = asyncio.get_running_loop()
+    committing, release = asyncio.Event(), threading.Event()
+    reader = owner.engine.connect.return_value
+
+    def commit_read():
+        loop.call_soon_threadsafe(committing.set)
+        assert release.wait(5), 'Test did not release the pooled authority read'
+
+    reader.commit.side_effect = commit_read
+    authorization = asyncio.create_task(owner.authorize_rest(SimpleNamespace(
+        url='https://www.okx.com' + ORDER_PATH, data=json.dumps({'clOrdId': 'queued'}), headers={})))
+    try:
+        await asyncio.wait_for(committing.wait(), 5)
+        assert not authorization.done()
+        item.stop.set()
+        release.set()
+        with pytest.raises(SubmissionBlocked, match='shutdown'):
+            await authorization
+    finally:
+        release.set()
+        if not authorization.done():
+            authorization.cancel()
+        await asyncio.gather(authorization, return_exceptions=True)
+
+    reader.execute.assert_called_once()
+    reader.close.assert_called_once()
+    owner.connection.execute.assert_not_called()
     assert not owner.sent_intents
     assert not item.runtime_healthy()

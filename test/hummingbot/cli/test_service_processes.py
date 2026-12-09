@@ -266,6 +266,16 @@ def test_bot_identity_mismatch_is_permanent_but_ordinary_control_conflicts_retry
         assert failure_reason(transient) == 'service_internal_failure'
 
 
+def test_address_in_use_has_a_sanitized_retryable_reason():
+    import errno
+
+    from hummingbot.cli.service_processes import failure_exit_code, failure_reason
+
+    error = OSError(errno.EADDRINUSE, 'private listener information')
+    assert failure_reason(error) == 'service_address_in_use'
+    assert failure_exit_code(error) == 1
+
+
 @pytest.mark.parametrize('cleanup_failed', [False, True])
 def test_parent_stop_during_popen_never_launches_api(monkeypatch, cleanup_failed):
     import signal
