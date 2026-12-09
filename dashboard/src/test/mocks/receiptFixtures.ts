@@ -49,3 +49,47 @@ export const recoveryResetReceipt = {
   expires_at: null, label: 'Reset Recovery', proposed_changes: [], repaired_positions: [], stage: 'recovered',
   trading_state: 'stopped', updated_at: timestamp,
 } satisfies components['schemas']['RecoveryOperationOutput']
+
+// --- Drawdown re-arm (OKX Demo) fixtures -------------------------------------
+// Shape mirrors docs/api/openapi.json + hummingbot/core/drawdown_rearm.py:
+// check review carries verification.drawdown {controllers, global_drawdown,
+// marks, within_limits}; rearm success is stage='rearmed' and leaves the bot
+// stopped. Replace 1:1 with real backend samples when integration fixtures land.
+
+export const drawdownRearmOverview = {
+  halted: true,
+  cause: null,
+  control_version: 9,
+  check_available: true,
+  reset_available: false,
+  blockers: [],
+  operation: null,
+} satisfies components['schemas']['RecoveryOverviewOutput']
+
+export const drawdownRearmCheckReceipt = {
+  id: 'fixture-rearm-check', action: 'drawdown_rearm_check', status: 'succeeded', can_recover: true,
+  blockers: [], confirmation_token: 'SECRET-FIXTURE-REARM-CHECK-TOKEN', created_at: timestamp,
+  detail: 'Ready for drawdown review', expires_at: timestamp,
+  label: 'Ready for drawdown review', proposed_changes: [], repaired_positions: [], stage: 'review_required',
+  trading_state: 'stopped', updated_at: timestamp,
+  verification: {
+    scope: 'verified_checkpoint', verified: true, segmented: true,
+    drawdown: {
+      controllers: {
+        'BTC-USDT': { pnl_quote: '-15.5', peak_quote: '10', drawdown_quote: '25.5', limit_quote: '50', within_limit: true },
+      },
+      global_drawdown: { pnl_quote: '-15.5', peak_quote: '12', drawdown_quote: '27.5', limit_quote: '60', within_limit: true },
+      marks: { 'BTC-USDT': { mid_price: '63000.5', timestamp_ms: 1762742400000 } },
+      within_limits: true,
+    },
+    halt_cause: { reason_code: 'drawdown_global_limit', current_reason_code: 'drawdown_global_limit', evidence_source: 'persisted' },
+  },
+} satisfies components['schemas']['RecoveryOperationOutput']
+
+export const drawdownRearmConfirmReceipt = {
+  id: 'fixture-rearm-confirm', action: 'drawdown_rearm', status: 'succeeded', can_recover: false,
+  blockers: [], confirmation_token: null, created_at: timestamp,
+  detail: 'Drawdown re-armed', expires_at: null,
+  label: 'Drawdown re-armed', proposed_changes: [], repaired_positions: [], stage: 'rearmed',
+  trading_state: 'stopped', updated_at: timestamp,
+} satisfies components['schemas']['RecoveryOperationOutput']

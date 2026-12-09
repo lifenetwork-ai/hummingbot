@@ -5,7 +5,8 @@ type Source = { phase: 'loading' | 'ready' | 'error'; data?: ReadResponse<'getRe
 /** A scoped receipt fence is separate from backend runtime/risk availability. Stop is never fenced here. */
 export function deriveRecoveryFence(reference: ReceiptReference | undefined, source: Source, now = Date.now()) {
   const previewExpiry = Date.parse(source.data?.expires_at ?? '')
-  const reviewActive = source.data?.action === 'recovery_check' && source.data.status === 'succeeded' && source.data.stage === 'review_required' && source.data.can_recover && (!Number.isFinite(previewExpiry) || previewExpiry > now)
+  const reviewAction = source.data?.action === 'recovery_check' || source.data?.action === 'drawdown_rearm_check'
+  const reviewActive = reviewAction && source.data!.status === 'succeeded' && source.data!.stage === 'review_required' && source.data!.can_recover && (!Number.isFinite(previewExpiry) || previewExpiry > now)
   const terminal = source.phase === 'ready' && (source.data?.status === 'failed' || source.data?.status === 'succeeded' && !reviewActive)
   const active = Boolean(reference && !terminal)
   return { active, reference: reference ?? null,

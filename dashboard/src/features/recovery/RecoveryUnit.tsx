@@ -2,6 +2,8 @@ import { useState } from 'react'
 import { notify } from '../../core/feedback/notify'
 import { FeedbackDetailsView } from '../session/FeedbackDetailsView'
 import { AdminRecoveryView } from '../admin/AdminRecoveryView'
+import { DrawdownRearmUnit } from './DrawdownRearmUnit'
+import { rearmRelevant } from './rearm'
 import { useRecoveryOperationContext } from './RecoveryOperationContext'
 
 export function RecoveryUnit() {
@@ -37,6 +39,10 @@ export function RecoveryUnit() {
   }
 
   const model = { ...recovery.viewModel, checkError, resetError }
+  // The re-arm panel is only relevant to an active/recent drawdown breach on the
+  // reviewed Demo scope (or an in-flight re-arm receipt). Hide it otherwise so
+  // the recovery tab does not carry permanently-blocked Demo-only blockers.
+  const showRearm = rearmRelevant(recovery.rearm.overview.data, recovery.rearm.operation)
   return <>
     <AdminRecoveryView model={model}
       operationPending={recovery.operationPending}
@@ -55,5 +61,6 @@ export function RecoveryUnit() {
       globalFields={recovery.feedback.reset.globalFields}
       onRetry={recovery.canRetryReset ? () => { void runReset(true) } : undefined}
       onRefresh={() => { void recovery.refresh() }} onReview={() => { void recovery.refresh() }} />
+    {showRearm && <DrawdownRearmUnit />}
   </>
 }

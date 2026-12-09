@@ -1,6 +1,7 @@
 import { useCallback, useState, type PropsWithChildren } from 'react'
 import { RecoveryContext } from './RecoveryOperationContext'
 import { useRecoveryController } from './useRecoveryController'
+import { useDrawdownRearmController } from './useDrawdownRearmController'
 
 export function RecoveryOperationProvider({ children }: PropsWithChildren) {
   const [activeUnits, setActiveUnits] = useState(0)
@@ -14,5 +15,6 @@ export function RecoveryOperationProvider({ children }: PropsWithChildren) {
     }
   }, [])
   const controller = useRecoveryController(activeUnits > 0, activate)
-  return <RecoveryContext.Provider value={controller}>{children}</RecoveryContext.Provider>
+  const rearm = useDrawdownRearmController(activeUnits > 0, activate)
+  return <RecoveryContext.Provider value={{ ...controller, rearm }}>{children}</RecoveryContext.Provider>
 }

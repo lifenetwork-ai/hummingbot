@@ -301,9 +301,18 @@ export function RiskGuardsCard({
           </div>
 
           {drawdownBlocked && (
-            <p className="mt-2 break-words text-xs font-semibold text-app-danger">
-              Blocker: {drawdown?.reason_code ?? 'Blocker reported'}
-            </p>
+            <>
+              <p className="mt-2 break-words text-xs font-semibold text-app-danger">
+                Blocker: {drawdown?.reason_code ?? 'Blocker reported'}
+              </p>
+              {/* Only the Demo drawdown stops have a reviewed re-arm path; other environments stay support-only. */}
+              {(drawdown?.reason_code === 'drawdown_controller_limit' || drawdown?.reason_code === 'drawdown_global_limit') && (
+                <p className="mt-1 rounded bg-app-action/10 px-2 py-1.5 text-xs font-medium text-app-action">
+                  A reviewed re-arm is available for this Demo drawdown stop: Admin → Incident Recovery → Drawdown Re-arm.
+                  Re-arm keeps limits, peaks and history, and leaves trading stopped.
+                </p>
+              )}
+            </>
           )}
 
           <ThresholdBar

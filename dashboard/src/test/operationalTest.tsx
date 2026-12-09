@@ -33,6 +33,7 @@ export function setupPageApi() {
     http.get(`${pageApiUrl}/commands/:id`, ({ params }) => HttpResponse.json({ id: params.id, action: 'start', status: 'accepted', effective_version: null, error: null })),
     http.get(`${pageApiUrl}/credentials`, () => HttpResponse.json({ source: 'environment', exchanges: [] })),
     http.get(`${pageApiUrl}/recovery`, () => HttpResponse.json({ halted: false, check_available: false, reset_available: false, blockers: [], operation: null, control_version: 2 })),
+    http.get(`${pageApiUrl}/risk/drawdown`, () => HttpResponse.json({ halted: false, check_available: false, reset_available: false, blockers: [], operation: null, cause: null, control_version: 2 })),
     http.get(`${pageApiUrl}/access/accounts`, () => HttpResponse.json({ items: [], next_cursor: null })),
     http.get(`${pageApiUrl}/access/bootstrap`, () => HttpResponse.json({ google_auth_enabled: true, active_google_admins: 1 })),
     http.get(`${pageApiUrl}/audit`, () => HttpResponse.json({ items: [], next_cursor: null })),

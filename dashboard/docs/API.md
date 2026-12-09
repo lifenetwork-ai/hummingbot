@@ -149,6 +149,12 @@ Recovery uses `checkRecovery` / `resetRecovery` and
 `useAdminQuery('getRecoveryOperation', { path: { operation_id: accepted.id } })`.
 Its receipt follows the same pending/terminal polling policy and refreshes recovery,
 runtime and position observations at completion; recovery does not submit Start.
+The reviewed OKX Demo drawdown re-arm (`GET /risk/drawdown`,
+`POST /risk/drawdown/check`, `POST /risk/drawdown/rearm`, admin permission)
+uses the same receipt envelope: check returns a reviewable receipt
+(`action=drawdown_rearm_check`, `stage=review_required`, `confirmation_token`),
+re-arm revalidates from fresh books and finishes with `stage=rearmed` while
+leaving the bot stopped. Re-arm retains limits, peaks, positions and history.
 `useAdminQuery(operation, undefined)` also skips safely; `enabled: false` pauses
 an otherwise configured query but still permits manual `refetch()`.
 

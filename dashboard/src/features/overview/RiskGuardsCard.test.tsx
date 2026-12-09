@@ -22,6 +22,31 @@ describe('RiskGuardsCard evidence boundaries', () => {
     expect(screen.queryByText(/Threshold: /)).not.toBeInTheDocument()
   })
 
+  it('points administrators to the reviewed re-arm path only for a covered Demo drawdown blocker', () => {
+    const statusWithDrawdownStop = {
+      ...contextStatus,
+      drawdown: {
+        breached_controller_id: null, controllers: {}, enabled: true,
+        fees: 'executor_and_held_trade_quote_fees', funding: 'excluded',
+        global_drawdown_quote: '55', max_global_drawdown_quote: '50',
+        observed_at: '2026-11-11T00:00:00Z', operator_action_required: true,
+        ready: true, reason_code: 'drawdown_global_limit', stale: false, scope: {},
+        detail: 'Global drawdown limit reached',
+      },
+    } as unknown as components['schemas']['StatusResponseOutput']
+
+    const { rerender } = render(<RiskGuardsCard status={statusWithDrawdownStop} observation="fresh" />)
+    expect(screen.getByText('Blocker: drawdown_global_limit')).toBeInTheDocument()
+    expect(screen.getByText(/A reviewed re-arm is available for this Demo drawdown stop/i)).toBeInTheDocument()
+
+    // Other blocker reasons do not claim a re-arm path.
+    rerender(<RiskGuardsCard status={{
+      ...statusWithDrawdownStop,
+      drawdown: { ...statusWithDrawdownStop.drawdown!, reason_code: 'drawdown_checkpoint_invalid' },
+    } as unknown as components['schemas']['StatusResponseOutput']} observation="fresh" />)
+    expect(screen.queryByText(/A reviewed re-arm is available/i)).not.toBeInTheDocument()
+  })
+
   it('shows quote deviation, mode, blocker and missing backend threshold without relying on a tooltip', () => {
     const statusWithQuoteGuard = {
       ...contextStatus,

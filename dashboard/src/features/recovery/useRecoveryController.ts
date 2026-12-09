@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '../../core/auth/auth-context'
 import { ApiError } from '../../core/api/client'
 import { useApiSessionScope } from '../../core/api/ApiSessionContext'
@@ -15,6 +15,8 @@ import { deriveFormFeedback } from '../../core/api/operation-feedback'
 import { useTrackedReceipts } from '../../core/api/useTrackedReceipts'
 import { useOperationalContext } from '../operational-context/useOperationalContext'
 import { recoveryComplete, recoveryEntry, recoveryOperationPending, reviewRecovery } from './recovery'
+import { isRearmOperation } from './rearm'
+import { useSafeRecoveryReceipt } from './receipt-query'
 import { deriveRecoveryPresentation, deriveRecoveryVerification } from './presentation'
 import { useObservationTime } from '../../shared/utils/useObservationTime'
 import { deriveRecoveryViewModel } from './view-model'
@@ -27,21 +29,6 @@ function hideConfirmationToken<T extends { confirmation_token: string | null }>(
 function outcomeMayBeUnknown(error: unknown): boolean {
   if (!(error instanceof ApiError)) return true
   return error.status === 408 || error.status >= 500 || error.retry === 'same_request' || error.retry === 'wait'
-}
-
-function useSafeRecoveryReceipt(api: ReturnType<typeof useAdminApi>, id: string | undefined, enabled: boolean,
-  captureToken?: (token: string, operationId: string) => void) {
-  const input = id ? { path: { operation_id: id } } : undefined
-  const options = adminQueryOptions(api, 'getRecoveryOperation', input)
-  return useQuery({
-    ...options,
-    queryFn: input === undefined ? skipToken : async ({ signal }) => {
-      const response = await api.read('getRecoveryOperation', input, signal)
-      if (response.confirmation_token) captureToken?.(response.confirmation_token, response.id)
-      return hideConfirmationToken(response)
-    },
-    enabled,
-  })
 }
 
 /** Recovery controller. Confirmation tokens remain in private refs and are never journaled. */
@@ -170,6 +157,17 @@ export function useRecoveryController(active: boolean, activate: () => () => voi
   useEffect(() => {
     if (permission && !checkId && !resetId && latestTrackedRecoveryId && latestTrackedRecoveryId !== dismissedTrackedRecoveryId.current) setCheckId(latestTrackedRecoveryId)
   }, [checkId, permission, resetId, latestTrackedRecoveryId])
+  // Tracked recovery receipts also cover drawdown re-arm actions (same receipt kind).
+  // A re-arm receipt is not a technical recovery review: release it instead of
+  // surfacing a permanent `recovery_check_not_reviewable` lock in this panel.
+  useEffect(() => {
+    if (checkId && checkId === latestTrackedRecoveryId && checkReceipt.data?.id === checkId &&
+        isRearmOperation(checkReceipt.data)) {
+      dismissedTrackedRecoveryId.current = latestTrackedRecoveryId
+      setCheckId(undefined)
+      setCheckedVersion(undefined)
+    }
+  }, [checkId, checkReceipt.data, latestTrackedRecoveryId])
   // The confirmation token is needed only inside this controller. Clear it from the
   // in-memory query cache after reading each receipt; persisted receipt references
   // contain only kind and operation ID.
