@@ -160,13 +160,17 @@ class OKXAccountPolling:
         if late:
             await self._update_orders_fills(late)
 
-    def _fill_pages_for_order(self, order):
+    async def cancel_all(self, timeout_seconds, *, ignore_fill_total=True):
+        return await super().cancel_all(timeout_seconds, ignore_fill_total=ignore_fill_total)
+
+    def _fill_pages_for_order(self, order, *, reconcile=False):
         request = partial(self._request_order_fills, order=order)
         if time() - order.creation_timestamp >= FILL_ARCHIVE_AGE_SECONDS:
             from hummingbot.connector.markets_recorder import MarketsRecorder
 
             recorder = MarketsRecorder.service_recorder_for(self)
-            if recorder is not None and recorder.cleanup_operation_id is not None:
+            if (reconcile or getattr(order, '_terminal_proof_pending', False)
+                    or recorder is not None and recorder.cleanup_operation_id is not None):
                 request = partial(request, archive=True)
         return fill_pages(request, order_id=order.exchange_order_id)
 
@@ -176,7 +180,7 @@ class OKXAccountPolling:
         finally:
             if getattr(order, '_okx_poll_after_submission', False):
                 del order._okx_poll_after_submission
-                if not order.is_done:
+                if order.is_open:
                     self._poll_notifier.set()
 
     def request_fill_confirmation(self, fill_received_ns):

@@ -24,7 +24,6 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.core.event.events import (
-    BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
     FundingPaymentCompletedEvent,
     MarketOrderFailureEvent,
@@ -1628,7 +1627,7 @@ class OkxPerpetualDerivativeTests(
                     "fillSz": str(self._format_amount_to_size(Decimal(order.amount))),
                     "fillPx": "0",
                     "tradeId": "0",
-                    "accFillSz": "323",
+                    "accFillSz": "0",
                     "fillNotionalUsd": "",
                     "fillTime": "0",
                     "fillFee": "0",
@@ -1689,7 +1688,7 @@ class OkxPerpetualDerivativeTests(
                     "fillSz": self._format_amount_to_size(Decimal(order.amount)),
                     "fillPx": str(order.price),
                     "tradeId": self.expected_fill_trade_id,
-                    "accFillSz": "323",
+                    "accFillSz": str(self._format_amount_to_size(order.amount)),
                     "fillNotionalUsd": "",
                     "fillTime": "0",
                     "fillFee": str(-self.expected_fill_fee.flat_fees[0].amount),
@@ -2184,7 +2183,7 @@ class OkxPerpetualDerivativeTests(
                     "posSide": "short" if (order.trade_type == TradeType.SELL and order.position == PositionAction.OPEN)
                     or (order.trade_type == TradeType.BUY and order.position == PositionAction.CLOSE) else "long",
                     "tdMode": "cross",
-                    "accFillSz": "0",
+                    "accFillSz": str(self._format_amount_to_size(order.amount)),
                     "fillPx": str(order.price),
                     "tradeId": "1",
                     "fillSz": str(self._format_amount_to_size(order.amount)),
@@ -2214,6 +2213,7 @@ class OkxPerpetualDerivativeTests(
         resp = self._order_status_request_completely_filled_mock_response(order)
         resp["data"][0]["state"] = "canceled"
         resp["data"][0]["fillSz"] = 0
+        resp["data"][0]["accFillSz"] = "0"
         resp["data"][0]["cum_exec_value"] = 0
         return resp
 
@@ -2221,6 +2221,7 @@ class OkxPerpetualDerivativeTests(
         resp = self._order_status_request_completely_filled_mock_response(order)
         resp["data"][0]["state"] = "live"
         resp["data"][0]["fillSz"] = 0
+        resp["data"][0]["accFillSz"] = "0"
         resp["data"][0]["fillPx"] = 0
         return resp
 
@@ -2734,20 +2735,15 @@ class OkxPerpetualDerivativeTests(
                 order=order,
                 mock_api=mock_api)
 
-        # Since the trade fill update will fail we need to manually set the event
-        # to allow the ClientOrderTracker to process the last status update
-        order.completely_filled_event.set()
         self.run_async_with_timeout(self.exchange._update_order_status())
-        # Execute one more synchronization to ensure the async task that processes the update is finished
-        self.run_async_with_timeout(order.wait_until_completely_filled())
 
         for url in (urls if isinstance(urls, list) else [urls]):
             order_status_request = self._all_executed_requests(mock_api, url)[0]
             self.validate_auth_credentials_present(order_status_request)
             self.validate_order_status_request(order=order, request_call=order_status_request)
 
-        self.assertTrue(order.is_filled)
-        self.assertTrue(order.is_done)
+        self.assertTrue(order.is_open)
+        self.assertTrue(order._terminal_proof_pending)
 
         if self.is_order_fill_http_update_included_in_status_update:
             if trade_url:
@@ -2759,22 +2755,7 @@ class OkxPerpetualDerivativeTests(
 
         self.assertEqual(0, len(self.order_filled_logger.event_log))
 
-        buy_event: BuyOrderCompletedEvent = self.buy_order_completed_logger.event_log[0]
-        self.assertEqual(self.exchange.current_timestamp, buy_event.timestamp)
-        self.assertEqual(order.client_order_id, buy_event.order_id)
-        self.assertEqual(order.base_asset, buy_event.base_asset)
-        self.assertEqual(order.quote_asset, buy_event.quote_asset)
-        self.assertEqual(Decimal(0), buy_event.base_asset_amount)
-        self.assertEqual(Decimal(0), buy_event.quote_asset_amount)
-        self.assertEqual(order.order_type, buy_event.order_type)
-        self.assertEqual(order.exchange_order_id, buy_event.exchange_order_id)
-        self.assertNotIn(order.client_order_id, self.exchange.in_flight_orders)
-        self.assertTrue(
-            self.is_logged(
-                "INFO",
-                f"BUY order {order.client_order_id} completely filled."
-            )
-        )
+        self.assertFalse(self.buy_order_completed_logger.event_log)
 
     @aioresponses()
     def test_update_order_status_when_order_has_not_changed(self, mock_api):

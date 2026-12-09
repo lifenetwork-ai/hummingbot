@@ -1183,7 +1183,7 @@ def test_terminal_local_order_does_not_authorize_ignoring_an_untracked_venue_ord
         row = session.get(Order, order.client_order_id)
         row.creation_pending, row.last_status = False, 'OrderCancelled'
     owned.market.in_flight_orders.clear()
-    owned.owner._open_orders = AsyncMock(return_value=[{'clOrdId': order.client_order_id}])
+    owned.owner._open_orders = AsyncMock(return_value=[dict(clOrdId=order.client_order_id, ordId='123', instId='BTC-USDT', side='buy')])
     owned.market.cancel_all = AsyncMock()
     with pytest.raises(SubmissionBlocked, match='untracked'):
         owned.loop.run_until_complete(owned.owner.reconcile(core))
@@ -1198,7 +1198,7 @@ def test_reconciliation_reads_back_cancellation_before_enabling_strategy(owned):
     order.current_state = OrderState.OPEN
     with owned.manager.get_new_session() as session, session.begin():
         session.get(Order, order.client_order_id).creation_pending = False
-    owned.owner._open_orders = AsyncMock(return_value=[{"clOrdId": order.client_order_id}])
+    owned.owner._open_orders = AsyncMock(return_value=[dict(clOrdId=order.client_order_id, ordId='123', instId='BTC-USDT', side='buy')])
     observed = []
 
     async def refresh(connector, orders, **kwargs):
@@ -1225,6 +1225,7 @@ def test_startup_retries_legacy_terminal_order_until_fills_commit(owned, native_
 
     owner, core = owned.owner, reconciliation_core(owned)
     order = intent(owned)
+    order.creation_timestamp = time.time()
     order.update_exchange_order_id('123')
     order.current_state = OrderState.OPEN
     with owned.manager.get_new_session() as db, db.begin():
@@ -1644,7 +1645,7 @@ def test_startup_readback_retry_keeps_the_original_cancel_ack(owned, monkeypatch
         owner.automatic_recovery.status['phase'] = 'bootstrapping_recovery'
         monkeypatch.setattr(owner.automatic_recovery, 'restore', AsyncMock())
         monkeypatch.setattr(owner.automatic_recovery, 'project', AsyncMock())
-    owner._open_orders = AsyncMock(return_value=[{'clOrdId': order.client_order_id}])
+    owner._open_orders = AsyncMock(return_value=[dict(clOrdId=order.client_order_id, ordId='123', instId='BTC-USDT', side='buy')])
     owned.market.cancel_all = AsyncMock(return_value=[CancellationResult(order.client_order_id, True)])
     reads = 0
 
@@ -1677,7 +1678,7 @@ def test_cold_reconciliation_waits_for_owner_read_while_cancellations_settle(own
     owner.automatic_recovery.status['phase'] = 'bootstrapping_recovery'
     monkeypatch.setattr(owner.automatic_recovery, 'restore', AsyncMock())
     monkeypatch.setattr(owner.automatic_recovery, 'project', AsyncMock())
-    monkeypatch.setattr(owner, '_open_orders', AsyncMock(return_value=[{'clOrdId': order.client_order_id}]))
+    monkeypatch.setattr(owner, '_open_orders', AsyncMock(return_value=[dict(clOrdId=order.client_order_id, ordId='123', instId='BTC-USDT', side='buy')]))
     entered, release = asyncio.Event(), threading.Event()
     execute_read = owner._execute_owner_read
 
@@ -2089,7 +2090,7 @@ def test_observer_prior_halt_finishes_restored_order_reconciliation(owned, monke
 
     async def open_orders(connector):
         await release.wait()
-        return [{'clOrdId': order.client_order_id}]
+        return [dict(clOrdId=order.client_order_id, ordId='123', instId='BTC-USDT', side='buy')]
 
     async def cancel_all(timeout):
         order.current_state = OrderState.CANCELED

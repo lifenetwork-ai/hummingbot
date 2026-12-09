@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 
 from cachetools import TTLCache
 
-from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.engine_diagnostics import observe_spot_quote_open, trace_runtime
@@ -84,8 +84,9 @@ class ClientOrderTracker:
         return self._in_flight_orders
 
     def needs_short_status_poll(self) -> bool:
+        okx = getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
         return any(order.is_open and (getattr(order, '_terminal_proof_pending', False) is True
-                   or getattr(order, '_managed_recovery_order', False) is True
+                   or (okx or getattr(order, '_managed_recovery_order', False) is True)
                    and (order.is_pending_cancel_confirmation or order.client_order_id in self._order_not_found_records))
                    for order in self._in_flight_orders.values())
 
@@ -178,6 +179,8 @@ class ClientOrderTracker:
         for serialized_order in tracking_states.values():
             order = self._restore_order_from_json(serialized_order=serialized_order)
             if order.is_open:
+                if order.order_fills:
+                    order._restored_fill_receipts_pending = True
                 self.start_tracking_order(order)
             elif order.is_failure:
                 # If the order is marked as failed but is still in the tracking states, it was a lost order
@@ -261,6 +264,18 @@ class ClientOrderTracker:
         from hummingbot.core.order_submission_guard import SubmissionBlocked
         recorder = MarketsRecorder.service_recorder_for(self._connector)
         if recorder is None:
+            order = self.fetch_fillable_order(update.client_order_id)
+            if order is not None and getattr(order, '_sqlite_fill_receipts_pending', False):
+                previous = order.order_fills.get(update.trade_id)
+                if previous is not None and previous.exchange_order_id == update.exchange_order_id:
+                    if not previous.same_economics(update):
+                        raise ValueError('Duplicate fill identity has conflicting economic values.')
+                    sqlite = MarketsRecorder.sqlite_recorder_for(self._connector)
+                    if sqlite is not None:
+                        evt = self._filled_event(order, update.fill_base_amount, update.fill_price, update.fee,
+                                                 update.trade_id, update.exchange_order_id, update.fill_timestamp)
+                        sqlite._did_fill_order(MarketEvent.OrderFilled.value, self._connector,
+                                               evt._replace(timestamp=update.fill_timestamp))
             self.process_trade_update(update)
             return
         with recorder.native_order_activity() as owner:
@@ -277,7 +292,10 @@ class ClientOrderTracker:
                     if not previous.same_economics(update):
                         owner.require_recovery('recovery_fill_conflict', component=self._connector.name)
                         raise SubmissionBlocked('recovery_fill_conflict')
-                    if (restore_cleanup_receipt and recorder.cleanup_operation_id is not None
+                    restored = getattr(order, '_restored_fill_receipts_pending', False)
+                    if restored and await recorder.restored_fills_are_durable(self._connector, order):
+                        order._restored_fill_receipts_pending = restored = False
+                    if ((restored or restore_cleanup_receipt and recorder.cleanup_operation_id is not None)
                             and order.exchange_order_id == update.exchange_order_id):
                         async with recorder.native_order_lock(self._connector, owner, operation='fill'):
                             await self.persist_proved_trade(recorder, order, update)
@@ -413,7 +431,9 @@ class ClientOrderTracker:
         tracked_order: Optional[InFlightOrder] = self.fetch_tracked_order(client_order_id=client_order_id)
 
         if tracked_order is not None:
-            if getattr(tracked_order, '_managed_recovery_order', False) is True and tracked_order.exchange_order_id:
+            requires_positive_status = (getattr(tracked_order, '_managed_recovery_order', False) is True
+                                        or recorder is not None and self._connector.name in ('okx', 'okx_perpetual'))
+            if tracked_order.exchange_order_id and requires_positive_status:
                 # OKX can return 51603 for an acknowledged order while its fills
                 # remain visible. Keep its reservation until a positive status arrives.
                 self._order_not_found_records[client_order_id] = 1
@@ -499,7 +519,22 @@ class ClientOrderTracker:
                     self.logger().info(f"Terminal order evidence verified: order_id={tracked_order.client_order_id}")
                     tracked_order._terminal_proof_pending = False
                 proved_fills = tuple(tracked_order.order_fills)
-            if recorder is None and order_update.new_state == OrderState.FILLED and not tracked_order.is_done:
+            okx_terminal = (getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+                            and order_update.new_state in (OrderState.CANCELED, OrderState.FILLED))
+            if recorder is None and okx_terminal:
+                if not self._terminal_fills_complete(tracked_order, order_update):
+                    self._wait_for_terminal_fills(tracked_order)
+                    return
+                sqlite = MarketsRecorder.sqlite_recorder_for(self._connector)
+                if sqlite is not None and not sqlite.order_fills_are_durable(
+                        self._connector, tracked_order.client_order_id, tracked_order.trade_type.name,
+                        tuple(tracked_order.order_fills.values())):
+                    tracked_order._sqlite_fill_receipts_pending = True
+                    self._wait_for_terminal_fills(tracked_order)
+                    return
+                tracked_order._sqlite_fill_receipts_pending = False
+                tracked_order._terminal_proof_pending = False
+            elif recorder is None and order_update.new_state == OrderState.FILLED and not tracked_order.is_done:
                 try:
                     await asyncio.wait_for(
                         tracked_order.wait_until_completely_filled(), timeout=self.TRADE_FILLS_WAIT_TIMEOUT
@@ -535,11 +570,12 @@ class ClientOrderTracker:
                 if cleanup_terminal or native_terminal and proved_fills is None:
                     # The tracker publishes updated totals only after the fill
                     # transaction commits. Keep polling while signed fills lag.
-                    if not self._terminal_fills_complete(order, update):
-                        if not getattr(order, '_terminal_proof_pending', False):
-                            self.logger().warning(f"Terminal order evidence pending: order_id={order.client_order_id}")
-                        order._terminal_proof_pending = True
+                    if (not self._terminal_fills_complete(order, update)
+                            or getattr(order, '_restored_fill_receipts_pending', False)
+                            and not await recorder.restored_fills_are_durable(self._connector, order)):
+                        self._wait_for_terminal_fills(order)
                         return
+                    order._restored_fill_receipts_pending = False
                     order._terminal_proof_pending = False
                 # An unchanged observation needs neither a recorder turn nor
                 # a staged copy. A new venue ID and terminal proofs still
@@ -595,6 +631,11 @@ class ClientOrderTracker:
                     async with recorder.native_order_lock(self._connector, owner):
                         await apply()
 
+    def _wait_for_terminal_fills(self, order):
+        if not getattr(order, '_terminal_proof_pending', False):
+            self.logger().warning(f"Terminal order evidence pending: order_id={order.client_order_id}")
+        order._terminal_proof_pending = True
+
     def _terminal_fills_complete(self, order, update):
         if not update.exchange_order_id or order.exchange_order_id not in (None, update.exchange_order_id):
             return False
@@ -603,24 +644,30 @@ class ClientOrderTracker:
             filled = Decimal(venue_order['accFillSz'])
             if self._connector.name == 'okx_perpetual':
                 filled = self._connector._format_size_to_amount(order.trading_pair, filled)
-            if (not filled.is_finite() or not 0 <= filled <= order.amount or order.executed_amount_base != filled
-                    or (update.new_state == OrderState.FILLED and filled != order.amount)):
+            if not filled.is_finite() or not 0 <= filled <= order.amount or order.executed_amount_base != filled:
                 return False
+            if update.new_state == OrderState.FILLED and filled != order.amount:
+                # OKX can reduce a Spot market order to the available balance.
+                if (self._connector.name != 'okx' or order.order_type != OrderType.MARKET
+                        or venue_order.get('ordType') != 'market' or venue_order.get('tgtCcy') != 'base_ccy'
+                        or not filled or Decimal(venue_order['sz']) != filled):
+                    return False
             return (all(key == fill.trade_id and fill.exchange_order_id == update.exchange_order_id
                         for key, fill in order.order_fills.items())
                     and sum(fill.fill_base_amount for fill in order.order_fills.values()) == filled)
         except (KeyError, ValueError, TypeError, ArithmeticError):
             return False
 
-    @staticmethod
-    def _late_order_update(order, update):
+    def _late_order_update(self, order, update):
         # A local cancel ACK can carry the initial exchange ID, but a late
         # REST or cancel ACK cannot reopen a proved terminal identity.
-        if update.new_state == OrderState.PENDING_CANCEL and order.is_done:
+        okx = getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+        terminal = not order.is_open if okx else order.is_done
+        if update.new_state == OrderState.PENDING_CANCEL and terminal:
             if order.exchange_order_id is None and update.exchange_order_id is not None:
                 order.update_exchange_order_id(update.exchange_order_id)
             return True
-        return (getattr(order, '_managed_terminal_proved', False) is True
+        return ((getattr(order, '_managed_terminal_proved', False) is True or okx)
                 and order.current_state in (OrderState.CANCELED, OrderState.FILLED)
                 and update.new_state != order.current_state)
 

@@ -1,5 +1,6 @@
 """Terminal readback stays bounded, complete and cancellation-safe per order."""
 import asyncio
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -8,6 +9,8 @@ import pytest
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.bot_ownership import PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY, BotOwnership
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 
 
 def fixture_orders(count):
@@ -260,9 +263,15 @@ async def test_waiting_for_local_rejections_leaves_rest_slots_free(confirmed_uns
 async def test_recorder_wait_leaves_rest_slot_free(monkeypatch, paused_write):
     orders, connector = fixture_orders(1)
     other_orders, other_connector = fixture_orders(1)
+    order = InFlightOrder(client_order_id='order', trading_pair='BTC-USDT', order_type=OrderType.LIMIT,
+                          trade_type=TradeType.BUY, amount=Decimal('1'), creation_timestamp=1700000000,
+                          price=Decimal('100'), initial_state=OrderState.OPEN)
+    orders[0] = order
     limiter = asyncio.Semaphore(1)
     entered, release = asyncio.Event(), asyncio.Event()
-    status = SimpleNamespace(exchange_order_id='venue-order')
+    state = OrderState.OPEN if paused_write == 'fill' else OrderState.CANCELED
+    status = OrderUpdate('BTC-USDT', 1700000001, state, order.client_order_id, 'venue-order')
+    other_status = OrderUpdate('BTC-USDT', 1700000001, OrderState.OPEN, other_orders[0].client_order_id, 'other-venue-order')
     fill = SimpleNamespace(trade_id='fill')
     cleanup = paused_write == 'cleanup_fill'
     recorder = SimpleNamespace(cleanup_operation_id='cleanup' if cleanup else None)
@@ -270,9 +279,8 @@ async def test_recorder_wait_leaves_rest_slot_free(monkeypatch, paused_write):
     connector._request_order_status = AsyncMock(return_value=status)
     connector._all_trade_updates_for_order = AsyncMock(return_value=[fill])
     connector._order_tracker.apply_trade_update = AsyncMock()
-    other_connector._request_order_status = AsyncMock(return_value=status)
+    other_connector._request_order_status = AsyncMock(return_value=other_status)
     other_connector._all_trade_updates_for_order = AsyncMock(return_value=[])
-    orders[0].order_fills = {}
 
     async def pages(order, *, strict):
         assert strict and order is orders[0]
@@ -283,20 +291,26 @@ async def test_recorder_wait_leaves_rest_slot_free(monkeypatch, paused_write):
         entered.set()
         await release.wait()
 
+    async def apply_status(update, **kwargs):
+        if paused_write == 'terminal':
+            await blocked()
+        order.update_with_order_update(update)
+
     connector._trade_update_pages = pages
-    if paused_write == 'terminal':
-        connector._order_tracker.process_order_update.side_effect = blocked
-    else:
+    connector._order_tracker.process_order_update.side_effect = apply_status
+    if paused_write != 'terminal':
         connector._order_tracker.apply_trade_update.side_effect = blocked
     first = asyncio.create_task(BotOwnership._refresh_orders(connector, orders, limiter=limiter))
     try:
         await asyncio.wait_for(entered.wait(), 2)
         await asyncio.wait_for(BotOwnership._refresh_orders(other_connector, other_orders, limiter=limiter), 2)
         assert not first.done()
+        assert order.is_open
     finally:
         release.set()
         await first
-    other_connector._order_tracker.process_order_update.assert_awaited_once_with(status)
+    assert order.current_state is state
+    other_connector._order_tracker.process_order_update.assert_awaited_once_with(other_status)
     if cleanup:
         connector._all_trade_updates_for_order.assert_not_awaited()
         connector._order_tracker.process_order_update.assert_awaited_once_with(status, cleanup_history_checked=True)

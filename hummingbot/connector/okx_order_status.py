@@ -7,7 +7,7 @@ from cachetools import TTLCache
 
 from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.trading_rule import s_decimal_max
-from hummingbot.core.data_type.common import PositionAction, TradeType
+from hummingbot.core.data_type.common import PositionAction, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
@@ -89,6 +89,23 @@ def matches_tracked_order(row, order):
     return echo == order.client_order_id
 
 
+def matches_order_market(row, order, *, instrument_suffix='', position_mode=None):
+    if (row.get('instId') != order.trading_pair + instrument_suffix
+            or row.get('side') != order.trade_type.name.lower()):
+        return False
+    if not instrument_suffix:
+        return True
+    leg = row.get('posSide')
+    if leg == 'net':
+        return position_mode != PositionMode.HEDGE
+    if position_mode == PositionMode.ONEWAY or leg not in ('long', 'short'):
+        return False
+    if order.position not in (PositionAction.OPEN, PositionAction.CLOSE):
+        return True
+    long = (order.trade_type == TradeType.BUY) == (order.position == PositionAction.OPEN)
+    return leg == ('long' if long else 'short')
+
+
 def matches_order_creation_time(row, order):
     if order.exchange_order_id:
         return True
@@ -98,7 +115,8 @@ def matches_order_creation_time(row, order):
     return created is not None and created >= int(order.creation_timestamp * 1000)
 
 
-async def apply_order_event(connector, row, states, parse_fill, observe_cancel=None, *, instrument_suffix=None):
+async def apply_order_event(connector, row, states, parse_fill, observe_cancel=None, *, instrument_suffix='',
+                            position_mode=None):
     """Handle one private orders row. A bad row must not drop its siblings."""
     if not isinstance(row, dict):
         connector._poll_notifier.set()
@@ -112,7 +130,7 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
     order = updatable or fillable
     if order is None:
         return
-    if instrument_suffix is not None and row.get('instId') != order.trading_pair + instrument_suffix:
+    if not matches_order_market(row, order, instrument_suffix=instrument_suffix, position_mode=position_mode):
         connector._poll_notifier.set()
         return
     if order.exchange_order_id is None:
@@ -239,6 +257,13 @@ class OKXPriceLimitOrderRejection(OKXOrderRejection):
         super().__init__(client_order_id, f"OKX rejected the order price ({code}).")
 
 
+class OKXInsufficientFundsRejection(OKXOrderRejection):
+    reason_code = 'exchange_insufficient_funds'
+
+    def __init__(self, client_order_id):
+        super().__init__(client_order_id, 'OKX rejected the order for insufficient funds (51008).')
+
+
 def check_order_submission(response, client_order_id):
     """Return a correlated ACK or raise, preserving explicit pre-admission rejections."""
     rows = response.get("data") if isinstance(response, dict) else None
@@ -255,6 +280,8 @@ def check_order_submission(response, client_order_id):
             raise OKXExpiredOrderRejection(client_order_id, code)
         if code in _PRICE_LIMIT_ORDER_CODES:
             raise OKXPriceLimitOrderRejection(client_order_id, code)
+        if code == '51008':
+            raise OKXInsufficientFundsRejection(client_order_id)
     raise IOError(f"Unconfirmed OKX order submission (code={envelope}, sCode={code}).")
 
 

@@ -64,7 +64,8 @@ def main():
         tracker.start_tracking_order(terminal_order)
         market.current_timestamp = 1700000001
         state = OrderState.OPEN if mode == 'async-ack' else OrderState.CANCELED
-        update = OrderUpdate('BTC-USDT', 1700000001, state, 'order-1', 'exchange-1')
+        evidence = {'venue_order': {'state': 'canceled', 'accFillSz': '0'}} if state == OrderState.CANCELED else None
+        update = OrderUpdate('BTC-USDT', 1700000001, state, 'order-1', 'exchange-1', evidence)
     if mode == 'async-intent':
         new_order = InFlightOrder('order-1', 'BTC-USDT', OrderType.LIMIT, TradeType.BUY,
                                   Decimal('.1'), 1700000000, Decimal('100'))

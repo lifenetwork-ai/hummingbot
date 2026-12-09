@@ -272,7 +272,7 @@ async def test_readiness_fix_preserves_bounded_exchange_reconciliation(readiness
     if phase == 'open_orders_read':
         item.owner._open_orders.side_effect = blocked
     else:
-        item.connector.in_flight_orders['order'] = SimpleNamespace(is_done=False)
+        item.connector.in_flight_orders['order'] = SimpleNamespace(is_open=True)
         item.connector.cancel_all.side_effect = blocked
     with pytest.raises(asyncio.TimeoutError):
         await wait_for(item.owner.reconcile(item.core), 1)
@@ -289,7 +289,7 @@ async def test_reconciliation_cancel_distinguishes_readonly_startup_from_uncerta
     async def blocked(*args, **kwargs):
         entered.set()
         await asyncio.Event().wait()
-    order = SimpleNamespace(is_done=False)
+    order = SimpleNamespace(is_open=True)
     connector = SimpleNamespace(ready=phase != 'readiness', in_flight_orders={'order': order} if halt else {},
                                 cancel_all=blocked)
     owner = BotOwnership(MagicMock(), 'test')

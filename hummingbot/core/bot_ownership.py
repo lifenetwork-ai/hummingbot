@@ -2243,7 +2243,8 @@ class BotOwnership:
 
             # Query the dedicated account's complete open-order set. Unknown client
             # IDs require reconciliation; never cancel another writer's orders blindly.
-            known = {order_id for connector in self.connectors.values() for order_id in connector.in_flight_orders}
+            known = {identity: (connector, order) for connector in self.connectors.values()
+                     for identity, order in connector.in_flight_orders.items()}
             connectors = tuple(self.connectors.values())
 
             async def read_open_orders():
@@ -2271,22 +2272,22 @@ class BotOwnership:
                             if not (self.automatic_recovery.isolated
                                     and order.client_order_id in self.automatic_recovery.quarantined)]
                 await retry_startup_read(self._refresh_orders, connector, restored, proof=True)
-                if any(not order.is_done for order in restored):
+                if any(order.is_open for order in restored):
                     # Once a cancellation may have reached the exchange, an
                     # interrupted reconciliation still requires recovery.
                     may_have_exchange_effects = True
                     if self.automatic_recovery.isolated:
                         for order in restored:
-                            if not order.is_done:
+                            if order.is_open:
                                 connector.cancel(order.trading_pair, order.client_order_id)
                     else:
                         await connector.cancel_all(5)
-                    while any(not order.is_done for order in restored):
+                    while any(order.is_open for order in restored):
                         await self._read_owner_async(identity_only=True)
                         # Retry readback in place so a failed GET never replays
                         # the cancellation batch while terminal evidence settles.
                         await retry_startup_read(self._refresh_orders, connector,
-                                                 [order for order in restored if not order.is_done], proof=True)
+                                                 [order for order in restored if order.is_open], proof=True)
                         await asyncio.sleep(0.1)
                 if hasattr(connector, "_update_positions") and not isinstance(connector, OkxPerpetualDerivative):
                     await retry_startup_read(connector._update_positions)
@@ -2495,6 +2496,7 @@ class BotOwnership:
     async def _refresh_orders(connector, orders, *, limiter=None, terminal_guard=None, local_rejection=None,
                               wait_for_local_rejection=None, cancellation=None, worker_limit=3, retry_deadline=None):
         from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.connector.okx_account_poll import OKXAccountPolling
         from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 
         # Failed maker attempts remain part of terminal checkpoint proof. Read
@@ -2530,7 +2532,10 @@ class BotOwnership:
                 await BotOwnership._refresh_cleanup_fills(connector, order, recorder, limiter)
                 await connector._order_tracker.process_order_update(status, cleanup_history_checked=True)
                 return None
-            fills = await shutdown_order_read(connector._all_trade_updates_for_order, order,
+            read_fills = connector._all_trade_updates_for_order
+            if isinstance(connector, OKXAccountPolling):
+                read_fills = partial(read_fills, reconcile=True)
+            fills = await shutdown_order_read(read_fills, order,
                                               deadline=retry_deadline, timeout=5, limiter=limiter)
             recorder = MarketsRecorder.service_recorder_for(connector)
             for fill in fills:
@@ -2540,13 +2545,17 @@ class BotOwnership:
                     connector._order_tracker.process_trade_update(fill)
             # Apply fills before terminal state for each individual order.
             await connector._order_tracker.process_order_update(status)
-            if recorder is not None and order.is_open and status.new_state in (OrderState.CANCELED, OrderState.FILLED):
+            if (retry_deadline is None and recorder is not None and order.is_open
+                    and status.new_state in (OrderState.CANCELED, OrderState.FILLED)):
+                # Startup retries this read as a unit. Shutdown already loops
+                # over open orders within its deadline, so a proof still in
+                # flight on the private stream must not abort that drain.
                 raise TimeoutError('OKX terminal fill evidence is incomplete.')
             return None
 
         async def refresh():
             for order in pending:
-                if cancellation is not None and not (order.is_done and order.exchange_order_id):
+                if cancellation is not None and (order.is_open or not order.exchange_order_id):
                     # Live or unacknowledged orders still need the cancel
                     # barrier. A waiter must not consume a shared read slot.
                     await asyncio.shield(cancellation)
@@ -2588,7 +2597,8 @@ class BotOwnership:
             code = str(response.get("code")) if isinstance(response, dict) else None
             if code == OKX_RATE_LIMIT_CODE:
                 raise OKXRateLimitError("OKX rate limited the open-order reconciliation request.")
-            if code != "0" or not isinstance(response.get("data"), list):
+            if (code != "0" or not isinstance(response.get("data"), list)
+                    or any(not isinstance(row, dict) for row in response["data"])):
                 raise SubmissionBlocked("Open-order reconciliation response is invalid.")
             page = response["data"]
             if len(page) > 100:
@@ -2843,18 +2853,18 @@ class BotOwnership:
                     remote_orders.append(order)
                 if remote_orders:
                     if cancellation is not None:
-                        remote_orders.sort(key=lambda order: not (order.is_done and order.exchange_order_id))
+                        remote_orders.sort(key=lambda order: order.is_open or not order.exchange_order_id)
                     await self._refresh_orders(connector, remote_orders, limiter=limiter,
                                                terminal_guard=self.spot_outflow, local_rejection=local_rejection,
                                                wait_for_local_rejection=wait_for_local_rejection, cancellation=cancellation,
                                                worker_limit=proof_workers, retry_deadline=deadline)
                 if cancellation is not None:
                     await asyncio.shield(cancellation)
-                while any(not order.is_done and order.client_order_id not in deferred for order in orders):
+                while any(order.is_open and order.client_order_id not in deferred for order in orders):
                     await self._read_owner_async(identity_only=True)
                     await asyncio.sleep(0.1)
                     await self._refresh_orders(connector, [order for order in orders
-                                                           if not order.is_done and order.client_order_id not in deferred],
+                                                           if order.is_open and order.client_order_id not in deferred],
                                                limiter=limiter, local_rejection=local_rejection,
                                                wait_for_local_rejection=wait_for_local_rejection,
                                                worker_limit=proof_workers, retry_deadline=deadline)

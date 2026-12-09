@@ -639,6 +639,53 @@ class OkxExchangeTests(OKXOrderCreationMock, AbstractExchangeConnectorTests.Exch
                      callback=callback)
         return [url]
 
+    @aioresponses()
+    async def test_update_order_status_when_filled_correctly_processed_even_when_trade_fill_update_fails(self, mock_api):
+        self.exchange._set_current_timestamp(1640780000)
+
+        self.exchange.start_tracking_order(
+            order_id=self.client_order_id_prefix + "1",
+            exchange_order_id=str(self.expected_exchange_order_id),
+            trading_pair=self.trading_pair,
+            order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY,
+            price=Decimal("10000"),
+            amount=Decimal("1"),
+        )
+        order: InFlightOrder = self.exchange.in_flight_orders[self.client_order_id_prefix + "1"]
+
+        if self.is_order_fill_http_update_included_in_status_update:
+            trade_url = self.configure_erroneous_http_fill_trade_response(
+                order=order,
+                mock_api=mock_api)
+
+        urls = self.configure_completely_filled_order_status_response(
+            order=order,
+            mock_api=mock_api)
+
+        await self.exchange._update_order_status()
+        await asyncio.sleep(0)
+
+        for url in (urls if isinstance(urls, list) else [urls]):
+            order_status_request = self._all_executed_requests(mock_api, url)[0]
+            self.validate_auth_credentials_present(order_status_request)
+            self.validate_order_status_request(order=order, request_call=order_status_request)
+
+        self.assertTrue(order.is_open)
+        self.assertTrue(order._terminal_proof_pending)
+
+        if self.is_order_fill_http_update_included_in_status_update:
+            if trade_url:
+                trades_request = self._all_executed_requests(mock_api, trade_url)[0]
+                self.validate_auth_credentials_present(trades_request)
+                self.validate_trades_request(
+                    order=order,
+                    request_call=trades_request)
+
+        self.assertEqual(0, len(self.order_filled_logger.event_log))
+
+        self.assertFalse(self.buy_order_completed_logger.event_log)
+
     def configure_completely_filled_order_status_response(
             self,
             order: InFlightOrder,
@@ -812,7 +859,7 @@ class OkxExchangeTests(OKXOrderCreationMock, AbstractExchangeConnectorTests.Exch
                     "fillSz": "0",
                     "fillPx": "0",
                     "tradeId": "0",
-                    "accFillSz": "323",
+                    "accFillSz": "0",
                     "fillNotionalUsd": "",
                     "fillTime": "0",
                     "fillFee": "0",
@@ -872,7 +919,7 @@ class OkxExchangeTests(OKXOrderCreationMock, AbstractExchangeConnectorTests.Exch
                     "fillSz": "",
                     "fillPx": "",
                     "tradeId": "",
-                    "accFillSz": "323",
+                    "accFillSz": str(order.amount),
                     "fillNotionalUsd": "",
                     "fillTime": "0",
                     "fillFee": str(-self.expected_fill_fee.flat_fees[0].amount),
@@ -1047,7 +1094,7 @@ class OkxExchangeTests(OKXOrderCreationMock, AbstractExchangeConnectorTests.Exch
                     "side": order.trade_type.name.lower(),
                     "posSide": "long",
                     "tdMode": "isolated",
-                    "accFillSz": "0",
+                    "accFillSz": str(order.amount),
                     "fillPx": "0",
                     "tradeId": "1",
                     "fillSz": str(order.amount),

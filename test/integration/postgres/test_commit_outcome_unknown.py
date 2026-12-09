@@ -101,7 +101,8 @@ def test_terminal_commit_loss_has_one_durable_outcome_after_restart(recording, c
     market.trigger_event.side_effect = record_terminal
     recorder.restore_market_states('test.yml', market)
     assert ('order-1' in tracker.active_orders) is not committed
-    update = OrderUpdate('BTC-USDT', 1700000002, OrderState.CANCELED, 'order-1', 'exchange-1')
+    update = OrderUpdate('BTC-USDT', 1700000002, OrderState.CANCELED, 'order-1', 'exchange-1',
+                         {'venue_order': {'state': 'canceled', 'accFillSz': '0'}})
     for _ in range(2):
         loop.run_until_complete(tracker.process_order_update(update))
     assert market.trigger_event.call_count == int(not committed)

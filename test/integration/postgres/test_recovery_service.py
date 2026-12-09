@@ -30,6 +30,7 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
         pytest.param(True, False, 1, False, True, False, True, False, False, False, id='spot-sell-price-limit'),
         pytest.param(True, False, 1, False, True, False, True, True, False, False, id='halted-price-limit-after-failed-start'),
         pytest.param(True, False, 1, False, False, False, False, False, True, False, id='spot-buy-lost-receipt'),
+        pytest.param(True, False, 1, False, False, False, False, False, False, True, id='spot-buy-gateway-timeout'),
         pytest.param(True, False, 1, False, True, False, False, False, False, True, id='spot-sell-gateway-timeout'),
         pytest.param(True, False, 1, True, True, False, False, False, False, True, id='spot-sell-gateway-timeout-with-recovered-buy-fill'),
     ],
@@ -39,6 +40,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         rollover_terminal, price_rejected, failed_start, lost_buy_receipt, gateway_timeout):
     uncertain = bool(uncertain_count)
     batch = uncertain_count > 1
+    buy_without_response = lost_buy_receipt or (gateway_timeout and not sell_last)
     deferred_fills = pending_fills and uncertain
     rollover_halt = bool(rollover_terminal)
     halted_review = rollover_halt or failed_start
@@ -55,7 +57,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         orders_path = tmp_path / 'native-terminal-orders.json'
         orders_path.write_text('{}')
         monkeypatch.setenv('HBOT_OFFLINE_RECOVERY_ORDERS', str(orders_path))
-    if pending_fills or sell_last or lost_buy_receipt:
+    if pending_fills or sell_last or buy_without_response:
         fills_path = tmp_path / 'native-fills.json'
         fills_path.write_text('[]')
         monkeypatch.setenv('HBOT_OFFLINE_RECOVERY_FILLS', str(fills_path))
@@ -249,10 +251,10 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             if halted_review:
                 assert state.read()['recovery_state']['halt']
             orders_path.write_text(json.dumps(native_orders))
-            if sell_last or lost_buy_receipt:
+            if sell_last or buy_without_response:
                 fill = dict(billId='1', tradeId='2', ordId='3', clOrdId=identity, instId='BTC-USDT',
                             side='sell' if sell_last else 'buy', ts=str(int(time.time() * 1000) - 1000))
-                if lost_buy_receipt:
+                if buy_without_response:
                     fill.pop('clOrdId')  # The account scan must detect even unattributed fills.
                 fills_path.write_text(json.dumps([fill, *native_fills]))
                 code, late_fill = call(port, '/recovery/reset', key='late-fill', body=payload)
@@ -327,7 +329,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         eventually(lambda: state.read()['owner_uuid'] and state.read()['status'].get('phase') == 'stopped')
         assert state.read()['control_version'] == 2 and state.read()['desired_state'] == 'stopped'
         assert not state.read()['recovery_state'].get('halt') and not state.read()['status']['running']
-        if lost_buy_receipt:
+        if buy_without_response:
             status_code, status = call(port, '/status')
             assert status_code == 200 and status['actions']['start']['allowed'], status
         if deferred_fills:

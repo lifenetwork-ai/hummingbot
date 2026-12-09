@@ -48,7 +48,7 @@ def retryable_order_read_error(error):
         return False
     if isinstance(error, (ConnectionError, TimeoutError, ClientConnectionError, ClientPayloadError, OKXRateLimitError)):
         return True
-    return isinstance(error, (OSError, ClientResponseError)) and http_status(error) in (408, 429, 502, 503, 504)
+    return retryable_http_error(error)
 
 
 async def shutdown_order_read(fetch, *args, deadline=None, timeout=None, limiter=None, **kwargs):

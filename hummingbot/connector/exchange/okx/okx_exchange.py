@@ -24,6 +24,7 @@ from hummingbot.connector.okx_order_status import (
     cancel_status_code,
     check_order_submission,
     fill_timestamp,
+    matches_order_market,
     max_limit_order_size,
     order_status_data,
     order_update_evidence,
@@ -400,15 +401,15 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                 **({"limit": str(limit)} if limit is not None else {})},
             is_auth_required=True)
 
-    async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
+    async def _all_trade_updates_for_order(self, order: InFlightOrder, *, reconcile=False) -> List[TradeUpdate]:
         trade_updates = []
-        async for page in self._trade_update_pages(order):
+        async for page in self._trade_update_pages(order, reconcile=reconcile):
             trade_updates.extend(page)
         return trade_updates
 
-    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False):
+    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False, reconcile=False):
         if order.exchange_order_id is not None:
-            async for page in self._fill_pages_for_order(order):
+            async for page in self._fill_pages_for_order(order, reconcile=reconcile):
                 updates, invalid = [], 0
                 for row in page:
                     try:
@@ -466,8 +467,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             update = self._order_update_from_data(tracked_order, order_data)
             return update._replace(misc_updates={**(update.misc_updates or {}), 'venue_order': order_data, 'spot_terminal_history': True})
         validate_cleanup_order(self, tracked_order, order_data)
-        if (order_data.get('instId') != tracked_order.trading_pair
-                or order_data.get('side') != tracked_order.trade_type.name.lower()):
+        if not matches_order_market(order_data, tracked_order):
             raise IOError('OKX Spot order status did not match the requested instrument or side.')
         return self._order_update_from_data(tracked_order, order_data)
 

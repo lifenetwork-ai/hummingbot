@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import partial
 from itertools import islice
 from shutil import move
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
@@ -24,7 +25,7 @@ from hummingbot import data_path
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.utils import TradeFillOrderDetails
-from hummingbot.core.data_type.common import PriceType
+from hummingbot.core.data_type.common import OrderType, PriceType
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.engine_diagnostics import submission_timing, timed_submission_lock, trace_runtime
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
@@ -166,6 +167,14 @@ class MarketsRecorder:
         recorder = cls._shared_instance
         if (recorder is not None and market in recorder._markets and market.name in ('okx', 'okx_perpetual')
                 and recorder.durable_position_checkpoints and postgres_requested()):
+            return recorder
+        return None
+
+    @classmethod
+    def sqlite_recorder_for(cls, market):
+        recorder = cls._shared_instance
+        if (recorder is not None and market in recorder._markets
+                and recorder.sql_manager.engine.dialect.name == 'sqlite'):
             return recorder
         return None
 
@@ -1674,6 +1683,14 @@ class MarketsRecorder:
         except (KeyError, TypeError, ValueError, ArithmeticError):
             return False
 
+    def _stored_fill_values(self, amount, price):
+        dialect = self._sql_manager.engine.dialect
+        if dialect.name == 'sqlite':
+            amount_type, price_type = TradeFill.amount.type, TradeFill.price.type
+            amount = amount_type.process_result_value(amount_type.process_bind_param(amount, dialect), dialect)
+            price = price_type.process_result_value(price_type.process_bind_param(price, dialect), dialect)
+        return amount, price
+
     def _did_fill_order(self,
                         event_tag: int,
                         market: ConnectorBase,
@@ -1725,8 +1742,9 @@ class MarketsRecorder:
         config_file_path, _ = self._event_configuration(session, market, order_record)
         existing_fill = session.get(TradeFill, (market.display_name, order_id, evt.exchange_trade_id))
         if existing_fill is not None:
-            if (existing_fill.symbol != evt.trading_pair or existing_fill.price != evt.price
-                    or existing_fill.amount != evt.amount or existing_fill.trade_type != evt.trade_type.name
+            amount, price = self._stored_fill_values(evt.amount, evt.price)
+            if (existing_fill.symbol != evt.trading_pair or existing_fill.price != price
+                    or existing_fill.amount != amount or existing_fill.trade_type != evt.trade_type.name
                     or not self._same_trade_fee(existing_fill.trade_fee, evt.trade_fee.to_json())):
                 raise ValueError("Duplicate fill identity has conflicting economic values.")
             if save_tracking:
@@ -2110,6 +2128,26 @@ class MarketsRecorder:
 
         return await asyncio.to_thread(read)
 
+    def order_fills_are_durable(self, market, order_id, side, trades):
+        from hummingbot.core.automatic_recovery import durable_fills
+
+        if not self.durable_position_checkpoints:
+            normalized = []
+            for trade in trades:
+                amount, price = self._stored_fill_values(trade.fill_base_amount, trade.fill_price)
+                normalized.append(trade._replace(fill_base_amount=amount, fill_price=price))
+            trades = normalized
+        with self._sql_manager.get_new_session() as session:
+            return durable_fills(session, order_id, trades, missing_ok=True, market=market.display_name, trade_type=side)
+
+    async def restored_fills_are_durable(self, market, order):
+        durable, cancelled = await self._drain_order_write(partial(
+            self.order_fills_are_durable, market, order.client_order_id, order.trade_type.name,
+            tuple(order.order_fills.values())))
+        if cancelled is not None:
+            raise cancelled
+        return durable
+
     @trace_runtime('order.terminal', order_parameter='evt')
     def _stage_order_status(self, session, event_tag, market, evt, *, tracking_states=None, coalesce_snapshot=False,
                             batch_orders=None, cleanup_terminal=False):
@@ -2144,8 +2182,12 @@ class MarketsRecorder:
             config_file_path, _ = self._event_configuration(session, market, order_record)
             # A terminal update can arrive after a local cancel moved the
             # tracker out of PENDING_CREATE, without a durable Created event.
-            pending_completion = (completed and order_record.creation_pending
-                                  and getattr(evt, "base_asset_amount", None) == order_record.amount)
+            terminal_amount = getattr(evt, 'base_asset_amount', None) if completed else None
+            pending_completion = (terminal_amount is not None and order_record.creation_pending
+                                  and (terminal_amount == order_record.amount
+                                       or market.name == 'okx' and order_record.order_type == 'MARKET'
+                                       and getattr(evt, 'order_type', None) == OrderType.MARKET
+                                       and 0 < terminal_amount < order_record.amount))
             if has_terminal_identity and (canceled or pending_completion):
                 if (order_record.market != market.display_name or order_record.config_file_path != config_file_path
                         or (order_record.exchange_order_id and order_record.exchange_order_id != exchange_id)):
@@ -2160,7 +2202,7 @@ class MarketsRecorder:
                     trade_type = "BUY" if event_type == MarketEvent.BuyOrderCompleted else "SELL"
                     committed_amount = session.scalar(select(func.sum(TradeFill.amount)).where(
                         TradeFill.market == order_record.market, TradeFill.order_id == order_id, TradeFill.trade_type == trade_type))
-                    can_resolve = committed_amount == order_record.amount
+                    can_resolve = committed_amount == terminal_amount
                 if can_resolve:
                     order_record.exchange_order_id = exchange_id
                     order_record.creation_pending = False

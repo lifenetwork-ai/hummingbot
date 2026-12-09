@@ -453,12 +453,6 @@ class ExchangePyBase(ExchangeBase, ABC):
             **kwargs,
         )
         order = self._order_tracker.active_orders[order_id]
-        if not price or price.is_nan() or price == s_decimal_0:
-            current_price: Decimal = self.get_price(trading_pair, False)
-            notional_size = current_price * quantized_amount
-        else:
-            notional_size = price * quantized_amount
-
         if order_type not in self.supported_order_types():
             self.logger().error(f"{order_type} is not in the list of supported order types")
             self._update_order_after_failure(
@@ -473,7 +467,16 @@ class ExchangePyBase(ExchangeBase, ABC):
                                      f"for the pair {trading_pair}. The order will not be created."))
             return
 
-        elif notional_size < trading_rule.min_notional_size:
+        try:
+            reference_price = self.get_price(trading_pair, False) if not price or price.is_nan() else price
+            if not reference_price.is_finite() or reference_price <= s_decimal_0:
+                raise ValueError(f"No usable reference price for {trading_pair}.")
+            notional_size = reference_price * quantized_amount
+        except (ArithmeticError, OSError, ValueError) as error:
+            await self._update_order_after_failure(order_id=order_id, trading_pair=trading_pair, exception=error)
+            return
+
+        if notional_size < trading_rule.min_notional_size:
             self._update_order_after_failure(
                 order_id=order_id, trading_pair=trading_pair,
                 exception=ValueError(f"Order notional {notional_size} is lower than minimum notional size {trading_rule.min_notional_size}"
@@ -629,10 +632,11 @@ class ExchangePyBase(ExchangeBase, ABC):
             misc_updates['error_message'] = str(exception)
             misc_updates['error_type'] = exception.__class__.__name__
 
+        timestamp = self.current_timestamp
         order_update: OrderUpdate = OrderUpdate(
             client_order_id=order_id,
             trading_pair=trading_pair,
-            update_timestamp=self.current_timestamp,
+            update_timestamp=timestamp if timestamp is not None and math.isfinite(timestamp) else self._time(),
             new_state=OrderState.FAILED,
             misc_updates=misc_updates
         )
@@ -714,8 +718,9 @@ class ExchangePyBase(ExchangeBase, ABC):
             return cancelled
         confirmed_cancel = self.is_cancel_request_in_exchange_synchronous and not managed_terminal_order(order)
         # Locally FAILED lost orders still need their confirmed cancel recorded by the tracker.
-        if order.is_done and (not confirmed_cancel or
-                              self._order_tracker.fetch_lost_order(client_order_id=order.client_order_id) is not order):
+        terminal = not order.is_open if self.name in ('okx', 'okx_perpetual') else order.is_done
+        if terminal and (not confirmed_cancel or
+                         self._order_tracker.fetch_lost_order(client_order_id=order.client_order_id) is not order):
             return cancelled
         update_timestamp = self.current_timestamp
         if update_timestamp is None or math.isnan(update_timestamp):

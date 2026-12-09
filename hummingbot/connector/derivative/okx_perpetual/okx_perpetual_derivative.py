@@ -43,6 +43,7 @@ from hummingbot.connector.okx_order_status import (
     check_order_submission,
     fill_pages,
     fill_timestamp,
+    matches_order_market,
     matches_tracked_order,
     max_limit_order_size,
     order_status_data,
@@ -208,6 +209,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
     @property
     def funding_fee_poll_interval(self) -> int:
         return 120
+
+    @property
+    def order_position_mode(self):
+        # One-way is also the default before the first signed account read.
+        return self._confirmed_position_mode or (PositionMode.HEDGE if self.position_mode == PositionMode.HEDGE else None)
 
     def _format_amount_to_size(self, trading_pair, amount: Decimal) -> Decimal:
         return amount / self._contract_sizes[trading_pair]
@@ -382,6 +388,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 data["posSide"] = "short" if trade_type is TradeType.BUY else "long"
         else:
             data["posSide"] = "net"
+            if position_action == PositionAction.CLOSE:
+                data["reduceOnly"] = True
 
         response = await self._api_post(
             path_url=CONSTANTS.REST_PLACE_ACTIVE_ORDER[CONSTANTS.ENDPOINT],
@@ -546,15 +554,15 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             trading_pair=order.trading_pair,
         )
 
-    async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
+    async def _all_trade_updates_for_order(self, order: InFlightOrder, *, reconcile=False) -> List[TradeUpdate]:
         trade_updates = []
-        async for page in self._trade_update_pages(order):
+        async for page in self._trade_update_pages(order, reconcile=reconcile):
             trade_updates.extend(page)
         return trade_updates
 
-    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False):
+    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False, reconcile=False):
         if order.exchange_order_id is not None:
-            async for page in self._fill_pages_for_order(order):
+            async for page in self._fill_pages_for_order(order, reconcile=reconcile):
                 updates = []
                 for row in page:
                     try:
@@ -568,9 +576,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
     def _parse_trade_update(self, trade_msg: Dict, tracked_order: InFlightOrder) -> TradeUpdate:
         position_side = trade_msg["posSide"]
         if (not matches_tracked_order(trade_msg, tracked_order)
-                or trade_msg.get('instId') != tracked_order.trading_pair + '-SWAP'
-                or trade_msg.get('side') != tracked_order.trade_type.name.lower()
-                or position_side not in ('long', 'short', 'net')):
+                or not matches_order_market(trade_msg, tracked_order, instrument_suffix='-SWAP',
+                                            position_mode=self.order_position_mode)):
             raise ValueError("OKX perpetual fill does not match the tracked order")
         position_action = tracked_order.position
         if position_side != 'net':
@@ -579,8 +586,6 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             if position_action not in (PositionAction.NIL, action):
                 raise ValueError("OKX perpetual fill conflicts with the tracked hedge leg")
             position_action = action
-        elif self.position_mode == PositionMode.HEDGE:
-            raise ValueError("Net fill cannot confirm an OKX hedge order")
         elif position_action == PositionAction.NIL:
             position_action = PositionAction.CLOSE
 
@@ -617,8 +622,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
         order_data = order_status_data(updated_order_data, tracked_order)
         validate_cleanup_order(self, tracked_order, order_data)
-        if order_data.get('instId') != f'{tracked_order.trading_pair}-SWAP':
-            raise IOError('OKX perpetual order status did not match the requested instrument.')
+        if not matches_order_market(order_data, tracked_order, instrument_suffix='-SWAP',
+                                    position_mode=self.order_position_mode):
+            raise IOError('OKX perpetual order status did not match the requested instrument, side or position leg.')
         new_state = CONSTANTS.ORDER_STATE[order_data["state"]]
 
         order_update = OrderUpdate(
@@ -758,14 +764,21 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
     async def reconcile_position_snapshot(self):
         """Require a fresh, complete signed read before comparing restored exposure."""
         async with self._set_position_mode_lock:
-            if self._confirmed_position_mode is None and not self._position_mode_versions:
-                mode = await self._fetch_account_position_mode()
-                if mode is None:
-                    raise SubmissionBlocked('OKX perpetual account position mode is unavailable.')
-                if mode != self.position_mode and self.account_positions:
-                    raise SubmissionBlocked('OKX perpetual account position mode changed with tracked positions.')
-                self._perpetual_trading.set_position_mode(mode)
-            await self._update_positions(require_snapshot=True)
+            async with self._position_read_lock:
+                if self._confirmed_position_mode is None and not self._position_mode_versions:
+                    mode = await self._fetch_account_position_mode()
+                    if mode is None:
+                        raise SubmissionBlocked('OKX perpetual account position mode is unavailable.')
+                    if mode != self.position_mode:
+                        if self._position_mode_versions:
+                            raise TimeoutError('OKX perpetual position mode observations changed during reconciliation.')
+                        # Quantities read before mode confirmation are provisional.
+                        # Keep them visible until a complete signed snapshot replaces them.
+                        for pair in self.trading_pairs:
+                            self._invalidate_position_evidence(pair)
+                        self._perpetual_trading.set_position_mode(mode)
+                self._fill_confirmation_pending = False
+                await self._read_positions(require_snapshot=True)
             return self.position_mode, frozenset(self.trading_pairs), self._position_mode_versions.copy()
 
     def position_snapshot_is_current(self, proof):
@@ -1218,7 +1231,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     async def _process_order_event_message(self, order_msg: Dict[str, Any]):
         await apply_order_event(self, order_msg, CONSTANTS.ORDER_STATE, lambda order, fill: self._parse_trade_update(fill, order),
-                                self._observe_post_only_close_cancel, instrument_suffix='-SWAP')
+                                self._observe_post_only_close_cancel, instrument_suffix='-SWAP',
+                                position_mode=self.order_position_mode)
 
     def _process_wallet_event_message(self, wallet_msg: Dict[str, Any]):
         """

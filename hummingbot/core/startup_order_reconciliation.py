@@ -7,7 +7,14 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
-from hummingbot.connector.okx_order_status import OKX_RATE_LIMIT_CODE, OKXRateLimitError, order_status_data
+from hummingbot.connector.okx_order_status import (
+    OKX_RATE_LIMIT_CODE,
+    OKXRateLimitError,
+    matches_order_creation_time,
+    matches_order_market,
+    matches_tracked_order,
+    order_status_data,
+)
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
@@ -110,7 +117,21 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
     both their status and fill views must agree before AND after they disappear.
     Return whether that visibility wait occurred.
     """
-    unknown = [item for item in open_orders if item.get('clOrdId') not in known]
+    def unknown_orders(items):
+        unknown = []
+        for item in items:
+            tracked = known.get(item.get('clOrdId'))
+            if tracked is not None:
+                market, order = tracked
+                suffix = '-SWAP' if market.name == 'okx_perpetual' else ''
+                if (matches_tracked_order(item, order) and matches_order_creation_time(item, order)
+                        and matches_order_market(item, order, instrument_suffix=suffix,
+                                                 position_mode=getattr(market, 'order_position_mode', None))):
+                    continue
+            unknown.append(item)
+        return unknown
+
+    unknown = unknown_orders(open_orders)
     if not unknown:
         return False
     original = unknown
@@ -144,7 +165,7 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
             await owner._read_owner_async(identity_only=True)
             await asyncio.sleep(CANCEL_VISIBILITY_INTERVAL)
             open_orders = await read(owner._open_orders, connector)
-            unknown = [item for item in open_orders if item.get('clOrdId') not in known]
+            unknown = unknown_orders(open_orders)
             if not unknown:
                 if (await asyncio.to_thread(_canceled_without_local_fills, owner, manager, original) != proof
                         or not await _venue_canceled_without_fills(owner, connector, proof, read)):

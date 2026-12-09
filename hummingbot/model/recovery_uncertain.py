@@ -171,7 +171,7 @@ def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, r
     statuses = (200, 429, 500, 503) if side == 'SELL' else (429, 500, 503)
     # A bare gateway timeout carries no venue order outcome. The journaled
     # send window and independent venue proof still apply in full.
-    gateway_timeout = (side == 'SELL' and isinstance(receipt, dict) and receipt.get('http_status') == 504
+    gateway_timeout = (isinstance(receipt, dict) and receipt.get('http_status') == 504
                        and receipt.get('code', '') == '' and 'order' not in receipt)
     _require(price_rejected or receipt is None or gateway_timeout or (isinstance(receipt, dict)
              and receipt.get('code') == '50013' and receipt.get('http_status') in statuses and not receipt.get('order')))
