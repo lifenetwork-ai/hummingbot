@@ -31,13 +31,11 @@ from hummingbot.connector.okx_account_observations import (
     refresh_account_balances,
     venue_update_ms,
 )
-from hummingbot.connector.okx_account_poll import OKXAccountPolling
+from hummingbot.connector.okx_account_poll import OKXAccountPolling, swap_contract_size
 from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
-    OKX_RATE_LIMIT_CODE,
     OKXFillHistoryIncomplete,
     OKXOrderNotFoundError,
-    OKXRateLimitError,
     apply_order_event,
     cancel_status_code,
     check_order_submission,
@@ -500,7 +498,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             try:
                 if okx_utils.is_exchange_information_valid(rule):
                     trading_pair = combine_to_hb_trading_pair(rule['ctValCcy'], rule['settleCcy'])
-                    contract_size = self._validated_contract_size(rule)
+                    contract_size = swap_contract_size(rule)
                     self._contract_sizes[trading_pair] = contract_size
                     minimum_order_quantity = Decimal(rule["minSz"])
                     min_order_size = minimum_order_quantity * contract_size
@@ -770,29 +768,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if not symbols:
             raise ValueError("OKX perpetual position snapshot has no configured instruments.")
         # A pair-filtered response cannot rule out untracked account exposure.
-        response = await self._api_get(path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT],
-                                       params={"instType": "SWAP"}, is_auth_required=True)
-        if isinstance(response, dict) and str(response.get("code")) == OKX_RATE_LIMIT_CODE:
-            raise OKXRateLimitError("OKX rate limited the position snapshot.")
-        if (not isinstance(response, dict) or response.get("code") != CONSTANTS.RET_CODE_OK
-                or not isinstance(response.get("data"), list)):
-            raise ValueError("OKX perpetual position snapshot is invalid.")
-
         rows = {symbol: [] for symbol in symbols}
-        for row in response['data']:
-            instrument = row.get('instId') if isinstance(row, dict) else None
-            if not isinstance(instrument, str) or not instrument:
-                raise ValueError("OKX perpetual position snapshot is invalid.")
+        for instrument, amount, row in await self._read_account_swap_positions():
             if instrument in rows:
                 rows[instrument].append(row)
-                continue
-            try:
-                amount = Decimal(str(row['pos']))
-            except (KeyError, ArithmeticError, ValueError, TypeError):
-                raise ValueError("OKX perpetual position snapshot is invalid.") from None
-            if not amount.is_finite():
-                raise ValueError("OKX perpetual position snapshot is invalid.")
-            if amount:
+            elif amount:
                 raise SubmissionBlocked("OKX perpetual account has an open position outside the configured instruments.")
         return rows
 
@@ -1231,18 +1211,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         exchange_info = await self._api_get(path_url=self.trading_rules_request_path, params=params)
         return exchange_info
 
-    @staticmethod
-    def _validated_contract_size(instrument):
-        size = Decimal(instrument["ctVal"])
-        if not size.is_finite() or size <= 0:
-            raise ValueError("Missing or invalid contract size in instrument metadata")
-        return size
-
     def _initialize_trading_pair_symbols_from_exchange_info(self, exchange_info: Dict[str, Any]):
         mapping, contract_sizes = bidict(), {}
         for symbol_data in filter(okx_utils.is_exchange_information_valid, exchange_info["data"]):
             try:
-                size = self._validated_contract_size(symbol_data)
+                size = swap_contract_size(symbol_data)
             except (ValueError, ArithmeticError, KeyError, TypeError):
                 self.logger().error("Invalid contract size for instrument %s; symbol was not published.",
                                     symbol_data.get("instId"))

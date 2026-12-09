@@ -147,7 +147,11 @@ async def test_observer_rechecks_admission_when_the_controller_guard_recovers(mo
     cfg['quote_guards'] = dict(enabled=True, max_deviation_bps='200', resume_deviation_bps='100', recovery_delay_seconds='5')
     controller = LifeMMController(LifeMMConfig.model_validate(cfg), provider, asyncio.Queue())
     controller.prefetch_reference_books = AsyncMock()
-    host.owner.reconcile = AsyncMock()
+
+    async def reconcile(core, *, before_admission):
+        await before_admission()
+
+    host.owner.reconcile = AsyncMock(side_effect=reconcile)
     host._mm_controllers = lambda: [controller]
     await host._reconcile_mm_startup(host.hb.trading_core)
     assert not controller.session_admitted
@@ -1099,11 +1103,12 @@ async def test_mm_startup_prefetches_public_spot_references_during_reconciliatio
         await financial_proof_finished.wait()
         return True
 
-    async def reconcile(engine):
+    async def reconcile(engine, *, before_admission):
         assert engine is core
         assert not controller.session_admitted
         await asyncio.wait_for(reference_started.wait(), 1)
         financial_proof_finished.set()
+        await before_admission()
 
     provider.initialize_order_book = AsyncMock(side_effect=initialize)
     provider.remove_order_book = AsyncMock(return_value=True)
@@ -1137,7 +1142,7 @@ async def test_cancelled_mm_reconciliation_drains_public_reference_prefetch():
         finally:
             drained.set()
 
-    async def reconcile(core):
+    async def reconcile(core, *, before_admission):
         await entered.wait()
         await asyncio.Event().wait()
 
@@ -1172,7 +1177,7 @@ async def test_failed_mm_reconciliation_releases_completed_public_reference_pref
         acquired.set()
         return result
 
-    async def reject(core):
+    async def reject(core, *, before_admission):
         await asyncio.wait_for(acquired.wait(), 1)
         raise OSError('test reconciliation failed')
 

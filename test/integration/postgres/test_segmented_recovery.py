@@ -137,6 +137,38 @@ async def test_10001_native_fills_review_and_fresh_reset_across_jobs(recovering,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('last_read', ['/orders-pending', '/positions'])
+async def test_reset_rechecks_fill_head_after_final_account_reads(recovering, monkeypatch, last_read):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    row, data, venue = begin(store, owner, size=0)
+    proof = await complete_proof(store, owner, row, data, venue)
+    store.finish_check(owner, row, data, [], proof, blockers=[])
+    check = store.get(row['id'])
+    publish_heartbeat(store, owner)
+    store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'],
+                  confirmation_token=check['result']['confirmation_token']), ADMIN, 'reset')
+    row, data = store.claim(owner), store.snapshot()
+    original = venue._api_get
+    scans_complete = False
+
+    def after_save(before, after, entries):
+        nonlocal scans_complete
+        scans_complete = after['scan'] == 2
+
+    async def get(**kwargs):
+        if scans_complete and kwargs['path_url'].endswith(last_read):
+            stamp = int(data['state']['database_now'].timestamp() * 1000) + 1000
+            venue.extra = dict(venue.fill(1), ts=str(stamp))
+        return await original(**kwargs)
+
+    monkeypatch.setattr(venue, '_api_get', get)
+    with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
+        await segment(store, owner, row, data, venue, interrupt=after_save)
+    assert venue.extra is not None and owner.check_owner()['recovery_state']['halt']
+
+
+@pytest.mark.asyncio
 async def test_partial_proof_cannot_be_promoted_by_forged_verified_result(recovering, monkeypatch):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     store, owner = recovering

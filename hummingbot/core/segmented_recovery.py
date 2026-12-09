@@ -245,11 +245,14 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
         if prefetched is not None:
             prefetched.cancel()
             await asyncio.gather(prefetched, return_exceptions=True)
-    if (dict(digest=progress['digest'], heads=progress['heads'], count=progress['count']) != progress['first']
-            or await heads() != progress['venue_heads']):
+    if dict(digest=progress['digest'], heads=progress['heads'], count=progress['count']) != progress['first']:
         raise RecoveryBlocked('recovery_exchange_changed')
     await open_orders()
     await exposure()
+    # A Spot fill can leave neither an open order nor a SWAP position. Read
+    # the fill heads after those checks so a fill during them blocks finalization.
+    if await heads() != progress['venue_heads']:
+        raise RecoveryBlocked('recovery_exchange_changed')
     return dict(verified=True, segmented=True, proof_digest=progress['digest'],
                 scope='verified_checkpoint', fills_checked=expected, orders_checked=0,
                 position_legs_checked=len(positions), pending_orders=0, venue_heads=progress['heads'],

@@ -14,6 +14,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.bot_ownership import (
     ACCOUNT_PATHS,
@@ -37,6 +38,7 @@ from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESP
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
+from hummingbot.model.position import Position
 from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
 
 
@@ -1280,6 +1282,110 @@ def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, 
         assert reads == (1 if fault == 'outside_flat' else 2) and owner.allow_new_orders
         assert not owned.store.read()['recovery_state'].get('halt')
     assert requests == [{'instType': 'SWAP'}] * reads
+
+
+@pytest.mark.parametrize('exposure', ['flat', 'open', 'malformed', 'rate_limited', 'retained', 'retained_changed',
+                                      'retained_missing'])
+def test_okx_spot_only_start_proves_account_swap_exposure(owned, exposure):
+    class ReadyOKX(OkxExchange):
+        @property
+        def ready(self):
+            return True
+
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    connector = ReadyOKX(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_pairs=['BTC-USDT'])
+    core.connector_manager.connectors = {connector.name: connector}
+    amount = {'flat': '0', 'open': '2', 'malformed': 'NaN', 'rate_limited': '0', 'retained': '2',
+              'retained_changed': '3', 'retained_missing': '0'}[exposure]
+    responses = [dict(code='0', data=[dict(instId='ETH-USDT-SWAP', pos=amount, posSide='long', mgnMode='cross')])]
+    if exposure == 'rate_limited':
+        responses.insert(0, dict(code='50011', data=[]))
+    if exposure.startswith('retained'):
+        with owned.manager.get_new_session() as db, db.begin():
+            db.add(Position(id='hold', controller_id='disabled-perp', connector_name='okx_perpetual',
+                            trading_pair='ETH-USDT', side='BUY', amount=Decimal('.2'), timestamp=1,
+                            volume_traded_quote=Decimal('20'), breakeven_price=Decimal('100'),
+                            unrealized_pnl_quote=Decimal(0), realized_pnl_quote=Decimal(0), cum_fees_quote=Decimal(0)))
+
+    async def read(*, path_url, params, is_auth_required=False, **kwargs):
+        assert not owner.allow_new_orders
+        if path_url == '/api/v5/public/instruments':
+            assert not is_auth_required and params == {'instType': 'SWAP'} and exposure in ('retained', 'retained_changed')
+            return dict(code='0', data=[dict(instId='ETH-USDT-SWAP', ctVal='0.1', ctValCcy='ETH', settleCcy='USDT')])
+        assert is_auth_required
+        if path_url == '/api/v5/trade/orders-pending':
+            return dict(code='0', data=[])
+        assert path_url == '/api/v5/account/positions' and params == {'instType': 'SWAP'}
+        assert kwargs['limit_id'] == '/api/v5/account/config'
+        return responses.pop(0)
+
+    connector._api_get = AsyncMock(side_effect=read)
+    if exposure in ('open', 'malformed', 'retained_changed', 'retained_missing'):
+        with pytest.raises((SubmissionBlocked, ValueError)):
+            owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
+        assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
+    else:
+        owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
+        assert owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
+    assert not responses
+
+
+@pytest.mark.parametrize('arrival', ['owner_read', 'reference_books', 'publish_checkpoint'])
+@pytest.mark.parametrize('amount', ['0', '2'])
+def test_okx_perpetual_position_change_is_checked_at_order_admission(owned, monkeypatch, arrival, amount):
+    class ReadyOKX(OkxPerpetualDerivative):
+        @property
+        def ready(self):
+            return True
+
+    owner = owned.owner
+    core = reconciliation_core(owned)
+    connector = ReadyOKX(trading_pairs=['BTC-USDT'])
+    core.connector_manager.connectors = {connector.name: connector}
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
+    connector.trading_pair_associated_to_exchange_symbol = AsyncMock(return_value='BTC-USDT')
+    connector._contract_sizes['BTC-USDT'] = Decimal('.1')
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=[]))
+    original_read = owner._read_owner_async
+    original_publish = owner._publish_startup_checkpoint
+    late = dict(instId='BTC-USDT-SWAP', pos=amount, posSide='long', mgnMode='cross',
+                avgPx='100', lever='1', upl='0', uTime='1700000000000', tradeId='1')
+    injected = False
+
+    async def push():
+        nonlocal injected
+        assert not injected and not owner.allow_new_orders and 'BTC-USDT' in connector.position_snapshot_times
+        injected = True
+        await connector._process_account_position_event(late)
+
+    async def owner_read(**kwargs):
+        if kwargs.get('include_pending'):
+            await push()
+        return await original_read(**kwargs)
+
+    async def publish(*args):
+        result = await original_publish(*args)
+        await push()
+        return result
+
+    if arrival == 'owner_read':
+        monkeypatch.setattr(owner, '_read_owner_async', owner_read)
+    elif arrival == 'publish_checkpoint':
+        with owned.engine.begin() as db:
+            db.execute(text("UPDATE bot_state SET config_type = 'mm-session'"))
+        monkeypatch.setattr(owner, '_publish_startup_checkpoint', publish)
+
+    startup = owner.reconcile(core, before_admission=push if arrival == 'reference_books' else None)
+    if amount == '2':
+        with pytest.raises(SubmissionBlocked, match='positions do not match'):
+            owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
+        assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
+    else:
+        owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
+        assert owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
+    assert injected
+    assert connector._api_get.await_count == 2  # Open orders and one full position proof.
 
 
 @pytest.mark.parametrize('mixed_failures', [False, True])

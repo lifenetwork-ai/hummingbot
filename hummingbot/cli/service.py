@@ -812,8 +812,8 @@ class ServiceHost:
         # venue and durable state. Controller startup still samples freshness.
         controllers = self._mm_controllers()
         tasks = [asyncio.create_task(controller.prefetch_reference_books()) for controller in controllers]
-        try:
-            await self.owner.reconcile(core)
+
+        async def finish_references():
             await asyncio.gather(*tasks)
             for controller in controllers:
                 controller.quote_guard_recovered = self._observer_wakeup
@@ -821,6 +821,9 @@ class ServiceHost:
             if (preparation is not None and preparation.promoted and self.mm_session is not None
                     and preparation.identity == (self.mm_session.id, self.mm_session.generation)):
                 preparation.apply_guards(controllers)
+
+        try:
+            await self.owner.reconcile(core, before_admission=finish_references)
         except BaseException:
             for task in tasks:
                 task.cancel()

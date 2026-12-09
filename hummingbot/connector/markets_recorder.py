@@ -1039,13 +1039,15 @@ class MarketsRecorder:
             positions = session.query(Position).filter(Position.controller_id == controller_id).all()
             return positions
 
-    def get_all_positions(self, controller_ids: Optional[List[str]] = None) -> List[Position]:
+    def get_all_positions(self, controller_ids: Optional[List[str]] = None, *, connector_name: Optional[str] = None) -> List[Position]:
         if controller_ids == []:
             return []
         with self._sql_manager.get_new_session() as session:
             query = session.query(Position)
             if controller_ids is not None:
                 query = query.filter(Position.controller_id.in_(controller_ids))
+            if connector_name is not None:
+                query = query.filter(Position.connector_name == connector_name)
             positions = query.all()
             spot_scopes = set()
             for position in positions:

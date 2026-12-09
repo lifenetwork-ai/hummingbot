@@ -16,7 +16,7 @@ from hummingbot.connector.okx_account_observations import (
     apply_private_account_update,
     refresh_account_balances,
 )
-from hummingbot.connector.okx_account_poll import OKXAccountPolling
+from hummingbot.connector.okx_account_poll import OKXAccountPolling, swap_contract_size
 from hummingbot.connector.okx_order_status import (
     OKXFillHistoryIncomplete,
     OKXOrderNotFoundError,
@@ -36,6 +36,7 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
+from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.utils.estimate_fee import build_trade_fee
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -80,6 +81,42 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         self._last_confirmation_requested_ns = 0
         self._fill_confirmation_pending = False
         super().__init__(balance_asset_limit, rate_limits_share_pct)
+
+    async def reconcile_swap_exposure(self, expected):
+        """Prove that a Spot runtime has only the recorded retained SWAP exposure."""
+        rows = await self._read_account_swap_positions(limit_id=CONSTANTS.OKX_ACCOUNT_CONFIG_PATH)
+        contracts = {}
+        for instrument, size, row in rows:
+            if not size:
+                continue
+            key = instrument, row.get('posSide')
+            if key not in expected or key in contracts or size < 0 or row.get('mgnMode') != 'cross':
+                raise SubmissionBlocked('OKX SWAP positions do not match the retained position holds.')
+            contracts[key] = size
+        if contracts.keys() != expected.keys():
+            raise SubmissionBlocked('OKX SWAP positions do not match the retained position holds.')
+        if not contracts:
+            return
+
+        # Contract metadata is public. The inactive market needs no authenticated
+        # connector and cannot send orders while its positions are retained.
+        response = await self._api_get(path_url=CONSTANTS.OKX_INSTRUMENTS_PATH, params={'instType': 'SWAP'})
+        if (not isinstance(response, dict) or str(response.get('code')) != '0'
+                or not isinstance(response.get('data'), list)):
+            raise ValueError('OKX SWAP instrument snapshot is invalid.')
+        instruments = {instrument for instrument, _ in contracts}
+        sizes = {}
+        for row in response['data']:
+            instrument = row.get('instId') if isinstance(row, dict) else None
+            if not isinstance(instrument, str) or instrument not in instruments:
+                continue
+            if instrument in sizes or instrument != f"{row.get('ctValCcy')}-{row.get('settleCcy')}-SWAP":
+                raise ValueError('OKX SWAP instrument snapshot is invalid.')
+            sizes[instrument] = swap_contract_size(row)
+        if sizes.keys() != instruments:
+            raise ValueError('OKX SWAP instrument snapshot is incomplete.')
+        if any(size * sizes[instrument] != expected[instrument, side] for (instrument, side), size in contracts.items()):
+            raise SubmissionBlocked('OKX SWAP positions do not match the retained position holds.')
 
     @property
     def authenticator(self):

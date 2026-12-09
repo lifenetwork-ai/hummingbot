@@ -1,10 +1,23 @@
 """Schedule OKX fill confirmations independently of the regular account poll."""
 import asyncio
 import json
+from decimal import Decimal
 from functools import partial
 from time import time
 
-from hummingbot.connector.okx_order_status import FILL_ARCHIVE_AGE_SECONDS, fill_pages
+from hummingbot.connector.okx_order_status import (
+    FILL_ARCHIVE_AGE_SECONDS,
+    OKX_RATE_LIMIT_CODE,
+    OKXRateLimitError,
+    fill_pages,
+)
+
+
+def swap_contract_size(instrument):
+    size = Decimal(instrument['ctVal'])
+    if not size.is_finite() or size <= 0:
+        raise ValueError('Missing or invalid contract size in instrument metadata')
+    return size
 
 
 class OKXAccountPoll(asyncio.Event):
@@ -103,6 +116,26 @@ class OKXAccountPolling:
                 await self._update_time_synchronizer()
                 self._clock_generation += 1
         return await super()._api_get(*args, **kwargs)
+
+    async def _read_account_swap_positions(self, **request_options):
+        response = await self._api_get(path_url='/api/v5/account/positions', params={'instType': 'SWAP'},
+                                       is_auth_required=True, **request_options)
+        code = str(response.get('code')) if isinstance(response, dict) else None
+        if code == OKX_RATE_LIMIT_CODE:
+            raise OKXRateLimitError('OKX rate limited the position snapshot.')
+        if code != '0' or not isinstance(response.get('data'), list):
+            raise ValueError('OKX SWAP position snapshot is invalid.')
+        rows = []
+        for row in response['data']:
+            try:
+                instrument = row['instId']
+                amount = Decimal(str(row['pos']))
+                if not isinstance(instrument, str) or not instrument or not amount.is_finite():
+                    raise ValueError()
+            except (KeyError, ArithmeticError, ValueError, TypeError):
+                raise ValueError('OKX SWAP position snapshot is invalid.') from None
+            rows.append((instrument, amount, row))
+        return rows
 
     async def _update_order_status(self):
         tracker = self._order_tracker

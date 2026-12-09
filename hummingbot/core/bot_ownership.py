@@ -2185,8 +2185,11 @@ class BotOwnership:
         return saved
 
     @trace_runtime('startup.reconcile')
-    async def reconcile(self, core):
+    async def reconcile(self, core, *, before_admission=None):
         """Reuse connector read APIs and tracker events before adding strategy to clock."""
+        from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+        from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
         handoff_outflow, self._handoff_spot_outflow = self._handoff_spot_outflow, None
         self.connectors = core.connector_manager.connectors
         self.allow_new_orders = False
@@ -2235,7 +2238,6 @@ class BotOwnership:
 
         async def perform():
             nonlocal may_have_exchange_effects
-            from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 
             # Query the dedicated account's complete open-order set. Unknown client
             # IDs require reconciliation; never cancel another writer's orders blindly.
@@ -2288,6 +2290,9 @@ class BotOwnership:
                     await retry_startup_read(connector._update_positions)
             if automatic_bootstrap:
                 await retry_startup_read(self.automatic_recovery.project, core, proof=True)
+            spot = self.connectors.get('okx')
+            if isinstance(spot, OkxExchange) and not isinstance(self.connectors.get('okx_perpetual'), OkxPerpetualDerivative):
+                await retry_startup_read(self._verify_retained_swap_positions, core.markets_recorder, spot)
             for connector in self.connectors.values():
                 if isinstance(connector, OkxPerpetualDerivative):
                     await retry_startup_read(connector.reconcile_position_snapshot)
@@ -2390,6 +2395,8 @@ class BotOwnership:
             await self.automatic_recovery.close()
             from hummingbot.core.automatic_recovery import AutomaticOrderRecovery
             self.automatic_recovery = AutomaticOrderRecovery(self)
+        if before_admission is not None:
+            await before_admission()
         managed = row.get('config_type') == 'mm-session'
         if managed or automatic_bootstrap:
             saved = await self._publish_startup_checkpoint(core, start_version, start_config, managed, automatic_bootstrap)
@@ -2397,6 +2404,15 @@ class BotOwnership:
                     or (self.version, self.config_file_path) != (start_version, start_config)):
                 raise asyncio.CancelledError()
             self.automatic_recovery.status.update(saved)
+        # Private position updates can arrive during the owner/checkpoint I/O.
+        # Compare current exposure synchronously before opening order admission.
+        try:
+            for connector in self.connectors.values():
+                if isinstance(connector, OkxPerpetualDerivative):
+                    self._verify_positions(core, connector)
+        except SubmissionBlocked:
+            await self._require_recovery_async("Exchange reconciliation did not complete; new risk remains blocked.", retry=False)
+            raise
         if automatic_bootstrap:
             self.automatic_recovery.bootstrap_orders.clear()
             self.automatic_recovery.resume_scope = None
@@ -2578,6 +2594,22 @@ class BotOwnership:
                 return result
             after = min(ids)
         raise SubmissionBlocked("Open-order reconciliation exceeded its bounded page count.")
+
+    @staticmethod
+    async def _verify_retained_swap_positions(recorder, spot):
+        rows, cancelled = await recorder._drain_order_write(partial(recorder.get_all_positions, connector_name='okx_perpetual'))
+        if cancelled is not None:
+            raise cancelled
+        expected = {}
+        for row in rows:
+            amount = Decimal(row.amount)
+            if not amount:
+                continue
+            if not amount.is_finite() or amount < 0 or row.side not in ('BUY', 'SELL'):
+                raise SubmissionBlocked('Recorded OKX SWAP position holds are invalid.')
+            key = f'{row.trading_pair}-SWAP', 'long' if row.side == 'BUY' else 'short'
+            expected[key] = expected.get(key, Decimal(0)) + amount
+        await spot.reconcile_swap_exposure(expected)
 
     @staticmethod
     def _verify_positions(core, connector):
