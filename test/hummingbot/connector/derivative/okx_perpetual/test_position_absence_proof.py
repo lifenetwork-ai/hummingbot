@@ -36,6 +36,26 @@ async def read_positions(connector, *rows):
 
 
 @pytest.mark.asyncio
+async def test_reconciliation_loads_multiple_position_pairs_in_one_account_read():
+    _, connector = configured()
+    connector.trading_pairs.append('ETH-USDT')
+    connector._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT', 'ETH-USDT-SWAP': 'ETH-USDT'}))
+    connector._contract_sizes['ETH-USDT'] = Decimal('.01')
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=[
+        dict(position('short', '9'), instId='ETH-USDT-SWAP'), position(),
+    ]))
+
+    await connector.reconcile_position_snapshot()
+
+    connector._api_get.assert_awaited_once_with(path_url='/api/v5/account/positions', params={'instType': 'SWAP'},
+                                                is_auth_required=True)
+    assert {(p.trading_pair, p.position_side): p.amount for p in connector.account_positions.values()} == {
+        ('BTC-USDT', PositionSide.LONG): Decimal('.2'), ('ETH-USDT', PositionSide.SHORT): Decimal('-.09'),
+    }
+    assert set(connector.position_snapshot_times) == {'BTC-USDT', 'ETH-USDT'}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('remove_pair', [True, False], ids=['pair-removed', 'individual-read-cancelled'])
 async def test_position_refresh_preserves_the_other_pairs_exposure(monkeypatch, remove_pair):
     controller, connector = configured()

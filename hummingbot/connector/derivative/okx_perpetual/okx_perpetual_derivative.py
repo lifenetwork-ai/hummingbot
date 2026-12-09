@@ -59,9 +59,9 @@ from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTr
 from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
 from hummingbot.core.funding_sync import HISTORY_MS, OVERLAP_MS, RECENT_HISTORY_MS, RECENT_MS
+from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.utils.async_utils import safe_gather
 from hummingbot.core.utils.estimate_fee import build_perpetual_trade_fee
-from hummingbot.core.utils.read_retry import retry_after, retryable_order_read_error
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.rest_assistant import RESTErrorPolicy
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
@@ -766,6 +766,36 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             self._fill_confirmation_pending = False
             await self._read_positions(require_snapshot=require_snapshot)
 
+    async def _account_position_snapshot(self, symbols):
+        if not symbols:
+            raise ValueError("OKX perpetual position snapshot has no configured instruments.")
+        # A pair-filtered response cannot rule out untracked account exposure.
+        response = await self._api_get(path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT],
+                                       params={"instType": "SWAP"}, is_auth_required=True)
+        if isinstance(response, dict) and str(response.get("code")) == OKX_RATE_LIMIT_CODE:
+            raise OKXRateLimitError("OKX rate limited the position snapshot.")
+        if (not isinstance(response, dict) or response.get("code") != CONSTANTS.RET_CODE_OK
+                or not isinstance(response.get("data"), list)):
+            raise ValueError("OKX perpetual position snapshot is invalid.")
+
+        rows = {symbol: [] for symbol in symbols}
+        for row in response['data']:
+            instrument = row.get('instId') if isinstance(row, dict) else None
+            if not isinstance(instrument, str) or not instrument:
+                raise ValueError("OKX perpetual position snapshot is invalid.")
+            if instrument in rows:
+                rows[instrument].append(row)
+                continue
+            try:
+                amount = Decimal(str(row['pos']))
+            except (KeyError, ArithmeticError, ValueError, TypeError):
+                raise ValueError("OKX perpetual position snapshot is invalid.") from None
+            if not amount.is_finite():
+                raise ValueError("OKX perpetual position snapshot is invalid.")
+            if amount:
+                raise SubmissionBlocked("OKX perpetual account has an open position outside the configured instruments.")
+        return rows
+
     async def _read_positions(self, *, require_snapshot=False):
         """
         Retrieves all positions using the REST API.
@@ -777,26 +807,16 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         key_versions = self._position_key_versions.copy()
         started_ns = monotonic_ns()
         symbols = {pair: await self.exchange_symbol_associated_to_pair(pair) for pair in pairs}
-        responses = await safe_gather(*(self._api_get(
-            path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT], params={"instId": symbol},
-            is_auth_required=True, trading_pair=pair) for pair, symbol in symbols.items()), return_exceptions=True)
+        if require_snapshot:
+            rows = await self._account_position_snapshot(symbols.values())
+            responses = [{"code": CONSTANTS.RET_CODE_OK, "data": rows[symbol]} for symbol in symbols.values()]
+        else:
+            responses = await safe_gather(*(self._api_get(
+                path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT], params={"instId": symbol},
+                is_auth_required=True, trading_pair=pair) for pair, symbol in symbols.items()), return_exceptions=True)
 
         active_pairs = set(self._trading_pairs)
         if require_snapshot:
-            failures = []
-            for response in responses:
-                if isinstance(response, BaseException):
-                    failures.append(response)
-                elif isinstance(response, dict) and str(response.get("code")) == OKX_RATE_LIMIT_CODE:
-                    failures.append(OKXRateLimitError("OKX rate limited the position snapshot."))
-                elif (not isinstance(response, dict) or response.get("code") != CONSTANTS.RET_CODE_OK
-                      or not isinstance(response.get("data"), list)):
-                    failures.append(ValueError("OKX perpetual position snapshot is invalid."))
-            if failures:
-                blocker = next((error for error in failures if not retryable_order_read_error(error)), None)
-                raise blocker if blocker is not None else max(failures, key=retry_after)
-            if not pairs:
-                raise ValueError("OKX perpetual position snapshot has no configured instruments.")
             if active_pairs != set(pairs):
                 raise TimeoutError("OKX perpetual position scope changed during reconciliation.")
             if self.position_mode != mode:

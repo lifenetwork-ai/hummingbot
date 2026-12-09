@@ -1,14 +1,15 @@
 """GET-only checks for an expired request, independent of the fill proof."""
 import asyncio
+from functools import partial
 
 from hummingbot.connector.exchange.okx.okx_constants import (
     OKX_ORDER_DETAILS_LIMIT_ID,
     OKX_ORDER_DETAILS_PATH,
     OKX_ORDER_HISTORY_PATH,
 )
-from hummingbot.core.automatic_recovery import run_recovery_workers
+from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS
 from hummingbot.core.checkpoint_recovery import venue_id
-from hummingbot.core.recovery import RecoveryBlocked
+from hummingbot.core.recovery import RecoveryBlocked, gather_venue_proof_batches
 from hummingbot.model.recovery_uncertain import SETTLEMENT_GRACE_MS, change_for
 from hummingbot.model.runtime_journal import credential_fingerprint
 
@@ -17,14 +18,8 @@ MAX_PAGES = 20
 
 
 async def verify_uncertain_orders(candidates, readers):
-    # A concurrent proof must retain the operator-reviewed order of changes.
-    changes = [None] * len(candidates)
-
-    async def verify(index):
-        changes[index] = await verify_uncertain_order(candidates[index], readers)
-
-    await run_recovery_workers(range(len(candidates)), verify)
-    return changes
+    return await gather_venue_proof_batches(candidates, partial(verify_uncertain_order, readers=readers),
+                                            concurrency=MAX_RECOVERY_WORKERS)
 
 
 async def verify_uncertain_order(candidate, readers):

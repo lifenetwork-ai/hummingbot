@@ -1231,7 +1231,8 @@ def test_startup_recovers_a_transient_open_orders_read(owned, monkeypatch, autom
     assert not owned.store.read()['recovery_state'].get('halt')
 
 
-@pytest.mark.parametrize('fault', ['temporary', 'rejected', 'incomplete', 'stream_race'])
+@pytest.mark.parametrize('fault', ['temporary', 'rejected', 'incomplete', 'stream_race', 'outside_scope', 'outside_flat',
+                                   'outside_malformed'])
 def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, fault):
     class ReadyOKX(OkxPerpetualDerivative):
         @property
@@ -1246,12 +1247,18 @@ def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, 
     connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
     connector.position_snapshot_times['BTC-USDT'] = time.time()  # A cached proof from an earlier read.
     reads = 0
+    requests = []
 
     async def read_positions(**request):
         nonlocal reads
         reads += 1
         assert request['path_url'] == '/api/v5/account/positions'
         assert request['is_auth_required'] and not owner.allow_new_orders
+        requests.append(request['params'])
+        if fault.startswith('outside_'):
+            outside_position = {'outside_scope': '2', 'outside_flat': '0', 'outside_malformed': 'NaN'}[fault]
+            rows = [{'instId': 'ETH-USDT-SWAP', 'pos': outside_position}] if 'instId' not in request['params'] else []
+            return {'code': '0', 'data': rows}
         if reads == 1:
             if fault == 'temporary':
                 raise OSError('GET returned HTTP status is 503.')
@@ -1263,15 +1270,16 @@ def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, 
         return {'code': '0', 'data': []}
 
     connector._api_get = AsyncMock(side_effect=read_positions)
-    if fault in ('rejected', 'incomplete'):
-        with pytest.raises((OSError, ValueError)):
+    if fault in ('rejected', 'incomplete', 'outside_scope', 'outside_malformed'):
+        with pytest.raises((OSError, ValueError, SubmissionBlocked)):
             owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
         assert reads == 1 and not owner.allow_new_orders
         assert owned.store.read()['recovery_state']['halt']
     else:
         owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
-        assert reads == 2 and owner.allow_new_orders
+        assert reads == (1 if fault == 'outside_flat' else 2) and owner.allow_new_orders
         assert not owned.store.read()['recovery_state'].get('halt')
+    assert requests == [{'instType': 'SWAP'}] * reads
 
 
 @pytest.mark.parametrize('mixed_failures', [False, True])

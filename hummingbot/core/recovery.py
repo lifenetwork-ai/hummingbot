@@ -39,7 +39,7 @@ class RecoveryBlocked(RuntimeError):
 
 
 async def gather_venue_proof_reads(*reads):
-    """Drain a bounded GET batch before choosing an operator blocker or retry delay."""
+    """Let temporary GET failures wait for definitive proof from the same batch."""
     from hummingbot.connector.credential_adapters import CredentialAdapterError
 
     def retryable(error):
@@ -47,11 +47,32 @@ async def gather_venue_proof_reads(*reads):
                 or isinstance(error, CredentialAdapterError) and error.status == 503
                 or isinstance(error, RecoveryBlocked) and error.code == 'recovery_exchange_unavailable')
 
-    results = await asyncio.gather(*reads, return_exceptions=True)
-    errors = [result for result in results if isinstance(result, BaseException)]
+    async def read_or_retryable_error(read):
+        try:
+            return await read
+        except Exception as error:
+            if not retryable(error):
+                raise
+            return error
+
+    tasks = [asyncio.create_task(read_or_retryable_error(read)) for read in reads]
+    try:
+        results = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    errors = [result for result in results if isinstance(result, Exception)]
     if errors:
-        blocker = next((error for error in errors if not retryable(error)), None)
-        raise blocker if blocker is not None else max(errors, key=retry_after)
+        raise max(errors, key=retry_after)
+    return results
+
+
+async def gather_venue_proof_batches(items, verify, *, concurrency):
+    results = []
+    for offset in range(0, len(items), concurrency):
+        results.extend(await gather_venue_proof_reads(*(verify(item) for item in items[offset:offset + concurrency])))
     return results
 
 

@@ -1,11 +1,16 @@
 """Terminal metadata needs positive status/fills/status proof for every ID."""
+import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from aiohttp import ClientResponseError
 
+from hummingbot.cli.recovery_runtime import RecoveryReader
+from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.core.recovery_terminal import validate_changes, verify_terminal_orders
 from hummingbot.model.runtime_journal import credential_fingerprint
@@ -101,3 +106,31 @@ async def test_busy_read_is_retryable_without_inventing_terminal_evidence(monkey
     faults['busy'] = True
     with pytest.raises(RecoveryBlocked, match='recovery_exchange_unavailable'):
         await verify_terminal_orders(snapshot, readers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('credentials_rejected', [True, False])
+async def test_terminal_proof_preserves_slower_rejection_or_retry_hint(monkeypatch, credentials_rejected):
+    snapshot, readers, _, _, _ = evidence(monkeypatch)
+    snapshot['terminal_orders'].append(dict(snapshot['terminal_orders'][0], id='other', exchange_order_id='venue-other'))
+    venue = readers['okx'].connector
+    venue.throttler = Mock()
+    first_result = asyncio.Event()
+
+    async def get(**kwargs):
+        if kwargs['params']['clOrdId'] == 'order':
+            first_result.set()
+            raise ClientResponseError(None, (), status=429, headers={'Retry-After': '2'})
+        await first_result.wait()
+        await asyncio.sleep(.01)
+        if credentials_rejected:
+            return {'code': '50113', 'data': []}
+        raise ClientResponseError(None, (), status=429, headers={'Retry-After': '9'})
+
+    venue._api_get = get
+    with pytest.raises(CredentialAdapterError) as caught:
+        await verify_terminal_orders(snapshot, {'okx': RecoveryReader(venue)})
+    if credentials_rejected:
+        assert caught.value.code == 'exchange_credentials_rejected'
+    else:
+        assert caught.value.code == 'exchange_unavailable' and caught.value.retry_after_seconds == 9

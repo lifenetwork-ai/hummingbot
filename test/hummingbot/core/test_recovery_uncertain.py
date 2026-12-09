@@ -1,13 +1,16 @@
 """An empty detail lookup alone cannot authorize an operator repair."""
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from aiohttp import ClientResponseError
 
+from hummingbot.cli.recovery_runtime import RecoveryReader
 from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_HISTORY_PATH
 from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS
 from hummingbot.core.recovery import RecoveryBlocked
-from hummingbot.core.recovery_uncertain import verify_uncertain_order
+from hummingbot.core.recovery_uncertain import verify_uncertain_order, verify_uncertain_orders
 from hummingbot.model.recovery_uncertain import change_for
 from hummingbot.model.runtime_journal import credential_fingerprint
 
@@ -58,8 +61,6 @@ async def test_expired_order_requires_two_exact_reads_and_complete_history(monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize('found', [False, True])
 async def test_uncertain_batch_bounds_concurrency_and_commits_no_partial_proof(monkeypatch, found):
-    from hummingbot.core.recovery_uncertain import verify_uncertain_orders
-
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     connector = SimpleNamespace(name='okx', authenticator=SimpleNamespace(api_key='fixture'))
     candidates = [dict(id=f'order-{i}', pair='BTC-USDT', side='BUY', amount='1', price='100', created_ms=100000,
@@ -105,3 +106,26 @@ async def test_uncertain_batch_bounds_concurrency_and_commits_no_partial_proof(m
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_uncertain_batch_reports_order_found_after_a_rate_limit(monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    venue = SimpleNamespace(name='okx', authenticator=SimpleNamespace(api_key='fixture'), throttler=Mock())
+    candidates = [dict(id=identity, pair='BTC-USDT', side='BUY', amount='1', price='100', created_ms=100000,
+                       deadline_ms=105000, credential_fingerprint=credential_fingerprint(venue))
+                  for identity in ('busy', 'live')]
+    first_result = asyncio.Event()
+
+    async def get(**kwargs):
+        identity = kwargs['params']['clOrdId']
+        if identity == 'busy':
+            first_result.set()
+            raise ClientResponseError(None, (), status=429, headers={'Retry-After': '2'})
+        await first_result.wait()
+        await asyncio.sleep(.01)
+        return {'code': '0', 'data': [{'clOrdId': identity, 'state': 'live'}]}
+
+    venue._api_get = get
+    with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_found'):
+        await verify_uncertain_orders(candidates, {'okx': RecoveryReader(venue)})

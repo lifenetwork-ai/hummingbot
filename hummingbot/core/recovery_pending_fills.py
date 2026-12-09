@@ -3,10 +3,10 @@ import asyncio
 
 from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_DETAILS_PATH
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, order_status_data
-from hummingbot.core.automatic_recovery import decode_order_evidence, read_spot_terminal_history, run_recovery_workers
+from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS, decode_order_evidence, read_spot_terminal_history
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked
-from hummingbot.core.recovery import RecoveryBlocked
+from hummingbot.core.recovery import RecoveryBlocked, gather_venue_proof_batches
 from hummingbot.model.runtime_journal import credential_fingerprint
 
 
@@ -51,5 +51,5 @@ async def verify_pending_fills(snapshot, readers):
         if state != OrderState.FILLED or filled != order.executed_amount_base or actual.get('tdMode') != 'cash':
             raise RecoveryBlocked('recovery_pending_fills_unproven')
 
-    await run_recovery_workers(items, verify)
+    await gather_venue_proof_batches(items, verify, concurrency=MAX_RECOVERY_WORKERS)
     return fill_ids(snapshot)
