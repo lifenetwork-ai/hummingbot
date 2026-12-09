@@ -266,6 +266,67 @@ def expire_uncertain_session(store, identity, remaining):
         db.execute(update(BotState).values(mm_session=expired, desired_state='stopped'))
 
 
+@pytest.mark.parametrize('fault', [None, 'resolved', 'unexpired', 'foreign_session', 'halt_pending'])
+def test_startup_stop_requires_the_same_expired_pending_sell_under_the_owner_fence(recovering, monkeypatch, fault):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    identity = seed_uncertain(store, sell_last=True, lost_receipt=True)
+    row = store.state.read()
+    session = MMSession.create(MMSession.model_validate(row['mm_session']).catalogue, MMSessionRequest(
+        market_mode='spot', selection='random', duration_seconds=600, step_duration_seconds=15),
+        rng=Random(1), session_id=row['mm_session']['id'])
+    recovery = {**row['recovery_state'], 'automatic_recovery': dict(
+        phase='bootstrapping_recovery', reason_code='order_not_found_inconclusive',
+        operator_required=True, cold_recovery_supported=True, order_id=identity)}
+    with store.engine.begin() as db:
+        preparing = session.model_dump(mode='json')
+        created = db.scalar(select(Order.creation_timestamp).where(Order.id == identity)) / 1000
+        configs = session.catalogue.controller_configs(session.profile_id, 'spot', None, references=session.request.references)
+        anchors = {cfg.id: {'life': '0.1', 'sources': {ref.pair: '100' for ref in cfg.references}} for cfg in configs}
+        session.ready(now=created - 2, anchors=anchors)
+        running = session.model_dump(mode='json')
+        assert session.advance(now=created + 14, rng=Random(2))
+        record_transition(db, store.bot_id, preparing, running, row['control_version'])
+        record_transition(db, store.bot_id, running, session.model_dump(mode='json'), row['control_version'])
+        db.execute(update(BotState).values(
+            mm_session=session.model_dump(mode='json'), recovery_state=recovery,
+            desired_state='running'))
+        if fault == 'resolved':
+            db.execute(update(Order).where(Order.id == identity).values(creation_pending=False, exchange_order_id='123'))
+        elif fault == 'unexpired':
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(deadline_ms=2**48))
+        elif fault == 'foreign_session':
+            context = db.scalar(select(SubmissionAttempt.context).where(SubmissionAttempt.order_id == identity))
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(
+                context={**context, 'session': ['foreign-session', 0]}))
+
+    def stop(current, now):
+        current.status = 'stopping'
+        current.generation += 1
+
+    fields = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=row['control_version'],
+                  session_id=session.id, generation=session.generation, change=stop, review_order_id=identity,
+                  advisory_lock=owner._advisory_lock_exists(), halt_pending=lambda: fault == 'halt_pending')
+    if fault:
+        with pytest.raises(ControlConflict):
+            store.state.update_mm_session(**fields)
+        current = store.state.read()
+        assert current['desired_state'] == 'running' and current['mm_session']['status'] == 'preparing'
+    else:
+        stopped = store.state.update_mm_session(**fields)
+        assert (stopped.id, stopped.generation, stopped.status) == (session.id, session.generation + 1, 'stopping')
+        current = store.state.read()
+        assert current['desired_state'] == 'stopped' and current['recovery_state'] == recovery
+        store.state.update_mm_session(**{**fields, 'generation': stopped.generation, 'review_order_id': None,
+                                         'change': lambda current, now: setattr(current, 'status', 'stopped')})
+        candidate = store.operation_snapshot({'uncertain_order_id': identity})['uncertain_order']
+        assert (candidate['id'], candidate['side']) == (identity, 'SELL')
+        with store.engine.connect() as db:
+            assert db.scalar(select(Order.creation_pending).where(Order.id == identity))
+            assert db.scalar(select(SubmissionAttempt.state).where(SubmissionAttempt.order_id == identity)) == 'uncertain'
+
+
 @pytest.mark.parametrize('window', ['valid', 'deadline_after_expiry', 'missing_activation', 'terminal_generation',
                                     'foreign_session', 'future_expiry'])
 def test_current_expired_session_reviews_only_a_proven_original_sell(recovering, monkeypatch, window):

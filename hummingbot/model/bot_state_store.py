@@ -617,11 +617,11 @@ class BotStateStore:
 
     def update_mm_session(self, *, owner_uuid, owner_generation, version, session_id, generation, change,
                           risk_change=None, advisory_lock=None, halt_pending=None, rollover_pending=None,
-                          return_observation=False):
+                          return_observation=False, review_order_id=None):
         """Apply the session update, optionally returning the committed observer row with it."""
         from hummingbot.core.mm_session import MMSession
         with self.engine.begin() as connection:
-            locked = select(BotState.mm_session, BotState.recovery_state).where(
+            locked = select(BotState.mm_session, BotState.recovery_state, BotState.config_file_path, BotState.desired_state).where(
                 BotState.bot_id == self.bot_id, BotState.owner_uuid == owner_uuid,
                 BotState.owner_generation == owner_generation, BotState.control_version == version,
             ).with_for_update().cte("locked_session").prefix_with("MATERIALIZED", dialect="postgresql")
@@ -638,6 +638,22 @@ class BotStateStore:
             if session.id != session_id or session.generation != generation:
                 raise ControlConflict("MM session or random step changed")
             now = float(row["database_now"])
+            if review_order_id is not None:
+                from hummingbot.core.recovery import bootstrap_order_review
+                from hummingbot.model.order import Order
+                from hummingbot.model.runtime_journal import SubmissionAttempt
+
+                if (session.status != 'preparing' or row['desired_state'] != 'running'
+                        or (halt_pending is not None and halt_pending())
+                        or bootstrap_order_review(row['recovery_state'] or {}) != review_order_id):
+                    raise ControlConflict('Startup no longer requires the reviewed order stop.')
+                pending = select(Order.id).join(SubmissionAttempt, SubmissionAttempt.order_id == Order.id).where(
+                    Order.id == review_order_id, Order.config_file_path == row['config_file_path'], Order.market == 'okx',
+                    Order.creation_pending.is_(True), Order.exchange_order_id.is_(None), Order.last_status == 'PendingSell',
+                    SubmissionAttempt.state == 'uncertain', SubmissionAttempt.deadline_ms < int(now * 1000),
+                    SubmissionAttempt.context['session'][0].astext == session.id)
+                if connection.scalar(pending) is None:
+                    raise ControlConflict('The order no longer needs an expired SELL review.')
             change(session, now)
             activating = session.status in ("preparing", "running")
             if activating and ((row["recovery_state"] or {}).get("halt") or (halt_pending is not None and halt_pending())):

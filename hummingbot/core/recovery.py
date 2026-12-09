@@ -143,6 +143,21 @@ def supports_failed_start_order_review(state, identities):
             and cause['reason_code'] == cause['current_reason_code'] == 'strategy_reconciliation_failed')
 
 
+def bootstrap_order_review(recovery):
+    automatic = recovery.get('automatic_recovery') or {}
+    if not isinstance(automatic, dict):
+        return None
+    order_id = automatic.get('order_id')
+    if (automatic.get('phase') == 'bootstrapping_recovery'
+            and automatic.get('reason_code') == 'order_not_found_inconclusive'
+            and automatic.get('operator_required') is True and automatic.get('cold_recovery_supported') is True
+            and isinstance(order_id, str) and order_id
+            and not any(recovery.get(key) for key in ('halt', 'pending_mutations', 'mm_profile_switch',
+                                                      'recovery_operation', 'credential_operation'))):
+        return order_id
+    return None
+
+
 def recovery_blockers(state, *, uncertain_order=False, uncertain_ids=()):
     reasons = []
     if state.get('desired_state') != 'stopped':

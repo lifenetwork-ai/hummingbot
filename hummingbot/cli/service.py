@@ -840,6 +840,34 @@ class ServiceHost:
                                  return_exceptions=True)
             raise
 
+    async def _stop_startup_for_order_review(self, row):
+        from hummingbot.core.control_errors import ControlConflict
+        from hummingbot.core.recovery import bootstrap_order_review
+
+        session = self.mm_session
+        if (row['desired_state'] != 'running' or session.status != 'preparing'
+                or self.start_task is None or self.start_task.done()
+                or (row['control_version'], (session.id, session.generation)) != (self.applied_version, self.applied_mm_identity)):
+            return False
+        order_id = bootstrap_order_review(row['recovery_state'] or {})
+        if order_id is None:
+            return False
+
+        def stop(current, now):
+            current.status = 'stopping'
+            current.generation += 1
+
+        try:
+            self.mm_session = await self._update_mm_session(
+                owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=row['control_version'],
+                session_id=session.id, generation=session.generation, change=stop, review_order_id=order_id)
+        except ControlConflict:
+            return False
+        self.log.warning('Startup stopped for review of an expired Spot SELL with no conclusive venue outcome.',
+                         extra={'event': 'mm_startup_order_review_required', 'reason_code': 'order_not_found_inconclusive'})
+        self._observer_wakeup.set()
+        return True
+
     async def stop_core(self, *, keep_market_data=False, deadline=None):
         from hummingbot.core.bot_ownership import SHUTDOWN_TIMEOUT_SECONDS
 
@@ -1282,6 +1310,8 @@ class ServiceHost:
             from random import SystemRandom
 
             self.mm_session = self._validated_mm_session(row["mm_session"])
+            if await self._stop_startup_for_order_review(row):
+                return  # The next observation drains the revoked generation through normal Stop.
             rng = SystemRandom()
             self.prepare_next_random_profile(row, self.mm_session, rng)
             recovery = row['recovery_state'] or {}

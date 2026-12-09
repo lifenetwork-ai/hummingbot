@@ -551,6 +551,46 @@ async def test_session_observer_retries_a_busy_recorder_before_dispatch(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('operator_required', [False, True])
+async def test_startup_stops_for_an_expired_sell_only_after_operator_review_is_required(operator_required):
+    host, _, _ = await setup_host()
+    session = host.mm_session
+    session.status = 'preparing'
+    host.applied_mm_identity = (session.id, session.generation)
+    host.start_task = asyncio.get_running_loop().create_future()
+    row = dict(config_type='mm-session', desired_state='running', control_version=1, database_now=1000,
+               mm_session=session.model_dump(mode='json'), recovery_state={'automatic_recovery': dict(
+                   phase='bootstrapping_recovery', reason_code='order_not_found_inconclusive',
+                   operator_required=operator_required, cold_recovery_supported=True, order_id='pending-sell')})
+
+    async def apply(**fields):
+        updated = session.model_copy(deep=True)
+        fields['change'](updated, 1000)
+        return updated
+
+    host._update_mm_session = AsyncMock(side_effect=apply)
+    try:
+        if operator_required:
+            host.owner.observe_state = AsyncMock(return_value=row)
+            host.prepare_next_random_profile = MagicMock()
+            await host.observe_once()
+            host.prepare_next_random_profile.assert_not_called()
+            assert host._observer_wakeup.is_set()
+            host._update_mm_session.assert_awaited_once()
+            request = host._update_mm_session.await_args.kwargs
+            assert request['review_order_id'] == 'pending-sell'
+            assert (request['version'], request['session_id'], request['generation']) == (1, session.id, session.generation)
+            assert (host.mm_session.id, host.mm_session.status, host.mm_session.generation) == (
+                session.id, 'stopping', session.generation + 1)
+        else:
+            assert not await host._stop_startup_for_order_review(row)
+            host._update_mm_session.assert_not_awaited()
+        assert not host.start_task.done()
+    finally:
+        host.start_task.cancel()
+
+
+@pytest.mark.asyncio
 async def test_cold_random_rollover_preserves_saved_step_before_controller_startup():
     host, _, _ = await setup_host()
     session = MMSession.create(host.mm_session.catalogue, MMSessionRequest(
