@@ -87,10 +87,11 @@ async def test_ordinary_or_finished_orders_keep_the_native_healthy_stream_interv
 
 
 @pytest.mark.asyncio
-async def test_cancel_ack_keeps_native_order_pending_until_later_proof(connector, monkeypatch):
+@pytest.mark.parametrize('managed', [False, True])
+async def test_cancel_ack_keeps_native_order_pending_until_later_proof(connector, monkeypatch, managed):
     from hummingbot.core import order_submission_guard as guard
-    order = track(connector, state=OrderState.OPEN)
-    monkeypatch.setattr(guard, 'managed_terminal_order', lambda item: item is order)
+    order = track(connector, state=OrderState.OPEN, managed=managed)
+    monkeypatch.setattr(guard, 'managed_terminal_order', lambda item: managed and item is order)
     connector._place_cancel = AsyncMock(return_value=True)
     assert await connector._execute_order_cancel_and_process_update(order)
     await asyncio.sleep(0)

@@ -1444,7 +1444,7 @@ class MarketsRecorder:
                 if attempt is None:
                     attempt = session.get(SubmissionAttempt, order_id, with_for_update=True)
                 if (attempt is None or attempt.state != 'terminal' or attempt.payload_hash is not None
-                        or attempt.receipt is not None
+                        or attempt.deadline_ms is not None or attempt.receipt is not None
                         or session.query(TradeFill.order_id).filter_by(order_id=order_id).first() is not None):
                     raise ValueError('Local cancellation requires a terminal order with no durable transport attempt or fill.')
             else:
@@ -1584,7 +1584,7 @@ class MarketsRecorder:
         self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
 
     def _read_order_event_evidence(self, session, identity, timestamp, status, *, include_pending_intent=False,
-                                   tracking=None, market_name=None):
+                                   include_unsent_cancel=False, tracking=None, market_name=None):
         from hummingbot.model.runtime_journal import SubmissionAttempt
 
         history_recorded = select(OrderStatus.id).filter_by(order_id=identity, timestamp=timestamp, status=status).exists()
@@ -1596,6 +1596,13 @@ class MarketsRecorder:
             intent_recorded = select(OrderStatus.id).where(
                 OrderStatus.order_id == identity, OrderStatus.status.in_(("PendingBuy", "PendingSell"))).exists()
             statement = statement.add_columns(case((Order.creation_pending, intent_recorded), else_=False))
+        if include_unsent_cancel:
+            fills = select(TradeFill.order_id).where(TradeFill.order_id == identity).exists()
+            statement = statement.add_columns(and_(
+                Order.creation_pending.is_(True), Order.exchange_order_id.is_(None),
+                SubmissionAttempt.state == 'prepared', SubmissionAttempt.payload_hash.is_(None),
+                SubmissionAttempt.deadline_ms.is_(None), SubmissionAttempt.receipt.is_(None), ~fills,
+            ))
         if tracking is not None:
             statement = self._with_tracking_basis(statement, tracking, market_name)
         return session.execute(statement).one_or_none()
@@ -2100,20 +2107,34 @@ class MarketsRecorder:
         with self._sql_manager.get_new_session() as session, session.begin():
             self._stage_order_status(session, event_tag, market, evt)
 
-    async def persist_order_update(self, market, events, tracking_states, *, defer_ack_contention=False):
-        _, cancelled = await self._run_native_write(
-            self._stage_order_update, market, events, tracking_states,
+    async def persist_order_update(self, market, events, tracking_states, *, defer_ack_contention=False,
+                                   retire_unsent_cancel=False):
+        from hummingbot.core.order_submission_guard import active_guard
+
+        owner = active_guard()
+        local_cancellations, cancelled = await self._run_native_write(
+            partial(self._stage_order_update, retire_unsent_cancel=retire_unsent_cancel), market, events, tracking_states,
             defer_contention=OrderAcknowledgementBusy if defer_ack_contention else None)
+        for identity in local_cancellations:
+            order = market.in_flight_orders.get(identity)
+            if order is not None:
+                owner.unsent_rejections[identity] = order
+            owner._release_unsent_admission(identity)
         return cancelled
 
-    def _stage_order_update(self, session, market, events, tracking_states, *, cleanup_terminal=False):
+    def _stage_order_update(self, session, market, events, tracking_states, *, cleanup_terminal=False,
+                            retire_unsent_cancel=False):
+        local_cancellations = []
         for tag, payload in events:
             if tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated):
                 self._stage_order_creation(session, tag.value, market, payload, tracking_states=tracking_states,
                                            coalesce_snapshot=len(events) == 1)
             else:
-                self._stage_order_status(session, tag.value, market, payload, tracking_states=tracking_states,
-                                         coalesce_snapshot=len(events) == 1, cleanup_terminal=cleanup_terminal)
+                if self._stage_order_status(session, tag.value, market, payload, tracking_states=tracking_states,
+                                            coalesce_snapshot=len(events) == 1, cleanup_terminal=cleanup_terminal,
+                                            retire_unsent_cancel=retire_unsent_cancel):
+                    local_cancellations.append(payload.order_id)
+        return local_cancellations
 
     async def persist_cleanup_terminal(self, market, order, events, tracking_states):
         from hummingbot.core.automatic_recovery import durable_fills
@@ -2162,7 +2183,7 @@ class MarketsRecorder:
 
     @trace_runtime('order.terminal', order_parameter='evt')
     def _stage_order_status(self, session, event_tag, market, evt, *, tracking_states=None, coalesce_snapshot=False,
-                            batch_orders=None, cleanup_terminal=False):
+                            batch_orders=None, cleanup_terminal=False, retire_unsent_cancel=False):
         timestamp: int = self.db_timestamp
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
         order_id: str = evt.order_id
@@ -2170,9 +2191,12 @@ class MarketsRecorder:
         canceled = event_type == MarketEvent.OrderCancelled
         completed = event_type in (MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted)
         has_terminal_identity = (canceled or completed) and isinstance(exchange_id, str) and bool(exchange_id)
+        local_cancel_candidate = (retire_unsent_cancel and canceled and not exchange_id
+                                  and self.cleanup_operation_id is None)
 
         evidence = None
         tracking_basis = None
+        local_cancellation = False
         if batch_orders is not None:
             order_record = batch_orders.get(order_id)
         elif self.durable_position_checkpoints:
@@ -2182,6 +2206,7 @@ class MarketsRecorder:
             history_timestamp = func.greatest(timestamp, Order.last_update_timestamp) if cleanup_terminal else timestamp
             evidence = self._read_order_event_evidence(session, order_id, history_timestamp, event_type.name,
                                                        include_pending_intent=has_terminal_identity,
+                                                       include_unsent_cancel=local_cancel_candidate,
                                                        tracking=tracking_states if coalesce_snapshot else None,
                                                        market_name=market.display_name)
             order_record = evidence[0] if evidence is not None else None
@@ -2192,6 +2217,15 @@ class MarketsRecorder:
 
         if order_record is not None:
             config_file_path, _ = self._event_configuration(session, market, order_record)
+            local_cancellation = (local_cancel_candidate and evidence is not None and bool(evidence[3])
+                                  and timestamp >= order_record.last_update_timestamp
+                                  and order_record.market == market.display_name)
+            if local_cancellation:
+                # Publish the terminal event and resolve the unsent identity
+                # in the same transaction. Another submit may enter next.
+                order_record.creation_pending = False
+                tracking_states = dict(market.tracking_states if tracking_states is None else tracking_states)
+                tracking_states.pop(order_id, None)
             # A terminal update can arrive after a local cancel moved the
             # tracker out of PENDING_CREATE, without a durable Created event.
             terminal_amount = getattr(evt, 'base_asset_amount', None) if completed else None
@@ -2239,9 +2273,11 @@ class MarketsRecorder:
                     self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states,
                                             staged_orders=(order_record,), tracking_basis=tracking_basis)
             if tracking_basis is None:
-                self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
+                self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states,
+                                        staged_orders=(order_record,) if local_cancellation else ())
         elif self._sql_manager.engine.dialect.name == "postgresql" and event_type != MarketEvent.OrderFailure:
             raise RuntimeError("Order status arrived without a persisted order identity; reconciliation is required.")
+        return local_cancellation
 
     def _did_cancel_order(self,
                           event_tag: int,

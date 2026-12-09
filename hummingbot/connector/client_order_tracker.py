@@ -662,6 +662,13 @@ class ClientOrderTracker:
         # A local cancel ACK can carry the initial exchange ID, but a late
         # REST or cancel ACK cannot reopen a proved terminal identity.
         okx = getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+        if (okx and order.is_pending_cancel_confirmation and order.exchange_order_id
+                and update.exchange_order_id == order.exchange_order_id
+                and update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
+            # A status GET can still see the resting order just after a
+            # cancel ACK. Keep the short poll until settlement is visible.
+            order.observe_venue_update(update)
+            return True
         terminal = not order.is_open if okx else order.is_done
         if update.new_state == OrderState.PENDING_CANCEL and terminal:
             if order.exchange_order_id is None and update.exchange_order_id is not None:
@@ -720,8 +727,10 @@ class ClientOrderTracker:
                         raise cancelled
                     return
             else:
-                cancelled = await recorder.persist_order_update(self._connector, events, tracking,
-                                                                defer_ack_contention=defer_ack_contention)
+                local_cancel = (terminal is not None and terminal[0] is MarketEvent.OrderCancelled
+                                and not staged.exchange_order_id and getattr(order, '_local_submission_in_progress', False))
+                cancelled = await recorder.persist_order_update(
+                    self._connector, events, tracking, defer_ack_contention=defer_ack_contention, retire_unsent_cancel=local_cancel)
 
         order.update_with_order_update(update)
         if cleanup_terminal:

@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from decimal import Decimal
-from test.integration.postgres.test_ownership import intent, owned as _owned
+from test.integration.postgres.test_ownership import intent, owned as _owned, seed_sent_attempt
 from test.integration.postgres.test_performance import queries
 from test.integration.postgres.test_recorder import create
 from test.integration.postgres.test_submission_admission_fairness import native as native_fixture
@@ -142,7 +142,7 @@ def test_ready_native_open_acks_share_a_commit_before_publishing(native, monkeyp
             await asyncio.gather(*(native.owner.admit_order(native.market, order) for order in orders))
         for order in orders:
             identity = order.client_order_id
-            native.owner._record_send_attempt(identity, {'clOrdId': identity}, 123456, {})
+            seed_sent_attempt(native, identity)
         # One order already has creation history at the shared timestamp.
         for identity in existing_history:
             with native.engine.begin() as connection:
@@ -264,7 +264,7 @@ def test_native_open_ack_yields_recorder_during_rollback_retry(native, monkeypat
             tracker.start_tracking_order(order)
             with session_order_scope(native.session.id, native.session.generation):
                 await native.owner.admit_order(native.market, order)
-            native.owner._record_send_attempt(identity, {'clOrdId': identity}, 123456, {})
+            seed_sent_attempt(native, identity)
         tracked = tracker.fetch_tracked_order('busy-ack')
         loop = asyncio.get_running_loop()
         rejected = asyncio.Event()

@@ -113,8 +113,8 @@ def test_terminal_status_paired_roundtrip_measurement(owned):
     serial = 0
 
     def separate_evidence(_recorder, session, identity, timestamp, status, *, include_pending_intent=False,
-                          tracking=None, market_name=None):
-        assert tracking is None  # This benchmark isolates the order-evidence read.
+                          include_unsent_cancel=False, tracking=None, market_name=None):
+        assert tracking is None and not include_unsent_cancel  # Isolate native cancellation evidence.
         order = session.get(Order, identity)
         if order is None:
             return None

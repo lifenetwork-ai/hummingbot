@@ -3,6 +3,7 @@ import asyncio
 from copy import deepcopy
 from decimal import Decimal
 from test.integration.postgres.test_ownership import intent, owned as _owned, reconciliation_core
+from test.integration.postgres.test_performance import queries
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -75,6 +76,44 @@ def test_cancel_ack_then_cold_restore_waits_for_pending_view_to_catch_up(owned, 
     owned.market.cancel_all.assert_not_awaited()
     assert owned.market.tracking_states == before
     assert financial_rows(owned) == persisted
+
+
+def test_visibility_proof_batches_postgres_and_bounds_venue_concurrency(owned, monkeypatch):
+    monkeypatch.setattr(visibility, 'CANCEL_VISIBILITY_INTERVAL', 0)
+    pending, terminals = [], {}
+    for index in range(10):
+        order = intent(owned, f'canceled-{index}')
+        venue_id = str(100 + index)
+        row = dict(clOrdId=order.client_order_id, ordId=venue_id, instId='BTC-USDT', side='buy')
+        pending.append(row)
+        terminals[venue_id] = dict(row, state='canceled', accFillSz='0', sz='.1', px='100', ordType='limit')
+        owned.recorder._did_cancel_order(MarketEvent.OrderCancelled.value, owned.market, OrderCancelledEvent(
+            timestamp=1700000001, order_id=order.client_order_id, exchange_order_id=venue_id))
+
+    active = peak = calls = 0
+
+    async def get(*, path_url, params, **kwargs):
+        nonlocal active, peak, calls
+        calls += 1
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0)
+            return {'code': '0', 'data': [] if path_url.endswith('/fills') else [terminals[params['ordId']]]}
+        finally:
+            active -= 1
+
+    async def read(fetch, *args):
+        return await fetch(*args)
+
+    owned.market._api_get = get
+    owned.owner._open_orders = AsyncMock(return_value=[])
+    with queries(owned.engine) as statements:
+        assert owned.loop.run_until_complete(visibility.reconcile_open_order_visibility(
+            owned.owner, owned.manager, owned.market, pending, {}, read=read))
+    proofs = [sql for sql in statements if 'order_status' in sql and 'trade_fill' in sql]
+    assert len(proofs) == 2
+    assert calls == 40 and peak == 3  # Status and fills before and after disappearance.
 
 
 @pytest.mark.parametrize('failed_read', ['pending', 'details', 'fills'])

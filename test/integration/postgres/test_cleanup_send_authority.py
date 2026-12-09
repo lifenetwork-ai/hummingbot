@@ -4,7 +4,7 @@ from test.integration.postgres.test_ownership import owned as owned_fixture
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import event, update
 
 from hummingbot.core.admin_identity import Principal
 from hummingbot.core.bot_ownership import OwnershipLost
@@ -17,6 +17,7 @@ from hummingbot.model.bot_state import BotState
 from hummingbot.model.exchange_credential import ExchangeCredential
 from hummingbot.model.order import Order
 from hummingbot.model.position import Position
+from hummingbot.model.runtime_journal import SubmissionAttempt
 
 owned = owned_fixture
 
@@ -71,6 +72,32 @@ def test_only_scoped_reduce_close_can_send_after_stop_and_expired_session(owned)
     assert int(rest.headers["expTime"]) <= scope.deadline_ms
     with pytest.raises(SubmissionBlocked):
         owned.loop.run_until_complete(owned.owner.authorize_rest(request()))
+
+
+def test_cleanup_stage_change_between_read_and_marker_refuses_submission(owned):
+    scope, order = prepare(owned)
+    with cleanup_order_scope(scope):
+        owned.owner.before_order(owned.market, order)
+    retired = []
+
+    def change_stage(connection, cursor, statement, parameters, *_):
+        if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
+            recovery = owned.store.read()['recovery_state']
+            recovery['credential_operation']['stage'] = 'action_required'
+            with owned.engine.begin() as db:
+                db.execute(update(BotState).values(recovery_state=recovery))
+            retired.append(True)
+
+    event.listen(owned.engine, 'before_cursor_execute', change_stage)
+    try:
+        with pytest.raises(SubmissionBlocked, match='changed before the send marker'):
+            owned.loop.run_until_complete(owned.owner.authorize_rest(request()))
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', change_stage)
+    assert retired == [True] and not owned.owner.sent_intents
+    with owned.manager.get_new_session() as session:
+        attempt = session.get(SubmissionAttempt, order.client_order_id)
+        assert attempt.state == 'prepared' and attempt.payload_hash is None
 
 
 @pytest.mark.parametrize("changes", [dict(side="buy"), dict(posSide="short"), dict(tdMode="isolated"), dict(ordType="limit"),

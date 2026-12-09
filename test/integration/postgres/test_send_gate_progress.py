@@ -11,8 +11,9 @@ from test.integration.postgres.test_ownership import (
     assistant,
     intent,
     owned as owned_fixture,
+    seed_sent_attempt,
 )
-from test.integration.postgres.test_performance import queries, report
+from test.integration.postgres.test_performance import queries
 from test.integration.postgres.test_submission_admission_fairness import native as native_fixture
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -25,7 +26,7 @@ from sqlalchemy.exc import DBAPIError, TimeoutError as SQLTimeout
 
 from hummingbot.cli.service import ServiceHost
 from hummingbot.cli.service_processes import probe_health
-from hummingbot.core.bot_ownership import ORDER_PATH, OwnershipLost, _MMSendConnection
+from hummingbot.core.bot_ownership import ORDER_PATH, OwnershipLost, _SendConnection
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book import OrderBook
@@ -58,6 +59,41 @@ async def cancel_order(rest, identity='order-1'):
         throttler_limit_id='cancel', is_auth_required=True, data={'clOrdId': identity})
 
 
+def test_legacy_final_marker_offloads_io_and_rechecks_a_committed_stop(owned):
+    order = intent(owned)
+    rest, transport = assistant()
+    entered, release = asyncio.Event(), threading.Event()
+    allowed = []
+
+    def pause(connection, cursor, statement, parameters, *_):
+        if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
+            owned.loop.call_soon_threadsafe(entered.set)
+            allowed.append(release.wait(1))
+
+    async def run():
+        submission = asyncio.create_task(send(rest, order.client_order_id))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert transport.call.await_count == 0
+            assert owned.store.control(expected_version=1, desired_state='stopped') == 2
+        finally:
+            release.set()
+            result, = await asyncio.gather(submission, return_exceptions=True)
+        assert isinstance(result, SubmissionBlocked)
+
+    event.listen(owned.engine, 'before_cursor_execute', pause)
+    try:
+        owned.loop.run_until_complete(run())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', pause)
+    assert allowed == [True]
+    transport.call.assert_not_awaited()
+    assert order.client_order_id not in owned.owner.sent_intents
+    with owned.manager.get_new_session() as db:
+        attempt = db.get(SubmissionAttempt, order.client_order_id)
+        assert attempt.state == 'prepared' and attempt.payload_hash is None
+
+
 def test_final_authority_reads_reduction_mode_without_market_templates(native):
     with native.engine.begin() as connection:
         session = connection.scalar(select(BotState.mm_session))
@@ -67,8 +103,8 @@ def test_final_authority_reads_reduction_mode_without_market_templates(native):
         connection.execute(update(BotState).values(mm_session=session))
 
     async def exercise():
-        async with _MMSendConnection() as lease:
-            row = await native.owner._read_mm_send_authority('future-order', lease)
+        async with _SendConnection() as lease:
+            row = await native.owner._read_send_authority('future-order', lease)
         projected = row['mm_session']['catalogue']['markets']
         assert len(json.dumps(projected)) < 256
         assert projected['spot']['inventory_reduction'] == {'mode': 'close_first'}
@@ -541,61 +577,38 @@ def test_final_owner_read_blocks_pending_orders_added_after_admission(owned, ove
         assert db.get(SubmissionAttempt, 'order-1').state == 'prepared'
 
 
+async def authorize(owned, *, headers=None):
+    data = dict(clOrdId='order-1', instId='BTC-USDT', side='buy', sz='0.1')
+    request = SimpleNamespace(url='https://offline.invalid' + ORDER_PATH, data=json.dumps(data), headers=headers)
+    await owned.owner.authorize_rest(request)
+    return data, int(request.headers['expTime'])
+
+
 def test_send_transition_uses_one_journal_roundtrip_and_keeps_immutable_context(owned):
     intent(owned)
     with owned.manager.get_new_session() as db:
         original = dict(db.get(SubmissionAttempt, 'order-1').context)
-    payload = dict(clOrdId='order-1', instId='BTC-USDT', side='buy', sz='0.1')
     with queries(owned.engine) as statements:
-        owned.owner._record_send_attempt('order-1', payload, 123456, {})
-    journal = [s for s in statements if 'submission_attempts' in s]
-    assert len(journal) == 1, f'Send transition used {len(journal)} journal round trips'
-    assert journal[0].lstrip().upper().startswith('UPDATE') and 'RETURNING' in journal[0]
-    assert [s for s in statements if 'pg_locks' in s] == journal
+        payload, deadline = owned.loop.run_until_complete(authorize(owned))
+    journal = [sql for sql in statements if sql.startswith('UPDATE submission_attempts')]
+    assert len(journal) == 1 and 'pg_locks' in journal[0] and 'FOR SHARE' in journal[0]
     with owned.manager.get_new_session() as db:
         row = db.get(SubmissionAttempt, 'order-1')
         assert row.state == 'possibly_sent' and row.context == original
-        assert row.payload_hash == digest(payload) and row.deadline_ms == 123456 and row.receipt is None
+        assert row.payload_hash == digest(payload) and row.deadline_ms == deadline and row.receipt is None
     assert owned.owner.sent_intents == {'order-1'}
 
 
-@pytest.mark.parametrize('legacy', [False, True], ids=['implicit-commit', 'explicit-commit'])
-def test_native_final_send_commits_before_transport(native, monkeypatch, legacy):
+def test_native_final_send_commits_before_transport(native):
     transitions = []
-    commits = []
-    started = None
-    journal_pending = False
     venue = native.transport.call.side_effect
-    owner_read = native.owner._read_mm_send_authority
-    driver = native.owner.connection.connection.driver_connection
-    commit = type(driver).commit
-
-    async def read(client_id, lease):
-        authority = await owner_read(client_id, lease)
-        if legacy:
-            authority.pop('prepared_send_context', None)
-        return authority
 
     def observe(connection, cursor, statement, parameters, *_):
-        nonlocal journal_pending, started
         if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
-            journal_pending = True
-            started = time.perf_counter()
             raw = connection.connection.driver_connection
             transitions.append((raw.get_backend_pid(), raw.autocommit))
 
-    def delayed_commit(connection):
-        nonlocal journal_pending
-        if connection is driver and journal_pending:
-            journal_pending = False
-            if not connection.autocommit:
-                commits.append(True)
-                time.sleep(.035)  # Inject only the physical COMMIT response wait.
-        return commit(connection)
-
     async def dispatch(request):
-        report(f'native_send_explicit_commit_{legacy}', {'journal_to_transport_ms': (time.perf_counter() - started) * 1000,
-                                                         'explicit_commits': len(commits)})
         identity = json.loads(request.data)['clOrdId']
         with native.manager.get_new_session() as db:
             row = db.get(SubmissionAttempt, identity)
@@ -609,8 +622,6 @@ def test_native_final_send_commits_before_transport(native, monkeypatch, legacy)
             await native.market._create_order(TradeType.SELL, 'one-write', 'LIFE-USDT', Decimal('1'),
                                               OrderType.LIMIT_MAKER, Decimal('10'))
 
-    monkeypatch.setattr(native.owner, '_read_mm_send_authority', read)
-    monkeypatch.setattr(type(driver), 'commit', delayed_commit)
     event.listen(native.engine, 'before_cursor_execute', observe)
     try:
         with patch.object(native.transport.call, 'side_effect', dispatch):
@@ -619,9 +630,7 @@ def test_native_final_send_commits_before_transport(native, monkeypatch, legacy)
         event.remove(native.engine, 'before_cursor_execute', observe)
     native.transport.call.assert_awaited_once()
     [(backend_pid, autocommit)] = transitions
-    assert (backend_pid == native.owner.backend_pid) is legacy
-    assert autocommit is not legacy
-    assert len(commits) == int(legacy)
+    assert backend_pid != native.owner.backend_pid and autocommit
     with native.manager.get_new_session() as db:
         assert db.get(SubmissionAttempt, 'one-write').state == 'acknowledged'
 
@@ -800,7 +809,7 @@ def test_implicit_send_marker_requires_durable_context_owner_and_credentials(own
             db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == 'order-1').values(context=context))
     reason = 'Authenticated transport identity' if change == 'credentials' else None
     with pytest.raises(OwnershipLost if change == 'advisory_lock' else SubmissionBlocked, match=reason):
-        owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {'OK-ACCESS-KEY': 'other-key'}, context)
+        owned.loop.run_until_complete(authorize(owned, headers={'OK-ACCESS-KEY': 'other-key'}))
     assert not owned.owner.sent_intents
     assert not owned.owner.connection.connection.driver_connection.autocommit
     with owned.manager.get_new_session() as db:
@@ -808,43 +817,15 @@ def test_implicit_send_marker_requires_durable_context_owner_and_credentials(own
         assert row.state == 'prepared' and row.payload_hash is None
 
 
-@pytest.mark.parametrize('committed', [False, True], ids=['statement-not-delivered', 'statement-reply-lost'])
-def test_uncertain_implicit_send_marker_keeps_identity_reserved(owned, committed):
-    intent(owned)
-    with owned.manager.get_new_session() as db:
-        context = db.get(SubmissionAttempt, 'order-1').context
-    connection = owned.owner.connection
-    hook = 'after_cursor_execute' if committed else 'before_cursor_execute'
-
-    def lose_reply(conn, cursor, statement, *_):
-        if conn is connection and statement.startswith('UPDATE submission_attempts'):
-            conn.invalidate()
-            raise OperationalError('test lost implicit send marker response')
-
-    event.listen(owned.engine, hook, lose_reply)
-    try:
-        with pytest.raises((DBAPIError, OperationalError)):
-            owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {}, context)
-    finally:
-        event.remove(owned.engine, hook, lose_reply)
-    assert owned.owner.sent_intents == {'order-1'}
-    with owned.manager.get_new_session() as db:
-        row = db.get(SubmissionAttempt, 'order-1')
-        assert row.state == ('possibly_sent' if committed else 'prepared')
-        assert (row.payload_hash is not None) is committed
-    with pytest.raises(OwnershipLost):
-        owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {}, context)
-
-
 def test_send_transition_checks_advisory_lock_after_final_authority_read(owned):
     intent(owned)
     rest, transport = assistant()
     original = owned.owner._record_send_attempt
 
-    def lose_lock(identity, *args):
+    async def lose_lock(identity, *args):
         owned.owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
         owned.owner.connection.commit()
-        return original(identity, *args)
+        return await original(identity, *args)
 
     with patch.object(owned.owner, '_record_send_attempt', side_effect=lose_lock) as record:
         with pytest.raises(OwnershipLost) as error:
@@ -863,7 +844,7 @@ def test_pending_transport_receipts_share_a_write_and_preserve_native_evidence(o
     identities = [f'receipt-{i}' for i in range(receipt_count)]
     for identity in identities:
         intent(owned, identity)
-        owned.owner._record_send_attempt(identity, {'clOrdId': identity}, 123456, {})
+        seed_sent_attempt(owned, identity)
 
     async def receive():
         async with owned.recorder.order_writes:
@@ -894,7 +875,7 @@ def test_pending_transport_receipts_share_a_write_and_preserve_native_evidence(o
 
 def test_received_transport_evidence_passes_queued_recorder_work(owned):
     intent(owned)
-    owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {})
+    seed_sent_attempt(owned, 'order-1')
     request = SimpleNamespace(url='https://offline.invalid' + ORDER_PATH, data='{"clOrdId":"order-1"}')
     response = SimpleNamespace(status=200, json=AsyncMock(return_value={'code': '0'}))
     observed = []
@@ -920,7 +901,7 @@ def test_received_transport_evidence_passes_queued_recorder_work(owned):
 def test_transport_receipt_batch_commits_in_one_statement_or_leaves_every_receipt_unchanged(owned):
     for identity in ('first', 'second'):
         intent(owned, identity)
-        owned.owner._record_send_attempt(identity, {'clOrdId': identity}, 123456, {})
+        seed_sent_attempt(owned, identity)
     receipt = {'http_status': 200, 'code': '0'}
     statements = []
 
@@ -944,7 +925,7 @@ def test_transport_receipt_batch_commits_in_one_statement_or_leaves_every_receip
 def test_later_receipt_does_not_pass_an_already_waiting_send(owned, monkeypatch):
     intent(owned, 'ready')
     intent(owned, 'in-flight')
-    owned.owner._record_send_attempt('in-flight', {'clOrdId': 'in-flight'}, 123456, {})
+    seed_sent_attempt(owned, 'in-flight')
     request = SimpleNamespace(url='https://offline.invalid' + ORDER_PATH, data='{"clOrdId":"in-flight"}')
     response = SimpleNamespace(status=200, json=AsyncMock(return_value={'code': '0'}))
     rest, transport = assistant()
@@ -962,8 +943,8 @@ def test_later_receipt_does_not_pass_an_already_waiting_send(owned, monkeypatch)
             receipt_queued.set()
         return await acquire(**kwargs)
 
-    def record(identity, *args):
-        record_attempt(identity, *args)
+    async def record(identity, *args):
+        await record_attempt(identity, *args)
         observed.append(identity)
 
     def receipts(batch):
@@ -993,7 +974,7 @@ def test_cancelled_transport_waits_until_its_received_evidence_is_durable(owned)
     intent(owned)
     response = SimpleNamespace(status=200, json=AsyncMock(return_value={'code': '0'}))
     request = SimpleNamespace(url='https://offline.invalid' + ORDER_PATH, data='{"clOrdId":"order-1"}')
-    owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {})
+    seed_sent_attempt(owned, 'order-1')
 
     async def receive():
         async with owned.recorder.order_writes:
@@ -1013,7 +994,7 @@ def test_cancelled_transport_waits_until_its_received_evidence_is_durable(owned)
 @pytest.mark.parametrize('lose_owner', [False, True])
 def test_receipt_worker_leaves_event_loop_free_and_drains_before_releasing_writer(owned, lose_owner):
     intent(owned)
-    owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {})
+    seed_sent_attempt(owned, 'order-1')
     request = SimpleNamespace(url='https://offline.invalid' + ORDER_PATH, data='{"clOrdId":"order-1"}')
     response = SimpleNamespace(status=200, json=AsyncMock(return_value={'code': '0'}))
     loop_thread = threading.get_ident()
@@ -1075,7 +1056,7 @@ def test_receipt_worker_leaves_event_loop_free_and_drains_before_releasing_write
 
 def test_receipt_writer_cancelled_before_first_turn_releases_transport(owned):
     intent(owned)
-    owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {})
+    seed_sent_attempt(owned, 'order-1')
     request = SimpleNamespace(url='https://offline.invalid' + ORDER_PATH, data='{"clOrdId":"order-1"}')
     response = SimpleNamespace(status=200, json=AsyncMock(return_value={'code': '0'}))
 
@@ -1102,10 +1083,10 @@ def test_receipt_writer_cancelled_before_first_turn_releases_transport(owned):
 @pytest.mark.parametrize('failure', ['missing-attempt', 'lost-owner'])
 def test_receipt_batch_rejects_partial_writes_and_lost_ownership(owned, failure):
     intent(owned)
-    owned.owner._record_send_attempt('order-1', {'clOrdId': 'order-1'}, 123456, {})
+    seed_sent_attempt(owned, 'order-1')
     if failure == 'lost-owner':
         intent(owned, 'order-2')
-        owned.owner._record_send_attempt('order-2', {'clOrdId': 'order-2'}, 123456, {})
+        seed_sent_attempt(owned, 'order-2')
 
     async def receive():
         async with owned.recorder.order_writes:
@@ -1167,8 +1148,8 @@ def test_final_send_burst_leaves_a_health_turn_between_durable_gates(owned):
     sent, probe = [], []
     original = owned.owner._record_send_attempt
 
-    def record(identity, *args):
-        original(identity, *args)
+    async def record(identity, *args):
+        await original(identity, *args)
         sent.append(identity)
         if len(sent) == 1:
             asyncio.get_running_loop().call_soon(lambda: probe.append(len(sent)))
@@ -1194,8 +1175,8 @@ def test_stop_callback_between_final_gates_blocks_the_unsent_siblings(owned):
     original = owned.owner._record_send_attempt
     sent = []
 
-    def record(identity, *args):
-        original(identity, *args)
+    async def record(identity, *args):
+        await original(identity, *args)
         sent.append(identity)
         if len(sent) == 1:
             asyncio.get_running_loop().call_soon(owned.owner.begin_shutdown)
@@ -1255,37 +1236,34 @@ def test_failed_transition_validation_leaves_the_entire_journal_row_unchanged(ow
     with owned.manager.get_new_session() as db:
         before = {c.name: getattr(db.get(SubmissionAttempt, 'order-1'), c.name) for c in SubmissionAttempt.__table__.columns}
     with pytest.raises(SubmissionBlocked):
-        owned.owner._record_send_attempt('order-1', dict(clOrdId='order-1'), 123456, {})
+        owned.loop.run_until_complete(authorize(owned))
     with owned.manager.get_new_session() as db:
         after = {c.name: getattr(db.get(SubmissionAttempt, 'order-1'), c.name) for c in SubmissionAttempt.__table__.columns}
     assert after == before and not owned.owner.sent_intents
 
 
-@pytest.mark.parametrize('committed', [False, True], ids=['commit-not-applied', 'commit-reply-lost'])
-def test_send_commit_failure_never_reaches_transport_or_retries_an_uncertain_send(owned, monkeypatch, committed):
+@pytest.mark.parametrize('committed', [False, True], ids=['statement-not-delivered', 'statement-reply-lost'])
+def test_send_marker_failure_never_reaches_transport_or_retries_an_uncertain_send(owned, committed):
     order = intent(owned)
     order._managed_before_transport = True
-    raw = owned.owner.connection.connection.driver_connection
-    original = type(raw).commit
     faults = []
+    hook = 'after_cursor_execute' if committed else 'before_cursor_execute'
 
-    def fail_commit(connection):
-        # Owner SELECTs use autocommit; target only the real journal transaction.
-        if connection is raw and not raw.autocommit and not faults:
+    def lose_reply(connection, cursor, statement, *_):
+        if statement.startswith('UPDATE submission_attempts') and 'payload_hash' in statement:
             faults.append(True)
-            if committed:
-                original(connection)
-            connection.close()
-            raise OperationalError('test lost journal COMMIT response')
-        return original(connection)
+            connection.invalidate()
+            raise OperationalError('test lost send marker response')
 
-    monkeypatch.setattr(type(raw), 'commit', fail_commit)
     rest, transport = assistant()
-    with pytest.raises(DBAPIError):
-        owned.loop.run_until_complete(send(rest, 'order-1'))
+    event.listen(owned.engine, hook, lose_reply)
+    try:
+        with pytest.raises(DBAPIError):
+            owned.loop.run_until_complete(send(rest, 'order-1'))
+    finally:
+        event.remove(owned.engine, hook, lose_reply)
     assert order._managed_before_transport is False
     assert faults == [True] and owned.owner.sent_intents == {'order-1'}
-    transport.call.assert_not_awaited()
     with owned.manager.get_new_session() as db:
         row = db.get(SubmissionAttempt, 'order-1')
         assert row.state == ('possibly_sent' if committed else 'prepared')
@@ -1293,7 +1271,7 @@ def test_send_commit_failure_never_reaches_transport_or_retries_an_uncertain_sen
     with pytest.raises(SubmissionBlocked):
         owned.loop.run_until_complete(send(rest, 'order-1'))
     transport.call.assert_not_awaited()
-    assert owned.owner.lost and not owned.owner.allow_new_orders
+    assert not owned.owner.lost
 
 
 def test_native_quote_remains_local_until_the_final_journal_write(native):
@@ -1301,7 +1279,7 @@ def test_native_quote_remains_local_until_the_final_journal_write(native):
     rest, transport = assistant(Throttler(entered, release))
     rest._auth = native.market.authenticator
     order_id = 'local-before-send'
-    record = native.owner._record_mm_send_attempt
+    record = native.owner._record_send_attempt
     now = native.market.current_timestamp
     book = OrderBook()
     update_id = int(now)
@@ -1335,7 +1313,7 @@ def test_native_quote_remains_local_until_the_final_journal_write(native):
         transport.call.assert_awaited_once()
 
     with (patch.object(native.market._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)),
-          patch.object(native.owner, '_record_mm_send_attempt', side_effect=record_attempt) as gate):
+          patch.object(native.owner, '_record_send_attempt', side_effect=record_attempt) as gate):
         native.loop.run_until_complete(run())
         gate.assert_awaited_once()
 
@@ -1552,12 +1530,44 @@ def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(n
     assert not native.store.read()['recovery_state'].get('halt')
 
 
+def test_cancel_during_throttle_retires_intent_before_sibling_admission(native):
+    entered, release = asyncio.Event(), asyncio.Event()
+    rest, transport = assistant(Throttler(entered, release))
+    rest._auth = native.market.authenticator
+    identity = 'local-cancel-first'
+
+    async def run():
+        with session_order_scope(native.session.id, native.session.generation):
+            with patch.object(native.market._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)):
+                waiting = asyncio.create_task(native.market._create_order(
+                    TradeType.BUY, identity, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
+                await asyncio.wait_for(entered.wait(), 2)
+            try:
+                await native.market._order_tracker.process_order_update(OrderUpdate(
+                    'LIFE-USDT', native.market.current_timestamp, OrderState.CANCELED, identity))
+                await native.market._create_order(
+                    TradeType.SELL, 'sibling-after-cancel', 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10'))
+                native.transport.call.assert_awaited_once()
+                assert not native.store.read()['recovery_state'].get('halt')
+                assert identity not in native.owner.active_intents and identity not in native.owner.spot_outflow.orders
+                with native.manager.get_new_session() as db:
+                    order, attempt = db.get(Order, identity), db.get(SubmissionAttempt, identity)
+                    assert not order.creation_pending and order.last_status == 'OrderCancelled'
+                    assert attempt.state == 'terminal' and attempt.payload_hash is None and attempt.receipt is None
+            finally:
+                release.set()
+                await asyncio.wait_for(waiting, 2)
+
+    native.loop.run_until_complete(run())
+    transport.call.assert_not_awaited()
+
+
 @pytest.mark.parametrize('transport_marked', [False, True])
 def test_prepared_rejection_preserves_local_cancel_only_without_a_send_marker(owned, transport_marked):
     order = intent(owned)
     identity = order.client_order_id
     if transport_marked:
-        owned.owner._record_send_attempt(identity, dict(clOrdId=identity), 123456, {})
+        seed_sent_attempt(owned, identity)
     event = OrderCancelledEvent(1700000001, identity)
     owned.recorder._did_cancel_order(MarketEvent.OrderCancelled.value, owned.market, event)
 
@@ -1581,7 +1591,7 @@ def test_prepared_rejection_preserves_local_cancel_only_without_a_send_marker(ow
 
 def test_missing_tracker_with_a_durable_send_marker_still_requires_reconciliation(owned):
     intent(owned)
-    owned.owner._record_send_attempt('order-1', dict(clOrdId='order-1'), 123456, {})
+    seed_sent_attempt(owned, 'order-1')
     owned.market.in_flight_orders.pop('order-1')
     rest, transport = assistant()
     with pytest.raises(SubmissionBlocked, match='reconciliation'):

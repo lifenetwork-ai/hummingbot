@@ -1,5 +1,5 @@
 """Narrow Disconnect close authority; it cannot authorize a quote or account change."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from decimal import Decimal
@@ -46,7 +46,7 @@ def current_cleanup_scope():
     return _scope.get()
 
 
-def validate_close(owner, row, connector, order, scope, *, final=False):
+def validate_close(owner, row, connector, order, scope, *, final=False, connection=None):
     owner._check_shutdown()
     operation = (row["recovery_state"] or {}).get("credential_operation") or {}
     now_ms = int(row["database_now"] * 1000)
@@ -64,7 +64,7 @@ def validate_close(owner, row, connector, order, scope, *, final=False):
             or operation.get("affected_versions", {}).get(connector.name) != scope.credential_version
             or not now_ms < scope.deadline_ms <= now_ms + 5000):
         raise SubmissionBlocked("Disconnect close authority is unavailable, expired or changed")
-    with owner.engine.connect() as connection:
+    with (owner.engine.connect() if connection is None else nullcontext(connection)) as connection:
         credential = connection.execute(select(ExchangeCredential.version, ExchangeCredential.state).where(
             ExchangeCredential.bot_id == owner.store.bot_id, ExchangeCredential.exchange == operation.get("exchange"),
             ExchangeCredential.connector == connector.name, ExchangeCredential.environment == operation.get("environment"))).first()

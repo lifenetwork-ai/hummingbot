@@ -25,6 +25,12 @@ class OKXAccountPoll(asyncio.Event):
         super().__init__()
         self.full_poll = False
         self.refresh = asyncio.Event()
+        self.cancel_ready = asyncio.Event()
+        self.pending_cancels = {}
+
+    def queue_cancel(self, order):
+        self.pending_cancels[order.client_order_id] = order
+        self.cancel_ready.set()
 
     def set(self):
         self.full_poll = True
@@ -92,6 +98,8 @@ class OKXAccountPolling:
         super().__init__(*args, **kwargs)
         self._clock_refresh_lock = asyncio.Lock()
         self._clock_generation = 0
+        self._cancel_read_slots = asyncio.Semaphore(self._urgent_status_workers)
+        self._status_reads = {}
 
     async def _api_get(self, *args, **kwargs):
         if not kwargs.get('is_auth_required'):
@@ -149,16 +157,75 @@ class OKXAccountPolling:
         async with asyncio.TaskGroup() as reads:
             # Give each group its own workers. They share its iterator and
             # take the next order as soon as a request completes.
-            for orders in (canceling, awaiting_ack):
+            for orders, poll in ((canceling, self._read_cancel_statuses), (awaiting_ack, self._update_orders_with_error_handler)):
                 pending = iter(orders.values())
                 for _ in range(min(self._urgent_status_workers, len(orders))):
-                    reads.create_task(self._update_orders_with_error_handler(pending, error_handler))
+                    reads.create_task(poll(pending, error_handler))
             await self._update_orders_fills(list(active.values()))
             await self._update_orders(skip_ids=canceling.keys() | awaiting_ack.keys())
         # Terminal and lost orders can still receive late fills. Read them
         # after live status so they cannot delay cancellation confirmation.
         if late:
             await self._update_orders_fills(late)
+
+    async def _update_orders_with_error_handler(self, orders, error_handler):
+        for order in orders:
+            identity = id(order)
+            if identity in self._status_reads:
+                continue
+            notifier = self._poll_notifier
+            self._status_reads[identity] = False
+            try:
+                await super()._update_orders_with_error_handler((order,), error_handler)
+            finally:
+                refresh = self._status_reads.pop(identity)
+                if refresh and order.is_open and notifier is self._poll_notifier:
+                    notifier.queue_cancel(order)
+
+    async def _read_cancel_statuses(self, orders, error_handler, *, after_ack=False):
+        for order in orders:
+            async with self._cancel_read_slots:
+                if order.is_open and self._order_tracker.fetch_tracked_order(order.client_order_id) is order:
+                    if after_ack and id(order) in self._status_reads:
+                        # A GET started before the ACK. Ask for a fresh read
+                        # once it finishes without holding a worker meanwhile.
+                        self._status_reads[id(order)] = True
+                        continue
+                    await self._update_orders_with_error_handler((order,), error_handler)
+
+    async def _status_polling_loop(self):
+        notifier = self._poll_notifier
+
+        async def read_new_cancels():
+            pending = notifier.pending_cancels
+            while True:
+                await notifier.cancel_ready.wait()
+                if not pending:
+                    continue
+                order = pending.pop(next(iter(pending)))
+                if not pending:
+                    notifier.cancel_ready.clear()
+                await self._read_cancel_statuses((order,), self._handle_update_error_for_active_order, after_ack=True)
+
+        # Keep these workers alive for ACKs arriving while the ordinary poll
+        # is busy. The same bounded read slots serve the periodic fallback.
+        async with asyncio.TaskGroup() as polls:
+            workers = [polls.create_task(read_new_cancels()) for _ in range(self._urgent_status_workers)]
+            try:
+                await super()._status_polling_loop()
+            finally:
+                for worker in workers:
+                    worker.cancel()
+
+    async def _execute_order_cancel_and_process_update(self, order):
+        notifier = self._poll_notifier
+        cancelled = await super()._execute_order_cancel_and_process_update(order)
+        if (cancelled and order.exchange_order_id and order.is_open
+                and notifier is self._poll_notifier is self._active_poll_notifier):
+            # The regular poll plans its urgent reads at the start. Queue an
+            # extra turn only when that pass can miss this new ACK.
+            notifier.queue_cancel(order)
+        return cancelled
 
     async def cancel_all(self, timeout_seconds, *, ignore_fill_total=True):
         return await super().cancel_all(timeout_seconds, ignore_fill_total=ignore_fill_total)

@@ -123,7 +123,7 @@ class OwnershipLost(SubmissionBlocked):
         self.diagnostic = dict(reason_code=reason_code, **(diagnostic or {}))
 
 
-class _MMSendConnection:
+class _SendConnection:
     """One checkout used sequentially by the authority read and marker workers."""
 
     def __init__(self):
@@ -459,8 +459,7 @@ class BotOwnership:
             parameters["pending_limit"] = MAX_ATTEMPTS + 1
         if send_order_id is not None:
             columns += """, (SELECT a.context FROM public.submission_attempts a
-                WHERE b.config_type='mm-session' AND a.order_id=:send_order_id
-                AND a.state='prepared') AS prepared_send_context"""
+                WHERE a.order_id=:send_order_id AND a.state='prepared') AS prepared_send_context"""
             parameters["send_order_id"] = send_order_id
         if order_authority and self.scoped_recovery_enabled and self.automatic_recovery.active:
             # The same statement must see the owner, both bounded attempt
@@ -488,8 +487,8 @@ class BotOwnership:
             WHERE bot_id=:bot_id AND owner_uuid=:owner AND owner_generation=:generation AND {predicate}
         """), parameters
 
-    async def _read_mm_send_authority(self, client_id, lease):
-        return await self._read_order_authority(new_risk=True, client_id=client_id, lease=lease)
+    async def _read_send_authority(self, client_id, lease, *, new_risk=True):
+        return await self._read_order_authority(new_risk=new_risk, client_id=client_id, lease=lease)
 
     @trace_runtime('owner.read')
     async def _read_order_authority(self, *, new_risk, client_id=None, lease=None):
@@ -1544,35 +1543,42 @@ class BotOwnership:
             connection.commit()
             return written
 
-    def _physical_owner_exists(self):
-        return select(BotState.bot_id).where(
-            BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
-            BotState.owner_generation == self.generation, func.pg_backend_pid() == self.backend_pid,
-            self._advisory_lock_exists()).exists()
-
-    async def _record_mm_send_attempt(self, client_id, data, deadline, headers, authority, lease):
+    async def _record_send_attempt(self, client_id, data, deadline, headers, authority, lease, *, cleanup=None):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import active_guard
         from hummingbot.model.runtime_journal import SubmissionAttempt, digest
 
         physical = self.require_owner_connection()
         recorder, scope = self._order_recorder(), self.intent_scopes.get(client_id)
-        context = authority['prepared_send_context']
+        context = authority.get('prepared_send_context')
+        if context is None:
+            raise SessionSubmissionBlocked('The prepared order is no longer available for submission.')
         self._validate_send_context(context, client_id, data, headers)
-        mm = authority['mm_session']
-        session = {key: mm[key] for key in ('id', 'generation', 'status', 'started_at', 'expires_at', 'step_expires_at')}
-        # Serialize the marker with a concurrent control-row change. Keep
-        # validation on the loop and give the worker only a fenced statement.
+        # The marker uses the same control version as its authority read. A
+        # concurrent Stop, profile change or cleanup transition must win or
+        # lose against the marker on the control row itself.
         owner = select(BotState.bot_id).where(
             BotState.bot_id == self.store.bot_id, BotState.owner_uuid == self.owner_uuid,
             BotState.owner_generation == self.generation, self._advisory_lock_exists(),
-            BotState.control_version == authority['control_version'], BotState.desired_state == 'running',
-            BotState.config_file_path == authority['config_file_path'], BotState.config_type == 'mm-session',
-            BotState.mm_session.contains(session),
-            func.coalesce(BotState.recovery_state['halt'].astext, 'false') == 'false',
+            BotState.control_version == authority['control_version'], BotState.desired_state == authority['desired_state'],
+            BotState.config_file_path == authority['config_file_path'], BotState.config_type == authority['config_type'],
             func.coalesce(BotState.recovery_state['pending_mutations'].astext, '[]') == '[]',
             func.extract('epoch', func.clock_timestamp()) * 1000 < deadline,
         ).with_for_update(read=True)
+        if cleanup is not None:
+            owner = owner.where(
+                func.coalesce(BotState.recovery_state['shutdown_incomplete'].astext, 'false') == 'false',
+                BotState.recovery_state['credential_operation'].contains({
+                    'id': cleanup.operation_id, 'action': 'credentials_disconnect', 'stage': 'closing_positions',
+                    'approved_generation': cleanup.owner_generation,
+                    'affected_versions': {'okx_perpetual': cleanup.credential_version},
+                }))
+        else:
+            owner = owner.where(func.coalesce(BotState.recovery_state['halt'].astext, 'false') == 'false')
+            if authority['config_type'] == 'mm-session':
+                mm = authority['mm_session']
+                session = {key: mm[key] for key in ('id', 'generation', 'status', 'started_at', 'expires_at', 'step_expires_at')}
+                owner = owner.where(BotState.mm_session.contains(session))
         transition = update(SubmissionAttempt).where(
             SubmissionAttempt.order_id == client_id, SubmissionAttempt.state == 'prepared',
             SubmissionAttempt.context == context, owner.exists(),
@@ -1612,57 +1618,17 @@ class BotOwnership:
             raise cancelled
         if changed != 1:
             raise SubmissionBlocked('Could not confirm the send marker outcome.')
-        if self._drain_mm_drawdown_checkpoint is not None:
+        if cleanup is None and self._drain_mm_drawdown_checkpoint is not None:
             await self._drain_mm_drawdown_checkpoint()
         if (active_guard() is not self or self.require_owner_connection() is not physical
                 or self._order_recorder() is not recorder or self.intent_scopes.get(client_id) != scope
-                or self.version != authority['control_version'] or self.config_file_path != authority['config_file_path']
-                or not self.allow_new_orders):
+                or (cleanup is None and (self.version != authority['control_version']
+                                         or self.config_file_path != authority['config_file_path']
+                                         or not self.allow_new_orders))
+                or (cleanup is not None and (self.cleanup_intents.get(client_id) is not cleanup
+                                             or self.cleanup_operation_id != cleanup.operation_id))):
             raise SessionSubmissionBlocked('Submission authority changed while the send marker was committing.')
         self._check_shutdown()
-
-    def _record_send_attempt(self, client_id, data, deadline, headers, prepared_context=None):
-        """A committed, immutable transport identity precedes any network call."""
-        from hummingbot.model.runtime_journal import SubmissionAttempt, digest
-        if self._owner_read_task is not None:
-            raise SubmissionBlocked('The physical owner read is still in progress.')
-        connection = self.require_owner_connection()
-        transition = update(SubmissionAttempt).where(
-            SubmissionAttempt.order_id == client_id, SubmissionAttempt.state == 'prepared',
-            self._physical_owner_exists()).values(state='possibly_sent', payload_hash=digest(data), deadline_ms=deadline)
-
-        if prepared_context is not None and not connection.in_transaction():
-            self._validate_send_context(prepared_context, client_id, data, headers)
-            with _ownership_autocommit(connection) as autocommit:
-                if autocommit:
-                    # Revalidate the exact durable context in the statement
-                    # that commits the marker. No Python validation remains after it.
-                    already_sent = client_id in self.sent_intents
-                    self.sent_intents.add(client_id)
-                    changed = connection.execute(transition.where(SubmissionAttempt.context == prepared_context)).rowcount
-                    connection.commit()  # Close SQLAlchemy's transaction. The statement has already committed.
-                    if changed == 1:
-                        return
-                    if changed == 0 and not already_sent:
-                        self.sent_intents.discard(client_id)
-            if autocommit:
-                self._read_owner(identity_only=True)
-                raise SubmissionBlocked('Submission attempt was changed before the transport marker could commit.')
-
-        # A lost COMMIT reply is ambiguous even though this coroutine will not
-        # deliberately invoke transport after the exception.
-        with connection.begin():
-            # Recheck physical ownership at the journal write. The earlier
-            # authority read alone cannot authorize this transition.
-            row = connection.execute(transition.returning(SubmissionAttempt.context)).mappings().one_or_none()
-            if row is not None:
-                self._validate_send_context(row['context'], client_id, data, headers)
-                self.sent_intents.add(client_id)
-                return
-        # A skipped UPDATE is harmless. Distinguish a stale attempt from
-        # ownership loss without adding a round trip to successful sends.
-        self._read_owner(identity_only=True)
-        raise SubmissionBlocked('Submission attempt was already sent or belongs to another owner.')
 
     def _validate_send_context(self, context, client_id, data, headers):
         from hummingbot.core.automatic_recovery import eligible
@@ -1882,7 +1848,7 @@ class BotOwnership:
             await self._authorize_cancel()
             return None
         if path == ORDER_PATH:
-            async with _MMSendConnection() as lease:
+            async with _SendConnection() as lease:
                 return await self._authorize_order(request, lease, after_checkpoint_wait=after_checkpoint_wait)
         if path not in ACCOUNT_PATHS:
             self.check_owner()
@@ -1927,6 +1893,7 @@ class BotOwnership:
             recorder.sql_manager.assert_persistence_healthy()
 
     async def _authorize_order(self, request, lease, *, after_checkpoint_wait):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import active_guard
 
         try:
@@ -1936,28 +1903,32 @@ class BotOwnership:
         except (TypeError, ValueError):
             raise SubmissionBlocked("Order submission requires a valid object payload.") from None
         client_id = data.get("clOrdId")
+        if not isinstance(client_id, str) or not client_id:
+            raise SubmissionBlocked("Order submission requires a client order identity.")
         cleanup = self.cleanup_intents.get(client_id)
-        order_authority = cleanup is None
-        mm_send = order_authority and self.intent_scopes.get(client_id) is not None
         with submission_timing('final_owner_read_ms'):
-            if mm_send:
-                row = await self._read_mm_send_authority(client_id, lease)
-                if active_guard() is not self:
-                    raise SubmissionBlocked('Trading owner changed while reading final send authority.')
-            else:
-                await self._wait_owner_read()
-                row = self.check_owner(new_risk=order_authority, include_pending=True,
-                                       order_authority=order_authority,
-                                       isolated_order_id=client_id if isinstance(client_id, str) else None,
-                                       send_order_id=client_id if order_authority and isinstance(client_id, str) else None)
+            row = await self._read_send_authority(client_id, lease, new_risk=cleanup is None)
+            if active_guard() is not self:
+                raise SubmissionBlocked('Trading owner changed while reading final send authority.')
         if cleanup is not None:
-            from hummingbot.connector.markets_recorder import MarketsRecorder
             from hummingbot.core.cleanup_authority import validate_close, validate_payload
             connector, order = next(((connector, connector.in_flight_orders[client_id]) for connector in self.connectors.values()
                                      if client_id in connector.in_flight_orders), (None, None))
             if order is None:
                 raise SubmissionBlocked("Disconnect close tracking is unavailable")
-            validate_close(self, row, connector, order, cleanup, final=True)
+
+            def read_cleanup_scope():
+                if lease.connection is None:
+                    raise SessionSubmissionBlocked("Disconnect close is no longer prepared")
+                with _ownership_autocommit(lease.connection):
+                    validate_close(self, row, connector, order, cleanup, final=True, connection=lease.connection)
+                    lease.connection.commit()
+
+            _, cancelled = await MarketsRecorder._drain_order_write(read_cleanup_scope)
+            if cancelled is not None:
+                raise cancelled
+            if active_guard() is not self:
+                raise SubmissionBlocked('Trading owner changed while reading the Disconnect close scope.')
             validate_payload(connector, order, cleanup, data)
             recorder = MarketsRecorder._shared_instance
             if recorder is None or recorder.sql_manager.engine is not self.engine:
@@ -1968,7 +1939,7 @@ class BotOwnership:
             headers = dict(request.headers or {})
             headers["expTime"] = str(min(cleanup.deadline_ms, int(headers.get("expTime", cleanup.deadline_ms))))
             request.headers = headers
-            self._record_send_attempt(client_id, data, int(headers['expTime']), headers)
+            await self._record_send_attempt(client_id, data, int(headers['expTime']), headers, row, lease, cleanup=cleanup)
             return None
         if self.runtime_ready_check is not None and not self.runtime_ready_check():
             raise SubmissionBlocked("A required runtime task is not healthy.")
@@ -1982,7 +1953,6 @@ class BotOwnership:
             # global unresolved-intent check can misclassify it as sent.
             raise SessionSubmissionBlocked('The native order was retired before final send authorization.')
         self._check_mm_authority(row, self.intent_scopes.get(client_id), connector=connector, order=order)
-        from hummingbot.connector.markets_recorder import MarketsRecorder
         recorder = MarketsRecorder._shared_instance
         if recorder is None:
             raise SubmissionBlocked("Order submission has no active recorder.")
@@ -2036,10 +2006,7 @@ class BotOwnership:
         if order is not None and getattr(order, '_managed_before_transport', False) is True:
             order._managed_before_transport = False
         with submission_timing('final_journal_ms'):
-            if mm_send and row.get('prepared_send_context') is not None:
-                await self._record_mm_send_attempt(client_id, data, expiry, headers, row, lease)
-            else:
-                self._record_send_attempt(client_id, data, expiry, headers, row.get('prepared_send_context'))
+            await self._record_send_attempt(client_id, data, expiry, headers, row, lease)
         return None
 
     def _check_mm_authority(self, row, scope, *, connector=None, order=None, submission=True):

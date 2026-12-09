@@ -308,12 +308,12 @@ def test_expiry_inside_real_rest_throttle_rejects_unsent_and_allows_cancel(owned
     session = admit(owned, session, controller, guard)
     order = proposal(owned, session)
     deadline = guard.deadlines['a'][1]
-    read_authority = owned.owner._read_mm_send_authority
+    read_authority = owned.owner._read_send_authority
     throttled = False
     initially_checked_out = owned.engine.pool.checkedout()
 
-    async def database_clock(client_id, lease):
-        row = await read_authority(client_id, lease)
+    async def database_clock(client_id, lease, *, new_risk=True):
+        row = await read_authority(client_id, lease, new_risk=new_risk)
         if throttled:
             row['database_now'] = deadline
         return row
@@ -326,7 +326,7 @@ def test_expiry_inside_real_rest_throttle_rejects_unsent_and_allows_cancel(owned
             yield
 
     rest, transport = assistant(ExpiredThrottle())
-    with patch.object(owned.owner, '_read_mm_send_authority', database_clock):
+    with patch.object(owned.owner, '_read_send_authority', database_clock):
         with pytest.raises(SubmissionBlocked, match='bootstrap_expired'):
             owned.loop.run_until_complete(rest.execute_request(
                 url=request().url, method=RESTMethod.POST, throttler_limit_id='order',

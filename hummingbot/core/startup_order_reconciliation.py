@@ -16,11 +16,13 @@ from hummingbot.connector.okx_order_status import (
     order_status_data,
 )
 from hummingbot.core.order_submission_guard import SubmissionBlocked
+from hummingbot.core.recovery import gather_venue_proof_reads
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.trade_fill import TradeFill
 
 MAX_CANCEL_VISIBILITY_ORDERS = 10
+CANCEL_VISIBILITY_PROOF_WORKERS = 3
 CANCEL_VISIBILITY_READS = 5
 CANCEL_VISIBILITY_INTERVAL = 1.0
 
@@ -36,28 +38,24 @@ def _canceled_without_local_fills(owner, manager, items):
     ids = [item.get('clOrdId') for item in items]
     if not ids or len(ids) > MAX_CANCEL_VISIBILITY_ORDERS or any(not isinstance(x, str) or not x for x in ids):
         return None
+    statuses = select(OrderStatus.id).where(OrderStatus.order_id == Order.id)
+    buy = statuses.where(OrderStatus.status.in_(('PendingBuy', 'BuyOrderCreated'))).exists()
+    sell = statuses.where(OrderStatus.status.in_(('PendingSell', 'SellOrderCreated'))).exists()
+    fills = select(TradeFill.order_id).where(TradeFill.order_id == Order.id).exists()
     result = {}
     with manager.get_new_session() as session:
-        for row in session.execute(select(Order).where(Order.id.in_(ids))).scalars():
+        for row, has_buy, has_sell, has_fills in session.execute(select(Order, buy, sell, fills).where(Order.id.in_(ids))):
             if (row.config_file_path != owner.config_file_path or row.market not in owner.connectors
                     or row.market not in ('okx', 'okx_perpetual') or row.creation_pending
                     or row.last_status != 'OrderCancelled' or not row.exchange_order_id
-                    or row.order_type not in ('LIMIT', 'LIMIT_MAKER')):
+                    or row.order_type not in ('LIMIT', 'LIMIT_MAKER') or has_fills or has_buy == has_sell):
                 return None
             if any(not value.is_finite() or value <= 0 for value in (Decimal(row.amount), Decimal(row.price))):
                 return None
-            if session.execute(select(TradeFill.order_id).where(TradeFill.order_id == row.id).limit(1)).first():
-                return None
-            statuses = set(session.execute(select(OrderStatus.status).where(
-                OrderStatus.order_id == row.id, OrderStatus.status.in_(
-                    ('PendingBuy', 'PendingSell', 'BuyOrderCreated', 'SellOrderCreated')))).scalars())
-            sides = {side for side, names in (('buy', {'PendingBuy', 'BuyOrderCreated'}),
-                                              ('sell', {'PendingSell', 'SellOrderCreated'})) if statuses & names}
-            if len(sides) != 1:
-                return None
             result[row.id] = dict(id=row.id, exchange_id=row.exchange_order_id, market=row.market,
                                   symbol=row.symbol, instrument=row.symbol + ('-SWAP' if row.market == 'okx_perpetual' else ''),
-                                  side=sides.pop(), amount=Decimal(row.amount), price=Decimal(row.price), order_type=row.order_type)
+                                  side='buy' if has_buy else 'sell', amount=Decimal(row.amount),
+                                  price=Decimal(row.price), order_type=row.order_type)
     if set(result) != set(ids):
         return None
     if any(item.get('ordId') != result[item['clOrdId']]['exchange_id']
@@ -87,8 +85,7 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
             raise OKXRateLimitError('OKX rate limited the startup cancellation fill proof.')
         return response
 
-    for local in proof.values():
-        await owner._read_owner_async(identity_only=True)
+    async def verify(local):
         actual = await read(status, dict(instId=local['instrument'], clOrdId=local['id'], ordId=local['exchange_id']))
         size = Decimal(str(actual.get('sz')))
         if local['market'] == 'okx_perpetual':
@@ -104,8 +101,15 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
         response = await read(fills, {
             'instType': 'SWAP' if local['market'] == 'okx_perpetual' else 'SPOT',
             'instId': local['instrument'], 'ordId': local['exchange_id'], 'limit': '100'})
-        if not isinstance(response, dict) or str(response.get('code')) != '0' or response.get('data') != []:
+        return isinstance(response, dict) and str(response.get('code')) == '0' and response.get('data') == []
+
+    orders = tuple(proof.values())
+    for offset in range(0, len(orders), CANCEL_VISIBILITY_PROOF_WORKERS):
+        await owner._read_owner_async(identity_only=True)
+        batch = orders[offset:offset + CANCEL_VISIBILITY_PROOF_WORKERS]
+        if not all(await gather_venue_proof_reads(*(verify(local) for local in batch))):
             return False
+    await owner._read_owner_async(identity_only=True)
     return True
 
 

@@ -277,6 +277,45 @@ async def test_active_spot_fills_are_polled_while_pending_cancel_status_is_block
 
 
 @pytest.mark.asyncio
+async def test_cancel_ack_during_a_poll_does_not_wait_for_unrelated_fills():
+    exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    for identity in ('working', 'cancel-now'):
+        exchange._order_tracker.start_tracking_order(InFlightOrder(
+            identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100, Decimal('100'),
+            exchange_order_id=identity, initial_state=OrderState.OPEN))
+    fill_started, release_fill, status_read = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def fills(*, order, **kwargs):
+        if order.client_order_id == 'working':
+            fill_started.set()
+            await release_fill.wait()
+        return {'code': '0', 'data': []}
+
+    async def status(*, tracked_order):
+        if tracked_order.client_order_id == 'cancel-now':
+            status_read.set()
+        raise asyncio.TimeoutError
+
+    exchange._place_cancel = AsyncMock(return_value=True)
+    exchange._request_order_fills = fills
+    exchange._request_order_status = status
+    exchange._update_all_balances = AsyncMock()
+    exchange._update_time_synchronizer = AsyncMock()
+    exchange._poll_notifier.set()
+    poll = exchange._status_polling_task = asyncio.create_task(exchange._status_polling_loop())
+    try:
+        await asyncio.wait_for(fill_started.wait(), 2)
+        assert await exchange._execute_order_cancel_and_process_update(exchange.in_flight_orders['cancel-now'])
+        await asyncio.wait_for(status_read.wait(), 1)
+        assert not release_fill.is_set()
+    finally:
+        release_fill.set()
+        await exchange.stop_network()
+        await asyncio.gather(poll, return_exceptions=True)
+        await exchange._web_assistants_factory.close()
+
+
+@pytest.mark.asyncio
 async def test_okx_fill_reads_are_concurrent_and_bounded():
     exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
     ids = ('slow', 'ready', 'peer', 'queued')

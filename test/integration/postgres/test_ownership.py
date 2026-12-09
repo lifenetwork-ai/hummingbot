@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientPayloadError
-from sqlalchemy import event, text
+from sqlalchemy import event, text, update
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
@@ -93,6 +93,17 @@ def intent(context, order_id="order-1"):
     context.market.tracking_states[order_id] = order.to_json()
     context.owner.before_order(context.market, order)
     return order
+
+
+def seed_sent_attempt(context, identity):
+    from hummingbot.model.runtime_journal import SubmissionAttempt, digest
+
+    with context.engine.begin() as db:
+        written = db.execute(update(SubmissionAttempt).where(
+            SubmissionAttempt.order_id == identity, SubmissionAttempt.state == 'prepared',
+        ).values(state='possibly_sent', payload_hash=digest({'clOrdId': identity}), deadline_ms=123456))
+        assert written.rowcount == 1
+    context.owner.sent_intents.add(identity)
 
 
 def test_prepare_uses_fenced_write_and_rejects_a_superseded_start(owned):

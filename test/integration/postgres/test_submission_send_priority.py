@@ -380,7 +380,7 @@ def test_fresh_twelve_order_enqueue_to_acceptance(native, trial, fifo, monkeypat
 
 @pytest.mark.parametrize('change', ['stop', 'version'])
 def test_control_callback_after_first_prioritized_send_fences_queued_orders(native, change):
-    original = native.owner._record_mm_send_attempt
+    original = native.owner._record_send_attempt
     sent, revoked = [], []
 
     def revoke():
@@ -410,7 +410,7 @@ def test_control_callback_after_first_prioritized_send_fences_queued_orders(nati
         await asyncio.gather(*tasks)
         await asyncio.sleep(0)
 
-    with patch.object(native.owner, '_record_mm_send_attempt', side_effect=record):
+    with patch.object(native.owner, '_record_send_attempt', side_effect=record):
         native.loop.run_until_complete(burst())
     assert revoked == [change]
     assert len(sent) == native.transport.call.await_count == 1
