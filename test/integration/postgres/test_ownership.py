@@ -26,7 +26,7 @@ from hummingbot.core.bot_ownership import (
 )
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.cancellation_result import CancellationResult
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked, install_guard, session_order_scope
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders
@@ -1311,7 +1311,7 @@ def test_okx_spot_only_start_proves_account_swap_exposure(owned, exposure):
     async def read(*, path_url, params, is_auth_required=False, **kwargs):
         assert not owner.allow_new_orders
         if path_url == '/api/v5/public/instruments':
-            assert not is_auth_required and params == {'instType': 'SWAP'} and exposure in ('retained', 'retained_changed')
+            assert not is_auth_required and params == {'instType': 'SWAP'} and exposure.startswith('retained')
             return dict(code='0', data=[dict(instId='ETH-USDT-SWAP', ctVal='0.1', ctValCcy='ETH', settleCcy='USDT')])
         assert is_auth_required
         if path_url == '/api/v5/trade/orders-pending':
@@ -1329,6 +1329,110 @@ def test_okx_spot_only_start_proves_account_swap_exposure(owned, exposure):
         owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
         assert owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
     assert not responses
+
+
+@pytest.mark.parametrize('arrival', ['reference_books', 'checkpoint', 'contract_metadata', 'shutdown'])
+def test_spot_checks_swap_positions_after_preparing_order_admission(owned, monkeypatch, arrival):
+    class ReadyOKX(OkxExchange):
+        @property
+        def ready(self):
+            return True
+
+    owner, core = owned.owner, reconciliation_core(owned)
+    connector = ReadyOKX(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_pairs=['BTC-USDT'])
+    core.connector_manager.connectors = {connector.name: connector}
+    positions, reads = [], []
+    if arrival == 'contract_metadata':
+        with owned.manager.get_new_session() as db, db.begin():
+            db.add(Position(id='hold', controller_id='disabled-perp', connector_name='okx_perpetual',
+                            trading_pair='ETH-USDT', side='BUY', amount=Decimal('.2'), timestamp=1,
+                            volume_traded_quote=Decimal('20'), breakeven_price=Decimal('100'),
+                            unrealized_pnl_quote=Decimal(0), realized_pnl_quote=Decimal(0), cum_fees_quote=Decimal(0)))
+        positions.append(dict(instId='ETH-USDT-SWAP', pos='2', posSide='long', mgnMode='cross'))
+
+    async def late_position():
+        assert not owner.allow_new_orders
+        positions.append(dict(instId='BTC-USDT-SWAP', pos='1', posSide='long', mgnMode='cross'))
+
+    async def read(*, path_url, **kwargs):
+        assert not owner.allow_new_orders
+        reads.append(path_url)
+        if path_url.endswith('/orders-pending'):
+            return dict(code='0', data=[])
+        if path_url.endswith('/instruments'):
+            await late_position()
+            return dict(code='0', data=[dict(instId='ETH-USDT-SWAP', ctVal='0.1', ctValCcy='ETH', settleCcy='USDT')])
+        assert path_url.endswith('/positions') and kwargs['is_auth_required']
+        if arrival == 'shutdown':
+            owner.begin_shutdown()
+        return dict(code='0', data=list(positions))
+
+    if arrival == 'checkpoint':
+        with owned.engine.begin() as db:
+            db.execute(text("UPDATE bot_state SET config_type = 'mm-session'"))
+        original_publish = owner._publish_startup_checkpoint
+
+        async def publish(*args):
+            result = await original_publish(*args)
+            await late_position()
+            return result
+
+        monkeypatch.setattr(owner, '_publish_startup_checkpoint', publish)
+
+    connector._api_get = AsyncMock(side_effect=read)
+    startup = owner.reconcile(core, before_admission=late_position if arrival == 'reference_books' else None)
+    expected = asyncio.CancelledError if arrival == 'shutdown' else SubmissionBlocked
+    with pytest.raises(expected):
+        owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
+    assert not owner.allow_new_orders
+    assert bool(owned.store.read()['recovery_state'].get('halt')) is (arrival != 'shutdown')
+    assert reads.count('/api/v5/account/positions') == 1 and reads[-1] == '/api/v5/account/positions'
+
+
+@pytest.mark.parametrize('signed_mode', ['net_mode', 'long_short_mode'])
+@pytest.mark.parametrize('poll_first', [False, True])
+@pytest.mark.parametrize('pair', ['BTC-USDT', 'ETH-USDT'])
+def test_perpetual_revalidates_mode_conflict_before_order_admission(owned, signed_mode, poll_first, pair):
+    class ReadyOKX(OkxPerpetualDerivative):
+        @property
+        def ready(self):
+            return True
+
+    owner, core = owned.owner, reconciliation_core(owned)
+    connector = ReadyOKX(trading_pairs=['BTC-USDT'])
+    core.connector_manager.connectors = {connector.name: connector}
+    connector._perpetual_trading.set_position_mode(PositionMode.HEDGE)
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
+    connector.trading_pair_associated_to_exchange_symbol = AsyncMock(return_value=pair)
+    reads = []
+
+    async def read(*, path_url, **kwargs):
+        assert kwargs['is_auth_required'] and not owner.allow_new_orders
+        reads.append(path_url)
+        return dict(code='0', data=[dict(posMode=signed_mode)] if path_url.endswith('/config') else [])
+
+    async def finish_references():
+        assert 'BTC-USDT' in connector.position_snapshot_times
+        await connector._process_account_position_event(dict(instId=f'{pair}-SWAP', pos='0', posSide='net', uTime='2000'))
+        assert connector._position_mode_versions[pair].awaiting_snapshot
+        if poll_first:
+            await connector._update_positions()
+            assert 'BTC-USDT' in connector.position_snapshot_times
+
+    connector._api_get = AsyncMock(side_effect=read)
+    startup = owner.reconcile(core, before_admission=finish_references)
+    if signed_mode == 'net_mode':
+        with pytest.raises(SubmissionBlocked, match='position mode'):
+            owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
+        assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
+    else:
+        owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
+        assert owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
+    last_read = ['/api/v5/account/config']
+    if signed_mode == 'long_short_mode':
+        last_read.append('/api/v5/account/positions')
+    assert reads[-len(last_read):] == last_read
+    assert reads.count('/api/v5/account/config') == 1
 
 
 @pytest.mark.parametrize('arrival', ['owner_read', 'reference_books', 'publish_checkpoint'])

@@ -2214,6 +2214,7 @@ class BotOwnership:
             raise
 
         may_have_exchange_effects = False
+        position_proofs = {}
         automatic_bootstrap = (self.automatic_recovery.status['phase'] == 'bootstrapping_recovery'
                                or self.automatic_recovery.isolated)
 
@@ -2290,12 +2291,9 @@ class BotOwnership:
                     await retry_startup_read(connector._update_positions)
             if automatic_bootstrap:
                 await retry_startup_read(self.automatic_recovery.project, core, proof=True)
-            spot = self.connectors.get('okx')
-            if isinstance(spot, OkxExchange) and not isinstance(self.connectors.get('okx_perpetual'), OkxPerpetualDerivative):
-                await retry_startup_read(self._verify_retained_swap_positions, core.markets_recorder, spot)
             for connector in self.connectors.values():
                 if isinstance(connector, OkxPerpetualDerivative):
-                    await retry_startup_read(connector.reconcile_position_snapshot)
+                    position_proofs[connector] = await retry_startup_read(connector.reconcile_position_snapshot)
                 if hasattr(connector, '_update_positions'):
                     self._verify_positions(core, connector)
             core.trade_fill_db.assert_persistence_healthy()
@@ -2404,15 +2402,28 @@ class BotOwnership:
                     or (self.version, self.config_file_path) != (start_version, start_config)):
                 raise asyncio.CancelledError()
             self.automatic_recovery.status.update(saved)
-        # Private position updates can arrive during the owner/checkpoint I/O.
-        # Compare current exposure synchronously before opening order admission.
         try:
-            for connector in self.connectors.values():
-                if isinstance(connector, OkxPerpetualDerivative):
-                    self._verify_positions(core, connector)
-        except SubmissionBlocked:
+            async with asyncio.timeout(30):
+                spot = self.connectors.get('okx')
+                if isinstance(spot, OkxExchange) and not position_proofs:
+                    # A Spot connector has no private SWAP feed. The signed
+                    # account read must follow the startup/checkpoint waits.
+                    await retry_startup_read(self._verify_retained_swap_positions, core.markets_recorder, spot)
+                    self.require_owner_connection()
+                for connector, proof in position_proofs.items():
+                    if not connector.position_snapshot_is_current(proof):
+                        position_proofs[connector] = await retry_startup_read(connector.reconcile_position_snapshot)
+                        self.require_owner_connection()
+            # Nothing below this comparison can yield before admission opens.
+            for connector, proof in position_proofs.items():
+                if not connector.position_snapshot_is_current(proof):
+                    raise SubmissionBlocked('OKX perpetual position evidence changed during startup.')
+                self._verify_positions(core, connector)
+        except Exception:
             await self._require_recovery_async("Exchange reconciliation did not complete; new risk remains blocked.", retry=False)
             raise
+        if (self.shutdown_requested or self.stopping() or (self.version, self.config_file_path) != (start_version, start_config)):
+            raise asyncio.CancelledError()
         if automatic_bootstrap:
             self.automatic_recovery.bootstrap_orders.clear()
             self.automatic_recovery.resume_scope = None

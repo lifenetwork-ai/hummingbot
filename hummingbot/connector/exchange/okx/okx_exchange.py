@@ -84,27 +84,26 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
 
     async def reconcile_swap_exposure(self, expected):
         """Prove that a Spot runtime has only the recorded retained SWAP exposure."""
+        # Load public conversion metadata before the final authenticated read.
+        instruments = {instrument for instrument, _ in expected}
+        sizes = await self._swap_contract_sizes(instruments) if instruments else {}
         rows = await self._read_account_swap_positions(limit_id=CONSTANTS.OKX_ACCOUNT_CONFIG_PATH)
-        contracts = {}
+        actual = {}
         for instrument, size, row in rows:
             if not size:
                 continue
             key = instrument, row.get('posSide')
-            if key not in expected or key in contracts or size < 0 or row.get('mgnMode') != 'cross':
+            if key not in expected or key in actual or size < 0 or row.get('mgnMode') != 'cross':
                 raise SubmissionBlocked('OKX SWAP positions do not match the retained position holds.')
-            contracts[key] = size
-        if contracts.keys() != expected.keys():
+            actual[key] = size * sizes[instrument]
+        if actual != expected:
             raise SubmissionBlocked('OKX SWAP positions do not match the retained position holds.')
-        if not contracts:
-            return
 
-        # Contract metadata is public. The inactive market needs no authenticated
-        # connector and cannot send orders while its positions are retained.
+    async def _swap_contract_sizes(self, instruments):
         response = await self._api_get(path_url=CONSTANTS.OKX_INSTRUMENTS_PATH, params={'instType': 'SWAP'})
         if (not isinstance(response, dict) or str(response.get('code')) != '0'
                 or not isinstance(response.get('data'), list)):
             raise ValueError('OKX SWAP instrument snapshot is invalid.')
-        instruments = {instrument for instrument, _ in contracts}
         sizes = {}
         for row in response['data']:
             instrument = row.get('instId') if isinstance(row, dict) else None
@@ -115,8 +114,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             sizes[instrument] = swap_contract_size(row)
         if sizes.keys() != instruments:
             raise ValueError('OKX SWAP instrument snapshot is incomplete.')
-        if any(size * sizes[instrument] != expected[instrument, side] for (instrument, side), size in contracts.items()):
-            raise SubmissionBlocked('OKX SWAP positions do not match the retained position holds.')
+        return sizes
 
     @property
     def authenticator(self):

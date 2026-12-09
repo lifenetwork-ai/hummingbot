@@ -34,8 +34,10 @@ from hummingbot.connector.okx_account_observations import (
 from hummingbot.connector.okx_account_poll import OKXAccountPolling, swap_contract_size
 from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
+    OKX_RATE_LIMIT_CODE,
     OKXFillHistoryIncomplete,
     OKXOrderNotFoundError,
+    OKXRateLimitError,
     apply_order_event,
     cancel_status_code,
     check_order_submission,
@@ -755,6 +757,12 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
     async def reconcile_position_snapshot(self):
         """Require a fresh, complete signed read before comparing restored exposure."""
         await self._update_positions(require_snapshot=True)
+        return self.position_mode, frozenset(self.trading_pairs), self._position_mode_versions.copy()
+
+    def position_snapshot_is_current(self, proof):
+        mode, pairs, observations = proof
+        return (self.position_mode == mode and pairs == set(self.trading_pairs)
+                and pairs <= self.position_snapshot_times.keys() and self._position_mode_versions == observations)
 
     async def _update_positions(self, *, require_snapshot=False):
         # Startup/recovery callers share the same native reader as polling.
@@ -788,6 +796,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         started_ns = monotonic_ns()
         symbols = {pair: await self.exchange_symbol_associated_to_pair(pair) for pair in pairs}
         if require_snapshot:
+            # An empty position response cannot resolve a conflicting account
+            # mode, even if an ordinary position poll already refreshed it.
+            if mode_versions and await self._fetch_account_position_mode() != mode:
+                raise SubmissionBlocked('OKX perpetual account position mode does not match the configured mode.')
             rows = await self._account_position_snapshot(symbols.values())
             responses = [{"code": CONSTANTS.RET_CODE_OK, "data": rows[symbol]} for symbol in symbols.values()]
         else:
@@ -799,7 +811,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if require_snapshot:
             if active_pairs != set(pairs):
                 raise TimeoutError("OKX perpetual position scope changed during reconciliation.")
-            if self.position_mode != mode:
+            if self.position_mode != mode or self._position_mode_versions != mode_versions:
                 raise TimeoutError("OKX perpetual position mode changed during reconciliation.")
 
         for (trading_pair, symbol), resp in zip(symbols.items(), responses):
@@ -1233,6 +1245,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             path_url=CONSTANTS.REST_GET_ACCOUNT_CONFIG[CONSTANTS.ENDPOINT],
             is_auth_required=True,
         )
+        if isinstance(response, dict) and str(response.get('code')) == OKX_RATE_LIMIT_CODE:
+            raise OKXRateLimitError('OKX rate limited the account position mode read.')
         if response.get("code") == CONSTANTS.RET_CODE_OK and response.get("data"):
             if response["data"][0].get("uid"):
                 self.account_uid = str(response["data"][0]["uid"])
