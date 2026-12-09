@@ -108,30 +108,87 @@ khiển toàn workspace, nổi phía trên footer. Giữ nguyên vị trí hiệ
 lại khối ngữ cảnh hoặc Stop trong Overview. Ngữ cảnh gồm bot/account, Demo/Live,
 trạng thái dịch vụ/phiên và thời điểm quan sát theo nguồn logic bàn giao.
 
+Bố cục dưới đây đã được thống nhất ở mức ý tưởng qua mockup desktop. Cách trình
+bày Eligible coverage đã được thống nhất ở mục 5.4. Trading balances đã thống nhất cách chia giữa Overview và dialog theo bảng dưới.
+View quote details đã thống nhất theo mục 3.3. Mockup minh họa thứ tự đọc và
+một trạng thái Demo. Các giá trị hiển thị lấy từ nguồn quan sát tương ứng.
+
 | Thứ tự | Vùng Overview | Nội dung chính |
 |---|---|---|
-| 1 | Vấn đề cần xử lý, khi có | Ảnh hưởng, nguyên nhân có bằng chứng và hành động tiếp theo; gồm lỗi nguồn, sự cố và recovery cần can thiệp |
-| 2 | Nhiệm vụ hiện tại | Market, profile, thời hạn, vốn phân bổ và giới hạn rủi ro chính; requested và observed riêng |
-| 3 | Thanh khoản và mức đạt mục tiêu | Spot/Perpetual riêng; working bid/ask, spread so target, giá trị lệnh từng phía và coverage đúng phạm vi |
-| 4 | Vốn và rủi ro | Tồn kho, LONG/SHORT và giới hạn đang chặn; số dư và vốn khả dụng xem qua dialog chi tiết (Account balances) cho đến khi backend cung cấp reserved_for_open_orders thật |
-| 5 | Đánh giá và hành động | Tổng hợp vấn đề, mức đủ dữ liệu và link tới session, điều tra hoặc báo cáo phù hợp |
+| 1 | Tóm tắt vận hành | Trạng thái bot, market, số lệnh BUY/SELL đang làm việc và thời điểm quan sát. Khi có vấn đề, nêu phía bị ảnh hưởng, lý do đã xác minh và một hướng xử lý chính cho vấn đề đó. |
+| 2 | Nhiệm vụ phiên | Profile, market, thời hạn và cấu hình ghim theo nguồn hiện có. Phân biệt requested và observed. |
+| 3 | Thanh khoản và lệnh đang làm việc | Spot/Perpetual riêng. Best Bid, Best Ask, own spread so với target và depth ladder theo khoảng cách tới mid. View quote details mở panel của đúng market theo mục 3.3. |
+| 4 | Chỉ số và chi tiết | Eligible coverage, Trading balances, vị thế, rủi ro và chẩn đoán. Giữ cảnh báo cần xử lý ở vùng 1, cùng chi tiết tại vùng liên quan. |
 
-Quy tắc:
+**Quy tắc hiển thị**
 
-1. Dịch vụ đang chạy không chứng minh nhiệm vụ thanh khoản đạt. Chỉ kết luận trong phạm vi thực sự đo được, không suy own quotes thành chất lượng toàn thị trường.
-2. Một vị trí kết luận chính cho mỗi metric; coverage không có headline verdict lặp ở KPI, composition và summary. Summary tham chiếu kết quả và hành động, không dựng bảng chấm điểm trùng.
-3. Actual/target/gap chỉ hiện khi có nguồn và định nghĩa phù hợp. Phân biệt cấu hình phiên với policy vận hành được duyệt; không giả định mọi target nằm trong session DTO. Xem mục 5.4 cho coverage.
-4. Có tóm tắt freshness chung nhưng giữ trạng thái từng nguồn độc lập. Vùng lỗi/cũ ghi nhãn tại nơi bị ảnh hưởng; giữ last-good data cùng timestamp khi phù hợp. Không biến lỗi reporting thành lỗi toàn bot hoặc vô hiệu Stop hợp lệ. Tránh badge lặp ở từng ô.
-5. Tóm tắt risk guards và giới hạn chính cần cho vận hành hiện trên trang; mã lỗi, IDs, generations, retry trace và chi tiết policy nằm trong Details. Nguyên nhân và hành động cần thiết không bị giấu.
-6. Chỉ hiển thị khoảng thiếu dữ liệu cần cho quyết định trong phase hiện tại. Loading, empty, stale, error, unknown và zero phân biệt rõ. Slippage, depth ladder, hold benchmark hoặc metric tương lai chưa thuộc phase không có placeholder thường trực; đưa vào backlog.
-7. Đánh giá không tự khuyến nghị chiến lược hoặc suy verdict từ việc dữ liệu có sẵn. Hành động dựa trên trạng thái, policy và capability đã bàn giao. Metric mới cần chốt định nghĩa và coverage với logic.
-8. **Vùng 4 (Vốn và rủi ro):** Dialog Account balances là nguồn duy nhất về số dư (cash, available cash, equity, available equity). Không dựng surface "Free & order-reserved capital" khi backend chưa cung cấp `reserved_for_open_orders` thực tế để tránh tạo khối "no data" thường trực trên trang. "Vốn khả dụng / dành cho lệnh" hiện xem qua dialog chi tiết cho đến khi backend cung cấp reserved thật thì dựng lại tóm tắt trên `CapitalRiskCard`.
+- Trạng thái bot chạy và trạng thái báo giá có kết luận riêng. Tóm tắt chỉ kết luận trong phạm vi quan sát, theo từng market. Một lỗi nguồn độc lập vẫn hiện ở vùng bị ảnh hưởng.
+- Ví dụ Spot BTC-USDT có **0 BUY / 3 SELL** trong snapshot hiện tại. Tóm tắt hiển thị cả hai số. Vùng thanh khoản giữ Best Bid `—`, Best Ask theo giá quan sát, own spread `—` với lý do cần đủ hai phía và target nếu đã xác minh. Depth ladder để trống cột BUY, giữ số và thanh biểu diễn SELL theo các dải đã quan sát. Depth chỉ mô tả lệnh của bot.
+- Zero đã quan sát, chưa xác minh, stale, lỗi và loading có cách trình bày riêng. Dữ liệu cũ ghi thời điểm quan sát cuối tại vùng bị ảnh hưởng. Không dùng dữ liệu cũ hoặc lệch phiên/generation để kết luận số lệnh hiện tại.
+- Một hướng xử lý chính cho mỗi vấn đề. Frontend logic dùng lý do, độ mới và capability hiện có để chọn cách trình bày hoặc mở đích phù hợp. Không gợi ý đổi cấu hình mặc định. Stop và Operational context giữ ở shell.
+- Giữ chi tiết khoản phí, số dư, rủi ro, coverage và chẩn đoán theo nguồn tương ứng. Hình mockup không quyết định bỏ trường đã có. Khối vốn dành riêng cho lệnh chỉ hiển thị khi có số liệu được sàn xác nhận.
+
+**Phạm vi frontend và backend**
+
+| Hạng mục | Frontend dùng hợp đồng hiện có | Cần backend khi phát sinh yêu cầu |
+|---|---|---|
+| Tóm tắt, Bid/Ask, spread và depth | Dùng runtime và snapshot theo market/phiên. Hiển thị số lệnh, giá, target, depth và lý do đã có. Frontend logic xử lý freshness, trạng thái dữ liệu và mapping hành động. | Bổ sung lý do hoặc timestamp theo nguồn nếu API chưa cấp và thiết kế cần chúng để kết luận. |
+| Eligible coverage | Dùng rolling coverage, target, readiness và dữ liệu theo phút khi có. Áp dụng hai trạng thái hiển thị đã thống nhất ở mục 5.4. Hiện lịch sử theo phút trong chi tiết đo lường khi nguồn có dữ liệu. | Metric, mục tiêu hoặc lịch sử mới ngoài hợp đồng cần backend. |
+| Trading balances | Overview hiển thị account equity theo USD, ghi rõ nguồn OKX, bao gồm PnL vị thế đang mở và thời điểm quan sát khi có. View balances mở dialog có bảng theo tài sản với Cash balance, Available cash, Equity và Available equity, giữ tab Balance changes và mục Source details. Số dư stale ghi nhãn tại dòng bị ảnh hưởng. | Số vốn sàn xác nhận dành riêng cho lệnh cần backend cung cấp giá trị thực. Kiểm tra trường thời điểm riêng của equity trước khi mở yêu cầu. |
+| Quote details | Mở panel bên phải cho đúng market và hiển thị sáu cột từ working-order snapshot theo mục 3.3. | Lịch sử hoặc truy vấn working orders ngoài phạm vi snapshot cần đặc tả API nếu được yêu cầu. |
+
+### 3.3. Quote details
+
+`View quote details` mở panel bên phải ngay trên Overview, theo đúng market được
+chọn. Panel chỉ đọc. Phần đầu hiển thị market/pair, thời điểm snapshot, số lệnh
+BUY/SELL, Best Bid, Best Ask và own spread so với target theo nguồn hiện có.
+
+| Cột | Nội dung |
+|---|---|
+| Side | BUY hoặc SELL |
+| Price | Giá lệnh theo đồng định giá |
+| Remaining qty | Khối lượng còn lại theo tài sản cơ sở |
+| Remaining value | Giá trị phần còn lại theo đồng định giá |
+| Type | Loại lệnh |
+| Status | Open hoặc Partially filled |
+
+Chỉ liệt kê lệnh có trong snapshot. Với 0 BUY / 3 SELL đã xác nhận, bảng có ba
+dòng SELL và ghi rõ snapshot không có lệnh BUY. Snapshot mới, hợp lệ và rỗng
+hiển thị xác nhận không có working orders. Snapshot thiếu, cũ, lỗi hoặc lệch
+phiên/generation hiển thị chưa xác minh được trạng thái hiện tại. Nếu giữ dữ
+liệu lần cuối, ghi rõ thời điểm và trạng thái dữ liệu cũ. Trên mobile, giữ sáu
+cột và cho phép cuộn ngang khi thiếu chỗ.
+
+Sáu cột lấy từ working-order snapshot hiện có. Thời điểm quan sát thuộc snapshot.
+Lịch sử, truy vấn ngoài phạm vi snapshot hoặc thông tin thời điểm từng lệnh cần
+hợp đồng backend riêng nếu phát sinh yêu cầu.
+
+Positions & risk giữ tóm tắt vị thế và giới hạn trên Overview. Policy chi tiết
+mở trong Capital Protection. Troubleshooting mặc định thu gọn. Recovery đang
+hoạt động hoặc cần can thiệp vẫn có thông báo riêng. Ưu tiên hướng dẫn backend
+khi có vấn đề cấp phiên hoặc recovery. Với thiếu lệnh theo phía, dùng chẩn đoán
+từng phía khi xác minh được và cho mở Quote details. Hành động Start hoặc mở
+Recovery dùng capability hiện có. Dữ liệu cũ không có đề xuất thao tác trực tiếp.
+
+### 3.4. Màn hình vận hành và đăng nhập
+
+| Màn hình | Cấu trúc hiển thị |
+|---|---|
+| Session | Đặt phiên đang chạy cạnh cấu hình đề xuất trên desktop. Xếp phiên hiện tại lên trước trên mobile. Phân biệt cấu hình, xem diff và xác nhận. Cấu hình ghim có đường vào riêng. Giữ quyền và điều kiện Start/Switch theo trạng thái backend. |
+| Orders & Fills | Chọn nhóm dữ liệu trước khi lọc. Tab lệnh đang mở trong bản ghi bot dẫn sang working-order snapshot ở Overview. Bảng và chi tiết lệnh vẫn dùng nguồn lịch sử tương ứng. |
+| Daily Statistics | Nhóm báo cáo theo ngày có bộ lọc, chỉ số và biểu đồ riêng. Thay đổi số dư theo cùng khoảng ngày. Controller performance có nhãn lifetime và độ mới riêng. |
+| Activity | Hiện ngữ cảnh phiên cùng các tab. Đối soát tách trạng thái hiện tại và thao tác yêu cầu kiểm tra khỏi kết quả hoàn tất gần nhất do API cung cấp. Giữ đường vào Session Events, Commands và Audit. |
+| Administration | Nhãn kết nối ưu tiên tên sàn và thị trường khi xác minh được. Connector kỹ thuật, trạng thái và thao tác quản lý kết nối nằm trong khối tương ứng. Các tab và quyền theo capability hiện có. |
+| Sign in | Khung giữa trang có thương hiệu, nhãn Sign in và Google SSO. Giữ trạng thái đang kiểm tra, lỗi truy cập và đích quay lại khi mở deep link. |
+
+Nút Emergency stop có nhãn trên desktop và giữ dạng thu gọn trên mobile. Nó
+chỉ mở workflow xác nhận dùng chung, theo quyền và điều kiện hiện có.
 
 ## 4. Cây component cấp chức năng & Bố cục Responsive
 
 ### 4.1. Desktop và mobile
 
-- Desktop: giữ thứ tự năm vùng mục 3.2; Spot và Perpetual có thể cạnh nhau trong vùng thanh khoản. Không thêm top bar ngữ cảnh hoặc Stop riêng cho Overview.
+- Desktop: giữ thứ tự bốn vùng mục 3.2; Spot và Perpetual có thể cạnh nhau trong vùng thanh khoản. Không thêm top bar ngữ cảnh hoặc Stop riêng cho Overview.
 - Mobile: cùng thứ tự nghiệp vụ, Spot trước Perpetual; giữ Operational context ở footer và Stop dùng chung dễ truy cập, không che nội dung/focus. Touch target tối thiểu 44px.
 - Bảng tài chính hiển thị các trường cần so sánh thành cột; cho cuộn ngang trên mobile khi cần. Chi tiết kỹ thuật mở bằng Details/dialog; không dùng dialog thay cho bản tóm tắt điều hành.
 - Tên component tại mục 4.2 là trách nhiệm chức năng, không bắt buộc mỗi tên thành một card. Tái sử dụng hoặc ghép khối hiện có theo kiến trúc; không tạo layout theo nguồn API.
@@ -141,11 +198,11 @@ Quy tắc:
 | Khối Component | Câu hỏi cần trả lời | Dữ liệu hiển thị | Quyền thao tác | TODO liên quan | Trạng thái tái sử dụng |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | **`ContextBar`** (trong OperationalShell) | Tôi đang ở bot/môi trường nào? Tài khoản và người dùng nào? Dữ liệu mới đến đâu? | Bot/account/môi trường đã xác minh theo model; identity/role/permissions; freshness và mismatch | Chỉ trình bày context. StopControl thuộc workflow riêng và nhận capability từ logic | T-02, T-03, T-04 | Tái sử dụng ContextBar trong feature UI, đọc consumer hook/props; `AppShell` vẫn là root shell public. |
-| **`OperatorAttentionBanner`** | Hệ thống có vấn đề gì khẩn cấp không? Tôi cần làm gì ngay bây giờ? | Tiêu đề cảnh báo, phía/thị trường bị ảnh hưởng, nguyên nhân có bằng chứng (`operator.label/detail`), hướng xử lý (`next_action`). | Viewer xem / Operator & Admin can thiệp | T-06, T-08, T-15 | Tái sử dụng/mở rộng sau kiểm kê, dùng [`Banner.tsx`](../src/shared/components/Banner.tsx). |
+| **Tóm tắt vận hành** | Bot đang làm gì? Phía nào cần chú ý và bước tiếp theo là gì? | Trạng thái bot, BUY/SELL theo market, thời điểm quan sát, lý do và hướng xử lý khi có. | Xem và điều hướng theo capability | T-06, T-08, T-15 | Tái sử dụng/mở rộng sau kiểm kê, dùng [`Banner.tsx`](../src/shared/components/Banner.tsx). |
 | **`SessionSummaryCard`** | Bot được giao nhiệm vụ gì? Còn chạy bao lâu? Cấu hình đang ghim là gì? | Profile đang chạy (Fixed/Random), Thị trường (Spot/Perp/Both), Countdown thời gian còn lại (hoặc nhãn `Until stopped`), Requested vs Observed state. | Bấm chuyển cấu hình (dẫn sang `/session`) | T-05, T-10, T-11 | Tái sử dụng/mở rộng sau kiểm kê, dùng [`Surface.tsx`](../src/shared/components/Surface.tsx). |
-| **`WorkingOrdersSection`** | Bot có đang đặt lệnh mua/bán thực tế trên sàn không? Giá và lượng bao nhiêu? | Cột Spot và Perp riêng: Giá Bid/Ask, Volume còn lại, Own notional, Own spread, Lệnh pending đặt/hủy, Nguyên nhân nếu thiếu lệnh (`diagnosis`). | Mở `OrderDetailDrawer` | T-07, T-08 | Tái sử dụng/mở rộng sau kiểm kê, dùng [`Badge.tsx`](../src/shared/components/Badge.tsx). |
+| **`WorkingOrdersSection`** | Bot có đang đặt lệnh mua/bán thực tế trên sàn không? Giá và lượng bao nhiêu? | Cột Spot và Perp riêng: Giá Bid/Ask, Volume còn lại, Own notional, Own spread, Lệnh pending đặt/hủy, Nguyên nhân nếu thiếu lệnh (`diagnosis`). | Xem quote details theo mục 3.3 | T-07, T-08 | Tái sử dụng/mở rộng sau kiểm kê, dùng [`Badge.tsx`](../src/shared/components/Badge.tsx). |
 | **Coverage trong vùng thanh khoản** | Có đủ bằng chứng đạt policy không? | Target và nguồn, cửa sổ đo, eligible/total, unknown/restricted, readiness; chi tiết composition nằm dưới verdict duy nhất. Xem mục 5.4. | Chỉ quan sát | T-09 | Tái sử dụng khối phù hợp; không dựng card verdict riêng. |
-| **`SharedBalancesCard`** (qua dialog Account balances) | Tài sản thực tế còn bao nhiêu? Allocation khác số dư thế nào? | Cash, Available Cash, Equity, Available Equity cho USDT và LIFE. Phân tách rõ ràng, không cộng trùng ví Spot/Perp. Hiện xem qua dialog chi tiết (tile Trading balances → View balances) là nguồn duy nhất về số dư; không dựng card "Free & order-reserved capital" thường trực khi backend chưa có `reserved_for_open_orders` thật. | Xem qua dialog chi tiết | T-16 | Tái sử dụng qua `AccountBalancesPanel` dialog. |
+| **`SharedBalancesCard`** (qua dialog Account balances) | Tài sản thực tế còn bao nhiêu? Allocation khác số dư thế nào? | Overview tóm tắt account equity theo USD. Dialog hiển thị Cash balance, Available cash, Equity, Available equity theo từng tài sản được báo cáo và giữ tab Balance changes. Source details ghi nguồn và thời điểm nếu có. Phân tách theo tài sản và tránh cộng trùng ví Spot/Perp. Vốn dành cho lệnh chỉ hiển thị khi có giá trị xác nhận từ sàn. | Xem qua dialog chi tiết | T-16 | Tái sử dụng qua `AccountBalancesPanel` dialog. |
 | **`HeldPositionsCard`** | Vị thế Perpetual còn giữ là gì? Rủi ro thanh lý ra sao? | Chiều vị thế (LONG / SHORT riêng), Ký quỹ (Margin), Giá thanh lý ước tính, PnL tạm tính kèm nhãn nguồn tính. | Xem chi tiết | T-16, T-14 | Tái sử dụng/mở rộng sau kiểm kê. |
 | **`RiskGuardsCard`** | Có giới hạn rủi ro nào đang bị chạm hay chuẩn bị kích hoạt không? | Trạng thái Quote guard (độ lệch giá), Drawdown controller hiện tại vs Limit trần, Hạn mức Spot Outflow còn lại. | Xem chi tiết policy | T-17 | Tái sử dụng/mở rộng sau kiểm kê. |
 | **`SessionConfigForm` & `DiffReview`** | Tôi muốn đổi phiên: Đổi được gì? Cấu hình mới khác gì cấu hình cũ? | Form chọn Market, Profile/Random, Duration mode. Bảng so sánh 2 cột: Cấu hình ghim hiện tại vs Cấu hình đề xuất mới. Managed settings chỉ đọc. | Operator / Admin | T-11, T-12, T-13 | Tái sử dụng/mở rộng sau kiểm kê, dùng [`Input.tsx`](../src/shared/components/Input.tsx), [`Button.tsx`](../src/shared/components/Button.tsx). |
@@ -201,10 +258,12 @@ theo từng market và eligible conditions tại frontend requirements. Đây l�
 Logic bàn giao target, basis, cửa sổ đo, measurement readiness và completeness.
 Không thêm target cứng hoặc phép suy diễn eligibility tại View.
 
+- **Đang thu thập:** khi cửa sổ chưa đủ, hiển thị tiến độ đo làm thông tin chính (ví dụ 24 / 30 phút). Coverage đã đo được có thể hiện với nhãn tạm tính, target làm tham chiếu. Chưa hiện kết luận đạt hay dưới mục tiêu.
+- **Đủ dữ liệu:** hiển thị coverage thực đo làm thông tin chính, kèm target và chênh lệch tính bằng điểm phần trăm. Ví dụ 98,5% so với mục tiêu 99% hiển thị Dưới mục tiêu, thiếu 0,5 điểm phần trăm.
 - **Đạt / dưới mục tiêu:** chỉ khi có actual và target cùng basis, dữ liệu đủ mới, cửa sổ yêu cầu đầy đủ, measurement ready và eligible denominator lớn hơn zero.
 - **Chưa đủ dữ liệu để đánh giá:** thiếu target/actual, cửa sổ hoặc samples chưa đủ, stale/unknown, denominator bằng zero hoặc backend chưa hỗ trợ cửa sổ yêu cầu.
 - Counter tích lũy cả phiên không được gắn nhãn rolling 30 phút. Phiên chạy đủ 30 phút chưa tự chứng minh cửa sổ rolling đủ dữ liệu. Hiển thị total-session coverage cạnh eligible coverage và unknown/restricted theo contract, không tính unknown là thành công.
-- Không suy verdict chất lượng toàn thị trường từ sampled own working orders. Một vị trí verdict chính trong vùng thanh khoản; phần đánh giá cuối trang không lặp headline coverage.
+- Không suy verdict chất lượng toàn thị trường từ sampled own working orders. Một vị trí verdict chính trong Eligible coverage. Chỉ vẽ timeline theo trình tự khi có dữ liệu từng phút. Khi chỉ có số tổng hợp, hiển thị số hoặc tỷ trọng tổng hợp.
 
 ### 5.5. Khả dụng & Hành vi Bàn phím (Keyboard & Focus Accessibility)
 * **Nút Stop Orders:** Giữ điều khiển toàn workspace ở vị trí hiện tại; dễ tiếp cận qua bàn phím với thứ tự focus hợp lý, không tự thêm tabindex dương; viền focus (`:focus-visible`) sắc nét với độ tương phản cao; hỗ trợ phím Enter/Space để kích hoạt ngay.

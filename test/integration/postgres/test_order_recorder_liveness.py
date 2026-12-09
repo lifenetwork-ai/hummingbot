@@ -53,12 +53,14 @@ def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, 
         order.update_exchange_order_id('exchange-1')
         order.current_state = OrderState.OPEN
         owned.recorder._did_create_order(MarketEvent.BuyOrderCreated.value, owned.market, create())
-    if new_state is OrderState.FILLED:
-        order.executed_amount_base = order.amount
-        order.executed_amount_quote = order.amount * order.price
-        order.check_filled_condition()
     tracker.start_tracking_order(order)
     owned.market.current_timestamp = 1700000001
+    if new_state is OrderState.FILLED:
+        row = fill()
+        trade = TradeUpdate(row.exchange_trade_id, order.client_order_id, 'exchange-1', order.trading_pair,
+                            row.timestamp, order.price, order.amount, order.price * order.amount, row.trade_fee)
+        owned.loop.run_until_complete(tracker.apply_trade_update(trade))
+        owned.market.trigger_event.reset_mock()
     initial_state = order.current_state
 
     def dispatch(event_tag, payload):
@@ -116,7 +118,8 @@ def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, 
             async def apply():
                 await tracker.apply_trade_update(trade)
         else:
-            update = OrderUpdate(order.trading_pair, 1700000001, new_state, order.client_order_id, 'exchange-1')
+            proof = {'venue_order': {'accFillSz': str(order.amount)}} if new_state is OrderState.FILLED else None
+            update = OrderUpdate(order.trading_pair, 1700000001, new_state, order.client_order_id, 'exchange-1', proof)
 
             async def apply():
                 await tracker._process_order_update(update)

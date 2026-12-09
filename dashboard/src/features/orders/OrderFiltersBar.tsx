@@ -1,4 +1,3 @@
-import { Filter } from 'lucide-react'
 import { Select } from '../../shared/components/Select'
 
 export interface OrderFilters {
@@ -8,51 +7,33 @@ export interface OrderFilters {
 
 export interface OrderFiltersBarProps {
   filters: OrderFilters
+  showState?: boolean
   onFiltersChange: (nextFilters: OrderFilters) => void
 }
 
-export function OrderFiltersBar({ filters, onFiltersChange }: OrderFiltersBarProps) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-app-border bg-app-surface p-3 text-xs">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="flex items-center gap-1 font-semibold text-app-muted">
-          <Filter size={14} />
-          <span>Market:</span>
-        </span>
-        <div className="inline-flex rounded-button bg-app-surface-muted p-0.5 border border-app-border/60">
-          {[
-            { id: 'all' as const, label: 'All' },
-            { id: 'spot' as const, label: 'Spot' },
-            { id: 'perpetual' as const, label: 'Perpetual' },
-          ].map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              onClick={() => onFiltersChange({ ...filters, market: m.id })}
-              className={`rounded-button px-2.5 py-1 text-xs font-semibold transition-all ${
-                filters.market === m.id
-                  ? 'bg-app-surface text-app-action shadow-xs'
-                  : 'text-app-muted hover:text-app-text'
-              }`}
-            >
-              {m.label}
-            </button>
-          ))}
-        </div>
-      </div>
+export function OrderFiltersBar({ filters, showState = true, onFiltersChange }: OrderFiltersBarProps) {
+  const hasFilters = filters.market !== 'all' || (showState && filters.state !== 'all')
 
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="font-semibold text-app-muted">State:</span>
+  return (
+    <div className="flex flex-wrap items-end gap-3">
+      <Select
+        sizeVariant="sm"
+        label="Market"
+        value={filters.market}
+        onChange={(event) => onFiltersChange({ ...filters, market: event.target.value as OrderFilters['market'] })}
+        options={[
+          { value: 'all', label: 'All markets' },
+          { value: 'spot', label: 'Spot' },
+          { value: 'perpetual', label: 'Perpetual' },
+        ]}
+        containerClassName="w-auto"
+      />
+      {showState && (
         <Select
           sizeVariant="sm"
-          aria-label="State filter"
+          label="Recorded state"
           value={filters.state}
-          onChange={(e) =>
-            onFiltersChange({
-              ...filters,
-              state: e.target.value as OrderFilters['state'],
-            })
-          }
+          onChange={(event) => onFiltersChange({ ...filters, state: event.target.value as OrderFilters['state'] })}
           options={[
             { value: 'all', label: 'All states' },
             { value: 'open', label: 'Open in bot data' },
@@ -60,7 +41,16 @@ export function OrderFiltersBar({ filters, onFiltersChange }: OrderFiltersBarPro
           ]}
           containerClassName="w-auto"
         />
-      </div>
+      )}
+      {hasFilters && (
+        <button
+          type="button"
+          onClick={() => onFiltersChange({ market: 'all', state: showState ? 'all' : filters.state })}
+          className="min-h-9 rounded-button px-1.5 text-xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+        >
+          Clear filters
+        </button>
+      )}
     </div>
   )
 }

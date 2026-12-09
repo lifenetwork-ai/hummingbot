@@ -36,7 +36,7 @@ describe('SessionConfigForm inline feedback integration', () => {
     },
   } as unknown as import('../../core/api/schema').components['schemas']['ProfilesResponseOutput']
 
-  it('numbers the configuration steps and marks the selected option as pressed', () => {
+  it('labels the configuration groups and marks the selected option as pressed', () => {
     render(
       <SessionConfigForm
         initialAction="start"
@@ -46,10 +46,9 @@ describe('SessionConfigForm inline feedback integration', () => {
       />,
     )
 
-    // Step numbering guides the eye: Market Mode (1), Profile Selection (2), Duration Mode (3)
-    expect(screen.getByText('1')).toBeInTheDocument()
-    expect(screen.getByText('2')).toBeInTheDocument()
-    expect(screen.getByText('3')).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Market' })).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Profile mode' })).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Duration' })).toBeInTheDocument()
 
     // The active choice is clearly flagged via aria-pressed
     expect(screen.getByRole('button', { name: 'Spot' })).toHaveAttribute('aria-pressed', 'true')

@@ -21,14 +21,17 @@ function market(overrides: Partial<LiquidityMarketView> = {}): LiquidityMarketVi
 describe('LiquidityVerdictCard eligible coverage', () => {
   it('shows the eligible and total-time measures with restricted and unknown seconds', () => {
     render(<LiquidityVerdictCard markets={[market()]} mode="operator" />)
-    expect(screen.getByText('MET')).toBeInTheDocument()
+    expect(screen.getByText('TWO-SIDED')).toBeInTheDocument()
+    expect(screen.queryByText('MET')).not.toBeInTheDocument()
+    expect(screen.queryByText('NOT MET')).not.toBeInTheDocument()
     expect(screen.getByText(/Total-time coverage 99.9% · eligible coverage 99.5%/)).toBeInTheDocument()
     expect(screen.getByText(/restricted 00:40 · eligibility unknown 01:00/)).toBeInTheDocument()
   })
 
   it('does not qualify the target when backend measurement is not ready', () => {
     render(<LiquidityVerdictCard markets={[market({ measurementReady: false, measurementReason: 'eligibility_history_unavailable' })]} mode="operator" />)
-    expect(screen.getByText('INSUFFICIENT DATA')).toBeInTheDocument()
+    expect(screen.getByText('TWO-SIDED')).toBeInTheDocument()
+    expect(screen.queryByText('INSUFFICIENT DATA')).not.toBeInTheDocument()
     expect(screen.getByText(/Target unqualified: eligibility_history_unavailable/)).toBeInTheDocument()
   })
 
@@ -40,6 +43,8 @@ describe('LiquidityVerdictCard eligible coverage', () => {
             bestBid: null,
             spreadActualBps: null,
             spreadTargetBps: 8,
+            buyOrderCount: 0,
+            sellOrderCount: 1,
             twoSided: false,
           }),
         ]}
@@ -48,6 +53,17 @@ describe('LiquidityVerdictCard eligible coverage', () => {
     )
     expect(screen.getByText('ONE-SIDED')).toBeInTheDocument()
     expect(screen.getByText('/ 8.00 bps')).toBeInTheDocument()
+  })
+
+  it('does not infer ONE-SIDED from an unknown or stale order-count sample', () => {
+    render(<LiquidityVerdictCard markets={[market({ twoSided: false, buyOrderCount: null, sellOrderCount: null })]} mode="operator" />)
+    expect(screen.queryByText('ONE-SIDED')).not.toBeInTheDocument()
+    expect(screen.getByText('QUOTE STATE UNKNOWN')).toBeInTheDocument()
+  })
+
+  it('labels confirmed zero orders as no active quotes', () => {
+    render(<LiquidityVerdictCard markets={[market({ buyOrderCount: 0, sellOrderCount: 0 })]} mode="operator" />)
+    expect(screen.getByText('NO ACTIVE QUOTES')).toBeInTheDocument()
   })
 
   it('auto-expands why panel when diagnosis is present', () => {
@@ -99,13 +115,54 @@ describe('LiquidityVerdictCard eligible coverage', () => {
     )
     expect(screen.getByText('Depth Ladder')).toBeInTheDocument()
     expect(screen.getByText('Value of the bot’s working orders by distance from mid price.')).toBeInTheDocument()
-    expect(screen.getByText('Bid / Ask (USDT)')).toBeInTheDocument()
+    expect(screen.getByRole('table', { name: 'Incremental depth by distance from mid' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Distance from mid' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'BUY depth (USDT)' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'SELL depth (USDT)' })).toBeInTheDocument()
     expect(screen.getByText('0–25 bps')).toBeInTheDocument()
     expect(screen.getByText('25–50 bps')).toBeInTheDocument()
     expect(screen.getByText('50–100 bps')).toBeInTheDocument()
     // In incremental mode, 13.41 is only in the first band; outer bands show 0.00
     expect(screen.getByText('13.41')).toBeInTheDocument()
     expect(screen.getAllByText('0.00').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('leaves confirmed empty BUY depth blank while preserving SELL depth', () => {
+    const { container } = render(
+      <LiquidityVerdictCard
+        markets={[market({
+          twoSided: false,
+          bestBid: null,
+          spreadActualBps: null,
+          buyOrderCount: 0,
+          sellOrderCount: 3,
+          bidNotional: '0',
+          depth: {
+            available: true,
+            stale: false,
+            observedAt: '2026-11-18T00:00:00Z',
+            value: {
+              basis: 'own_working_orders',
+              reference_mid: '47115',
+              levels: [
+                { offset_bps: 25, bid_usdt: '0.00', ask_usdt: '37.72' },
+                { offset_bps: 50, bid_usdt: '0.00', ask_usdt: '47.15' },
+                { offset_bps: 100, bid_usdt: '0.00', ask_usdt: '47.15' },
+              ],
+            },
+          },
+        })]}
+        mode="operator"
+      />,
+    )
+
+    expect(screen.getByTitle('Bot\'s best active bid price on the exchange')).toHaveTextContent('—')
+    expect(screen.getByText('37.72')).toBeInTheDocument()
+    const bands = container.querySelectorAll('tbody tr')
+    expect(bands).toHaveLength(3)
+    expect(Array.from(bands).map((band) => band.querySelectorAll('td')[0]?.textContent)).toEqual(['', '', ''])
+    expect(Array.from(bands).map((band) => band.querySelectorAll('td')[1]?.textContent)).toEqual(['37.72', '9.43', '0.00'])
+    expect(container.querySelector('.bg-gradient-to-l')).not.toBeInTheDocument()
   })
 
   it('renders incremental delta values when multi-tier liquidity is present', () => {
@@ -141,7 +198,7 @@ describe('LiquidityVerdictCard eligible coverage', () => {
     expect(screen.getByText('40.00')).toBeInTheDocument()
   })
 
-  it('renders SaaS status timeline with 30m ruler and percentages', () => {
+  it('uses a proportional aggregate when per-minute history is unavailable', () => {
     render(
       <LiquidityVerdictCard
         markets={[
@@ -160,10 +217,10 @@ describe('LiquidityVerdictCard eligible coverage', () => {
         mode="operator"
       />,
     )
-    expect(screen.getByRole('img', { name: '30-minute status timeline' })).toBeInTheDocument()
-    expect(screen.getByText('30m ago')).toBeInTheDocument()
-    expect(screen.getByText('15m ago')).toBeInTheDocument()
-    expect(screen.getByText('Now')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /coverage details/i }))
+    expect(screen.queryByRole('img', { name: '30-minute status timeline' })).not.toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'Proportional coverage time breakdown' })).toBeInTheDocument()
+    expect(screen.getByText('Time totals, not a minute-by-minute timeline')).toBeInTheDocument()
     expect(screen.getByText('(8.8%)')).toBeInTheDocument()
     expect(screen.getByText('(28.3%)')).toBeInTheDocument()
     expect(screen.getByText('(62.9%)')).toBeInTheDocument()
@@ -184,12 +241,12 @@ describe('LiquidityVerdictCard eligible coverage', () => {
     const infoBtn = screen.getByLabelText('Toggle SLA state definitions')
     fireEvent.click(infoBtn)
     expect(screen.getByText('30-Minute Rolling SLA States')).toBeInTheDocument()
-    expect(screen.getByText(/Two-sided quoting active within spread and depth targets/)).toBeInTheDocument()
+    expect(screen.getByText(/Time when the bot was eligible to quote/)).toBeInTheDocument()
     fireEvent.click(screen.getByText('Close'))
     expect(screen.queryByText('30-Minute Rolling SLA States')).not.toBeInTheDocument()
   })
 
-  it('renders 30m status timeline and breakdown legend in foundation mode as well', () => {
+  it('shows an aggregate coverage breakdown in foundation mode when minute history is unavailable', () => {
     render(
       <LiquidityVerdictCard
         markets={[
@@ -208,10 +265,14 @@ describe('LiquidityVerdictCard eligible coverage', () => {
         mode="foundation"
       />,
     )
-    expect(screen.getByRole('img', { name: '30-minute status timeline' })).toBeInTheDocument()
-    expect(screen.getByText('30m ago')).toBeInTheDocument()
-    expect(screen.getByText('Now')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /coverage details/i }))
+    expect(screen.queryByRole('img', { name: '30-minute status timeline' })).not.toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'Proportional coverage time breakdown' })).toBeInTheDocument()
     expect(screen.getByText('(50.0%)')).toBeInTheDocument()
-    expect(screen.getByText(/proportional estimate · per-minute history unavailable/)).toBeInTheDocument()
+  })
+
+  it('uses full width when a single market is present', () => {
+    const { container } = render(<LiquidityVerdictCard markets={[market()]} mode="operator" />)
+    expect(container.firstChild).not.toHaveClass('xl:grid-cols-2')
   })
 })

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
-import { ArrowRight, Layers, SlidersHorizontal } from 'lucide-react'
+import { ArrowRight, ChevronDown } from 'lucide-react'
 import { notify } from '../core/feedback/notify'
 import { buildConfigurationReview } from '../features/session-control/configuration-review'
 import { ConfigurationReadOnlyView } from '../features/session/ConfigurationReadOnlyView'
@@ -11,13 +11,20 @@ import { useSessionControl } from '../features/session-control/useSessionControl
 import { useSessionConfiguration } from '../features/history/useHistoryQueries'
 import { useCommandReceipt } from '../core/api/hooks'
 import { useOperationalContext } from '../features/operational-context/useOperationalContext'
+import { CurrentSessionSummary } from '../features/session/CurrentSessionSummary'
 import { CommandReceiptTracker } from '../features/session/CommandReceiptTracker'
 import { usePreviousSessionCommand } from '../features/session/usePreviousSessionCommand'
 import { SessionConfigForm, type SessionDraftConfig } from '../features/session/SessionConfigForm'
 import { SessionDiffReview } from '../features/session/SessionDiffReview'
 import { Button } from '../shared/components/Button'
-import { SectionLabel } from '../shared/components/SectionLabel'
+import { cn } from '../shared/utils/cn'
 import { MotionPage } from '../shared/motion/MotionPage'
+
+const sessionSteps = [
+  { id: 'form', label: 'Configure' },
+  { id: 'review', label: 'Review diff' },
+  { id: 'tracker', label: 'Confirm' },
+] as const
 
 export function SessionPage() {
   const navigate = useNavigate()
@@ -86,56 +93,29 @@ export function SessionPage() {
   const pinnedRequest = pinned.data?.request
   const configurationReview = buildConfigurationReview(profilesQuery.data, pinned.data)
   const refreshReview = () => { void control.refreshStatus(); void control.refreshProfiles(); if (currentSessionId) void pinned.refetch(); setStep('form') }
-  const [pageTab, setPageTab] = useState<'control' | 'spec'>('control')
+  const [configurationOpen, setConfigurationOpen] = useState(false)
 
   return (
     <MotionPage>
       <div className="mx-auto w-full max-w-[1536px] px-4 pb-16 pt-4 sm:px-6 sm:pt-6 md:px-8 lg:px-10">
-        {/* Page Header */}
-        <div className="mb-4 flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <SectionLabel tone="brand">Configuration & Control</SectionLabel>
-            <h1 className="mt-1 font-heavy text-2xl font-bold tracking-tight text-app-text md:text-3xl flex items-center gap-2.5">
-              <SlidersHorizontal size={26} className="text-app-action" />
-              <span>Run Session Setup</span>
-            </h1>
-            <p className="mt-2 text-sm text-app-muted">
-              Manage the market-making strategy, switch Profiles, and adjust the MM session duration.
-            </p>
-          </div>
-        </div>
-
-        {/* Tab Navigation: separates control actions from detailed configuration lookup */}
-        <div className="mb-6 border-b border-app-border">
-          <nav className="flex space-x-2 overflow-x-auto pb-1" aria-label="Session operation tabs">
-            <button
-              type="button"
-              onClick={() => setPageTab('control')}
-              aria-current={pageTab === 'control' ? 'page' : undefined}
-              className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
-                pageTab === 'control'
-                  ? 'border-app-action text-app-action'
-                  : 'border-transparent text-app-muted hover:border-app-border hover:text-app-text'
-              }`}
-            >
-              <SlidersHorizontal size={15} />
-              <span>Configure & Launch Session</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setPageTab('spec')}
-              aria-current={pageTab === 'spec' ? 'page' : undefined}
-              className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
-                pageTab === 'spec'
-                  ? 'border-app-action text-app-action'
-                  : 'border-transparent text-app-muted hover:border-app-border hover:text-app-text'
-              }`}
-            >
-              <Layers size={15} />
-              <span>Configuration Details (Catalogue Spec & Pinned)</span>
-            </button>
-          </nav>
-        </div>
+        <header className="mb-5 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+          <h1 className="font-heavy text-2xl font-bold tracking-tight text-app-text md:text-3xl">Session</h1>
+          <ol aria-label="Session setup progress" className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs font-semibold">
+            {sessionSteps.map(({ id, label }, index) => (
+              <li key={id} aria-current={step === id ? 'step' : undefined} className={cn(
+                'flex items-center gap-2',
+                step === id ? 'text-app-text' : 'text-app-muted',
+              )}>
+                {index > 0 && <ArrowRight aria-hidden="true" size={14} className="text-app-muted" />}
+                <span aria-hidden="true" className={cn(
+                  'grid size-6 shrink-0 place-items-center rounded-full border tabular-nums',
+                  step === id ? 'border-app-action bg-app-action/15 text-app-action' : 'border-app-border text-app-muted',
+                )}>{index + 1}</span>
+                {label}
+              </li>
+            ))}
+          </ol>
+        </header>
 
         {/* Unified Operational Notices */}
         {(submitError || profilesQuery.isError || control.pendingRetry || control.stopPendingRetry || control.stopReceipt || (step === 'form' && (context.status.phase !== 'ready' || !profilesQuery.isSuccess))) && (
@@ -155,90 +135,83 @@ export function SessionPage() {
           </div>
         )}
 
-        {/* Tab 1: Session control form */}
-        {pageTab === 'control' && (
-          <>
-            {/* Content steps */}
-            {step === 'form' && context.status.phase === 'ready' && profilesQuery.isSuccess && (
-              <>
-                <SessionConfigForm
-                  initialConfig={draftConfig ?? undefined}
-                  defaultDurationMode={defaultSessionDurationMode(profilesQuery.data)}
-                  initialAction={context.actions.start.allowed ? 'start' : 'switch'}
-                  actionAvailability={{ start: context.actions.start, switch: context.actions.switch }}
-                  activeSessionId={currentSessionId}
-                  validationErrors={validationErrors}
-                  feedbackModel={control.formFeedback}
-                  onRetry={control.pendingRetry ? () => { void retry() } : undefined}
-                  onRefresh={refreshReview}
-                  onReview={refreshReview}
-                  operationBlockedReason={control.commandBlocksNew ? 'Tracking an unfinished operation.' : null}
-                  profilesData={profilesQuery.data}
-                  isLoading={profilesQuery.isLoading}
-                  onSubmitReview={handleReview}
-                />
-                <div className="mt-4 flex items-center justify-between rounded-card border border-app-border/60 bg-app-surface-muted/20 px-4 py-2.5 text-xs text-app-muted">
-                  <span>Want to inspect the full YAML parameters of the pinned snapshot and sample catalogue?</span>
-                  <button
-                    type="button"
-                    onClick={() => setPageTab('spec')}
-                    className="font-semibold text-app-action hover:underline inline-flex items-center gap-1 shrink-0"
-                  >
-                    <span>View configuration details</span>
-                    <ArrowRight size={13} />
-                  </button>
-                </div>
-              </>
-            )}
-
-            {step === 'review' && draftConfig && (
-              <SessionDiffReview
-                configurationReview={configurationReview}
-                currentConfig={pinnedRequest ? {
-                  marketMode: pinnedRequest.market_mode,
-                  selection: pinnedRequest.selection,
-                  profileId: pinnedRequest.profile_id,
-                  profileIds: pinnedRequest.profile_ids ?? pinned.data?.catalogue.random.profile_ids,
-                  durationMode: pinnedRequest.duration_mode,
-                  durationSeconds: pinnedRequest.duration_seconds,
-                  sessionId: pinned.data?.session_id,
-                } : undefined}
-                currentConfigurationAvailable={!currentSessionId || pinned.isSuccess}
-                proposedProfileIds={profilesQuery.data?.catalogue.random.profile_ids}
-                proposedConfig={draftConfig}
-                action={reviewed?.action}
-                controlVersion={reviewed?.reviewedAtVersion ?? currentControlVersion}
-                isSubmitting={control.submitting}
-                submitAllowed={Boolean(reviewed && context.status.phase === 'ready' && profilesQuery.isSuccess && context.controlVersion === reviewed.reviewedAtVersion && profilesQuery.data.catalogue_hash === reviewed.catalogueHash && context.actions[reviewed.action].allowed && !control.commandBlocksNew)}
-                blockedDetail={reviewed && !context.actions[reviewed.action].allowed ? context.actions[reviewed.action].detail : undefined}
-                onBack={() => setStep('form')}
-                onConfirmSubmit={() => { void handleConfirmSubmit() }}
+        {step === 'form' && (
+          <div className="grid items-start gap-4 lg:grid-cols-[minmax(15rem,1fr)_minmax(0,2fr)]">
+            <CurrentSessionSummary status={context.status.data} observationState={context.observationState} />
+            {context.status.phase === 'ready' && profilesQuery.isSuccess && (
+              <SessionConfigForm
+                initialConfig={draftConfig ?? undefined}
+                defaultDurationMode={defaultSessionDurationMode(profilesQuery.data)}
+                initialAction={context.actions.start.allowed ? 'start' : 'switch'}
+                actionAvailability={{ start: context.actions.start, switch: context.actions.switch }}
+                activeSessionId={currentSessionId}
+                validationErrors={validationErrors}
+                feedbackModel={control.formFeedback}
+                onRetry={control.pendingRetry ? () => { void retry() } : undefined}
+                onRefresh={refreshReview}
+                onReview={refreshReview}
+                operationBlockedReason={control.commandBlocksNew ? 'Tracking an unfinished operation.' : null}
+                profilesData={profilesQuery.data}
+                isLoading={profilesQuery.isLoading}
+                onSubmitReview={handleReview}
               />
             )}
-
-            {step === 'tracker' && (
-              <CommandReceiptTracker
-                receipt={receipt.data}
-                previousReceipt={previousCommand.previous}
-                previousLoading={previousCommand.isLoading}
-                isLoading={receipt.isLoading || control.submitting}
-                error={submitError ?? receipt.error?.message}
-                onReset={() => {
-                  setStep('form')
-                }}
-              />
-            )}
-
-            {step !== 'form' && <FeedbackDetailsView feedback={control.formFeedback.feedback} globalFields={control.formFeedback.globalFields} onRetry={control.pendingRetry ? () => { void retry() } : undefined} onRefresh={refreshReview} onReview={refreshReview} />}
-            {control.stopFormFeedback.feedback && <FeedbackDetailsView title="Stop Feedback" feedback={control.stopFormFeedback.feedback} globalFields={control.stopFormFeedback.globalFields} onRetry={control.stopPendingRetry ? () => { void retry(true) } : undefined} onRefresh={() => { void control.refreshStatus() }} />}
-          </>
+          </div>
         )}
 
-        {/* Tab 2: Full configuration lookup */}
-        {pageTab === 'spec' && profilesQuery.isSuccess && (
-          <div className="space-y-4">
-            <ConfigurationReadOnlyView model={configurationReview} />
-          </div>
+        {step === 'review' && draftConfig && (
+          <SessionDiffReview
+            configurationReview={configurationReview}
+            currentConfig={pinnedRequest ? {
+              marketMode: pinnedRequest.market_mode,
+              selection: pinnedRequest.selection,
+              profileId: pinnedRequest.profile_id,
+              profileIds: pinnedRequest.profile_ids ?? pinned.data?.catalogue.random.profile_ids,
+              durationMode: pinnedRequest.duration_mode,
+              durationSeconds: pinnedRequest.duration_seconds,
+              sessionId: pinned.data?.session_id,
+            } : undefined}
+            currentConfigurationAvailable={!currentSessionId || pinned.isSuccess}
+            proposedProfileIds={profilesQuery.data?.catalogue.random.profile_ids}
+            proposedConfig={draftConfig}
+            action={reviewed?.action}
+            controlVersion={reviewed?.reviewedAtVersion ?? currentControlVersion}
+            isSubmitting={control.submitting}
+            submitAllowed={Boolean(reviewed && context.status.phase === 'ready' && profilesQuery.isSuccess && context.controlVersion === reviewed.reviewedAtVersion && profilesQuery.data.catalogue_hash === reviewed.catalogueHash && context.actions[reviewed.action].allowed && !control.commandBlocksNew)}
+            blockedDetail={reviewed && !context.actions[reviewed.action].allowed ? context.actions[reviewed.action].detail : undefined}
+            onBack={() => setStep('form')}
+            onConfirmSubmit={() => { void handleConfirmSubmit() }}
+          />
+        )}
+
+        {step === 'tracker' && (
+          <CommandReceiptTracker
+            receipt={receipt.data}
+            previousReceipt={previousCommand.previous}
+            previousLoading={previousCommand.isLoading}
+            isLoading={receipt.isLoading || control.submitting}
+            error={submitError ?? receipt.error?.message}
+            onReset={() => {
+              setStep('form')
+            }}
+          />
+        )}
+
+        {step !== 'form' && <FeedbackDetailsView feedback={control.formFeedback.feedback} globalFields={control.formFeedback.globalFields} onRetry={control.pendingRetry ? () => { void retry() } : undefined} onRefresh={refreshReview} onReview={refreshReview} />}
+        {control.stopFormFeedback.feedback && <FeedbackDetailsView title="Stop Feedback" feedback={control.stopFormFeedback.feedback} globalFields={control.stopFormFeedback.globalFields} onRetry={control.stopPendingRetry ? () => { void retry(true) } : undefined} onRefresh={() => { void control.refreshStatus() }} />}
+        {(configurationReview.current || configurationReview.pinned) && (
+          <details className="group mt-4 rounded-card border border-app-border bg-app-surface"
+            onToggle={(event) => setConfigurationOpen(event.currentTarget.open)}>
+            <summary className="flex min-h-12 cursor-pointer list-none items-center gap-2 rounded-card px-4 text-sm font-semibold text-app-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action [&::-webkit-details-marker]:hidden">
+              <ChevronDown size={16} aria-hidden="true" className="-rotate-90 text-app-muted group-open:rotate-0" />
+              Pinned configuration and catalogue
+            </summary>
+            {configurationOpen && (
+              <div className="border-t border-app-border p-3 sm:p-4">
+                <ConfigurationReadOnlyView model={configurationReview} />
+              </div>
+            )}
+          </details>
         )}
       </div>
     </MotionPage>

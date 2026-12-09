@@ -1,7 +1,6 @@
 import { motion, useReducedMotion } from 'framer-motion'
 import { Loader2, ShieldCheck } from 'lucide-react'
 import { BrandLogo } from '../../shared/components/BrandLogo'
-import { SectionLabel } from '../../shared/components/SectionLabel'
 import { Surface } from '../../shared/components/Surface'
 import { MotionPage } from '../../shared/motion/MotionPage'
 
@@ -15,21 +14,13 @@ export function SessionRestoring() {
   return (
     <MotionPage>
       <div className="mx-auto flex w-full flex-1 max-w-lg items-center justify-center px-4 py-4 sm:px-6">
-        <Surface className="relative w-full overflow-hidden p-6 shadow-card sm:p-8">
-          <div className="brand-grid pointer-events-none absolute inset-0 opacity-30" />
-          <div className="pointer-events-none absolute -right-20 -top-20 h-44 w-44 rounded-full bg-app-action/10 blur-3xl" />
-          <div className="pointer-events-none absolute -bottom-20 -left-20 h-44 w-44 rounded-full bg-app-accent/10 blur-3xl" />
-
+        <Surface className="w-full p-6 sm:p-8">
           <section
             role="status"
             aria-live="polite"
             className="relative flex flex-col items-center text-center"
           >
             <BrandLogo />
-            <SectionLabel tone="brand" className="mt-6">
-              LIFE · Market making
-            </SectionLabel>
-
             <div className="mt-8 flex h-14 w-14 items-center justify-center rounded-pill border border-app-border bg-app-surface-muted shadow-sm">
               <Loader2 className="h-6 w-6 animate-spin text-app-action" aria-hidden="true" />
             </div>

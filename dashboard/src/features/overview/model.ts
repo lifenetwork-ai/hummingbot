@@ -66,7 +66,7 @@ export function deriveOverview({ status, liquidity, balances, positions }: Overv
       activity,
       observation: liquiditySessionMismatch ? 'session_mismatch' as const : !liquidityCurrent || !sample.valid ? 'unknown' as const : 'fresh' as const,
       twoSidedElapsedFraction: sample.two_sided_fraction_of_elapsed,
-      ownSpreadBps: sample.spread_bps,
+      ownSpreadBps: marketCurrent && sample.two_sided ? sample.spread_bps : null,
       coverageAssessment,
       coverageWindow: {
         measurement: 'cumulative_session' as const,

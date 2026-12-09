@@ -22,7 +22,7 @@ Change tokens in `_config.ts`, then run `pnpm run theme:generate`. Do not edit g
 - IBM Plex Sans: UI and body text.
 - Inter 800/900: display headlines (`font-heavy`).
 - Distinctive display tracking: `-0.055em` / `-0.06em` for large hero text.
-- Body copy typically 16–18px with comfortable line height.
+- App controls and navigation use IBM Plex Sans. Use 15px for standard buttons, tabs, and compact body copy, and 13px for secondary labels and dense tables. Keep 16px for base body copy. Reserve monospace for identifiers and numeric values.
 
 ## Radius and elevation
 

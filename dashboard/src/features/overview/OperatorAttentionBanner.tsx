@@ -71,6 +71,7 @@ export function OperatorAttentionBanner({
 
   const nextAction = (isHalted ? recovery?.next_action : operator?.next_action) || 'monitor'
   const canNavigate = Boolean(!isStale && onAction && ['check_recovery', 'start'].includes(nextAction))
+  const showRecommendation = !canNavigate && !isStale && !['none', 'start', 'check_recovery'].includes(nextAction)
   const actionLabel = NEXT_ACTION_LABELS[nextAction] || 'Take action now'
 
   return (
@@ -96,7 +97,7 @@ export function OperatorAttentionBanner({
                 Observation data is not current (stale/unknown/session mismatch) · do not use as definitive conclusion.
               </p>
             )}
-            {!canNavigate && nextAction && nextAction !== 'none' && (
+            {showRecommendation && (
               <p className="mt-1 text-xs font-medium opacity-90">
                 Recommended next step: {NEXT_ACTION_LABELS[nextAction] || nextAction}
               </p>

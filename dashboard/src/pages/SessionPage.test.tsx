@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw'
-import { setupPageApi, pageApiUrl, pageWrapper } from '../test/operationalTest'
+import { setupPageApi, pageApiUrl, pageProfiles, pageWrapper } from '../test/operationalTest'
+import type { components } from '../core/api/schema'
 import { contextStatus } from '../test/mocks/contextFixtures'
 import { commandReceipt } from '../test/mocks/receiptFixtures'
 import { notify } from '../core/feedback/notify'
@@ -25,6 +26,45 @@ async function review() {
   fireEvent.click(screen.getByRole('button', { name: /Confirm & Apply New Configuration/ }))
 }
 describe('SessionPage integrated controller', () => {
+  it('shows the observed session beside the proposal and reviews Switch without submitting it', async () => {
+    const session: components['schemas']['SessionStateOutput'] = {
+      id: 'running-session', generation: 1, config_hash: 'pinned-hash', status: 'running', profile_id: 'follow_token',
+      anchors: {}, started_at: null, expires_at: null, step_expires_at: null, step_index: 0,
+      request: { market_mode: 'spot', selection: 'random', duration_mode: 'until_stopped', duration_seconds: null,
+        profile_id: null, profile_ids: ['follow_token'], references: null, step_duration_seconds: 120 },
+    }
+    const submit = vi.fn(() => HttpResponse.json(commandReceipt, { status: 202 }))
+    server.use(
+      http.get(`${pageApiUrl}/status`, () => HttpResponse.json({ ...contextStatus, session, observed_session: session })),
+      http.get(`${pageApiUrl}/sessions/:id/configuration`, () => HttpResponse.json({
+        session_id: session.id, catalogue: pageProfiles.catalogue, config_hash: session.config_hash,
+        catalogue_hash: pageProfiles.catalogue_hash, profile_context: 'at_creation', profile_id: session.profile_id, request: session.request,
+      })),
+      http.post(`${pageApiUrl}/commands`, submit),
+    )
+
+    render(<SessionPage />, { wrapper: pageWrapper() })
+
+    expect(await screen.findByRole('heading', { name: 'Proposed session' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Current session' })).toBeInTheDocument()
+    expect(screen.getByText('Running')).toBeInTheDocument()
+    expect(screen.getByText('follow_token')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start new session' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Switch session' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('Configure')).toHaveAttribute('aria-current', 'step')
+
+    const settings = screen.getByText('Pinned configuration and catalogue')
+    expect(settings.closest('details')).not.toHaveAttribute('open')
+    fireEvent.click(settings)
+    expect(settings.closest('details')).toHaveAttribute('open')
+    expect(await screen.findByRole('heading', { name: 'Pinned Session Configuration' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Continue: Review Configuration Diff/ }))
+    expect(await screen.findByRole('heading', { name: 'Configuration Diff Review' })).toBeInTheDocument()
+    expect(screen.getByText('Review diff')).toHaveAttribute('aria-current', 'step')
+    expect(submit).not.toHaveBeenCalled()
+  })
+
   it('reviews Start against the catalogue and polls the exact receipt without replay', async () => {
     stopped()
     const success = vi.spyOn(notify, 'success')

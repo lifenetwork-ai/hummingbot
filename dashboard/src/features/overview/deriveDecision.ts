@@ -1,5 +1,5 @@
 /**
- * Tổng hợp vấn đề và mức đủ dữ liệu cho vùng 5 (Đánh giá & hành động) — hàm thuần, không state.
+ * Summarize observation-backed issues without prescribing a strategy change.
  * Tham chiếu kết quả từ các vùng trên mà không lặp lại nguyên xi số liệu KPI (spread bps, coverage %)
  * theo UI-STRUCTURE-PLAN mục 3.2 quy tắc 2 ("Summary tham chiếu kết quả và hành động, không dựng bảng chấm điểm trùng").
  */
@@ -48,7 +48,8 @@ export function deriveDecision(liquidity: LiquidityMarketView[], capital: Capita
       unmetMandateMarkets.push(marketLabel(m.market))
     }
 
-    if (!m.twoSided) {
+    if (!m.twoSided && m.buyOrderCount !== null && m.sellOrderCount !== null &&
+      (m.buyOrderCount === 0) !== (m.sellOrderCount === 0)) {
       issues.push({
         area: `${marketLabel(m.market)} quoting`,
         detail: 'one-sided market — missing bid or ask side',
@@ -61,7 +62,7 @@ export function deriveDecision(liquidity: LiquidityMarketView[], capital: Capita
     const marketText = unmetMandateMarkets.length > 1 ? `${unmetMandateMarkets.join(' and ')} markets` : `${unmetMandateMarkets[0]} market`
     issues.push({
       area: 'Liquidity mandate',
-      detail: `${marketText} below target mandate — consider adjusting configuration`,
+      detail: `${marketText} below target mandate`,
       kind: 'problem',
     })
   }

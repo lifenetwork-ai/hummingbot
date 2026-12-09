@@ -1,4 +1,4 @@
-import { KeyRound, Loader2, Lock, Unlink } from 'lucide-react'
+import { Loader2, Unlink } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { FormFeedbackModel } from '../../core/api/operation-feedback'
 import type { CredentialFormValues } from '../connections/connections'
@@ -12,6 +12,16 @@ import { FeedbackDetailsView } from '../session/FeedbackDetailsView'
 
 type ValuesBySlot = Record<string, CredentialFormValues>
 const slotKey = (slot: Pick<CredentialSlot, 'exchange' | 'connector'>) => `${slot.exchange}:${slot.connector}`
+
+const okxMarketNames: Readonly<Record<string, string>> = {
+  okx: 'OKX Spot',
+  okx_perpetual: 'OKX Perpetual',
+}
+
+function connectionName(slot: CredentialSlot) {
+  if (slot.exchange === 'okx') return okxMarketNames[slot.connector] ?? 'OKX'
+  return slot.descriptor?.exchange ?? slot.exchange
+}
 
 /** Operator-facing connection labels per docs/fe-integration.md "Disconnect UX"; raw enum stays out of the headline. */
 const connectionStateLabels: Record<CredentialSlot['connectionState'], { label: string; tone: 'neutral' | 'brand' | 'success' | 'danger' | 'warning' }> = {
@@ -106,19 +116,13 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
 
   return (
     <div className="space-y-4">
-      <Surface className="p-5 md:p-6">
-        <div className="flex flex-col justify-between gap-3 border-b border-app-border/80 pb-4 sm:flex-row sm:items-center">
-          <div>
-            <div className="flex items-center gap-2"><KeyRound size={20} className="text-app-action" />
-              <h3 className="font-heavy text-lg font-bold text-app-text">Manage Exchange Credentials</h3></div>
-            <p className="mt-1 text-xs text-app-muted">Inputs, environments, and operations defined by backend configuration.</p>
-          </div>
-          <Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => { void onRefresh() }}>Refresh status</Button>
-        </div>
-        {statusError && <p role="alert" className="mt-3 text-xs text-app-danger">{statusError}</p>}
-        {isLoading && <p role="status" className="mt-4 text-xs text-app-muted">Loading catalogue and connection status...</p>}
-        {!isLoading && slots.length === 0 && <p role="status" className="mt-4 text-xs text-app-muted">No connection slots found in configuration catalogue.</p>}
-      </Surface>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-lg font-bold text-app-text">Exchange connections</h2>
+        <Button variant="secondary" onClick={() => { void onRefresh() }}>Refresh status</Button>
+      </div>
+      {statusError && <p role="alert" className="text-sm text-app-danger">{statusError}</p>}
+      {isLoading && <p role="status" className="text-sm text-app-muted">Loading connection status…</p>}
+      {!isLoading && !statusError && slots.length === 0 && <p role="status" className="text-sm text-app-muted">No connections are configured in the deployment catalogue.</p>}
 
       {slots.map((slot) => {
         const key = slotKey(slot)
@@ -147,11 +151,15 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
         if (slot.cleanup && fields.length > 0 && !slot.decisions.repair.allowed) lockedActionHints.push({ name: 'Repair cleanup key', reason: lockReasonText(slot.decisions.repair) })
 
         return (
-          <Surface key={key} className="p-5 md:p-6">
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-app-border/80 pb-4">
-              <div><div className="flex items-center gap-2"><Lock size={18} className="text-app-action" />
-                <h3 className="font-heavy text-lg font-bold text-app-text">{slot.descriptor?.exchange ?? slot.exchange} · {slot.connector}</h3></div>
-                <p className="mt-1 text-xs text-app-muted">{slot.slot?.label ?? slot.descriptor?.site ?? 'Credential slot'}</p>
+          <Surface key={key} className="p-4 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-lg font-bold text-app-text">{connectionName(slot)}</h3>
+                <p className="text-xs text-app-muted">
+                  {slot.slot?.observed_at
+                    ? <>Last observed <time dateTime={slot.slot.observed_at}>{formatUtc(slot.slot.observed_at)}</time></>
+                    : 'Observation time unavailable'}
+                </p>
               </div>
               <div className="flex flex-wrap gap-2">
                 <Badge tone={connectionLabel.tone} className="text-xs">{connectionLabel.label}</Badge>
@@ -159,13 +167,6 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
                 <Badge tone="neutral" className="text-xs">{slot.descriptor?.environment ?? 'environment unknown'}</Badge>
               </div>
             </div>
-
-            <dl className="mt-4 grid gap-3 text-xs sm:grid-cols-2 xl:grid-cols-4">
-              <div><dt className="text-app-muted">Configured status</dt><dd className="font-medium text-app-text">{slot.slot?.status ?? 'unknown'}{isConfigured ? ' · saved' : ''}</dd></div>
-              <div><dt className="text-app-muted">Last updated</dt><dd className="font-mono text-app-text">{slot.slot?.changed_at ? new Date(slot.slot.changed_at).toLocaleString('en-US') : '—'}</dd></div>
-              <div><dt className="text-app-muted">Updated by</dt><dd className="font-mono text-app-text">{slot.slot?.changed_by ?? '—'}</dd></div>
-              <div><dt className="text-app-muted">Observation</dt><dd className="font-mono text-app-text">{slot.slot?.observed_at ?? '—'}</dd></div>
-            </dl>
             {slot.slot?.detail && <p className="mt-3 text-xs text-app-muted">{slot.slot.detail}</p>}
             {slot.setOutcome && <p role={slot.setOutcome.state === 'failed' ? 'alert' : 'status'} aria-live="polite" className={`mt-3 text-xs ${slot.setOutcome.state === 'failed' ? 'text-app-danger' : slot.setOutcome.state === 'loaded' ? 'text-app-success' : 'text-app-muted'}`}>
               {slot.setOutcome.state === 'loaded' ? 'Credentials loaded and verified.'
@@ -227,7 +228,7 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
               </p>
             )}
             {canManage && <div className="mt-4 flex flex-wrap gap-2">
-              {fields.length > 0 && <Button variant="primary" className="h-8 px-3 text-xs" disabled={isSubmitting || !showSetForm || blocked !== undefined} onClick={() => { setFormActions((previous) => ({ ...previous, [key]: 'set' })); setOpenForms((previous) => ({ ...previous, [key]: !previous[key] })) }}>
+              {fields.length > 0 && <Button variant="secondary" disabled={isSubmitting || !showSetForm || blocked !== undefined} onClick={() => { setFormActions((previous) => ({ ...previous, [key]: 'set' })); setOpenForms((previous) => ({ ...previous, [key]: !previous[key] })) }}>
                 {openForms[key] ? 'Close input form' : `Set ${slot.exchange} credentials`}
               </Button>}
               {fields.length === 0 && (
@@ -237,7 +238,7 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
                     : 'The backend advertised no input fields for this slot.'}
                 </p>
               )}
-              {isConfigured && <Button variant="danger" className="h-8 px-3 text-xs" disabled={isSubmitting || Boolean(blocked)} onClick={() => onOpenDisconnect(slot.exchange, slot.connector)}>
+              {isConfigured && <Button variant="danger" disabled={isSubmitting || Boolean(blocked)} onClick={() => onOpenDisconnect(slot.exchange, slot.connector)}>
                 <Unlink size={14} className="mr-1" /> Disconnect
               </Button>}
               {slot.cleanup && <>
@@ -291,6 +292,15 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
                 <Button variant="primary" type="submit" disabled={isSubmitting || Boolean(blocked) || cooling || !(formAction === 'repair' ? slot.decisions.repair.allowed : slot.decisions.set.allowed)} className="h-8 px-3 text-xs">{isSubmitting ? <><Loader2 size={14} className="mr-1 animate-spin" />Submitting…</> : formAction === 'repair' ? 'Submit repair' : 'Submit set'}</Button>
               </div>
             </form>}
+            <details className="mt-4 border-t border-app-border pt-3">
+              <summary className="cursor-pointer text-xs font-semibold text-app-text">Connection details</summary>
+              <dl className="mt-3 grid gap-3 text-xs sm:grid-cols-2 xl:grid-cols-4">
+                <div><dt className="text-app-muted">Connector</dt><dd className="font-mono text-app-text">{slot.connector}</dd></div>
+                <div><dt className="text-app-muted">Credentials</dt><dd className="text-app-text">{isConfigured ? 'Saved' : 'Not saved'}</dd></div>
+                <div><dt className="text-app-muted">Last updated</dt><dd className="text-app-text">{slot.slot?.changed_at ? formatUtc(slot.slot.changed_at) : '—'}</dd></div>
+                <div><dt className="text-app-muted">Updated by</dt><dd className="text-app-text">{slot.slot?.changed_by ?? '—'}</dd></div>
+              </dl>
+            </details>
             {!openForms[key] && slotFeedback?.feedback && <FeedbackDetailsView feedback={slotFeedback.feedback} globalFields={slotFeedback.globalFields} />}
             {errors[key] && !openForms[key] && <p role="alert" className="mt-3 text-xs text-app-danger">{errors[key]}</p>}
           </Surface>

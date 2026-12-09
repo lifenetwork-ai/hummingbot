@@ -41,6 +41,7 @@ async def test_reconciliation_loads_multiple_position_pairs_in_one_account_read(
     connector.trading_pairs.append('ETH-USDT')
     connector._set_trading_pair_symbol_map(bidict({'BTC-USDT-SWAP': 'BTC-USDT', 'ETH-USDT-SWAP': 'ETH-USDT'}))
     connector._contract_sizes['ETH-USDT'] = Decimal('.01')
+    connector._confirmed_position_mode = PositionMode.HEDGE
     connector._api_get = AsyncMock(return_value=dict(code='0', data=[
         dict(position('short', '9'), instId='ETH-USDT-SWAP'), position(),
     ]))

@@ -147,15 +147,12 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
         <div>
           <div className="flex items-center gap-2">
             <Cpu size={18} className="text-app-action" />
-            <h3 className="font-semibold text-app-text text-base">
-              Standalone Controller Performance
-            </h3>
-            <Badge tone="neutral" className="text-[10px] px-2 py-0.5">
-              Secondary Scope
-            </Badge>
+            <h2 className="text-lg font-bold text-app-text">
+              Controller Performance · Lifetime
+            </h2>
           </div>
           <p className="mt-1 text-xs text-app-muted">
-            Tracks lifetime and active exposure of v2 controllers from the server cache.
+            Lifetime activity and active exposure from the controller cache. The daily date range applies only to the trading report.
           </p>
         </div>
 

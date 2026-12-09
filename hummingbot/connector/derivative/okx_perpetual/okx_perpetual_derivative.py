@@ -138,6 +138,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self._account_equity_version = (0, None)
         self.frozen_quote_observation = None
         self.position_observations = {}
+        self._confirmed_position_mode = None
         self.position_snapshot_times = {}
         self.position_absence_times = {}
         self._position_event_versions = {}
@@ -756,12 +757,20 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     async def reconcile_position_snapshot(self):
         """Require a fresh, complete signed read before comparing restored exposure."""
-        await self._update_positions(require_snapshot=True)
-        return self.position_mode, frozenset(self.trading_pairs), self._position_mode_versions.copy()
+        async with self._set_position_mode_lock:
+            if self._confirmed_position_mode is None and not self._position_mode_versions:
+                mode = await self._fetch_account_position_mode()
+                if mode is None:
+                    raise SubmissionBlocked('OKX perpetual account position mode is unavailable.')
+                if mode != self.position_mode and self.account_positions:
+                    raise SubmissionBlocked('OKX perpetual account position mode changed with tracked positions.')
+                self._perpetual_trading.set_position_mode(mode)
+            await self._update_positions(require_snapshot=True)
+            return self.position_mode, frozenset(self.trading_pairs), self._position_mode_versions.copy()
 
     def position_snapshot_is_current(self, proof):
         mode, pairs, observations = proof
-        return (self.position_mode == mode and pairs == set(self.trading_pairs)
+        return (self.position_mode == mode == self._confirmed_position_mode and pairs == set(self.trading_pairs)
                 and pairs <= self.position_snapshot_times.keys() and self._position_mode_versions == observations)
 
     async def _update_positions(self, *, require_snapshot=False):
@@ -798,7 +807,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if require_snapshot:
             # An empty position response cannot resolve a conflicting account
             # mode, even if an ordinary position poll already refreshed it.
-            if mode_versions and await self._fetch_account_position_mode() != mode:
+            if (mode_versions or self._confirmed_position_mode != mode) and await self._fetch_account_position_mode() != mode:
                 raise SubmissionBlocked('OKX perpetual account position mode does not match the configured mode.')
             rows = await self._account_position_snapshot(symbols.values())
             responses = [{"code": CONSTANTS.RET_CODE_OK, "data": rows[symbol]} for symbol in symbols.values()]
@@ -1241,6 +1250,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self._set_trading_pair_symbol_map(mapping)
 
     async def _fetch_account_position_mode(self) -> Optional[PositionMode]:
+        self._confirmed_position_mode = None
         response = await self._api_get(
             path_url=CONSTANTS.REST_GET_ACCOUNT_CONFIG[CONSTANTS.ENDPOINT],
             is_auth_required=True,
@@ -1252,8 +1262,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 self.account_uid = str(response["data"][0]["uid"])
             pos_mode = response["data"][0].get("posMode")
             reverse_map = {v: k for k, v in CONSTANTS.POSITION_MODE_MAP.items()}
-            return reverse_map.get(pos_mode)
-        return None
+            self._confirmed_position_mode = reverse_map.get(pos_mode)
+        return self._confirmed_position_mode
 
     async def _trading_pair_position_mode_set(self, mode: PositionMode, trading_pair: str) -> Tuple[bool, str]:
         msg = ""

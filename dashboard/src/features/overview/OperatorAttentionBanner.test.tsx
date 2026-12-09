@@ -123,7 +123,7 @@ describe('OperatorAttentionBanner backend guidance', () => {
       />,
     )
     expect(screen.getByText(/Observation data is not current/)).toBeInTheDocument()
-    expect(screen.getByText(/Recommended next step: Continue monitoring activity/)).toBeInTheDocument()
+    expect(screen.queryByText(/Recommended next step: Continue monitoring activity/)).not.toBeInTheDocument()
   })
 
   it('renders navigation button only for actions with supported navigation', () => {

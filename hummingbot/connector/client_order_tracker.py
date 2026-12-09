@@ -84,9 +84,9 @@ class ClientOrderTracker:
         return self._in_flight_orders
 
     def needs_short_status_poll(self) -> bool:
-        return any(getattr(order, '_managed_recovery_order', False) is True and order.is_open
-                   and (order.is_pending_cancel_confirmation or getattr(order, '_terminal_proof_pending', False) is True
-                        or order.client_order_id in self._order_not_found_records)
+        return any(order.is_open and (getattr(order, '_terminal_proof_pending', False) is True
+                   or getattr(order, '_managed_recovery_order', False) is True
+                   and (order.is_pending_cancel_confirmation or order.client_order_id in self._order_not_found_records))
                    for order in self._in_flight_orders.values())
 
     @property
@@ -499,8 +499,7 @@ class ClientOrderTracker:
                     self.logger().info(f"Terminal order evidence verified: order_id={tracked_order.client_order_id}")
                     tracked_order._terminal_proof_pending = False
                 proved_fills = tuple(tracked_order.order_fills)
-            if (order_update.new_state == OrderState.FILLED and not tracked_order.is_done
-                    and (recorder is None or recorder.cleanup_operation_id is None)):
+            if recorder is None and order_update.new_state == OrderState.FILLED and not tracked_order.is_done:
                 try:
                     await asyncio.wait_for(
                         tracked_order.wait_until_completely_filled(), timeout=self.TRADE_FILLS_WAIT_TIMEOUT
@@ -529,12 +528,19 @@ class ClientOrderTracker:
     async def _apply_native_order_update(self, recorder, order, update, proved_fills):
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(order.client_order_id):
-                cleanup_terminal = (recorder.cleanup_operation_id is not None
-                                    and update.new_state in (OrderState.CANCELED, OrderState.FILLED))
-                if cleanup_terminal and not self._cleanup_fills_complete(order, update):
-                    # Cleanup Retry restores unresolved orders from PostgreSQL.
-                    # A terminal write would hide an order with delayed fills.
-                    return
+                terminal = update.new_state in (OrderState.CANCELED, OrderState.FILLED)
+                cleanup_terminal = terminal and recorder.cleanup_operation_id is not None
+                venue_order = (update.misc_updates or {}).get('venue_order')
+                native_terminal = terminal and (venue_order is not None or update.new_state == OrderState.FILLED)
+                if cleanup_terminal or native_terminal and proved_fills is None:
+                    # The tracker publishes updated totals only after the fill
+                    # transaction commits. Keep polling while signed fills lag.
+                    if not self._terminal_fills_complete(order, update):
+                        if not getattr(order, '_terminal_proof_pending', False):
+                            self.logger().warning(f"Terminal order evidence pending: order_id={order.client_order_id}")
+                        order._terminal_proof_pending = True
+                        return
+                    order._terminal_proof_pending = False
                 # An unchanged observation needs neither a recorder turn nor
                 # a staged copy. A new venue ID and terminal proofs still
                 # follow the normal ordered path.
@@ -589,7 +595,7 @@ class ClientOrderTracker:
                     async with recorder.native_order_lock(self._connector, owner):
                         await apply()
 
-    def _cleanup_fills_complete(self, order, update):
+    def _terminal_fills_complete(self, order, update):
         if not update.exchange_order_id or order.exchange_order_id not in (None, update.exchange_order_id):
             return False
         venue_order = (update.misc_updates or {}).get('venue_order') or {}

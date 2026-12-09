@@ -26,7 +26,7 @@ from hummingbot.core.bot_ownership import (
 )
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.cancellation_result import CancellationResult
-from hummingbot.core.data_type.common import OrderType, PositionMode, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked, install_guard, session_order_scope
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders
@@ -40,6 +40,7 @@ from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
 from hummingbot.model.position import Position
 from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
+from hummingbot.model.trade_fill import TradeFill
 
 
 @pytest.fixture
@@ -1213,6 +1214,72 @@ def test_reconciliation_reads_back_cancellation_before_enabling_strategy(owned):
     assert owned.owner.allow_new_orders
 
 
+@pytest.mark.parametrize('native_state, amount, recorded_status', [
+    ('filled', '0.1', 'BuyOrderCompleted'), ('canceled', '0.04', 'OrderCancelled'),
+])
+def test_startup_retries_legacy_terminal_order_until_fills_commit(owned, native_state, amount, recorded_status):
+    class ReadyOKX(OkxExchange):
+        @property
+        def ready(self):
+            return True
+
+    owner, core = owned.owner, reconciliation_core(owned)
+    order = intent(owned)
+    order.update_exchange_order_id('123')
+    order.current_state = OrderState.OPEN
+    with owned.manager.get_new_session() as db, db.begin():
+        row = db.get(Order, order.client_order_id)
+        row.creation_pending, row.exchange_order_id, row.last_status = False, '123', 'BuyOrderCreated'
+    connector = ReadyOKX(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_pairs=['BTC-USDT'])
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT')
+    connector._order_tracker.start_tracking_order(order)
+    connector._order_tracker.TRADE_FILLS_WAIT_TIMEOUT = .01
+    connector.cancel_all = AsyncMock()
+    core.connector_manager.connectors = {connector.name: connector}
+    owned.recorder._markets = [connector]
+    status_reads = 0
+
+    async def get(*, path_url, **kwargs):
+        nonlocal status_reads
+        assert kwargs['is_auth_required'] and not owner.allow_new_orders
+        if path_url.endswith('/order'):
+            status_reads += 1
+            with owned.manager.get_new_session() as db:
+                assert db.get(Order, order.client_order_id).last_status == 'BuyOrderCreated'
+                assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == 0
+            return dict(code='0', data=[dict(instId='BTC-USDT', side='buy', ordId='123', clOrdId=order.client_order_id,
+                                             state=native_state, sz='0.1', accFillSz=amount, uTime='1700000001000')])
+        if path_url.endswith('/fills') and status_reads > 1:
+            return dict(code='0', data=[dict(instId='BTC-USDT', side='buy', ordId='123', clOrdId=order.client_order_id,
+                                             fillSz=amount, fillPx='100', fee='-.001', feeCcy='USDT',
+                                             tradeId='10', ts='1700000001000')])
+        assert path_url.endswith(('/orders-pending', '/fills', '/positions'))
+        return dict(code='0', data=[])
+
+    connector._api_get = AsyncMock(side_effect=get)
+    owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
+    with owned.manager.get_new_session() as db:
+        assert db.get(Order, order.client_order_id).last_status == recorded_status
+        assert db.query(TradeFill).filter_by(order_id=order.client_order_id).one().amount == Decimal(amount)
+    connector.cancel_all.assert_not_awaited()
+    assert status_reads == 2 and owner.allow_new_orders and order.is_done
+
+
+@pytest.mark.parametrize('field, value', [('instId', 'ETH-USDT'), ('side', 'sell')])
+def test_okx_spot_status_rejects_mismatched_market_or_side(owned, field, value):
+    connector = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline', trading_pairs=['BTC-USDT'])
+    order = intent(owned)
+    order.update_exchange_order_id('123')
+    order.current_state = OrderState.OPEN
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT')
+    row = dict(clOrdId=order.client_order_id, ordId='123', instId='BTC-USDT', side='buy', state='canceled', uTime='1700000001000')
+    row[field] = value
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=[row]))
+    with pytest.raises(OSError, match='did not match'):
+        owned.loop.run_until_complete(connector._request_order_status(order))
+    assert order.current_state == OrderState.OPEN
+
+
 @pytest.mark.parametrize('automatic', [False, True])
 @pytest.mark.parametrize('fault', ['gateway', 'truncated_body'])
 def test_startup_recovers_a_transient_open_orders_read(owned, monkeypatch, automatic, fault):
@@ -1233,6 +1300,52 @@ def test_startup_recovers_a_transient_open_orders_read(owned, monkeypatch, autom
     assert not owned.store.read()['recovery_state'].get('halt')
 
 
+@pytest.mark.parametrize('mode_available', [True, False])
+def test_okx_perpetual_start_cannot_use_unverified_default_mode(owned, mode_available):
+    class ReadyOKX(OkxPerpetualDerivative):
+        @property
+        def ready(self):
+            return True
+
+    owner, core = owned.owner, reconciliation_core(owned)
+    connector = ReadyOKX(trading_pairs=['BTC-USDT'])
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
+    connector._contract_sizes['BTC-USDT'] = Decimal('.1')
+    core.connector_manager.connectors = {connector.name: connector}
+    mode_reads = 0
+
+    async def get(*, path_url, **kwargs):
+        nonlocal mode_reads
+        if path_url.endswith('/config'):
+            mode_reads += 1
+            if mode_reads == 1:
+                raise OSError('GET returned HTTP status is 503.')
+            return dict(code='0', data=[dict(posMode='long_short_mode')] if mode_available else [])
+        assert path_url.endswith(('/orders-pending', '/positions')) and not owner.allow_new_orders
+        return dict(code='0', data=[])
+
+    connector._api_get = AsyncMock(side_effect=get)
+    connector._api_post = AsyncMock(return_value=dict(code='0', data=[dict(ordId='123', clOrdId='probe', sCode='0')]))
+
+    async def run():
+        await connector._initialize_position_mode()
+        assert connector.position_mode == PositionMode.ONEWAY
+        await owner.reconcile(core)
+        assert owner.allow_new_orders and connector.position_mode == PositionMode.HEDGE
+        await connector._place_order('probe', 'BTC-USDT', Decimal('.1'), TradeType.BUY, OrderType.LIMIT_MAKER,
+                                     Decimal('100'), position_action=PositionAction.OPEN)
+
+    if mode_available:
+        owned.loop.run_until_complete(asyncio.wait_for(run(), 5))
+        assert connector._api_post.await_args.kwargs['data']['posSide'] == 'long'
+    else:
+        with pytest.raises(SubmissionBlocked, match='position mode'):
+            owned.loop.run_until_complete(asyncio.wait_for(run(), 5))
+        assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
+        connector._api_post.assert_not_awaited()
+    assert mode_reads == 2
+
+
 @pytest.mark.parametrize('fault', ['temporary', 'rejected', 'incomplete', 'stream_race', 'outside_scope', 'outside_flat',
                                    'outside_malformed'])
 def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, fault):
@@ -1246,6 +1359,7 @@ def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, 
     connector = ReadyOKX(trading_pairs=['BTC-USDT'])
     core.connector_manager.connectors = {connector.name: connector}
     owner._open_orders = AsyncMock(return_value=[])
+    connector._confirmed_position_mode = connector.position_mode  # Native network startup already verified the mode.
     connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
     connector.position_snapshot_times['BTC-USDT'] = time.time()  # A cached proof from an earlier read.
     reads = 0
@@ -1402,6 +1516,7 @@ def test_perpetual_revalidates_mode_conflict_before_order_admission(owned, signe
     connector = ReadyOKX(trading_pairs=['BTC-USDT'])
     core.connector_manager.connectors = {connector.name: connector}
     connector._perpetual_trading.set_position_mode(PositionMode.HEDGE)
+    connector._confirmed_position_mode = PositionMode.HEDGE
     connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
     connector.trading_pair_associated_to_exchange_symbol = AsyncMock(return_value=pair)
     reads = []
@@ -1447,6 +1562,7 @@ def test_okx_perpetual_position_change_is_checked_at_order_admission(owned, monk
     core = reconciliation_core(owned)
     connector = ReadyOKX(trading_pairs=['BTC-USDT'])
     core.connector_manager.connectors = {connector.name: connector}
+    connector._confirmed_position_mode = connector.position_mode
     connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
     connector.trading_pair_associated_to_exchange_symbol = AsyncMock(return_value='BTC-USDT')
     connector._contract_sizes['BTC-USDT'] = Decimal('.1')

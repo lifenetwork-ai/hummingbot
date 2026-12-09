@@ -27,6 +27,7 @@ from hummingbot.connector.okx_order_status import (
 )
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
     active_shutdown_stages,
     submission_timing,
@@ -2539,6 +2540,8 @@ class BotOwnership:
                     connector._order_tracker.process_trade_update(fill)
             # Apply fills before terminal state for each individual order.
             await connector._order_tracker.process_order_update(status)
+            if recorder is not None and order.is_open and status.new_state in (OrderState.CANCELED, OrderState.FILLED):
+                raise TimeoutError('OKX terminal fill evidence is incomplete.')
             return None
 
         async def refresh():

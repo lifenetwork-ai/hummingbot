@@ -947,8 +947,11 @@ def test_verified_stopped_attempt_allows_a_later_explicit_start_with_fresh_scope
                                 "mm_session=jsonb_set(mm_session,'{id}','\"new-session\"')"))
     context.owner.version = 3
     with patch.object(type(exchange), 'ready', PropertyMock(return_value=True)), \
-            patch.object(context.owner, '_open_orders', AsyncMock(return_value=[])):
+            patch.object(context.owner, '_open_orders', AsyncMock(return_value=[])), \
+            patch.object(exchange, '_api_get', AsyncMock(return_value={'code': '0', 'data': []})) as position_read:
         context.loop.run_until_complete(context.owner.reconcile(core))
+    position_read.assert_awaited_once_with(path_url='/api/v5/account/positions', params={'instType': 'SWAP'},
+                                           is_auth_required=True, limit_id='/api/v5/account/config')
     assert context.owner.automatic_recovery is not previous
     assert not context.owner.automatic_recovery.active and context.owner.automatic_recovery.resume_scope is None
     assert context.owner.allow_new_orders and not context.store.read()['recovery_state'].get('halt')

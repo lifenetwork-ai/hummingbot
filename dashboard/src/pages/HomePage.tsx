@@ -6,7 +6,8 @@ import { useOperationalContext } from '../features/operational-context/useOperat
 import { AutomaticRecoveryCard } from '../features/overview/AutomaticRecoveryCard'
 import { CapitalRiskCard, RiskLimitsList } from '../features/overview/CapitalRiskCard'
 import { DataSourceErrorBanner } from '../features/overview/DataSourceErrorBanner'
-import { DecisionCard } from '../features/overview/DecisionCard'
+import { CurrentOperation } from '../features/overview/CurrentOperation'
+import { QuoteDetailsDialog } from '../features/overview/QuoteDetailsDialog'
 import { LiquidityVerdictCard, type DetailMode } from '../features/overview/LiquidityVerdictCard'
 import { MandateBar } from '../features/overview/MandateBar'
 import { NoSessionNotice } from '../features/overview/NoSessionNotice'
@@ -27,6 +28,9 @@ export function HomePage() {
   const closeRiskGuards = useCallback(() => setRiskGuardsOpen(false), [])
   const [profileExplorerOpen, setProfileExplorerOpen] = useState(false)
 
+  const [quoteMarket, setQuoteMarket] = useState<string | null>(null)
+  const closeQuoteDetails = useCallback(() => setQuoteMarket(null), [])
+
   const navigate = useNavigate()
   const context = useOperationalContext()
   // Chế độ xem theo role: read = Foundation (chỉ verdict/chi phí/hành động),
@@ -38,9 +42,9 @@ export function HomePage() {
   const balanceAccount = statusData?.overview?.account_scope
 
   const handleBannerAction = (action: string) => {
-    if (action === 'check_recovery') {
+    if (action === 'check_recovery' && context.identity?.permissions.manage_recovery) {
       void navigate({ to: '/admin', search: { tab: 'recovery' } })
-    } else if (action === 'start') {
+    } else if (action === 'start' && context.actions?.start.allowed) {
       void navigate({ to: '/session' })
     }
   }
@@ -50,7 +54,19 @@ export function HomePage() {
   const mandate = deriveMandate(model, supplement)
   const liquidityMarkets = deriveLiquidity(model, supplement)
   const capital = deriveCapitalRisk(model, supplement)
-  const decision = deriveDecision(liquidityMarkets, capital)
+  const inventoryIssue = deriveDecision(liquidityMarkets, capital).issues.find((issue) => issue.area === 'Inventory')
+  const selectedMarket = liquidityMarkets.find((market) => market.market === quoteMarket) ?? null
+  const selectedSnapshot = model.markets.find((market) => market.market === quoteMarket)
+  const nextAction = statusData?.recovery?.halted && statusData.recovery.next_action !== 'wait'
+    ? statusData.recovery.next_action : model.task.operator?.next_action
+  const canFollowAction = nextAction === 'check_recovery' ? context.identity?.permissions.manage_recovery === true
+    : nextAction === 'start' && context.actions?.start.allowed === true
+  const operator = model.task.operator
+  const hasSideDiagnosis = model.markets.some((market) => market.observation === 'fresh' &&
+    market.sides.some((side) => side.orderCount === 0 && side.diagnosis?.next_action))
+  const routineQuoteGuidance = operator?.state === 'running' && operator.next_action === 'monitor' &&
+    (operator.label === 'Orders working' || (operator.label === 'Orders working on one side' && hasSideDiagnosis))
+  const showOperatorGuidance = statusData?.recovery?.halted || (operator && !routineQuoteGuidance)
 
   // Anchor LIFE cho ProfileExplorer (session anchors từ /status)
   const anchors = statusData?.observed_session?.anchors ?? statusData?.session?.anchors ?? null
@@ -71,16 +87,22 @@ export function HomePage() {
             { name: 'Positions', phase: positions.phase, error: positions.error, data: positions.data, refreshing: positions.refreshing, retry: model.refreshPositions },
           ]}
         />
-        <OperatorAttentionBanner
-          operator={model.task.operator}
-          recovery={statusData?.recovery}
-          recoveryPresentation={model.recoveryPresentation}
-          observation={model.observation.status}
-          onAction={handleBannerAction}
+        <CurrentOperation
+          status={mandate.operationalStatus}
+          markets={model.markets}
+          observedAt={model.observation.liquidityObservedAt}
+          onQuoteDetails={setQuoteMarket}
+          guidance={showOperatorGuidance ? (
+            <OperatorAttentionBanner
+              operator={model.task.operator}
+              recovery={statusData?.recovery}
+              observation={model.observation.status}
+              onAction={canFollowAction ? handleBannerAction : undefined}
+              className="mt-4"
+            />
+          ) : undefined}
         />
         <NoSessionNotice status={statusData} />
-
-        {/* Automatic order recovery + scoped trading + reserved capital/orders */}
         <AutomaticRecoveryCard presentation={model.recoveryPresentation} />
 
         {/* Vùng 2 — nhiệm vụ hiện tại */}
@@ -88,9 +110,17 @@ export function HomePage() {
           view={mandate}
           guards={capital.guardsSummary}
           onOpenProfileExplorer={() => setProfileExplorerOpen(true)}
+          compact
         />
 
-        {/* KPI strip — số to tường minh + target cạnh actual; verdict nằm ở vùng thanh khoản */}
+        {/* Vùng 3 — thanh khoản và mức đạt mục tiêu: verdict theo market + vì sao chưa đạt */}
+        <section id="working-orders" className="scroll-mt-24 space-y-3" aria-labelledby="overview-working-orders-heading">
+          <h2 id="overview-working-orders-heading" className="text-base font-bold text-app-text">Liquidity &amp; working orders</h2>
+          {liquidityMarkets.length > 0
+            ? <LiquidityVerdictCard markets={liquidityMarkets} mode={mode} />
+            : <p className="text-sm text-app-muted">No market quote observations available.</p>}
+        </section>
+
         <OverviewKpiStripV2 liquidity={liquidityMarkets} capital={capital} accounts={model.accounts} onViewBalances={() => setBalancesOpen(true)} />
         <AccountBalancesPanel open={balancesOpen} onClose={closeBalances} source={balances} onRefresh={context.refreshBalances}
           changesScope={{
@@ -100,18 +130,11 @@ export function HomePage() {
             revision: statusData?.process_identity?.revision ?? undefined,
           }} />
 
-        {/* Vùng 3 — thanh khoản và mức đạt mục tiêu: verdict theo market + vì sao chưa đạt */}
-        <section aria-label="Liquidity and live orders on the exchange">
-          <LiquidityVerdictCard markets={liquidityMarkets} mode={mode} />
-        </section>
-
         {/* Vùng 4 — vốn và rủi ro */}
         <section aria-label="Capital, balances and risk limits">
+          {inventoryIssue && <p className="mb-3 text-sm font-medium text-app-warning">{inventoryIssue.detail}</p>}
           <CapitalRiskCard view={capital} mode={mode} onOpenRiskGuards={() => setRiskGuardsOpen(true)} />
         </section>
-
-        {/* Vùng 5 — đánh giá & hành động: tổng hợp vấn đề + mức đủ dữ liệu, không chấm điểm lại */}
-        <DecisionCard decision={decision} />
 
         {/* Service phase/incidents, perpetual reduction, Spot BUY terminal verification */}
         <OperationalDiagnosticsCard diagnostics={model.diagnostics} processDiagnostics={model.processDiagnostics} />
@@ -135,6 +158,14 @@ export function HomePage() {
           ruleLimits={<RiskLimitsList limits={mandate.riskLimits} />}
         />
       </Dialog>
+
+      <QuoteDetailsDialog
+        open={quoteMarket !== null}
+        onClose={closeQuoteDetails}
+        market={selectedMarket}
+        orders={selectedSnapshot?.workingOrders ?? null}
+        observedAt={selectedSnapshot?.observation === 'fresh' ? model.observation.liquidityObservedAt : null}
+      />
 
       <ProfileExplorerDialog
         open={profileExplorerOpen}

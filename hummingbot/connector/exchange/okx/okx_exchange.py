@@ -466,6 +466,9 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             update = self._order_update_from_data(tracked_order, order_data)
             return update._replace(misc_updates={**(update.misc_updates or {}), 'venue_order': order_data, 'spot_terminal_history': True})
         validate_cleanup_order(self, tracked_order, order_data)
+        if (order_data.get('instId') != tracked_order.trading_pair
+                or order_data.get('side') != tracked_order.trade_type.name.lower()):
+            raise IOError('OKX Spot order status did not match the requested instrument or side.')
         return self._order_update_from_data(tracked_order, order_data)
 
     def _order_update_from_data(self, tracked_order: InFlightOrder, order_data) -> OrderUpdate:
