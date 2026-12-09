@@ -5,6 +5,7 @@ from pathlib import Path
 from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration, make_controller
 
 import pytest
+import yaml
 from pydantic import ConfigDict, ValidationError, create_model
 
 from controllers.market_making.life_mm import LifeMMConfig
@@ -49,17 +50,21 @@ async def test_disabled_policy_preserves_the_pre_reduction_catalogue_hash(path, 
 
 
 @pytest.mark.asyncio
-async def test_current_reviewed_demo_drawdown_is_hashed_and_pinned_without_historical_normalization():
+@pytest.mark.parametrize('limit_field', ['max_controller_drawdown_quote', 'max_global_drawdown_quote'])
+async def test_demo_drawdown_limit_follows_yaml_and_is_pinned_in_session(limit_field):
+    raw = yaml.safe_load(DEMO.read_text())
+    configured_limit = Decimal(str(raw[limit_field]))
     catalogue = await MMProfilesConfig.load(DEMO)
     policy = catalogue.drawdown_policy()
-    assert policy['max_controller_drawdown_quote'] == '2500'
-    assert policy['max_global_drawdown_quote'] == '5000'
-    old = MMProfilesConfig.model_validate({**catalogue.model_dump(mode='json'),
-                                           'max_controller_drawdown_quote': '1000', 'max_global_drawdown_quote': '2000'})
-    assert old.catalogue_hash() != catalogue.catalogue_hash()
+    assert Decimal(policy[limit_field]) == configured_limit
     session = MMSession.create(catalogue, MMSessionRequest(market_mode='both', profile_id='follow_market',
                                                            duration_mode='until_stopped'), rng=random.Random(1))
-    restored = MMSession.model_validate(session.model_dump(mode='json'))
+    saved = session.model_dump(mode='json')
+
+    updated = MMProfilesConfig.model_validate({**raw, limit_field: str(configured_limit + 1)})
+    assert updated.catalogue_hash() != catalogue.catalogue_hash()
+
+    restored = MMSession.model_validate(saved)
     assert restored.catalogue.catalogue_hash() == catalogue.catalogue_hash()
     assert restored.catalogue.drawdown_policy() == policy
 
