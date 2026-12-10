@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from contextlib import AsyncExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -48,8 +49,12 @@ async def test_real_engine_readiness_failure_is_bounded_observable_and_recovers_
     host = AdminService(SimpleNamespace(), engine_port=site._server.sockets[0].getsockname()[1], stop=asyncio.Event())
     host.bootstrapped, host.phase = True, 'api_running'
     try:
-        async with ClientSession(timeout=ClientTimeout(total=.025)) as client:
+        async with AsyncExitStack() as stack:
+            client = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=5)))
             host.client = client
+            if failure == 'timeout':
+                # The stalled handler needs a short read timeout. Responsive probes can run on a busy runner.
+                host.client = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=5, sock_read=.025)))
             with caplog.at_level(logging.INFO):
                 for _ in range(2):
                     response = await host.health(SimpleNamespace(path='/ready'))
@@ -65,6 +70,7 @@ async def test_real_engine_readiness_failure_is_bounded_observable_and_recovers_
                 assert not host.stop.is_set() and host.engine is host.store is None
                 mode[0] = 'healthy'
                 release.set()
+                host.client = client
                 response = await host.health(SimpleNamespace(path='/ready'))
                 assert response.status == 200 and json.loads(response.text)['state'] == 'running'
             failures = [r for r in caplog.records if getattr(r, 'event', None) == 'engine_health_proxy_unavailable']
