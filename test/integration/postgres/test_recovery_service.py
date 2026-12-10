@@ -28,6 +28,7 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
         (True, False, 1, False, True, False, False, False, False, False),
         (True, False, 2, False, True, False, False, False, False, False),
         pytest.param(True, False, 1, False, True, 'stopped', False, False, False, False, id='halted-spot-sell-rollover'),
+        pytest.param(True, False, 2, False, True, 'stopped', False, False, False, False, id='halted-spot-sell-batch'),
         pytest.param(True, False, 1, False, True, 'expired', False, False, False, False, id='halted-expired-spot-sell'),
         pytest.param(True, False, 1, False, True, False, True, False, False, False, id='spot-sell-price-limit'),
         pytest.param(True, False, 1, False, True, False, True, True, False, False, id='halted-price-limit-after-failed-start'),
@@ -45,6 +46,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
     buy_without_response = lost_buy_receipt or (gateway_timeout and not sell_last)
     deferred_fills = pending_fills and uncertain
     rollover_halt = bool(rollover_terminal)
+    halted_batch = rollover_halt and batch
     halted_review = rollover_halt or failed_start
     terminal_count = (1 if pending_fills else 5) if terminal_metadata else 0
     native_orders, native_fills = {}, []
@@ -89,7 +91,8 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                 from test.integration.postgres.test_recovery_uncertain import seed_failed_replacement, seed_uncertain
                 seeded = seed_uncertain(RecoveryStore(state), existing_binding=True, api_key='RECOVERY-CANARY-API',
                                         count=uncertain_count, sell_last=sell_last,
-                                        lost_receipt=lost_buy_receipt or sell_last and not batch, pending_fills=pending_fills)
+                                        lost_receipt=lost_buy_receipt or sell_last and (not batch or halted_batch),
+                                        pending_fills=pending_fills, all_sells=halted_batch)
                 if pending_fills:
                     seeded, filled = seeded
                     identities = [seeded, *filled]
@@ -124,8 +127,11 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                     incident = dict(halt=True, halt_kind='manual', runtime_active=True, shutdown_incomplete=True,
                                     reason='Strategy initialization/reconciliation failed; inspect sanitized logs.',
                                     halt_diagnostic={'reason_code': 'exchange_reconciliation_incomplete'},
-                                    automatic_recovery=dict(phase='settled_stopped', reason_code='uncertain_effects_retained',
-                                                            cold_recovery_supported=True, order_id=seeded))
+                                    automatic_recovery=dict(phase='bootstrapping_recovery' if halted_batch else 'settled_stopped',
+                                                            reason_code='uncertain_effects_retained',
+                                                            cold_recovery_supported=True, order_id=reviewed_ids[0]))
+                    if halted_batch:
+                        incident['automatic_recovery'].update(isolated=True, quarantined_orders=len(reviewed_ids))
                     with pg_engine.begin() as db:
                         db.execute(text('UPDATE bot_state SET recovery_state=recovery_state || CAST(:value AS jsonb)'),
                                    {'value': json.dumps(incident)})
@@ -219,7 +225,8 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         if uncertain:
             preview = check['proposed_uncertain_orders'] if batch else [check['proposed_uncertain_order']]
             assert [item['id'] for item in preview] == reviewed_ids
-            expected_statuses = ['PendingBuy'] * (uncertain_count - int(sell_last)) + ['PendingSell'] * int(sell_last)
+            sell_count = uncertain_count if halted_batch else int(sell_last)
+            expected_statuses = ['PendingBuy'] * (uncertain_count - sell_count) + ['PendingSell'] * sell_count
             assert [item['before'] for item in preview] == expected_statuses
             assert [item['side'] for item in preview] == [value.removeprefix('Pending').upper() for value in expected_statuses]
             assert check['verification']['orders_checked'] == uncertain_count + 2 * int(pending_fills)
@@ -250,7 +257,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             code, rejected = call(port, '/recovery/reset', key='different-order',
                                   body={**payload, scope_key: [reviewed_ids[0], 'different'] if batch else 'different'})
             assert code == 409
-            assert rejected['code'] == ('recovery_stop_incomplete' if rollover_halt else 'recovery_state_changed')
+            assert rejected['code'] == ('recovery_stop_incomplete' if rollover_halt and not batch else 'recovery_state_changed')
             identity = reviewed_ids[-1]  # Finding one exchange record must block the entire batch.
             orders_path.write_text(json.dumps({**native_orders, identity: {'clOrdId': identity, 'ordId': '1', 'state': 'live'}}))
             code, late = call(port, '/recovery/reset', key='late-ack', body=payload)
@@ -323,7 +330,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             assert sorted(event['target_id'] for event in repairs) == reviewed_ids
             assert all(event['actor_role'] == 'admin' for event in repairs)
             if rollover_halt or lost_buy_receipt or gateway_timeout:
-                assert repairs[0]['reason_code'] == 'operator_reviewed_transport_absence'
+                assert all(event['reason_code'] == 'operator_reviewed_transport_absence' for event in repairs)
             if rollover_halt:
                 assert any(event['action'] == 'recovery_reset_completed'
                            and event['reason_code'] == 'exchange_reconciliation_incomplete' for event in audit['items'])

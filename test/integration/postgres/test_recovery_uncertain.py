@@ -57,7 +57,7 @@ def test_scoped_recovery_overview_keeps_each_admins_review(recovering, monkeypat
 
 
 def seed_uncertain(store, *, existing_binding=False, api_key='offline', count=1, sell_last=False, lost_receipt=False,
-                   pending_fills=False):
+                   pending_fills=False, all_sells=False):
     if pending_fills:
         from test.integration.postgres.test_recovery_pending_fills import seed_pending
         identity, *filled = seed_pending(store, existing_binding=existing_binding, api_key=api_key)
@@ -83,7 +83,7 @@ def seed_uncertain(store, *, existing_binding=False, api_key='offline', count=1,
         tracker = db.scalar(select(MarketState.saved_state))
         for identity in identities:
             created = db.scalar(select(Order.creation_timestamp).where(Order.id == identity))
-            sell = sell_last and identity == identities[-1]
+            sell = all_sells or sell_last and identity == identities[-1]
             side, status = ('SELL', 'PendingSell') if sell else ('BUY', 'PendingBuy')
             context = db.scalar(select(SubmissionAttempt.context).where(SubmissionAttempt.order_id == identity))
             context['executor']['side'] = 2 if sell else 1
@@ -93,7 +93,7 @@ def seed_uncertain(store, *, existing_binding=False, api_key='offline', count=1,
             db.execute(OrderStatus.__table__.insert().values(order_id=identity, timestamp=created, status=status))
             db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(
                 state='uncertain', context=context, deadline_ms=created + 5000,
-                receipt=null() if lost_receipt and identity == identities[-1] else dict(code='50013', http_status=429),
+                receipt=null() if lost_receipt and (all_sells or identity == identities[-1]) else dict(code='50013', http_status=429),
                 payload_hash=digest(dict(clOrdId=identity, instId='BTC-USDT', tdMode='cash', ordType='post_only',
                                          side=side.lower(), sz='1', px='100'))))
             tracker[identity].update(trade_type=side, last_state=str(OrderState.PENDING_CANCEL.value), exchange_order_id=None)

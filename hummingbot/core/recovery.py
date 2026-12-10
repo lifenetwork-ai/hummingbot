@@ -99,11 +99,11 @@ def decimal(value):
 
 
 def supports_halted_order_review(state, identities):
-    """Permit review only for the exact order retained by a stopped rollover."""
+    """Permit review for a stopped rollover's retained Spot order or complete isolated batch."""
     recovery = state.get('recovery_state') or {}
     session = state.get('mm_session') or {}
     status = state.get('status') or {}
-    if (len(identities) != 1 or state.get('config_type') != 'mm-session'
+    if (not identities or state.get('config_type') != 'mm-session'
             or state.get('desired_state') != 'stopped' or not isinstance(session, dict)
             or session.get('status') not in ('stopped', 'expired')
             or not isinstance(recovery, dict)
@@ -113,9 +113,16 @@ def supports_halted_order_review(state, identities):
             or recovery.get('shutdown_incomplete') is not True):
         return False
     automatic = recovery.get('automatic_recovery')
-    if (not isinstance(automatic, dict) or automatic.get('order_id') != identities[0]
-            or automatic.get('phase') != 'settled_stopped' or automatic.get('reason_code') != 'uncertain_effects_retained'
+    if (not isinstance(automatic, dict) or automatic.get('order_id') not in identities
+            or automatic.get('reason_code') != 'uncertain_effects_retained'
             or automatic.get('cold_recovery_supported') is not True):
+        return False
+    phase = automatic.get('phase')
+    isolated = automatic.get('isolated') is True
+    if isolated:
+        if phase not in ('settled_stopped', 'bootstrapping_recovery') or automatic.get('quarantined_orders') != len(identities):
+            return False
+    elif len(identities) != 1 or phase != 'settled_stopped':
         return False
     cause = halt_cause(recovery)
     return (cause['evidence_source'] == 'persisted' and cause['reason_code'] == 'exchange_reconciliation_incomplete'

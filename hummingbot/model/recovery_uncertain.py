@@ -141,13 +141,15 @@ def candidates(db, state, bindings, checkpoint, anchor, identities):
         for identity in identities:
             _require(sum(identity in row['saved_state'] for row in tracker_rows) == 1)
         failed_start = supports_failed_start_order_review(state, identities)
-        return [_candidate(db, state, bindings, checkpoint, anchor, identity, *trackers[identity], failed_start=failed_start)
+        halted_rollover = supports_halted_order_review(state, identities)
+        return [_candidate(db, state, bindings, checkpoint, anchor, identity, *trackers[identity],
+                           failed_start=failed_start, halted_rollover=halted_rollover)
                 for identity in identities]
     except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
         raise RecoveryBlocked('recovery_uncertain_order_scope') from None
 
 
-def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, raw, *, failed_start):
+def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, raw, *, failed_start, halted_rollover):
     order = db.execute(select(Order).where(Order.id == identity)).mappings().one_or_none()
     attempt = db.execute(select(SubmissionAttempt).where(SubmissionAttempt.order_id == identity)).mappings().one_or_none()
     _require(order is not None and attempt is not None and attempt['state'] == 'uncertain')
@@ -166,7 +168,7 @@ def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, r
              and order['order_type'] == 'LIMIT_MAKER' and order['position'] == 'NIL'
              and not order['position_applied'] and not order['cleanup_operation_id'])
     price_rejected = order_rejection_reason(receipt, identity) == OKXPriceLimitOrderRejection.reason_code
-    if supports_halted_order_review(state, (identity,)):
+    if halted_rollover:
         _require(side == 'SELL' and receipt is None)
     statuses = (200, 429, 500, 503) if side == 'SELL' else (429, 500, 503)
     # A bare gateway timeout carries no venue order outcome. The journaled
