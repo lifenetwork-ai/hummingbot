@@ -107,7 +107,7 @@ class RecoveryPositionRepair(APIModel):
 
 class RecoveryOrderMetadata(APIModel):
     status: Literal['BuyOrderCreated', 'SellOrderCreated', 'OrderCancelled']
-    attempt_state: Literal['acknowledged', 'terminal']
+    attempt_state: Literal['acknowledged', 'uncertain', 'terminal']
     tracked: bool
 
 
@@ -123,7 +123,7 @@ class RecoveryOrderRepair(APIModel):
     terminal_timestamp: int = Field(ge=0, description='Native cancellation timestamp in epoch milliseconds.')
     before: RecoveryOrderMetadata
     after: RecoveryOrderMetadata
-    evidence: Literal['native_canceled_zero_fill']
+    evidence: Literal['native_canceled_zero_fill', 'recorded_cancel_zero_fill']
 
 
 class RecoveryUncertainOrderRepair(APIModel):

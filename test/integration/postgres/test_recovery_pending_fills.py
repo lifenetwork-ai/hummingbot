@@ -1,6 +1,10 @@
 """Review committed Spot fills missing their native position application."""
 from decimal import Decimal
-from test.integration.postgres.test_recovery_terminal_metadata import recovering as _recovering, seed_terminal_work
+from test.integration.postgres.test_recovery_terminal_metadata import (
+    record_uncertain_cancellation,
+    recovering as _recovering,
+    seed_terminal_work,
+)
 
 import pytest
 from sqlalchemy import func, select, update
@@ -78,11 +82,14 @@ def assert_pending_applied(store, identities):
         assert db.scalar(select(Position.amount).where(Position.id == 'spot')) == 1
 
 
-def test_unapplied_fills_do_not_require_lifetime_replay(recovering, monkeypatch):
+@pytest.mark.parametrize('cancel_already_recorded', [False, True])
+def test_unapplied_fills_do_not_require_lifetime_replay(recovering, monkeypatch, cancel_already_recorded):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
     store, owner = recovering
     orders = seed_pending(store)
+    if cancel_already_recorded:
+        record_uncertain_cancellation(store, orders[0], tracked=False)
     snapshot = store.snapshot()
     assert snapshot.get('mode') == 'verified_checkpoint'
     assert not snapshot['truncated'] and not snapshot['orders']

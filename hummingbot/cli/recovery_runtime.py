@@ -389,7 +389,7 @@ class RecoveryCoordinator:
                     from hummingbot.core.recovery_uncertain import verify_uncertain_orders
                     changes = await verify_uncertain_orders(uncertain, self.readers)
                 else:
-                    changes = await verify_terminal_orders(snapshot, self.readers)
+                    changes = await verify_terminal_orders(snapshot, self.readers, account_proof=proof)
                 proved_fills = await verify_pending_fills(snapshot, self.readers)
                 # Metadata reads are another exchange-observation window. The
                 # completed durable scans stay fixed; recheck account heads,

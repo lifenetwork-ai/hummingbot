@@ -4682,7 +4682,7 @@ export interface components {
              * Attempt State
              * @enum {string}
              */
-            attempt_state: "acknowledged" | "terminal";
+            attempt_state: "acknowledged" | "uncertain" | "terminal";
             /**
              * Status
              * @enum {string}
@@ -4704,9 +4704,9 @@ export interface components {
             connector: "okx" | "okx_perpetual";
             /**
              * Evidence
-             * @constant
+             * @enum {string}
              */
-            evidence: "native_canceled_zero_fill";
+            evidence: "native_canceled_zero_fill" | "recorded_cancel_zero_fill";
             /** Exchange Order Id */
             exchange_order_id: string;
             /** Id */

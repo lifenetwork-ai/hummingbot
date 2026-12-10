@@ -96,6 +96,22 @@ def seed_terminal_work(store, count=5, *, fills=0, existing_binding=False, api_k
     return identities
 
 
+def record_uncertain_cancellation(store, identity, *, tracked):
+    with store.engine.begin() as db:
+        stamp = db.scalar(select(Order.last_update_timestamp).where(Order.id == identity)) + 1000
+        db.execute(update(Order).where(Order.id == identity).values(last_status='OrderCancelled', last_update_timestamp=stamp))
+        db.execute(OrderStatus.__table__.insert().values(order_id=identity, status='OrderCancelled', timestamp=stamp))
+        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(state='uncertain'))
+        tracker = db.execute(select(MarketState).where(MarketState.market == 'okx')).mappings().one()
+        saved = dict(tracker['saved_state'])
+        if tracked:
+            saved[identity]['last_state'] = str(OrderState.CANCELED.value)
+        else:
+            del saved[identity]
+        db.execute(update(MarketState).where(MarketState.id == tracker['id']).values(saved_state=saved))
+    return stamp
+
+
 def test_acknowledged_zero_fill_work_keeps_bounded_checkpoint_route(recovering, monkeypatch):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
@@ -152,6 +168,8 @@ class TerminalVenue:
                           px=row['price'], accFillSz='0', uTime=str(row['last_update_timestamp'] + 1))
             if self.fault:
                 self.fault(actual)
+            if actual.get('missing'):
+                return dict(code='51603', data=[])
             data = [actual]
         else:
             raise AssertionError(path_url)
@@ -175,7 +193,7 @@ async def proof_for(store, owner, row, snapshot, venue):
 
     proof = await verify_segment(snapshot, readers, lookup, None, save)
     assert proof and proof['verified']
-    changes = await verify_terminal_orders(snapshot, readers)
+    changes = await verify_terminal_orders(snapshot, readers, account_proof=proof)
     completed = store.get(row['id'])['result']['_private']['proof']
     proof = await verify_segment(snapshot, readers, lookup, completed, save)
     proof['terminal_order_changes'] = changes
@@ -184,16 +202,33 @@ async def proof_for(store, owner, row, snapshot, venue):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('perpetual', [0, 2])
-async def test_review_then_fresh_reset_repairs_only_terminal_metadata(recovering, monkeypatch, perpetual):
+@pytest.mark.parametrize('perpetual,cancellation', [(0, 'new'), (2, 'new'), (0, 'recorded'), (0, 'expired')])
+async def test_review_then_fresh_reset_repairs_only_terminal_metadata(recovering, monkeypatch, perpetual, cancellation):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
     store, owner = recovering
     identities = seed_terminal_work(store, fills=3, perpetual=perpetual)
+    already_cancelled = cancellation != 'new'
+    if already_cancelled:
+        native_timestamps = {identity: record_uncertain_cancellation(store, identity, tracked=(i == 0)) - 20
+                             for i, identity in enumerate(identities[:3])}
     publish_heartbeat(store, owner)
     store.request('recovery_check', 'check', dict(expected_version=0), ADMIN, 'check')
     row, snapshot = store.claim(owner), store.snapshot()
+    assert snapshot.get('mode') == 'verified_checkpoint'
     venue = {name: TerminalVenue(snapshot, name) for name in ('okx', 'okx_perpetual')[:2 if perpetual else 1]}
+    if cancellation == 'expired':
+        monkeypatch.setattr('hummingbot.core.recovery_terminal.EMPTY_CANCEL_RETENTION_MS', 60 * 60 * 1000)
+    if already_cancelled:
+        def use_venue_time(order):
+            if order['clOrdId'] in native_timestamps:
+                order['uTime'] = str(native_timestamps[order['clOrdId']])
+                order['missing'] = cancellation == 'expired'
+
+        venue['okx'].fault = use_venue_time
+    if cancellation == 'expired':
+        with pytest.raises(RecoveryBlocked, match='recovery_terminal_order_unproven'):
+            await verify_terminal_orders(snapshot, venue)
     before_receipts = {}
     with store.engine.connect() as db:
         before_receipts = {r['order_id']: dict(r) for r in db.execute(select(SubmissionAttempt)).mappings()}
@@ -202,6 +237,12 @@ async def test_review_then_fresh_reset_repairs_only_terminal_metadata(recovering
     check = store.get(row['id'])
     assert check['result']['proposed_changes'] == []
     assert len(check['result']['proposed_order_changes']) == 5 and check['result']['can_recover']
+    if already_cancelled:
+        from hummingbot.cli.admin_recovery import RecoveryOrderRepair
+        for index, change in enumerate(check['result']['proposed_order_changes'][:3]):
+            assert change['before'] == dict(status='OrderCancelled', attempt_state='uncertain', tracked=index == 0)
+            assert change['evidence'] == ('recorded_cancel_zero_fill' if cancellation == 'expired' else 'native_canceled_zero_fill')
+            RecoveryOrderRepair.model_validate(change)
     assert store.snapshot()['ledger_hash'] == snapshot['ledger_hash']
     assert owner.check_owner()['recovery_state']['halt']
     reset_payload = dict(expected_version=0, check_id=row['id'], confirmation_token=check['result']['confirmation_token'])
@@ -225,6 +266,11 @@ async def test_review_then_fresh_reset_repairs_only_terminal_metadata(recovering
             assert dict(saved) == {**before_receipts[saved['order_id']], 'state': 'terminal'}
         assert set(db.execute(select(Order.last_status).where(Order.id.in_(identities))).scalars()) == {'OrderCancelled'}
         assert all(saved == {} for saved in db.execute(select(MarketState.saved_state)).scalars())
+        if already_cancelled:
+            for identity, stamp in native_timestamps.items():
+                recorded = db.execute(select(OrderStatus.timestamp).where(OrderStatus.order_id == identity,
+                                                                          OrderStatus.status == 'OrderCancelled')).scalars().all()
+                assert recorded == [stamp + 20]
         audits = db.execute(select(AdminAuditEvent).where(AdminAuditEvent.action == 'recovery_order_repaired')).mappings().all()
         assert len(audits) == 5 and {r['operation_id'] for r in audits} == {row['id']}
     state = owner.check_owner()
@@ -279,6 +325,27 @@ def test_unsupported_work_cannot_enter_terminal_checkpoint_route(recovering, mon
     assert owner.check_owner()['recovery_state']['halt']
 
 
+@pytest.mark.parametrize('conflict', ['tracker_open', 'missing_cancellation', 'wrong_receipt'])
+def test_recorded_cancellation_with_conflicting_evidence_stays_unresolved(recovering, monkeypatch, conflict):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identity, = seed_terminal_work(store, count=1)
+    record_uncertain_cancellation(store, identity, tracked=True)
+    with store.engine.begin() as db:
+        if conflict == 'tracker_open':
+            saved = db.scalar(select(MarketState.saved_state))
+            saved[identity]['last_state'] = str(OrderState.OPEN.value)
+            db.execute(update(MarketState).values(saved_state=saved))
+        elif conflict == 'missing_cancellation':
+            history = OrderStatus.__table__.delete().where(
+                OrderStatus.order_id == identity, OrderStatus.status == 'OrderCancelled')
+            db.execute(history)
+        else:
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(receipt={}))
+    assert store.snapshot().get('mode') != 'verified_checkpoint'
+
+
 @pytest.mark.parametrize('count,supported', [(64, True), (65, False)])
 def test_candidate_budget_is_bounded(recovering, monkeypatch, count, supported):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
@@ -298,12 +365,14 @@ async def test_changes_after_reset_acceptance_cannot_escape_final_fence(recoveri
     monkeypatch.setenv('OKX_SITE', 'www')
     store, owner = recovering
     identities = seed_terminal_work(store, count=2)
+    publish_heartbeat(store, owner)
     store.request('recovery_check', 'check', dict(expected_version=0), ADMIN, 'check')
     row, snapshot = store.claim(owner), store.snapshot()
     venue = TerminalVenue(snapshot)
     proof = await proof_for(store, owner, row, snapshot, venue)
     store.finish_check(owner, row, snapshot, [], proof, blockers=[])
     check = store.get(row['id'])
+    publish_heartbeat(store, owner)
     store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'],
                   confirmation_token=check['result']['confirmation_token'], confirm_order_changes=True), ADMIN, 'reset')
     row, snapshot = store.claim(owner), store.snapshot()
@@ -336,12 +405,14 @@ async def test_late_failure_rolls_back_all_order_repairs_and_audits(recovering, 
     monkeypatch.setenv('OKX_SITE', 'www')
     store, owner = recovering
     identities = seed_terminal_work(store, count=2)
+    publish_heartbeat(store, owner)
     store.request('recovery_check', 'check', dict(expected_version=0), ADMIN, 'check')
     row, snapshot = store.claim(owner), store.snapshot()
     venue = TerminalVenue(snapshot)
     proof = await proof_for(store, owner, row, snapshot, venue)
     store.finish_check(owner, row, snapshot, [], proof, blockers=[])
     check = store.get(row['id'])
+    publish_heartbeat(store, owner)
     store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'],
                   confirmation_token=check['result']['confirmation_token'], confirm_order_changes=True), ADMIN, 'reset')
     row, snapshot = store.claim(owner), store.snapshot()

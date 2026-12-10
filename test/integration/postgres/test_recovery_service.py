@@ -22,6 +22,8 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
         (True, True, 0, False, False, False, False, False, False, False),
         (True, False, 1, False, False, False, False, False, False, False),
         (True, True, 0, True, False, False, False, False, False, False),
+        pytest.param(True, 'recorded_cancel', 0, True, False, False, False, False, False, False,
+                     id='recorded-cancellation-with-pending-fills'),
         (True, False, 2, False, False, False, False, False, False, False),
         (True, False, 1, False, True, False, False, False, False, False),
         (True, False, 2, False, True, False, False, False, False, False),
@@ -129,10 +131,15 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                                    {'value': json.dumps(incident)})
             elif terminal_metadata:
                 from test.integration.postgres.test_recovery_pending_fills import pending_native_fills, seed_pending
-                from test.integration.postgres.test_recovery_terminal_metadata import seed_terminal_work
+                from test.integration.postgres.test_recovery_terminal_metadata import (
+                    record_uncertain_cancellation,
+                    seed_terminal_work,
+                )
                 store = RecoveryStore(state)
                 seed = seed_pending if pending_fills else seed_terminal_work
                 identities = seed(store, existing_binding=True, api_key='RECOVERY-CANARY-API')
+                if terminal_metadata == 'recorded_cancel':
+                    record_uncertain_cancellation(store, identities[0], tracked=False)
                 snapshot = store.snapshot()
                 candidates = snapshot['terminal_orders']
                 native_orders = {r['id']: dict(clOrdId=r['id'], ordId=r['exchange_order_id'],
@@ -198,6 +205,9 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             assert check['verification']['scope'] == 'verified_checkpoint'
             assert len(check['proposed_changes']) == int(pending_fills and not deferred_fills)
             assert len(check['proposed_order_changes']) == terminal_count
+        if terminal_metadata == 'recorded_cancel':
+            change, = check['proposed_order_changes']
+            assert change['before'] == dict(status='OrderCancelled', attempt_state='uncertain', tracked=False)
         if pending_fills:
             assert len(check['verification']['pending_fill_ids']) == 2
             assert {item['id'] for item in check['verification']['pending_fill_orders']} == set(identities[1:])

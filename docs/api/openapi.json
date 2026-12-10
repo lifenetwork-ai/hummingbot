@@ -10073,6 +10073,7 @@
           "attempt_state": {
             "enum": [
               "acknowledged",
+              "uncertain",
               "terminal"
             ],
             "title": "Attempt State",
@@ -10122,7 +10123,10 @@
             "type": "string"
           },
           "evidence": {
-            "const": "native_canceled_zero_fill",
+            "enum": [
+              "native_canceled_zero_fill",
+              "recorded_cancel_zero_fill"
+            ],
             "title": "Evidence",
             "type": "string"
           },
