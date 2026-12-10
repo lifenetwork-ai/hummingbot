@@ -87,13 +87,14 @@ async def test_resume_keeps_recovery_active_until_fenced_commit(interruption):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
 @pytest.mark.parametrize('case', ['filled', 'canceled', 'absent', 'duplicate', 'wrong_price', 'missing_time',
-                                  'unavailable', 'incomplete_fills', 'changed'])
-async def test_unknown_spot_send_requires_positive_terminal_history_and_fills(case):
+                                  'wrong_mode', 'unavailable', 'incomplete_fills', 'changed'])
+async def test_unknown_send_requires_positive_terminal_history_and_fills(perpetual, case):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 
-    connector, order, status, fill = venue(False)
-    row = dict(status, cTime='1700000000000', tdMode='cash')
+    connector, order, status, fill = venue(perpetual)
+    row = dict(status, cTime='1700000000000', tdMode='cross' if perpetual else 'cash')
     second = dict(row)
     if case == 'canceled':
         row.update(state='canceled', accFillSz='0')
@@ -104,8 +105,10 @@ async def test_unknown_spot_send_requires_positive_terminal_history_and_fills(ca
         row['px'] = '101'
     elif case == 'missing_time':
         del row['cTime']
+    elif case == 'wrong_mode':
+        row['tdMode'] = 'isolated'
     elif case == 'incomplete_fills':
-        fill['fillSz'] = '.04'
+        fill['fillSz'] = '4' if perpetual else '.04'
     elif case == 'changed':
         second.update(state='canceled')
     rows = [] if case == 'absent' else [row, row] if case == 'duplicate' else [row]
@@ -114,18 +117,31 @@ async def test_unknown_spot_send_requires_positive_terminal_history_and_fills(ca
     connector._request_recovery_order_history = AsyncMock(side_effect=[
         first, {'code': '0', 'data': [] if case == 'absent' else [second]}])
     if case in ('filled', 'canceled'):
-        proof, trades = await read_order_proof(connector, order, spot_history=True)
+        proof, trades = await read_order_proof(connector, order, terminal_history=True)
         assert proof.new_state == (OrderState.CANCELED if case == 'canceled' else OrderState.FILLED)
         assert proof.exchange_order_id == 'venue'
         assert len(trades) == (0 if case == 'canceled' else 1)
         assert connector._request_recovery_order_history.await_count == 2
     else:
         with pytest.raises(IOError if case in ('absent', 'unavailable', 'incomplete_fills', 'changed') else SubmissionBlocked):
-            await read_order_proof(connector, order, spot_history=True)
-        if case in ('absent', 'duplicate', 'wrong_price', 'missing_time', 'unavailable'):
+            await read_order_proof(connector, order, terminal_history=True)
+        if case in ('absent', 'duplicate', 'wrong_price', 'missing_time', 'wrong_mode', 'unavailable'):
             connector._request_order_fills.assert_not_awaited()
             assert order.exchange_order_id is None
     assert not order.order_fills
+
+
+@pytest.mark.asyncio
+async def test_terminal_swap_history_cannot_bind_the_wrong_hedge_leg():
+    connector, order, status, _ = venue(True)
+    connector._request_order_update = AsyncMock(return_value={'code': '51603', 'data': []})
+    row = dict(status, cTime='1700000000000', tdMode='cross', posSide='short')
+    connector._request_recovery_order_history = AsyncMock(return_value={'code': '0', 'data': [row]})
+
+    with pytest.raises(SubmissionBlocked, match='recovery_position_side_mismatch'):
+        await read_order_proof(connector, order, terminal_history=True)
+    connector._request_order_fills.assert_not_awaited()
+    assert order.exchange_order_id is None
 
 
 @pytest.mark.asyncio
@@ -151,7 +167,7 @@ async def test_acknowledged_spot_poll_rechecks_history_once_after_the_fill_read(
     connector._request_order_fills = AsyncMock(side_effect=fills)
     update = await connector._request_order_status(order)
     assert update.misc_updates['spot_terminal_history'] is True
-    proof = read_order_proof(connector, order, spot_history=True, first_spot_history=update.misc_updates['venue_order'])
+    proof = read_order_proof(connector, order, terminal_history=True, first_terminal_history=update.misc_updates['venue_order'])
     if state_changes:
         with pytest.raises(IOError, match='recovery_order_history_changed'):
             await proof
@@ -280,7 +296,7 @@ async def test_order_age_selects_a_scoped_fill_endpoint(perpetual, days, route):
     else:
         connector._api_request = transport
     connector._request_order_fills = type(connector)._request_order_fills.__get__(connector)
-    await read_order_proof(connector, order, spot_history=True)
+    await read_order_proof(connector, order, terminal_history=True)
     assert paths == [f'/api/v5/trade/{route}']
 
 
@@ -307,7 +323,7 @@ async def test_spot_history_requires_complete_unambiguous_pagination(monkeypatch
     connector._request_recovery_order_history = AsyncMock(side_effect=[
         {'code': '0', 'data': page}, {'code': '50013' if case == 'bad-response' else '0', 'data': next_page}])
     with pytest.raises((IOError, SubmissionBlocked), match=expected):
-        await automatic_recovery.read_spot_terminal_history(connector, order)
+        await automatic_recovery.read_terminal_order_history(connector, order)
 
 
 @pytest.mark.asyncio
@@ -334,7 +350,7 @@ async def test_old_spot_order_checks_available_history_and_verifies_fills(recent
         return {'code': '0', 'data': [status] if found else []}
 
     connector._api_get = history
-    terminal, trades = await read_order_proof(connector, order, spot_history=True)
+    terminal, trades = await read_order_proof(connector, order, terminal_history=True)
     assert terminal.new_state is (OrderState.CANCELED if recent_cancel else OrderState.FILLED)
     assert [trade.trade_id for trade in trades] == ([] if recent_cancel else [fill['tradeId']])
     assert routes == (['orders-history'] if recent_cancel else ['orders-history', 'orders-history-archive']) * 2
@@ -342,7 +358,7 @@ async def test_old_spot_order_checks_available_history_and_verifies_fills(recent
 
 @pytest.mark.asyncio
 async def test_spot_archive_starts_its_own_pagination_after_complete_recent_history():
-    from hummingbot.core.automatic_recovery import read_spot_terminal_history
+    from hummingbot.core.automatic_recovery import read_terminal_order_history
 
     connector, order, status, _ = venue(False)
     stamp = str(int(order.creation_timestamp * 1000))
@@ -359,7 +375,7 @@ async def test_spot_archive_starts_its_own_pagination_after_complete_recent_hist
         return {'code': '0', 'data': rows}
 
     connector._request_recovery_order_history = history
-    assert await read_spot_terminal_history(connector, order) == match
+    assert await read_terminal_order_history(connector, order) == match
     assert calls == [(False, None), (False, '101'), (True, None), (True, '701')]
 
 

@@ -131,6 +131,7 @@ def test_bootstrap_not_found_escalates_without_settling_or_resending(managed_nat
     recovery.status['started_at'] = time.time() - 301
     core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
     with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))), \
+            patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []})), \
             patch('hummingbot.core.automatic_recovery.asyncio.sleep', AsyncMock(side_effect=asyncio.CancelledError)):
         with pytest.raises(asyncio.CancelledError):
             context.loop.run_until_complete(recovery.restore(core))

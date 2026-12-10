@@ -21,6 +21,7 @@ from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_user_stream_dat
     OkxPerpetualUserStreamDataSource,
 )
 from hummingbot.connector.derivative.position import Position
+from hummingbot.connector.exchange.okx.okx_web_utils import request_recovery_order_history
 from hummingbot.connector.okx_account_observations import (
     BalanceSnapshot,
     PositionConfirmation,
@@ -535,6 +536,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     async def _update_trading_fees(self):
         pass
+
+    async def _request_recovery_order_history(self, order: InFlightOrder, *, after=None, archive=False) -> Dict[str, Any]:
+        symbol = await self.exchange_symbol_associated_to_pair(order.trading_pair)
+        return await request_recovery_order_history(self._api_get, order, symbol, inst_type='SWAP', after=after, archive=archive)
 
     async def _request_order_fills(self, order: InFlightOrder, *, after=None, limit=None, archive=False) -> Dict[str, Any]:
         exchange_symbol = await self.exchange_symbol_associated_to_pair(trading_pair=order.trading_pair)

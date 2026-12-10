@@ -1650,10 +1650,11 @@ available for supported journaled effects. False does not mean a current warm
 reconciliation failed; legacy ledgers need a reviewed baseline for cold recovery.
 The flag does not bypass current account, ownership, risk or control checks.
 The experimental `MM_SCOPED_RECOVERY_ENABLED` flag defaults to false. With a
-verified checkpoint and supported managed Spot BUY uncertainty, status may
+verified checkpoint and supported managed Spot order uncertainty, status may
 report `isolated=true`, `admission_mode=funded_spot_sell`, `quarantined_orders`,
 `reserved_base` and `reserved_quote_worst_case` (decimal strings, including the
-original supported fee envelope). Only funded Spot cash SELLs may continue;
+original supported fee reservation). An uncertain cash SELL contributes its
+full possible base debit to `reserved_base`. Only funded Spot cash SELLs may continue;
 new BUYs and every Perpetual mutation remain paused. Unsupported or legacy
 attempts without the original fee envelope retain the shared-account pause.
 Render this as degraded trading with reserved uncertainty. Do not interpret

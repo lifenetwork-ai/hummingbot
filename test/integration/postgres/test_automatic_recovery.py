@@ -362,6 +362,63 @@ def test_recovery_commits_complete_fill_proof_as_one_transaction(managed_native,
     assert order.executed_amount_base == Decimal('0' if interrupt else '.09')
 
 
+@pytest.mark.parametrize('venue', ['spot', 'swap'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('history', ['matched', 'absent'])
+def test_lost_ack_uses_terminal_history_for_managed_orders_without_scoped_admission(owned, venue, side, history):
+    from hummingbot.core.data_type.in_flight_order import OrderState
+    from hummingbot.model.order import Order
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+    from hummingbot.model.trade_fill import TradeFill
+
+    perpetual = venue == 'swap'
+    fixture = managed_native.__wrapped__(owned, perpetual=perpetual, side=side)
+    context, exchange, recorder, transport = next(fixture)
+    try:
+        order = exchange.in_flight_orders['auto-order']
+        stamp = str(int(order.creation_timestamp * 1000) + 1000)
+        size = '10' if perpetual else '.1'
+        pos_side = ('long' if side == TradeType.BUY else 'short') if perpetual else 'net'
+        instrument = 'BTC-USDT-SWAP' if perpetual else 'BTC-USDT'
+        terminal = dict(clOrdId=order.client_order_id, ordId='123', instId=instrument, side=side.name.lower(),
+                        ordType='post_only', tdMode='cross' if perpetual else 'cash', posSide=pos_side,
+                        px='100', sz=size, accFillSz=size, cTime=stamp, uTime=stamp, state='filled')
+        fill = dict(tradeId='late-fill', ordId='123', instId=instrument, side=side.name.lower(), posSide=pos_side,
+                    fillSz=size, fillPx='100', fee='-.01', feeCcy='USDT', ts=stamp)
+        matched = history == 'matched'
+
+        async def get(*, path_url, params, is_auth_required, **kwargs):
+            assert is_auth_required and params['instId'] == instrument
+            if path_url == '/api/v5/trade/order':
+                return {'code': '51603', 'data': []}
+            assert params['instType'] == ('SWAP' if perpetual else 'SPOT')
+            if path_url in ('/api/v5/trade/orders-history', '/api/v5/trade/orders-history-archive'):
+                assert params['ordType'] == 'post_only' and int(params['begin']) <= int(stamp) <= int(params['end'])
+                return {'code': '0', 'data': [terminal] if matched else []}
+            assert path_url in ('/api/v5/trade/fills', '/api/v5/trade/fills-history') and params['ordId'] == '123'
+            return {'code': '0', 'data': [fill]}
+
+        recovery = context.owner.automatic_recovery
+        core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+        assert not recovery.isolated and not context.owner.allow_new_orders
+        with patch.object(exchange, '_api_get', AsyncMock(side_effect=get)) as signed_get:
+            context.loop.run_until_complete(recovery.step(core, force=True))
+            context.loop.run_until_complete(recovery.step(core, force=True))
+        assert any(call.kwargs['path_url'] == '/api/v5/trade/orders-history' for call in signed_get.await_args_list)
+        assert order.current_state is (OrderState.FILLED if matched else OrderState.PENDING_CREATE)
+        assert context.owner.allow_new_orders is matched and not context.store.read()['recovery_state'].get('halt')
+        with context.manager.get_new_session() as db:
+            assert db.get(SubmissionAttempt, order.client_order_id).state == ('terminal' if matched else 'uncertain')
+            assert db.get(Order, order.client_order_id).creation_pending is not matched
+            saved = db.query(TradeFill).filter_by(order_id=order.client_order_id).all()
+            assert len(saved) == int(matched)
+            if matched:
+                assert (saved[0].trade_type, saved[0].amount, saved[0].trade_fee_in_quote) == (side.name, Decimal('.1'), Decimal('.01'))
+        assert transport.call.await_count == 1
+    finally:
+        fixture.close()
+
+
 def test_repeated_not_found_does_not_retire_an_uncertain_native_order(managed_native):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
     from hummingbot.core.data_type.in_flight_order import OrderState
@@ -370,7 +427,8 @@ def test_repeated_not_found_does_not_retire_an_uncertain_native_order(managed_na
     async def observe():
         for _ in range(10):
             await exchange._order_tracker.process_order_not_found('auto-order')
-        with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))):
+        with (patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))),
+              patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []}))):
             await context.owner.automatic_recovery.step(SimpleNamespace(markets_recorder=recorder,
                                                                         trade_fill_db=context.manager), force=True)
     context.loop.run_until_complete(observe())
@@ -472,8 +530,8 @@ def test_recovery_retries_an_initial_pool_timeout_without_exiting_the_observer(m
 
 
 @pytest.fixture
-def disconnected_sell(owned):
-    yield from managed_native.__wrapped__(owned, side=TradeType.SELL, connection_reset=True)
+def disconnected_spot(owned, request):
+    yield from managed_native.__wrapped__(owned, side=request.param, connection_reset=True)
 
 
 @pytest.mark.parametrize('connection_reset', [True, False], ids=['transport-failure', 'response-error'])
@@ -498,14 +556,15 @@ def test_uncertain_submission_locks_recovery_once_off_loop(owned, connection_res
 
 
 @pytest.mark.parametrize('settle', ['confirmed_cancel', 'stop'])
-def test_random_step_resumes_uncertain_sell_recovery_on_the_same_owner(disconnected_sell, settle):
+@pytest.mark.parametrize('disconnected_spot', [TradeType.BUY, TradeType.SELL], ids=['buy', 'sell'], indirect=True)
+def test_random_step_resumes_uncertain_spot_recovery_on_the_same_owner(disconnected_spot, settle):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
     from hummingbot.core.order_submission_guard import SessionSubmissionBlocked
     from hummingbot.model.order import Order
     from hummingbot.model.runtime_journal import SubmissionAttempt
     from hummingbot.model.trade_fill import TradeFill
 
-    context, exchange, recorder, transport = disconnected_sell
+    context, exchange, recorder, transport = disconnected_spot
     owner = context.owner
     owner_generation = owner.generation
     recovery = owner.automatic_recovery
@@ -519,7 +578,8 @@ def test_random_step_resumes_uncertain_sell_recovery_on_the_same_owner(disconnec
                            markets_recorder=recorder, connector_manager=SimpleNamespace(connectors={'okx': exchange}),
                            KILL_TIMEOUT=20)
     missing, proved = asyncio.Event(), asyncio.Event()
-    cancellation = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='sell',
+    side = exchange.in_flight_orders['auto-order'].trade_type.name.lower()
+    cancellation = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side=side,
                         ordType='post_only', px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='canceled')
 
     async def read_status(*args, **kwargs):
@@ -568,6 +628,7 @@ def test_random_step_resumes_uncertain_sell_recovery_on_the_same_owner(disconnec
             with context.manager.get_new_session() as db:
                 assert db.get(Order, 'auto-order').creation_pending and db.query(TradeFill).count() == 0
             if settle == 'stop':
+                owner.scoped_recovery_enabled = False  # Retaining an intent while stopped needs no trading opt-in.
                 with context.engine.begin() as connection:
                     connection.execute(text("UPDATE bot_state SET desired_state='stopped', control_version=control_version+1"))
                 task.cancel()

@@ -29,7 +29,8 @@ owned = _owned
 
 @pytest.mark.parametrize('leg', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('drawdown', [True, False])
-def test_native_close_lost_ack_cold_recovery_reduces_held_leg_and_applies_original_fees_once(owned, leg, drawdown):
+@pytest.mark.parametrize('detail_unavailable', [False, True], ids=['detail', 'history'])
+def test_native_close_lost_ack_cold_recovery_reduces_held_leg_and_applies_original_fees_once(owned, leg, drawdown, detail_unavailable):
     seeded(owned, leg)
     # The seed represents an already acknowledged and applied opening baseline.
     with owned.manager.get_new_session() as session, session.begin():
@@ -98,6 +99,7 @@ def test_native_close_lost_ack_cold_recovery_reduces_held_leg_and_applies_origin
         with owned.manager.get_new_session() as session:
             attempt = session.get(SubmissionAttempt, 'native-close')
             assert attempt.context['order']['position'] == 'CLOSE'
+            created = int(attempt.context['order']['creation_timestamp'] * 1000)
         owned.owner.release()
         successor = BotOwnership(owned.engine, 'hummingbot')
         assert successor.try_acquire()
@@ -113,14 +115,18 @@ def test_native_close_lost_ack_cold_recovery_reduces_held_leg_and_applies_origin
         size = str(exchange._format_amount_to_size('BTC-USDT', config.amount))
         fee = config.amount * config.price * Decimal('.001')
         status = dict(clOrdId='native-close', ordId='close-venue', instId='BTC-USDT-SWAP', side=config.side.name.lower(), posSide=venue_side.name.lower(),
-                      ordType='post_only', px=str(config.price), sz=size, accFillSz=size, uTime='1700000001000', state='filled')
+                      ordType='post_only', tdMode='cross', px=str(config.price), sz=size, accFillSz=size, state='filled',
+                      cTime=str(created), uTime=str(created + 1000))
         trade = dict(tradeId='closing-trade', ordId='close-venue', instId='BTC-USDT-SWAP', side=config.side.name.lower(), posSide=venue_side.name.lower(),
-                     fillSz=size, fillPx=str(config.price), fee=str(-fee), feeCcy='USDT', ts='1700000001000')
-        with patch.object(exchange, '_request_order_update', AsyncMock(return_value={'code': '0', 'data': [status]})), \
+                     fillSz=size, fillPx=str(config.price), fee=str(-fee), feeCcy='USDT', ts=str(created + 1000))
+        detail = {'code': '51603', 'data': []} if detail_unavailable else {'code': '0', 'data': [status]}
+        with patch.object(exchange, '_request_order_update', AsyncMock(return_value=detail)), \
+                patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': [status]})) as history, \
                 patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': [trade]})):
-            owned.loop.run_until_complete(successor.automatic_recovery.restore(core))
+            owned.loop.run_until_complete(asyncio.wait_for(successor.automatic_recovery.restore(core), 5))
             owned.loop.run_until_complete(successor.automatic_recovery.project(core))
             owned.loop.run_until_complete(successor.automatic_recovery.project(core))
+        assert bool(history.await_count) is detail_unavailable
         held = recorder.get_all_positions()
         assert len(held) == 1 and held[0].side == leg.name
         assert held[0].amount == Decimal(2) - config.amount

@@ -78,21 +78,23 @@ def test_not_found_keeps_isolation_and_positive_proofs_never_resend(managed_nati
     assert exchange.in_flight_orders['auto-order'].exchange_order_id is None
 
 
+@pytest.mark.parametrize('rotation_order', [TradeType.BUY, TradeType.SELL], ids=['buy', 'sell'], indirect=True)
 @pytest.mark.parametrize('older', [False, True], ids=['matching-creation', 'reused-id-before-creation'])
-def test_positive_spot_history_replay_settles_only_the_matching_attempt(managed_native, older):
+def test_positive_spot_history_replay_settles_only_the_matching_attempt(rotation_order, older):
     from hummingbot.model.order import Order
     from hummingbot.model.runtime_journal import SubmissionAttempt
     from hummingbot.model.trade_fill import TradeFill
 
-    context, exchange, recorder, transport = managed_native
+    context, exchange, recorder, transport = rotation_order
     isolate(context, exchange, recorder)
     recovery = context.owner.automatic_recovery
     order = exchange.in_flight_orders['auto-order']
+    side = order.trade_type.name.lower()
     stamp = str(int(order.creation_timestamp * 1000) - (15000 if older else 0))
-    history = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy',
+    history = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side=side,
                    ordType='post_only', px='100', sz='.1', tdMode='cash', state='filled', accFillSz='.1',
                    cTime=stamp, uTime=stamp)
-    fill = dict(tradeId='fill-auto', ordId='venue-auto', instId='BTC-USDT', side='buy',
+    fill = dict(tradeId='fill-auto', ordId='venue-auto', instId='BTC-USDT', side=side,
                 fillSz='.1', fillPx='100', fee='-.01', feeCcy='USDT', ts=stamp)
     core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
     with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))), \
@@ -125,7 +127,8 @@ def test_stop_and_persistence_failure_never_become_scoped_authority(managed_nati
         context.owner.automatic_recovery.authorize_isolated_order(exchange, order)
 
 
-def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_forever(managed_native):
+@pytest.mark.parametrize('rotation_order', [TradeType.BUY, TradeType.SELL], ids=['buy', 'sell'], indirect=True)
+def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_forever(rotation_order):
     import asyncio
 
     from hummingbot.core.bot_ownership import BotOwnership, OwnershipLost
@@ -133,7 +136,7 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
     from hummingbot.model.order import Order
     from hummingbot.model.runtime_journal import SubmissionAttempt
 
-    context, exchange, recorder, transport = managed_native
+    context, exchange, recorder, transport = rotation_order
     isolate(context, exchange, recorder)
     started = time.time() - 360
     context.owner._mutate_recovery(lambda state: state['automatic_recovery'].update(started_at=started))
@@ -160,6 +163,7 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
         assert status['started_at'] <= started
         assert status['operator_required'] and status['order_id'] == 'auto-order'
         assert status['reserved_quote_worst_case'] == context.owner.automatic_recovery.status['reserved_quote_worst_case']
+        assert status['reserved_base'] == context.owner.automatic_recovery.status['reserved_base']
         assert not context.store.read()['recovery_state'].get('halt')
         # Returning from restore is not terminal proof or permission to repeat POST.
         with context.manager.get_new_session() as db:
@@ -171,8 +175,9 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
         install_guard(context.owner)
 
 
+@pytest.mark.parametrize('rotation_order', [TradeType.BUY, TradeType.SELL], ids=['buy', 'sell'], indirect=True)
 @pytest.mark.parametrize('changed_after_auth', [False, True, 'payload', 'stale_balance', 'fee', 'bound', 'stop', 'risk', 'key', 'binding'])
-def test_native_sell_rechecks_reservations_after_auth_before_transport(managed_native, changed_after_auth):
+def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_order, changed_after_auth):
     import asyncio
     import json
     from test.integration.postgres.test_automatic_recovery import executor_info
@@ -182,7 +187,7 @@ def test_native_sell_rechecks_reservations_after_auth_before_transport(managed_n
     from hummingbot.model.exchange_credential import ExchangeCredential
     from hummingbot.model.order import Order
 
-    context, exchange, recorder, transport = managed_native
+    context, exchange, recorder, transport = rotation_order
     isolate(context, exchange, recorder)
     rest = exchange._web_assistants_factory.get_rest_assistant
     # The fixture supplies this same authenticated assistant to native _create_order.
@@ -381,7 +386,7 @@ def test_random_rotation_keeps_engine_up_when_an_uncertain_spot_order_is_not_fou
         binding=dict(account_id='www:offline-account', environment='demo', trading_pair='BTC-USDT'),
         coverage_start_ms=0)))
     assert owner.automatic_recovery.pause(order.client_order_id)
-    assert owner.automatic_recovery.isolated is (order.trade_type == TradeType.BUY)
+    assert owner.automatic_recovery.isolated
 
     catalogue = context.loop.run_until_complete(MMProfilesConfig.load(CATALOGUE))
     session = MMSession.create(catalogue, MMSessionRequest(market_mode='spot', selection='random', duration_seconds=600,
@@ -430,8 +435,7 @@ def test_random_rotation_keeps_engine_up_when_an_uncertain_spot_order_is_not_fou
 
     venue_status.assert_not_awaited()
     assert host.phase == 'starting' and not row['recovery_state'].get('shutdown_incomplete') and not row['recovery_state'].get('halt')
-    if order.trade_type == TradeType.SELL:
-        assert row['recovery_state']['automatic_recovery']['admission_mode'] == 'paused'
+    assert row['recovery_state']['automatic_recovery']['admission_mode'] == 'funded_spot_sell'
 
 
 @pytest.mark.parametrize('rotation_order', [TradeType.SELL], ids=['sell'], indirect=True)
@@ -686,6 +690,7 @@ def test_cold_recovery_consults_each_order_before_retrying_not_found(managed_nat
 
     with (
         patch.object(exchange, '_request_order_update', AsyncMock(side_effect=read)),
+        patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []})),
         patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
         patch.object(recovery, '_read_bootstrap', side_effect=ordered_bootstrap),
         patch.object(recovery, 'note_bootstrap_wait', side_effect=note),

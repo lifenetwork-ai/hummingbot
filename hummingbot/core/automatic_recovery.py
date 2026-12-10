@@ -121,10 +121,10 @@ def decode_order_evidence(connector, order, actual, *, native_order_type='post_o
     return state, filled
 
 
-async def read_spot_terminal_history(connector, order):
-    actual, found_other_order = await _find_spot_history_order(connector, order)
+async def read_terminal_order_history(connector, order):
+    actual, found_other_order = await _find_history_order(connector, order)
     if actual is None and time.time() - order.creation_timestamp >= 7 * 86400 - 60:
-        actual, archive_contains_other = await _find_spot_history_order(connector, order, archive=True)
+        actual, archive_contains_other = await _find_history_order(connector, order, archive=True)
         found_other_order = found_other_order or archive_contains_other
     if actual is None:
         if found_other_order:
@@ -134,14 +134,15 @@ async def read_spot_terminal_history(connector, order):
         created_ms, updated_ms = int(actual['cTime']), int(actual['uTime'])
     except (KeyError, TypeError, ValueError, OverflowError):
         raise SubmissionBlocked('recovery_order_identity_mismatch') from None
-    if (actual.get('tdMode') != 'cash' or actual.get('state') not in ('filled', 'canceled')
+    mode = 'cross' if connector.name == 'okx_perpetual' else 'cash'
+    if (actual.get('tdMode') != mode or actual.get('state') not in ('filled', 'canceled', 'mmp_canceled')
             or abs(created_ms - int(order.creation_timestamp * 1000)) > 60000 or updated_ms < created_ms
             or not matches_order_creation_time(actual, order)):
         raise SubmissionBlocked('recovery_order_identity_mismatch')
     return actual
 
 
-async def _find_spot_history_order(connector, order, *, archive=False):
+async def _find_history_order(connector, order, *, archive=False):
     actual = None
     found_other_order = False
     native_id = order.exchange_order_id
@@ -181,10 +182,10 @@ async def _find_spot_history_order(connector, order, *, archive=False):
     raise IOError('recovery_order_history_scope_incomplete')
 
 
-async def read_order_proof(connector, order, *, spot_history=False, first_spot_history=None):
+async def read_order_proof(connector, order, *, terminal_history=False, first_terminal_history=None):
     """Use native authenticated reads/parsers; validate identity and full fills."""
-    can_use_history = spot_history and connector.name == 'okx'
-    history_used = can_use_history and first_spot_history is not None
+    can_use_history = terminal_history and connector.name in ('okx', 'okx_perpetual')
+    history_used = can_use_history and first_terminal_history is not None
 
     async def status():
         nonlocal history_used
@@ -195,7 +196,7 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
         except OKXOrderNotFoundError:
             if not can_use_history:
                 raise
-            actual = await read_spot_terminal_history(connector, order)
+            actual = await read_terminal_order_history(connector, order)
             history_used = True
         state, filled = decode_order_evidence(connector, order, actual)
         return actual, state, filled
@@ -203,7 +204,7 @@ async def read_order_proof(connector, order, *, spot_history=False, first_spot_h
     if not history_used:
         first, first_state, first_filled = await status()
     else:
-        first = first_spot_history
+        first = first_terminal_history
         first_state, first_filled = decode_order_evidence(connector, order, first)
     # The identity is positive evidence; the tracker still receives state only
     # after complete trade proof. This also enables the native fills endpoint.
@@ -306,8 +307,7 @@ class AutomaticOrderRecovery:
                     and self.status.get('cold_recovery_supported') is True)
 
     def _bound_attempts(self, pending, row, *, retiring=False, bindings=None):
-        if (not 0 < len(pending) <= MAX_ATTEMPTS or self.owner.scoped_recovery_enabled is not True
-                or self.status.get('cold_recovery_supported') is not True):
+        if not 0 < len(pending) <= MAX_ATTEMPTS or self.status.get('cold_recovery_supported') is not True:
             return None
         if bindings is None:
             bindings = self._bindings(retiring=retiring)
@@ -399,7 +399,15 @@ class AutomaticOrderRecovery:
                 raise MarketReadinessBlocked('uncertain_transport_identity_mismatch') from None
         unsent = {identity: native for identity, native in self.owner.unsent_rejections.items()
                   if identity not in self.owner.sent_intents}
-        authorize_cash_sell(connector, order, holds, now=float(authority['database_now']), max_age=5, proven_unsent=unsent)
+        reserved_sells = {}
+        for attempt in normalized:
+            context = attempt['context']
+            original = context['order']
+            if original['trade_type'] == 'SELL':
+                reserved_sells[attempt['order_id']] = (original['trading_pair'], Decimal(original['amount']),
+                                                       Decimal(context['reservation']['cash_sell_base_cost']))
+        authorize_cash_sell(connector, order, holds, now=float(authority['database_now']), max_age=5,
+                            proven_unsent=unsent, reserved_sells=reserved_sells)
         self.owner._check_shutdown()
 
     @property
@@ -672,11 +680,9 @@ class AutomaticOrderRecovery:
             raise cancelled
 
     async def _merge(self, core, connector, attempt, order):
-        spot_history = connector.name == 'okx' and (
-            (attempt['state'] in ('acknowledged', 'terminal') and bool(attempt.get('exchange_order_id')))
-            or (attempt['state'] == 'uncertain'
-                and (self.isolated or (self.owner.scoped_recovery_enabled is True and order.trade_type.name == 'SELL'))))
-        status, trades = await asyncio.wait_for(read_order_proof(connector, order, spot_history=spot_history), timeout=10)
+        terminal_history = (attempt['state'] in ('uncertain', 'possibly_sent')
+                            or (attempt['state'] in ('acknowledged', 'terminal') and bool(attempt.get('exchange_order_id'))))
+        status, trades = await asyncio.wait_for(read_order_proof(connector, order, terminal_history=terminal_history), timeout=10)
         await self.owner._read_owner_async(identity_only=True)
         bindings = await self._read_recovery_storage(self._bindings)
         context = attempt['context']
@@ -775,8 +781,8 @@ class AutomaticOrderRecovery:
                             return update
                 await self._terminal_fence(recorder)
                 proof, trades = await asyncio.wait_for(read_order_proof(
-                    connector, order, spot_history=connector.name == 'okx' and acknowledged_managed_order(order),
-                    first_spot_history=raw if from_history else None), timeout=10)
+                    connector, order, terminal_history=acknowledged_managed_order(order),
+                    first_terminal_history=raw if from_history else None), timeout=10)
                 async with self.owner.order_write_scope():
                     await self._terminal_fence(recorder)
                     proof_covers_local(order, proof, trades)
@@ -1073,8 +1079,8 @@ class AutomaticOrderRecovery:
     def _can_defer_paused_spot(self, core, pending):
         from hummingbot.model.trade_fill import TradeFill
 
-        # An unresolved SELL is outside the funded-SELL admission cohort. It
-        # can still survive a drain under the verified journal and closed gate.
+        # Verified Spot intents can survive a drain with the gate closed even
+        # when the original fee reservation cannot authorize scoped trading.
         if self.owner.allow_new_orders:
             return False
         try:
@@ -1097,8 +1103,6 @@ class AutomaticOrderRecovery:
                     return False
                 directions[identity] = order.trade_type.name
         except (KeyError, ValueError, ArithmeticError, TypeError, AttributeError):
-            return False
-        if 'SELL' not in directions.values():
             return False
         with core.trade_fill_db.get_new_session() as session:
             saved = dict(session.execute(select(Order.id, Order.last_status).where(

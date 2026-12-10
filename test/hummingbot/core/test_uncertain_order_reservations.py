@@ -47,6 +47,42 @@ def test_all_unknowns_reserve_full_quote_and_unproved_acquired_base():
         authorize_cash_sell(exchange, native('.4'), holds, now=101, max_age=5)
 
 
+def sell_attempt(identity='unknown-sell', *, cost='.101'):
+    row = attempt(identity)
+    row['context']['order']['trade_type'] = 'SELL'
+    row['context']['reservation'] = dict(base='.1', quote='10', side='SELL', cash_sell_base_cost=cost)
+    return row
+
+
+def test_uncertain_sell_reserves_its_original_base_debit_and_never_credits_proceeds():
+    holds, quote = reserve([attempt(), sell_attempt()])
+    assert (holds, quote) == ({'BTC': D('.201')}, D('10'))
+    authorize_cash_sell(connector('.31'), native('.1'), holds, now=101, max_age=5)
+    with pytest.raises(MarketReadinessBlocked, match='uncertain_base_reserved'):
+        authorize_cash_sell(connector('.3'), native('.1'), holds, now=101, max_age=5)
+    with pytest.raises(MarketReadinessBlocked, match='uncertain_reservation_limit'):
+        reserve([sell_attempt(str(i)) for i in range(5)])
+
+
+@pytest.mark.parametrize('cost', [None, 'NaN', '.099'])
+def test_uncertain_sell_requires_a_valid_original_base_debit(cost):
+    with pytest.raises(MarketReadinessBlocked):
+        reserve([sell_attempt(cost=cost)])
+
+
+def test_resident_uncertain_sell_only_adds_a_fee_increase_to_the_durable_debit():
+    holds, _ = reserve([sell_attempt()])
+    exchange = connector('.201')
+    resident = native('.1', 'unknown-sell')
+    resident._cash_sell_reserved_base = D('.101')
+    exchange.in_flight_orders[resident.client_order_id] = resident
+    reserved_sells = {resident.client_order_id: ('BTC-USDT', D('.1'), D('.101'))}
+    authorize_cash_sell(exchange, native('.1'), holds, now=101, max_age=5, reserved_sells=reserved_sells)
+    exchange.get_fee.return_value = AddedToCostTradeFee(percent=D('.02'), percent_token='BTC')
+    with pytest.raises(MarketReadinessBlocked, match='uncertain_base_reserved'):
+        authorize_cash_sell(exchange, native('.1'), holds, now=101, max_age=5, reserved_sells=reserved_sells)
+
+
 def test_reservation_uses_immutable_native_units_after_proposal_quantization():
     row = attempt()
     row['context']['executor']['amount'] = '.100000009'

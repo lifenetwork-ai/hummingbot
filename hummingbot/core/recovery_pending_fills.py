@@ -3,7 +3,7 @@ import asyncio
 
 from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_DETAILS_PATH
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, order_status_data
-from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS, decode_order_evidence, read_spot_terminal_history
+from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS, decode_order_evidence, read_terminal_order_history
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.core.recovery import RecoveryBlocked, gather_venue_proof_batches
@@ -40,7 +40,7 @@ async def verify_pending_fills(snapshot, readers):
             try:
                 actual = order_status_data(response, order)
             except OKXOrderNotFoundError:
-                actual = await read_spot_terminal_history(reader, order)
+                actual = await read_terminal_order_history(reader, order)
             except IOError:
                 raise RecoveryBlocked('recovery_pending_fills_unproven') from None
             state, filled = decode_order_evidence(reader.connector, order, actual)

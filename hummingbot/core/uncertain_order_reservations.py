@@ -1,4 +1,4 @@
-"""Conservative cash-only admission during a bounded, unresolved BUY cohort.
+"""Conservative cash-only admission during bounded Spot order uncertainty.
 
 This module supplies no ownership, session or financial authority. It never
 credits unproved executions, cash proceeds or rebates, and never resolves an ID.
@@ -48,16 +48,17 @@ def cohort(attempts, *, bindings, environment, config_file_path, max_quote):
     """Validate a complete bounded cohort; no persisted proof is inferred here."""
     if not attempts or len(attempts) > MAX_UNCERTAIN:
         raise MarketReadinessBlocked('uncertain_reservation_limit')
-    seen, base_holds, quote_hold = set(), {}, ZERO
+    seen, base_holds, quote_hold, sell_notional = set(), {}, ZERO, ZERO
     for attempt in attempts:
         context = attempt.get('context') or {}
         order, executor = context.get('order') or {}, context.get('executor') or {}
-        identity, pair = attempt.get('order_id'), order.get('trading_pair')
+        identity, pair, side = attempt.get('order_id'), order.get('trading_pair'), order.get('trade_type')
         if (not isinstance(identity, str) or not identity or identity in seen
                 or attempt.get('state') not in ('uncertain', 'possibly_sent') or context.get('environment') != environment
                 or context.get('config_file_path') != config_file_path
                 or context.get('bindings') != bindings or executor.get('connector_name') != 'okx'
-                or order.get('trade_type') != 'BUY' or order.get('position') not in ('NIL', 'OPEN')
+                or side not in ('BUY', 'SELL') or order.get('position') not in ('NIL', 'OPEN')
+                or (side == 'SELL' and order.get('position') != 'NIL')
                 or order.get('order_type') != 'LIMIT_MAKER' or not isinstance(pair, str)
                 or not pair.endswith('-USDT') or len(pair.split('-')) != 2 or pair.split('-')[0] in ('', 'USDT')
                 or order.get('client_order_id') != identity or executor.get('trading_pair') != pair
@@ -68,7 +69,16 @@ def cohort(attempts, *, bindings, environment, config_file_path, max_quote):
         if number(executor.get('amount'), positive=True) < amount:
             raise MarketReadinessBlocked('uncertain_reservation_scope')
         base = pair.split('-')[0]
-        fee = (context.get('reservation') or {}).get('cash_buy_fee') or {}
+        reservation = context.get('reservation') or {}
+        if side == 'SELL':
+            cost = number(reservation.get('cash_sell_base_cost'), positive=True)
+            if (cost < amount or reservation.get('side') != 'SELL'
+                    or number(reservation.get('base')) != amount or number(reservation.get('quote')) != amount * price):
+                raise MarketReadinessBlocked('uncertain_reservation_unavailable')
+            base_holds[base] = base_holds.get(base, ZERO) + cost
+            sell_notional += cost * price
+            continue  # Reserve the full debit without crediting unverified proceeds.
+        fee = reservation.get('cash_buy_fee') or {}
         try:
             percent = Decimal(str(fee['percent']))
             token = fee['percent_token']
@@ -84,7 +94,7 @@ def cohort(attempts, *, bindings, environment, config_file_path, max_quote):
         # Subtract even the possible acquired base: it is not spendable proof.
         base_holds[base] = base_holds.get(base, ZERO) + expected_base
         quote_hold += expected_quote
-    if quote_hold > number(max_quote, positive=True):
+    if quote_hold + sell_notional > number(max_quote, positive=True):
         raise MarketReadinessBlocked('uncertain_reservation_limit')
     return base_holds, quote_hold
 
@@ -117,7 +127,7 @@ def sell_cost(connector, order):
     return max(cost, number(original, positive=True)) if original is not None else cost
 
 
-def authorize_cash_sell(connector, order, base_holds, *, now, max_age, proven_unsent=None):
+def authorize_cash_sell(connector, order, base_holds, *, now, max_age, proven_unsent=None, reserved_sells=None):
     if (connector.name != 'okx' or order.trade_type != TradeType.SELL
             or order.order_type != OrderType.LIMIT_MAKER or not order.trading_pair.endswith('-USDT')
             or order.trading_pair.split('-')[0] in ('', 'USDT')):
@@ -146,6 +156,11 @@ def authorize_cash_sell(connector, order, base_holds, *, now, max_age, proven_un
             if getattr(resident, '_cash_sell_reserved_base', None) is None:
                 raise MarketReadinessBlocked('uncertain_fee_unavailable')
             # Reserve the whole native amount, including unacknowledged creates.
-            reserved += sell_cost(connector, resident)
+            cost = sell_cost(connector, resident)
+            previous = (reserved_sells or {}).get(identity)
+            if previous and (resident.trading_pair, resident.amount) == previous[:2]:
+                # base_holds already covers the original debit. Cover any fee increase.
+                cost = max(ZERO, cost - previous[2])
+            reserved += cost
     if sell_cost(connector, order) + reserved > cash:
         raise MarketReadinessBlocked('uncertain_base_reserved')

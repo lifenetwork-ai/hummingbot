@@ -649,11 +649,12 @@ class BotStateStore:
                     raise ControlConflict('Startup no longer requires the reviewed order stop.')
                 pending = select(Order.id).join(SubmissionAttempt, SubmissionAttempt.order_id == Order.id).where(
                     Order.id == review_order_id, Order.config_file_path == row['config_file_path'], Order.market == 'okx',
-                    Order.creation_pending.is_(True), Order.exchange_order_id.is_(None), Order.last_status == 'PendingSell',
+                    Order.creation_pending.is_(True), Order.exchange_order_id.is_(None),
+                    Order.last_status.in_(('PendingBuy', 'PendingSell')),
                     SubmissionAttempt.state == 'uncertain', SubmissionAttempt.deadline_ms < int(now * 1000),
                     SubmissionAttempt.context['session'][0].astext == session.id)
                 if connection.scalar(pending) is None:
-                    raise ControlConflict('The order no longer needs an expired SELL review.')
+                    raise ControlConflict('The order no longer needs an expired Spot order review.')
             change(session, now)
             activating = session.status in ("preparing", "running")
             if activating and ((row["recovery_state"] or {}).get("halt") or (halt_pending is not None and halt_pending())):

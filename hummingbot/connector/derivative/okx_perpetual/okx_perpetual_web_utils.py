@@ -239,6 +239,8 @@ def _build_private_pair_specific_rate_limits(trading_pairs: List[str]) -> List[R
 
 
 def _build_private_general_rate_limits() -> List[RateLimit]:
+    from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_HISTORY_ARCHIVE_PATH, OKX_ORDER_HISTORY_PATH
+
     rate_limits = [
         RateLimit(
             limit_id=get_rest_api_limit_id_for_endpoint(method=CONSTANTS.REST_GET_OPEN_ORDERS[CONSTANTS.METHOD],
@@ -273,6 +275,14 @@ def _build_private_general_rate_limits() -> List[RateLimit]:
         RateLimit(
             limit_id=get_rest_api_limit_id_for_endpoint(CONSTANTS.GET, CONSTANTS.REST_USER_TRADE_HISTORY),
             limit=10, time_interval=CONSTANTS.TWO_SECONDS,
+        ),
+        RateLimit(
+            limit_id=get_rest_api_limit_id_for_endpoint(CONSTANTS.GET, OKX_ORDER_HISTORY_PATH),
+            limit=40, time_interval=CONSTANTS.TWO_SECONDS,
+        ),
+        RateLimit(
+            limit_id=get_rest_api_limit_id_for_endpoint(CONSTANTS.GET, OKX_ORDER_HISTORY_ARCHIVE_PATH),
+            limit=20, time_interval=CONSTANTS.TWO_SECONDS,
         ),
         RateLimit(
             limit_id=get_rest_api_limit_id_for_endpoint(method=CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.METHOD],

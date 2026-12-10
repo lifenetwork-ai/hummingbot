@@ -457,11 +457,11 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                                and tracked_order.order_type.is_limit_type())
             if not cleanup_history and not acknowledged_managed_order(tracked_order):
                 raise
-            from hummingbot.core.automatic_recovery import decode_order_evidence, read_spot_terminal_history
+            from hummingbot.core.automatic_recovery import decode_order_evidence, read_terminal_order_history
             if self._order_tracker.fetch_tracked_order(tracked_order.client_order_id) is tracked_order:
                 # Keep polling promptly even when the history request itself is unavailable.
                 await self._order_tracker.process_order_not_found(tracked_order.client_order_id)
-            order_data = await read_spot_terminal_history(self, tracked_order)
+            order_data = await read_terminal_order_history(self, tracked_order)
             native_type = CONSTANTS.ORDER_TYPE_MAP[tracked_order.order_type] if cleanup_history else 'post_only'
             decode_order_evidence(self, tracked_order, order_data, native_order_type=native_type)
             update = self._order_update_from_data(tracked_order, order_data)

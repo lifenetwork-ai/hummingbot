@@ -863,7 +863,7 @@ class ServiceHost:
                 session_id=session.id, generation=session.generation, change=stop, review_order_id=order_id)
         except ControlConflict:
             return False
-        self.log.warning('Startup stopped for review of an expired Spot SELL with no conclusive venue outcome.',
+        self.log.warning('Startup stopped for review of an expired Spot order with no conclusive venue outcome.',
                          extra={'event': 'mm_startup_order_review_required', 'reason_code': 'order_not_found_inconclusive'})
         self._observer_wakeup.set()
         return True

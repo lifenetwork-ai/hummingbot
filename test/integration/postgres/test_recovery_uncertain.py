@@ -267,11 +267,12 @@ def expire_uncertain_session(store, identity, remaining):
 
 
 @pytest.mark.parametrize('fault', [None, 'resolved', 'unexpired', 'foreign_session', 'halt_pending'])
-def test_startup_stop_requires_the_same_expired_pending_sell_under_the_owner_fence(recovering, monkeypatch, fault):
+@pytest.mark.parametrize('sell', [False, True], ids=['buy', 'sell'])
+def test_startup_stop_requires_the_same_expired_pending_spot_order_under_the_owner_fence(recovering, monkeypatch, fault, sell):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
     store, owner = recovering
-    identity = seed_uncertain(store, sell_last=True, lost_receipt=True)
+    identity = seed_uncertain(store, sell_last=sell, lost_receipt=True)
     row = store.state.read()
     session = MMSession.create(MMSession.model_validate(row['mm_session']).catalogue, MMSessionRequest(
         market_mode='spot', selection='random', duration_seconds=600, step_duration_seconds=15),
@@ -321,7 +322,7 @@ def test_startup_stop_requires_the_same_expired_pending_sell_under_the_owner_fen
         store.state.update_mm_session(**{**fields, 'generation': stopped.generation, 'review_order_id': None,
                                          'change': lambda current, now: setattr(current, 'status', 'stopped')})
         candidate = store.operation_snapshot({'uncertain_order_id': identity})['uncertain_order']
-        assert (candidate['id'], candidate['side']) == (identity, 'SELL')
+        assert (candidate['id'], candidate['side']) == (identity, 'SELL' if sell else 'BUY')
         with store.engine.connect() as db:
             assert db.scalar(select(Order.creation_pending).where(Order.id == identity))
             assert db.scalar(select(SubmissionAttempt.state).where(SubmissionAttempt.order_id == identity)) == 'uncertain'

@@ -418,8 +418,10 @@ leaves trading stopped; Start is separate. See [FE recovery contract](fe-integra
 
 Experimental scoped recovery (`MM_SCOPED_RECOVERY_ENABLED=false` by default)
 can keep funded Spot cash SELLs available during bounded, supported managed Spot
-BUY uncertainty. It requires a verified cold checkpoint, unchanged account and
+order uncertainty. It requires a verified cold checkpoint, unchanged account and
 credentials, and the immutable original fee reservation recorded before send.
+An uncertain cash SELL reserves its full possible base debit, including fees,
+without making its potential quote proceeds available.
 All new BUY and Perpetual mutations remain paused. Unknown client IDs survive
 Stop and owner handoff; neither50013 nor51603 releases their reservations.
 Legacy/unsupported effects retain the ordinary shared-account pause. This mode
@@ -428,6 +430,11 @@ proof runs in background. It does not change risk stops or allow unchecked
 financial repair. See the [qualification plan](plans/MM_AUTOMATIC_RECOVERY_AVAILABILITY_TDD_PLAN.md#scoped-uncertain-outcome-follow-up--2026-11-13)
 and [status contract](fe-integration.md#automatic-order-reconciliation) before
 considering a rollout. No deployment env is enabled by this local change.
+
+Managed Spot and Perpetual orders can be reconciled from authenticated terminal
+history when order details return `51603`, including when scoped admission is
+disabled. Recovery requires an exact order match and complete fills before
+updating the ledger. Empty history leaves the submission unresolved.
 
 For a clean financial checkpoint with a reviewed audit/receipt anchor, recovery
 verifies the complete venue/journal suffix rather than loading lifetime history
