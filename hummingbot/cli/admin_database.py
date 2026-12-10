@@ -11,54 +11,28 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as PoolTimeout
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
-from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
+from hummingbot.model.db_migration.postgres.errors import (
+    lost_database_reply,
+    retryable_postgres_error,
+    retryable_statement_timeout,
+    transient_database_connect_error,
+)
 
-
-def retryable_statement_timeout(error):
-    """Only an acknowledged server statement limit, never cancel/discard/DDL."""
-    return (isinstance(error, DBAPIError) and not error.connection_invalidated
-            and getattr(error.orig, 'pgcode', None) == '57014'
-            and getattr(getattr(error.orig, 'diag', None), 'message_primary', None)
-            == 'canceling statement due to statement timeout')
+__all__ = [
+    'AdminDatabaseExecutor', 'DatabaseBusy', 'DatabaseWorkTiming', 'lost_database_reply',
+    'retryable_database_error', 'retryable_statement_timeout', 'transient_database_connect_error',
+]
 
 
 class DatabaseBusy(RuntimeError):
     """Safe backpressure: callers may retry with their existing request identity."""
 
 
-def lost_database_reply(error):
-    return isinstance(error, DBAPIError) and (error.connection_invalidated or isinstance(error.orig, DatabaseIOTimeout))
-
-
-def transient_database_connect_error(error):
-    # psycopg2 may expose only libpq's message for a failed startup handshake.
-    if not isinstance(error, OperationalError) or error.statement is not None:
-        return False
-    sqlstate = getattr(error.orig, 'pgcode', None)
-    if sqlstate is not None:
-        return sqlstate == '57P03'
-    detail = str(error.orig).partition('\n')[0]
-    if isinstance(error.orig, (ConnectionRefusedError, TimeoutError)):
-        return True
-    if not detail.startswith(('connection to server ', 'could not connect to server:')):
-        return False
-    fatal = detail.partition('FATAL:')[2].strip()
-    return (': Connection refused' in detail or detail.endswith(': timeout expired')
-            or fatal in ('the database system is starting up', 'the database system is in recovery mode'))
-
-
 def retryable_database_error(error):
     """Recognize transient failures for reads and writes with a safe retry contract."""
-    if isinstance(error, (PoolTimeout, DatabaseBusy)):
-        return True
-    if not isinstance(error, DBAPIError):
-        return False
-    sqlstate = getattr(error.orig, 'pgcode', None)
-    if sqlstate == '57014':
-        return retryable_statement_timeout(error)
-    return lost_database_reply(error) or transient_database_connect_error(error) or sqlstate in ('55P03', '40001', '40P01')
+    return isinstance(error, (PoolTimeout, DatabaseBusy)) or retryable_postgres_error(error)
 
 
 class DatabaseWorkTiming:

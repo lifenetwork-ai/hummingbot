@@ -1133,6 +1133,8 @@ def test_reconciliation_blocks_unknown_exchange_orders_before_strategy_can_run(o
 
 @pytest.mark.parametrize('contention', ['row', 'pool'])
 def test_startup_contention_preserves_untracked_order_evidence_and_original_error(owned, contention):
+    from hummingbot.core.halt_diagnostics import halt_cause
+
     core = reconciliation_core(owned)
     owner = owned.owner
     owner._open_orders = AsyncMock(return_value=[{'clOrdId': 'untracked-order'}])
@@ -1165,6 +1167,7 @@ def test_startup_contention_preserves_untracked_order_evidence_and_original_erro
     owned.loop.run_until_complete(exercise())
     recovery = owned.store.read()['recovery_state']
     assert recovery['halt'] and recovery['startup_untracked_orders']['orders'][0]['client_order_id'] == 'untracked-order'
+    assert halt_cause(recovery)['runtime_reason_code'] == 'startup_open_orders_failed'
     assert not owner.has_pending_halt and not owner.lost
     assert owned.manager.persistence_healthy
 
@@ -1621,13 +1624,13 @@ def test_okx_perpetual_position_change_is_checked_at_order_admission(owned, monk
 
 
 @pytest.mark.parametrize('mixed_failures', [False, True])
-def test_automatic_startup_fails_closed_on_rejected_exchange_credentials(owned, monkeypatch, mixed_failures):
+def test_automatic_startup_fails_closed_on_rejected_exchange_credentials(owned, monkeypatch, mixed_failures, caplog):
     owner = owned.owner
     core = reconciliation_core(owned)
     owner.automatic_recovery.status['phase'] = 'bootstrapping_recovery'
     monkeypatch.setattr(owner.automatic_recovery, 'restore', AsyncMock())
     monkeypatch.setattr(owner.automatic_recovery, 'project', AsyncMock())
-    rejected = OSError('GET returned HTTP status is 401.')
+    rejected = OSError('GET returned HTTP status is 401. private-credential-canary')
     if mixed_failures:
         core.connector_manager.connectors['okx_perpetual'] = SimpleNamespace(ready=True, in_flight_orders={})
         owner._open_orders = AsyncMock(side_effect=[OSError('GET returned HTTP status is 503.'), rejected])
@@ -1642,6 +1645,9 @@ def test_automatic_startup_fails_closed_on_rejected_exchange_credentials(owned, 
     assert owner._open_orders.await_count == 1 + int(mixed_failures)
     owned.market.cancel_all.assert_not_awaited()
     assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
+    diagnostic, = (record for record in caplog.records if getattr(record, 'event', None) == 'startup_reconciliation_failed')
+    assert diagnostic.reason_code == 'startup_open_orders_failed' and diagnostic.error_type == 'OSError'
+    assert 'private-credential-canary' not in caplog.text
 
 
 @pytest.mark.parametrize('automatic', [False, True])

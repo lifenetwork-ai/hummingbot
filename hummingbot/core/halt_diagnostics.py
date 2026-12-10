@@ -86,6 +86,11 @@ CAUSES.update({code: ('risk', label, detail) for code, label, detail in (
     ('volatility_binding_mismatch', 'Volatility binding changed', 'The volatility policy does not match the saved account or market.'),
     ('volatility_checkpoint_invalid', 'Volatility checkpoint invalid', 'Saved volatility information requires review before trading can restart.'),
 )})
+STARTUP_RECONCILIATION_STAGES = frozenset({
+    'startup_connector_readiness_failed', 'startup_restore_orders_failed', 'startup_open_orders_failed',
+    'startup_order_readback_failed', 'startup_cancel_failed', 'startup_terminal_proof_failed',
+    'startup_project_fills_failed', 'startup_position_proof_failed', 'startup_checkpoint_verification_failed',
+})
 RUNTIME_REASONS = frozenset({
     'clock_task_stopped', 'connector_task_stopped', 'executor_action_listener_stopped',
     'controller_task_stopped', 'controller_task_failed', 'controller_data_failed', 'controller_task_stalled',
@@ -94,7 +99,7 @@ RUNTIME_REASONS = frozenset({
     f'controller_{stage}_failed' for stage in (
         'position_mode_lock', 'position_mode_read', 'position_mode_change', 'position_mode_confirmation',
         'leverage_change', 'reference_metadata', 'reference_books')
-})
+}) | STARTUP_RECONCILIATION_STAGES
 TASKS = frozenset({'_clock_task', '_status_polling_task', '_user_stream_tracker_task', '_user_stream_event_listener_task',
                   '_trading_rules_polling_task', 'listen_to_executor_actions_task', '_control_loop_task'})
 COMPONENTS = frozenset({'clock', 'okx', 'okx_perpetual', 'strategy', 'controller'})

@@ -18,7 +18,7 @@ def readiness_startup():
     state = {}
     owner._read_owner_async = AsyncMock(return_value={'recovery_state': state, 'pending_intents': []})
 
-    async def halt(reason, *, startup_evidence=None, retry=True):
+    async def halt(reason, *, startup_evidence=None, retry=True, **details):
         if startup_evidence is not None:
             state['startup_untracked_orders'] = startup_evidence
 

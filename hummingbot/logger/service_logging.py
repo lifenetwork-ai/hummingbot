@@ -52,7 +52,7 @@ class ServiceFormatter(logging.Formatter):
             owner_uuid=getattr(owner, "owner_uuid", None) or "-",
             owner_generation=getattr(owner, "generation", None) or 0,
             revision=getattr(host, "revision", None) or os.environ.get("K_REVISION") or os.environ.get("COMMIT_SHA") or "local")
-        for name in ("event", "reason_code", "scope", "session_id", "command_id", "error_type", "request_id", "actor_id",
+        for name in ("event", "reason_code", "proof_reason_code", "scope", "session_id", "command_id", "error_type", "request_id", "actor_id",
                      "engine_phase", "engine_reason_code",
                      "buy_wait_stage", "sell_wait_stage", "ownership_reason_code", "sqlstate", "connection_invalidated",
                      "ownership_backend_pid", "child_pid", "probe_started_at_ns", "probe_finished_at_ns",

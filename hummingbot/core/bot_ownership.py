@@ -2152,6 +2152,23 @@ class BotOwnership:
         self.notify_position_checkpoint_ready()
         return saved
 
+    async def _halt_startup_reconciliation(self, stage, error):
+        from hummingbot.core.automatic_recovery import MANUAL_PROOFS
+
+        evidence = error.evidence if isinstance(error, UntrackedOpenOrders) else None
+        detail = error.args[0] if isinstance(error, SubmissionBlocked) and error.args else None
+        sqlstate = getattr(getattr(error, 'orig', None), 'pgcode', None)
+        fields = dict(event='startup_reconciliation_failed', reason_code=stage, error_type=type(error).__name__)
+        if evidence is not None:
+            fields['proof_reason_code'] = evidence['reason_code']
+        elif isinstance(detail, str) and detail in MANUAL_PROOFS:
+            fields['proof_reason_code'] = detail
+        if isinstance(sqlstate, str) and re.fullmatch(r'[0-9A-Z]{5}', sqlstate):
+            fields['sqlstate'] = sqlstate
+        logging.getLogger(__name__).error('Startup reconciliation failed stage=%s type=%s', stage, fields['error_type'], extra=fields)
+        await self._require_recovery_async('Exchange reconciliation did not complete; new risk remains blocked.',
+                                           runtime_reason=stage, task_state='failed', startup_evidence=evidence, retry=False)
+
     @trace_runtime('startup.reconcile')
     async def reconcile(self, core, *, before_admission=None):
         """Reuse connector read APIs and tracker events before adding strategy to clock."""
@@ -2185,6 +2202,7 @@ class BotOwnership:
         position_proofs = {}
         automatic_bootstrap = (self.automatic_recovery.status['phase'] == 'bootstrapping_recovery'
                                or self.automatic_recovery.isolated)
+        stage = 'startup_connector_readiness_failed'
 
         async def retry_startup_read(operation, *args, proof=False, venue=True, retries=None):
             while True:
@@ -2206,7 +2224,7 @@ class BotOwnership:
                 await asyncio.sleep(delay)
 
         async def perform():
-            nonlocal may_have_exchange_effects
+            nonlocal may_have_exchange_effects, stage
 
             # Query the dedicated account's complete open-order set. Unknown client
             # IDs require reconciliation; never cancel another writer's orders blindly.
@@ -2223,6 +2241,7 @@ class BotOwnership:
                     raise blocker or max(errors, key=retry_after)
                 return results
 
+            stage = 'startup_open_orders_failed'
             snapshots = await retry_startup_read(read_open_orders)
             read_visibility = partial(retry_startup_read, retries=2)
             refresh = False
@@ -2238,17 +2257,20 @@ class BotOwnership:
                 restored = [order for order in connector.in_flight_orders.values()
                             if not (self.automatic_recovery.isolated
                                     and order.client_order_id in self.automatic_recovery.quarantined)]
+                stage = 'startup_order_readback_failed'
                 await retry_startup_read(self._refresh_orders, connector, restored, proof=True)
                 if any(order.is_open for order in restored):
                     # Once a cancellation may have reached the exchange, an
                     # interrupted reconciliation still requires recovery.
                     may_have_exchange_effects = True
+                    stage = 'startup_cancel_failed'
                     if self.automatic_recovery.isolated:
                         for order in restored:
                             if order.is_open:
                                 connector.cancel(order.trading_pair, order.client_order_id)
                     else:
                         await connector.cancel_all(5)
+                    stage = 'startup_terminal_proof_failed'
                     while any(order.is_open for order in restored):
                         await self._read_owner_async(identity_only=True)
                         # Retry readback in place so a failed GET never replays
@@ -2257,14 +2279,18 @@ class BotOwnership:
                                                  [order for order in restored if order.is_open], proof=True)
                         await asyncio.sleep(0.1)
                 if hasattr(connector, "_update_positions") and not isinstance(connector, OkxPerpetualDerivative):
+                    stage = 'startup_position_proof_failed'
                     await retry_startup_read(connector._update_positions)
             if automatic_bootstrap:
+                stage = 'startup_project_fills_failed'
                 await retry_startup_read(self.automatic_recovery.project, core, proof=True)
+            stage = 'startup_position_proof_failed'
             for connector in self.connectors.values():
                 if isinstance(connector, OkxPerpetualDerivative):
                     position_proofs[connector] = await retry_startup_read(connector.reconcile_position_snapshot)
                 if hasattr(connector, '_update_positions'):
                     self._verify_positions(core, connector)
+            stage = 'startup_checkpoint_verification_failed'
             core.trade_fill_db.assert_persistence_healthy()
             # Start a fresh read after the cancellation and projection work.
             await self._wait_owner_read()
@@ -2284,6 +2310,7 @@ class BotOwnership:
                 # Each venue request/work unit is bounded. Unknown outcomes may
                 # outlast startup's ordinary drain deadline without inventing a
                 # terminal order or requiring a process restart.
+                stage = 'startup_restore_orders_failed'
                 await retry_startup_read(self.automatic_recovery.restore, core, venue=False)
                 if self.automatic_recovery.isolated:
                     self.automatic_recovery.attach_quarantined_entries(core)
@@ -2299,9 +2326,7 @@ class BotOwnership:
                 await self._require_recovery_async("Exchange reconciliation did not complete; new risk remains blocked.", retry=False)
             raise
         except BaseException as error:
-            evidence = error.evidence if isinstance(error, UntrackedOpenOrders) else None
-            await self._require_recovery_async("Exchange reconciliation did not complete; new risk remains blocked.",
-                                               startup_evidence=evidence, retry=False)
+            await self._halt_startup_reconciliation(stage, error)
             raise
         finally:
             self.reconciling = False
@@ -2388,8 +2413,8 @@ class BotOwnership:
                 if not connector.position_snapshot_is_current(proof):
                     raise SubmissionBlocked('OKX perpetual position evidence changed during startup.')
                 self._verify_positions(core, connector)
-        except Exception:
-            await self._require_recovery_async("Exchange reconciliation did not complete; new risk remains blocked.", retry=False)
+        except Exception as error:
+            await self._halt_startup_reconciliation('startup_position_proof_failed', error)
             raise
         if (self.shutdown_requested or self.stopping() or (self.version, self.config_file_path) != (start_version, start_config)):
             raise asyncio.CancelledError()

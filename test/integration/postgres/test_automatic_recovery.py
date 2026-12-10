@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 from aiohttp import ClientPayloadError
 from sqlalchemy import event, select, text
-from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.model.executors import Executors
@@ -461,6 +461,75 @@ def test_cold_recovery_retries_checkout_without_setting_halt(owned, monkeypatch,
     assert len(attempts) == 2 and all(thread != threading.get_ident() for thread in attempts)
     assert not owned.store.read()['recovery_state'].get('halt')
     assert not owner.lost and owner.allow_new_orders
+
+
+@pytest.mark.parametrize('stage', ['restore', 'project'])
+@pytest.mark.parametrize('outcome', ['recover', 'owner_lost', 'stop'])
+def test_cold_recovery_retries_a_disconnected_reader_only_under_the_same_owner(owned, monkeypatch, stage, outcome):
+    from test.integration.postgres.test_ownership import reconciliation_core
+
+    from hummingbot.core.bot_ownership import OwnershipLost
+
+    owner = owned.owner
+    recovery = owner.automatic_recovery
+    recovery.status['phase'] = 'bootstrapping_recovery'
+    monkeypatch.setattr(owner, '_open_orders', AsyncMock(return_value=[]))
+    reader_name = '_read_bootstrap' if stage == 'restore' else '_read_unapplied_fill_attempts'
+    original = getattr(recovery, reader_name)
+    backend_pid = owner.backend_pid
+    calls = []
+    disconnected, release = asyncio.Event(), threading.Event()
+
+    def read(*args):
+        calls.append(owner.allow_new_orders)
+        if len(calls) == 1:
+            with owned.engine.connect() as db:
+                reader_pid = db.scalar(text('SELECT pg_backend_pid()'))
+                assert reader_pid != backend_pid
+                with owned.engine.begin() as killer:
+                    if outcome == 'owner_lost':
+                        assert killer.scalar(text('SELECT pg_terminate_backend(:pid)'), {'pid': backend_pid})
+                    assert killer.scalar(text('SELECT pg_terminate_backend(:pid)'), {'pid': reader_pid})
+                try:
+                    db.execute(text('SELECT 1'))
+                except DBAPIError as error:
+                    assert error.connection_invalidated
+                    if outcome == 'stop':
+                        owned.loop.call_soon_threadsafe(disconnected.set)
+                        assert release.wait(4)
+                    raise
+        return original(*args)
+
+    async def stop_during_read():
+        task = asyncio.create_task(owner.reconcile(reconciliation_core(owned)))
+        try:
+            await asyncio.wait_for(disconnected.wait(), 3)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(recovery, reader_name, read)
+    if outcome == 'stop':
+        owned.loop.run_until_complete(stop_during_read())
+        assert calls == [False] and not owner.allow_new_orders and not owner.lost
+        assert not owned.store.read()['recovery_state'].get('halt')
+        return
+
+    startup = asyncio.wait_for(owner.reconcile(reconciliation_core(owned)), 5)
+    if outcome == 'recover':
+        owned.loop.run_until_complete(startup)
+        assert calls == [False, False]
+        assert owner.backend_pid == backend_pid and owner.allow_new_orders and not owner.lost
+        assert not owned.store.read()['recovery_state'].get('halt')
+    else:
+        with pytest.raises(OwnershipLost):
+            owned.loop.run_until_complete(startup)
+        assert calls == [False]
+        assert owner.lost and not owner.allow_new_orders
 
 
 @pytest.mark.parametrize('transient', [False, True])

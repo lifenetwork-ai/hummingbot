@@ -27,6 +27,7 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState,
 from hummingbot.core.engine_diagnostics import trace_runtime
 from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
 from hummingbot.core.utils.read_retry import retry_after, transient_read
+from hummingbot.model.db_migration.postgres.errors import retryable_postgres_error
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import (
     SubmissionAttempt,
@@ -542,6 +543,19 @@ class AutomaticOrderRecovery:
             raise cancelled
         return result
 
+    async def _read_bootstrap_storage(self, read):
+        """Retry a read-only operation while the original owner still holds its fence."""
+        for delay in (.25, .5, 1, None):
+            try:
+                return await self._read_recovery_storage(read)
+            except DBAPIError as error:
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError from None
+                if delay is None or not retryable_postgres_error(error):
+                    raise
+            await asyncio.sleep(delay)
+            await self.owner._read_owner_async(identity_only=True)
+
     def _read_cohort(self):
         with self.owner.engine.connect() as connection:
             pending = self._pending(connection)
@@ -811,7 +825,7 @@ class AutomaticOrderRecovery:
     async def restore(self, core):
         """Before native startup cancellation, restore only journaled live effects."""
         read_bootstrap = partial(self._read_bootstrap, core, self.owner.config_file_path)
-        anchors, pending, bindings = await self._read_recovery_storage(read_bootstrap)
+        anchors, pending, bindings = await self._read_bootstrap_storage(read_bootstrap)
         for name, connector in self.owner.connectors.items():
             if name in anchors and anchors[name] != credential_fingerprint(connector):
                 raise SubmissionBlocked('recovery_account_binding_changed')
@@ -837,7 +851,7 @@ class AutomaticOrderRecovery:
                 _, cancelled = await self.owner._drain_recovery_write(quarantine)
                 if cancelled is not None:
                     raise cancelled
-            _, pending, bindings = await self._read_recovery_storage(read_bootstrap)
+            _, pending, bindings = await self._read_bootstrap_storage(read_bootstrap)
             uncertain = sorted((attempt for attempt in pending if attempt['state'] == 'uncertain'),
                                key=lambda attempt: attempt['order_id'])
             self._isolate(uncertain, authority=self._cohort_authority(await self.owner.observe_state(), bindings))
@@ -873,7 +887,7 @@ class AutomaticOrderRecovery:
             self.bootstrap_orders[order.client_order_id] = (attempt, order)
         await self._prove_bootstrap_orders(core)
         if self.isolated:
-            pending, bindings = await self._read_recovery_storage(self._read_cohort)
+            pending, bindings = await self._read_bootstrap_storage(self._read_cohort)
             self._isolate(pending, authority=self._cohort_authority(await self.owner.observe_state(), bindings))
 
     async def _prove_bootstrap_orders(self, core):
@@ -949,7 +963,7 @@ class AutomaticOrderRecovery:
         await run_recovery_workers(verify, prove)
         # Verification above can commit fills. Take the journal cohort only
         # afterward so those fills can be transferred in this same startup.
-        attempts = await self._read_recovery_storage(self._read_unapplied_fill_attempts)
+        attempts = await self._read_bootstrap_storage(self._read_unapplied_fill_attempts)
         verify.clear()
         ready_to_project = {}
         for identity, attempt in attempts.items():
@@ -981,7 +995,7 @@ class AutomaticOrderRecovery:
                 verify[identity] = attempt, order
 
         executor_ids = list(dict.fromkeys(config.id for config, _ in ready_to_project.values()))
-        if executor_ids and await self._read_recovery_storage(partial(core.markets_recorder.applied_position_executors, executor_ids)):
+        if executor_ids and await self._read_bootstrap_storage(partial(core.markets_recorder.applied_position_executors, executor_ids)):
             raise SubmissionBlocked('recovery_position_application_conflict')
         await run_recovery_workers(verify, prove)
 
