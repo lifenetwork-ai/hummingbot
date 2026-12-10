@@ -153,13 +153,25 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
         install_guard(successor)
         asyncio.run(successor.prepare(1, 'test.yml'))
         successor.connectors = {'okx': exchange}
-        core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+        core = attached_core(context, exchange, recorder)
+        recovery = successor.automatic_recovery
+
+        async def restore_and_poll():
+            await asyncio.wait_for(recovery.restore(core), 2)
+            recovery.attach_quarantined_entries(core)
+            executor, = core.strategy.executor_orchestrator.active_executors['maker']
+            try:
+                order = exchange.in_flight_orders['auto-order']
+                assert executor._open_order.order is order and executor.config.side == order.trade_type
+                await recovery.step(core, force=True)
+            finally:
+                executor.stop()
+
         with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))), \
                 patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []})):
-            context.loop.run_until_complete(asyncio.wait_for(successor.automatic_recovery.restore(core), .5))
-            context.loop.run_until_complete(successor.automatic_recovery.step(core, force=True))
-        assert successor.automatic_recovery.isolated
-        status = successor.automatic_recovery.status
+            context.loop.run_until_complete(restore_and_poll())
+        assert recovery.isolated
+        status = recovery.status
         assert status['started_at'] <= started
         assert status['operator_required'] and status['order_id'] == 'auto-order'
         assert status['reserved_quote_worst_case'] == context.owner.automatic_recovery.status['reserved_quote_worst_case']
@@ -467,14 +479,16 @@ def test_late_spot_sell_fill_is_recorded_once_after_not_found(rotation_order):
     assert transport.call.await_count == 1
 
 
-def test_restored_partial_cancel_waits_for_account_then_holds_original_fee_once(managed_native):
+@pytest.mark.parametrize('rotation_order', [TradeType.BUY, TradeType.SELL], ids=['buy', 'sell'], indirect=True)
+def test_restored_partial_cancel_waits_for_account_then_holds_original_fee_once(rotation_order):
     from hummingbot.model.trade_fill import TradeFill
-    context, exchange, recorder, transport = managed_native
+    context, exchange, recorder, transport = rotation_order
     isolate(context, exchange, recorder)
     core = attached_core(context, exchange, recorder)
-    status = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+    side = exchange.in_flight_orders['auto-order'].trade_type
+    status = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side=side.name.lower(), ordType='post_only',
                   px='100', sz='.1', accFillSz='.04', uTime='1700000001000', state='canceled')
-    trade = dict(tradeId='partial-fill', ordId='venue-auto', instId='BTC-USDT', side='buy',
+    trade = dict(tradeId='partial-fill', ordId='venue-auto', instId='BTC-USDT', side=side.name.lower(),
                  fillSz='.04', fillPx='100', fee='-.01', feeCcy='USDT', ts='1700000001000')
 
     async def observe():
@@ -496,7 +510,8 @@ def test_restored_partial_cancel_waits_for_account_then_holds_original_fee_once(
         core.strategy.executor_orchestrator._update_positions_from_done_executors()
         core.strategy.executor_orchestrator._update_positions_from_done_executors()
         held, = core.strategy.executor_orchestrator.positions_held['maker']
-        assert held.net_amount_base == Decimal('.04') and held.cum_fees_quote == Decimal('.01')
+        assert held.net_amount_base == Decimal('.04' if side == TradeType.BUY else '-.04')
+        assert held.cum_fees_quote == Decimal('.01')
         core.strategy.buy.assert_not_called()
         core.strategy.sell.assert_not_called()
     context.loop.run_until_complete(observe())

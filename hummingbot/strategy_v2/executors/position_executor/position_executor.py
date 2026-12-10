@@ -76,7 +76,7 @@ class PositionExecutor(ExecutorBase):
     def bind_pending_entry(self, order):
         """Attach an existing durable intent; this executor may never place it again."""
         if (self._open_order is not None or self.config.connector_name != 'okx'
-                or self.config.mm_session_id is None or self.config.side != TradeType.BUY
+                or self.config.mm_session_id is None or order.order_type != OrderType.LIMIT_MAKER
                 or order.trade_type != self.config.side or order.trading_pair != self.config.trading_pair
                 or order.amount != self.config.amount or order.price != self.config.entry_price):
             raise ValueError('Restored entry identity mismatch')
