@@ -424,14 +424,16 @@ async def test_terminal_metadata_proof_waits_for_complete_checkpoint_scans(monke
     instance, store = coordinator(monkeypatch)
     snapshot = store.snapshot.return_value
     snapshot.update(mode='verified_checkpoint', terminal_orders=[dict(id='reviewed-order')])
-    monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value=dict(verified=True, scope='verified_checkpoint') if complete else None))
+    account_proof = dict(verified=True, segmented=True, scope='verified_checkpoint', pending_orders=0)
+    passes = [account_proof, dict(account_proof)] if complete else [None]
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(side_effect=passes))
     proof = AsyncMock(return_value=[dict(id='reviewed-order')])
     monkeypatch.setattr(module, 'verify_terminal_orders', proof)
     try:
         await instance.run('op')
         store.fail.assert_not_called()
         if complete:
-            proof.assert_awaited_once_with(snapshot, {})
+            proof.assert_awaited_once_with(snapshot, {}, account_proof=account_proof)
             assert module.verify_segment.await_count == 2
             verification = store.finish_check.call_args.args[-1]
             assert verification['terminal_order_changes'] == [dict(id='reviewed-order')]

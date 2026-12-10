@@ -23,7 +23,7 @@ def evidence(monkeypatch, connector='okx', *, side='BUY', position='NIL'):
     row = dict(id='order', connector=connector, pair='BTC-USDT', side=side, position=position,
                exchange_order_id='venue-order', amount='.02', price='100', creation_timestamp=1000,
                last_update_timestamp=1500, last_status='BuyOrderCreated' if side == 'BUY' else 'SellOrderCreated',
-               credential_fingerprint=credential_fingerprint(native))
+               market_state_id=1, credential_fingerprint=credential_fingerprint(native))
     snapshot = dict(state=dict(database_now=datetime.fromtimestamp(2, timezone.utc)), terminal_orders=[row])
     actual = dict(clOrdId='order', ordId='venue-order', instId='BTC-USDT' + ('-SWAP' if connector != 'okx' else ''),
                   side=side.lower(), ordType='post_only', state='canceled', accFillSz='0',
@@ -58,6 +58,7 @@ async def test_positive_native_cancellation_converts_contracts_and_preserves_sid
     snapshot, readers, _, calls, _ = evidence(monkeypatch, connector, side=side, position=position)
     changes = await verify_terminal_orders(snapshot, readers)
     validate_changes(snapshot, changes)
+    assert changes[0]['before'] == dict(status=snapshot['terminal_orders'][0]['last_status'], attempt_state='acknowledged', tracked=True)
     assert changes[0]['after'] == dict(status='OrderCancelled', attempt_state='terminal', tracked=False)
     assert changes[0]['side'] == side and changes[0]['position'] == position
     assert len(calls) == 3 and [path.rsplit('/', 1)[-1] for path, _ in calls] == ['order', 'fills', 'order']
