@@ -311,7 +311,7 @@ class ServiceHost:
                 return False
         return self.mm_runtime_ready(opening=order.position != PositionAction.CLOSE, controllers=controllers)
 
-    def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False, controllers=None):
+    def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False, controllers=None, retaining_quotes=False):
         self.mm_readiness_reason = None
 
         def waiting(reason):
@@ -323,13 +323,25 @@ class ServiceHost:
         try:
             strategy = self.hb.trading_core.strategy
             report_error = getattr(strategy, "controller_reports_error", None)
-            if report_error in ("position_checkpoint_pending", "position_checkpoint_waiting"):
-                return waiting(report_error)
+            checkpoint_waiting = report_error in ("position_checkpoint_pending", "position_checkpoint_waiting")
+            if checkpoint_waiting:
+                if not retaining_quotes:
+                    return waiting(report_error)
+                stamp = getattr(strategy, 'controller_reports_timestamp', None)
+                if (type(stamp) not in (int, float) or not 0 <= strategy.market_data_provider.time() - stamp <= 3
+                        or getattr(strategy, '_is_stop_triggered', False) is True):
+                    return waiting(report_error)
             defense = getattr(self.owner, 'volatility_checkpoints', None)
             if defense is not None and not defense.ready():
                 return waiting('volatility_checkpoint_pending')
             if self.mm_session.catalogue.drawdown_policy() is not None:
-                if strategy is None or not strategy.mm_drawdown_ready():
+                if retaining_quotes and checkpoint_waiting:
+                    # The checkpoint wait masks the previous report; it may
+                    # only retain quotes from a fresh, previously admitted scope.
+                    status = strategy.mm_drawdown_status()
+                    if status.get('operator_action_required') or status.get('reason_code') != 'drawdown_report_unavailable':
+                        return waiting(status.get('reason_code') or 'drawdown_checkpoint_unavailable')
+                elif strategy is None or not strategy.mm_drawdown_ready():
                     status = strategy.mm_drawdown_status() if strategy is not None else {}
                     return waiting(status.get("reason_code") or "drawdown_report_unavailable")
             if controllers is None:
@@ -399,6 +411,17 @@ class ServiceHost:
                                                 'reduction_reservation_limit'} else 'readiness_check_unavailable')
         except Exception:
             return waiting("readiness_check_unavailable")
+
+    def _retain_quotes_during_checkpoint_wait(self, controllers):
+        reason = self.mm_readiness_reason
+        if (reason not in ('position_checkpoint_pending', 'position_checkpoint_waiting')
+                or self.mm_session.status != 'running'
+                or not controllers or not all(controller.session_admitted for controller in controllers)):
+            return False
+        if not self.mm_runtime_ready(controllers=controllers, retaining_quotes=True):
+            return False
+        self.mm_readiness_reason = self.owner.mm_order_readiness_reason = reason
+        return True
 
     def runtime_problem(self):
         """Cheap send-gate check; never fetch data, restart tasks or query history."""
@@ -1554,9 +1577,11 @@ class ServiceHost:
                     admitted = False
                 self.phase = "running" if admitted else "waiting_for_mm_readiness"
                 if not admitted:
-                    for controller in self._mm_controllers():
-                        controller.revoke_session(self.mm_readiness_reason)
-                        await controller.send_actions(controller.stop_quote_actions())
+                    controllers = self._mm_controllers()
+                    if (row["recovery_state"] or {}).get("halt") or not self._retain_quotes_during_checkpoint_wait(controllers):
+                        for controller in controllers:
+                            controller.revoke_session(self.mm_readiness_reason)
+                            await controller.send_actions(controller.stop_quote_actions())
                 elif (self.profile_switch is not None and self.profile_switch.promoted
                       and all(controller._startup_stage == 'ready' for controller in self._mm_controllers())):
                     valuation_task = getattr(core.strategy, 'mm_valuation_task', None)

@@ -124,6 +124,7 @@ class InFlightOrder:
         self.last_update_timestamp: float = creation_timestamp
         self._has_exchange_update = False
         self.last_venue_update_ms = 0
+        self.working_since_ns = None  # Process-local evidence, deliberately omitted from checkpoints.
 
         self.order_fills: Dict[str, TradeUpdate] = {}  # Dict[trade_id, TradeUpdate]
         self.last_fill_received_ns = 0  # Process-local fence for account reads after a fill.
@@ -395,6 +396,12 @@ class InFlightOrder:
         updated: bool = prev_data != (self.exchange_order_id, self.current_state)
 
         if updated:
+            was_working = bool(prev_data[0]) and prev_data[1] in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+            is_working = bool(self.exchange_order_id) and self.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+            if not is_working:
+                self.working_since_ns = None
+            elif not was_working:
+                self.working_since_ns = monotonic_ns()
             self._record_exchange_time(order_update.update_timestamp)
 
         return updated

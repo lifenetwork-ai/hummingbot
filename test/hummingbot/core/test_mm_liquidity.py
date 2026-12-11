@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from hummingbot.core.data_type.common import TradeType
-from hummingbot.core.data_type.in_flight_order import OrderState
-from hummingbot.core.mm_liquidity import LiquidityObserver, own_quotes
+from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+from hummingbot.core.mm_liquidity import LiquidityObserver, own_quotes, rolling_coverage
 
 
 def connector():
@@ -65,6 +65,35 @@ def test_gaps_boundaries_and_restart_never_inflate_observed_duration():
                                now=1020, monotonic_now=20, owner_generation=2)
     assert result['markets']['spot']['two_sided_seconds'] == 2
     assert result['markets']['spot']['unknown_seconds'] >= 18
+
+
+@pytest.mark.parametrize('ack_at,covered', [(1.25, .75), (None, 0), (.9, 0)])
+def test_quote_turnover_counts_only_the_interval_with_proven_acknowledgements(monkeypatch, ack_at, covered):
+    observer = LiquidityObserver()
+    market = connector()
+    session = dict(session_id='session', generation=0, profile_id='sideways', started_at=1000, status='running')
+
+    def sample(at):
+        observations = dict(own_quotes(market, 'LIFE-USDT', max_orders=20, include_working_since=True), valid=True, eligible=True,
+                            slo_scope_valid=True, session_admitted=True,
+                            proposal=dict(observed_at=1000 + at, reasons={'BUY': [], 'SELL': []}))
+        return observer.observe(session, {'spot': observations}, now=1000 + at, monotonic_now=at, owner_generation=1)
+
+    sample(1)
+    market.in_flight_orders.pop('bid')
+    replacement = order(identity='bid-new', price='.099',
+                        state=OrderState.PENDING_CREATE if ack_at is not None else OrderState.OPEN)
+    if ack_at is not None:
+        monkeypatch.setattr('hummingbot.core.data_type.in_flight_order.monotonic_ns', lambda: int(ack_at * 1e9))
+        replacement.update_with_order_update(
+            OrderUpdate('LIFE-USDT', 1000, OrderState.OPEN, 'bid-new', replacement.exchange_order_id))
+    market.in_flight_orders['bid-new'] = replacement
+    result = sample(2)
+    coverage = rolling_coverage(result, 'spot', now=1002)
+    assert coverage['eligible_seconds'] == 1
+    assert coverage['two_sided_eligible_seconds'] == coverage['two_sided_seconds'] == covered
+    assert result['markets']['spot']['two_sided_seconds'] == covered
+    assert 'working_since_ns' not in result['markets']['spot']
 
 
 def test_stopped_or_missing_runtime_does_not_erase_history_or_credit_future_time():

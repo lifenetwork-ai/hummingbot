@@ -135,11 +135,12 @@ def rolling_coverage(frame, market, *, now, target_fraction=None):
                 **eligibility_fields(totals, elapsed, full_window=full_window))
 
 
-def own_quotes(connector, pair, *, max_orders):
+def own_quotes(connector, pair, *, max_orders, include_working_since=False):
     orders = list(islice(connector.in_flight_orders.values(), max_orders + 1))
     if len(orders) > max_orders:
         raise ValueError("liquidity_order_limit")
     sides = {TradeType.BUY: [], TradeType.SELL: []}
+    working_since = {}
     working_orders = []
     pending = {side.name: dict(submission_pending=0, cancel_confirmation=0) for side in sides}
     with_fills = 0
@@ -158,6 +159,8 @@ def own_quotes(connector, pair, *, max_orders):
         if amount > filled:
             remaining = amount - filled
             sides[order.trade_type].append((price, remaining, order.client_order_id))
+            if include_working_since and type(getattr(order, 'working_since_ns', None)) is int:
+                working_since[order.client_order_id] = order.working_since_ns
             working_orders.append(dict(side=order.trade_type.name, price=price, remaining_quantity=remaining,
                                        remaining_notional=price * remaining, order_type=order.order_type.name,
                                        state=order.current_state.name))
@@ -167,13 +170,36 @@ def own_quotes(connector, pair, *, max_orders):
     ask = min((item[0] for item in asks), default=None)
     if bid is not None and ask is not None and bid >= ask:
         raise ValueError("liquidity_own_quotes_crossed")
-    return dict(best_bid=bid, best_ask=ask, bid_notional=sum((p * a for p, a, _ in bids), Decimal('0')),
-                ask_notional=sum((p * a for p, a, _ in asks), Decimal('0')),
-                spread_bps=(ask - bid) / ((ask + bid) / 2) * 10000 if bid is not None and ask is not None else None,
-                two_sided=bool(bids and asks), bid_ids=[item[2] for item in bids], ask_ids=[item[2] for item in asks],
-                buy_order_count=len(bids), sell_order_count=len(asks), working_orders_with_fills=with_fills,
-                working_orders=working_orders,
-                pending_orders=pending)
+    result = dict(best_bid=bid, best_ask=ask, bid_notional=sum((p * a for p, a, _ in bids), Decimal('0')),
+                  ask_notional=sum((p * a for p, a, _ in asks), Decimal('0')),
+                  spread_bps=(ask - bid) / ((ask + bid) / 2) * 10000 if bid is not None and ask is not None else None,
+                  two_sided=bool(bids and asks), bid_ids=[item[2] for item in bids], ask_ids=[item[2] for item in asks],
+                  buy_order_count=len(bids), sell_order_count=len(asks), working_orders_with_fills=with_fills,
+                  working_orders=working_orders, pending_orders=pending)
+    if include_working_since:
+        result['working_since_ns'] = working_since
+    return result
+
+
+def _two_sided_duration(before, observation, *, now, duration):
+    """Only credit the suffix covered by confirmed resting orders on both sides."""
+    working_since = observation.get('working_since_ns') or {}
+    covered = duration
+    for side in ('bid_ids', 'ask_ids'):
+        previous_ids = set(before.get(side, ()))
+        longest = 0.
+        for identity in observation.get(side, ()):
+            since = working_since.get(identity)
+            if since is None:
+                if identity in previous_ids:
+                    longest = duration
+                    break
+            else:
+                age = now - since / 1e9
+                if age <= duration or identity in previous_ids:
+                    longest = max(longest, age)
+        covered = min(covered, longest)
+    return covered
 
 
 class LiquidityObserver:
@@ -246,14 +272,13 @@ class LiquidityObserver:
             if any(not math.isfinite(value) or value < 0 or value > elapsed for value in totals.values()):
                 raise ValueError("liquidity_checkpoint_unavailable")
             before = self.previous.get(market) if self.previous else None
+            two_sided = 0.
             if continuous and before and before.get('valid') and observation.get('valid'):
                 totals['observed_seconds'] += delta
                 if before.get('eligible') and observation.get('eligible'):
                     totals['eligible_seconds'] += delta
-                persistent = (set(before.get('bid_ids', [])).intersection(observation.get('bid_ids', []))
-                              and set(before.get('ask_ids', [])).intersection(observation.get('ask_ids', [])))
-                if persistent:
-                    totals['two_sided_seconds'] += delta
+                two_sided = _two_sided_duration(before, observation, now=monotonic_now, duration=delta)
+                totals['two_sided_seconds'] += two_sided
             totals = {key: min(value, elapsed) for key, value in totals.items()}
             history = _valid_intervals(histories.get(market, []), ceiling=now)
             cutoff = now - COVERAGE_WINDOW_SECONDS
@@ -267,11 +292,6 @@ class LiquidityObserver:
                     buckets = {second: CoverageBucket(row) for second, row in buckets.items()}
                 self._validated_bucket_markets.add(market)
             buckets = {key: value for key, value in buckets.items() if int(key) + 1 > cutoff}
-            persistent = bool(
-                continuous and wall_continuous and before and before.get('valid')
-                and observation.get('valid')
-                and set(before.get('bid_ids', [])).intersection(observation.get('bid_ids', []))
-                and set(before.get('ask_ids', [])).intersection(observation.get('ask_ids', [])))
             if (continuous and wall_continuous and abs(delta - wall_delta) <= 1
                     and before and before.get('valid') and observation.get('valid')):
                 credited = min(delta, wall_delta)
@@ -281,7 +301,9 @@ class LiquidityObserver:
                     old_state = eligibility(before, now=self.previous_wall, running=running)
                     new_state = eligibility(observation, now=now, running=running)
                     state = new_state if old_state == new_state else 'unknown'
-                    add_interval(buckets, start=interval_start, end=now, state=state, two_sided=persistent)
+                    covered_since = max(interval_start, now - two_sided)
+                    add_interval(buckets, start=interval_start, end=covered_since, state=state, two_sided=False)
+                    add_interval(buckets, start=covered_since, end=now, state=state, two_sided=True)
             histories[market] = history
             all_buckets[market] = buckets
             activity = quote_activity(observation, now=now, previous=prior, delta=delta,
@@ -290,7 +312,8 @@ class LiquidityObserver:
                                       warning_seconds=warning_seconds)
             self._log_warning(market, activity, monotonic_now)
             current[market] = {**{key: value for key, value in observation.items()
-                                  if key not in ('bid_ids', 'ask_ids', 'proposal', 'pending_orders', 'awaiting_executor_report', 'slo_scope_valid', 'session_admitted')},
+                                  if key not in ('bid_ids', 'ask_ids', 'working_since_ns', 'proposal', 'pending_orders',
+                                                 'awaiting_executor_report', 'slo_scope_valid', 'session_admitted')},
                                'working_orders': observation.get('working_orders') if observation.get('valid') else None,
                                'quote_activity': activity,
                                **totals, 'elapsed_seconds': elapsed, 'unknown_seconds': max(0, elapsed - totals['observed_seconds']),
@@ -335,7 +358,8 @@ def capture_liquidity(host):
             if (not provider.ready or not -1 <= now - book_at <= float(controller.config.max_data_age_seconds)
                     or not -1 <= now - private_at <= connector.TICK_INTERVAL_LIMIT):
                 raise ValueError('liquidity_observation_unavailable')
-            value.update(own_quotes(connector, controller.config.trading_pair, max_orders=controller.config.quote_guards.max_own_orders))
+            value.update(own_quotes(connector, controller.config.trading_pair,
+                                    max_orders=controller.config.quote_guards.max_own_orders, include_working_since=True))
             reason = controller.processed_data.get('reason')
             if reason is None and host.phase != 'running':
                 reason = (getattr(host, 'mm_readiness_reason', None)

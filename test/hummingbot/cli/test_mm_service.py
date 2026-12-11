@@ -1420,6 +1420,53 @@ async def test_pending_drawdown_fences_new_orders_without_revoking_resting_quote
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('condition,retained', [
+    ('fresh', True), ('stale', False), ('market_data', False), ('drawdown_breach', False), ('drawdown_scope', False),
+])
+async def test_checkpoint_wait_preserves_only_previously_admitted_safe_quotes(monkeypatch, condition, retained):
+    host, controllers, provider = await setup_host()
+    running_row(host, controllers, now=1001)
+    host.running = True
+    host.publish_status = AsyncMock()
+    strategy = host.hb.trading_core.strategy
+    strategy.controller_reports_timestamp = 996 if condition == 'stale' else 999
+    strategy.controller_reports_error = 'position_checkpoint_pending'
+    monkeypatch.setattr(type(host.mm_session.catalogue), 'drawdown_policy', lambda catalogue: {'enabled': True})
+    strategy.mm_drawdown_status = MagicMock(return_value=dict(reason_code='drawdown_report_unavailable'))
+    strategy.mm_drawdown_ready = lambda: strategy.controller_reports_error is None
+    for controller in controllers.values():
+        controller.admit_session(host.mm_session.id, host.mm_session.generation)
+        controller.executors_update_event.clear()
+        controller.send_actions = AsyncMock()
+        controller.stop_quote_actions = MagicMock(return_value=['withdraw'])
+    if condition == 'market_data':
+        provider.ready = False
+    if condition == 'drawdown_breach':
+        strategy._is_stop_triggered = True
+    if condition == 'drawdown_scope':
+        strategy.mm_drawdown_status.return_value = dict(reason_code='drawdown_position_scope_unavailable',
+                                                        operator_action_required=True)
+
+    await host.observe_once()
+
+    assert host.phase == 'waiting_for_mm_readiness'
+    for controller in controllers.values():
+        assert controller.session_admitted is retained
+        if retained:
+            controller.send_actions.assert_not_awaited()
+            order = SimpleNamespace(trading_pair=controller.config.trading_pair, position=PositionAction.OPEN)
+            assert not host.mm_runtime_order_ready(SimpleNamespace(name=controller.config.connector_name), order)
+        else:
+            controller.send_actions.assert_awaited_once_with(['withdraw'])
+
+    if retained:
+        strategy.controller_reports_error = None
+        await host.observe_once()
+        assert host.phase == 'running'
+        assert all(controller.session_admitted for controller in controllers.values())
+
+
+@pytest.mark.asyncio
 async def test_admission_persists_joint_anchors_before_allowing_quotes():
     host, controllers, _ = await setup_host()
 
