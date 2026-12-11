@@ -409,10 +409,10 @@ def test_outflow_limit_reports_policy_wait_only_with_prompt_and_recent_evaluatio
     now[0] += release_ms * 1_000_000
     tracer.record_quote_handoff('level', 'release_report_at_ns', 'order')
     tracer.record_spot_buy_outflow('level', 'spot_outflow_limit', used=492, cap=500, required=32)
-    tracer.record_quote_controller('controller', 'wait', lane='level', reason='spot_outflow_blocked')
+    tracer.record_quote_controller('controller', 'wait', lane='level', reason='spot_outflow_limit')
     now[0] += 6_000_000_000
     if continued_evaluation:
-        tracer.record_quote_controller('controller', 'wait', lane='level', reason='spot_outflow_blocked')
+        tracer.record_quote_controller('controller', 'wait', lane='level', reason='spot_outflow_limit')
     tracer._beat_ns = now[0]
     tracer.watch_once()
     warnings = [row for row in records if row['event'] == 'spot_buy_replacement_slow']

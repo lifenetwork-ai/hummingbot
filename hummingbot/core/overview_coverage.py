@@ -7,7 +7,7 @@ RESTRICTIONS = {
     'insufficient_quote_balance': 'balance', 'insufficient_base_balance': 'balance',
     'reduction_fee_balance_unavailable': 'balance', 'inventory_limit': 'inventory',
     'inventory_skew_sell_suppressed': 'inventory',
-    'spot_outflow_blocked': 'policy', 'volatility_paused': 'guard',
+    'spot_outflow_limit': 'policy', 'volatility_paused': 'guard',
     'reference_deviation': 'guard', 'reference_out_of_bounds': 'guard',
     'quote_out_of_bounds': 'guard', 'sideways_breakout': 'guard',
     'guard_recovering': 'guard', 'exchange_price_limit': 'guard',

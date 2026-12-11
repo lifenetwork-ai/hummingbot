@@ -78,6 +78,21 @@ def test_pending_ack_is_missing_eligible_quotes_rather_than_a_guard_exception():
     assert value['measurement_ready'] is False
 
 
+@pytest.mark.parametrize('reason,policy,unknown', [
+    ('spot_outflow_limit', 2, 0),
+    ('spot_outflow_reconciling', 0, 2),
+    ('spot_outflow_projection_catching_up', 0, 2),
+    ('spot_outflow_blocked', 0, 2),
+])
+def test_only_proven_outflow_limit_is_excluded_from_coverage(reason, policy, unknown):
+    observer = LiquidityObserver()
+    sample(observer, 1000, restriction=reason, quotes=False)
+    frame = sample(observer, 1002, restriction=reason, quotes=False)
+    value = rolling_coverage(frame, 'spot', now=1002)
+    assert value['restriction_seconds']['policy'] == policy
+    assert value['eligibility_unknown_seconds'] == unknown
+
+
 def test_legacy_history_does_not_prove_eligibility_from_readiness_counters():
     frame = dict(started_at=1000, _coverage_history={'spot': [dict(start=1000, end=2800, two_sided=True)]})
     value = rolling_coverage(frame, 'spot', now=2800)

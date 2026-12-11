@@ -932,7 +932,7 @@ class EngineDiagnostics:
     @staticmethod
     def _waiting_on_spot_outflow(timings, filled_at, now):
         waits, previews = timings.get('proposal_waits'), timings.get('outflow_preview')
-        return (waits and previews and waits[-1]['reason_code'] == 'spot_outflow_blocked'
+        return (waits and previews and waits[-1]['reason_code'] == 'spot_outflow_limit'
                 and previews[-1]['reason_code'] == 'spot_outflow_limit'
                 and waits[-1]['at_ns'] - filled_at < _QUOTE_SLOW_NS
                 and now - waits[-1].get('last_observed_at_ns', waits[-1]['at_ns']) < _QUOTE_PENDING_WARNING_NS)

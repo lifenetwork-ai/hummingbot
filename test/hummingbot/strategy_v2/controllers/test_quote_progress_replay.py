@@ -204,10 +204,10 @@ async def test_outflow_terminal_proof_wakes_spot_replacement_before_the_next_rep
         finish_proof = asyncio.Event()
 
         def preview(*args, **kwargs):
-            cost = guard.preview(*args, **kwargs)
-            if cost is None and guard.terminal_pending:
+            result = guard.preview_with_reason(*args, **kwargs)
+            if result[1] == 'spot_outflow_reconciling':
                 waiting_for_proof.set()
-            return cost
+            return result
 
         async def confirm(identity):
             await finish_proof.wait()

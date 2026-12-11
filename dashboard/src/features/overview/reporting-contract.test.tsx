@@ -11,6 +11,7 @@ vi.mock('@tanstack/react-router', () => ({
 import type { components } from '../../core/api/schema'
 import { completionOverview } from '../../test/mocks/completionFixtures'
 import { CapitalRiskCard } from './CapitalRiskCard'
+import { OverviewKpiStripV2 } from './OverviewKpiStripV2'
 import { deriveCapitalRisk, deriveLiquidity } from './supplement'
 
 const at = '2026-11-11T00:00:00Z'
@@ -44,6 +45,22 @@ describe('published reporting mapping', () => {
     expect(view).toMatchObject({ coverageFraction: 0.98, totalTimeCoverageFraction: 0.5,
       measurementReady: true, eligibleSeconds: 900, restrictedSeconds: 880, eligibilityUnknownSeconds: 20,
       why: { elapsedSeconds: 1800, eligibleSeconds: 900, notEligibleSeconds: 880, unknownSeconds: 20 } })
+  })
+
+  it('shows how much of the 30-minute coverage window was eligible or unverified', () => {
+    const data = supplement()
+    const coverage = data.markets[0].coverage.value!
+    Object.assign(coverage, {
+      eligible_seconds: 126.9, two_sided_eligible_seconds: 126.9, eligibility_unknown_seconds: 27.7,
+      restricted_seconds: 1645.4, conservative_eligible_fraction: 126.9 / (126.9 + 27.7),
+    })
+    render(<OverviewKpiStripV2 liquidity={deriveLiquidity(completionOverview, data)} capital={deriveCapitalRisk(completionOverview, data)} />)
+
+    expect(screen.getByRole('button', { name: '82.1%' })).toBeInTheDocument()
+    expect(screen.getByText('Target 99% · last 30 min')).toBeInTheDocument()
+    expect(screen.getByText('126.9 s eligible · 27.7 s unverified')).toBeInTheDocument()
+    expect(screen.getByText('1,645.4 s restricted')).toBeInTheDocument()
+    expect(screen.getByText('16.9 pp below target')).toBeInTheDocument()
   })
 
   it.each(['stale', 'reason', 'missing_time', 'missing_value'] as const)('rejects %s rolling evidence', (state) => {

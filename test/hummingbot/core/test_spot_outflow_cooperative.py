@@ -253,7 +253,7 @@ async def test_queued_maker_buy_retires_without_exchange_retry_during_clock_catc
     with pytest.raises(SubmissionBlocked, match='spot_outflow_projection_catching_up') as denied:
         guard.before_order(SimpleNamespace(name='okx', get_fee=lambda *args, **kwargs: fee), candidate, {'database_now': 30})
     assert type(denied.value).__name__ == 'SpotOutflowPending'
-    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview)
+    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview_with_reason)
     state.executor.process_order_failed_event(None, state.connector, MarketOrderFailureEvent(
         30, candidate.client_order_id, OrderType.LIMIT_MAKER, str(denied.value), type(denied.value).__name__))
     assert state.executor._current_retries == 0

@@ -718,9 +718,11 @@ Each side has its observed `order_count`, English detail, reason codes and
 `proposed_count` from the last actual controller evaluation. A proposal is not
 exchange acceptance. Missing-side reasons include insufficient quote/base funds,
 inventory/allocation constraints, spending-guard denial, size/price/spread checks,
-active executors and cooldown. `spot_outflow_blocked` is a guard denial, not proof
-that the spending ceiling was reached: inspect `/status.spot_outflow`, including
-coverage, pending terminal orders and the last BUY denial, for its specific cause.
+active executors and cooldown. `spot_outflow_limit` confirms the proposed BUY
+exceeds the remaining allowance and qualifies as a coverage restriction.
+`spot_outflow_reconciling`, `spot_outflow_projection_catching_up` and
+`spot_outflow_unavailable` leave eligibility unverified. See `/status.spot_outflow`
+for spending coverage, pending terminal orders and the latest BUY denial.
 
 A fresh pre-intent/pre-transport outflow-cap denial is typed `SpotOutflowBlocked`:
 the connector logs WARNING and the executor keeps its per-order DEBUG reason.

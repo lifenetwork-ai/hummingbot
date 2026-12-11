@@ -44,7 +44,7 @@ async def test_outflow_denial_retires_one_unsent_entry_and_controller_waits_for_
     guard.projection.advance(1000000)
     # The quote was prepared earlier; another committed fill now exhausts its cap.
     guard.projection.add_fill(fill('other:fill', 999999, amount='10'))
-    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview)
+    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview_with_reason)
     caplog.set_level(logging.DEBUG)
     with pytest.raises(SubmissionBlocked, match='spot_outflow_limit') as denied:
         guard.before_order(state.connector, order, {'database_now': 1000})
@@ -61,6 +61,7 @@ async def test_outflow_denial_retires_one_unsent_entry_and_controller_waits_for_
         actions = await controller_actions(controller, executor)
         assert not any(isinstance(a, CreateExecutorAction) and a.executor_config.side == TradeType.BUY for a in actions)
         assert any(isinstance(a, CreateExecutorAction) and a.executor_config.side == TradeType.SELL for a in actions)
+        assert controller.quote_diagnostics['reasons']['BUY'] == ['spot_outflow_limit']
     assert not any(r.levelno >= logging.ERROR for r in caplog.records)
     state.strategy.buy.assert_not_called()
     state.strategy.sell.assert_not_called()
@@ -91,7 +92,7 @@ async def test_queued_buy_waits_for_existing_terminal_proof_without_retries(monk
     assert guard.projection.reserve(prior)
     guard.orders[prior.client_order_id] = (state.connector, prior)
     guard._confirm = AsyncMock(return_value=False)
-    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview)
+    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview_with_reason)
 
     queued = state.order
     queued.exchange_order_id, queued.current_state = None, OrderState.FAILED
@@ -113,6 +114,7 @@ async def test_queued_buy_waits_for_existing_terminal_proof_without_retries(monk
     actions = await controller_actions(state.controller, state.executor)
     assert not any(isinstance(a, CreateExecutorAction) and a.executor_config.side == TradeType.BUY for a in actions)
     assert any(isinstance(a, CreateExecutorAction) and a.executor_config.side == TradeType.SELL for a in actions)
+    assert state.controller.quote_diagnostics['reasons']['BUY'] == ['spot_outflow_reconciling']
 
     async def confirmed(client_id):
         guard.projection.confirm_terminal(client_id, Decimal(0))

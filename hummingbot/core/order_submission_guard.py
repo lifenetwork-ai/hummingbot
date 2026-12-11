@@ -256,10 +256,10 @@ def spot_outflow_terminal_committed(connector, order):
 
 
 def spot_buy_preview(connector, amount, price, quote_scope=None, *, planned_quote=Decimal(0)):
-    """Return proposed quote cost, or None when the spot cashflow limit blocks it."""
+    """Return the proposed quote cost and any denial reason."""
     if not postgres_requested() or _guard is None or _guard.spot_outflow is None:
-        return Decimal(0)
-    return _guard.spot_outflow.preview(connector, amount, price, quote_scope, planned_quote=planned_quote)
+        return Decimal(0), None
+    return _guard.spot_outflow.preview_with_reason(connector, amount, price, quote_scope, planned_quote=planned_quote)
 
 
 def fence_session(session) -> None:

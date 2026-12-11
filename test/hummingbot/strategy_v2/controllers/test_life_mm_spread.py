@@ -341,7 +341,7 @@ async def test_spot_buy_proposal_budgets_all_levels_and_their_fees(monkeypatch):
         actions = controller.create_actions_proposal()
         assert [action.executor_config.level_id for action in actions if action.executor_config.side == TradeType.BUY] == ['buy_0']
         assert any(action.executor_config.side == TradeType.SELL for action in actions)
-        assert controller.quote_diagnostics['reasons']['BUY'] == ['spot_outflow_blocked']
+        assert controller.quote_diagnostics['reasons']['BUY'] == ['spot_outflow_limit']
         assert not guard.projection.reservations
 
 

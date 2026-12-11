@@ -1302,10 +1302,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 buy_cost = None
                 if self.config.runtime_config_managed and self.config.connector_name == "okx" and is_buy:
                     from hummingbot.core.order_submission_guard import spot_buy_preview
-                    buy_cost = spot_buy_preview(connector, config.amount, config.entry_price, (config, action.controller_id),
-                                                planned_quote=planned_buy_quote)
+                    buy_cost, denial = spot_buy_preview(connector, config.amount, config.entry_price, (config, action.controller_id),
+                                                        planned_quote=planned_buy_quote)
                     if buy_cost is None:
-                        self._quote_reason('spot_outflow_blocked', config.side, level_id=config.level_id)
+                        reason = (denial if denial in ('spot_outflow_limit', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up')
+                                  else 'spot_outflow_unavailable')
+                        self._quote_reason(reason, config.side, level_id=config.level_id)
                         continue
                 if not self._within_caps(proposed_long, proposed_short):
                     self._quote_reason('inventory_limit', config.side, level_id=config.level_id)

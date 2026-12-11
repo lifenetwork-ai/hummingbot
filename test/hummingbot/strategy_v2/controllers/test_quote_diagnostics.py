@@ -49,15 +49,21 @@ async def test_inventory_and_base_shortage_have_side_specific_reasons_and_clear_
 
 
 @pytest.mark.asyncio
-async def test_outflow_block_is_observed_without_a_second_preview_or_execution(monkeypatch):
+@pytest.mark.parametrize('denial,reason', [
+    ('spot_outflow_limit', 'spot_outflow_limit'),
+    ('spot_outflow_reconciling', 'spot_outflow_reconciling'),
+    ('spot_outflow_projection_catching_up', 'spot_outflow_projection_catching_up'),
+    ('internal failure detail', 'spot_outflow_unavailable'),
+])
+async def test_outflow_block_is_observed_without_a_second_preview_or_execution(monkeypatch, denial, reason):
     controller, _ = make_controller(configuration(runtime_config_managed=True))
     await controller.update_processed_data()
     import hummingbot.core.order_submission_guard as guard
-    preview = MagicMock(return_value=None)
+    preview = MagicMock(return_value=(None, denial))
     monkeypatch.setattr(guard, 'spot_buy_preview', preview)
     actions = controller.create_actions_proposal()
     assert len(actions) == 1 and preview.call_count == 1
-    assert controller.quote_diagnostics['reasons']['BUY'] == ['spot_outflow_blocked']
+    assert controller.quote_diagnostics['reasons']['BUY'] == [reason]
     assert controller.quote_diagnostics['proposed'] == {'BUY': 0, 'SELL': 1}
 
 

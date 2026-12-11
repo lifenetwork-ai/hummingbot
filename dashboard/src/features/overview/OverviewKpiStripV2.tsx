@@ -159,7 +159,7 @@ export function OverviewKpiStripV2({
 
       <KpiTile
         label="Eligible coverage (two-sided)"
-        tooltip="Two-sided quote time during eligible periods in the last 30 minutes. Unverified time lowers coverage."
+        tooltip="Two-sided eligible time divided by eligible plus unverified time in the last 30 minutes. Restricted time is excluded."
       >
         <div className="space-y-2.5">
           {liquidity.map((m) => {
@@ -198,11 +198,17 @@ export function OverviewKpiStripV2({
                 )}
                 {gap !== null && (
                   <>
-                    <p className="text-xs text-app-muted">Target {targetLabel} · full 30 min window</p>
+                    <p className="text-xs text-app-muted">Target {targetLabel} · last 30 min</p>
                     <TargetLine met={gap >= 0}>{gap === 0 ? 'At target' : `${gapSize} pp ${gap > 0 ? 'above' : 'below'} target`}</TargetLine>
                   </>
                 )}
                 {!collecting && !ready && <TargetLine>{missingReason ?? (m.rollingCoverageAvailable ? 'Coverage cannot be assessed' : 'Eligible rolling coverage unavailable')}</TargetLine>}
+                {m.rollingCoverageAvailable && (
+                  <p className="text-xs text-app-muted">
+                    {formatAmount(m.eligibleSeconds, 1)} s eligible · {formatAmount(m.eligibilityUnknownSeconds, 1)} s unverified
+                    {m.restrictedSeconds > 0 && <span className="block">{formatAmount(m.restrictedSeconds, 1)} s restricted</span>}
+                  </p>
+                )}
               </div>
             )
           })}
