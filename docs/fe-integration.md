@@ -1741,9 +1741,13 @@ checkpoint still reports `recovery_checkpoint_invalid` and blocks recovery.
    for the same owner, generation, control version, credentials and ledger.
    Display both `proposed_changes` (positions) and `proposed_order_changes`
    (terminal order metadata). Each order preview includes client/venue ID,
-   connector/pair, side/position, exact amount/price, native cancellation time
-   and before/after status, attempt state and tracker membership. An empty
-   position list does not mean that no order metadata change is proposed.
+   connector/pair, side/position, exact amount/price, timestamp and before/after
+   status, attempt state and tracker membership. With
+   `evidence=prepared_no_transport`, the venue ID is null and the timestamp
+   comes from the last saved local update. The preview proposes closing the
+   prepared intent as `OrderFailure` after account reconciliation and explicit
+   OKX confirmation that the order is absent. Show order repairs even when the
+   position list is empty.
    When `verification.pending_fill_ids` is present, it lists the journal IDs
    of committed Spot fills to apply exactly once. Show the Spot position
    before/after preview alongside `verification.pending_fill_orders`, which

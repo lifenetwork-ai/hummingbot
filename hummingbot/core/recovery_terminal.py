@@ -1,4 +1,4 @@
-"""Positive GET-only cancellation proofs; never infer absence or submit orders."""
+"""GET-only proofs for cancellation and for intents with no durable send."""
 import asyncio
 
 from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants, okx_perpetual_web_utils
@@ -9,15 +9,18 @@ from hummingbot.model.runtime_journal import credential_fingerprint
 EMPTY_CANCEL_RETENTION_MS = 2 * 60 * 60 * 1000
 NATIVE_CANCELLATION = 'native_canceled_zero_fill'
 RECORDED_CANCELLATION = 'recorded_cancel_zero_fill'
+PREPARED_NO_TRANSPORT = 'prepared_no_transport'
 
 
 def change_for(candidate, timestamp, evidence=NATIVE_CANCELLATION):
+    prepared = candidate.get('attempt_state') == 'prepared'
     return dict(id=candidate['id'], connector=candidate['connector'], pair=candidate['pair'],
                 side=candidate['side'], position=candidate['position'], amount=candidate['amount'], price=candidate['price'],
                 exchange_order_id=candidate['exchange_order_id'], terminal_timestamp=timestamp,
                 before=dict(status=candidate['last_status'], attempt_state=candidate.get('attempt_state', 'acknowledged'),
                             tracked=candidate['market_state_id'] is not None),
-                after=dict(status='OrderCancelled', attempt_state='terminal', tracked=False),
+                after=dict(status='OrderFailure' if prepared else 'OrderCancelled',
+                           attempt_state='rejected' if prepared else 'terminal', tracked=False),
                 evidence=evidence)
 
 
@@ -40,6 +43,10 @@ def validate_changes(snapshot, changes):
     for candidate, change in zip(candidates, changes):
         stamp = change.get('terminal_timestamp') if isinstance(change, dict) else None
         evidence = change.get('evidence') if isinstance(change, dict) else None
+        if candidate.get('attempt_state') == 'prepared':
+            if change != change_for(candidate, candidate['last_update_timestamp'], PREPARED_NO_TRANSPORT):
+                raise RecoveryBlocked('recovery_terminal_order_unproven')
+            continue
         if evidence == RECORDED_CANCELLATION:
             if (not expired_recorded_cancellation(snapshot, candidate) or stamp != candidate['last_update_timestamp']
                     or change != change_for(candidate, stamp, evidence)):
@@ -74,8 +81,20 @@ async def verify_terminal_orders(snapshot, readers, *, account_proof=None):
                 raise RecoveryBlocked('recovery_terminal_order_unproven')
             return response['data']
 
+        symbol = pair + ('-SWAP' if name == 'okx_perpetual' else '')
+        if candidate.get('attempt_state') == 'prepared':
+            # The durable send marker is the primary proof. Also require the
+            # stopped account reconciliation and an explicit native not-found.
+            if (not account_proof or account_proof.get('verified') is not True
+                    or account_proof.get('segmented') is not True or account_proof.get('scope') != 'verified_checkpoint'
+                    or account_proof.get('pending_orders') != 0):
+                raise RecoveryBlocked('recovery_terminal_order_unproven')
+            rows = await get(OKX_ORDER_DETAILS_PATH, dict(instId=symbol, clOrdId=candidate['id']), limit, allow_missing=True)
+            if rows is not None:
+                raise RecoveryBlocked('recovery_terminal_order_unproven')
+            return change_for(candidate, candidate['last_update_timestamp'], PREPARED_NO_TRANSPORT)
+
         async def status():
-            symbol = pair + ('-SWAP' if name == 'okx_perpetual' else '')
             rows = await get(OKX_ORDER_DETAILS_PATH,
                              dict(instId=symbol, clOrdId=candidate['id'], ordId=candidate['exchange_order_id']), limit,
                              allow_missing=True)

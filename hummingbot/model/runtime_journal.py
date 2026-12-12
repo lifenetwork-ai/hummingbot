@@ -7,7 +7,20 @@ import hashlib
 import json
 from decimal import Decimal
 
-from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, Sequence, Text, UniqueConstraint, func, select
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    Column,
+    Index,
+    Sequence,
+    Text,
+    UniqueConstraint,
+    and_,
+    func,
+    or_,
+    select,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 
 from hummingbot.model import HummingbotBase
@@ -37,6 +50,13 @@ class SubmissionAttempt(HummingbotBase):
     payload_hash = Column(Text)
     deadline_ms = Column(BigInteger)
     receipt = Column(JSONB().with_variant(JSON(), 'sqlite'))
+
+
+def unsettled_attempt_state():
+    # Indexable equivalent of NOT IN ('rejected', 'terminal'). Unknown states
+    # also block recovery, without scanning the settled submission history.
+    state = SubmissionAttempt.state
+    return or_(state < 'rejected', and_(state > 'rejected', state < 'terminal'), state > 'terminal')
 
 
 class RuntimeCheckpoint(HummingbotBase):

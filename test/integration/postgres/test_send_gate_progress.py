@@ -16,7 +16,7 @@ from test.integration.postgres.test_ownership import (
 from test.integration.postgres.test_performance import queries
 from test.integration.postgres.test_submission_admission_fairness import native as native_fixture
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
@@ -33,7 +33,7 @@ from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.event.events import MarketEvent, OrderCancelledEvent
-from hummingbot.core.order_submission_guard import SubmissionBlocked, session_order_scope
+from hummingbot.core.order_submission_guard import QuoteRefreshRequired, SubmissionBlocked, session_order_scope
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.order import Order
@@ -1348,7 +1348,8 @@ def test_drawdown_checkpoint_that_overlaps_send_marker_fences_transport(native, 
 
 
 @pytest.mark.parametrize('cancel_during_commit', [False, True])
-def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(native, cancel_during_commit):
+@pytest.mark.parametrize('spread_rejected', [False, True], ids=['readiness', 'spread'])
+def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(native, cancel_during_commit, spread_rejected):
     identity = 'readiness-rejected'
     commit_entered, release_commit = threading.Event(), threading.Event()
     ready, advance_to_final_gate = asyncio.Event(), asyncio.Event()
@@ -1386,7 +1387,10 @@ def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(na
                 TradeType.BUY, identity, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
         try:
             await asyncio.wait_for(ready.wait(), 2)
-            native.owner.mm_ready_check = lambda: False
+            if spread_rejected:
+                native.owner.mm_quote_check = MagicMock(side_effect=QuoteRefreshRequired('spread_policy_quote_rejected'))
+            else:
+                native.owner.mm_ready_check = lambda: False
             advance_to_final_gate.set()
             healthy, detail = await health
             assert healthy, detail
@@ -1430,13 +1434,13 @@ def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(na
 
 
 @pytest.mark.parametrize('committed', [False, True])
-def test_failed_local_rejection_commit_keeps_the_reservation_and_closes_admission(native, committed):
+def test_failed_local_rejection_commit_keeps_the_reservation_and_closes_admission(native, committed, caplog):
     identity = 'uncertain-rejection'
     authorize = native.owner.authorize_rest
     commit_attempts = []
 
     async def authorize_after_readiness_changes(request):
-        native.owner.mm_ready_check = lambda: False
+        native.owner.mm_quote_check = MagicMock(side_effect=QuoteRefreshRequired('spread_policy_quote_rejected'))
         return await authorize(request)
 
     def locate_rejection(connection, cursor, statement, parameters, context, executemany):
@@ -1469,6 +1473,9 @@ def test_failed_local_rejection_commit_keeps_the_reservation_and_closes_admissio
     assert native.market.in_flight_orders[identity].is_pending_create
     assert not native.manager.persistence_healthy and not native.owner.allow_new_orders
     assert native.store.read()['recovery_state']['halt']
+    failure, = [record for record in caplog.records if getattr(record, 'event', None) == 'unsent_intent_rejection_failed']
+    assert failure.order_id == identity and failure.error_type == 'OperationalError'
+    assert 'Synthetic lost COMMIT outcome' not in failure.getMessage()
     with native.manager.get_new_session() as db:
         assert db.get(Order, identity).creation_pending is not committed
         assert db.get(SubmissionAttempt, identity).state == ('rejected' if committed else 'prepared')

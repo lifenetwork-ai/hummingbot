@@ -24,6 +24,7 @@ from hummingbot.model.runtime_journal import (
     binding_hash,
     environment_identity,
     financial_hash,
+    unsettled_attempt_state,
 )
 from hummingbot.model.trade_fill import TradeFill
 
@@ -114,7 +115,7 @@ def unresolved_attempts(connection, *, excluding=()):
     fills = exists(select(TradeFill.order_id).where(
         TradeFill.order_id == SubmissionAttempt.order_id)).correlate(SubmissionAttempt)
     return bool(connection.scalar(select(exists().where(SubmissionAttempt.order_id.notin_(excluding), or_(
-        SubmissionAttempt.state.notin_(('terminal', 'rejected')),
+        unsettled_attempt_state(),
         and_(SubmissionAttempt.state == 'rejected', or_(~failed_order, fills)))))))
 
 
@@ -147,7 +148,10 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
         else:
             from hummingbot.model.recovery_terminal import candidates
             terminal_orders = candidates(connection, state, bindings, checkpoint.payload)
-            if terminal_orders is None or connection.scalar(select(exists().where(Order.creation_pending.is_(True)))):
+            if terminal_orders is None:
+                return None
+            prepared_ids = [row['id'] for row in terminal_orders if row.get('attempt_state') == 'prepared']
+            if connection.scalar(select(exists().where(Order.creation_pending.is_(True), Order.id.notin_(prepared_ids)))):
                 return None
             excluded = [row['id'] for row in terminal_orders]
         if unresolved_attempts(connection, excluding=excluded):

@@ -5,6 +5,7 @@ import re
 import time
 
 RUNTIME_REASON = 'A required runtime task failed; inspect service availability status.'
+UNSENT_INTENT_HALT = 'An unsent order intent could not be resolved durably.'
 LEGACY_REASONS = {
     RUNTIME_REASON: 'runtime_task_failed',
     'Trading/recorder health requires reconciliation.': 'trading_health_failed',
@@ -30,7 +31,7 @@ LEGACY_REASONS = {
     'Pending order recovery exceeds its bounded scope.': 'pending_recovery_scope_limit',
     'An exchange-rejected order could not be resolved durably.': 'order_rejection_not_durable',
     'Automatic order reconciliation could not be recorded durably.': 'reconciliation_not_durable',
-    'An unsent order intent could not be resolved durably.': 'unsent_intent_not_durable',
+    UNSENT_INTENT_HALT: 'unsent_intent_not_durable',
     'An exchange mutation transport ended without a confirmed outcome.': 'exchange_outcome_unknown',
     'An account mutation has an unresolved acknowledgment; verify exchange settings before recovery.': 'account_outcome_unknown',
     'A new fill arrived after its durable position transfer; financial reconciliation is required.': 'late_fill_reconciliation',

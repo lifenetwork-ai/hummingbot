@@ -673,6 +673,7 @@ class RecoveryStore:
                 self._finish_uncertain_reset(connection, state, row, snapshot, verification, check, actor)
                 owner.check_owner()
                 return True
+            from hummingbot.core.recovery_terminal import PREPARED_NO_TRANSPORT
             from hummingbot.model.recovery_terminal import apply_changes
             order_changes = verification.get('terminal_order_changes', [])
             if order_changes != check['result'].get('proposed_order_changes', []):
@@ -684,7 +685,8 @@ class RecoveryStore:
                                   target_id=change['id'], connector=change['connector'], exchange='okx',
                                   environment=next(r['environment'] for r in snapshot['bindings']
                                                    if r['connector'] == change['connector'] and r['state'] == 'active'),
-                                  reason_code='verified_native_cancellation',
+                                  reason_code=(PREPARED_NO_TRANSPORT if change['evidence'] == PREPARED_NO_TRANSPORT
+                                               else 'verified_native_cancellation'),
                                   details=dict(order_id=change['id'], pair=change['pair'], amount=change['amount'],
                                                stage='terminal_metadata_repaired'))
             for change in plan:

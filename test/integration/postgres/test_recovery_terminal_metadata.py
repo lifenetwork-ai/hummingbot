@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.halt_diagnostics import UNSENT_INTENT_HALT
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.core.recovery_terminal import verify_terminal_orders
 from hummingbot.core.segmented_recovery import verify_segment
@@ -38,7 +39,7 @@ def credential(api_key='offline', name='okx'):
     return SimpleNamespace(name=name, authenticator=SimpleNamespace(api_key=api_key))
 
 
-def seed_terminal_work(store, count=5, *, fills=0, existing_binding=False, api_key='offline', perpetual=0):
+def seed_terminal_work(store, count=5, *, fills=0, existing_binding=False, api_key='offline', perpetual=0, prepared=False):
     seed_checkpoint(store, orders=5002 + count, fills=fills, existing_binding=existing_binding)
     states, identities = {}, []
     with store.engine.begin() as db:
@@ -56,16 +57,17 @@ def seed_terminal_work(store, count=5, *, fills=0, existing_binding=False, api_k
             bound = bindings(session, store.bot_id)
         for index in range(count):
             identity = f'o{5002 + index:05}'
-            venue = str(5002 + index)
+            unsent = prepared and index == 0
+            venue = None if unsent else str(5002 + index)
             name = 'okx_perpetual' if index >= count - perpetual else 'okx'
-            side = TradeType.SELL if name == 'okx_perpetual' else TradeType.BUY
+            side = TradeType.SELL if name == 'okx_perpetual' or unsent else TradeType.BUY
             position = PositionAction.CLOSE if name == 'okx_perpetual' else PositionAction.NIL
             amount = Decimal('.0002') if name == 'okx_perpetual' else Decimal('1')
             created = db.scalar(select(Order.creation_timestamp).where(Order.id == identity))
             tracked = InFlightOrder(client_order_id=identity, exchange_order_id=venue,
                                     trading_pair='BTC-USDT', order_type=OrderType.LIMIT_MAKER,
                                     trade_type=side, position=position, amount=amount, price=Decimal('100'),
-                                    creation_timestamp=created / 1000, initial_state=OrderState.OPEN)
+                                    creation_timestamp=created / 1000, initial_state=OrderState.PENDING_CREATE if unsent else OrderState.OPEN)
             original = tracked.to_json()
             original['exchange_order_id'] = None
             original['last_state'] = str(OrderState.PENDING_CREATE.value)
@@ -76,11 +78,17 @@ def seed_terminal_work(store, count=5, *, fills=0, existing_binding=False, api_k
                                          controller_id='spot', mm_session_id='old-session', mm_generation=0,
                                          side=side.value, position_action=position.name, execution_strategy='LIMIT_MAKER',
                                          level_id='close-long', triple_barrier_config={}))
-            db.execute(update(Order).where(Order.id == identity).values(
-                market=name, position=position.name, amount=amount, last_status='BuyOrderCreated' if side == TradeType.BUY else 'SellOrderCreated'))
-            db.execute(SubmissionAttempt.__table__.insert().values(
-                order_id=identity, state='acknowledged', context=context,
-                receipt=dict(code='0', http_status=200, order=dict(ordId=venue, clOrdId=identity, sCode='0'))))
+            status = 'PendingSell' if unsent else side.name.title() + 'OrderCreated'
+            db.execute(update(Order).where(Order.id == identity).values(market=name, position=position.name, amount=amount, last_status=status))
+            attempt = dict(order_id=identity, state='acknowledged', context=context,
+                           receipt=dict(code='0', http_status=200, order=dict(ordId=venue, clOrdId=identity, sCode='0')))
+            if unsent:
+                db.execute(update(Order).where(Order.id == identity).values(
+                    exchange_order_id=None, creation_pending=True, position_applied=False))
+                db.execute(OrderStatus.__table__.insert().values(order_id=identity, status=status, timestamp=created))
+                attempt['state'] = 'prepared'
+                del attempt['receipt']  # Created before the send marker, so the SQL column is NULL.
+            db.execute(SubmissionAttempt.__table__.insert().values(**attempt))
             states.setdefault(name, {})[identity] = tracked.to_json()
             identities.append(identity)
         for name, saved in states.items():
@@ -166,6 +174,9 @@ class TerminalVenue:
                           side=row['side'].lower(), ordType='post_only', state='canceled', tdMode='cash' if self.name == 'okx' else 'cross',
                           posSide='long', sz=row['amount'] if self.name == 'okx' else str(Decimal(row['amount']) / Decimal('.01')),
                           px=row['price'], accFillSz='0', uTime=str(row['last_update_timestamp'] + 1))
+            if row.get('attempt_state') == 'prepared':
+                assert 'ordId' not in params
+                actual['missing'] = True
             if self.fault:
                 self.fault(actual)
             if actual.get('missing'):
@@ -199,6 +210,75 @@ async def proof_for(store, owner, row, snapshot, venue):
     proof['terminal_order_changes'] = changes
     proof['orders_checked'] = len(proof['terminal_order_changes'])
     return proof
+
+
+@pytest.mark.asyncio
+async def test_review_retires_prepared_sell_and_reconciles_other_cancellations(recovering, monkeypatch):
+    from hummingbot.cli.admin_recovery import RecoveryOrderRepair
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    unsent, acknowledged = seed_terminal_work(store, count=2, prepared=True)
+    owner.require_recovery(UNSENT_INTENT_HALT)
+    publish_heartbeat(store, owner)
+    store.request('recovery_check', 'check', dict(expected_version=0), ADMIN, 'check')
+    row = store.claim(owner)
+    snapshot = store.snapshot()
+    assert snapshot['mode'] == 'verified_checkpoint'
+    assert [item['id'] for item in snapshot['terminal_orders']] == [unsent, acknowledged]
+    venue = TerminalVenue(snapshot)
+    proof = await proof_for(store, owner, row, snapshot, venue)
+    store.finish_check(owner, row, snapshot, [], proof, blockers=[])
+    check = store.get(row['id'])['result']
+    assert check['can_recover']
+    prepared, canceled = map(RecoveryOrderRepair.model_validate, check['proposed_order_changes'])
+    assert prepared.exchange_order_id is None and prepared.evidence == 'prepared_no_transport'
+    assert canceled.evidence == 'native_canceled_zero_fill'
+    assert store.snapshot()['ledger_hash'] == snapshot['ledger_hash']
+    reset = dict(expected_version=0, check_id=row['id'], confirmation_token=check['confirmation_token'])
+    publish_heartbeat(store, owner)
+    with pytest.raises(ControlConflict, match='recovery_order_review_required'):
+        store.request('recovery_reset', 'unreviewed', reset, ADMIN, 'unreviewed')
+    publish_heartbeat(store, owner)
+    store.request('recovery_reset', 'reset', {**reset, 'confirm_order_changes': True}, ADMIN, 'reset')
+    row = store.claim(owner)
+    fresh = store.snapshot()
+    venue.fault = lambda actual: actual.update(missing=False) if actual['clOrdId'] == unsent else None
+    with pytest.raises(RecoveryBlocked, match='recovery_terminal_order_unproven'):
+        await proof_for(store, owner, row, fresh, venue)
+    assert store.snapshot()['ledger_hash'] == snapshot['ledger_hash']
+    venue.fault = None
+    completed = store.get(row['id'])['result']['_private']['proof']
+    proof = await verify_segment(fresh, {'okx': venue}, None, completed, None)
+    proof['terminal_order_changes'] = await verify_terminal_orders(fresh, {'okx': venue}, account_proof=proof)
+    assert store.finish_reset(owner, row, fresh, [], proof)
+    with store.engine.connect() as db:
+        assert db.execute(select(Order.last_status, Order.creation_pending).where(Order.id == unsent)).one() == ('OrderFailure', False)
+        assert db.scalar(select(SubmissionAttempt.state).where(SubmissionAttempt.order_id == unsent)) == 'rejected'
+        assert db.scalar(select(Order.last_status).where(Order.id == acknowledged)) == 'OrderCancelled'
+        assert db.scalar(select(MarketState.saved_state)) == {}
+    assert store.snapshot()['positions'] == snapshot['positions']
+    state = owner.check_owner()
+    assert state['desired_state'] == 'stopped' and not state['recovery_state'].get('halt')
+
+
+@pytest.mark.parametrize('send_evidence', [
+    {'payload_hash': 'send-marker'},
+    {'deadline_ms': 1},
+    {'receipt': {'code': '0'}},
+    {'state': 'possibly_sent'},
+])
+def test_unsent_halt_does_not_admit_prepared_recovery_with_transport_evidence(recovering, monkeypatch, send_evidence):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    identity, = seed_terminal_work(store, count=1, prepared=True)
+    owner.require_recovery(UNSENT_INTENT_HALT)
+    with store.engine.begin() as db:
+        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(**send_evidence))
+    snapshot = store.snapshot()
+    assert snapshot.get('mode') != 'verified_checkpoint' and snapshot['pending_intents']
 
 
 @pytest.mark.asyncio

@@ -34,7 +34,7 @@ from hummingbot.core.engine_diagnostics import (
     timed_submission_lock,
     trace_runtime,
 )
-from hummingbot.core.halt_diagnostics import is_risk_halt, record_halt
+from hummingbot.core.halt_diagnostics import UNSENT_INTENT_HALT, is_risk_halt, record_halt
 from hummingbot.core.mm_readiness import MARKET_DATA_WAITS
 from hummingbot.core.operational_warnings import OperationalWarnings
 from hummingbot.core.order_submission_guard import (
@@ -1298,7 +1298,7 @@ class BotOwnership:
                 await self._require_recovery_async('An order submission did not finish with a durable acknowledgment.')
                 return True
             return False
-        if (not isinstance(exception, MarketReadinessBlocked) or identity not in self.active_intents
+        if (not isinstance(exception, (MarketReadinessBlocked, QuoteRefreshRequired)) or identity not in self.active_intents
                 or order.executed_amount_base or order.order_fills):
             return self.order_failed(connector, order, exception)
         recorder = MarketsRecorder.service_recorder_for(connector)
@@ -1310,8 +1310,9 @@ class BotOwnership:
         self.unsent_rejections[identity] = order
         try:
             cancelled = await recorder.reject_prepared_order(connector, identity)
-        except Exception:
-            await self._require_recovery_async("An unsent order intent could not be resolved durably.")
+        except Exception as error:
+            self._log_unsent_rejection_failure(identity, error)
+            await self._require_recovery_async(UNSENT_INTENT_HALT)
             return True
         self._release_unsent_admission(identity)
         if cancelled is not None:
@@ -1380,9 +1381,19 @@ class BotOwnership:
                 recorder = MarketsRecorder._shared_instance
                 recorder.reject_unsent_order(connector, order.client_order_id)
                 self._release_unsent_admission(order.client_order_id)
-            except Exception:
-                self.require_recovery("An unsent order intent could not be resolved durably.")
+            except Exception as error:
+                self._log_unsent_rejection_failure(order.client_order_id, error)
+                self.require_recovery(UNSENT_INTENT_HALT)
         return False
+
+    @staticmethod
+    def _log_unsent_rejection_failure(identity, error):
+        fields = dict(event='unsent_intent_rejection_failed', reason_code='unsent_intent_not_durable',
+                      order_id=identity, error_type=type(error).__name__)
+        sqlstate = getattr(getattr(error, 'orig', error), 'pgcode', None)
+        if isinstance(sqlstate, str) and re.fullmatch(r'[0-9A-Z]{5}', sqlstate):
+            fields['sqlstate'] = sqlstate
+        logging.getLogger(__name__).error('Unsent intent rejection failed order_id=%s type=%s', identity, fields['error_type'], extra=fields)
 
     def _release_unsent_admission(self, client_id):
         if self.spot_outflow is not None:

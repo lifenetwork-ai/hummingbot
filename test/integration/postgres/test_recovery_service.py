@@ -8,6 +8,7 @@ from test.integration.postgres.test_service import eventually, start_service, te
 import pytest
 from sqlalchemy import select, text, update
 
+from hummingbot.core.halt_diagnostics import UNSENT_INTENT_HALT
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import SubmissionAttempt
@@ -20,6 +21,8 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
         (False, False, 0, False, False, False, False, False, False, False),
         (True, False, 0, False, False, False, False, False, False, False),
         (True, True, 0, False, False, False, False, False, False, False),
+        pytest.param(True, 'prepared', 0, False, False, False, False, False, False, False,
+                     id='unsent-intent-halt-with-canceled-orders'),
         (True, False, 1, False, False, False, False, False, False, False),
         (True, True, 0, True, False, False, False, False, False, False),
         pytest.param(True, 'recorded_cancel', 0, True, False, False, False, False, False, False,
@@ -48,6 +51,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
     rollover_halt = bool(rollover_terminal)
     halted_batch = rollover_halt and batch
     halted_review = rollover_halt or failed_start
+    prepared = terminal_metadata == 'prepared'
     terminal_count = (1 if pending_fills else 5) if terminal_metadata else 0
     native_orders, native_fills = {}, []
     monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
@@ -80,9 +84,10 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         eventually(lambda: state.read()['acknowledged_version'] == 1)
         # Inject the incident latch on this disposable account; no runtime or
         # venue effects exist. Preserve all other checkpoint/credential fields.
+        reason = UNSENT_INTENT_HALT if prepared else 'Strategy initialization/reconciliation failed; inspect sanitized logs.'
         with pg_engine.begin() as db:
             db.execute(text("UPDATE bot_state SET recovery_state=recovery_state || CAST(:incident AS jsonb)"),
-                       {'incident': '{"halt":true,"reason":"Strategy initialization/reconciliation failed; inspect sanitized logs."}'})
+                       {'incident': json.dumps(dict(halt=True, reason=reason))})
         if checkpoint_history:
             from test.integration.postgres.test_checkpoint_recovery import seed_checkpoint
 
@@ -142,15 +147,16 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                     seed_terminal_work,
                 )
                 store = RecoveryStore(state)
-                seed = seed_pending if pending_fills else seed_terminal_work
-                identities = seed(store, existing_binding=True, api_key='RECOVERY-CANARY-API')
+                options = dict(existing_binding=True, api_key='RECOVERY-CANARY-API')
+                identities = (seed_pending(store, **options) if pending_fills else seed_terminal_work(store, prepared=prepared, **options))
                 if terminal_metadata == 'recorded_cancel':
                     record_uncertain_cancellation(store, identities[0], tracked=False)
                 snapshot = store.snapshot()
                 candidates = snapshot['terminal_orders']
                 native_orders = {r['id']: dict(clOrdId=r['id'], ordId=r['exchange_order_id'],
                                                instId=r['pair'], side=r['side'].lower(), ordType='post_only', state='canceled', tdMode='cash',
-                                               sz=r['amount'], px=r['price'], accFillSz='0', uTime=str(r['last_update_timestamp'] + 1)) for r in candidates}
+                                               sz=r['amount'], px=r['price'], accFillSz='0', uTime=str(r['last_update_timestamp'] + 1))
+                                 for r in candidates if r['exchange_order_id'] is not None}
                 if pending_fills:
                     fills_path.write_text(json.dumps(pending_native_fills(snapshot, timestamp=candidates[0]['creation_timestamp'])))
                     for item in snapshot['pending_fill_transfers']:
@@ -160,7 +166,32 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                 orders_path.write_text(json.dumps(native_orders))
             else:
                 seed_checkpoint(RecoveryStore(state), fills=0, existing_binding=True)
-        expected = {'expected_version': 1}
+        stopped_version = 1
+        if prepared:
+            import asyncio
+            from random import Random
+            from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
+
+            from hummingbot.client.config.mm_profiles import MMProfilesConfig
+            from hummingbot.core.mm_session import MMSession, MMSessionRequest
+            from hummingbot.model.bot_state import BotState
+
+            session = MMSession.create(asyncio.run(MMProfilesConfig.load(CATALOGUE)),
+                                       MMSessionRequest(market_mode='spot', profile_id='follow_market', duration_seconds=600),
+                                       rng=Random(1), session_id='old-session')
+            configs = session.catalogue.controller_configs(session.profile_id, 'spot', None)
+            anchors = {config.id: dict(life='0.1', sources={ref.pair: '100' for ref in config.references}) for config in configs}
+            session.ready(now=time.time() - 5, anchors=anchors)
+            with pg_engine.begin() as db:
+                db.execute(update(BotState).where(BotState.bot_id == state.bot_id).values(
+                    desired_state='running', mm_session=session.model_dump(mode='json')))
+            code, stopped = call(port, '/commands', key='stop-unsent-halt',
+                                 body=dict(action='stop', session_id=session.id, expected_version=stopped_version))
+            assert code == 202, stopped
+            stopped_version += 1
+            eventually(lambda: state.read()['acknowledged_version'] == stopped_version
+                       and state.read()['mm_session']['status'] == 'stopped')
+        expected = {'expected_version': stopped_version}
         if uncertain:
             scope_key = 'uncertain_order_ids' if batch else 'uncertain_order_id'
             path = '/recovery?' + scope_key + '=' + ','.join(reversed(reviewed_ids))
@@ -297,6 +328,10 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         reset = eventually(lambda: (item if (item := call(port, '/recovery/operations/' + reset['id'])[1]).get('status') in ('succeeded', 'failed') else None))
         assert reset['stage'] == 'recovered', reset
         assert len(reset['repaired_orders']) == terminal_count
+        if prepared:
+            order = call(port, '/orders/' + identities[0])[1]['order']
+            assert order['status'] == 'OrderFailure' and not order['creation_pending'] and order['exchange_order_id'] is None
+            assert reset['repaired_orders'][0]['evidence'] == 'prepared_no_transport'
         if pending_fills:
             from test.integration.postgres.test_recovery_pending_fills import assert_pending_applied
             assert reset['repaired_positions'] == check['proposed_changes']
@@ -336,7 +371,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                            and event['reason_code'] == 'exchange_reconciliation_incomplete' for event in audit['items'])
             if failed_start:
                 assert repairs[0]['reason_code'] == 'operator_reviewed_price_rejection'
-        eventually(lambda: state.read()['acknowledged_version'] == 2)
+        eventually(lambda: state.read()['acknowledged_version'] == stopped_version + 1)
         assert state.read()['desired_state'] == 'stopped' and not state.read()['status']['running']
         assert not state.read()['recovery_state'].get('halt')
         terminate(process)
@@ -344,9 +379,9 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         processes.append((process, log))
         wait_for_startup(process, port, log)
         eventually(lambda: state.read()['owner_uuid'] and state.read()['status'].get('phase') == 'stopped')
-        assert state.read()['control_version'] == 2 and state.read()['desired_state'] == 'stopped'
+        assert state.read()['control_version'] == stopped_version + 1 and state.read()['desired_state'] == 'stopped'
         assert not state.read()['recovery_state'].get('halt') and not state.read()['status']['running']
-        if buy_without_response:
+        if buy_without_response or prepared:
             status_code, status = call(port, '/status')
             assert status_code == 200 and status['actions']['start']['allowed'], status
         if deferred_fills:

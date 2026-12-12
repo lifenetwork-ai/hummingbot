@@ -3,25 +3,57 @@ from sqlalchemy import exists, select, update
 
 from hummingbot.core.automatic_recovery import eligible
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.halt_diagnostics import UNSENT_INTENT_HALT
 from hummingbot.core.recovery import RecoveryBlocked, decimal
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
-from hummingbot.model.runtime_journal import SubmissionAttempt, digest
+from hummingbot.model.runtime_journal import SubmissionAttempt, digest, unsettled_attempt_state
 from hummingbot.model.trade_fill import TradeFill
 
 MAX_TERMINAL_ORDERS = 64
 
 
+def _prepared_candidate(connection, state, order, attempt, tracker, credential):
+    identity = attempt['order_id']
+    original = InFlightOrder.from_json(attempt['context']['order'])
+    tracker_row, tracked, raw = tracker
+    side = original.trade_type.name
+    status = 'Pending' + side.title()
+    if (any(attempt[field] is not None for field in ('payload_hash', 'deadline_ms', 'receipt'))
+            or not order['creation_pending'] or order['exchange_order_id'] is not None or order['position_applied']
+            or order['last_status'] != status
+            or tracker_row['config_file_path'] != state['config_file_path'] or tracker_row['market'] != order['market']):
+        return None
+    for native in (original, tracked):
+        if (native.client_order_id != identity or native.exchange_order_id is not None
+                or native.current_state != OrderState.PENDING_CREATE or native.trading_pair != order['symbol']
+                or native.trade_type.name != side or native.position.name != order['position']
+                or native.order_type.name != order['order_type'] or native.amount != decimal(order['amount'])
+                or native.price != decimal(order['price']) or native.amount <= 0 or native.price <= 0
+                or native.executed_amount_base or native.executed_amount_quote or native.order_fills):
+            return None
+    history = connection.execute(select(OrderStatus.status).where(OrderStatus.order_id == identity).limit(2)).scalars().all()
+    if (history != [status] or connection.scalar(select(exists().where(TradeFill.order_id == identity)))
+            or not order['creation_timestamp'] <= order['last_update_timestamp'] <= int(state['database_now'].timestamp() * 1000)):
+        return None
+    return dict(id=identity, connector=order['market'], pair=order['symbol'], side=side, position=order['position'],
+                amount=str(order['amount']), price=str(order['price']), exchange_order_id=None, attempt_state='prepared',
+                creation_timestamp=order['creation_timestamp'], last_update_timestamp=order['last_update_timestamp'],
+                last_status=status, market_state_id=tracker_row['id'], tracker_digest=digest(raw), credential_fingerprint=credential)
+
+
 def candidates(connection, state, bindings, checkpoint):
     """None means unsupported work; an empty list means no terminal repair."""
-    attempts = connection.execute(select(SubmissionAttempt).where(
-        SubmissionAttempt.state.notin_(('terminal', 'rejected'))).order_by(
-            SubmissionAttempt.order_id).limit(MAX_TERMINAL_ORDERS + 1)).mappings().all()
+    work = select(SubmissionAttempt).where(unsettled_attempt_state()).order_by(SubmissionAttempt.order_id)
+    attempts = connection.execute(work.limit(MAX_TERMINAL_ORDERS + 1)).mappings().all()
     trackers = connection.execute(select(MarketState).limit(101)).mappings().all()
     if len(attempts) > MAX_TERMINAL_ORDERS or len(trackers) > 100:
         return None
     uncertain_ids = {row['order_id'] for row in attempts if row['state'] == 'uncertain'}
+    recovery = state.get('recovery_state')
+    allow_prepared = (state['desired_state'] == 'stopped' and isinstance(recovery, dict) and recovery.get('halt') is True
+                      and recovery.get('reason') == UNSENT_INTENT_HALT)
     live, canceled, result = {}, {}, []
     try:
         for row in trackers:
@@ -43,25 +75,33 @@ def candidates(connection, state, bindings, checkpoint):
                                    for r in bindings if r['state'] == 'active')
         for attempt in attempts:
             identity, context = attempt['order_id'], attempt['context']
+            prepared = allow_prepared and attempt['state'] == 'prepared'
             already_canceled = identity in uncertain_ids
-            if (not already_canceled and (attempt['state'] != 'acknowledged' or identity not in live)) or not eligible(context):
+            tracked_work = identity in live and (prepared or attempt['state'] == 'acknowledged')
+            if not eligible(context) or not (already_canceled or tracked_work):
                 return None
             order = connection.execute(select(Order).where(Order.id == identity)).mappings().one_or_none()
-            tracker_row, tracked, raw = (canceled.get(identity, (None, None, None)) if already_canceled else live[identity])
-            original, receipt = context['order'], attempt['receipt'] or {}
-            side = original['trade_type']
-            created = 'BuyOrderCreated' if side == 'BUY' else 'SellOrderCreated'
-            expected_status = 'OrderCancelled' if already_canceled else created
             credential = (checkpoint.get('credential_fingerprints') or {}).get(order['market']) if order else None
-            if (not order or order['creation_pending'] or not order['exchange_order_id']
-                    or order['order_type'] != 'LIMIT_MAKER' or order['last_status'] != expected_status
-                    or order['cleanup_operation_id'] is not None
+            if (not order or order['order_type'] != 'LIMIT_MAKER' or order['cleanup_operation_id'] is not None
                     or context['bot_id'] != state['bot_id'] or context['config_file_path'] != state['config_file_path']
                     or context['environment'] != checkpoint['environment']
                     or sorted((r['connector'], r['environment'], r['account_id'], r['version'])
                               for r in context['bindings']) != expected_bindings
                     or not credential or context['credential_fingerprint'] != credential
-                    or order['config_file_path'] != state['config_file_path'] or context['executor']['connector_name'] != order['market']
+                    or order['config_file_path'] != state['config_file_path'] or context['executor']['connector_name'] != order['market']):
+                return None
+            if prepared:
+                candidate = _prepared_candidate(connection, state, order, attempt, live[identity], credential)
+                if candidate is None:
+                    return None
+                result.append(candidate)
+                continue
+            tracker_row, tracked, raw = (canceled.get(identity, (None, None, None)) if already_canceled else live[identity])
+            original, receipt = context['order'], attempt['receipt'] or {}
+            side = original['trade_type']
+            created = 'BuyOrderCreated' if side == 'BUY' else 'SellOrderCreated'
+            expected_status = 'OrderCancelled' if already_canceled else created
+            if (order['creation_pending'] or not order['exchange_order_id'] or order['last_status'] != expected_status
                     or original['client_order_id'] != identity or original['trading_pair'] != order['symbol']
                     or original['position'] != order['position']
                     or decimal(original['amount']) != decimal(order['amount']) or decimal(original['price']) != decimal(order['price'])
@@ -122,22 +162,23 @@ def apply_changes(connection, snapshot, changes):
                 raise RecoveryBlocked('recovery_state_changed')
             trackers[key].pop(identity)
         predicates = (
-            Order.id == identity, Order.creation_pending.is_(False),
+            Order.id == identity, Order.creation_pending.is_(candidate.get('attempt_state') == 'prepared'),
             Order.exchange_order_id == candidate['exchange_order_id'], Order.last_status == candidate['last_status'],
             Order.last_update_timestamp == candidate['last_update_timestamp'])
         if candidate['last_status'] == 'OrderCancelled':
             # Keep the original local cancellation time and its existing history.
             order_matches = connection.scalar(select(Order.id).where(*predicates).with_for_update()) is not None
         else:
+            status = change['after']['status']
             order_matches = connection.execute(update(Order).where(*predicates).values(
-                last_status='OrderCancelled', last_update_timestamp=change['terminal_timestamp'])).rowcount == 1
+                creation_pending=False, last_status=status, last_update_timestamp=change['terminal_timestamp'])).rowcount == 1
         attempt = connection.execute(update(SubmissionAttempt).where(
             SubmissionAttempt.order_id == identity,
-            SubmissionAttempt.state == change['before']['attempt_state']).values(state='terminal'))
+            SubmissionAttempt.state == change['before']['attempt_state']).values(state=change['after']['attempt_state']))
         if not order_matches or attempt.rowcount != 1:
             raise RecoveryBlocked('recovery_state_changed')
         if candidate['last_status'] != 'OrderCancelled':
-            connection.execute(OrderStatus.__table__.insert().values(order_id=identity, status='OrderCancelled',
+            connection.execute(OrderStatus.__table__.insert().values(order_id=identity, status=change['after']['status'],
                                                                      timestamp=change['terminal_timestamp']))
     for key, saved in trackers.items():
         connection.execute(update(MarketState).where(MarketState.id == key).values(saved_state=saved))

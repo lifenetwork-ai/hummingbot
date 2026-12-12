@@ -4682,12 +4682,12 @@ export interface components {
              * Attempt State
              * @enum {string}
              */
-            attempt_state: "acknowledged" | "uncertain" | "terminal";
+            attempt_state: "acknowledged" | "uncertain" | "terminal" | "prepared" | "rejected";
             /**
              * Status
              * @enum {string}
              */
-            status: "BuyOrderCreated" | "SellOrderCreated" | "OrderCancelled";
+            status: "BuyOrderCreated" | "SellOrderCreated" | "OrderCancelled" | "PendingBuy" | "PendingSell" | "OrderFailure";
             /** Tracked */
             tracked: boolean;
         };
@@ -4706,9 +4706,9 @@ export interface components {
              * Evidence
              * @enum {string}
              */
-            evidence: "native_canceled_zero_fill" | "recorded_cancel_zero_fill";
+            evidence: "native_canceled_zero_fill" | "recorded_cancel_zero_fill" | "prepared_no_transport";
             /** Exchange Order Id */
-            exchange_order_id: string;
+            exchange_order_id: string | null;
             /** Id */
             id: string;
             /** Pair */
@@ -4727,7 +4727,7 @@ export interface components {
             side: "BUY" | "SELL";
             /**
              * Terminal Timestamp
-             * @description Native cancellation timestamp in epoch milliseconds.
+             * @description Native cancellation or last local unsent update timestamp in epoch milliseconds.
              */
             terminal_timestamp: number;
         };

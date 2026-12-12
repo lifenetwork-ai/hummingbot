@@ -8,7 +8,7 @@ from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 
-from hummingbot.core.halt_diagnostics import halt_cause, is_risk_halt
+from hummingbot.core.halt_diagnostics import UNSENT_INTENT_HALT, halt_cause, is_risk_halt
 from hummingbot.core.utils.read_retry import retry_after, transient_read
 
 MAX_FILLS = 2000
@@ -26,6 +26,7 @@ TECHNICAL_HALTS = frozenset({
     'An order submission has an unresolved outcome; no automatic resubmission is allowed.',
     'An order submission did not finish with a durable acknowledgment.',
     'Automatic recovery evidence conflicts with its durable account/financial scope.',
+    UNSENT_INTENT_HALT,
 })
 FINANCIAL_FIELDS = ('amount', 'volume_traded_quote', 'breakeven_price', 'realized_pnl_quote', 'cum_fees_quote')
 

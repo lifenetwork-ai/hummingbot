@@ -106,8 +106,8 @@ class RecoveryPositionRepair(APIModel):
 
 
 class RecoveryOrderMetadata(APIModel):
-    status: Literal['BuyOrderCreated', 'SellOrderCreated', 'OrderCancelled']
-    attempt_state: Literal['acknowledged', 'uncertain', 'terminal']
+    status: Literal['BuyOrderCreated', 'SellOrderCreated', 'OrderCancelled', 'PendingBuy', 'PendingSell', 'OrderFailure']
+    attempt_state: Literal['acknowledged', 'uncertain', 'terminal', 'prepared', 'rejected']
     tracked: bool
 
 
@@ -115,15 +115,15 @@ class RecoveryOrderRepair(APIModel):
     id: str
     connector: Literal['okx', 'okx_perpetual']
     pair: str
-    exchange_order_id: str
+    exchange_order_id: Optional[str]
     side: Literal['BUY', 'SELL']
     position: Literal['NIL', 'OPEN', 'CLOSE']
     amount: str
     price: str
-    terminal_timestamp: int = Field(ge=0, description='Native cancellation timestamp in epoch milliseconds.')
+    terminal_timestamp: int = Field(ge=0, description='Native cancellation or last local unsent update timestamp in epoch milliseconds.')
     before: RecoveryOrderMetadata
     after: RecoveryOrderMetadata
-    evidence: Literal['native_canceled_zero_fill', 'recorded_cancel_zero_fill']
+    evidence: Literal['native_canceled_zero_fill', 'recorded_cancel_zero_fill', 'prepared_no_transport']
 
 
 class RecoveryUncertainOrderRepair(APIModel):

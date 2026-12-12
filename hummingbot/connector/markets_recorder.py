@@ -1448,7 +1448,9 @@ class MarketsRecorder:
                         or session.query(TradeFill.order_id).filter_by(order_id=order_id).first() is not None):
                     raise ValueError('Local cancellation requires a terminal order with no durable transport attempt or fill.')
             else:
-                if prepared_only and (attempt.state != 'prepared' or attempt.payload_hash is not None or attempt.receipt is not None):
+                if prepared_only and (attempt.state != 'prepared' or attempt.payload_hash is not None
+                                      or attempt.deadline_ms is not None or attempt.receipt is not None
+                                      or session.query(TradeFill.order_id).filter_by(order_id=order_id).first() is not None):
                     raise ValueError('Local rejection requires a prepared order with no durable transport attempt.')
                 order.last_status = MarketEvent.OrderFailure.name
             order.creation_pending = False

@@ -10074,7 +10074,9 @@
             "enum": [
               "acknowledged",
               "uncertain",
-              "terminal"
+              "terminal",
+              "prepared",
+              "rejected"
             ],
             "title": "Attempt State",
             "type": "string"
@@ -10083,7 +10085,10 @@
             "enum": [
               "BuyOrderCreated",
               "SellOrderCreated",
-              "OrderCancelled"
+              "OrderCancelled",
+              "PendingBuy",
+              "PendingSell",
+              "OrderFailure"
             ],
             "title": "Status",
             "type": "string"
@@ -10125,14 +10130,22 @@
           "evidence": {
             "enum": [
               "native_canceled_zero_fill",
-              "recorded_cancel_zero_fill"
+              "recorded_cancel_zero_fill",
+              "prepared_no_transport"
             ],
             "title": "Evidence",
             "type": "string"
           },
           "exchange_order_id": {
-            "title": "Exchange Order Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exchange Order Id"
           },
           "id": {
             "title": "Id",
@@ -10164,7 +10177,7 @@
             "type": "string"
           },
           "terminal_timestamp": {
-            "description": "Native cancellation timestamp in epoch milliseconds.",
+            "description": "Native cancellation or last local unsent update timestamp in epoch milliseconds.",
             "minimum": 0,
             "title": "Terminal Timestamp",
             "type": "integer"
