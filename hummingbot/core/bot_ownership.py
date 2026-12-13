@@ -79,6 +79,7 @@ POSITION_CHECKPOINT_ORDER_RECHECK_SECONDS = .1
 SHUTDOWN_ORDER_PROOF_CONCURRENCY = 6
 PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY = 10
 SHUTDOWN_TIMEOUT_SECONDS = 8.0
+STARTUP_OPEN_ORDER_PROOF_SECONDS = 90
 OWNER_SESSION_REFRESH_SECONDS = IDLE_SESSION_TIMEOUT_SECONDS / 3
 
 
@@ -2211,6 +2212,7 @@ class BotOwnership:
 
         may_have_exchange_effects = False
         position_proofs = {}
+        managed = row.get('config_type') == 'mm-session'
         automatic_bootstrap = (self.automatic_recovery.status['phase'] == 'bootstrapping_recovery'
                                or self.automatic_recovery.isolated)
         stage = 'startup_connector_readiness_failed'
@@ -2234,8 +2236,8 @@ class BotOwnership:
                         await self.automatic_recovery.note_bootstrap_wait(error, delay)
                 await asyncio.sleep(delay)
 
-        async def perform():
-            nonlocal may_have_exchange_effects, stage
+        async def prove_open_orders():
+            nonlocal stage
 
             # Query the dedicated account's complete open-order set. Unknown client
             # IDs require reconciliation; never cancel another writer's orders blindly.
@@ -2254,7 +2256,7 @@ class BotOwnership:
 
             stage = 'startup_open_orders_failed'
             snapshots = await retry_startup_read(read_open_orders)
-            read_visibility = partial(retry_startup_read, retries=2)
+            read_visibility = partial(retry_startup_read, retries=5 if managed else 2)
             refresh = False
             for connector, open_orders in zip(connectors, snapshots):
                 if refresh:
@@ -2262,8 +2264,11 @@ class BotOwnership:
                     # snapshots older than the completed proof.
                     open_orders = await retry_startup_read(self._open_orders, connector)
                 waited = await reconcile_open_order_visibility(
-                    self, core.trade_fill_db, connector, open_orders, known, read=read_visibility)
+                    self, core.trade_fill_db, connector, open_orders, known, read=read_visibility, managed=managed)
                 refresh = refresh or waited
+
+        async def perform():
+            nonlocal may_have_exchange_effects, stage
             for connector in self.connectors.values():
                 restored = [order for order in connector.in_flight_orders.values()
                             if not (self.automatic_recovery.isolated
@@ -2309,6 +2314,10 @@ class BotOwnership:
             self._check_intents(core.markets_recorder, pending=authority['pending_intents'])
             return authority
 
+        async def prove_and_reconcile():
+            await prove_open_orders()
+            return await perform()
+
         try:
             # Native connector tasks reconnect in the background. Waiting for
             # readiness grants no send authority and attempts no cancellation;
@@ -2325,9 +2334,15 @@ class BotOwnership:
                 await retry_startup_read(self.automatic_recovery.restore, core, venue=False)
                 if self.automatic_recovery.isolated:
                     self.automatic_recovery.attach_quarantined_entries(core)
-                final_row = await perform()
-            else:
+                final_row = await prove_and_reconcile()
+            elif managed:
+                # This phase only reads. Keep order admission closed while the
+                # pending view catches up, with a fresh budget for any later cancels.
+                async with asyncio.timeout(STARTUP_OPEN_ORDER_PROOF_SECONDS):
+                    await prove_open_orders()
                 final_row = await asyncio.wait_for(perform(), timeout=30)
+            else:
+                final_row = await asyncio.wait_for(prove_and_reconcile(), timeout=30)
         except asyncio.CancelledError:
             # Stop/Switch may interrupt readiness or GET-only initialization.
             # No send authority has been granted and no exchange mutation was
@@ -2400,7 +2415,6 @@ class BotOwnership:
             self.automatic_recovery = AutomaticOrderRecovery(self)
         if before_admission is not None:
             await before_admission()
-        managed = row.get('config_type') == 'mm-session'
         if managed or automatic_bootstrap:
             saved = await self._publish_startup_checkpoint(core, start_version, start_config, managed, automatic_bootstrap)
             if (saved is False or self.shutdown_requested or self.stopping()

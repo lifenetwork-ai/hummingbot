@@ -174,7 +174,7 @@ async def test_startup_refreshes_later_order_list_after_waiting_for_cancel_visib
         early_read.set()
         return []
 
-    async def visibility(owner, manager, connector, orders, known, *, read):
+    async def visibility(owner, manager, connector, orders, known, *, read, managed):
         if connector is item.connector:
             await asyncio.wait_for(early_read.wait(), timeout=5)
             return True
@@ -256,10 +256,63 @@ async def test_connector_outage_outlasts_reconciliation_deadline_without_inventi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('phase', ['open_orders_read', 'cancel_orders'])
-async def test_readiness_fix_preserves_bounded_exchange_reconciliation(readiness_startup, monkeypatch, phase):
+@pytest.mark.parametrize('outcome', ['recover', 'stop', 'read_deadline'])
+async def test_managed_read_only_recovery_does_not_spend_the_cancellation_deadline(readiness_startup, monkeypatch, outcome):
     item = readiness_startup
     item.connector.ready = True
+    row = {'config_type': 'mm-session', 'recovery_state': item.state, 'pending_intents': []}
+    item.owner._read_owner_async.return_value = row
+    item.owner._publish_startup_checkpoint = AsyncMock(return_value={'cold_recovery_supported': True})
+    release = asyncio.Event()
+    wait_for = asyncio.wait_for
+
+    async def short_deadline(awaitable, timeout):
+        return await wait_for(awaitable, .02 if timeout == 30 else timeout)
+
+    async def delayed_read(_):
+        await release.wait()
+        return []
+
+    monkeypatch.setattr('hummingbot.core.bot_ownership.asyncio.wait_for', short_deadline)
+    if outcome == 'read_deadline':
+        monkeypatch.setattr('hummingbot.core.bot_ownership.STARTUP_OPEN_ORDER_PROOF_SECONDS', .02)
+    item.owner._open_orders.side_effect = delayed_read
+    task = asyncio.create_task(item.owner.reconcile(item.core))
+    try:
+        if outcome == 'read_deadline':
+            with pytest.raises(TimeoutError):
+                await wait_for(task, 1)
+            item.owner._require_recovery_async.assert_awaited_once()
+            assert item.owner._require_recovery_async.await_args.kwargs['runtime_reason'] == 'startup_open_orders_failed'
+            assert not item.owner.allow_new_orders
+            item.connector.cancel_all.assert_not_awaited()
+            return
+        await asyncio.sleep(.06)
+        assert not task.done()
+        assert not item.owner.allow_new_orders
+        item.owner._refresh_orders.assert_not_awaited()
+        item.connector.cancel_all.assert_not_awaited()
+        if outcome == 'stop':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release.set()
+            await wait_for(task, 1)
+        assert item.owner.allow_new_orders is (outcome == 'recover')
+        item.owner._require_recovery_async.assert_not_awaited()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase,managed', [('open_orders_read', False), ('cancel_orders', False), ('cancel_orders', True)])
+async def test_readiness_fix_preserves_bounded_exchange_reconciliation(readiness_startup, monkeypatch, phase, managed):
+    item = readiness_startup
+    item.connector.ready = True
+    if managed:
+        item.owner._read_owner_async.return_value['config_type'] = 'mm-session'
     wait_for = asyncio.wait_for
 
     async def short_deadline(awaitable, timeout):
@@ -278,6 +331,8 @@ async def test_readiness_fix_preserves_bounded_exchange_reconciliation(readiness
         await wait_for(item.owner.reconcile(item.core), 1)
     assert not item.owner.allow_new_orders and not item.owner.reconciling
     item.owner._require_recovery_async.assert_awaited_once()
+    if phase == 'cancel_orders':
+        assert item.owner._require_recovery_async.await_args.kwargs['runtime_reason'] == 'startup_cancel_failed'
     item.owner._check_intents.assert_not_called()
 
 

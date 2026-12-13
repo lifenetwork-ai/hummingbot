@@ -29,6 +29,7 @@ MAX_CANCEL_VISIBILITY_ORDERS = 2 * MAX_MM_QUOTE_LEVELS_PER_SIDE * len(SUPPORTED_
 MAX_CANCEL_VISIBILITY_EVIDENCE_ORDERS = 10
 CANCEL_VISIBILITY_PROOF_WORKERS = 3
 CANCEL_VISIBILITY_READS = 5
+MANAGED_CANCEL_VISIBILITY_READS = 30
 CANCEL_VISIBILITY_INTERVAL = 1.0
 
 
@@ -120,11 +121,10 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
     return True
 
 
-async def reconcile_open_order_visibility(owner, manager, connector, open_orders, known, *, read) -> bool:
+async def reconcile_open_order_visibility(owner, manager, connector, open_orders, known, *, read, managed=False) -> bool:
     """Never restore/cancel/resubmit an untracked identity or clear a prior HALT.
 
-    The enclosing startup still enforces its original 30-second deadline. Only
-    locally acknowledged zero-fill cancellations get a bounded visibility wait;
+    Only locally acknowledged zero-fill cancellations get a bounded visibility wait;
     both their status and fill views must agree before AND after they disappear.
     Return whether that visibility wait occurred.
     """
@@ -174,7 +174,8 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
             reject('untracked_order_identity_unproven')
         if not await _venue_canceled_without_fills(owner, connector, proof, read):
             reject('untracked_order_terminal_proof_mismatch')
-        for attempt in range(CANCEL_VISIBILITY_READS):
+        reads = MANAGED_CANCEL_VISIBILITY_READS if managed else CANCEL_VISIBILITY_READS
+        for attempt in range(reads):
             await owner._read_owner_async(identity_only=True)
             await asyncio.sleep(CANCEL_VISIBILITY_INTERVAL)
             open_orders = await read(owner._open_orders, connector)
@@ -191,6 +192,11 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
             current = await asyncio.to_thread(_canceled_without_local_fills, owner, manager, unknown)
             if current != {item['clOrdId']: proof.get(item['clOrdId']) for item in unknown}:
                 reject('untracked_order_identity_changed')
+            if managed and attempt + 1 == CANCEL_VISIBILITY_READS:
+                logging.getLogger(__name__).warning(
+                    'Startup waiting for OKX pending-order visibility; verified_canceled=%s still_listed=%s',
+                    len(proof), len(unknown),
+                    extra={'event': 'startup_cancel_visibility_wait', 'reason_code': 'venue_pending_view_delayed'})
         reject('untracked_order_visibility_unconfirmed')
     except UntrackedOpenOrders:
         raise

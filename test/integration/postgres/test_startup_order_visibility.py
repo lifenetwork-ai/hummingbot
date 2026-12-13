@@ -239,6 +239,31 @@ def test_terminal_order_still_pending_after_bounded_reads_halts(owned, monkeypat
     owned.market.cancel_all.assert_not_awaited()
 
 
+def test_managed_start_recovers_when_proven_cancels_are_visible_longer_than_the_short_window(owned, monkeypatch):
+    monkeypatch.setattr(visibility, 'CANCEL_VISIBILITY_INTERVAL', 0)
+    core = reconciliation_core(owned)
+    pending, _ = cancelled_restart(owned)
+    with owned.engine.begin() as connection:
+        connection.execute(text("UPDATE bot_state SET config_type = 'mm-session'"))
+    reads = 0
+
+    async def pending_view(_):
+        nonlocal reads
+        assert not owned.owner.allow_new_orders
+        reads += 1
+        return [pending] if reads <= visibility.CANCEL_VISIBILITY_READS + 1 else []
+
+    owned.owner._open_orders = AsyncMock(side_effect=pending_view)
+    persisted = financial_rows(owned)
+    owned.loop.run_until_complete(owned.owner.reconcile(core))
+    assert reads == visibility.CANCEL_VISIBILITY_READS + 2
+    assert owned.owner.allow_new_orders
+    assert not owned.store.read()['recovery_state'].get('halt')
+    assert owned.market._api_get.await_count == 4  # Terminal and fill proofs bracket the wait.
+    assert financial_rows(owned) == persisted
+    owned.market.cancel_all.assert_not_awaited()
+
+
 @pytest.mark.parametrize('response', [dict(code='0', data=[{'tradeId': 'new-fill'}]),
                                       dict(code='50000', data=[], msg='PRIVATE_DO_NOT_LOG'),
                                       dict(code='0', data=None)])
