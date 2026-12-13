@@ -85,9 +85,9 @@ def owned(pg_engine, monkeypatch):
         asyncio.set_event_loop(None)
 
 
-def intent(context, order_id="order-1"):
-    order = InFlightOrder(client_order_id=order_id, trading_pair="BTC-USDT", order_type=OrderType.LIMIT,
-                          trade_type=TradeType.BUY, amount=Decimal("0.1"), price=Decimal("100"),
+def intent(context, order_id="order-1", *, side=TradeType.BUY, order_type=OrderType.LIMIT):
+    order = InFlightOrder(client_order_id=order_id, trading_pair="BTC-USDT", order_type=order_type,
+                          trade_type=side, amount=Decimal("0.1"), price=Decimal("100"),
                           creation_timestamp=1700000000)
     context.market.in_flight_orders[order_id] = order
     context.market.tracking_states[order_id] = order.to_json()

@@ -19,6 +19,7 @@ Scenario = Literal["follow_market", "sideways", "follow_token"]
 Market = Literal["spot", "perpetual"]
 MarketMode = Literal["spot", "perpetual", "both"]
 DurationMode = Literal['timed', 'until_stopped']
+MAX_MM_QUOTE_LEVELS_PER_SIDE = 10
 
 
 async def load_deployed_mm_profiles():
@@ -40,8 +41,8 @@ class MMQuoteLevel(BaseModel):
 
 class MMQuoteLevels(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    buy: List[MMQuoteLevel] = Field(min_length=1, max_length=10)
-    sell: List[MMQuoteLevel] = Field(min_length=1, max_length=10)
+    buy: List[MMQuoteLevel] = Field(min_length=1, max_length=MAX_MM_QUOTE_LEVELS_PER_SIDE)
+    sell: List[MMQuoteLevel] = Field(min_length=1, max_length=MAX_MM_QUOTE_LEVELS_PER_SIDE)
 
     @model_validator(mode="after")
     def ordered(self):

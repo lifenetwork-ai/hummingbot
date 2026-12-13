@@ -7,6 +7,8 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
+from hummingbot.client.config.mm_profiles import MAX_MM_QUOTE_LEVELS_PER_SIDE
+from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_DETAILS_PATH
 from hummingbot.connector.okx_order_status import (
     OKX_RATE_LIMIT_CODE,
     OKXRateLimitError,
@@ -15,13 +17,16 @@ from hummingbot.connector.okx_order_status import (
     matches_tracked_order,
     order_status_data,
 )
-from hummingbot.core.order_submission_guard import SubmissionBlocked
+from hummingbot.core.order_submission_guard import SUPPORTED_CONNECTORS, SubmissionBlocked
 from hummingbot.core.recovery import gather_venue_proof_reads
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.trade_fill import TradeFill
 
-MAX_CANCEL_VISIBILITY_ORDERS = 10
+# The open-order view is account-wide. Allow both sides of a full ladder on
+# every supported connector, including a profile handoff with both markets.
+MAX_CANCEL_VISIBILITY_ORDERS = 2 * MAX_MM_QUOTE_LEVELS_PER_SIDE * len(SUPPORTED_CONNECTORS)
+MAX_CANCEL_VISIBILITY_EVIDENCE_ORDERS = 10
 CANCEL_VISIBILITY_PROOF_WORKERS = 3
 CANCEL_VISIBILITY_READS = 5
 CANCEL_VISIBILITY_INTERVAL = 1.0
@@ -37,6 +42,8 @@ def _canceled_without_local_fills(owner, manager, items):
     """A database history row is evidence, never permission to ignore an order."""
     ids = [item.get('clOrdId') for item in items]
     if not ids or len(ids) > MAX_CANCEL_VISIBILITY_ORDERS or any(not isinstance(x, str) or not x for x in ids):
+        return None
+    if len(set(ids)) != len(ids):
         return None
     statuses = select(OrderStatus.id).where(OrderStatus.order_id == Order.id)
     buy = statuses.where(OrderStatus.status.in_(('PendingBuy', 'BuyOrderCreated'))).exists()
@@ -68,16 +75,16 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
     # Query using the SAME authenticated client that listed the pending orders.
     # Its account-wide list can include the other instrument type.
     if connector.name == 'okx':
-        status_limit = '/api/v5/trade/order'
+        status_limit = OKX_ORDER_DETAILS_LIMIT_ID
     else:
         from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_web_utils import (
             get_rest_api_limit_id_for_endpoint,
         )
-        status_limit = get_rest_api_limit_id_for_endpoint('GET', '/api/v5/trade/order')
+        status_limit = get_rest_api_limit_id_for_endpoint('GET', OKX_ORDER_DETAILS_PATH)
 
     async def status(params):
         return order_status_data(await connector._api_get(
-            path_url='/api/v5/trade/order', params=params, is_auth_required=True, limit_id=status_limit))
+            path_url=OKX_ORDER_DETAILS_PATH, params=params, is_auth_required=True, limit_id=status_limit))
 
     async def fills(params):
         response = await connector._api_get(path_url='/api/v5/trade/fills', params=params, is_auth_required=True)
@@ -149,7 +156,7 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
             'untracked_count': len(unknown), 'orders': [{
                 key: str(item.get(source, ''))[:128]
                 for key, source in (('client_order_id', 'clOrdId'), ('exchange_order_id', 'ordId'),
-                                    ('instrument', 'instId'))} for item in unknown[:MAX_CANCEL_VISIBILITY_ORDERS]],
+                                    ('instrument', 'instId'))} for item in unknown[:MAX_CANCEL_VISIBILITY_EVIDENCE_ORDERS]],
         }
 
     def reject(code):
@@ -159,6 +166,8 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
 
     logging.getLogger(__name__).warning('Startup untracked-order observation=%s',
                                         json.dumps(observation('untracked_order_observed'), sort_keys=True))
+    if len(unknown) > MAX_CANCEL_VISIBILITY_ORDERS:
+        reject('untracked_order_scope_limit')
     try:
         proof = await asyncio.to_thread(_canceled_without_local_fills, owner, manager, unknown)
         if proof is None:

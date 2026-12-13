@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.core import startup_order_reconciliation as visibility
+from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.event.events import MarketEvent, OrderCancelledEvent
 from hummingbot.core.order_submission_guard import SubmissionBlocked
@@ -78,42 +79,70 @@ def test_cancel_ack_then_cold_restore_waits_for_pending_view_to_catch_up(owned, 
     assert financial_rows(owned) == persisted
 
 
-def test_visibility_proof_batches_postgres_and_bounds_venue_concurrency(owned, monkeypatch):
+@pytest.mark.parametrize('buy_count,sell_count,mismatch', [(10, 5, None), (20, 20, None), (10, 5, 'foreign'), (10, 5, 'duplicate')])
+def test_visibility_proof_batches_postgres_and_bounds_venue_concurrency(owned, monkeypatch, buy_count, sell_count, mismatch):
     monkeypatch.setattr(visibility, 'CANCEL_VISIBILITY_INTERVAL', 0)
     pending, terminals = [], {}
-    for index in range(10):
-        order = intent(owned, f'canceled-{index}')
+    for index in range(buy_count + sell_count):
+        side = TradeType.BUY if index < buy_count else TradeType.SELL
+        order = intent(owned, f'canceled-{index}', side=side, order_type=OrderType.LIMIT_MAKER)
         venue_id = str(100 + index)
-        row = dict(clOrdId=order.client_order_id, ordId=venue_id, instId='BTC-USDT', side='buy')
+        order.update_exchange_order_id(venue_id)
+        order.current_state = OrderState.CANCELED
+        owned.market.tracking_states[order.client_order_id] = order.to_json()
+        row = dict(clOrdId=order.client_order_id, ordId=venue_id, instId='BTC-USDT', side=side.name.lower())
         pending.append(row)
-        terminals[venue_id] = dict(row, state='canceled', accFillSz='0', sz='.1', px='100', ordType='limit')
+        terminals[venue_id] = dict(row, state='canceled', accFillSz='0', sz='.1', px='100', ordType='post_only')
         owned.recorder._did_cancel_order(MarketEvent.OrderCancelled.value, owned.market, OrderCancelledEvent(
             timestamp=1700000001, order_id=order.client_order_id, exchange_order_id=venue_id))
 
+    tracker = ClientOrderTracker(owned.market)
+    owned.market.restore_tracking_states.side_effect = tracker.restore_tracking_states
+    owned.recorder.restore_market_states('test.yml', owned.market)
+    owned.market.in_flight_orders = tracker.active_orders
+    assert not owned.market.in_flight_orders
+
     active = peak = calls = 0
 
-    async def get(*, path_url, params, **kwargs):
+    async def get(*, path_url, params, limit_id=None, **kwargs):
         nonlocal active, peak, calls
         calls += 1
         active += 1
         peak = max(peak, active)
         try:
             await asyncio.sleep(0)
+            assert not owned.owner.allow_new_orders
+            if path_url.endswith('/order'):
+                assert limit_id == 'GET /api/v5/trade/order'
             return {'code': '0', 'data': [] if path_url.endswith('/fills') else [terminals[params['ordId']]]}
         finally:
             active -= 1
 
-    async def read(fetch, *args):
-        return await fetch(*args)
-
+    if mismatch == 'foreign':
+        pending[-1] = dict(pending[-1], clOrdId='foreign-order')
+    elif mismatch == 'duplicate':
+        pending[-1] = pending[0]
+    core = reconciliation_core(owned)
+    owned.market.cancel_all = AsyncMock()
     owned.market._api_get = get
-    owned.owner._open_orders = AsyncMock(return_value=[])
+    owned.owner._open_orders = AsyncMock(side_effect=[pending, []])
+    persisted = financial_rows(owned)
     with queries(owned.engine) as statements:
-        assert owned.loop.run_until_complete(visibility.reconcile_open_order_visibility(
-            owned.owner, owned.manager, owned.market, pending, {}, read=read))
+        if mismatch:
+            with pytest.raises(visibility.UntrackedOpenOrders) as blocked:
+                owned.loop.run_until_complete(owned.owner.reconcile(core))
+            assert blocked.value.evidence['reason_code'] == 'untracked_order_identity_unproven'
+        else:
+            owned.loop.run_until_complete(owned.owner.reconcile(core))
     proofs = [sql for sql in statements if 'order_status' in sql and 'trade_fill' in sql]
-    assert len(proofs) == 2
-    assert calls == 40 and peak == 3  # Status and fills before and after disappearance.
+    expected_proofs = {'duplicate': 0, 'foreign': 1, None: 2}
+    assert len(proofs) == expected_proofs[mismatch]
+    assert calls == (0 if mismatch else 4 * len(pending))  # Status and fills before and after disappearance.
+    assert peak == (0 if mismatch else 3)
+    assert owned.owner.allow_new_orders is (mismatch is None)
+    assert bool(owned.store.read()['recovery_state'].get('halt')) is (mismatch is not None)
+    assert financial_rows(owned) == persisted
+    owned.market.cancel_all.assert_not_awaited()
 
 
 @pytest.mark.parametrize('failed_read', ['pending', 'details', 'fills'])
@@ -305,14 +334,16 @@ def test_perpetual_canceled_visibility_compares_base_amount_not_contract_count(o
 def test_too_many_untracked_orders_stay_bounded_and_halted(owned):
     core = reconciliation_core(owned)
     owned.market.cancel_all = AsyncMock()
+    count = visibility.MAX_CANCEL_VISIBILITY_ORDERS + 1
     owned.owner._open_orders = AsyncMock(return_value=[
-        dict(clOrdId=f'foreign-{i}', ordId=str(i), instId='BTC-USDT') for i in range(20)])
+        dict(clOrdId=f'foreign-{i}', ordId=str(i), instId='BTC-USDT') for i in range(count)])
     owned.market._api_get = AsyncMock()
     with pytest.raises(SubmissionBlocked, match='untracked'):
         owned.loop.run_until_complete(owned.owner.reconcile(core))
     evidence = owned.store.read()['recovery_state']['startup_untracked_orders']
-    assert evidence['untracked_count'] == 20
-    assert len(evidence['orders']) == visibility.MAX_CANCEL_VISIBILITY_ORDERS
+    assert evidence['untracked_count'] == count
+    assert evidence['reason_code'] == 'untracked_order_scope_limit'
+    assert len(evidence['orders']) == visibility.MAX_CANCEL_VISIBILITY_EVIDENCE_ORDERS
     owned.market._api_get.assert_not_awaited()
     owned.market.cancel_all.assert_not_awaited()
 
