@@ -1,8 +1,56 @@
 import json
+from test.e2e.offline.scenarios import mm_scoped_fault_checks as scoped
 from test.hummingbot.cli.test_managed_lifecycle_fixture import exchange, signed
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+
+
+@pytest.mark.parametrize('outcome', ['ack', 'stuck', 'reposted'])
+def test_scoped_retention_rechecks_quarantine_while_sell_ack_commits(monkeypatch, outcome):
+    buy = dict(id='buy', last_status='PendingBuy', exchange_order_id=None)
+    sell = dict(buy, id='sell', last_status='PendingSell')
+    request = dict(injected_submission_busy=True, order=dict(clOrdId='buy', side='buy'))
+    ledger = dict(requests=[request], unknown=[])
+    first = [buy, sell]
+    second = first if outcome == 'stuck' else [buy]
+    later = dict(ledger, requests=[request, request]) if outcome == 'reposted' else ledger
+    harness = SimpleNamespace(sql=Mock(side_effect=[json.dumps(first), json.dumps(second)]),
+                              ledger=Mock(side_effect=[ledger, later]))
+
+    def two_observations(check, *, timeout, description):
+        assert 0 < timeout <= 15
+        if not (check() or check()):
+            raise AssertionError('unsettled SELL')
+
+    monkeypatch.setattr(scoped, 'poll', two_observations)
+    if outcome == 'ack':
+        scoped.retained(harness, {'buy'})
+        assert harness.sql.call_count == 2
+    else:
+        reason = 'unsettled SELL' if outcome == 'stuck' else 'Unknown POST was repeated'
+        with pytest.raises(AssertionError, match=reason):
+            scoped.retained(harness, {'buy'})
+    assert harness.ledger.call_count == 2
+
+
+@pytest.mark.parametrize('damage', ['missing_buy', 'extra_buy', 'unexpected_ack', 'wrong_status'])
+def test_scoped_retention_rejects_damaged_quarantine_without_waiting(damage):
+    buy = dict(id='buy', last_status='PendingBuy', exchange_order_id=None)
+    sell = dict(buy, id='sell', last_status='PendingSell')
+    rows = {
+        'missing_buy': [sell],
+        'extra_buy': [buy, dict(buy, id='other')],
+        'unexpected_ack': [dict(buy, exchange_order_id='123'), sell],
+        'wrong_status': [buy, dict(sell, last_status='OrderFailure')],
+    }[damage]
+    request = dict(injected_submission_busy=True, order=dict(clOrdId='buy', side='buy'))
+    harness = SimpleNamespace(sql=Mock(side_effect=[json.dumps(rows)]),
+                              ledger=lambda: dict(requests=[request], unknown=[]))
+    with pytest.raises(AssertionError):
+        scoped.retained(harness, {'buy'})
+    assert harness.sql.call_count == 1
 
 
 @pytest.mark.asyncio

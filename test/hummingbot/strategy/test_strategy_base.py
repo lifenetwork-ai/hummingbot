@@ -396,34 +396,16 @@ class StrategyBaseUnitTests(LocalClassEventLoopWrapperTestCase):
 
         self.assertEqual(10, len(self.strategy.track_restored_orders(self.market_info)))
 
-    @unittest.mock.patch('hummingbot.client.hummingbot_application.HummingbotApplication.main_application')
-    @unittest.mock.patch('hummingbot.client.hummingbot_application.HummingbotCLI')
-    def test_notify_hb_app(self, cli_class_mock, main_application_function_mock):
-        cli_logs = []
-
-        cli_instance = cli_class_mock.return_value
-        cli_instance.log.side_effect = lambda message: cli_logs.append(message)
-
-        hummingbot_application = HummingbotApplication()
-        main_application_function_mock.return_value = hummingbot_application
-
+    @unittest.mock.patch.object(HummingbotApplication, 'main_application')
+    def test_notify_hb_app(self, main_application):
         self.strategy.notify_hb_app("Test message")
 
-        self.assertIn("Test message", cli_logs)
+        main_application.return_value.notify.assert_called_once_with("Test message")
 
-    @unittest.mock.patch('hummingbot.client.hummingbot_application.HummingbotApplication.main_application')
-    @unittest.mock.patch('hummingbot.client.hummingbot_application.HummingbotCLI')
-    def test_notify_hb_app_with_timestamp(self, cli_class_mock, main_application_function_mock):
-        cli_logs = []
-
-        cli_instance = cli_class_mock.return_value
-        cli_instance.log.side_effect = lambda message: cli_logs.append(message)
-
-        hummingbot_application = HummingbotApplication()
-        main_application_function_mock.return_value = hummingbot_application
-
+    @unittest.mock.patch.object(HummingbotApplication, 'main_application')
+    def test_notify_hb_app_with_timestamp(self, main_application):
         time_of_tick = datetime(year=2021, month=6, day=17, hour=0, minute=0, second=0, microsecond=0)
 
         self.strategy.tick(time_of_tick.timestamp())
         self.strategy.notify_hb_app_with_timestamp("Test message")
-        self.assertIn("(2021-06-17 00:00:00) Test message", cli_logs)
+        main_application.return_value.notify.assert_called_once_with("(2021-06-17 00:00:00) Test message")

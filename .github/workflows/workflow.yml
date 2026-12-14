@@ -94,6 +94,8 @@ jobs:
             pre-commit run --files $(git diff --name-only HEAD~1)
           fi
 
+      # Bound each process group independently of pytest and the Actions step timer.
+      # ABRT requests Python's thread dump before the final kill. Avoid core files.
       - name: Run stable core tests
         timeout-minutes: 15
         run: |
@@ -103,27 +105,38 @@ jobs:
           df -h .
           coverage erase
 
+          ulimit -c 0
           PYTEST_ADDOPTS="$STABLE_PYTEST_OPTS --junitxml=$RUNNER_TEMP/backend-core.xml" \
-            make test COVERAGE_RUN_ARGS=--parallel-mode \
-              PYTEST_ARGS='--ignore=test/hummingbot/connector --ignore=test/hummingbot/strategy_v2'
+            timeout -s ABRT -k 15s 12m make test COVERAGE_RUN_ARGS=--parallel-mode \
+              PYTEST_ARGS='--ignore=test/hummingbot/connector --ignore=test/hummingbot/strategy --ignore=test/hummingbot/strategy_v2'
 
-      # Run Strategy V2 in a fresh interpreter to isolate it from the earlier tests.
+      # Keep strategy tests out of the long-lived core interpreter.
+      - name: Run stable strategy tests
+        timeout-minutes: 7
+        run: |
+          ulimit -c 0
+          PYTEST_ADDOPTS="$STABLE_PYTEST_OPTS --junitxml=$RUNNER_TEMP/backend-strategy.xml" \
+            timeout -s ABRT -k 15s 5m make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/strategy
+
       - name: Run stable Strategy V2 tests
         timeout-minutes: 10
         run: |
+          ulimit -c 0
           PYTEST_ADDOPTS="$STABLE_PYTEST_OPTS --junitxml=$RUNNER_TEMP/backend-strategy-v2.xml" \
-            make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/strategy_v2
+            timeout -s ABRT -k 15s 8m make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/strategy_v2
 
       - name: Run stable connector tests
         timeout-minutes: 15
         run: |
+          ulimit -c 0
           PYTEST_ADDOPTS="$STABLE_PYTEST_OPTS --junitxml=$RUNNER_TEMP/backend-connectors.xml" \
-            make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/connector
+            timeout -s ABRT -k 15s 12m make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/connector
 
       - name: Combine coverage and check for skipped tests
         run: |
           coverage combine
-          python - "$RUNNER_TEMP/backend-core.xml" "$RUNNER_TEMP/backend-strategy-v2.xml" "$RUNNER_TEMP/backend-connectors.xml" <<'PY'
+          python - "$RUNNER_TEMP/backend-core.xml" "$RUNNER_TEMP/backend-strategy.xml" \
+            "$RUNNER_TEMP/backend-strategy-v2.xml" "$RUNNER_TEMP/backend-connectors.xml" <<'PY'
           import sys
           from xml.etree import ElementTree
 

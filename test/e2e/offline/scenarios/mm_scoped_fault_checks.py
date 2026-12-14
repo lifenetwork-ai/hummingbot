@@ -26,19 +26,27 @@ def degraded(harness):
     return (state, ledger) if recovery.get('isolated') and working and not state['recovery_state'].get('halt') else None
 
 
-def pending_ids(harness):
-    rows = [r['order']['clOrdId'] for r in harness.ledger()['requests'] if r.get('injected_submission_busy')]
+def pending_ids(ledger):
+    rows = [r['order']['clOrdId'] for r in ledger['requests'] if r.get('injected_submission_busy')]
     assert rows and len(rows) == len(set(rows)), 'Unknown POST was repeated'
     return set(rows)
 
 
 def retained(harness, identities):
-    assert pending_ids(harness) == identities, 'A new BUY escaped quarantine admission'
-    rows = json.loads(harness.sql("SELECT COALESCE(json_agg(t),'[]') FROM (SELECT id,creation_pending,exchange_order_id "
-                                  "FROM orders WHERE creation_pending) t"))
-    assert {r['id'] for r in rows} == identities
-    assert all(r['creation_pending'] and r['exchange_order_id'] is None for r in rows)
-    assert not harness.ledger()['unknown']
+    def settled():
+        ledger = harness.ledger()
+        assert pending_ids(ledger) == identities, 'A new BUY escaped quarantine admission'
+        assert not ledger['unknown'], ledger['unknown']
+        rows = json.loads(harness.sql("SELECT COALESCE(json_agg(t),'[]') FROM (SELECT id,last_status,exchange_order_id "
+                                      "FROM orders WHERE creation_pending) t"))
+        assert all(r['exchange_order_id'] is None for r in rows), rows
+        buys = {r['id'] for r in rows if r['last_status'] == 'PendingBuy'}
+        assert buys == identities, (identities, rows)
+        # A funded SELL can be live at the venue before its ACK commits locally.
+        assert all(r['last_status'] in ('PendingBuy', 'PendingSell') for r in rows), rows
+        return len(rows) == len(identities)
+
+    poll(settled, timeout=10, description='only the original quarantined BUYs remain pending after SELL settlement')
 
 
 def rollover(harness):
@@ -52,7 +60,7 @@ def rollover(harness):
     harness.mm_command(port, 'start', wait=False, market_mode='spot', selection='random',
                        duration_mode='until_stopped')
     before, _ = poll(lambda: degraded(harness), timeout=60, description='unknown BUY and working SELL before timed rollover')
-    identities = pending_ids(harness)
+    identities = pending_ids(harness.ledger())
     first_generation = before['mm_session']['generation']
 
     def renewed():
@@ -83,7 +91,7 @@ def disconnect(harness):
     harness.mm_command(port, 'start', wait=False, market_mode='spot', selection='fixed',
                        profile_id='follow_market', duration_mode='until_stopped')
     before, _ = poll(lambda: degraded(harness), timeout=60, description='managed-key quarantine before Disconnect')
-    identities = pending_ids(harness)
+    identities = pending_ids(harness.ledger())
     connector = 'okx'
     payload = dict(expected_version=slot(harness, port, connector)['version'],
                    expected_control_version=harness.state()['control_version'])
@@ -140,7 +148,7 @@ def oom(harness):
     harness.mm_command(port, 'start', wait=False, market_mode='spot', selection='fixed',
                        profile_id='follow_market', duration_mode='until_stopped')
     before, ledger = poll(lambda: degraded(harness), timeout=60, description='unknown BUY and working SELL before cgroup OOM')
-    identities = pending_ids(harness)
+    identities = pending_ids(harness.ledger())
     sale = next(row for row in ledger['orders'] if row['side'] == 'sell' and row['state'] == 'live')
     harness.control(fill=dict(clOrdId=sale['clOrdId'], amount='.01', fee='.000001'), duplicate=True)
     poll(lambda: harness.sql('SELECT count(*) FROM trade_fills') == '1',
