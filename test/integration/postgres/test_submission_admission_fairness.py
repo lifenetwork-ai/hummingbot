@@ -3,6 +3,8 @@ import asyncio
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from decimal import Decimal
 from test.integration.postgres.test_ownership import accept_native_order, assistant, owned as owned_fixture
 from test.integration.postgres.test_performance import report
@@ -88,22 +90,53 @@ def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
         assert db.get(SubmissionAttempt, 'requested').state in ('possibly_sent', 'uncertain')
 
 
+def _tracking_read(statement):
+    return 'FROM market_states' in statement or 'JOIN market_states' in statement
+
+
+@contextmanager
+def _pause_intent_sql(native, matches, probe=None):
+    """Signal the engine from the first matching SQL call without borrowing another recorder worker."""
+    reached = native.loop.create_future()
+    release = threading.Event()
+    claimed = threading.Lock()
+
+    def hold(connection, cursor, statement, *args):
+        if matches(statement) and claimed.acquire(blocking=False):
+            assert threading.current_thread() is not threading.main_thread()
+            result = probe() if probe else None
+            native.loop.call_soon_threadsafe(reached.set_result, result)
+            assert release.wait(4), 'Engine did not release the paused intent SQL'
+
+    async def wait(*tasks):
+        done, _ = await asyncio.wait([reached, *tasks], timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        for task in tasks:
+            if task in done:
+                await task
+                pytest.fail('Admission finished before the expected SQL barrier')
+        assert reached in done, 'Admission did not reach the expected SQL barrier'
+        return reached.result()
+
+    event.listen(native.engine, 'before_cursor_execute', hold)
+    try:
+        yield wait, release
+    finally:
+        release.set()
+        event.remove(native.engine, 'before_cursor_execute', hold)
+
+
 @pytest.mark.parametrize(('after_probe', 'final_state'), [
     ('send', 'acknowledged'), ('stop', 'terminal'), ('cancel', 'rejected'),
 ])
 @pytest.mark.parametrize('read', ['authority', 'tracking'])
 def test_slow_intent_read_keeps_engine_live_until_durable_admission(native, after_probe, final_state, read):
-    delayed, release = threading.Event(), threading.Event()
+    # A probe waiting in the default executor would starve the SQL it needs to observe.
+    native.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
     order_id = 'slow-intent'
     original_reply = native.transport.call.side_effect
 
-    def hold_checkpoint(connection, cursor, statement, parameters, context, executemany):
-        match = ('AS pending_intents' in statement if read == 'authority'
-                 else 'FROM market_states' in statement or 'JOIN market_states' in statement)
-        if match and not delayed.is_set():
-            assert threading.current_thread() is not threading.main_thread()
-            delayed.set()
-            release.wait(1.5)
+    def matches(statement):
+        return 'AS pending_intents' in statement if read == 'authority' else _tracking_read(statement)
 
     async def venue(request):
         with native.manager.get_new_session() as db:
@@ -125,41 +158,35 @@ def test_slow_intent_read_keeps_engine_live_until_durable_admission(native, afte
         port = server.addresses[0][1]
 
         def probe():
-            assert delayed.wait(2)
             return probe_health(port, '/live')
 
-        checking = asyncio.create_task(asyncio.to_thread(probe))
-        await asyncio.sleep(0)
-        with session_order_scope(native.session.id, native.session.generation):
-            order = asyncio.create_task(native.market._create_order(
-                TradeType.BUY, order_id, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
-        try:
-            healthy, detail = await checking
-            assert healthy, detail
-            native.transport.call.assert_not_awaited()
-            with native.manager.get_new_session() as db:
-                assert db.get(Order, order_id) is None and db.get(SubmissionAttempt, order_id) is None
-            if after_probe == 'stop':
-                native.owner.begin_shutdown()
-            elif after_probe == 'cancel':
-                order.cancel()
-                await asyncio.sleep(0)
-                assert not order.done() and order in native.owner.submission_tasks
-        finally:
-            release.set()
-            results = await asyncio.gather(order, return_exceptions=True)
-            await server.cleanup()
+        with _pause_intent_sql(native, matches, probe) as (wait, release):
+            with session_order_scope(native.session.id, native.session.generation):
+                order = asyncio.create_task(native.market._create_order(
+                    TradeType.BUY, order_id, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
+            try:
+                healthy, detail = await wait(order)
+                assert healthy, detail
+                native.transport.call.assert_not_awaited()
+                with native.manager.get_new_session() as db:
+                    assert db.get(Order, order_id) is None and db.get(SubmissionAttempt, order_id) is None
+                if after_probe == 'stop':
+                    native.owner.begin_shutdown()
+                elif after_probe == 'cancel':
+                    order.cancel()
+                    await asyncio.sleep(0)
+                    assert not order.done() and order in native.owner.submission_tasks
+            finally:
+                release.set()
+                results = await asyncio.gather(order, return_exceptions=True)
+                await server.cleanup()
         if after_probe == 'cancel':
             assert isinstance(results[0], asyncio.CancelledError)
         else:
             assert results == [None]
 
-    event.listen(native.engine, 'before_cursor_execute', hold_checkpoint)
-    try:
-        with patch.object(native.transport.call, 'side_effect', venue):
-            native.loop.run_until_complete(exercise())
-    finally:
-        event.remove(native.engine, 'before_cursor_execute', hold_checkpoint)
+    with patch.object(native.transport.call, 'side_effect', venue):
+        native.loop.run_until_complete(exercise())
     sent = after_probe == 'send'
     assert native.transport.call.await_count == int(sent)
     with native.manager.get_new_session() as db:
@@ -173,12 +200,8 @@ def test_slow_intent_read_keeps_engine_live_until_durable_admission(native, afte
 
 
 def test_cancel_during_intent_fence_does_not_retry_a_confirmed_rollback(native):
-    attempting, release = threading.Event(), threading.Event()
-
-    def hold_fence(connection, cursor, statement, parameters, context, executemany):
-        if 'FOR SHARE NOWAIT' in statement and not attempting.is_set():
-            attempting.set()
-            release.wait(1.5)
+    def matches(statement):
+        return 'FOR SHARE NOWAIT' in statement
 
     async def exercise():
         with native.engine.connect() as blocker:
@@ -187,7 +210,7 @@ def test_cancel_during_intent_fence_does_not_retry_a_confirmed_rollback(native):
                 order = asyncio.create_task(native.market._create_order(
                     TradeType.BUY, 'busy-cancel', 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
             try:
-                assert await asyncio.to_thread(attempting.wait, 2)
+                await wait(order)
                 order.cancel()
                 await asyncio.sleep(0)
                 assert not order.done()
@@ -201,11 +224,8 @@ def test_cancel_during_intent_fence_does_not_retry_a_confirmed_rollback(native):
                     order.cancel()
                     await asyncio.gather(order, return_exceptions=True)
 
-    event.listen(native.engine, 'before_cursor_execute', hold_fence)
-    try:
+    with _pause_intent_sql(native, matches) as (wait, release):
         native.loop.run_until_complete(exercise())
-    finally:
-        event.remove(native.engine, 'before_cursor_execute', hold_fence)
     native.transport.call.assert_not_awaited()
     with native.manager.get_new_session() as db:
         assert db.query(Order).count() == db.query(SubmissionAttempt).count() == 0
@@ -216,23 +236,18 @@ def test_cancel_during_intent_fence_does_not_retry_a_confirmed_rollback(native):
 
 @pytest.mark.parametrize('stage', ['checkpoint', 'insert'])
 def test_slow_intent_rolls_back_if_original_owner_lock_disappears(native, stage):
-    reading, release = threading.Event(), threading.Event()
     order = InFlightOrder('lost-lock', 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
                           Decimal('5'), time.time(), Decimal('10'))
     native.market._order_tracker.start_tracking_order(order)
 
-    def hold_worker(connection, cursor, statement, parameters, context, executemany):
-        matches = ('FROM market_states' in statement or 'JOIN market_states' in statement
-                   if stage == 'checkpoint' else statement.startswith('INSERT INTO orders'))
-        if matches and not reading.is_set():
-            reading.set()
-            release.wait(1.5)
+    def matches(statement):
+        return _tracking_read(statement) if stage == 'checkpoint' else statement.startswith('INSERT INTO orders')
 
     async def exercise():
         with session_order_scope(native.session.id, native.session.generation):
             admitting = asyncio.create_task(native.owner.admit_order(native.market, order))
         try:
-            assert await asyncio.to_thread(reading.wait, 2)
+            await wait(admitting)
             native.owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
             native.owner.connection.commit()
         finally:
@@ -240,11 +255,8 @@ def test_slow_intent_rolls_back_if_original_owner_lock_disappears(native, stage)
         with pytest.raises(OwnershipLost):
             await admitting
 
-    event.listen(native.engine, 'before_cursor_execute', hold_worker)
-    try:
+    with _pause_intent_sql(native, matches) as (wait, release):
         native.loop.run_until_complete(exercise())
-    finally:
-        event.remove(native.engine, 'before_cursor_execute', hold_worker)
     assert native.owner.lost and not native.manager.persistence_healthy
     native.transport.call.assert_not_awaited()
     with native.manager.get_new_session() as db:
@@ -494,20 +506,13 @@ def test_cancelled_batch_leader_before_write_releases_peers_to_retry(native):
 
 @pytest.mark.parametrize('interrupt', ['cancel-peer', 'lose-ownership'])
 def test_intent_batch_drains_after_cancellation_or_ownership_loss(native, interrupt):
-    entered, proceed = threading.Event(), threading.Event()
-
-    def hold_snapshot(connection, cursor, statement, *args):
-        if ('FROM market_states' in statement or 'JOIN market_states' in statement) and not entered.is_set():
-            entered.set()
-            assert proceed.wait(2)
-
     async def burst():
         with session_order_scope(native.session.id, native.session.generation):
             tasks = [asyncio.create_task(native.market._create_order(
                 TradeType.BUY, f'interrupted-{i}', 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
                 for i in range(4)]
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            await wait(*tasks)
             native.transport.call.assert_not_awaited()
             if interrupt == 'cancel-peer':
                 tasks[1].cancel()
@@ -517,17 +522,14 @@ def test_intent_batch_drains_after_cancellation_or_ownership_loss(native, interr
                 native.owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
                 native.owner.connection.commit()
         finally:
-            proceed.set()
+            release.set()
             outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         if interrupt == 'cancel-peer':
             assert isinstance(outcomes[1], asyncio.CancelledError)
         assert not native.owner.submission_tasks and not native.owner.submission_admission.locked()
 
-    event.listen(native.engine, 'before_cursor_execute', hold_snapshot)
-    try:
+    with _pause_intent_sql(native, _tracking_read) as (wait, release):
         native.loop.run_until_complete(burst())
-    finally:
-        event.remove(native.engine, 'before_cursor_execute', hold_snapshot)
     with native.manager.get_new_session() as db:
         if interrupt == 'cancel-peer':
             sent = {json.loads(call.args[0].data)['clOrdId'] for call in native.transport.call.await_args_list}
