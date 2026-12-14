@@ -169,6 +169,65 @@ def managed_native(owned, expiry_code=None, *, perpetual=False, side=TradeType.B
     owned.loop.run_until_complete(exchange._web_assistants_factory.close())
 
 
+@pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_step_expiry_retires_unsent_intent_with_one_free_connection(owned, monkeypatch, perpetual, side):
+    from hummingbot.core.order_submission_guard import SessionSubmissionBlocked
+    from hummingbot.model.order import Order
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    owner = owned.owner
+    authorize = owner.authorize_rest
+    read = owner._execute_owner_read
+    entered, release = threading.Event(), threading.Event()
+    blocked = False
+    reader = None
+
+    def hold_owner_read(*args):
+        entered.set()
+        assert release.wait(10)
+        return read(*args)
+
+    async def expire_before_send(request):
+        nonlocal reader, blocked
+        # The intent is durable, but the profile expires before the final send gate.
+        with owned.engine.begin() as db:
+            db.execute(text("UPDATE bot_state SET mm_session=jsonb_set(mm_session, '{step_expires_at}', '1')"))
+        monkeypatch.setattr(owner, '_execute_owner_read', hold_owner_read)
+        reader = asyncio.create_task(owner._read_owner_async(identity_only=True))
+        assert await asyncio.to_thread(entered.wait, 3)
+        pool = owned.engine.pool
+        for _ in range(pool.size() - pool.checkedout() - 1):
+            stack.enter_context(owned.engine.connect())
+        assert pool.size() - pool.checkedout() == 1
+        try:
+            return await authorize(request)
+        except SessionSubmissionBlocked:
+            blocked = True
+            raise
+
+    monkeypatch.setattr(owner, 'authorize_rest', expire_before_send)
+    with ExitStack() as stack:
+        try:
+            fixture = contextmanager(managed_native.__wrapped__)(owned, perpetual=perpetual, side=side)
+            _, _, _, transport = stack.enter_context(fixture)
+        finally:
+            release.set()
+            if reader is not None:
+                owned.loop.run_until_complete(reader)
+        transport.call.assert_not_awaited()
+    assert blocked
+    assert owned.manager.persistence_healthy
+    assert owner.allow_new_orders and 'auto-order' not in owner.active_intents
+    assert not owned.store.read()['recovery_state'].get('halt')
+    with owned.manager.get_new_session() as db:
+        order = db.get(Order, 'auto-order')
+        attempt = db.get(SubmissionAttempt, 'auto-order')
+        assert order.last_status == 'OrderFailure' and not order.creation_pending
+        assert attempt.state == 'terminal'
+        assert attempt.payload_hash is None and attempt.deadline_ms is None and attempt.receipt is None
+
+
 @pytest.mark.parametrize('guard', [None, 'credential_operation', 'manual_halt'])
 def test_verified_stopped_handover_releases_only_prior_runtime_fence(owned, monkeypatch, guard):
     from test.integration.postgres.test_recovery_uncertain import seed_uncertain

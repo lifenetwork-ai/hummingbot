@@ -1313,8 +1313,10 @@ class BotOwnership:
                 await self._require_recovery_async('An order submission did not finish with a durable acknowledgment.')
                 return True
             return False
-        if (not isinstance(exception, (MarketReadinessBlocked, QuoteRefreshRequired)) or identity not in self.active_intents
-                or order.executed_amount_base or order.order_fills):
+        # A profile can expire after preparation. Fence ownership in the rejection
+        # transaction so a busy owner session never needs a second pool checkout.
+        if (not isinstance(exception, (MarketReadinessBlocked, QuoteRefreshRequired, SessionSubmissionBlocked))
+                or identity not in self.active_intents or order.executed_amount_base or order.order_fills):
             return self.order_failed(connector, order, exception)
         recorder = MarketsRecorder.service_recorder_for(connector)
         if recorder is None or recorder is not self._order_recorder():

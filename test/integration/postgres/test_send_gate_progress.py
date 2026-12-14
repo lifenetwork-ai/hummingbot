@@ -1433,14 +1433,43 @@ def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(na
     assert not native.store.read()['recovery_state'].get('halt')
 
 
+@pytest.mark.parametrize('conflict', ['owner_lock_lost', 'possibly_sent'])
+def test_step_expiry_cannot_release_intent_without_ownership_and_no_send_proof(owned, conflict):
+    from hummingbot.core.order_submission_guard import SessionSubmissionBlocked, resolve_order_failure
+
+    order = intent(owned, order_type=OrderType.LIMIT_MAKER)
+    identity = order.client_order_id
+    if conflict == 'possibly_sent':
+        seed_sent_attempt(owned, identity)
+        # The durable marker must prevail even if the local set is stale.
+        owned.owner.sent_intents.remove(identity)
+    else:
+        owned.owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
+        owned.owner.connection.commit()
+
+    assert owned.loop.run_until_complete(resolve_order_failure(
+        owned.market, order, SessionSubmissionBlocked('expired step')))
+    assert identity in owned.owner.active_intents
+    assert not owned.owner.allow_new_orders
+    with owned.manager.get_new_session() as db:
+        assert db.get(Order, identity).creation_pending
+        expected_state = 'possibly_sent' if conflict == 'possibly_sent' else 'prepared'
+        assert db.get(SubmissionAttempt, identity).state == expected_state
+
+
 @pytest.mark.parametrize('committed', [False, True])
-def test_failed_local_rejection_commit_keeps_the_reservation_and_closes_admission(native, committed, caplog):
+@pytest.mark.parametrize('rejection', ['quote', 'step_expiry'])
+def test_failed_local_rejection_commit_keeps_the_reservation_and_closes_admission(native, committed, rejection, caplog):
     identity = 'uncertain-rejection'
     authorize = native.owner.authorize_rest
     commit_attempts = []
 
     async def authorize_after_readiness_changes(request):
-        native.owner.mm_quote_check = MagicMock(side_effect=QuoteRefreshRequired('spread_policy_quote_rejected'))
+        if rejection == 'step_expiry':
+            with native.engine.begin() as db:
+                db.execute(text("UPDATE bot_state SET mm_session=jsonb_set(mm_session, '{step_expires_at}', '1')"))
+        else:
+            native.owner.mm_quote_check = MagicMock(side_effect=QuoteRefreshRequired('spread_policy_quote_rejected'))
         return await authorize(request)
 
     def locate_rejection(connection, cursor, statement, parameters, context, executemany):
