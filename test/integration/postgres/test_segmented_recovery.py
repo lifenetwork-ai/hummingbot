@@ -92,6 +92,31 @@ def recovery_host(store, owner):
 
 
 @pytest.mark.asyncio
+async def test_each_proof_write_reads_the_locked_command_once(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    row, data, venue = begin(store, owner, size=1)
+    reads = MagicMock(wraps=store.get)
+    monkeypatch.setattr(store, 'get', reads)
+
+    async def save(before, after, entries):
+        reads.reset_mock()
+        store.save_proof_progress(owner, row, data, before, after, entries)
+        assert reads.call_count == 1
+
+    async def lookup(keys, watermark):
+        return store.checkpoint_fill_rows(keys, watermark)
+
+    proof = await verify_segment(data, {'okx': venue}, lookup, None, save)
+    assert proof['verified'] and evidence_count(store) == 2
+    reads.reset_mock()
+    store.defer_proof(owner, row, 'recovery_timeout')
+    assert reads.call_count == 1
+    saved = store.get(row['id'])['result']['_private']
+    assert saved['proof']['scan'] == 2 and saved['read_retries'] == 1
+
+
+@pytest.mark.asyncio
 async def test_10001_native_fills_review_and_fresh_reset_across_jobs(recovering, monkeypatch):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     store, owner = recovering

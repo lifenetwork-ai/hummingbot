@@ -9,6 +9,7 @@ import time
 from contextlib import nullcontext
 from contextvars import copy_context
 from copy import deepcopy
+from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
 
@@ -16,6 +17,7 @@ from aiohttp import ClientError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 
+from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
     OKXOrderNotFoundError,
@@ -87,39 +89,114 @@ def eligible(context):
     return bool(common and (opening or closing))
 
 
+@dataclass(frozen=True, slots=True)
+class _OrderEvidence:
+    exchange_id: str
+    updated_ms: int
+    state: OrderState
+    filled: Decimal
+
+
+def _observe_evidence(order, raw, state, filled, *, history_changed=False):
+    # Keep the strongest authenticated observation across pending polls. It is
+    # a lower bound for proof, never an execution or a durable acknowledgement.
+    stamp = venue_update_ms(raw)
+    if stamp is None:
+        raise IOError('Missing venue order update time')
+    latest = _OrderEvidence(str(raw['ordId']), stamp, state, filled)
+    previous = getattr(order, '_recovery_evidence', None)
+    if previous is not None:
+        if latest.exchange_id != previous.exchange_id:
+            raise SubmissionBlocked('recovery_order_identity_mismatch')
+        if (stamp < previous.updated_ms or filled < previous.filled
+                or previous.state in (OrderState.CANCELED, OrderState.FILLED) and state != previous.state):
+            # Even an out-of-order partial fill disproves a zero-fill cancel.
+            # Keep the quantity floor without reopening or backdating the order.
+            if filled > previous.filled:
+                order._recovery_evidence = _OrderEvidence(previous.exchange_id, previous.updated_ms,
+                                                          previous.state, filled)
+            raise IOError('recovery_order_history_changed' if history_changed else 'The venue order proof regressed')
+    order._recovery_evidence = latest
+    if history_changed:
+        raise IOError('recovery_order_history_changed')
+    return latest
+
+
 def proof_covers_local(order, status, trades):
     observed = {trade.trade_id: trade for trade in trades}
     if not order.order_fills.keys() <= observed.keys():
         raise IOError('Newer native fills are not yet visible in the REST proof')
     if order.current_state in (OrderState.FILLED, OrderState.CANCELED) and status.new_state != order.current_state:
         raise IOError('The REST proof is older than native terminal evidence')
+    latest = getattr(order, '_recovery_evidence', None)
+    if latest is not None:
+        evidence = status.misc_updates or {}
+        stamp = evidence.get('venue_update_ms') or venue_update_ms(evidence.get('venue_order') or {})
+        if (status.exchange_order_id != latest.exchange_id or status.new_state != latest.state
+                or stamp is None or stamp < latest.updated_ms
+                or sum(trade.fill_base_amount for trade in trades) < latest.filled):
+            raise IOError('Newer order evidence arrived during verification')
     for identity, local in order.order_fills.items():
         if not observed[identity].same_economics(local):
             raise SubmissionBlocked('recovery_fill_conflict')
 
 
 def decode_order_evidence(connector, order, actual, *, native_order_type='post_only'):
-    size, filled = Decimal(str(actual['sz'])), Decimal(str(actual['accFillSz']))
+    size = Decimal(str(actual['sz']))
+    mode = 'cross' if connector.name == 'okx_perpetual' else 'cash'
     if connector.name == 'okx_perpetual':
         size = connector._format_size_to_amount(order.trading_pair, size)
-        filled = connector._format_size_to_amount(order.trading_pair, filled)
     if (actual.get('clOrdId') != order.client_order_id or not actual.get('ordId')
+            or actual.get('tdMode', mode) != mode
             or actual.get('instId') != order.trading_pair + ('-SWAP' if connector.name == 'okx_perpetual' else '')
             or actual.get('side') != order.trade_type.name.lower() or actual.get('ordType') != native_order_type
             or Decimal(str(actual['px'])) != order.price or size != order.amount
-            or not filled.is_finite() or not 0 <= filled <= order.amount
             or order.exchange_order_id and str(actual['ordId']) != order.exchange_order_id):
         raise SubmissionBlocked('recovery_order_identity_mismatch')
     if connector.name == 'okx_perpetual':
         side = 'long' if (order.trade_type.name == 'BUY') == (order.position.name == 'OPEN') else 'short'
         if actual.get('posSide') != side:
             raise SubmissionBlocked('recovery_position_side_mismatch')
+    return _decode_order_progress(connector, order, actual)
+
+
+def _decode_order_progress(connector, order, actual):
+    filled = Decimal(str(actual['accFillSz']))
+    if connector.name == 'okx_perpetual':
+        filled = connector._format_size_to_amount(order.trading_pair, filled)
+    if not filled.is_finite() or not 0 <= filled <= order.amount:
+        raise SubmissionBlocked('recovery_order_identity_mismatch')
     state = {'live': OrderState.OPEN, 'partially_filled': OrderState.PARTIALLY_FILLED,
              'filled': OrderState.FILLED, 'canceled': OrderState.CANCELED,
              'mmp_canceled': OrderState.CANCELED}.get(actual.get('state'))
-    if state is None or state == OrderState.FILLED and filled != order.amount:
+    if (state is None or state == OrderState.FILLED and filled != order.amount
+            or state == OrderState.OPEN and filled != 0
+            or state == OrderState.PARTIALLY_FILLED and not 0 < filled < order.amount
+            or state == OrderState.CANCELED and filled == order.amount):
         raise SubmissionBlocked('recovery_order_state_invalid')
     return state, filled
+
+
+def observe_managed_update(connector, order, update):
+    """Retain a private or polled observation even while another proof is in flight."""
+    raw = (update.misc_updates or {}).get('venue_order')
+    if not isinstance(raw, dict):
+        return None
+    # A sparse push for an already bound order can disprove a stale poll,
+    # but cannot by itself authorize a terminal write.
+    sparse = 'sz' not in raw or 'px' not in raw
+    if sparse and (not order.exchange_order_id or raw.get('ordId') != order.exchange_order_id
+                   or raw.get('clOrdId') != order.client_order_id):
+        return None
+    try:
+        decode = _decode_order_progress if sparse else decode_order_evidence
+        state, filled = decode(connector, order, raw)
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        return None  # Incomplete pushes still require the signed status and fills read.
+    if state != update.new_state or str(raw['ordId']) != update.exchange_order_id:
+        raise IOError('Inconsistent venue order update')
+    observation = _observe_evidence(order, raw, state, filled)
+    return None if sparse else observation
 
 
 async def read_terminal_order_history(connector, order):
@@ -207,6 +284,7 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     else:
         first = first_terminal_history
         first_state, first_filled = decode_order_evidence(connector, order, first)
+    _observe_evidence(order, first, first_state, first_filled)
     # The identity is positive evidence; the tracker still receives state only
     # after complete trade proof. This also enables the native fills endpoint.
     order.update_exchange_order_id(str(first['ordId']))
@@ -250,11 +328,11 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     else:
         raise SubmissionBlocked('recovery_fill_scope_limit')
     last, state, filled = await status()
-    if history_used and (first_state, first_filled) != (state, filled):
-        raise IOError('recovery_order_history_changed')
-    if str(first['ordId']) != str(last['ordId']) or sum((t.fill_base_amount for t in observed.values()), Decimal(0)) != filled:
+    history_changed = history_used and (first_state, first_filled) != (state, filled)
+    latest = _observe_evidence(order, last, state, filled, history_changed=history_changed)
+    if sum((t.fill_base_amount for t in observed.values()), Decimal(0)) != filled:
         raise IOError('recovery_fill_coverage_incomplete')
-    updated_ms = int(last['uTime'])
+    updated_ms = latest.updated_ms
     update = OrderUpdate(order.trading_pair, updated_ms / 1000, state, order.client_order_id, order.exchange_order_id,
                          {'venue_order': last, 'venue_update_ms': updated_ms})
     return update, list(observed.values())
@@ -785,32 +863,30 @@ class AutomaticOrderRecovery:
         task = asyncio.current_task()
         self.owner.terminal_tasks.add(task)
         try:
+            observation = observe_managed_update(connector, order, update)
             async with self.terminal_slots:
                 self.owner.require_owner_connection()
                 self._require_terminal_recorder(recorder)
                 evidence = update.misc_updates or {}
                 from_history = evidence.get('spot_terminal_history') is True
                 raw = deepcopy(evidence.get('venue_order'))
-                if isinstance(raw, dict) and not from_history:
-                    try:
+                if observation is not None and not from_history and observation.filled == order.executed_amount_base:
+                    durable, snapshot = await self._read_durable_fills(
+                        order.client_order_id, list(order.order_fills.values()), missing_ok=True)
+                    if durable:
+                        await self._terminal_fence(recorder)
+                        proof_covers_local(order, update, snapshot)
                         state, filled = decode_order_evidence(connector, order, raw)
-                    except (KeyError, ValueError, ArithmeticError):
-                        state, filled = None, None
-                    if state == update.new_state and filled == order.executed_amount_base:
-                        durable, snapshot = await self._read_durable_fills(
-                            order.client_order_id, list(order.order_fills.values()), missing_ok=True)
-                        if durable:
-                            await self._terminal_fence(recorder)
-                            proof_covers_local(order, update, snapshot)
-                            state, filled = decode_order_evidence(connector, order, raw)
-                            if state != update.new_state or filled != order.executed_amount_base:
-                                raise IOError('Native terminal evidence changed during durable read')
-                            order._managed_terminal_proved = True
-                            return update
+                        if state != update.new_state or filled != order.executed_amount_base:
+                            raise IOError('Native terminal evidence changed during durable read')
+                        order._managed_terminal_proved = True
+                        return update
                 await self._terminal_fence(recorder)
                 proof, trades = await asyncio.wait_for(read_order_proof(
                     connector, order, terminal_history=acknowledged_managed_order(order),
                     first_terminal_history=raw if from_history else None), timeout=10)
+                if proof.new_state not in (OrderState.CANCELED, OrderState.FILLED):
+                    raise IOError('Waiting for terminal venue evidence')
                 async with self.owner.order_write_scope():
                     await self._terminal_fence(recorder)
                     proof_covers_local(order, proof, trades)

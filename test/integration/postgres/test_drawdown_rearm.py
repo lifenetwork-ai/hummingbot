@@ -12,6 +12,7 @@ from test.integration.postgres.test_managed_service import call
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
 from test.integration.postgres.test_segmented_recovery import complete_proof, recovery_host
 from test.integration.postgres.test_service import eventually, start_service, terminate, wait_for_startup
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -65,6 +66,42 @@ def seed_drawdown(store, *, existing_binding=True):
                    strategy_checkpoints={CONFIG: checkpoint})
         db.execute(update(BotState).values(recovery_state=row, mm_session=session.model_dump(mode='json')))
     return checkpoint
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('changed', [False, True])
+async def test_drawdown_finalization_reuses_only_an_unchanged_locked_ledger(recovering, monkeypatch, changed):
+    from hummingbot.model import checkpoint_recovery
+    from hummingbot.model.bot_state_store import ControlConflict
+    from hummingbot.model.order import Order
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    seed_drawdown(store.state, existing_binding=False)
+    assert store.state.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=0,
+                               status={'phase': 'halted', 'running': False}, save_balances=False)
+    store.request(drawdown_rearm.CHECK, 'ledger', {'expected_version': 0}, ADMIN, 'ledger')
+    row = store.claim(owner)
+    snapshot = store.operation_snapshot(row['payload'])
+    proof = await complete_proof(store, owner, row, snapshot, Venue(0))
+    hashes = Mock(wraps=checkpoint_recovery._stream_ledger_hash)
+    monkeypatch.setattr(checkpoint_recovery, '_stream_ledger_hash', hashes)
+    marks = Mock(side_effect=lambda: {key: (Decimal('103'), int(time.time() * 1000))
+                                      for key in drawdown_rearm.markets_for_marks(snapshot)})
+    if changed:
+        with store.engine.begin() as db:
+            db.execute(update(Order).values(last_update_timestamp=Order.last_update_timestamp + 1))
+        with pytest.raises(ControlConflict) as error:
+            store.finish_drawdown(owner, row, snapshot, proof, marks)
+        assert error.value.code == 'recovery_state_changed'
+        marks.assert_not_called()
+        hashes.assert_called_once()
+    else:
+        assert store.finish_drawdown(owner, row, snapshot, proof, marks)
+        marks.assert_called_once()
+        hashes.assert_not_called()
+    assert store.state.read()['recovery_state']['halt'] and not owner.allow_new_orders
 
 
 @pytest.mark.asyncio

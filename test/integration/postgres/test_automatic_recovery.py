@@ -3,7 +3,7 @@ import asyncio
 import json
 import threading
 import time
-from contextlib import ExitStack, asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from decimal import Decimal
 from test.integration.postgres.test_ownership import owned as owned_fixture
 from types import SimpleNamespace
@@ -1392,6 +1392,58 @@ def test_native_transfer_order_preserves_basis_across_a_crash(owned):
     assert held.cum_fees_quote == Decimal('.03')
 
 
+@pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('source', ['rest', 'websocket'])
+def test_stale_zero_cancel_cannot_retire_a_partially_filled_order(owned, perpetual, side, source):
+    from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+    from hummingbot.model.order import Order
+    from hummingbot.model.trade_fill import TradeFill
+
+    with contextmanager(managed_native.__wrapped__)(owned, perpetual=perpetual, side=side) as native:
+        context, exchange, recorder, transport = native
+        order = exchange.in_flight_orders['auto-order']
+        raw = dict(clOrdId=order.client_order_id, ordId='123', instId='BTC-USDT-SWAP' if perpetual else 'BTC-USDT',
+                   side=side.name.lower(), posSide=('long' if side == TradeType.BUY else 'short') if perpetual else 'net',
+                   ordType='post_only', px='100', sz='10' if perpetual else '.1', accFillSz='4' if perpetual else '.04',
+                   cTime='1700000000000', uTime='1700000001000', state='canceled', tdMode='cross' if perpetual else 'cash')
+        old = dict(raw, accFillSz='0', uTime='1700000000500')
+        fill = dict(tradeId='late', ordId='123', instId=raw['instId'], side=raw['side'], posSide=raw['posSide'],
+                    fillSz=raw['accFillSz'], fillPx='100', fee='-.01', feeCcy='USDT', ts=raw['uTime'])
+
+        def notify(row):
+            update = OrderUpdate(order.trading_pair, int(row['uTime']) / 1000, OrderState.CANCELED,
+                                 order.client_order_id, '123', {'venue_order': row, 'venue_update_ms': int(row['uTime'])})
+            context.loop.run_until_complete(exchange._order_tracker.process_order_update(update))
+
+        with patch.object(exchange, '_request_order_update', AsyncMock()) as status, \
+                patch.object(exchange, '_request_order_fills', AsyncMock()) as trades:
+            status.side_effect = [dict(code='0', data=[row]) for row in (raw if source == 'rest' else old, old)]
+            trades.return_value = dict(code='0', data=[])
+            if source == 'rest':
+                core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+                context.loop.run_until_complete(context.owner.automatic_recovery.step(core, force=True))
+            else:
+                notify(raw)
+            assert not getattr(order, '_managed_terminal_proved', False)
+            assert order.client_order_id in exchange.in_flight_orders
+            status.side_effect = None
+            status.return_value = dict(code='0', data=[old])
+            notify(old)  # A later poll must not bypass the pending proof via the zero-fill fast path.
+            assert order._terminal_proof_pending and order.client_order_id in exchange.in_flight_orders
+            with context.manager.get_new_session() as db:
+                assert db.get(Order, order.client_order_id).last_status != 'OrderCancelled'
+                assert not db.query(TradeFill).count()
+            status.return_value = dict(code='0', data=[raw])
+            trades.return_value = dict(code='0', data=[fill])
+            notify(raw)
+        assert order.current_state == OrderState.CANCELED and order.executed_amount_base == Decimal('.04')
+        with context.manager.get_new_session() as db:
+            assert db.get(Order, order.client_order_id).last_status == 'OrderCancelled'
+            assert db.query(TradeFill).one().amount == Decimal('.04')
+        assert transport.call.await_count == 1 and not context.store.read()['recovery_state'].get('halt')
+
+
 def test_cancel_terminal_waits_for_the_complete_fill_set_then_persists_before_retiring(managed_native):
     from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
     from hummingbot.model.trade_fill import TradeFill
@@ -1462,6 +1514,52 @@ def test_terminal_update_can_retry_after_postgres_pool_exhaustion(managed_native
         context.loop.run_until_complete(exchange._order_tracker.process_order_update(update))
         read.assert_not_awaited()
     assert order.current_state is OrderState.CANCELED and not order._terminal_proof_pending
+    assert not context.store.read()['recovery_state'].get('halt')
+
+
+@pytest.mark.parametrize('arrival', ['before_read', 'during_read', 'before_write', 'late_partial', 'sparse'])
+def test_newer_fill_observation_blocks_stale_cancel(managed_native, arrival):
+    from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+
+    context, exchange, _, _ = managed_native
+    order = exchange.in_flight_orders['auto-order']
+    order.update_exchange_order_id('123')
+    raw = dict(clOrdId='auto-order', ordId='123', instId='BTC-USDT', side='buy', tdMode='cash',
+               ordType='post_only', px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='canceled')
+    partial = arrival in ('before_read', 'late_partial', 'sparse')
+    stamp = 1700000000500 if arrival == 'late_partial' else 1700000002000
+    newer = dict(raw, accFillSz='.04', uTime=str(stamp), state='partially_filled' if partial else 'canceled')
+    if arrival == 'sparse':
+        del newer['px'], newer['sz']
+    signal = OrderUpdate('BTC-USDT', stamp / 1000, OrderState.PARTIALLY_FILLED if partial else OrderState.CANCELED,
+                         'auto-order', '123', {'venue_order': newer, 'venue_update_ms': stamp})
+    cancel = OrderUpdate('BTC-USDT', 1700000001, OrderState.CANCELED, 'auto-order', '123',
+                         {'venue_order': raw} if arrival == 'before_write' else None)
+    tracker = exchange._order_tracker
+    apply_update = tracker._apply_native_order_update
+
+    async def write(*args):
+        if arrival == 'before_write':
+            await tracker.process_order_update(signal)
+        await apply_update(*args)
+
+    async def read(*args, **kwargs):
+        if arrival == 'during_read' or arrival == 'late_partial' and status.await_count == 2:
+            await tracker.process_order_update(signal)
+        return {'code': '0', 'data': [raw]}
+
+    async def run():
+        if arrival in ('before_read', 'sparse'):
+            await tracker.process_order_update(signal)
+        await tracker.process_order_update(cancel)
+
+    with patch.object(tracker, '_apply_native_order_update', write), \
+            patch.object(exchange, '_request_order_update', AsyncMock(side_effect=read)) as status, \
+            patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})):
+        context.loop.run_until_complete(run())
+    assert order.client_order_id in exchange.in_flight_orders and order._terminal_proof_pending
+    assert not getattr(order, '_managed_terminal_proved', False)
+    assert status.await_count <= 2
     assert not context.store.read()['recovery_state'].get('halt')
 
 

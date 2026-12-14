@@ -124,7 +124,7 @@ class RecoveryStore:
             state = self._state(connection)
             if reasons := drawdown_rearm.blockers(state):
                 raise RecoveryBlocked(reasons[0])
-            snapshot = self.snapshot(connection)
+            snapshot = self.snapshot(connection, checked_snapshot=checked_snapshot)
             if snapshot.get('mode') != 'verified_checkpoint':
                 raise RecoveryBlocked('drawdown_rearm_checkpoint_required')
             if snapshot.get('terminal_orders') or snapshot.get('pending_fill_transfers'):
@@ -455,11 +455,10 @@ class RecoveryStore:
         owner.check_owner()
         try:
             with self.engine.begin() as connection:
-                state, actor = self._operation(connection, owner, row, checking=row['action'] in CHECK_ACTIONS)
+                state, _, current = self._operation(connection, owner, row, checking=row['action'] in CHECK_ACTIONS)
                 if fingerprint({**snapshot, 'state': state}) != after['fingerprint']:
                     _conflict('recovery_state_changed')
                 validate_progress(after, {**snapshot, 'state': state})
-                current = self.get(row['id'], connection)
                 report = deepcopy(current['result'])
                 existing = report['_private'].get('proof')
                 if existing == after:
@@ -488,8 +487,7 @@ class RecoveryStore:
         """Retry verification from its last durable page, with trading stopped."""
         owner.check_owner()
         with self.engine.begin() as connection:
-            state, actor = self._operation(connection, owner, row, checking=row['action'] in CHECK_ACTIONS)
-            current = self.get(row['id'], connection)
+            state, _, current = self._operation(connection, owner, row, checking=row['action'] in CHECK_ACTIONS)
             result = deepcopy(current['result'])
             private = result['_private']
             attempts = private.get('read_retries', 0) + 1
@@ -525,7 +523,7 @@ class RecoveryStore:
                                                               'recovery_not_halted', 'credential_operation_in_progress', 'recovery_pending_mutations')]
         if blockers:
             _conflict(blockers[0])
-        return state, actor
+        return state, actor, current
 
     def _complete_segmented_proof(self, connection, row, snapshot, verification):
         from hummingbot.core.segmented_recovery import validate_progress
@@ -590,7 +588,7 @@ class RecoveryStore:
                     if fingerprint(prepared) != fingerprint(snapshot):
                         _conflict('recovery_state_changed')
                     self._read_venue_locked(connection, read_account)
-                state, actor = self._operation(connection, owner, row, checking=True)
+                state, actor, _ = self._operation(connection, owner, row, checking=True)
                 if not blockers and (not verification.get('verified')
                                      or checkpoint and (plan != snapshot.get('pending_fill_plan', [])
                                                         or verification.get('scope') != 'verified_checkpoint')):
@@ -624,7 +622,7 @@ class RecoveryStore:
         owner.check_owner()
         with ExitStack() as transaction:
             with self._read_for_finalization(transaction, snapshot) as connection:
-                current = self.operation_snapshot(row['payload'], connection)
+                current = self.operation_snapshot(row['payload'], connection, checked_snapshot=snapshot)
                 if (not verification.get('verified') or not verification.get('segmented')
                         or fingerprint(current) != fingerprint(snapshot)):
                     _conflict('recovery_state_changed')
@@ -633,7 +631,7 @@ class RecoveryStore:
                 # rows are stable and the control row is unlocked.
                 # Leave the transaction open through the bounded marks read.
                 marks = self._read_venue_locked(connection, read_marks)
-                state, actor = self._operation(connection, owner, row)
+                state, actor, _ = self._operation(connection, owner, row)
                 if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
                     _conflict('recovery_state_changed')
                 checking = row['action'] == drawdown_rearm.CHECK
@@ -670,7 +668,7 @@ class RecoveryStore:
                     if fingerprint(prepared) != fingerprint(snapshot):
                         _conflict('recovery_state_changed')
                     self._read_venue_locked(connection, read_account)
-                state, actor = self._operation(connection, owner, row)
+                state, actor, _ = self._operation(connection, owner, row)
                 # A segmented reset was confirmed when queued. Its separately
                 # expiring, fresh exchange proof regulates execution duration.
                 confirmed_at = row['created_at'] if prepared is not None and verification.get('segmented') else None

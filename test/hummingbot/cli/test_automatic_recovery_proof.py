@@ -110,7 +110,7 @@ async def test_unknown_send_requires_positive_terminal_history_and_fills(perpetu
     elif case == 'incomplete_fills':
         fill['fillSz'] = '4' if perpetual else '.04'
     elif case == 'changed':
-        second.update(state='canceled')
+        second.update(state='canceled', accFillSz='0')
     rows = [] if case == 'absent' else [row, row] if case == 'duplicate' else [row]
     connector._request_order_update.side_effect = OKXOrderNotFoundError('51603')
     first = None if case == 'unavailable' else {'code': '0', 'data': rows}
@@ -161,7 +161,7 @@ async def test_acknowledged_spot_poll_rechecks_history_once_after_the_fill_read(
 
     async def fills(*args, **kwargs):
         if state_changes:
-            row['state'] = 'canceled'
+            row.update(state='canceled', accFillSz='0')
         return {'code': '0', 'data': [fill]}
 
     connector._request_order_fills = AsyncMock(side_effect=fills)
@@ -177,6 +177,70 @@ async def test_acknowledged_spot_poll_rechecks_history_once_after_the_fill_read(
     connector._request_order_fills.assert_awaited_once()
     assert connector._request_recovery_order_history.await_count == connector._request_order_update.await_count == 2
     assert order.current_state is OrderState.OPEN and not order.order_fills
+
+
+@pytest.mark.asyncio
+async def test_changed_history_retains_higher_fill_before_next_direct_poll():
+    connector, order, status, _ = venue(False)
+    status.update(state='canceled', accFillSz='.04', tdMode='cash', cTime='1700000000000')
+    stale = dict(status, accFillSz='0')
+    connector._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    with pytest.raises(IOError, match='recovery_order_history_changed'):
+        await read_order_proof(connector, order, terminal_history=True, first_terminal_history=stale)
+    status.update(accFillSz='0')
+    with pytest.raises(IOError):
+        await read_order_proof(connector, order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('change', ['older', 'less', 'reopened', 'terminal_changed', 'progress'])
+async def test_direct_order_proof_requires_monotonic_exchange_evidence(perpetual, change):
+    connector, order, first, fill = venue(perpetual)
+    first.update(tdMode='cross' if perpetual else 'cash')
+    last = dict(first, uTime='1700000001001')
+    if change == 'older':
+        last.update(uTime='1700000000999')
+    elif change == 'less':
+        first.update(state='partially_filled', accFillSz='4' if perpetual else '.04')
+        last.update(state='canceled', accFillSz='0')
+    elif change == 'reopened':
+        first.update(state='canceled', accFillSz='0')
+        last.update(state='live', accFillSz='0')
+    elif change == 'terminal_changed':
+        first.update(state='canceled', accFillSz='0')
+    else:
+        first.update(state='live', accFillSz='0')
+    connector._request_order_update = AsyncMock(side_effect=[dict(code='0', data=[row]) for row in (first, last)])
+    connector._request_order_fills = AsyncMock(return_value=dict(code='0', data=[fill] if last['accFillSz'] != '0' else []))
+    if change == 'progress':
+        status, trades = await read_order_proof(connector, order)
+        assert status.new_state == OrderState.FILLED and len(trades) == 1
+    else:
+        with pytest.raises(IOError):
+            await read_order_proof(connector, order)
+        assert not order.order_fills
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('invalid', ['mode', 'live_with_fill', 'empty_partial', 'full_partial', 'full_cancel'])
+async def test_inconsistent_native_evidence_cannot_bind_an_order(perpetual, invalid):
+    connector, order, status, _ = venue(perpetual)
+    if invalid == 'mode':
+        status['tdMode'] = 'isolated' if perpetual else 'cross'
+    elif invalid == 'live_with_fill':
+        status['state'] = 'live'
+    elif invalid == 'full_cancel':
+        status['state'] = 'canceled'
+    else:
+        status['state'] = 'partially_filled'
+        if invalid == 'empty_partial':
+            status['accFillSz'] = '0'
+    with pytest.raises(SubmissionBlocked):
+        await read_order_proof(connector, order)
+    connector._request_order_fills.assert_not_awaited()
+    assert order.exchange_order_id is None
 
 
 @pytest.mark.asyncio

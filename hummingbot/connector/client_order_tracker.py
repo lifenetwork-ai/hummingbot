@@ -489,19 +489,32 @@ class ClientOrderTracker:
                 # Private pushes and background polls cannot prove that the
                 # complete signed fill history was readable during Cleanup.
                 return
-            if (recorder is None or not recorder.order_writes.locked()) and self._late_order_update(tracked_order, order_update):
-                return
-            proved_fills = None
+            terminal_proof = None
             from hummingbot.core.order_submission_guard import (
                 SubmissionBlocked,
                 managed_terminal_order,
                 terminal_proof_conflict,
                 verify_terminal_update,
             )
-            if (order_update.new_state in (OrderState.CANCELED, OrderState.FILLED)
-                    and tracked_order.is_open and managed_terminal_order(tracked_order)):
-                if getattr(tracked_order, '_terminal_proof_active', False):
-                    return  # The in-flight read revalidates the latest complete outcome.
+            terminal = order_update.new_state in (OrderState.CANCELED, OrderState.FILLED)
+            managed = ((terminal or order_update.new_state == OrderState.PARTIALLY_FILLED)
+                       and tracked_order.is_open and managed_terminal_order(tracked_order))
+            if managed and (not terminal or getattr(tracked_order, '_terminal_proof_active', False)):
+                # A pending cancel or an in-flight proof may suppress the state
+                # transition, but it must still account for the reported fills.
+                from hummingbot.core.automatic_recovery import observe_managed_update
+                try:
+                    observe_managed_update(self._connector, tracked_order, order_update)
+                except IOError:
+                    return
+                except SubmissionBlocked as error:
+                    terminal_proof_conflict(str(error))
+                    return
+                if terminal:
+                    return
+            if (recorder is None or not recorder.order_writes.locked()) and self._late_order_update(tracked_order, order_update):
+                return
+            if terminal and managed:
                 tracked_order._terminal_proof_active = True
                 try:
                     order_update = await verify_terminal_update(self._connector, tracked_order, order_update)
@@ -518,7 +531,7 @@ class ClientOrderTracker:
                 if getattr(tracked_order, '_terminal_proof_pending', False):
                     self.logger().info(f"Terminal order evidence verified: order_id={tracked_order.client_order_id}")
                     tracked_order._terminal_proof_pending = False
-                proved_fills = tuple(tracked_order.order_fills)
+                terminal_proof = self._terminal_proof_snapshot(tracked_order)
             okx_terminal = (getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
                             and order_update.new_state in (OrderState.CANCELED, OrderState.FILLED))
             if recorder is None and okx_terminal:
@@ -548,7 +561,7 @@ class ClientOrderTracker:
             if recorder is None:
                 self._apply_order_update(tracked_order, order_update)
             else:
-                await self._apply_native_order_update(recorder, tracked_order, order_update, proved_fills)
+                await self._apply_native_order_update(recorder, tracked_order, order_update, terminal_proof)
         else:
             lost_order = self.fetch_lost_order(
                 client_order_id=order_update.client_order_id, exchange_order_id=order_update.exchange_order_id
@@ -560,14 +573,18 @@ class ClientOrderTracker:
             else:
                 self.logger().debug(f"Order is not/no longer being tracked ({order_update})")
 
-    async def _apply_native_order_update(self, recorder, order, update, proved_fills):
+    @staticmethod
+    def _terminal_proof_snapshot(order):
+        return tuple(order.order_fills), getattr(order, '_recovery_evidence', None)
+
+    async def _apply_native_order_update(self, recorder, order, update, terminal_proof):
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(order.client_order_id):
                 terminal = update.new_state in (OrderState.CANCELED, OrderState.FILLED)
                 cleanup_terminal = terminal and recorder.cleanup_operation_id is not None
                 venue_order = (update.misc_updates or {}).get('venue_order')
                 native_terminal = terminal and (venue_order is not None or update.new_state == OrderState.FILLED)
-                if cleanup_terminal or native_terminal and proved_fills is None:
+                if cleanup_terminal or native_terminal and terminal_proof is None:
                     # The tracker publishes updated totals only after the fill
                     # transaction commits. Keep polling while signed fills lag.
                     if (not self._terminal_fills_complete(order, update)
@@ -580,7 +597,7 @@ class ClientOrderTracker:
                 # An unchanged observation needs neither a recorder turn nor
                 # a staged copy. A new venue ID and terminal proofs still
                 # follow the normal ordered path.
-                if (proved_fills is None and order.current_state is update.new_state
+                if (terminal_proof is None and order.current_state is update.new_state
                         and (update.exchange_order_id is None or update.exchange_order_id == order.exchange_order_id)):
                     order.observe_venue_update(update)
                     return
@@ -591,8 +608,9 @@ class ClientOrderTracker:
                     if (current is not order or self._late_order_update(order, update)
                             or (retry_open and not order.is_pending_create)):
                         return False
-                    if proved_fills is not None and tuple(order.order_fills) != proved_fills:
-                        # Let normal polling obtain a proof with the new fills.
+                    if terminal_proof is not None and self._terminal_proof_snapshot(order) != terminal_proof:
+                        # Evidence can change while waiting for the recorder lock.
+                        order._managed_terminal_proved = False
                         order._terminal_proof_pending = True
                         return False
                     return True

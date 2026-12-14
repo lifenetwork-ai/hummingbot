@@ -89,6 +89,21 @@ async def test_recovery_close_keeps_a_draining_task_when_the_deadline_expires():
 
 
 @pytest.mark.asyncio
+async def test_sparse_private_cancel_requires_signed_status_even_when_no_fills_are_reported(monkeypatch):
+    recovery, owner, connector, order, update, threads, _ = setup(monkeypatch)
+    del update.misc_updates['venue_order']['sz']
+
+    async def unavailable(*args, **kwargs):
+        raise IOError('Signed status unavailable')
+
+    monkeypatch.setattr(module, 'read_order_proof', unavailable)
+    with pytest.raises(IOError, match='Signed status unavailable'):
+        await recovery.terminal_update(connector, order, update)
+    assert not threads and not owner.terminal_tasks
+    assert not getattr(order, '_managed_terminal_proved', False)
+
+
+@pytest.mark.asyncio
 async def test_terminal_read_services_loop_before_database_returns(monkeypatch):
     recovery, owner, connector, order, update, threads, closed = setup(monkeypatch)
     in_read, release = threading.Event(), threading.Event()
@@ -192,7 +207,8 @@ async def test_terminal_read_uses_detached_fee_snapshot_then_rejects_changed_nat
     trade = TradeUpdate('one-fill', order.client_order_id, order.exchange_order_id, order.trading_pair,
                         1700000001, Decimal('100'), Decimal('.1'), Decimal('10'), AddedToCostTradeFee())
     order.update_with_trade_update(trade)
-    update.misc_updates['venue_order']['accFillSz'] = '.1'
+    update.misc_updates['venue_order'].update(state='filled', accFillSz='.1')
+    update = update._replace(new_state=OrderState.FILLED)
     in_read, release = threading.Event(), threading.Event()
     fees = []
 
