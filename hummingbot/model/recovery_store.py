@@ -732,13 +732,13 @@ class RecoveryStore:
                 self.access.audit(connection, actor=actor, action='recovery_position_repaired', outcome='succeeded',
                                   operation_id=row['id'], request_id=row['result']['_private']['request_id'],
                                   details=dict(position_id=change['id'], amount=change['after']['amount'], pair=change['pair']))
-            for item in snapshot.get('pending_fill_transfers', []):
-                self.access.audit(connection, actor=actor, action='recovery_pending_fill_applied', outcome='succeeded',
-                                  operation_id=row['id'], request_id=row['result']['_private']['request_id'],
-                                  target_id=item['id'], connector='okx', exchange='okx',
-                                  environment=snapshot['checkpoint']['payload']['environment']['mode'],
-                                  reason_code='verified_native_fill',
-                                  details=dict(pair=item['pair'], order_id=item['id'], stage='pending_fills_applied'))
+            if transfers := snapshot.get('pending_fill_transfers'):
+                events = [dict(target_id=item['id'], details=dict(pair=item['pair'], order_id=item['id'],
+                                                                  stage='pending_fills_applied')) for item in transfers]
+                self.access.audit_many(connection, events, actor=actor, action='recovery_pending_fill_applied',
+                                       outcome='succeeded', operation_id=row['id'], request_id=row['result']['_private']['request_id'],
+                                       connector='okx', exchange='okx', environment=snapshot['checkpoint']['payload']['environment']['mode'],
+                                       reason_code='verified_native_fill')
             # This is an operator-confirmed, complete venue/financial proof. It
             # may establish the first incremental baseline; ordinary Start may
             # never certify a pre-existing ledger in its place.
@@ -793,7 +793,7 @@ class RecoveryStore:
             _conflict('recovery_uncertain_order_scope')
 
     def _finish_uncertain_reset(self, connection, state, row, snapshot, verification, check, actor):
-        from hummingbot.model.recovery_uncertain import apply_change
+        from hummingbot.model.recovery_uncertain import apply_changes
         candidates, changes = self._verified_uncertain_change(snapshot, verification)
         preview = check['result']
         if changes != (preview.get('proposed_uncertain_orders') or [preview.get('proposed_uncertain_order')]):
@@ -808,16 +808,17 @@ class RecoveryStore:
             reason = 'operator_reviewed_price_rejection'
         elif halted_order:
             reason = 'operator_reviewed_transport_absence'
+        apply_changes(connection, candidates, timestamp)
+        events = []
         for candidate, change in zip(candidates, changes):
-            apply_change(connection, candidate, timestamp)
-            self.access.audit(connection, actor=actor, action='recovery_order_repaired', outcome='succeeded',
-                              operation_id=row['id'], request_id=row['result']['_private']['request_id'],
-                              target_id=change['id'], connector='okx', exchange='okx', environment=environment,
-                              reason_code=('operator_reviewed_transport_absence'
-                                           if candidate.get('transport_receipt_missing') or candidate.get('receipt_http_status') == 504
-                                           else reason),
-                              details=dict(order_id=change['id'], pair=change['pair'], amount=change['amount'],
-                                           stage='uncertain_submission_retired'))
+            missing = candidate.get('transport_receipt_missing') or candidate.get('receipt_http_status') == 504
+            events.append(dict(target_id=change['id'],
+                               reason_code='operator_reviewed_transport_absence' if missing else reason,
+                               details=dict(order_id=change['id'], pair=change['pair'], amount=change['amount'],
+                                            stage='uncertain_submission_retired')))
+        self.access.audit_many(connection, events, actor=actor, action='recovery_order_repaired', outcome='succeeded',
+                               operation_id=row['id'], request_id=row['result']['_private']['request_id'],
+                               connector='okx', exchange='okx', environment=environment)
         recovery = deepcopy(state['recovery_state'])
         recovery.pop('automatic_recovery', None)
         if snapshot.get('pending_fill_transfers'):

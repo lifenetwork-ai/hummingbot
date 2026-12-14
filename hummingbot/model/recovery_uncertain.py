@@ -1,5 +1,7 @@
 """Local proof and atomic retirement of reviewed, expired OKX Spot orders."""
-from sqlalchemy import func, select, update
+from functools import cache, partial
+
+from sqlalchemy import exists, func, select, tuple_, update
 
 from hummingbot.connector.okx_order_status import OKXPriceLimitOrderRejection, order_rejection_reason
 from hummingbot.core.automatic_recovery import eligible
@@ -27,7 +29,20 @@ def _require(condition):
         raise RecoveryBlocked('recovery_uncertain_order_scope')
 
 
-def _matches_session_window(db, bot_id, scope, original, created, deadline):
+def _step_event(db, bot_id, session_id, generation, *, step=None, after=None, profile=None):
+    events = select(MMEvent.id, MMEvent.new_profile, MMEvent.payload).where(
+        MMEvent.bot_id == bot_id, MMEvent.session_id == session_id, MMEvent.generation == generation)
+    if step is None:
+        events = events.where(MMEvent.event_type == 'step_started')
+    else:
+        events = events.where(
+            MMEvent.event_type == 'step_changed', MMEvent.id > after,
+            MMEvent.old_profile == profile, MMEvent.new_profile == profile,
+            MMEvent.payload.contains(dict(step_index=step, status='running')))
+    return db.execute(events.order_by(MMEvent.id.desc()).limit(1)).first()
+
+
+def _matches_session_window(step_event, scope, original, created, deadline):
     session_id, generation = original
     current = scope.get('generation')
     if (scope.get('id') != session_id or not session_id or type(generation) is not int
@@ -50,9 +65,7 @@ def _matches_session_window(db, bot_id, scope, original, created, deadline):
         return False
     # Stop advances the generation without changing the step. A restart can
     # also skip elapsed steps, so look up the original activated generation.
-    events = select(MMEvent.id, MMEvent.new_profile, MMEvent.payload).where(
-        MMEvent.bot_id == bot_id, MMEvent.session_id == session_id, MMEvent.generation == generation)
-    activation = db.execute(events.where(MMEvent.event_type == 'step_started').order_by(MMEvent.id.desc()).limit(1)).first()
+    activation = step_event(session_id, generation)
     if activation is None or activation.payload.get('status') != 'running' or activation.payload.get('started_at') != started:
         return False
     index, ended_at = activation.payload.get('step_index'), activation.payload.get('step_expires_at')
@@ -73,11 +86,7 @@ def _matches_session_window(db, bot_id, scope, original, created, deadline):
         # transition for the actual send step can extend the activation window.
         if not activation.new_profile:
             return False
-        repeat = db.execute(events.where(
-            MMEvent.event_type == 'step_changed', MMEvent.id > activation.id,
-            MMEvent.old_profile == activation.new_profile, MMEvent.new_profile == activation.new_profile,
-            MMEvent.payload.contains(dict(step_index=send_step, status='running')),
-        ).order_by(MMEvent.id.desc()).limit(1)).first()
+        repeat = step_event(session_id, generation, step=send_step, after=activation.id, profile=activation.new_profile)
         if repeat is None or type(repeat.payload.get('step_index')) is not int or repeat.payload.get('started_at') != started:
             return False
         ended_at = repeat.payload.get('step_expires_at')
@@ -130,8 +139,18 @@ def _previous_stopped_session(db, state, original, created_ms, deadline, *, fail
 
 def candidates(db, state, bindings, checkpoint, anchor, identities):
     try:
-        pending = db.execute(select(Order.id).where(Order.creation_pending.is_(True)).limit(len(identities) + 1)).scalars().all()
-        _require(set(pending) == set(identities))
+        orders = {row['id']: row for row in db.execute(select(Order).where(
+            Order.creation_pending.is_(True)).limit(len(identities) + 1)).mappings()}
+        _require(len(orders) == len(identities) and orders.keys() == set(identities))
+        attempts = {row['order_id']: row for row in db.execute(select(SubmissionAttempt).where(
+            SubmissionAttempt.order_id.in_(identities))).mappings()}
+        _require(attempts.keys() == orders.keys())
+        _require(not db.scalar(select(exists().where(TradeFill.order_id.in_(identities)))))
+        # Each identity must have exactly one pending event. A missing event
+        # cannot be offset by a duplicate for another member of the batch.
+        timeline = db.execute(select(OrderStatus.order_id, OrderStatus.status).where(
+            OrderStatus.order_id.in_(identities)).limit(len(orders) + 1)).all()
+        _require(len(timeline) == len(orders) and dict(timeline) == {key: row['last_status'] for key, row in orders.items()})
         tracker_rows = db.execute(select(MarketState).limit(101)).mappings().all()
         _require(len(tracker_rows) <= 100)
         live = [(row, key, value) for row in tracker_rows for key, value in row['saved_state'].items()
@@ -142,17 +161,18 @@ def candidates(db, state, bindings, checkpoint, anchor, identities):
             _require(sum(identity in row['saved_state'] for row in tracker_rows) == 1)
         failed_start = supports_failed_start_order_review(state, identities)
         halted_rollover = supports_halted_order_review(state, identities)
-        return [_candidate(db, state, bindings, checkpoint, anchor, identity, *trackers[identity],
-                           failed_start=failed_start, halted_rollover=halted_rollover)
+        # Share only raw events within this snapshot. Check each send window independently.
+        step_event = cache(partial(_step_event, db, state['bot_id']))
+        return [_candidate(db, state, bindings, checkpoint, anchor, orders[identity], attempts[identity], *trackers[identity],
+                           step_event=step_event, failed_start=failed_start, halted_rollover=halted_rollover)
                 for identity in identities]
     except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
         raise RecoveryBlocked('recovery_uncertain_order_scope') from None
 
 
-def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, raw, *, failed_start, halted_rollover):
-    order = db.execute(select(Order).where(Order.id == identity)).mappings().one_or_none()
-    attempt = db.execute(select(SubmissionAttempt).where(SubmissionAttempt.order_id == identity)).mappings().one_or_none()
-    _require(order is not None and attempt is not None and attempt['state'] == 'uncertain')
+def _candidate(db, state, bindings, checkpoint, anchor, order, attempt, tracker_row, raw, *, step_event, failed_start, halted_rollover):
+    identity = order['id']
+    _require(attempt['state'] == 'uncertain')
     context, receipt = attempt['context'], attempt['receipt']
     _require(eligible(context) and context.get('bot_id') == state['bot_id']
              and context.get('config_file_path') == order['config_file_path'] == state['config_file_path']
@@ -200,7 +220,7 @@ def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, r
         else:
             _require(side == 'BUY' and not state['recovery_state'].get('halt'))
         session = _previous_stopped_session(db, state, context['session'], created, deadline, failed_start=failed_start)
-    _require(_matches_session_window(db, state['bot_id'], session, context['session'], created, deadline))
+    _require(_matches_session_window(step_event, session, context['session'], created, deadline))
     if now - deadline < SETTLEMENT_GRACE_MS:
         raise RecoveryBlocked('recovery_uncertain_order_wait')
     amount, price = decimal(order['amount']), decimal(order['price'])
@@ -218,9 +238,6 @@ def _candidate(db, state, bindings, checkpoint, anchor, identity, tracker_row, r
                  and native.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL)
                  and native.amount == amount and native.price == price
                  and not native.executed_amount_base and not native.executed_amount_quote and not native.order_fills)
-    _require(not db.execute(select(TradeFill.order_id).where(TradeFill.order_id == identity).limit(1)).first())
-    timeline = db.execute(select(OrderStatus.status).where(OrderStatus.order_id == identity).limit(2)).scalars().all()
-    _require(timeline == [PENDING_STATUS[side]])
     candidate = dict(id=identity, pair=pair, side=side, amount=str(amount), price=str(price), created_ms=created,
                      deadline_ms=deadline, market_state_id=tracker_row['id'], tracker_digest=digest(raw),
                      credential_fingerprint=context['credential_fingerprint'])
@@ -237,18 +254,25 @@ def change_for(candidate):
             'evidence': 'expired_submission_and_reconciled_exchange'}
 
 
-def apply_change(db, candidate, timestamp):
-    identity, tracker_id = candidate['id'], candidate['market_state_id']
-    saved = dict(db.scalar(select(MarketState.saved_state).where(MarketState.id == tracker_id)))
-    if digest(saved.get(identity)) != candidate['tracker_digest']:
+def apply_changes(db, candidates, timestamp):
+    """The caller holds the ledger locks until repairs and audits commit together."""
+    from hummingbot.model.recovery_terminal import retire_tracked_orders
+
+    expected = [(item['id'], PENDING_STATUS[item['side']]) for item in candidates]
+    ids = {identity for identity, _ in expected}
+    if not ids or len(ids) != len(expected) or any(item['market_state_id'] is None for item in candidates):
         raise RecoveryBlocked('recovery_state_changed')
-    saved.pop(identity)
-    order = db.execute(update(Order).where(Order.id == identity, Order.creation_pending.is_(True),
-                                           Order.last_status == PENDING_STATUS[candidate['side']], Order.exchange_order_id.is_(None))
-                       .values(creation_pending=False, last_status='OrderFailure', last_update_timestamp=timestamp))
-    attempt = db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity,
-                                                         SubmissionAttempt.state == 'uncertain').values(state='rejected'))
-    if order.rowcount != 1 or attempt.rowcount != 1:
+    orders = db.execute(update(Order).where(
+        tuple_(Order.id, Order.last_status).in_(expected), Order.creation_pending.is_(True),
+        Order.exchange_order_id.is_(None), Order.position_applied.is_(False)
+    ).values(creation_pending=False, last_status='OrderFailure', last_update_timestamp=timestamp).returning(Order.id))
+    if set(orders.scalars()) != ids:
         raise RecoveryBlocked('recovery_state_changed')
-    db.execute(OrderStatus.__table__.insert().values(order_id=identity, status='OrderFailure', timestamp=timestamp))
-    db.execute(update(MarketState).where(MarketState.id == tracker_id).values(saved_state=saved))
+    attempts = db.execute(update(SubmissionAttempt).where(
+        SubmissionAttempt.order_id.in_(ids), SubmissionAttempt.state == 'uncertain'
+    ).values(state='rejected').returning(SubmissionAttempt.order_id))
+    if set(attempts.scalars()) != ids:
+        raise RecoveryBlocked('recovery_state_changed')
+    db.execute(OrderStatus.__table__.insert().values([
+        dict(order_id=identity, status='OrderFailure', timestamp=timestamp) for identity, _ in expected]))
+    retire_tracked_orders(db, candidates)

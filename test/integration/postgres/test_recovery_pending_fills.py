@@ -1,5 +1,6 @@
 """Review committed Spot fills missing their native position application."""
 from decimal import Decimal
+from test.integration.postgres.test_performance import queries
 from test.integration.postgres.test_recovery_terminal_metadata import (
     record_uncertain_cancellation,
     recovering as _recovering,
@@ -7,9 +8,11 @@ from test.integration.postgres.test_recovery_terminal_metadata import (
 )
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.orm import Session
 
+from hummingbot.core.recovery import RecoveryBlocked
+from hummingbot.model import recovery_pending_fills
 from hummingbot.model.executors import Executors
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
@@ -26,13 +29,13 @@ from hummingbot.model.trade_fill import TradeFill
 recovering = _recovering
 
 
-def seed_pending(store, **options):
-    orders = seed_terminal_work(store, count=3, fills=1, **options)
+def seed_pending(store, *, count=2, **options):
+    orders = seed_terminal_work(store, count=count + 1, fills=1, **options)
     fee = dict(fee_type='AddedToCost', percent='0', percent_token='USDT',
                flat_fees=[dict(token='USDT', amount='.1')])
     with store.engine.begin() as db:
         checkpoint = db.execute(select(RuntimeCheckpoint)).mappings().one()
-        db.execute(update(Position).where(Position.id == 'spot').values(side='SELL', amount=3, breakeven_price=120))
+        db.execute(update(Position).where(Position.id == 'spot').values(side='SELL', amount=count + 1, breakeven_price=120))
         with Session(bind=db) as session:
             db.execute(update(RuntimeCheckpoint).values(financial_hash=financial_hash(session)))
         tracker = db.execute(select(MarketState)).mappings().one()
@@ -82,6 +85,69 @@ def assert_pending_applied(store, identities):
         assert db.scalar(select(Position.amount).where(Position.id == 'spot')) == 1
 
 
+@pytest.mark.parametrize('phase', ['read', 'write', 'conflict', 'plan'])
+def test_pending_batch_stays_bounded_and_atomic(recovering, monkeypatch, phase):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    ids = seed_pending(store, count=8)[1:]
+    if phase == 'plan':
+        with store.engine.begin() as db:
+            db.execute(text("""INSERT INTO submission_attempts(order_id, state, context)
+                SELECT 'old-' || i, 'terminal', jsonb_build_object('executor', jsonb_build_object('id', 'archived-' || i))
+                FROM generate_series(1, 10000) AS i"""))
+            db.execute(text("""INSERT INTO runtime_journal(event_key, kind, order_id, applied, payload)
+                SELECT 'hold:archived-' || i, 'hold', NULL, true, '{}'::jsonb FROM generate_series(1, 10000) AS i"""))
+            db.execute(text('ANALYZE submission_attempts'))
+            db.execute(text('ANALYZE runtime_journal'))
+    snapshot = store.snapshot()
+    assert [item['id'] for item in snapshot['pending_fill_transfers']] == ids
+    assert Decimal(snapshot['pending_fill_plan'][0]['after']['amount']) == 1
+
+    def exercise():
+        with store.engine.begin() as db, Session(bind=db) as session:
+            store._lock_checkpoint_proof(db, snapshot)
+            checkpoint = session.get(RuntimeCheckpoint, 'life_mm_profiles.yaml')
+            if phase in ('read', 'plan'):
+                reads = []
+
+                def capture(conn, cursor, statement, parameters, *args):
+                    reads.append((statement, parameters))
+
+                event.listen(db, 'before_cursor_execute', capture)
+                try:
+                    transfers, plan = recovery_pending_fills.candidates(
+                        db, snapshot['state'], snapshot['positions'], snapshot['bindings'], checkpoint,
+                        snapshot['checkpoint']['anchor'])
+                finally:
+                    event.remove(db, 'before_cursor_execute', capture)
+                assert transfers == snapshot['pending_fill_transfers'] and plan == snapshot['pending_fill_plan']
+                if phase == 'read':
+                    assert len(reads) <= 9
+                else:
+                    plans = '\n'.join(line for sql, args in reads for line in db.exec_driver_sql(
+                        'EXPLAIN ' + sql, args).scalars())
+                    assert 'idx_runtime_journal_unapplied_id' in plans
+                    assert 'idx_submission_attempts_executor_id' in plans
+                return
+            if phase == 'conflict':
+                db.execute(update(RuntimeJournal).where(RuntimeJournal.order_id == ids[-1]).values(applied=True))
+            with queries(db) as statements:
+                recovery_pending_fills.apply(session, checkpoint, snapshot, 'test-reset')
+                session.flush()
+            assert len(statements) <= 9
+            assert sorted(db.scalars(select(Order.id).where(Order.id.in_(ids), Order.position_applied.is_(True)))) == ids
+            assert sorted(db.scalars(select(RuntimeJournal.order_id).where(RuntimeJournal.kind == 'applied_order'))) == ids
+            assert db.scalar(select(func.count()).select_from(RuntimeJournal).where(RuntimeJournal.kind == 'hold')) == len(ids)
+
+    if phase == 'conflict':
+        with pytest.raises(RecoveryBlocked, match='recovery_state_changed'):
+            exercise()
+        assert store.snapshot()['ledger_hash'] == snapshot['ledger_hash']
+    else:
+        exercise()
+
+
 @pytest.mark.parametrize('cancel_already_recorded', [False, True])
 def test_unapplied_fills_do_not_require_lifetime_replay(recovering, monkeypatch, cancel_already_recorded):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
@@ -103,7 +169,8 @@ def test_unapplied_fills_do_not_require_lifetime_replay(recovering, monkeypatch,
     assert owner.check_owner()['recovery_state']['halt']
 
 
-@pytest.mark.parametrize('mutation', ['late', 'duplicate_application', 'incomplete', 'later_application', 'unrelated_work'])
+@pytest.mark.parametrize('mutation', ['late', 'duplicate_application', 'incomplete', 'later_application', 'unrelated_work',
+                                      'reused_executor', 'unrelated_executor_collision'])
 def test_unsupported_pending_work_does_not_qualify_for_bounded_recovery(recovering, monkeypatch, mutation):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
@@ -111,7 +178,12 @@ def test_unsupported_pending_work_does_not_qualify_for_bounded_recovery(recoveri
     identities = seed_pending(store)
     with store.engine.begin() as db:
         order_id = identities[1]
-        if mutation == 'late':
+        if mutation in ('reused_executor', 'unrelated_executor_collision'):
+            other = identities[2] if mutation == 'reused_executor' else identities[0]
+            context = db.scalar(select(SubmissionAttempt.context).where(SubmissionAttempt.order_id == other))
+            context['executor']['id'] = 'exec-' + order_id
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == other).values(context=context))
+        elif mutation == 'late':
             payload = db.scalar(select(RuntimeJournal.payload).where(RuntimeJournal.order_id == order_id))
             db.execute(update(RuntimeJournal).where(RuntimeJournal.order_id == order_id)
                        .values(payload={**payload, 'late_application': True}))

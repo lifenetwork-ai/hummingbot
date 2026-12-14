@@ -1,6 +1,6 @@
 """GET-only checks for an expired request, independent of the fill proof."""
 import asyncio
-from functools import partial
+from collections import defaultdict
 
 from hummingbot.connector.exchange.okx.okx_constants import (
     OKX_ORDER_DETAILS_LIMIT_ID,
@@ -17,16 +17,17 @@ PAGE_SIZE = 100
 MAX_PAGES = 20
 
 
-async def verify_uncertain_orders(candidates, readers):
-    return await gather_venue_proof_batches(candidates, partial(verify_uncertain_order, readers=readers),
-                                            concurrency=MAX_RECOVERY_WORKERS)
-
-
 async def verify_uncertain_order(candidate, readers):
+    return (await verify_uncertain_orders([candidate], readers))[0]
+
+
+async def verify_uncertain_orders(candidates, readers):
+    if not candidates:
+        return []
     reader = readers['okx']
-    if credential_fingerprint(reader.connector) != candidate['credential_fingerprint']:
+    credential = credential_fingerprint(reader.connector)
+    if any(credential != item['credential_fingerprint'] for item in candidates):
         raise RecoveryBlocked('exchange_account_mismatch')
-    identity, pair = candidate['id'], candidate['pair']
 
     async def get(route, params):
         try:
@@ -39,17 +40,33 @@ async def verify_uncertain_order(candidate, readers):
             raise RecoveryBlocked('recovery_exchange_unavailable')
         return result
 
-    async def require_missing():
-        result = await get(OKX_ORDER_DETAILS_PATH, {'instId': pair, 'clOrdId': identity})
+    async def require_missing(item):
+        result = await get(OKX_ORDER_DETAILS_PATH, {'instId': item['pair'], 'clOrdId': item['id']})
         if result.get('code') == '51603' and not result['data']:
             return
         if result.get('code') == '0':
             raise RecoveryBlocked('recovery_uncertain_order_found')
         raise RecoveryBlocked('recovery_exchange_unavailable')
 
-    await require_missing()
-    start = max(0, candidate['created_ms'] - SETTLEMENT_GRACE_MS)
-    end = candidate['deadline_ms'] + SETTLEMENT_GRACE_MS
+    # Every order's two detail reads must bracket the entire shared history scan.
+    # Rebuild the evidence on each review, including the final Reset.
+    await gather_venue_proof_batches(candidates, require_missing, concurrency=MAX_RECOVERY_WORKERS)
+    windows = defaultdict(set)
+    for candidate in candidates:
+        start = max(0, candidate['created_ms'] - SETTLEMENT_GRACE_MS)
+        end = candidate['deadline_ms'] + SETTLEMENT_GRACE_MS
+        windows[candidate['pair'], start, end].add(candidate['id'])
+
+    async def check_window(window):
+        pair, start, end = window
+        await _verify_history(get, pair, start, end, windows[window])
+
+    await gather_venue_proof_batches(list(windows), check_window, concurrency=MAX_RECOVERY_WORKERS)
+    await gather_venue_proof_batches(candidates, require_missing, concurrency=MAX_RECOVERY_WORKERS)
+    return [change_for(item) for item in candidates]
+
+
+async def _verify_history(get, pair, start, end, identities):
     params = dict(instType='SPOT', instId=pair, begin=str(start), end=str(end), limit=str(PAGE_SIZE))
     seen = set()
     for _ in range(MAX_PAGES):
@@ -62,7 +79,10 @@ async def verify_uncertain_order(candidate, readers):
         for row in page:
             if not isinstance(row, dict) or row.get('instId') != pair:
                 raise RecoveryBlocked('recovery_exchange_scope_incomplete')
-            if row.get('clOrdId') == identity:
+            client_id = row.get('clOrdId')
+            if client_id is not None and not isinstance(client_id, str):
+                raise RecoveryBlocked('recovery_exchange_scope_incomplete')
+            if client_id in identities:
                 raise RecoveryBlocked('recovery_uncertain_order_found')
             order_id = venue_id(row, 'ordId')
             stamp = row.get('cTime')
@@ -70,7 +90,6 @@ async def verify_uncertain_order(candidate, readers):
                 raise RecoveryBlocked('recovery_exchange_scope_incomplete')
             seen.add(order_id)
         if len(page) < PAGE_SIZE:
-            await require_missing()
-            return change_for(candidate)
+            return
         params['after'] = order_id
     raise RecoveryBlocked('recovery_exchange_scope_incomplete')

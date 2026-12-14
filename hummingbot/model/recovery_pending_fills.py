@@ -3,7 +3,7 @@ import json
 from collections import defaultdict
 from decimal import Decimal
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import and_, exists, or_, select, tuple_, update
 
 from hummingbot.core.automatic_recovery import eligible
 from hummingbot.core.data_type.common import TradeType
@@ -48,38 +48,69 @@ def candidates(connection, state, positions, bindings, checkpoint, anchor, *, de
                     for r in bindings if r['state'] == 'active')
     transfers, scopes = [], defaultdict(list)
     try:
+        orders = {row['id']: row for row in connection.execute(
+            select(Order).where(Order.id.in_(grouped.keys()))).mappings()}
+        attempts = {row['order_id']: row for row in connection.execute(
+            select(SubmissionAttempt).where(SubmissionAttempt.order_id.in_(grouped.keys()))).mappings()}
+        if orders.keys() != grouped.keys() or attempts.keys() != grouped.keys():
+            return None
+        fills, journal_ids = defaultdict(list), defaultdict(list)
+        for fill in connection.execute(select(TradeFill).where(
+                TradeFill.order_id.in_(grouped.keys())).limit(len(rows) + 1)).mappings():
+            fills[fill['order_id']].append(fill)
+        journal = select(TradeFill.order_id, RuntimeJournal.id).select_from(TradeFill).join(
+            RuntimeJournal, fill_identity()).where(TradeFill.order_id.in_(grouped.keys())).limit(len(rows) + 1)
+        for identity, journal_id in connection.execute(journal):
+            journal_ids[identity].append(journal_id)
         for identity, pending in grouped.items():
-            item = _transfer(connection, state, active, checkpoint.payload, identity, pending)
+            item = _transfer(state, active, checkpoint.payload, orders[identity], attempts[identity],
+                             pending, fills[identity], journal_ids[identity])
             transfers.append(item)
             scopes[item['pair']].append(item)
+        if not _unapplied_executors(connection, transfers):
+            return None
+        if not defer_application:
+            # A later same-market transfer makes the stored checkpoint a non-prefix.
+            # Check every pair against its own earliest journal entry.
+            later = [and_(Order.symbol == pair, RuntimeJournal.id > min(
+                fill['journal_id'] for item in items for fill in item['fills'])) for pair, items in scopes.items()]
+            if connection.scalar(select(exists().where(
+                    RuntimeJournal.applied.is_(True), Order.market == 'okx', RuntimeJournal.order_id == Order.id,
+                    RuntimeJournal.kind.in_(('fill', 'applied_order')), or_(*later)))):
+                return None
         plan = []
         for pair, items in scopes.items():
             matching = [p for p in positions if p['connector_name'] == 'okx' and p['trading_pair'] == pair]
             if len(matching) != 1 or any(item['executor']['controller_id'] != matching[0]['controller_id'] for item in items):
                 return None
             if defer_application:
-                # Scoped recovery proves the tail but leaves position application
-                # to native startup reconciliation, including non-prefix fills.
+                # Native startup reconciliation handles non-prefix fills.
                 continue
-            earliest = min(fill['journal_id'] for item in items for fill in item['fills'])
-            # A later same-market transfer would make the stored checkpoint
-            # a non-prefix. Application IDs also cover late-recorded holds.
-            if connection.scalar(select(exists().where(
-                    RuntimeJournal.id > earliest, RuntimeJournal.applied.is_(True),
-                    Order.market == 'okx', Order.symbol == pair, RuntimeJournal.order_id == Order.id,
-                    RuntimeJournal.kind.in_(('fill', 'applied_order'))))):
-                return None
             plan.append(_position_change(matching[0], items))
         return transfers, plan
     except (ValueError, TypeError, ArithmeticError, KeyError, AttributeError, RecoveryBlocked):
         return None
 
 
-def _transfer(connection, state, active, checkpoint, identity, pending):
+def _unapplied_executors(connection, transfers):
+    owners = {item['executor']['id']: item['id'] for item in transfers}
+    if len(owners) != len(transfers):
+        return False
+    # One exact owner per executor across all attempts, including settled history.
+    executor = SubmissionAttempt.context[('executor', 'id')].as_string()
+    matches = connection.execute(select(executor, SubmissionAttempt.order_id).where(
+        executor.in_(owners.keys())).limit(len(owners) + 1)).all()
+    if len(matches) != len(owners) or dict(matches) != owners:
+        return False
+    keys = ['hold:' + key for key in owners] + ['applied-order:' + order for order in owners.values()]
+    return not connection.scalar(select(or_(
+        exists().where(Executors.id.in_(owners.keys())), exists().where(RuntimeJournal.event_key.in_(keys)))))
+
+
+def _transfer(state, active, checkpoint, order, attempt, pending, fills, journal_ids):
     blocked = RecoveryBlocked('recovery_pending_fills_unproven')
-    order = connection.execute(select(Order).where(Order.id == identity)).mappings().one_or_none()
-    attempt = connection.execute(select(SubmissionAttempt).where(SubmissionAttempt.order_id == identity)).mappings().one_or_none()
-    if (not order or not attempt or attempt['state'] != 'terminal' or order['creation_pending']
+    identity = order['id']
+    if (attempt['state'] != 'terminal' or order['creation_pending']
             or order['position_applied'] or order['cleanup_operation_id'] is not None
             or order['market'] != 'okx' or order['config_file_path'] != state['config_file_path']
             or order['order_type'] != 'LIMIT_MAKER' or order['position'] != 'NIL'
@@ -111,17 +142,8 @@ def _transfer(connection, state, active, checkpoint, identity, pending):
     config = PositionExecutorConfig.model_validate(raw_config)
     if (not raw_config.get('id') or not config.mm_session_id or type(config.mm_generation) is not int
             or config.connector_name != 'okx' or config.trading_pair != order['symbol'] or not config.controller_id
-            or config.side.name != side
-            or connection.scalar(select(Executors.id).where(Executors.id == config.id)) is not None
-            or connection.scalar(select(func.count()).select_from(SubmissionAttempt).where(
-                SubmissionAttempt.context['executor']['id'].as_string() == config.id)) != 1
-            or connection.scalar(select(exists().where(RuntimeJournal.event_key.in_(
-                ('hold:' + config.id, 'applied-order:' + identity)))))):
+            or config.side.name != side):
         raise blocked
-    fills = connection.execute(select(TradeFill).where(TradeFill.order_id == identity)
-                               .limit(MAX_PENDING_FILLS + 1)).mappings().all()
-    journal_ids = connection.execute(select(RuntimeJournal.id).join(TradeFill, fill_identity()).where(
-        TradeFill.order_id == identity).limit(MAX_PENDING_FILLS + 1)).scalars().all()
     if len(fills) != len(pending) or sorted(journal_ids) != [row['id'] for row in pending]:
         raise blocked
     by_id = {fill['exchange_trade_id']: fill for fill in fills}
@@ -187,21 +209,31 @@ def apply(session, checkpoint, snapshot, operation_id):
     items = snapshot.get('pending_fill_transfers', [])
     if not items:
         return
+    order_ids = {item['id'] for item in items}
+    fills = [(item['id'], fill['journal_id']) for item in items for fill in item['fills']]
+    if len(order_ids) != len(items) or len(set(fills)) != len(fills) or any(not item['fills'] for item in items):
+        raise RecoveryBlocked('recovery_state_changed')
+    changed = session.execute(update(Order).where(Order.id.in_(order_ids), Order.position_applied.is_(False))
+                              .values(position_applied=True).returning(Order.id))
+    if set(changed.scalars()) != order_ids:
+        raise RecoveryBlocked('recovery_state_changed')
+    applied = session.execute(update(RuntimeJournal).where(
+        tuple_(RuntimeJournal.order_id, RuntimeJournal.id).in_(fills),
+        RuntimeJournal.kind == 'fill', RuntimeJournal.applied.is_(False)
+    ).values(applied=True).returning(RuntimeJournal.order_id, RuntimeJournal.id))
+    if set(applied) != set(fills):
+        raise RecoveryBlocked('recovery_state_changed')
+
+    receipts = []
     for item in items:
         order_id, info = item['id'], item['executor']
-        if session.execute(update(Order).where(Order.id == order_id, Order.position_applied.is_(False))
-                           .values(position_applied=True)).rowcount != 1:
-            raise RecoveryBlocked('recovery_state_changed')
-        ids = [fill['journal_id'] for fill in item['fills']]
-        if session.execute(update(RuntimeJournal).where(RuntimeJournal.id.in_(ids), RuntimeJournal.applied.is_(False))
-                           .values(applied=True)).rowcount != len(ids):
-            raise RecoveryBlocked('recovery_state_changed')
-        session.add(Executors(**info))
-        session.add(RuntimeJournal(event_key='hold:' + info['id'], kind='hold', applied=True,
-                                   payload=dict(executor=info, recovery_operation_id=operation_id)))
-        session.add(RuntimeJournal(event_key='applied-order:' + order_id, kind='applied_order', order_id=order_id, applied=True,
-                                   payload=dict(executor_id=info['id'], order=info['custom_info']['held_position_orders'][0],
-                                                recovery_operation_id=operation_id)))
+        receipts.append(dict(event_key='hold:' + info['id'], kind='hold', order_id=None, applied=True,
+                             payload=dict(executor=info, recovery_operation_id=operation_id)))
+        receipts.append(dict(event_key='applied-order:' + order_id, kind='applied_order', order_id=order_id, applied=True,
+                             payload=dict(executor_id=info['id'], order=info['custom_info']['held_position_orders'][0],
+                                          recovery_operation_id=operation_id)))
+    session.execute(Executors.__table__.insert().values([item['executor'] for item in items]))
+    session.execute(RuntimeJournal.__table__.insert().values(receipts))
     from hummingbot.strategy_v2.utils.perpetual_reduction import basis_checkpoint, restore_basis_checkpoint
     previous_hash = checkpoint.financial_hash
     advance_checkpoints(session, [checkpoint])

@@ -3,6 +3,7 @@ import asyncio
 from datetime import timedelta
 from random import Random
 from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
+from test.integration.postgres.test_performance import queries
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
 from test.integration.postgres.test_recovery_terminal_metadata import seed_terminal_work
 
@@ -14,6 +15,8 @@ from hummingbot.core.admin_identity import AccessDenied, Principal
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
 from hummingbot.core.recovery import RecoveryBlocked, fingerprint
+from hummingbot.model import recovery_uncertain
+from hummingbot.model.admin_access import AdminAuditEvent
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.market_state import MarketState
@@ -380,6 +383,59 @@ def test_failed_replacement_only_reviews_the_previous_stopped_sessions_rejected_
         assert snapshot['state']['recovery_state']['halt']
 
 
+@pytest.mark.parametrize('phase', ['read', 'write', 'conflict', 'mismatched_timeline'])
+def test_bounded_uncertain_batch_preserves_each_order(recovering, monkeypatch, phase):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    ids = seed_uncertain(store, count=8, sell_last=True)
+    payload = {'uncertain_order_ids': ids}
+    snapshot = store.operation_snapshot(payload)
+    candidates = snapshot['uncertain_orders']
+    assert [item['id'] for item in candidates] == ids
+    if phase == 'mismatched_timeline':
+        with store.engine.begin() as db:
+            db.execute(update(OrderStatus).where(OrderStatus.order_id == ids[1]).values(order_id=ids[0]))
+        with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+            store.operation_snapshot(payload)
+        return
+    if phase == 'read':
+        with store.engine.connect() as db, queries(db) as statements:
+            checkpoint = snapshot['checkpoint']
+            assert recovery_uncertain.candidates(
+                db, snapshot['state'], snapshot['bindings'], checkpoint['payload'], checkpoint['anchor'], ids) == candidates
+        assert len(statements) <= 6
+        return
+
+    changes = [recovery_uncertain.change_for(item) for item in candidates]
+    row = dict(payload=payload, id='batch', result={'_private': {'request_id': 'batch'}})
+    check = dict(result={'proposed_uncertain_orders': changes})
+    verification = dict(segmented=True, uncertain_order_changes=changes)
+    monkeypatch.setattr(store, '_finish', lambda *args, **kwargs: None)
+
+    def reset():
+        with store.engine.begin() as db:
+            store._lock_checkpoint_proof(db, snapshot)
+            state = store._state(db, lock=True)
+            if phase == 'conflict':
+                db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == ids[-1]).values(state='terminal'))
+            with queries(db) as statements:
+                store._finish_uncertain_reset(db, state, row, snapshot, verification, check, ADMIN)
+            assert len(statements) <= 6
+            assert sum(sql.startswith('UPDATE market_states ') for sql in statements) == 1
+            assert db.scalar(select(MarketState.saved_state)) == {}
+            assert sorted(db.scalars(select(AdminAuditEvent.target_id).where(AdminAuditEvent.operation_id == 'batch'))) == ids
+            failures = select(OrderStatus.order_id).where(OrderStatus.status == 'OrderFailure', OrderStatus.order_id.in_(ids))
+            assert sorted(db.scalars(failures)) == ids
+
+    if phase == 'conflict':
+        with pytest.raises(RecoveryBlocked, match='recovery_state_changed'):
+            reset()
+        assert store.operation_snapshot(payload)['uncertain_orders'] == candidates
+    else:
+        reset()
+
+
 def test_uncertain_batch_requires_complete_exact_set(recovering, monkeypatch):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
@@ -451,7 +507,7 @@ def test_scoped_sell_review_requires_exact_price_rejection_receipt(recovering, m
         assert db.scalar(select(Order.creation_pending).where(Order.id == identity))
 
 
-@pytest.mark.parametrize('fault', [None, 'current_step', 'different_session', 'future_generation', 'expired_step',
+@pytest.mark.parametrize('fault', [None, 'current_step', 'different_session', 'future_generation', 'expired_step', 'late_second',
                                    'missing_step', 'fixed_sell', 'buy_transport_loss'])
 def test_uncertain_batch_from_earlier_random_step_requires_its_original_send_window(recovering, monkeypatch, fault):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
@@ -468,6 +524,9 @@ def test_uncertain_batch_from_earlier_random_step_requires_its_original_send_win
         original = {**scope, 'step_expires_at': scope['started_at'] + (4 if fault == 'expired_step' else 30)}
         if fault != 'missing_step':
             record_transition(db, store.bot_id, {**original, 'status': 'preparing'}, original, 0)
+        if fault == 'late_second':
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identities[1]).values(
+                deadline_ms=created + 31000))
         step = 0 if fault in ('current_step', 'fixed_sell') else 2
         scope.update(generation=step, step_index=step, step_expires_at=scope['started_at'] + (step + 1) * 30)
         if fault == 'different_session':
@@ -486,8 +545,10 @@ def test_uncertain_batch_from_earlier_random_step_requires_its_original_send_win
         with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
             store.operation_snapshot({'uncertain_order_ids': identities})
     else:
-        snapshot = store.operation_snapshot({'uncertain_order_ids': identities})
+        with store.engine.connect() as db, queries(db) as statements:
+            snapshot = store.operation_snapshot({'uncertain_order_ids': identities}, db)
         assert [item['id'] for item in snapshot['uncertain_orders']] == identities
+        assert sum('FROM mm_events ' in sql for sql in statements) == 1
 
 
 @pytest.mark.parametrize('fault', [None, 'missing_start', 'missing_repeat', 'preparing', 'changed_profile', 'crosses_boundary'])

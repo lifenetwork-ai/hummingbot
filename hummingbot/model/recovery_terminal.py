@@ -200,18 +200,6 @@ def apply_changes(connection, snapshot, changes):
     identities = {row['id'] for row in candidates}
     if len(identities) != len(changes):
         raise RecoveryBlocked('recovery_state_changed')
-    keys = {row['market_state_id'] for row in candidates if row['market_state_id'] is not None}
-    trackers = {}
-    if keys:
-        trackers = {key: dict(saved) for key, saved in connection.execute(
-            select(MarketState.id, MarketState.saved_state).where(MarketState.id.in_(keys)))}
-        for row in candidates:
-            key, identity = row['market_state_id'], row['id']
-            if key is not None:
-                if key not in trackers or digest(trackers[key].get(identity)) != row['tracker_digest']:
-                    raise RecoveryBlocked('recovery_state_changed')
-                trackers[key].pop(identity)
-
     history = _repair_orders(connection, candidates, changes)
     attempts = values(
         column('id', SubmissionAttempt.order_id.type), column('previous', SubmissionAttempt.state.type),
@@ -224,5 +212,22 @@ def apply_changes(connection, snapshot, changes):
         raise RecoveryBlocked('recovery_state_changed')
     if history:
         connection.execute(OrderStatus.__table__.insert().values(history))
+    retire_tracked_orders(connection, candidates)
+
+
+def retire_tracked_orders(connection, candidates):
+    """Remove only the reviewed entries, once per tracker under the recovery locks."""
+    keys = {row['market_state_id'] for row in candidates if row['market_state_id'] is not None}
+    trackers = {}
+    if keys:
+        trackers = {key: dict(saved) for key, saved in connection.execute(
+            select(MarketState.id, MarketState.saved_state).where(MarketState.id.in_(keys)))}
+        for row in candidates:
+            key, identity = row['market_state_id'], row['id']
+            if key is not None:
+                if identity not in trackers.get(key, {}) or digest(trackers[key][identity]) != row['tracker_digest']:
+                    raise RecoveryBlocked('recovery_state_changed')
+                trackers[key].pop(identity)
+
     for key, saved in trackers.items():
         connection.execute(update(MarketState).where(MarketState.id == key).values(saved_state=saved))
