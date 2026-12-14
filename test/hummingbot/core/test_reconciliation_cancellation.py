@@ -158,6 +158,55 @@ async def test_startup_reads_both_open_order_lists_before_touching_orders(readin
 
 
 @pytest.mark.asyncio
+async def test_startup_retries_only_the_open_order_list_that_failed(readiness_startup):
+    item = readiness_startup
+    item.connector.ready = True
+    perpetual = SimpleNamespace(ready=True, in_flight_orders={})
+    item.core.connector_manager.connectors['okx_perpetual'] = perpetual
+    spot_reads = perpetual_reads = 0
+
+    async def open_orders(connector):
+        nonlocal spot_reads, perpetual_reads
+        if connector is item.connector:
+            spot_reads += 1
+        else:
+            perpetual_reads += 1
+            if perpetual_reads < 3:
+                raise OSError('GET returned HTTP status is 429.')
+        return []
+
+    item.owner._open_orders.side_effect = open_orders
+    await item.owner.reconcile(item.core)
+    assert (spot_reads, perpetual_reads) == (1, 3)
+    assert item.owner.allow_new_orders
+
+
+@pytest.mark.asyncio
+async def test_startup_refreshes_a_stale_successful_open_order_list(readiness_startup, monkeypatch):
+    item = readiness_startup
+    item.connector.ready = True
+    perpetual = SimpleNamespace(ready=True, in_flight_orders={})
+    item.core.connector_manager.connectors['okx_perpetual'] = perpetual
+    monkeypatch.setattr('hummingbot.core.bot_ownership.OPEN_ORDER_PAGE_TIMEOUT_SECONDS', 0)
+    spot_reads = 0
+
+    async def open_orders(connector):
+        nonlocal spot_reads
+        if connector is item.connector:
+            spot_reads += 1
+            if spot_reads == 2:
+                return [{'clOrdId': 'untracked-on-fresh-read'}]
+        return []
+
+    item.owner._open_orders.side_effect = open_orders
+    with pytest.raises(UntrackedOpenOrders):
+        await item.owner.reconcile(item.core)
+    assert spot_reads == 2
+    assert not item.owner.allow_new_orders
+    item.owner._refresh_orders.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_startup_refreshes_later_order_list_after_waiting_for_cancel_visibility(readiness_startup, monkeypatch):
     item = readiness_startup
     item.connector.ready = True

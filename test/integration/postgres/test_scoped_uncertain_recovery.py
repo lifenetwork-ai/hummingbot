@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from aiohttp import ClientPayloadError
 from sqlalchemy import event, text
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
@@ -704,6 +705,71 @@ def test_slow_venue_proof_does_not_delay_a_sibling_commit(managed_native, scoped
     ):
         context.loop.run_until_complete(exercise())
     assert transport.call.await_count == 1 and not recovery.active
+
+
+@pytest.mark.parametrize('scoped', [False, True])
+def test_truncated_venue_proof_preserves_sibling_commit(managed_native, scoped):
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    context, exchange, recorder, transport = managed_native
+    if scoped:
+        isolate(context, exchange, recorder)
+    clone_pending(context, 'later-order')
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    sibling_started, release_sibling = asyncio.Event(), asyncio.Event()
+
+    async def status(order):
+        if order.client_order_id == 'auto-order':
+            await sibling_started.wait()
+            asyncio.get_running_loop().call_later(.05, release_sibling.set)
+            raise ClientPayloadError('truncated order-status response')
+        sibling_started.set()
+        await release_sibling.wait()
+        venue = dict(clOrdId='later-order', ordId='venue-later-order', instId='BTC-USDT', side='buy',
+                     ordType='post_only', px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+        return {'code': '0', 'data': [venue]}
+
+    with (
+        patch.object(exchange, '_request_order_update', AsyncMock(side_effect=status)),
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+    ):
+        context.loop.run_until_complete(recovery.step(core, force=True))
+    with context.manager.get_new_session() as db:
+        assert db.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
+        assert db.get(SubmissionAttempt, 'later-order').state == 'acknowledged'
+    assert recovery.active and recovery.isolated is scoped
+    assert not context.store.read()['recovery_state'].get('halt') and transport.call.await_count == 1
+
+
+@pytest.mark.parametrize('scoped', [False, True])
+def test_runtime_recovery_honors_venue_retry_after(managed_native, scoped):
+    context, exchange, recorder, transport = managed_native
+    if scoped:
+        isolate(context, exchange, recorder)
+    else:
+        clone_pending(context, 'rate-limited-sibling')
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    rate_limited = OSError('GET returned HTTP status is 429.')
+    rate_limited.headers = {'Retry-After': '8'}
+    limited_at = []
+
+    async def status(order):
+        if not scoped and order.client_order_id == 'auto-order':
+            raise OSError('GET returned HTTP status is 503.')
+        limited_at.append(time.monotonic())
+        raise rate_limited
+
+    with (
+        patch.object(exchange, '_request_order_update', AsyncMock(side_effect=status)) as lookup,
+        patch('hummingbot.core.automatic_recovery.random.uniform', return_value=1),
+    ):
+        context.loop.run_until_complete(recovery.step(core, force=True))
+        assert recovery.next_poll >= limited_at[0] + 8
+        context.loop.run_until_complete(recovery.step(core))
+        assert lookup.await_count == (1 if scoped else 2)
+    assert recovery.active and transport.call.await_count == 1
 
 
 def test_recovery_cancels_and_drains_the_bounded_venue_workers(managed_native):

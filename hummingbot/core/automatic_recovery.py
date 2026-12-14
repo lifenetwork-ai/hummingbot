@@ -1164,9 +1164,9 @@ class AutomaticOrderRecovery:
             if cancelled is not None:
                 raise cancelled
 
-    def _schedule_retry(self, reason, *, phase='reconciling'):
+    def _schedule_retry(self, reason, *, phase='reconciling', minimum_delay=0):
         self.failures = min(self.failures + 1, 10)
-        delay = min(15, 2 ** min(self.failures - 1, 4)) * random.uniform(.8, 1.2)
+        delay = max(minimum_delay, min(15, 2 ** min(self.failures - 1, 4)) * random.uniform(.8, 1.2))
         self.next_poll = time.monotonic() + delay
         now = time.time()
         self.status.update(phase=phase, reason_code=reason, next_retry_at=now + delay,
@@ -1192,13 +1192,15 @@ class AutomaticOrderRecovery:
             try:
                 if not await self._reject_saved_submission(core, connector, attempt, order):
                     await asyncio.wait_for(self._merge(core, connector, attempt, order), timeout=10)
-            except (IOError, asyncio.TimeoutError) as error:
+            except (OSError, ClientError) as error:
+                if isinstance(error, ClientError) and not transient_read(error):
+                    raise
                 if not self.isolated:
                     deferred_errors.append(error)
                     return  # Settle independent positive proofs before scheduling a global retry.
                 previous = self.attempt_retry.get(identity, (0, 0))[1]
                 failures = min(previous + 1, 5)
-                delay = min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2)
+                delay = max(retry_after(error), min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2))
                 self.attempt_retry[identity] = (time.monotonic() + delay, failures)
                 self.status.update(reason_code='order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError)
                                    else 'order_proof_pending', next_retry_at=time.time() + delay)
@@ -1212,7 +1214,7 @@ class AutomaticOrderRecovery:
 
         await run_recovery_workers(ready, recover)
         if deferred_errors:
-            raise deferred_errors[0]
+            raise max(deferred_errors, key=retry_after)
 
     async def step(self, core, *, force=False):
         if not self.active or not force and time.monotonic() < self.next_poll:
@@ -1322,7 +1324,7 @@ class AutomaticOrderRecovery:
                 phase, reason = 'waiting_for_readiness', 'market_readiness_pending'
             elif isinstance(error, SessionSubmissionBlocked):
                 phase, reason = 'settled_stopped', 'session_authority_changed'
-            self._schedule_retry(reason, phase=phase)
+            self._schedule_retry(reason, phase=phase, minimum_delay=retry_after(error))
             try:
                 await self._publish_recovery_state()
             except PoolTimeout:

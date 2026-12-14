@@ -47,6 +47,7 @@ from hummingbot.core.order_submission_guard import (
     SessionSubmissionBlocked,
     SubmissionBlocked,
 )
+from hummingbot.core.recovery import gather_venue_proof_reads
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders, reconcile_open_order_visibility
 from hummingbot.core.submission_admission import QueuedIntent, SubmissionAdmission
 from hummingbot.core.utils.read_retry import (
@@ -81,6 +82,7 @@ SHUTDOWN_ORDER_PROOF_CONCURRENCY = 6
 PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY = 10
 SHUTDOWN_TIMEOUT_SECONDS = 8.0
 STARTUP_OPEN_ORDER_PROOF_SECONDS = 90
+OPEN_ORDER_PAGE_TIMEOUT_SECONDS = 5
 OWNER_SESSION_REFRESH_SECONDS = IDLE_SESSION_TIMEOUT_SECONDS / 3
 
 
@@ -2261,24 +2263,20 @@ class BotOwnership:
                      for identity, order in connector.in_flight_orders.items()}
             connectors = tuple(self.connectors.values())
 
-            async def read_open_orders():
-                results = await asyncio.gather(*(self._open_orders(connector) for connector in connectors),
-                                               return_exceptions=True)
-                errors = [result for result in results if isinstance(result, BaseException)]
-                if errors:
-                    blocker = next((error for error in errors if not retryable_order_read_error(error)), None)
-                    raise blocker or max(errors, key=retry_after)
-                return results
+            async def read_open_orders(connector):
+                orders = await self._open_orders(connector)
+                return orders, time.monotonic()
 
             stage = 'startup_open_orders_failed'
-            snapshots = await retry_startup_read(read_open_orders)
+            snapshots = await gather_venue_proof_reads(*(retry_startup_read(read_open_orders, connector)
+                                                         for connector in connectors))
             read_visibility = partial(retry_startup_read, retries=5 if managed else 2)
             read_visibility_storage = partial(read_visibility, asyncio.to_thread, storage=True, venue=False)
             refresh = False
-            for connector, open_orders in zip(connectors, snapshots):
-                if refresh:
-                    # A wait for cancel visibility can leave subsequent
-                    # snapshots older than the completed proof.
+            for connector, (open_orders, observed_at) in zip(connectors, snapshots):
+                if refresh or time.monotonic() - observed_at >= OPEN_ORDER_PAGE_TIMEOUT_SECONDS:
+                    # A prolonged sibling retry or a wait for cancel visibility
+                    # can make the earlier account-wide snapshot stale.
                     open_orders = await retry_startup_read(self._open_orders, connector)
                 waited = await reconcile_open_order_visibility(
                     self, core.trade_fill_db, connector, open_orders, known, read=read_visibility,
@@ -2631,7 +2629,7 @@ class BotOwnership:
             if after is not None:
                 params["after"] = str(after)
             response = await asyncio.wait_for(connector._api_get(path_url=OKX_OPEN_ORDERS_PATH, params=params,
-                                                                 is_auth_required=True), timeout=5)
+                                                                 is_auth_required=True), timeout=OPEN_ORDER_PAGE_TIMEOUT_SECONDS)
             code = str(response.get("code")) if isinstance(response, dict) else None
             if code == OKX_RATE_LIMIT_CODE:
                 raise OKXRateLimitError("OKX rate limited the open-order reconciliation request.")
