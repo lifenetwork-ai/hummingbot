@@ -9,7 +9,7 @@ import time
 from contextlib import nullcontext
 from contextvars import copy_context
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import partial
 
@@ -20,7 +20,9 @@ from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
+    FILL_PAGE_SIZE,
     OKXOrderNotFoundError,
+    fill_pages,
     matches_order_creation_time,
     order_rejection_reason,
     order_status_data,
@@ -97,6 +99,13 @@ class _OrderEvidence:
     filled: Decimal
 
 
+def _retain_fill_floor(order, amount):
+    # Only a lower bound. Never publish an execution from an incomplete proof.
+    current = order._recovery_evidence
+    if amount > current.filled:
+        order._recovery_evidence = replace(current, filled=amount)
+
+
 def _observe_evidence(order, raw, state, filled, *, history_changed=False):
     # Keep the strongest authenticated observation across pending polls. It is
     # a lower bound for proof, never an execution or a durable acknowledgement.
@@ -112,9 +121,7 @@ def _observe_evidence(order, raw, state, filled, *, history_changed=False):
                 or previous.state in (OrderState.CANCELED, OrderState.FILLED) and state != previous.state):
             # Even an out-of-order partial fill disproves a zero-fill cancel.
             # Keep the quantity floor without reopening or backdating the order.
-            if filled > previous.filled:
-                order._recovery_evidence = _OrderEvidence(previous.exchange_id, previous.updated_ms,
-                                                          previous.state, filled)
+            _retain_fill_floor(order, filled)
             raise IOError('recovery_order_history_changed' if history_changed else 'The venue order proof regressed')
     order._recovery_evidence = latest
     if history_changed:
@@ -290,14 +297,11 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     order.update_exchange_order_id(str(first['ordId']))
     # Select once so all pages cover the same window, including long-lived orders.
     archive = time.time() - order.creation_timestamp >= FILL_ARCHIVE_AGE_SECONDS
-    after, observed = None, {}
-    for _ in range(MAX_ORDER_PROOF_PAGES):
-        response = await connector._request_order_fills(order, after=after, limit=PAGE_SIZE, archive=archive)
-        if str(response.get('code')) != '0' or not isinstance(response.get('data'), list):
-            raise IOError('recovery_fills_unavailable')
-        page = response['data']
-        if len(page) > PAGE_SIZE:
-            raise SubmissionBlocked('recovery_fill_page_invalid')
+    request_page = partial(connector._request_order_fills, order, after=None, limit=FILL_PAGE_SIZE, archive=archive)
+    observed, observed_amount = {}, Decimal(0)
+    pages = 0
+    async for page in fill_pages(request_page):
+        pages += 1
         for raw in page:
             if (str(raw.get('ordId')) != order.exchange_order_id or raw.get('instId') != first['instId']
                     or raw.get('side') != first['side']
@@ -319,18 +323,15 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
                     raise SubmissionBlocked('recovery_fill_conflict')
                 continue
             observed[trade.trade_id] = trade
-        if len(page) < PAGE_SIZE:
-            break
-        cursor = str(page[-1].get('billId') or '')
-        if not cursor or cursor == after:
-            raise SubmissionBlocked('recovery_fill_cursor_invalid')
-        after = cursor
-    else:
-        raise SubmissionBlocked('recovery_fill_scope_limit')
+            observed_amount += trade.fill_base_amount
+            # A later page or the final status GET can fail or lag this fill.
+            _retain_fill_floor(order, observed_amount)
+        if pages == MAX_ORDER_PROOF_PAGES and len(page) == FILL_PAGE_SIZE:
+            raise SubmissionBlocked('recovery_fill_scope_limit')
     last, state, filled = await status()
     history_changed = history_used and (first_state, first_filled) != (state, filled)
     latest = _observe_evidence(order, last, state, filled, history_changed=history_changed)
-    if sum((t.fill_base_amount for t in observed.values()), Decimal(0)) != filled:
+    if observed_amount != filled:
         raise IOError('recovery_fill_coverage_incomplete')
     updated_ms = latest.updated_ms
     update = OrderUpdate(order.trading_pair, updated_ms / 1000, state, order.client_order_id, order.exchange_order_id,
@@ -762,6 +763,8 @@ class AutomaticOrderRecovery:
             if sorted(saved['bindings'] or [], key=digest) != expected_bindings:
                 raise SubmissionBlocked('recovery_account_binding_changed')
             durable_terminal = terminal_states.get(saved['last_status'])
+            if terminal and durable_terminal is None:
+                raise IOError('Waiting for the terminal order event to commit')
             if (saved['state'] == 'rejected' or (not terminal and saved['state'] == 'terminal')
                     or durable_terminal is not None and durable_terminal != status.new_state
                     or saved['context'] != attempt['context']):
@@ -806,6 +809,10 @@ class AutomaticOrderRecovery:
         async with self.owner.order_write_scope():
             self._require_terminal_recorder(core.markets_recorder)
             proof_covers_local(order, status, trades)
+            # The tracker can coalesce this update with a private proof that
+            # is still waiting for durable fills. Retry after it settles.
+            if status.new_state in (OrderState.CANCELED, OrderState.FILLED) and order.current_state != status.new_state:
+                raise IOError('Waiting for the tracker to apply the terminal order event')
             await self._record_verified(core, attempt, status, trades)
         return status, trades
 

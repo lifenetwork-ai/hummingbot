@@ -92,6 +92,31 @@ def recovery_host(store, owner):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('reset', [False, True])
+async def test_finalization_reads_current_receipt_once(recovering, monkeypatch, reset):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    row, data, venue = begin(store, owner, size=1)
+    proof = await complete_proof(store, owner, row, data, venue)
+    if reset:
+        store.finish_check(owner, row, data, [], proof, blockers=[])
+        check = store.get(row['id'])
+        publish_heartbeat(store, owner)
+        store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=check['id'],
+                      confirmation_token=check['result']['confirmation_token']), ADMIN, 'reset')
+        row, data = store.claim(owner), store.snapshot()
+        proof = await complete_proof(store, owner, row, data, venue)
+    reads = MagicMock(wraps=store.get)
+    monkeypatch.setattr(store, 'get', reads)
+    if reset:
+        store.finish_reset(owner, row, data, [], proof)
+    else:
+        store.finish_check(owner, row, data, [], proof, blockers=[])
+    assert [call.args[0] for call in reads.call_args_list].count(row['id']) == 1
+    assert store.get(row['id'])['status'] == 'succeeded'
+
+
+@pytest.mark.asyncio
 async def test_each_proof_write_reads_the_locked_command_once(recovering, monkeypatch):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     store, owner = recovering

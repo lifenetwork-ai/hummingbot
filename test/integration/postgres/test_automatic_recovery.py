@@ -1112,6 +1112,65 @@ def test_large_lifetime_history_does_not_enter_incremental_handover_scope(manage
     assert [row['order_id'] for row in pending] == ['auto-order']
 
 
+@pytest.mark.parametrize('overlap', [True, False], ids=['private-proof-in-flight', 'missing-terminal-row'])
+def test_terminal_recovery_waits_for_committed_cancellation(managed_native, overlap):
+    from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+    from hummingbot.model.order import Order
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    context, exchange, recorder, transport = managed_native
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    recovery = context.owner.automatic_recovery
+    raw = dict(clOrdId='auto-order', ordId='123', instId='BTC-USDT', side='buy', ordType='post_only', tdMode='cash',
+               px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+
+    async def exercise():
+        await recovery.step(core, force=True)
+        assert context.owner.allow_new_orders
+        order = exchange.in_flight_orders['auto-order']
+        with patch.object(exchange, '_place_cancel', AsyncMock(side_effect=asyncio.TimeoutError)):
+            await exchange._execute_order_cancel(order)
+        assert recovery.active and not context.owner.allow_new_orders
+        raw.update(state='canceled', uTime='1700000002000')
+        cancel = OrderUpdate(order.trading_pair, 1700000002, OrderState.CANCELED, 'auto-order', '123', {'venue_order': raw})
+        if overlap:
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def stalled_read(*args, **kwargs):
+                entered.set()
+                await release.wait()
+                raise IOError('Retry the private proof')
+
+            with patch.object(recovery, '_read_durable_fills', stalled_read):
+                private = exchange._order_tracker.process_order_update(cancel)
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    await asyncio.wait_for(recovery.step(core, force=True), 5)
+                finally:
+                    release.set()
+                    await private
+            assert order._terminal_proof_pending
+        else:
+            with pytest.raises(IOError):
+                await recovery._record_verified(core, recovery._attempt('auto-order'), cancel, [])
+        with context.manager.get_new_session() as db:
+            assert db.get(Order, 'auto-order').last_status == 'BuyOrderCreated'
+            assert db.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
+        assert recovery.active and not context.owner.allow_new_orders
+        await recovery.step(core, force=True)
+
+    with (
+        patch.object(exchange, '_request_order_update', AsyncMock(return_value=dict(code='0', data=[raw]))),
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value=dict(code='0', data=[]))),
+    ):
+        context.loop.run_until_complete(exercise())
+    with context.manager.get_new_session() as db:
+        assert db.get(Order, 'auto-order').last_status == 'OrderCancelled'
+        assert db.get(SubmissionAttempt, 'auto-order').state == 'terminal'
+    assert not recovery.active and context.owner.allow_new_orders
+    assert 'auto-order' not in exchange.in_flight_orders and transport.call.await_count == 1
+
+
 def test_lost_cancel_response_reconciles_the_same_native_order_without_manual_halt(managed_native):
     from hummingbot.model.admin_access import AdminAuditEvent
     from hummingbot.model.runtime_journal import SubmissionAttempt

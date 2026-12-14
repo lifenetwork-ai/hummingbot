@@ -11,7 +11,12 @@ import pytest
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
-from hummingbot.core.automatic_recovery import AutomaticOrderRecovery, proof_covers_local, read_order_proof
+from hummingbot.core.automatic_recovery import (
+    AutomaticOrderRecovery,
+    observe_managed_update,
+    proof_covers_local,
+    read_order_proof,
+)
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.order_submission_guard import SubmissionBlocked
@@ -287,12 +292,80 @@ async def test_lagging_fill_visibility_is_retryable_not_absence():
 
 
 @pytest.mark.asyncio
-async def test_full_fill_page_is_paginated_before_completeness_is_accepted():
-    connector, order, _, fill = venue(False)
-    page = [dict(fill, tradeId=str(n), billId=str(n), fillSz='.001') for n in range(100)]
-    connector._request_order_fills = AsyncMock(side_effect=[{'code': '0', 'data': page}, {'code': '0', 'data': []}])
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('lost_last_read', [False, True])
+async def test_positive_fills_survive_an_incomplete_proof(perpetual, side, lost_last_read):
+    connector, order, status, fill = venue(perpetual)
+    order.trade_type = side
+    for row in (status, fill):
+        row['side'] = side.name.lower()
+        if perpetual and side == TradeType.SELL:
+            row['posSide'] = 'short'
+    status.update(state='canceled', accFillSz='0')
+    fill['fillSz'] = '4' if perpetual else '.04'
+    if lost_last_read:
+        connector._request_order_update.side_effect = [dict(code='0', data=[status]), TimeoutError()]
+    with pytest.raises(IOError):
+        await read_order_proof(connector, order)
+    assert not order.order_fills and not order.executed_amount_base
+    stale = OrderUpdate(order.trading_pair, 1700000001, OrderState.CANCELED, 'client', 'venue', {'venue_order': status})
+    with pytest.raises(IOError):
+        observe_managed_update(connector, order, stale)
+    connector._request_order_update = AsyncMock(return_value=dict(code='0', data=[status]))
+    connector._request_order_fills = AsyncMock(return_value=dict(code='0', data=[]))
+    with pytest.raises(IOError):
+        await read_order_proof(connector, order)
+    status.update(accFillSz=fill['fillSz'], uTime='1700000002000')
+    connector._request_order_fills.return_value = dict(code='0', data=[fill, fill])
+    terminal, trades = await read_order_proof(connector, order)
+    assert terminal.new_state is OrderState.CANCELED
+    assert [trade.fill_base_amount for trade in trades] == [Decimal('.04')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('bill', ['101', '200', '', 'invalid'])
+async def test_short_final_fill_page_cannot_replay_a_previous_bill(perpetual, bill):
+    connector, order, _, fill = venue(perpetual)
+    page = [dict(fill, tradeId=str(n), billId=str(n), fillSz='.1' if perpetual else '.001') for n in range(200, 100, -1)]
+    connector._request_order_fills = AsyncMock(side_effect=[
+        dict(code='0', data=page), dict(code='0', data=[dict(page[0], billId=bill)])])
+    with pytest.raises(IOError):
+        await read_order_proof(connector, order)
+    assert connector._request_order_fills.await_args.kwargs['after'] == '101'
+    assert not order.order_fills
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tail', [False, True])
+async def test_full_fill_page_is_paginated_before_completeness_is_accepted(tail):
+    connector, order, status, fill = venue(False)
+    page = [dict(fill, tradeId=str(n), billId=str(n), fillSz='.001') for n in range(198, 98, -1)]
+    last = []
+    if tail:
+        page[0]['fillSz'] = '.0005'
+        last.append(dict(page[0], tradeId='98', billId='98'))
+    connector._request_order_fills = AsyncMock(side_effect=[{'code': '0', 'data': page}, {'code': '0', 'data': last}])
     _, trades = await read_order_proof(connector, order)
-    assert len(trades) == 100 and connector._request_order_fills.await_args_list[1].kwargs['after'] == '99'
+    assert len(trades) == 100 + len(last) and connector._request_order_fills.await_args_list[1].kwargs['after'] == '99'
+    assert sum(trade.fill_base_amount for trade in trades) == Decimal(status['accFillSz'])
+
+
+@pytest.mark.asyncio
+async def test_incomplete_page_scan_preserves_fill_floor_and_stops_at_budget(monkeypatch):
+    connector, order, status, fill = venue(False)
+    status.update(state='canceled', accFillSz='0')
+    page = [dict(fill, tradeId=str(n), billId=str(n), fillSz='.0004') for n in range(200, 100, -1)]
+    monkeypatch.setattr('hummingbot.core.automatic_recovery.MAX_ORDER_PROOF_PAGES', 1)
+    connector._request_order_fills = AsyncMock(return_value={'code': '0', 'data': page})
+    with pytest.raises(SubmissionBlocked, match='recovery_fill_scope_limit'):
+        await read_order_proof(connector, order)
+    connector._request_order_fills.assert_awaited_once()
+    connector._request_order_fills.return_value = {'code': '0', 'data': []}
+    with pytest.raises(IOError):
+        await read_order_proof(connector, order)
+    assert not order.order_fills
 
 
 @pytest.mark.asyncio

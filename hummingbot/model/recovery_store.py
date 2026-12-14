@@ -527,7 +527,7 @@ class RecoveryStore:
 
     def _complete_segmented_proof(self, connection, row, snapshot, verification):
         from hummingbot.core.segmented_recovery import validate_progress
-        private = (self.get(row['id'], connection)['result'] or {}).get('_private') or {}
+        private = (row['result'] or {}).get('_private') or {}
         proof = private.get('proof')
         pending = fill_ids(snapshot)
         if pending != verification.get('pending_fill_ids', []):
@@ -588,7 +588,7 @@ class RecoveryStore:
                     if fingerprint(prepared) != fingerprint(snapshot):
                         _conflict('recovery_state_changed')
                     self._read_venue_locked(connection, read_account)
-                state, actor, _ = self._operation(connection, owner, row, checking=True)
+                state, actor, receipt = self._operation(connection, owner, row, checking=True)
                 if not blockers and (not verification.get('verified')
                                      or checkpoint and (plan != snapshot.get('pending_fill_plan', [])
                                                         or verification.get('scope') != 'verified_checkpoint')):
@@ -597,7 +597,7 @@ class RecoveryStore:
                 if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
                     _conflict('recovery_state_changed')
                 if not blockers:
-                    self._complete_segmented_proof(connection, row, snapshot, verification)
+                    self._complete_segmented_proof(connection, receipt, snapshot, verification)
                     from hummingbot.core.recovery_terminal import validate_changes
                     validate_changes(snapshot, verification.get('terminal_order_changes', []))
                     self._verified_uncertain_change(snapshot, verification)
@@ -626,7 +626,8 @@ class RecoveryStore:
                 if (not verification.get('verified') or not verification.get('segmented')
                         or fingerprint(current) != fingerprint(snapshot)):
                     _conflict('recovery_state_changed')
-                self._complete_segmented_proof(connection, row, current, verification)
+                # Drawdown verifies the proof before taking the control lock.
+                self._complete_segmented_proof(connection, self.get(row['id'], connection), current, verification)
                 # Read the venue again after the ledger scan, while financial
                 # rows are stable and the control row is unlocked.
                 # Leave the transaction open through the bounded marks read.
@@ -668,7 +669,7 @@ class RecoveryStore:
                     if fingerprint(prepared) != fingerprint(snapshot):
                         _conflict('recovery_state_changed')
                     self._read_venue_locked(connection, read_account)
-                state, actor, _ = self._operation(connection, owner, row)
+                state, actor, receipt = self._operation(connection, owner, row)
                 # A segmented reset was confirmed when queued. Its separately
                 # expiring, fresh exchange proof regulates execution duration.
                 confirmed_at = row['created_at'] if prepared is not None and verification.get('segmented') else None
@@ -679,7 +680,7 @@ class RecoveryStore:
                         or plan != check['result']['proposed_changes']
                         or fill_ids(snapshot) != (check['result'].get('verification') or {}).get('pending_fill_ids', [])):
                     _conflict('recovery_state_changed')
-                self._complete_segmented_proof(connection, row, snapshot, verification)
+                self._complete_segmented_proof(connection, receipt, snapshot, verification)
             if snapshot.get('uncertain_order') or snapshot.get('uncertain_orders'):
                 self._finish_uncertain_reset(connection, state, row, snapshot, verification, check, actor)
                 owner.check_owner()
