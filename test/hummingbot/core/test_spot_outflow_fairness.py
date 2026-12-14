@@ -50,8 +50,14 @@ def test_bounded_polls_reach_later_successes_behind_four_incomplete_proofs(failu
 
 def test_cancellation_retains_pending_order_and_next_poll_starts_elsewhere():
     guard = guard_with_pending(5)
-    first = next(iter(guard.terminal_pending))
-    guard._confirm = AsyncMock(side_effect=asyncio.CancelledError)
+    original = list(guard.terminal_pending)
+    interrupted = set()
+
+    async def cancel_proof(identity):
+        interrupted.add(identity)
+        raise asyncio.CancelledError
+
+    guard._confirm = cancel_proof
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(guard.reconcile_terminal())
     assert set(guard.terminal_pending) == set(guard.orders)
@@ -64,7 +70,9 @@ def test_cancellation_retains_pending_order_and_next_poll_starts_elsewhere():
 
     guard._confirm = confirm
     asyncio.run(guard.reconcile_terminal())
-    assert first not in attempted  # Cancellation did not pin the head indefinitely.
+    waiting = [identity for identity in original if identity not in interrupted]
+    assert 1 <= len(interrupted) <= 3
+    assert attempted[:len(waiting)] == waiting  # Untouched proof work still leads the queue.
 
 
 def test_unsent_removal_and_new_arrival_during_proof_do_not_resurrect_queue_entries():

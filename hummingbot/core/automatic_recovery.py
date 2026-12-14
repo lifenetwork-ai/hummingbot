@@ -301,6 +301,7 @@ class AutomaticOrderRecovery:
         self.durable_read_slot = asyncio.Semaphore(1)
         self.quarantined = {}
         self.attempt_retry = {}
+        self.venue_retry_at = {}
 
     @staticmethod
     def idle_status(cold_recovery_supported=False):
@@ -310,6 +311,7 @@ class AutomaticOrderRecovery:
         self.status = status
         self.quarantined.clear()
         self.attempt_retry.clear()
+        self.venue_retry_at.clear()
         self.bootstrap_orders.clear()
         self.resume_scope = None
         self.next_poll = self.failures = 0
@@ -1172,14 +1174,29 @@ class AutomaticOrderRecovery:
         self.status.update(phase=phase, reason_code=reason, next_retry_at=now + delay,
                            operator_required=now - self.status.get('started_at', now) >= 300)
 
+    def _attempt_ready_at(self, identity, *, force=False, default=0):
+        local_retry = self.attempt_retry.get(identity, (default, 0))[0] if self.isolated and not force else default
+        return max(local_retry, self.venue_retry_at.get(identity, 0))
+
+    async def _publish_pending_retry(self, remaining):
+        now = time.monotonic()
+        default = now + 1 if self.isolated else now
+        self.next_poll = min(self._attempt_ready_at(attempt['order_id'], default=default) for attempt in remaining)
+        wall_time = time.time()
+        self.status.update(next_retry_at=wall_time + max(0, self.next_poll - now),
+                           operator_required=wall_time - self.status.get('started_at', wall_time) >= 300)
+        await self._publish_recovery_state()
+
     async def _recover_pending(self, core, pending, bindings, *, force):
         binding_identity = sorted(bindings, key=digest)
+        batch_status = self.status
+        now = time.monotonic()
         ready = []
         for attempt in pending:
             context = attempt['context']
             if not eligible(context) or sorted(context['bindings'], key=digest) != binding_identity:
                 raise SubmissionBlocked('recovery_account_binding_changed')
-            if not self.isolated or force or time.monotonic() >= self.attempt_retry.get(attempt['order_id'], (0, 0))[0]:
+            if now >= self._attempt_ready_at(attempt['order_id'], force=force):
                 ready.append(attempt)
         deferred_errors = []
 
@@ -1195,12 +1212,15 @@ class AutomaticOrderRecovery:
             except (OSError, ClientError) as error:
                 if isinstance(error, ClientError) and not transient_read(error):
                     raise
+                minimum = retry_after(error)
+                if minimum > 0:
+                    self.venue_retry_at[identity] = time.monotonic() + minimum
                 if not self.isolated:
                     deferred_errors.append(error)
                     return  # Settle independent positive proofs before scheduling a global retry.
                 previous = self.attempt_retry.get(identity, (0, 0))[1]
                 failures = min(previous + 1, 5)
-                delay = max(retry_after(error), min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2))
+                delay = max(minimum, min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2))
                 self.attempt_retry[identity] = (time.monotonic() + delay, failures)
                 self.status.update(reason_code='order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError)
                                    else 'order_proof_pending', next_retry_at=time.time() + delay)
@@ -1210,10 +1230,13 @@ class AutomaticOrderRecovery:
                 raise
             else:
                 self.attempt_retry.pop(identity, None)
+                self.venue_retry_at.pop(identity, None)
                 self.status['last_progress_at'] = time.time()
 
         await run_recovery_workers(ready, recover)
-        if deferred_errors:
+        # A newly uncertain order wakes the next pass. Its pause must not be
+        # overwritten by a shared retry for earlier work.
+        if deferred_errors and self.status is batch_status:
             raise max(deferred_errors, key=retry_after)
 
     async def step(self, core, *, force=False):
@@ -1235,6 +1258,10 @@ class AutomaticOrderRecovery:
                     await self.owner._require_recovery_async('automatic_recovery_scope_limit')
                 self.status.update(phase='manual_required', operator_required=True, reason_code='automatic_recovery_scope_limit')
                 return
+            if self.venue_retry_at:
+                pending_ids = {attempt['order_id'] for attempt in pending}
+                self.venue_retry_at = {identity: deadline for identity, deadline in self.venue_retry_at.items()
+                                       if identity in pending_ids}
             await self._recover_pending(core, pending, bindings, force=force)
             remaining, bindings = await self._read_recovery_storage(self._read_cohort)
             row = await self.owner.observe_state(include_pending=True)
@@ -1247,16 +1274,13 @@ class AutomaticOrderRecovery:
                                                    and not self.owner.shutdown_requested and not self.owner.stopping()
                                                    and row['desired_state'] == 'running'
                                                    and row['control_version'] == self.owner.version)
-                self.status.update(phase='reconciling' if self.owner.allow_new_orders else 'settled_stopped',
-                                   operator_required=time.time() - self.status.get('started_at', time.time()) >= 300)
-                now = time.monotonic()
-                self.next_poll = min(self.attempt_retry.get(attempt['order_id'], (now + 1, 0))[0] for attempt in remaining)
-                self.status['next_retry_at'] = time.time() + max(0, self.next_poll - now)
-                await self._publish_recovery_state()
+                self.status.update(phase='reconciling' if self.owner.allow_new_orders else 'settled_stopped')
+                await self._publish_pending_retry(remaining)
                 return
             if not remaining:
                 self.quarantined.clear()
                 self.attempt_retry.clear()
+                self.venue_retry_at.clear()
                 self.status.update(isolated=False, quarantined_orders=0, admission_mode='paused',
                                    reserved_base={}, reserved_quote_worst_case='0')
             recovery = row['recovery_state'] or {}
@@ -1264,7 +1288,14 @@ class AutomaticOrderRecovery:
                     or row['desired_state'] != 'running' or row['control_version'] != self.owner.version
                     or row['config_file_path'] != self.owner.config_file_path):
                 self.status.update(phase='settled_stopped', reason_code='current_control_blocks_resume')
-                await self._publish_recovery_state()
+                if remaining:
+                    await self._publish_pending_retry(remaining)
+                else:
+                    await self._publish_recovery_state()
+                return
+            if remaining:
+                self.status.update(phase='reconciling', reason_code='order_proof_pending')
+                await self._publish_pending_retry(remaining)
                 return
             if self.resume_scope is not None:
                 self.owner._check_mm_authority(row, self.resume_scope, submission=False)

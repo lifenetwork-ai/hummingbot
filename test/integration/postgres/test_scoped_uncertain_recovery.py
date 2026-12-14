@@ -772,6 +772,63 @@ def test_runtime_recovery_honors_venue_retry_after(managed_native, scoped):
     assert recovery.active and transport.call.await_count == 1
 
 
+@pytest.mark.parametrize('arrives_during_proof', [False, True])
+def test_new_uncertain_order_keeps_existing_venue_cooldown(managed_native, arrives_during_proof):
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    context, exchange, recorder, transport = managed_native
+    owner, recovery = context.owner, context.owner.automatic_recovery
+    assert not recovery.isolated
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    limited = OSError('GET returned HTTP status is 429.')
+    limited.headers = {'Retry-After': '8'}
+    attempted, limited_at = [], []
+
+    async def add_uncertain_order():
+        clone_pending(context, 'later-order', state='possibly_sent')
+        async with owner.order_write_scope():
+            assert await recovery.pause_transports(('later-order',))
+
+    async def status(order):
+        identity = order.client_order_id
+        attempted.append(identity)
+        if identity == 'auto-order':
+            if arrives_during_proof and not limited_at:
+                await add_uncertain_order()
+            limited_at.append(time.monotonic())
+            raise limited
+        venue = dict(clOrdId=identity, ordId='venue-later-order', instId='BTC-USDT', side='buy',
+                     ordType='post_only', px='100', sz='.1', accFillSz='0', uTime='1700000001000', state='live')
+        return {'code': '0', 'data': [venue]}
+
+    async def exercise():
+        await recovery.step(core)
+        if not arrives_during_proof:
+            assert recovery.next_poll >= limited_at[0] + 8
+            await add_uncertain_order()
+        await recovery.step(core)
+        assert attempted == ['auto-order', 'later-order', 'later-order']
+        assert recovery.next_poll >= limited_at[0] + 8
+        assert recovery.active and not owner.allow_new_orders
+        await recovery.step(core, force=True)
+        assert attempted.count('auto-order') == 1
+        deadline = recovery.next_poll
+        with patch('hummingbot.core.automatic_recovery.time', SimpleNamespace(monotonic=lambda: deadline, time=time.time)):
+            await recovery.step(core)
+        assert attempted == ['auto-order', 'later-order', 'later-order', 'auto-order']
+
+    with (
+        patch.object(exchange, '_request_order_update', AsyncMock(side_effect=status)),
+        patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': []})),
+    ):
+        context.loop.run_until_complete(exercise())
+    with context.manager.get_new_session() as db:
+        assert db.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
+        assert db.get(SubmissionAttempt, 'later-order').state == 'acknowledged'
+    assert not context.store.read()['recovery_state'].get('halt')
+    assert transport.call.await_count == 1
+
+
 def test_recovery_cancels_and_drains_the_bounded_venue_workers(managed_native):
     from hummingbot.model.runtime_journal import SubmissionAttempt
 

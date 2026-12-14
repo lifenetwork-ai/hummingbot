@@ -11,6 +11,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from aiohttp import ClientPayloadError
 from sqlalchemy import event, text
 
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
@@ -277,6 +278,79 @@ def test_terminal_read_timeout_keeps_reservation_and_only_blocks_buys(owned):
         buy(owned, session, "b")
     buy(owned, session, "sell", TradeType.SELL)
     assert not owned.store.read()["recovery_state"].get("halt")
+
+
+@pytest.fixture
+def terminal_buys(owned):
+    session, _ = setup(owned)
+    guard = owned.owner.spot_outflow
+    orders = [buy(owned, session, identity, amount='2') for identity in ('a', 'b')]
+    for order in orders:
+        order.update_exchange_order_id(f'venue-{order.client_order_id}')
+        order.current_state = OrderState.CANCELED
+        guard.mark_terminal_pending(order.client_order_id)
+    owned.market._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    return guard
+
+
+def canceled_without_fills(order):
+    venue = dict(ordId=order.exchange_order_id, clOrdId=order.client_order_id, instId=order.trading_pair,
+                 side='buy', sz='2', px='10', state='canceled', accFillSz='0',
+                 uTime=str(int(order.creation_timestamp * 1000) + 1000))
+    return {'code': '0', 'data': [venue]}
+
+
+def test_truncated_terminal_proof_only_defers_the_affected_buy(owned, terminal_buys):
+    guard = terminal_buys
+
+    async def status(order):
+        if order.client_order_id == 'a':
+            raise ClientPayloadError('truncated order status')
+        return canceled_without_fills(order)
+
+    owned.market._request_order_update = AsyncMock(side_effect=status)
+    assert not owned.loop.run_until_complete(guard.reconcile_terminal())
+    assert set(guard.terminal_pending) == {'a'}
+    assert guard.status()['reserved_quote'] == Decimal('20.20')
+    assert guard.terminal_reason_code() == 'spot_outflow_terminal_order_read'
+    assert guard.reason_code is None and not owned.store.read()['recovery_state'].get('halt')
+    with owned.manager.get_new_session() as db:
+        assert db.get(Order, 'a').creation_pending
+        assert not db.get(Order, 'b').creation_pending
+
+
+def test_slow_terminal_proof_does_not_delay_sibling_commit(owned, terminal_buys):
+    guard = terminal_buys
+    first_read, release_first, sibling_committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    forget = guard._forget_terminal_order
+
+    async def status(order):
+        if order.client_order_id == 'a':
+            first_read.set()
+            await release_first.wait()
+            raise OSError('GET returned HTTP status is 503.')
+        return canceled_without_fills(order)
+
+    def forget_terminal(identity):
+        forget(identity)
+        if identity == 'b':
+            sibling_committed.set()
+
+    async def exercise():
+        batch = asyncio.create_task(guard.reconcile_terminal())
+        try:
+            await asyncio.wait_for(first_read.wait(), 3)
+            await asyncio.wait_for(sibling_committed.wait(), 3)
+            assert not batch.done() and set(guard.terminal_pending) == {'a'}
+            assert guard.status()['reserved_quote'] == Decimal('20.20')
+        finally:
+            release_first.set()
+            await batch
+
+    owned.market._request_order_update = AsyncMock(side_effect=status)
+    with patch.object(guard, '_forget_terminal_order', side_effect=forget_terminal):
+        owned.loop.run_until_complete(exercise())
+    assert guard.preview_with_reason(owned.market, Decimal('2'), Decimal('10')) == (None, 'spot_outflow_reconciling')
 
 
 def historical_fill(context, identity="old", timestamp=None, fee=".1"):

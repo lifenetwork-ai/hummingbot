@@ -6,6 +6,7 @@ from functools import partial
 from itertools import islice
 from types import SimpleNamespace
 
+from aiohttp import ClientError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -24,7 +25,7 @@ from hummingbot.core.spot_outflow import (
     SpotOutflowProjection,
 )
 from hummingbot.core.spot_terminal_proof import committed_fill_receipt, committed_full_fill
-from hummingbot.core.utils.read_retry import shutdown_order_read
+from hummingbot.core.utils.read_retry import shutdown_order_read, transient_read
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -382,15 +383,18 @@ class SpotOutflowGuard:
 
     async def reconcile_terminal(self, *, all_orders=False, deferred=(), retry_deadline=None):
         """Reconcile a bounded batch and report when it drains terminal work."""
+        from hummingbot.core.automatic_recovery import run_recovery_workers
+
         for client_id, (_, order) in self.orders.items():
             if order.is_done or all_orders:
                 self.mark_terminal_pending(client_id)
         candidates = tuple(islice((identity for identity in self.terminal_pending if identity not in deferred),
                                   MAX_FILLS if all_orders else 4))
         confirm = self._confirm if retry_deadline is None else partial(self._confirm, retry_deadline=retry_deadline)
-        for client_id in candidates:
+
+        async def verify(client_id):
             if client_id not in self.terminal_pending:
-                continue  # An earlier awaited proof may have removed an unsent order.
+                return  # An earlier awaited proof may have removed an unsent order.
             # Rotate before awaiting so failures and cancellation retain proof
             # obligations without monopolizing the next bounded polling batch.
             self.terminal_pending.pop(client_id)
@@ -398,11 +402,16 @@ class SpotOutflowGuard:
             try:
                 if not await self._confirm_committed_fill(client_id) and not await asyncio.wait_for(confirm(client_id), timeout=10):
                     self._terminal_failure(client_id, 'not_terminal')
-                    continue
-            except (ValueError, OSError, asyncio.TimeoutError, KeyError, ArithmeticError) as error:
+                    return
+            except (ValueError, OSError, KeyError, ArithmeticError, ClientError) as error:
+                if isinstance(error, ClientError) and not transient_read(error):
+                    raise
                 self._terminal_failure(client_id, type(error).__name__)
-                continue  # Retain the reservation and explicit BUY-only wait.
+                return  # Retain the reservation and explicit BUY-only wait.
             self._forget_terminal_order(client_id)
+
+        if candidates:
+            await run_recovery_workers(candidates, verify)
         if all_orders and set(self.terminal_pending) - set(deferred):
             raise SubmissionBlocked("spot_outflow terminal fill reconciliation is incomplete")
         return bool(candidates and not self.terminal_pending)
