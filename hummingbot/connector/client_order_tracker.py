@@ -259,6 +259,72 @@ class ClientOrderTracker:
                     fill_timestamp=trade_update.fill_timestamp,
                 )
 
+    async def apply_trade_updates(self, order, updates):
+        """Commit each OKX page before publishing it, keeping live and restored replay rules distinct."""
+        if not updates:
+            return
+
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE
+
+        recorder = MarketsRecorder.service_recorder_for(self._connector)
+        if recorder is None or recorder.cleanup_operation_id is not None or len(updates) == 1:
+            for update in updates:
+                await self.apply_trade_update(update)
+            return
+        # Readback can aggregate several REST pages. Bound each turn on the shared writer.
+        for offset in range(0, len(updates), FILL_PAGE_SIZE):
+            page = updates[offset:offset + FILL_PAGE_SIZE]
+            if not await self._apply_recorded_page(recorder, order, page):
+                # Missing receipts, conflicts and excess fills require individual handling.
+                for update in page:
+                    await self.apply_trade_update(update)
+
+    async def _apply_recorded_page(self, recorder, order, page):
+        identity = order.client_order_id
+        with recorder.native_order_activity() as owner:
+            async with self._order_event_lock(identity):
+                if self.fetch_fillable_order(identity) is not order:
+                    return True  # A stale GET must not write against a reused client ID.
+                if getattr(order, '_restored_fill_receipts_pending', False):
+                    if not await recorder.restored_fills_are_durable(self._connector, order):
+                        return False
+                    order._restored_fill_receipts_pending = False
+                fresh = self._new_page_fills(order, page)
+                if not fresh:
+                    return fresh is not None
+                async with recorder.native_order_lock(self._connector, owner, operation='fill'):
+                    # Recovery may have persisted fills while we waited for the writer.
+                    if self.fetch_fillable_order(identity) is not order:
+                        return True
+                    fresh = self._new_page_fills(order, page)
+                    if fresh:
+                        await self.persist_proved_trades(recorder, order, fresh)
+                    return fresh is not None
+
+    @staticmethod
+    def _new_page_fills(order, page):
+        """Return new fills in venue order, or None if individual checks are required."""
+        if not order.exchange_order_id:
+            return None
+        fresh = {}
+        amount = order.executed_amount_base
+        for update in page:
+            if update.client_order_id != order.client_order_id or update.exchange_order_id != order.exchange_order_id:
+                continue
+            previous = order.order_fills.get(update.trade_id) or fresh.get(update.trade_id)
+            if previous is not None:
+                if previous.exchange_order_id != update.exchange_order_id or not previous.same_economics(update):
+                    return None
+                continue
+            if not update.fill_base_amount.is_finite() or update.fill_base_amount <= 0:
+                return None
+            amount += update.fill_base_amount
+            if amount > order.amount:
+                return None
+            fresh[update.trade_id] = update
+        return list(fresh.values())
+
     async def apply_trade_update(self, update: TradeUpdate, *, restore_cleanup_receipt=False):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import SubmissionBlocked

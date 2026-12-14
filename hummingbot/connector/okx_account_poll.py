@@ -91,6 +91,7 @@ class OKXAccountPoll(asyncio.Event):
 
 class OKXAccountPolling:
     _order_fill_workers = 3
+    _open_status_workers = 3
     _urgent_status_workers = 3
     poll_notifier_class = OKXAccountPoll
 
@@ -154,6 +155,16 @@ class OKXAccountPolling:
         awaiting_ack = {key: order for key, order in active.items()
                         if order.is_pending_create and self._can_poll_order_status(order)}
         error_handler = self._handle_update_error_for_active_order
+        urgent = canceling.keys() | awaiting_ack.keys()
+        workers = min(self._open_status_workers, len(active))
+        ready = asyncio.Queue()
+
+        async def read_open():
+            while (order := await ready.get()) is not None:
+                if (order.client_order_id not in urgent and tracker.fetch_tracked_order(order.client_order_id) is order
+                        and self._can_poll_order_status(order)):
+                    await self._update_orders_with_error_handler((order,), error_handler)
+
         async with asyncio.TaskGroup() as reads:
             # Give each group its own workers. They share its iterator and
             # take the next order as soon as a request completes.
@@ -161,12 +172,23 @@ class OKXAccountPolling:
                 pending = iter(orders.values())
                 for _ in range(min(self._urgent_status_workers, len(orders))):
                     reads.create_task(poll(pending, error_handler))
-            await self._update_orders_fills(list(active.values()))
-            await self._update_orders(skip_ids=canceling.keys() | awaiting_ack.keys())
+            # Keep status behind this order's fills without holding up unrelated orders.
+            # Use separate workers so slow status GETs never occupy fill slots.
+            for _ in range(workers):
+                reads.create_task(read_open())
+            await self._update_orders_fills(list(active.values()), on_complete=ready.put_nowait)
+            for key, order in tracker.active_orders.items():
+                if active.get(key) is not order:
+                    ready.put_nowait(order)
+            for _ in range(workers):
+                ready.put_nowait(None)
         # Terminal and lost orders can still receive late fills. Read them
         # after live status so they cannot delay cancellation confirmation.
         if late:
             await self._update_orders_fills(late)
+
+    async def _apply_trade_page(self, order, page):
+        await self._order_tracker.apply_trade_updates(order, page)
 
     async def _update_orders_with_error_handler(self, orders, error_handler):
         for order in orders:

@@ -1677,9 +1677,19 @@ def test_startup_readback_retry_keeps_the_original_cancel_ack(owned, monkeypatch
             order.current_state = OrderState.CANCELED
 
     owner._refresh_orders = AsyncMock(side_effect=refresh)
+    sleep = asyncio.sleep
+    settled_waits = []
+
+    async def observe_wait(delay, *args, **kwargs):
+        if order.is_done and delay == .1:
+            settled_waits.append(delay)
+        return await sleep(delay, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'sleep', observe_wait)
     owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 4))
 
     assert reads == 3 and order.is_done and owner.allow_new_orders
+    assert not settled_waits
     owned.market.cancel_all.assert_awaited_once()
     owner._open_orders.assert_awaited_once()
     assert not owned.store.read()['recovery_state'].get('halt')

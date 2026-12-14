@@ -87,6 +87,14 @@ MAX_ORDER_ACK_BATCH = 10
 
 
 @dataclass
+class _FillBatch:
+    order: Order
+    recorded_amount: Optional[Decimal]
+    fills: Dict[str, TradeFill]
+    status_times: set[int]
+
+
+@dataclass
 class _QueuedAcknowledgement(QueuedWrite):
     market: ConnectorBase
     owner: object
@@ -1748,39 +1756,69 @@ class MarketsRecorder:
         fees = [self._fill_quote_fee(event) for event in events]
 
         def stage(session):
+            batch = self._read_fill_batch(session, market, events)
             return [self._stage_fill(session, MarketEvent.OrderFilled.value, market, event, fee, tracking_states, True,
-                                     save_tracking=index == len(events) - 1)
+                                     save_tracking=index == len(events) - 1, batch=batch)
                     for index, (event, fee) in enumerate(zip(events, fees))]
 
         return await self._run_native_write(stage)
 
+    def _read_fill_batch(self, session, market, events):
+        if not events:
+            return None
+        identity = events[0].order_id
+        if any(event.order_id != identity for event in events):
+            raise ValueError('A fill batch must belong to a single order.')
+        order, recorded_amount = self._native_fill_order(session, identity)
+        # Provisional orders and credential cleanup have additional per-fill transitions.
+        if order is None or order.cleanup_operation_id is not None or any(event.timestamp is None for event in events):
+            return None
+        fills = {row.exchange_trade_id: row for row in session.scalars(select(TradeFill).where(
+            TradeFill.market == market.display_name, TradeFill.order_id == identity,
+            TradeFill.exchange_trade_id.in_([event.exchange_trade_id for event in events])))}
+        times = {int(event.timestamp * 1e3) for event in events}
+        history = set(session.scalars(select(OrderStatus.timestamp).where(
+            OrderStatus.order_id == identity, OrderStatus.status == MarketEvent.OrderFilled.name,
+            OrderStatus.timestamp.in_(times))))
+        return _FillBatch(order, recorded_amount, fills, history)
+
+    @staticmethod
+    def _native_fill_order(session, order_id):
+        original_intent = select(OrderStatus.id).where(
+            OrderStatus.order_id == Order.id, OrderStatus.status.in_(("PendingBuy", "PendingSell"))).exists()
+        executed = select(func.coalesce(func.sum(TradeFill.amount), 0)).where(
+            TradeFill.market == Order.market, TradeFill.order_id == Order.id).scalar_subquery()
+        statement = select(Order, case((or_(Order.creation_pending.is_(False), original_intent), executed))).where(
+            Order.id == order_id)
+        return session.execute(statement).one_or_none() or (None, None)
+
+    def _check_duplicate_fill(self, existing_fill, evt):
+        amount, price = self._stored_fill_values(evt.amount, evt.price)
+        if (existing_fill.symbol != evt.trading_pair or existing_fill.price != price
+                or existing_fill.amount != amount or existing_fill.trade_type != evt.trade_type.name
+                or not self._same_trade_fee(existing_fill.trade_fee, evt.trade_fee.to_json())):
+            raise ValueError("Duplicate fill identity has conflicting economic values.")
+
     def _stage_fill(self, session, event_tag, market, evt, fee_in_quote=_QUOTE_FEE_NOT_CALCULATED, tracking_states=None, native=False,
-                    *, save_tracking=True):
+                    *, save_tracking=True, batch=None):
         base_asset, quote_asset = evt.trading_pair.split("-")
         timestamp: int = int(evt.timestamp * 1e3) if evt.timestamp is not None else self.db_timestamp
         event_type: MarketEvent = self.market_event_tag_map[event_tag]
         order_id: str = evt.order_id
 
         # Try to find the order record, and update it if necessary.
-        statement = select(Order).where(Order.id == order_id)
         recorded_amount = None
-        if native:
-            original_intent = select(OrderStatus.id).where(
-                OrderStatus.order_id == Order.id, OrderStatus.status.in_(("PendingBuy", "PendingSell"))).exists()
-            executed = select(func.coalesce(func.sum(TradeFill.amount), 0)).where(
-                TradeFill.market == Order.market, TradeFill.order_id == Order.id).scalar_subquery()
-            order_record, recorded_amount = session.execute(statement.add_columns(
-                case((or_(Order.creation_pending.is_(False), original_intent), executed)))).one_or_none() or (None, None)
+        if batch is not None:
+            order_record, recorded_amount = batch.order, batch.recorded_amount
+        elif native:
+            order_record, recorded_amount = self._native_fill_order(session, order_id)
         else:
-            order_record = session.scalar(statement)
+            order_record = session.scalar(select(Order).where(Order.id == order_id))
         config_file_path, _ = self._event_configuration(session, market, order_record)
-        existing_fill = session.get(TradeFill, (market.display_name, order_id, evt.exchange_trade_id))
+        existing_fill = (batch.fills.get(evt.exchange_trade_id) if batch is not None else
+                         session.get(TradeFill, (market.display_name, order_id, evt.exchange_trade_id)))
         if existing_fill is not None:
-            amount, price = self._stored_fill_values(evt.amount, evt.price)
-            if (existing_fill.symbol != evt.trading_pair or existing_fill.price != price
-                    or existing_fill.amount != amount or existing_fill.trade_type != evt.trade_type.name
-                    or not self._same_trade_fee(existing_fill.trade_fee, evt.trade_fee.to_json())):
-                raise ValueError("Duplicate fill identity has conflicting economic values.")
+            self._check_duplicate_fill(existing_fill, evt)
             if save_tracking:
                 self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
         else:
@@ -1790,9 +1828,16 @@ class MarketsRecorder:
                 fee_in_quote = self._fill_quote_fee(evt)
             existing_fill = self._store_fill(session, market, evt, order_record, timestamp, event_type.name,
                                              base_asset, quote_asset, fee_in_quote, tracking_states=tracking_states,
-                                             save_tracking=save_tracking)
+                                             save_tracking=save_tracking,
+                                             history=batch.status_times if batch is not None else None)
+            if batch is not None:
+                batch.fills[evt.exchange_trade_id] = existing_fill
+                if recorded_amount is not None:
+                    batch.recorded_amount += evt.amount
+        # The order FK may only be populated when the whole batch flushes.
         committed = {key: getattr(existing_fill, key) for key in (
-            "market", "symbol", "timestamp", "order_id", "exchange_trade_id", "trade_type", "price", "amount", "trade_fee")}
+            "market", "symbol", "timestamp", "exchange_trade_id", "trade_type", "price", "amount", "trade_fee")}
+        committed['order_id'] = order_id
         committed['late_held_fill'] = getattr(existing_fill, 'runtime_late_application', False)
         return committed
 
@@ -1821,7 +1866,7 @@ class MarketsRecorder:
 
     def _store_fill(self, session: Session, market: ConnectorBase, evt: OrderFilledEvent,
                     order_record: Optional[Order], timestamp: int, status: str, base_asset: str, quote_asset: str,
-                    fee_in_quote, *, tracking_states=None, save_tracking=True):
+                    fee_in_quote, *, tracking_states=None, save_tracking=True, history=None):
         config_file_path, strategy_name = self._event_configuration(session, market, order_record)
         if order_record is None:
             # Preserve FKs even when exchange fill updates precede the create ack.
@@ -1841,8 +1886,12 @@ class MarketsRecorder:
         # The status lookup does not depend on the pending Order update. Let
         # the checkpoint query flush Order/status/fill together, with the usual
         # ownership fence, rather than first flushing Order alone for this read.
-        with session.no_autoflush:
-            self._add_order_status(session, order_record, timestamp, status)
+        if history is None:
+            with session.no_autoflush:
+                self._add_order_status(session, order_record, timestamp, status)
+        elif timestamp not in history:
+            session.add(OrderStatus(order=order_record, timestamp=timestamp, status=status))
+            history.add(timestamp)
         trade_fill_record: TradeFill = TradeFill(
             config_file_path=config_file_path,
             strategy=strategy_name,

@@ -1173,15 +1173,14 @@ class ExchangePyBase(ExchangeBase, ABC):
                 exc_info=request_error,
             )
 
-    async def _update_orders_fills(self, orders: List[InFlightOrder]):
+    async def _update_orders_fills(self, orders: List[InFlightOrder], *, on_complete=None):
         pending = iter(orders)
 
         async def poll():
             for order in pending:
                 try:
                     async for page in self._trade_update_pages(order):
-                        for trade_update in page:
-                            await self._order_tracker.apply_trade_update(trade_update)
+                        await self._apply_trade_page(order, page)
                 except asyncio.CancelledError:
                     raise
                 except Exception as request_error:
@@ -1189,6 +1188,8 @@ class ExchangePyBase(ExchangeBase, ABC):
                         f"Failed to fetch trade updates for order {order.client_order_id}. Error: {request_error}",
                         exc_info=request_error,
                     )
+                if on_complete is not None:
+                    on_complete(order)
 
         workers = min(self._order_fill_workers, len(orders))
         if workers <= 1:
@@ -1197,6 +1198,10 @@ class ExchangePyBase(ExchangeBase, ABC):
             async with asyncio.TaskGroup() as tasks:
                 for _ in range(workers):
                     tasks.create_task(poll())
+
+    async def _apply_trade_page(self, order, page):
+        for trade_update in page:
+            await self._order_tracker.apply_trade_update(trade_update)
 
     async def _trade_update_pages(self, order: InFlightOrder):
         yield await self._all_trade_updates_for_order(order=order)

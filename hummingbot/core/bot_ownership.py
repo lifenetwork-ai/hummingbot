@@ -2311,7 +2311,8 @@ class BotOwnership:
                         # the cancellation batch while terminal evidence settles.
                         await retry_startup_read(self._refresh_orders, connector,
                                                  [order for order in restored if order.is_open], proof=True)
-                        await asyncio.sleep(0.1)
+                        if any(order.is_open for order in restored):
+                            await asyncio.sleep(0.1)
                 if hasattr(connector, "_update_positions") and not isinstance(connector, OkxPerpetualDerivative):
                     stage = 'startup_position_proof_failed'
                     await retry_startup_read(connector._update_positions)
@@ -2576,10 +2577,13 @@ class BotOwnership:
             fills = await shutdown_order_read(read_fills, order,
                                               deadline=retry_deadline, timeout=5, limiter=limiter)
             recorder = MarketsRecorder.service_recorder_for(connector)
-            for fill in fills:
-                if recorder is not None:
+            if recorder is not None and len(fills) > 1:
+                await connector._order_tracker.apply_trade_updates(order, fills)
+            elif recorder is not None:
+                for fill in fills:
                     await connector._order_tracker.apply_trade_update(fill)
-                else:
+            else:
+                for fill in fills:
                     connector._order_tracker.process_trade_update(fill)
             # Apply fills before terminal state for each individual order.
             await connector._order_tracker.process_order_update(status)

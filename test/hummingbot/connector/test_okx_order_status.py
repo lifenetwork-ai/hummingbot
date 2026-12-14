@@ -245,6 +245,45 @@ async def test_pending_cancel_status_precedes_cached_history_and_still_reads_lat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_open_status_waits_only_for_its_own_fills_and_bounds_concurrency(connector):
+    exchange = connector('', '', '', trading_pairs=[]) if connector is OkxExchange else connector(trading_pairs=[])
+    ids = ['slow', 'one', 'two', 'three', 'four', 'five']
+    for identity in ids:
+        exchange._order_tracker.start_tracking_order(InFlightOrder(
+            identity, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('.1'), 100, Decimal('100'),
+            exchange_order_id=identity, initial_state=OrderState.OPEN))
+    finished, started = set(), []
+    release_fill, release_status, saturated = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def fills(order):
+        if order.client_order_id == 'slow':
+            await release_fill.wait()
+        yield []
+        finished.add(order.client_order_id)
+
+    async def status(tracked_order):
+        started.append(tracked_order.client_order_id)
+        if len(started) == 3:
+            saturated.set()
+        await release_status.wait()
+        raise asyncio.TimeoutError
+
+    exchange._trade_update_pages = fills
+    exchange._request_order_status = status
+    poll = asyncio.create_task(exchange._update_order_status())
+    try:
+        await asyncio.wait_for(saturated.wait(), 2)
+        assert len(started) == 3 and set(started) <= finished
+        assert 'slow' not in started
+    finally:
+        release_status.set()
+        release_fill.set()
+        await asyncio.wait_for(poll, 2)
+    assert sorted(started) == sorted(ids)
+
+
+@pytest.mark.asyncio
 async def test_active_spot_fills_are_polled_while_pending_cancel_status_is_blocked():
     exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
     for identity, state in [('canceling', OrderState.PENDING_CANCEL), ('working', OrderState.OPEN)]:
