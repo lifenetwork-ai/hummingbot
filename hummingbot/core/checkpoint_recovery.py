@@ -1,15 +1,12 @@
 """Bounded account-wide exchange proof after a reviewed financial baseline."""
-import asyncio
 import hashlib
 import json
 from types import SimpleNamespace
 
-from hummingbot.connector.credential_adapters import OKXCredentialAdapter
 from hummingbot.connector.markets_recorder import MarketsRecorder
-from hummingbot.connector.okx_environment import OKXEnvironment
-from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import PositionAction, TradeType
 from hummingbot.core.recovery import RecoveryBlocked, decimal
+from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id
 
 PAGE_SIZE = 100
 MAX_PAGES = 100
@@ -23,14 +20,6 @@ def checkpoint_history_route(anchor, now_ms):
     has_head = any(head is not None for head in (anchor.get('venue_heads') or {}).values())
     return ('/api/v5/trade/fills-history' if has_head or now_ms - anchor['verified_at_ms'] >= 2 * 86400000
             else '/api/v5/trade/fills')
-
-
-def venue_id(raw, field):
-    value = raw.get(field)
-    if (type(value) not in (str, int) or not 1 <= len(str(value)) <= 64
-            or not str(value).isascii() or not str(value).isdigit() or int(value) <= 0):
-        raise RecoveryBlocked('recovery_exchange_scope_incomplete')
-    return str(value)
 
 
 def position_scope(snapshot):
@@ -106,37 +95,13 @@ async def verify_checkpoint_exchange(snapshot, readers, lookup):
     if not 0 <= now - since < 89 * 86400000:
         raise RecoveryBlocked('recovery_history_window_exceeded')
     path = checkpoint_history_route(anchor, now)
-    environment = OKXEnvironment.load()
-    active_rows = [row for row in snapshot['bindings'] if row['state'] == 'active']
-    active = {row['connector']: row for row in active_rows}
-    if (not active or not set(active) <= {'okx', 'okx_perpetual'} or not set(active) <= readers.keys()
-            or len(active) != len(active_rows) or len({row['account_id'] for row in active_rows}) != 1
-            or any(row.get('exchange') != 'okx' or row['environment'] != environment.mode
-                   or not row['account_id'].startswith(environment.site + ':') for row in active_rows)):
-        raise RecoveryBlocked('exchange_account_mismatch')
+    active = active_bindings(snapshot, readers)
     positions = position_scope(snapshot)
 
-    async def get(reader, route, params=None):
-        # Recovery-only readers share a conservative registered 5/2s bucket,
-        # including the slower archive endpoint, instead of the order bucket.
-        limit_id = ('' if reader.name == 'okx' else 'GET-') + '/api/v5/account/config'
-        result = await asyncio.wait_for(reader._api_get(
-            path_url=route, params=params or {}, is_auth_required=True, return_err=True, limit_id=limit_id), 10)
-        if not isinstance(result, dict) or result.get('code') != '0' or not isinstance(result.get('data'), list):
-            raise RecoveryBlocked('recovery_exchange_unavailable')
-        return result['data']
-
-    for name in sorted(active):
-        reader = readers[name]
-        account = await get(reader, '/api/v5/account/config')
-        if len(account) != 1 or str(account[0].get('uid')) != active[name]['account_id'].split(':', 1)[-1]:
-            raise RecoveryBlocked('exchange_account_mismatch')
-        if name == 'okx_perpetual':
-            if account[0].get('posMode') != 'long_short_mode' or account[0].get('acctLv') not in ('2', '3'):
-                raise RecoveryBlocked('unsupported_cleanup_mode')
-            await reader._initialize_trading_pair_symbol_map()
-        if await BotOwnership._open_orders(reader, max_pages=MAX_PAGES):
-            raise RecoveryBlocked('recovery_open_orders_present')
+    venue = VenueProof(readers, active, route=path, since=since, end=now, max_pages=MAX_PAGES,
+                       anchors=anchor.get('venue_heads'))
+    await venue.verify_accounts()
+    await venue.open_orders()
 
     async def scan():
         digest, heads, observed = hashlib.sha256(), {}, set()
@@ -148,7 +113,7 @@ async def verify_checkpoint_exchange(snapshot, readers, lookup):
                 params['begin'] = str(since)
             cursors, found = set(), False
             for index in range(MAX_PAGES):
-                page = await get(reader, path, params)
+                page = await venue.get(name, path, params)
                 if len(page) > PAGE_SIZE:
                     raise RecoveryBlocked('recovery_exchange_scope_incomplete')
                 if index == 0:
@@ -185,23 +150,11 @@ async def verify_checkpoint_exchange(snapshot, readers, lookup):
             raise RecoveryBlocked('recovery_fill_coverage_incomplete')
         return digest.hexdigest(), heads, len(observed)
 
-    async def exposure():
-        if 'okx_perpetual' in active:
-            if await OKXCredentialAdapter().cleanup_positions(readers['okx_perpetual']) != positions:
-                raise RecoveryBlocked('recovery_position_mismatch')
-        else:
-            rows = await get(readers['okx'], '/api/v5/account/positions', {'instType': 'SWAP'})
-            if any(decimal(r['pos']) for r in rows):
-                raise RecoveryBlocked('recovery_position_mismatch')
-
     first = await scan()
-    await exposure()
-    for name in active:
-        if await BotOwnership._open_orders(readers[name], max_pages=MAX_PAGES):
-            raise RecoveryBlocked('recovery_exchange_changed')
+    await venue.exposure(positions)
     if await scan() != first:
         raise RecoveryBlocked('recovery_exchange_changed')
-    await exposure()
+    await venue.verify_boundary(positions, first[1])
     return dict(verified=True, scope='verified_checkpoint', fills_checked=first[2], orders_checked=0,
                 position_legs_checked=len(positions), pending_orders=0, venue_heads=first[1],
                 baseline_journal_watermark=anchor['journal_watermark'], venue_history_days=3 if path.endswith('/fills') else 89)

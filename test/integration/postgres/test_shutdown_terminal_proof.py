@@ -802,3 +802,65 @@ def test_callback_yield_cannot_release_a_shared_proof_after_authority_changes(ow
     # retained even though authority to release the remaining cash was lost.
     with owned.manager.get_new_session() as db:
         assert db.query(TradeFill).count() == 1
+
+
+@pytest.mark.parametrize('fault', ['stale', 'concurrent', 'during_callback', 'fresh'])
+def test_spot_release_requires_current_applied_terminal_proof(owned, monkeypatch, fault):
+    from hummingbot.core.automatic_recovery import observe_managed_update
+
+    _, order, state, fills, _ = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    reserved = guard.projection.reserved()
+    order.current_state = OrderState.PENDING_CANCEL
+    order._managed_recovery_order = True
+    del owned.market._order_tracker.process_order_update  # Exercise the real tracker's early returns.
+    state.update(tdMode='cash', ordType='post_only', accFillSz='0')
+    fills.clear()
+
+    def newer_observation():
+        row = dict(state, state='partially_filled', accFillSz='2', uTime=str(int(state['uTime']) + 100))
+        observe_managed_update(owned.market, order, owned.market._order_update_from_data(order, row))
+
+    if fault == 'stale':
+        newer_observation()
+    elif fault == 'concurrent':
+        order._terminal_proof_active = True
+    elif fault == 'during_callback':
+        async def apply(update):
+            order.update_with_order_update(update)
+            newer_observation()
+
+        owned.market._order_tracker.process_order_update = apply
+
+    accepted = owned.loop.run_until_complete(guard.refresh_canceled_order(owned.market, order))
+    if fault == 'fresh':
+        assert accepted and order.current_state == OrderState.CANCELED
+        assert not guard.projection.reserved()
+    else:
+        assert not accepted
+        assert guard.projection.reserved() == reserved > 0
+        assert order.client_order_id in guard.terminal_pending
+        assert order.client_order_id in guard.orders
+        if fault == 'concurrent':
+            order._terminal_proof_active = False
+            assert owned.loop.run_until_complete(guard.refresh_canceled_order(owned.market, order))
+            assert order.current_state == OrderState.CANCELED
+            assert not guard.projection.reserved()
+
+
+@pytest.mark.parametrize('days', [0, 4])
+def test_spot_proof_selects_one_history_window_for_prefetch_and_retry(owned, monkeypatch, days):
+    _, order, _, _, _ = canceled_buy(owned, monkeypatch)
+    order.creation_timestamp -= days * 86400
+    reads = []
+    original = owned.market._request_order_fills.side_effect
+
+    async def history(*args, **kwargs):
+        reads.append(kwargs.get('archive', False))
+        if len(reads) == 1 or reads[-1] != bool(days):
+            return dict(code='0', data=[])
+        return await original(*args, **kwargs)
+
+    owned.market._request_order_fills.side_effect = history
+    assert owned.loop.run_until_complete(owned.owner.spot_outflow.refresh_canceled_order(owned.market, order))
+    assert reads == [bool(days)] * 2

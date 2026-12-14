@@ -189,12 +189,16 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
         tracker.process_order_update(update)
 
 
-def fill_timestamp(row, fallback):
+def fill_timestamp_ms(row, fallback):
     """OKX reports match time separately from the order update or fill record time."""
     stamp = row.get('fillTime')
     if stamp in (None, '', '0', 0):
         stamp = row[fallback]
-    return int(stamp) / 1000
+    return int(stamp)
+
+
+def fill_timestamp(row, fallback):
+    return fill_timestamp_ms(row, fallback) / 1000
 
 
 def max_limit_order_size(instrument, contract_size=Decimal(1)):

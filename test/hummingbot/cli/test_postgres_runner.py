@@ -40,3 +40,20 @@ def test_postgres_runner_refuses_unexpected_or_non_loopback_mapping(monkeypatch,
     monkeypatch.setattr(runner.subprocess, 'check_output', lambda *args, **kwargs: mapping)
     with pytest.raises(RuntimeError, match='published loopback port'):
         runner.published_port('disposable-test')
+
+
+@pytest.mark.parametrize('args,default_scope', [
+    (['--postgres-shard', '2/4', '--durations=20'], True),
+    (['-k', 'recovery'], True),
+    (['--ignore', 'test/integration/postgres/test_service.py'], True),
+    (['test/integration/postgres/test_service.py'], False),
+    (['-q', './test/integration/postgres/test_service.py::test_something'], False),
+])
+def test_postgres_runner_does_not_expand_explicit_targets(monkeypatch, args, default_scope):
+    calls = []
+    monkeypatch.setattr(runner.sys, 'argv', ['scripts/test_postgres.py', *args])
+    monkeypatch.setattr(runner, 'published_port', lambda _: '54321')
+    monkeypatch.setattr(runner.subprocess, 'run', lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
+    assert runner.main() == 0
+    command = next(cmd for cmd in calls if 'pytest' in cmd)
+    assert command[4:] == (['test/integration/postgres'] if default_scope else []) + args

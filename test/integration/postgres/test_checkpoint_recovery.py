@@ -512,7 +512,7 @@ async def test_large_postgres_ledger_verifies_complete_paged_native_venue_suffix
 
     async def venue(*, path_url, params=None, **kwargs):
         params = params or {}
-        calls.append(path_url)
+        calls.append((path_url, params.get('limit')))
         if path_url.endswith('/config'):
             data = [dict(uid='42')]
         elif path_url.endswith(('/orders-pending', '/positions')):
@@ -521,7 +521,7 @@ async def test_large_postgres_ledger_verifies_complete_paged_native_venue_suffix
             last = int(params.get('after', '2002')) - 2
             data = [dict(ordId=str(i), clOrdId=f'o{i:05}', tradeId=str(i), billId=str(i + 1),
                          ts=stamp, fillTime=stamp, fillSz='1', fillPx='100', feeCcy='USDT', fee='-.1',
-                         instId='BTC-USDT', side='buy') for i in range(last, max(0, last - 100), -1)]
+                         instId='BTC-USDT', side='buy') for i in range(last, max(0, last - int(params['limit'])), -1)]
         else:
             pytest.fail('Historical per-order REST is forbidden for the checkpoint route')
         return dict(code='0', data=data)
@@ -535,7 +535,8 @@ async def test_large_postgres_ledger_verifies_complete_paged_native_venue_suffix
     try:
         proof = await verify_checkpoint_exchange(snapshot, {'okx': reader}, lookup)
         assert proof['verified'] and proof['fills_checked'] == 2000 and proof['orders_checked'] == 0
-        assert calls.count('/api/v5/trade/fills') == 42  # Two complete scans, including empty final pages.
+        # Two complete scans including empty final pages and a fresh head after exposure.
+        assert [limit for path, limit in calls if path.endswith('/fills')] == ['100'] * 42 + ['1']
         assert owner.check_owner()['recovery_state']['halt']
         store.finish_check(owner, claimed, snapshot, [], proof, blockers=[])
         check = store.get(request['id'])

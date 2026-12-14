@@ -247,3 +247,19 @@ async def test_checkpoint_proof_requires_one_exact_dedicated_account_scope(conte
         data['bindings'].append(dict(data['bindings'][0], connector='okx_perpetual', account_id='www:43'))
     with pytest.raises(RecoveryBlocked, match='exchange_account_mismatch'):
         await verify_checkpoint_exchange(data, {'okx': reader, 'okx_perpetual': reader}, lookup)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_rejects_fill_beyond_scan_end_during_last_position_read(context):
+    reader, data, lookup, _ = context
+    original = reader._api_get
+
+    async def after_cutoff(**kwargs):
+        result = await original(**kwargs)
+        if kwargs['path_url'].endswith('/positions') and sum(p.endswith('/positions') for p, _ in reader.calls) == 2:
+            reader.fills = [dict(reader.fills[0], tradeId='3', billId='3', ts='3001')]
+        return result
+
+    reader._api_get = after_cutoff
+    with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
+        await verify_checkpoint_exchange(data, {'okx': reader}, lookup)

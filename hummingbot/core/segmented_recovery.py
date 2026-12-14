@@ -4,11 +4,9 @@ import hashlib
 import time
 from copy import deepcopy
 
-from hummingbot.connector.credential_adapters import OKXCredentialAdapter
-from hummingbot.connector.okx_environment import OKXEnvironment
-from hummingbot.core.bot_ownership import BotOwnership
-from hummingbot.core.checkpoint_recovery import checked_trades, checkpoint_history_route, position_scope, venue_id
-from hummingbot.core.recovery import RecoveryBlocked, decimal, fingerprint, gather_venue_proof_reads
+from hummingbot.core.checkpoint_recovery import checked_trades, checkpoint_history_route, position_scope
+from hummingbot.core.recovery import RecoveryBlocked, fingerprint, gather_venue_proof_reads
+from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id
 
 PAGE_SIZE = 100
 PAGE_BUDGET = 100
@@ -81,75 +79,14 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
     if not 0 <= end - since < 89 * 86400000:
         raise RecoveryBlocked('recovery_history_window_exceeded')
     route = checkpoint_history_route(anchor, end)
-    environment = OKXEnvironment.load()
-    rows = [r for r in snapshot['bindings'] if r['state'] == 'active']
-    active = {r['connector']: r for r in rows}
-    if (not active or not set(active) <= {'okx', 'okx_perpetual'} or not set(active) <= readers.keys()
-            or len(active) != len(rows) or len({r['account_id'] for r in rows}) != 1
-            or any(r.get('exchange') != 'okx' or r['environment'] != environment.mode
-                   or not r['account_id'].startswith(environment.site + ':') for r in rows)):
-        raise RecoveryBlocked('exchange_account_mismatch')
+    active = active_bindings(snapshot, readers)
     names, positions = sorted(active), position_scope(snapshot)
 
-    async def get(name, path, params=None):
-        reader = readers[name]
-        limit = ('' if name == 'okx' else 'GET-') + '/api/v5/account/config'
-        result = await asyncio.wait_for(reader._api_get(path_url=path, params=params or {},
-                                                        is_auth_required=True, limit_id=limit), 10)
-        if not isinstance(result, dict) or result.get('code') != '0' or not isinstance(result.get('data'), list):
-            raise RecoveryBlocked('recovery_exchange_unavailable')
-        return result['data']
-
-    async def read_each(read):
-        return await gather_venue_proof_reads(*(read(name) for name in names))
-
-    async def require_no_open_orders(name):
-        if await BotOwnership._open_orders(readers[name], max_pages=100):
-            raise RecoveryBlocked('recovery_open_orders_present')
-
-    async def open_orders():
-        await read_each(require_no_open_orders)
-
-    async def exposure():
-        if 'okx_perpetual' in active:
-            if await OKXCredentialAdapter().cleanup_positions(readers['okx_perpetual']) != positions:
-                raise RecoveryBlocked('recovery_position_mismatch')
-        elif any(decimal(r['pos']) for r in await get('okx', '/api/v5/account/positions', {'instType': 'SWAP'})):
-            raise RecoveryBlocked('recovery_position_mismatch')
-
-    async def head(name):
-        page = await get(name, route, {'instType': 'SPOT' if name == 'okx' else 'SWAP', 'limit': '1'})
-        if len(page) > 1:
-            raise RecoveryBlocked('recovery_exchange_scope_incomplete')
-        if page and int(page[0]['ts']) > end:
-            raise RecoveryBlocked('recovery_exchange_changed')
-        # A timestamp-based scan excludes older fills. With a native ID
-        # anchor the page must include the anchor even on a quiet market.
-        identity = venue_id(page[0], 'billId') if page else None
-        before_window = page and (anchor.get('venue_heads') or {}).get(name) is None and int(page[0]['ts']) < since
-        return identity, None if before_window else identity
-
-    async def heads(scanned=None):
-        # Preserve the raw head for drift detection across jobs, even when
-        # the latest fill predates a timestamp-based scan.
-        observed = dict(zip(names, await read_each(head)))
-        if scanned is not None and scanned != {name: pair[1] for name, pair in observed.items()}:
-            raise RecoveryBlocked('recovery_exchange_changed')
-        return {name: pair[0] for name, pair in observed.items()}
-
-    async def verify_account(name):
-        account = await get(name, '/api/v5/account/config')
-        if len(account) != 1 or str(account[0].get('uid')) != active[name]['account_id'].split(':', 1)[-1]:
-            raise RecoveryBlocked('exchange_account_mismatch')
-        if name == 'okx_perpetual':
-            if account[0].get('posMode') != 'long_short_mode' or account[0].get('acctLv') not in ('2', '3'):
-                raise RecoveryBlocked('unsupported_cleanup_mode')
-            await readers[name]._initialize_trading_pair_symbol_map()
-
+    venue = VenueProof(readers, active, route=route, since=since, end=end, max_pages=100,
+                       anchors=anchor.get('venue_heads'))
     started = time.monotonic()
-    await read_each(verify_account)
-    await open_orders()
-    current_heads = await heads()
+    await venue.verify_accounts()
+    _, current_heads = await gather_venue_proof_reads(venue.open_orders(), venue.heads())
     if progress is None:
         after = dict(version=1, fingerprint=scope, now_ms=end, scan=0, connector_index=0, cursor=None,
                      digest=EMPTY_DIGEST, heads={}, venue_heads=current_heads, count=0, expected=expected,
@@ -178,10 +115,8 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
                 await flush_progress()
                 if progress['count'] != expected:
                     raise RecoveryBlocked('recovery_fill_coverage_incomplete')
-                await exposure()
-                await open_orders()
-                if await heads(progress['heads']) != progress['venue_heads']:
-                    raise RecoveryBlocked('recovery_exchange_changed')
+                await venue.verify_boundary(positions, progress['heads'], raw_heads=progress['venue_heads'],
+                                            blocker='recovery_open_orders_present')
                 summary = dict(digest=progress['digest'], heads=progress['heads'], count=progress['count'])
                 if progress['scan'] == 1 and summary != progress['first']:
                     raise RecoveryBlocked('recovery_exchange_changed')
@@ -194,7 +129,7 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
                 continue
             if budget >= page_budget or time.monotonic() - started >= SEGMENT_SECONDS:
                 await flush_progress()
-                if await heads() != progress['venue_heads']:
+                if await venue.heads() != progress['venue_heads']:
                     raise RecoveryBlocked('recovery_exchange_changed')
                 return None
             name = names[progress['connector_index']]
@@ -204,7 +139,7 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
                 params['begin'] = str(since)
             if progress['cursor'] is not None:
                 params['after'] = progress['cursor']
-            page = await (get(name, route, params) if prefetched is None else prefetched)
+            page = await (venue.get(name, route, params) if prefetched is None else prefetched)
             prefetched = None
             if len(page) > PAGE_SIZE:
                 raise RecoveryBlocked('recovery_exchange_scope_incomplete')
@@ -237,7 +172,7 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
                 # Receive at most one page ahead. The current page still has to
                 # verify and commit before we can use the prefetched evidence.
                 if budget + 1 < page_budget and time.monotonic() - started < SEGMENT_SECONDS:
-                    prefetched = asyncio.create_task(get(name, route, {**params, 'after': after['cursor']}))
+                    prefetched = asyncio.create_task(venue.get(name, route, {**params, 'after': after['cursor']}))
             local = await lookup(keys, anchor['journal_watermark']) if keys else []
             entries = []
             for key, bill, encoded in checked_trades(readers[name], name, selected, local):
@@ -257,12 +192,8 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
             await asyncio.gather(prefetched, return_exceptions=True)
     if dict(digest=progress['digest'], heads=progress['heads'], count=progress['count']) != progress['first']:
         raise RecoveryBlocked('recovery_exchange_changed')
-    await open_orders()
-    await exposure()
-    # A Spot fill can leave neither an open order nor a SWAP position. Read
-    # the fill heads after those checks so a fill during them blocks finalization.
-    if await heads(progress['heads']) != progress['venue_heads']:
-        raise RecoveryBlocked('recovery_exchange_changed')
+    await venue.verify_boundary(positions, progress['heads'], raw_heads=progress['venue_heads'],
+                                blocker='recovery_open_orders_present')
     return dict(verified=True, segmented=True, proof_digest=progress['digest'],
                 scope='verified_checkpoint', fills_checked=expected, orders_checked=0,
                 position_legs_checked=len(positions), pending_orders=0, venue_heads=progress['heads'],

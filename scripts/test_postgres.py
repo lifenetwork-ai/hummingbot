@@ -49,7 +49,18 @@ def main() -> int:
         for key in list(env):
             if key in ("DATABASE_URL", "K_SERVICE", "ENV_FILE", "HBOT_ENV_FILE", "STORAGE_BACKEND") or key.startswith("HBOT_OKX"):
                 env.pop(key)
-        return subprocess.run([sys.executable, "-m", "pytest", "-q", "test/integration/postgres", *sys.argv[1:]],
+        # An explicit path loads the suite conftest before pytest parses --postgres-shard.
+        # Adding the whole suite alongside a selected file would collect both.
+        suite = Path("test/integration/postgres")
+        args = sys.argv[1:]
+        selected = any(
+            not arg.startswith("-") and (not i or args[i - 1] not in ("--ignore", "--ignore-glob", "--deselect", "-k"))
+            and (root / arg.split("::", 1)[0]).is_relative_to(root / suite)
+            for i, arg in enumerate(args)
+        )
+        if not selected:
+            args = [str(suite), *args]
+        return subprocess.run([sys.executable, "-m", "pytest", "-q", *args],
                               cwd=root, env=env).returncode
     except (OSError, subprocess.SubprocessError, RuntimeError):
         print("PostgreSQL test infrastructure failed; tests were not skipped.", file=sys.stderr)

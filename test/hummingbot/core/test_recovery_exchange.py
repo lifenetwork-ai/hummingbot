@@ -39,7 +39,7 @@ class Reader:
         elif path_url.endswith('/order'):
             data = [self.order]
         elif path_url.endswith('/fills'):
-            data = self.fills
+            data = self.fills[:int(kwargs['params']['limit'])]
         elif path_url.endswith('/positions'):
             data = self.positions
         else:
@@ -64,7 +64,7 @@ async def test_complete_order_and_original_fee_proof_uses_reads_only():
     reader = Reader()
     result = await verify_exchange(snapshot(), [], {'okx': reader})
     assert result['verified'] and result['fills_checked'] == 1
-    assert sum(path.endswith('/fills') for path, _ in reader.calls) == 2
+    assert [params['limit'] for path, params in reader.calls if path.endswith('/fills')] == ['100', '100', '1']
     assert all(path in {'/api/v5/account/config', '/api/v5/trade/orders-pending', '/api/v5/trade/order',
                         '/api/v5/trade/fills', '/api/v5/account/positions'} for path, _ in reader.calls)
 
@@ -276,3 +276,35 @@ async def test_rest_timestamp_must_stay_stable_between_complete_scans():
     reader._api_get = changing
     with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
         await verify_exchange(snapshot(), [], {'okx': reader})
+
+
+@pytest.mark.asyncio
+async def test_final_exchange_proof_includes_spot_fills_arriving_during_last_position_read():
+    reader = Reader()
+    original = reader._api_get
+
+    async def late_fill(**kwargs):
+        result = await original(**kwargs)
+        if kwargs['path_url'].endswith('/positions') and sum(p.endswith('/positions') for p, _ in reader.calls) == 2:
+            reader.fills.insert(0, dict(reader.fills[0], tradeId='2', billId='2', ts='3001'))
+        return result
+
+    reader._api_get = late_fill
+    with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
+        await verify_exchange(snapshot(), [], {'okx': reader})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('execution,recorded,accepted', [
+    ('2134', '2135', True), ('2133', '2134', False), ('2134', '3001', False),
+    ('0', '2134', True), ('', '2135', False),
+])
+async def test_recovery_uses_execution_time_and_still_fences_record_time(execution, recorded, accepted):
+    reader, data = Reader(), snapshot()
+    data['fills'][0]['timestamp'] = 2134
+    reader.fills[0].update(fillTime=execution, ts=recorded)
+    if accepted:
+        assert (await verify_exchange(data, [], {'okx': reader}))['verified']
+    else:
+        with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
+            await verify_exchange(data, [], {'okx': reader})

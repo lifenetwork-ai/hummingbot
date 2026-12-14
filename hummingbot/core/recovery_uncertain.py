@@ -8,8 +8,8 @@ from hummingbot.connector.exchange.okx.okx_constants import (
     OKX_ORDER_HISTORY_PATH,
 )
 from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS
-from hummingbot.core.checkpoint_recovery import venue_id
 from hummingbot.core.recovery import RecoveryBlocked, gather_venue_proof_batches
+from hummingbot.core.recovery_venue import venue_id
 from hummingbot.model.recovery_uncertain import SETTLEMENT_GRACE_MS, change_for
 from hummingbot.model.runtime_journal import credential_fingerprint
 

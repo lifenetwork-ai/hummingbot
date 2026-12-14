@@ -366,3 +366,40 @@ async def test_pre_window_head_changes_still_block_resume(monkeypatch):
     venue.extra = dict(venue.fill(2), ts='999')
     with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
         await verify_segment(data, {'okx': venue}, venue.lookup, evidence.progress, evidence.save)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('late_fill', [False, True])
+async def test_completed_proof_overlaps_independent_reads_then_rechecks_heads(monkeypatch, late_fill):
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    venue, evidence, data = Venue(1), Evidence(), snapshot(1)
+    proof = await verify_segment(data, {'okx': venue}, venue.lookup, None, evidence.save)
+    venue.calls.clear()
+    original = venue._api_get
+    positions_started = asyncio.Event()
+    orders_started = asyncio.Event()
+
+    async def read(**kwargs):
+        path = kwargs['path_url']
+        if path.endswith('/positions'):
+            positions_started.set()
+            await orders_started.wait()
+            if late_fill:
+                venue.extra = venue.fill(2)
+        elif path.endswith('/orders-pending') and any(p.endswith('/fills') for p, _ in venue.calls):
+            orders_started.set()
+            await positions_started.wait()
+        return await original(**kwargs)
+
+    monkeypatch.setattr(venue, '_api_get', read)
+    async with asyncio.timeout(2):
+        if late_fill:
+            with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
+                await verify_segment(data, {'okx': venue}, None, evidence.progress, None)
+        else:
+            assert await verify_segment(data, {'okx': venue}, None, evidence.progress, None) == proof
+            assert venue.calls[-1][0].endswith('/fills')
+            assert orders_started.is_set() and positions_started.is_set()

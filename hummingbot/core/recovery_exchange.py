@@ -3,10 +3,9 @@ import asyncio
 from collections import defaultdict
 from decimal import Decimal
 
-from hummingbot.connector.okx_environment import OKXEnvironment
-from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, order_status_data
-from hummingbot.core.bot_ownership import BotOwnership
+from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, fill_timestamp_ms, order_status_data
 from hummingbot.core.recovery import MAX_FILLS, RecoveryBlocked, decimal, gather_venue_proof_reads
+from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id
 
 PAGE_LIMIT = 100
 MAX_PAGES = MAX_FILLS // PAGE_LIMIT + 1
@@ -20,19 +19,7 @@ async def verify_exchange(snapshot, plan, readers):
     if any(row['creation_pending'] for row in orders.values()):
         raise RecoveryBlocked('recovery_pending_intents')
     names = {row['market'] for row in orders.values()} | {row['connector_name'] for row in snapshot['positions']}
-    environment = OKXEnvironment.load()
-    active_rows = [row for row in snapshot['bindings'] if row['state'] == 'active']
-    if any(row['exchange'] != 'okx' or row['environment'] != environment.mode
-           or not row['account_id'].startswith(environment.site + ':') for row in active_rows):
-        raise RecoveryBlocked('exchange_account_mismatch')
-    active = {row['connector']: row for row in active_rows}
-    if len(active) != len(active_rows):
-        raise RecoveryBlocked('exchange_account_mismatch')
-    names.update(active)
-    if not names or names - {'okx', 'okx_perpetual'} or names - set(readers) or names - set(active):
-        raise RecoveryBlocked('recovery_credentials_unavailable')
-    if len({row['account_id'] for row in active.values()}) != 1:
-        raise RecoveryBlocked('exchange_account_mismatch')
+    active = active_bindings(snapshot, readers, required=names, missing='recovery_credentials_unavailable')
     now_ms = int(snapshot['state']['database_now'].timestamp() * 1000)
     earliest = min((row['creation_timestamp'] for row in orders.values()), default=now_ms)
     if earliest < now_ms - 3 * 86400 * 1000:
@@ -52,24 +39,9 @@ async def verify_exchange(snapshot, plan, readers):
     if len(expected) != len(snapshot['fills']):
         raise RecoveryBlocked('recovery_duplicate_fill')
 
-    async def get(reader, path, params=None, *, auth=True):
-        result = await asyncio.wait_for(reader._api_get(path_url=path, params=params or {}, is_auth_required=auth,
-                                                        return_err=True), timeout=10)
-        if not isinstance(result, dict) or str(result.get('code')) != '0' or not isinstance(result.get('data'), list):
-            raise RecoveryBlocked('recovery_exchange_unavailable')
-        return result['data']
-
-    for name in sorted(names):
-        reader = readers[name]
-        account = await get(reader, '/api/v5/account/config')
-        if len(account) != 1 or str(account[0].get('uid')) != active[name]['account_id'].split(':', 1)[-1]:
-            raise RecoveryBlocked('exchange_account_mismatch')
-        if name == 'okx_perpetual':
-            if account[0].get('posMode') != 'long_short_mode' or account[0].get('acctLv') not in ('2', '3'):
-                raise RecoveryBlocked('unsupported_cleanup_mode')
-            await reader._initialize_trading_pair_symbol_map()
-        if await BotOwnership._open_orders(reader, max_pages=MAX_PAGES):
-            raise RecoveryBlocked('recovery_open_orders_present')
+    venue = VenueProof(readers, active, route='/api/v5/trade/fills', since=earliest, end=now_ms, max_pages=MAX_PAGES)
+    await venue.verify_accounts()
+    await venue.open_orders()
 
     async def check_order(order):
         reader = readers[order['market']]
@@ -125,18 +97,20 @@ async def verify_exchange(snapshot, plan, readers):
         await gather_venue_proof_reads(*(check_order(row) for row in ordered[offset:offset + 4]))
 
     async def venue_fills():
-        observed = {}
-        for name in sorted(names):
+        observed, heads = {}, {}
+        for name in venue.names:
             reader = readers[name]
             params = {'instType': 'SWAP' if name == 'okx_perpetual' else 'SPOT', 'limit': str(PAGE_LIMIT)}
             cursors = set()
             for page_index in range(MAX_PAGES):
-                page = await get(reader, '/api/v5/trade/fills', params)
+                page = await venue.get(name, venue.route, params)
+                if page_index == 0:
+                    heads[name] = venue_id(page[0], 'billId') if page and int(page[0]['ts']) >= earliest else None
                 times = []
                 for row in page:
-                    timestamp = int(row['ts'])
-                    times.append(timestamp)
-                    if timestamp < earliest:
+                    recorded = int(row['ts'])
+                    times.append(recorded)
+                    if recorded < earliest:
                         continue
                     key = name, str(row['ordId']), str(row['tradeId'])
                     if key in observed or key not in expected:
@@ -156,9 +130,11 @@ async def verify_exchange(snapshot, plan, readers):
                     # second; REST reports execution milliseconds. Identity and
                     # economic values remain exact. Do not rewrite either time
                     # or accept discrepancies beyond that known precision.
+                    timestamp = fill_timestamp_ms(row, 'ts')
                     local_time = fill['timestamp']
                     quantized_event = local_time % 1000 == 0 and abs(timestamp - local_time) < 1000
-                    if timestamp > now_ms or local_time > now_ms or (timestamp != local_time and not quantized_event):
+                    if (recorded > now_ms or not earliest <= timestamp <= now_ms or local_time > now_ms
+                            or (timestamp != local_time and not quantized_event)):
                         raise RecoveryBlocked('recovery_exchange_changed')
                     if amount != decimal(fill['amount']) or decimal(row['fillPx']) != decimal(fill['price']):
                         raise RecoveryBlocked('recovery_fill_mismatch')
@@ -169,7 +145,7 @@ async def verify_exchange(snapshot, plan, readers):
                     actual_fees = {row['feeCcy']: -decimal(row['fee'])} if decimal(row['fee']) else {}
                     if decimal(fill['trade_fee'].get('percent', '0')) or recorded_fees != actual_fees:
                         raise RecoveryBlocked('recovery_original_fee_mismatch')
-                    observed[key] = (amount, decimal(row['fillPx']), str(row['feeCcy']), decimal(row['fee']), timestamp)
+                    observed[key] = (amount, decimal(row['fillPx']), str(row['feeCcy']), decimal(row['fee']), timestamp, recorded)
                 if len(page) < PAGE_LIMIT or times and min(times) < earliest:
                     break
                 cursor = str(page[-1].get('billId', '')) if page else ''
@@ -179,7 +155,7 @@ async def verify_exchange(snapshot, plan, readers):
                 params['after'] = cursor
         if set(observed) != set(expected):
             raise RecoveryBlocked('recovery_fill_coverage_incomplete')
-        return observed
+        return observed, heads
 
     first_fills = await venue_fills()
     proposed = {row['id']: row['after'] for row in plan}
@@ -191,24 +167,10 @@ async def verify_exchange(snapshot, plan, readers):
             if amount:
                 positions[row['trading_pair'], 'LONG' if value['side'] == 'BUY' else 'SHORT'] = amount
 
-    async def check_positions():
-        if 'okx_perpetual' in names:
-            from hummingbot.connector.credential_adapters import OKXCredentialAdapter
-            actual = await OKXCredentialAdapter().cleanup_positions(readers['okx_perpetual'])
-            if actual != positions:
-                raise RecoveryBlocked('recovery_position_mismatch')
-        else:
-            rows = await get(readers['okx'], '/api/v5/account/positions', {'instType': 'SWAP'})
-            if any(decimal(row['pos']) for row in rows):
-                raise RecoveryBlocked('recovery_position_mismatch')
-
-    await check_positions()
-    for name in names:
-        if await BotOwnership._open_orders(readers[name], max_pages=MAX_PAGES):
-            raise RecoveryBlocked('recovery_exchange_changed')
+    await venue.exposure(positions)
     if await venue_fills() != first_fills:
         raise RecoveryBlocked('recovery_exchange_changed')
-    await check_positions()
+    await venue.verify_boundary(positions, first_fills[1])
     return dict(verified=True, orders_checked=len(orders), fills_checked=len(expected),
                 position_legs_checked=len(positions), pending_orders=0,
                 unfilled_terminal_orders_without_local_side=sum(

@@ -148,6 +148,19 @@ def proof_covers_local(order, status, trades):
             raise SubmissionBlocked('recovery_fill_conflict')
 
 
+def require_applied_order_proof(order, status, trades):
+    """A tracker callback may return while a concurrent proof still owns settlement."""
+    proof_covers_local(order, status, trades)
+    if status.new_state in (OrderState.CANCELED, OrderState.FILLED) and order.current_state != status.new_state:
+        raise IOError('Waiting for the tracker to apply the terminal order event')
+
+
+def order_fill_request(connector, order):
+    """Pin the history window across prefetch, retries and cursor pages."""
+    archive = time.time() - order.creation_timestamp >= FILL_ARCHIVE_AGE_SECONDS
+    return partial(connector._request_order_fills, order, after=None, limit=FILL_PAGE_SIZE, archive=archive)
+
+
 def decode_order_evidence(connector, order, actual, *, native_order_type='post_only'):
     size = Decimal(str(actual['sz']))
     mode = 'cross' if connector.name == 'okx_perpetual' else 'cash'
@@ -295,9 +308,7 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     # The identity is positive evidence; the tracker still receives state only
     # after complete trade proof. This also enables the native fills endpoint.
     order.update_exchange_order_id(str(first['ordId']))
-    # Select once so all pages cover the same window, including long-lived orders.
-    archive = time.time() - order.creation_timestamp >= FILL_ARCHIVE_AGE_SECONDS
-    request_page = partial(connector._request_order_fills, order, after=None, limit=FILL_PAGE_SIZE, archive=archive)
+    request_page = order_fill_request(connector, order)
     observed, observed_amount = {}, Decimal(0)
     pages = 0
     async for page in fill_pages(request_page):
@@ -808,11 +819,7 @@ class AutomaticOrderRecovery:
         await connector._order_tracker.process_order_update(status)
         async with self.owner.order_write_scope():
             self._require_terminal_recorder(core.markets_recorder)
-            proof_covers_local(order, status, trades)
-            # The tracker can coalesce this update with a private proof that
-            # is still waiting for durable fills. Retry after it settles.
-            if status.new_state in (OrderState.CANCELED, OrderState.FILLED) and order.current_state != status.new_state:
-                raise IOError('Waiting for the tracker to apply the terminal order event')
+            require_applied_order_proof(order, status, trades)
             await self._record_verified(core, attempt, status, trades)
         return status, trades
 

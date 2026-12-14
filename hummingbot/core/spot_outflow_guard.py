@@ -10,6 +10,7 @@ from aiohttp import ClientError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -499,13 +500,16 @@ class SpotOutflowGuard:
             return False
 
     async def _read_terminal_proof(self, connector, order, *, apply_terminal, retry_deadline, limiter):
+        from hummingbot.core.automatic_recovery import order_fill_request
+
         client_id = order.client_order_id
         read = partial(shutdown_order_read, deadline=retry_deadline, limiter=limiter)
+        request_page = order_fill_request(connector, order)
         self.terminal_stages[client_id] = 'order_read'
         # A known terminal order can fetch the first fill page alongside status.
         # Accept the page only against the final cumulative amount and re-read
         # status after checking fills.
-        fetch = (asyncio.create_task(read(connector._request_order_fills, order, after=None, limit=100))
+        fetch = (asyncio.create_task(read(request_page))
                  if order.exchange_order_id and (apply_terminal or order.is_done) else None)
         prefetched = None
         try:
@@ -533,16 +537,16 @@ class SpotOutflowGuard:
             if fetch is not None:
                 fetch.cancel()
                 await asyncio.gather(fetch, return_exceptions=True)
-        fills, total = await self._terminal_fills(connector, order, read, expected_amount, prefetched)
+        fills, total = await self._terminal_fills(request_page, order, read, expected_amount, prefetched)
         # Status can expose a terminal match before the fills endpoint does.
         # Give a short page one fresh read, including during a profile cutover.
         loop = asyncio.get_running_loop()
-        if (len(fills) < 100 and expected_amount.is_finite() and total < expected_amount
+        if (len(fills) < FILL_PAGE_SIZE and expected_amount.is_finite() and total < expected_amount
                 and (retry_deadline is None or loop.time() + .15 < retry_deadline)):
             self.terminal_stages[client_id] = 'fill_coverage'
             await asyncio.sleep(.15)
             if retry_deadline is None or loop.time() < retry_deadline:
-                fills, total = await self._terminal_fills(connector, order, read, expected_amount)
+                fills, total = await self._terminal_fills(request_page, order, read, expected_amount)
         self.terminal_stages[client_id] = 'fill_coverage'
         if total != expected_amount or (first["state"] == "filled" and total != order.amount):
             raise ValueError("Terminal cumulative fills are incomplete")
@@ -566,10 +570,11 @@ class SpotOutflowGuard:
                                                     retry_deadline=retry_deadline, limiter=limiter)
             if proof is None or client_id not in self.orders:
                 return False
-            await self._record_terminal_proof(MarketsRecorder._shared_instance, connector, order, proof, apply_terminal)
-            return True
+            return await self._record_terminal_proof(MarketsRecorder._shared_instance, connector, order, proof, apply_terminal)
 
     async def _record_terminal_proof(self, recorder, connector, order, proof, apply_terminal):
+        from hummingbot.core.automatic_recovery import require_applied_order_proof
+
         client_id = order.client_order_id
         first, final, proved_fills, total = proof
         self.terminal_stages[client_id] = 'recording'
@@ -603,23 +608,29 @@ class SpotOutflowGuard:
             if pending_fills:
                 await connector._order_tracker.persist_proved_trades(recorder, order, pending_fills)
             recorder.sql_manager.assert_persistence_healthy()
-        if apply_terminal:
+        if apply_terminal or getattr(order, '_managed_recovery_order', False):
             # Keep native fill-before-terminal ordering. The converter is the
             # connector's normal polling converter; it performs no second GET.
-            await connector._order_tracker.process_order_update(
-                connector._order_update_from_data(order, final))
-            await self._check_terminal_identity(connector, order)
+            status = connector._order_update_from_data(order, final)
+            if apply_terminal:
+                await connector._order_tracker.process_order_update(status)
+                await self._check_terminal_identity(connector, order)
+            try:
+                require_applied_order_proof(order, status, proved_fills)
+            except IOError:
+                return False  # Keep the reservation until a fresh proof catches up.
             if order.executed_amount_base != total:
                 raise ValueError('Native terminal fill quantity does not match the proof')
         self.projection.confirm_terminal(client_id, total)
+        return True
 
-    async def _terminal_fills(self, connector, order, read, expected_amount, prefetched=None):
+    async def _terminal_fills(self, request_page, order, read, expected_amount, prefetched=None):
         fills, after, cursors = {}, None, set()
         seen_amount = ZERO
         for page_index in range(100):
             self.terminal_stages[order.client_order_id] = 'fills_read'
             response = (prefetched if page_index == 0 and prefetched is not None
-                        else await read(connector._request_order_fills, order, after=after, limit=100))
+                        else await read(request_page, after=after))
             if str(response.get("code")) != "0" or not isinstance(response.get("data"), list):
                 raise ValueError("Incomplete terminal fills")
             page = response["data"]
@@ -633,7 +644,7 @@ class SpotOutflowGuard:
                     raise ValueError("Invalid fill quantity")
                 seen_amount += size
                 fills[identity] = fill
-            if len(page) < 100 or seen_amount == expected_amount:
+            if len(page) < FILL_PAGE_SIZE or seen_amount == expected_amount:
                 break
             after = str(page[-1].get("billId") or "")
             if not after or after in cursors or page_index == 99:
