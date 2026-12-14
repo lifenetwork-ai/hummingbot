@@ -2825,7 +2825,13 @@ class BotOwnership:
         was_halted = was_halted or late_halt
         recoverable_shutdown = recoverable_shutdown and not late_halt
         keep_market_data = keep_market_data and retain_data and not was_halted and not self.shutdown_requested and not self.stopping()
-        deferred = self.automatic_recovery.defer_shutdown(core, retiring=retiring) if recoverable_shutdown else set()
+        deferred = set()
+        if recoverable_shutdown:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    deferred = await self.automatic_recovery.defer_shutdown(core, retiring=retiring)
+            except TimeoutError:
+                return False  # The initial shutdown fence still owns the unresolved work.
         # A cancel acknowledgment alone is not terminal. Read back known orders
         # while connectors/recorder still run, before returning ownership.
         tracked = [(connector, list(connector.in_flight_orders.values())) for connector in self.connectors.values()]

@@ -1,5 +1,6 @@
 """A busy venue cannot grant duplicate authority or stop funded cash reduction."""
 import asyncio
+import threading
 import time
 from decimal import Decimal
 from test.integration.postgres.test_automatic_recovery import managed_native as managed_native_fixture
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -339,8 +340,24 @@ def test_clean_shutdown_keeps_durable_unknown_intent_without_a_false_halt(manage
     isolate(context, exchange, recorder)
     before = dict(context.owner.automatic_recovery.status)
     core = attached_core(context, exchange, recorder)
+    loop_thread = threading.get_ident()
+    loop_ready = threading.Event()
+    cohort_read = threading.Event()
+
+    def observe_cohort(connection, cursor, statement, *args):
+        if statement.lstrip().startswith('SELECT submission_attempts.order_id'):
+            assert threading.get_ident() != loop_thread, 'Shutdown read the uncertainty cohort on the event loop'
+            context.loop.call_soon_threadsafe(loop_ready.set)
+            assert loop_ready.wait(2), 'PostgreSQL blocked the event loop during shutdown'
+            cohort_read.set()
+
+    async def initial_checkpoint(deadline):
+        event.listen(context.engine, 'before_cursor_execute', observe_cohort)
+        return True
 
     async def shutdown(**kwargs):
+        assert cohort_read.is_set()
+        event.remove(context.engine, 'before_cursor_execute', observe_cohort)
         assert not core.strategy.executor_orchestrator.active_executors['maker']
         await core.before_position_checkpoint({})
         await core.after_order_cancellation()
@@ -351,9 +368,13 @@ def test_clean_shutdown_keeps_durable_unknown_intent_without_a_false_halt(manage
     async def observe():
         context.owner.automatic_recovery.attach_quarantined_entries(core)
         with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))) as read:
-            assert await context.owner.shutdown_core(core, timeout=2)
+            assert await context.owner.shutdown_core(core, after_initial_checkpoint=initial_checkpoint)
             read.assert_not_awaited()
-    context.loop.run_until_complete(observe())
+    try:
+        context.loop.run_until_complete(observe())
+    finally:
+        if event.contains(context.engine, 'before_cursor_execute', observe_cohort):
+            event.remove(context.engine, 'before_cursor_execute', observe_cohort)
     state = context.store.read()['recovery_state']
     assert not state.get('halt') and not state.get('shutdown_incomplete') and not state['runtime_active']
     assert state['automatic_recovery']['phase'] == 'settled_stopped'

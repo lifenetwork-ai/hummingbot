@@ -53,8 +53,7 @@ def _canceled_without_local_fills(owner, manager, items):
     result = {}
     with manager.get_new_session() as session:
         for row, has_buy, has_sell, has_fills in session.execute(select(Order, buy, sell, fills).where(Order.id.in_(ids))):
-            if (row.config_file_path != owner.config_file_path or row.market not in owner.connectors
-                    or row.market not in ('okx', 'okx_perpetual') or row.creation_pending
+            if (row.config_file_path != owner.config_file_path or row.market not in ('okx', 'okx_perpetual') or row.creation_pending
                     or row.last_status != 'OrderCancelled' or not row.exchange_order_id
                     or row.order_type not in ('LIMIT', 'LIMIT_MAKER') or has_fills or has_buy == has_sell):
                 return None
@@ -83,6 +82,12 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
         )
         status_limit = get_rest_api_limit_id_for_endpoint('GET', OKX_ORDER_DETAILS_PATH)
 
+    perpetual = owner.connectors.get('okx_perpetual')
+    swaps = {local['instrument'] for local in proof.values() if local['market'] == 'okx_perpetual'}
+    # A Spot-only successor can still see the previous SWAP orders on its account.
+    # Use the Spot client's validated instrument metadata without starting a trading connector.
+    sizes = await read(connector._swap_contract_sizes, swaps) if swaps and perpetual is None else {}
+
     async def status(params):
         return order_status_data(await connector._api_get(
             path_url=OKX_ORDER_DETAILS_PATH, params=params, is_auth_required=True, limit_id=status_limit))
@@ -97,7 +102,8 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
         actual = await read(status, dict(instId=local['instrument'], clOrdId=local['id'], ordId=local['exchange_id']))
         size = Decimal(str(actual.get('sz')))
         if local['market'] == 'okx_perpetual':
-            size = owner.connectors[local['market']]._format_size_to_amount(local['symbol'], size)
+            size = (perpetual._format_size_to_amount(local['symbol'], size) if perpetual is not None
+                    else size * sizes[local['instrument']])
         if (actual.get('clOrdId') != local['id'] or actual.get('ordId') != local['exchange_id']
                 or actual.get('instId') != local['instrument'] or actual.get('side') != local['side']
                 or actual.get('state') != 'canceled' or Decimal(str(actual.get('accFillSz'))) != 0

@@ -110,3 +110,7 @@ def test_trading_receipt_has_verified_actor_and_atomic_audit(access):
         audit = connection.execute(select(AdminAuditEvent)).mappings().all()
     assert len(audit) == 1 and audit[0]["actor_id"] == principal.id
     assert audit[0]["operation_id"] == receipt["id"] and audit[0]["request_id"] == "http-request-1"
+    with access.engine.begin() as connection:
+        connection.execute(AdminAccount.__table__.update().where(AdminAccount.id == principal.id).values(role="read", version=2))
+    with pytest.raises(AccessDenied, match="insufficient_role"):
+        store.command("identity-control", payload, catalogue=catalogue, request=request, principal=principal)

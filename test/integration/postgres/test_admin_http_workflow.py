@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import BasicAuth, web
 from aiohttp.test_utils import TestClient, TestServer
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from hummingbot.cli.admin_api import ADMIN_PREFIX, AdminAPI, admin_middleware
 from hummingbot.client.config.admin_config import AdminSettings
@@ -116,3 +116,34 @@ async def test_real_http_control_receipts_retry_conflicts_failures_and_market_mo
                 assert len(connection.execute(select(AdminCommand)).all()) == 8
     finally:
         owner.release()
+
+
+@pytest.mark.asyncio
+async def test_committed_stop_replay_bypasses_locked_control_row(pg_engine):
+    bootstrap_postgres(pg_engine, auto_migrate=True)
+    state = BotStateStore(pg_engine, 'hummingbot')
+    state.ensure()
+    settings = AdminSettings(True, 'operator', 'test-password', basic_auth_enabled=True)
+    catalogue = await MMProfilesConfig.load(CATALOGUE)
+    app = web.Application(middlewares=[admin_middleware(settings)])
+    AdminAPI(SimpleNamespace(store=state), settings, catalogue=catalogue).register(app)
+    async with TestClient(TestServer(app), headers={'Authorization': BasicAuth('operator', 'test-password').encode()}) as client:
+        commands = ADMIN_PREFIX + '/commands'
+        start = await client.post(commands, headers={'Idempotency-Key': 'start'}, json=dict(
+            action='start', expected_version=0, market_mode='spot', selection='fixed', profile_id='sideways', duration_seconds=60))
+        assert start.status == 202
+        payload = dict(action='stop', expected_version=1, session_id=(await start.json())['session_id'])
+        headers = {'Idempotency-Key': 'stop'}
+        stop = await client.post(commands, headers=headers, json=payload)
+        assert stop.status == 202
+        receipt = await stop.json()
+        with pg_engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            replay = await client.post(commands, headers=headers, json=payload)
+            assert replay.status == 202
+            assert (await replay.json())['id'] == receipt['id']
+            conflict = await client.post(commands, headers=headers, json={**payload, 'expected_version': 2})
+            assert conflict.status == 409 and (await conflict.json())['code'] == 'idempotency_key_reused'
+    with pg_engine.connect() as db:
+        assert db.execute(select(AdminCommand.id).where(AdminCommand.action == 'stop')).scalars().all() == [receipt['id']]
+    assert state.read()['control_version'] == 2

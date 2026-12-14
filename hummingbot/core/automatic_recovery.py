@@ -323,9 +323,7 @@ class AutomaticOrderRecovery:
         if not 0 < len(pending) <= MAX_ATTEMPTS or self.status.get('cold_recovery_supported') is not True:
             return None
         if bindings is None:
-            bindings = self._bindings(retiring=retiring)
-        if bindings is None:
-            return None
+            bindings = self._bindings()
         current = sorted(bindings, key=digest)
         path = row['config_file_path'] if retiring else self.owner.config_file_path
         environment = environment_identity()
@@ -535,12 +533,9 @@ class AutomaticOrderRecovery:
                 SubmissionAttempt.state == 'uncertain')
                 .order_by(SubmissionAttempt.order_id).limit(MAX_ATTEMPTS + 1)).mappings()]
 
-    def _bindings(self, *, retiring=False, connection=None):
+    def _bindings(self, *, connection=None):
         from hummingbot.model.exchange_credential import ExchangeCredential
         with (self.owner.engine.connect() if connection is None else nullcontext(connection)) as db:
-            if retiring:
-                from hummingbot.model.runtime_journal import retiring_bindings
-                return retiring_bindings(db, self.owner.check_owner())
             return [dict(row) for row in db.execute(select(
                 ExchangeCredential.connector, ExchangeCredential.environment, ExchangeCredential.account_id,
                 ExchangeCredential.version).where(ExchangeCredential.bot_id == self.owner.store.bot_id,
@@ -568,10 +563,15 @@ class AutomaticOrderRecovery:
             await asyncio.sleep(delay)
             await self.owner._read_owner_async(identity_only=True)
 
-    def _read_cohort(self):
+    def _read_cohort(self, *, retiring_state=None):
         with self.owner.engine.connect() as connection:
             pending = self._pending(connection)
-            return pending, self._bindings(connection=connection) if pending else []
+            if not pending:
+                return pending, []
+            if retiring_state is not None:
+                from hummingbot.model.runtime_journal import retiring_bindings
+                return pending, retiring_bindings(connection, retiring_state)
+            return pending, self._bindings(connection=connection)
 
     @staticmethod
     def _cohort_authority(row, bindings):
@@ -1065,20 +1065,31 @@ class AutomaticOrderRecovery:
             orchestrator.active_executors.setdefault(executor.config.controller_id, []).append(executor)
             executor.start()
 
-    def defer_shutdown(self, core, *, retiring=False):
+    async def defer_shutdown(self, core, *, retiring=False):
         """Detach only journal-owned uncertain entries, never fabricate an order terminal."""
         if not self.active:
             return set()
-        pending = self._pending()
-        if self._isolate(pending, retiring=retiring):
-            records = self.quarantined
-        elif not retiring and self._can_defer_paused_spot(core, pending):
-            records = {attempt['order_id']: attempt for attempt in pending}
-        else:
-            return set()
-        configs = {row['context']['executor']['id'] for row in records.values()}
-        if core.markets_recorder.applied_position_executors(configs):
-            return set()
+        # Keep recorder updates serialized with this proof while PostgreSQL
+        # runs off-loop. Tracker/executor changes stay on the event loop.
+        async with self.owner.order_write_scope():
+            row = await self.owner.observe_state()
+            pending, bindings = await self._read_recovery_storage(partial(self._read_cohort, retiring_state=row if retiring else None))
+            if not pending or bindings is None:
+                return set()
+            if self._isolate(pending, retiring=retiring, authority=self._cohort_authority(row, bindings)):
+                records = self.quarantined
+            elif not retiring and await self._can_defer_paused_spot(core, pending, row, bindings):
+                records = {attempt['order_id']: attempt for attempt in pending}
+            else:
+                return set()
+            configs = {item['context']['executor']['id'] for item in records.values()}
+            applied = await self._read_recovery_storage(partial(core.markets_recorder.applied_position_executors, configs))
+            self.owner.require_owner_connection()
+            if applied or self.owner.has_pending_halt:
+                return set()
+            return self._detach_shutdown_entries(core, records, configs)
+
+    def _detach_shutdown_entries(self, core, records, configs):
         orchestrator = getattr(getattr(core, 'strategy', None), 'executor_orchestrator', None)
         remove = []
         if orchestrator is not None:
@@ -1090,19 +1101,19 @@ class AutomaticOrderRecovery:
                         return set()
                     tracked = [*executor._failed_orders, executor._open_order, executor._close_order, executor._take_profit_limit_order]
                     identities = {item.order_id for item in tracked if item}
-                    expected = {identity for identity, row in records.items()
-                                if row['context']['executor']['id'] == executor.config.id}
+                    expected = {identity for identity, item in records.items()
+                                if item['context']['executor']['id'] == executor.config.id}
                     if (not expected <= identities or any(item and item.order and item.executed_amount_base
                                                           and item.order_id not in expected for item in tracked)):
                         return set()  # Mixed financial effects still require full native proof.
                     remove.append((controller_id, executor))
             for controller_id, executor in remove:
                 orchestrator.active_executors[controller_id].remove(executor)
-                executor.stop()  # Stop its loop/callbacks; the native order and durable work stay unresolved.
+                executor.stop()  # The native order and durable work stay unresolved.
         self.status.update(phase='settled_stopped', reason_code='uncertain_effects_retained')
         return set(records)
 
-    def _can_defer_paused_spot(self, core, pending):
+    async def _can_defer_paused_spot(self, core, pending, row, bindings):
         from hummingbot.model.trade_fill import TradeFill
 
         # Verified Spot intents can survive a drain with the gate closed even
@@ -1110,7 +1121,7 @@ class AutomaticOrderRecovery:
         if self.owner.allow_new_orders:
             return False
         try:
-            if self._bound_attempts(pending, self.owner.check_owner()) is None:
+            if self._bound_attempts(pending, row, bindings=bindings) is None:
                 return False
             directions = {}
             for attempt in pending:
@@ -1130,11 +1141,15 @@ class AutomaticOrderRecovery:
                 directions[identity] = order.trade_type.name
         except (KeyError, ValueError, ArithmeticError, TypeError, AttributeError):
             return False
-        with core.trade_fill_db.get_new_session() as session:
-            saved = dict(session.execute(select(Order.id, Order.last_status).where(
-                Order.id.in_(directions), Order.creation_pending.is_(True), Order.market == 'okx',
-                Order.exchange_order_id.is_(None), Order.position_applied.is_(False),
-                ~select(TradeFill.order_id).where(TradeFill.order_id == Order.id).exists())).all())
+
+        def read():
+            with core.trade_fill_db.get_new_session() as session:
+                return dict(session.execute(select(Order.id, Order.last_status).where(
+                    Order.id.in_(directions), Order.creation_pending.is_(True), Order.market == 'okx',
+                    Order.exchange_order_id.is_(None), Order.position_applied.is_(False),
+                    ~select(TradeFill.order_id).where(TradeFill.order_id == Order.id).exists())).all())
+
+        saved = await self._read_recovery_storage(read)
         return saved == {identity: f'Pending{side.title()}' for identity, side in directions.items()}
 
     async def _publish_recovery_state(self, *, nowait=False):

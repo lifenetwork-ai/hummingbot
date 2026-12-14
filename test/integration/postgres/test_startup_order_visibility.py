@@ -356,6 +356,50 @@ def test_perpetual_canceled_visibility_compares_base_amount_not_contract_count(o
     owned.market.cancel_all.assert_not_awaited()
 
 
+@pytest.mark.parametrize('previous', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('venue_filled', [False, True])
+def test_changed_market_mode_waits_for_verified_previous_market_cancellation(owned, monkeypatch, previous, venue_filled):
+    monkeypatch.setattr(visibility, 'CANCEL_VISIBILITY_INTERVAL', 0)
+    owned.market.name = owned.market.display_name = previous
+    owned.owner.connectors = {previous: owned.market}
+    core = reconciliation_core(owned)
+    pending, terminal = cancelled_restart(owned)
+    current = 'okx_perpetual' if previous == 'okx' else 'okx'
+    connector = MagicMock()
+    connector.name = connector.display_name = current
+    connector.ready = True
+    connector.in_flight_orders = {}
+    del connector._update_positions
+    connector._api_get = owned.market._api_get
+    connector.cancel_all = AsyncMock()
+    connector._swap_contract_sizes = AsyncMock(return_value={'BTC-USDT-SWAP': Decimal('.01')})
+    if previous == 'okx_perpetual':
+        terminal['sz'] = '10'
+    if venue_filled:
+        terminal['accFillSz'] = '1'
+    core.connector_manager.connectors = {current: connector}
+    owned.owner._open_orders = AsyncMock(side_effect=[[pending], []])
+    before = financial_rows(owned)
+
+    if venue_filled:
+        with pytest.raises(visibility.UntrackedOpenOrders) as failure:
+            owned.loop.run_until_complete(owned.owner.reconcile(core))
+        assert failure.value.evidence['reason_code'] == 'untracked_order_terminal_proof_mismatch'
+    else:
+        owned.loop.run_until_complete(owned.owner.reconcile(core))
+
+    assert owned.owner.allow_new_orders is not venue_filled
+    assert bool(owned.store.read()['recovery_state'].get('halt')) is venue_filled
+    assert connector._api_get.await_count == (1 if venue_filled else 4)
+    assert all(call.kwargs['is_auth_required'] is True for call in connector._api_get.await_args_list)
+    if previous == 'okx_perpetual':
+        assert [call.args for call in connector._swap_contract_sizes.await_args_list] == [({'BTC-USDT-SWAP'},)] * (1 if venue_filled else 2)
+    else:
+        connector._swap_contract_sizes.assert_not_awaited()
+    connector.cancel_all.assert_not_awaited()
+    assert financial_rows(owned) == before
+
+
 def test_too_many_untracked_orders_stay_bounded_and_halted(owned):
     core = reconciliation_core(owned)
     owned.market.cancel_all = AsyncMock()

@@ -1,8 +1,11 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
+from threading import Barrier
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import event
 
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core.bot_ownership import BotOwnership
@@ -32,6 +35,28 @@ def test_matching_retry_returns_original_receipt_before_stale_control_cas(admin)
     with pytest.raises(IdempotencyConflict):
         store.command("retry-1", {**payload, "duration_seconds": 600}, catalogue=catalogue,
                       request=request.model_copy(update={"duration_seconds": 600}))
+
+
+def test_concurrent_first_use_of_key_commits_one_control_change(admin):
+    store, catalogue = admin
+    request = MMSessionRequest(market_mode='spot', profile_id='sideways', duration_seconds=60)
+    ready = Barrier(2, timeout=5)
+
+    def before_control_lock(connection, cursor, statement, *args):
+        if statement.partition('\n')[0].strip() == 'SELECT bot_state.bot_id' and 'FOR UPDATE' in statement:
+            ready.wait()
+
+    def start():
+        return store.command('concurrent', dict(action='start', expected_version=0), catalogue=catalogue, request=request)
+
+    event.listen(store.engine, 'before_cursor_execute', before_control_lock)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first, second = executor.submit(start), executor.submit(start)
+            assert first.result()['id'] == second.result()['id']
+    finally:
+        event.remove(store.engine, 'before_cursor_execute', before_control_lock)
+    assert store.store.read()['control_version'] == 1
 
 
 def test_receipt_and_control_rollback_together(admin):

@@ -73,17 +73,27 @@ class AdminStore:
             from hummingbot.model.admin_access import AdminAccessStore
             access = AdminAccessStore(self.engine, self.bot_id)
             actor = access.authorize(connection, principal, "write") if isinstance(principal, Principal) else None
+            lookup = select(AdminCommand).where(
+                AdminCommand.bot_id == self.bot_id, AdminCommand.idempotency_key == idempotency_key)
+
+            def replay():
+                existing = connection.execute(lookup).mappings().first()
+                if existing is None:
+                    return None
+                if existing["request_hash"] != request_hash:
+                    raise IdempotencyConflict("Idempotency-Key is already bound to another request")
+                return dict(existing)
+
+            # A committed receipt needs no lock on the runtime's control row.
+            if (existing := replay()) is not None:
+                return existing
             # One bot has one control row. This also serializes first use of a
             # retry key, so its receipt and control change always commit together.
             if not connection.execute(select(BotState.bot_id).where(
                     BotState.bot_id == self.bot_id).with_for_update()).first():
                 raise ControlConflict("Bot state is unavailable")
-            existing = connection.execute(select(AdminCommand).where(
-                AdminCommand.bot_id == self.bot_id, AdminCommand.idempotency_key == idempotency_key)).mappings().first()
-            if existing:
-                if existing["request_hash"] != request_hash:
-                    raise IdempotencyConflict("Idempotency-Key is already bound to another request")
-                return dict(existing)
+            if (existing := replay()) is not None:
+                return existing  # Another caller committed while we waited for the row.
             expected_hash = payload.get("expected_catalogue_hash")
             if payload["action"] != "stop" and expected_hash is not None and expected_hash != catalogue.catalogue_hash():
                 raise ControlConflict("Deployed catalogue changed", code="catalogue_changed")
