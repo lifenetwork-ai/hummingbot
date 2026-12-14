@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import Text, and_, cast, exists, func, or_, select, text
+from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -129,33 +129,103 @@ def _check_versions(connection, previous):
     return True
 
 
-def _stream_ledger_hash(connection, *, counts=None):
-    """Stream fixed-size hashes of the complete, primary-key-ordered ledger."""
+# Fixed heap ranges keep the cost of an old edit local. PostgreSQL 14 can
+# read a TID range directly, including rows whose client IDs are not monotonic.
+_RANGE_PAGES = 1024
+
+
+@dataclass(frozen=True)
+class _RangeProof:
+    xmin: int
+    count: int
+    digest: bytes
+
+    def unchanged(self, xmin, xmax, count, latest):
+        # PostgreSQL tuple XIDs have 32 bits. Never compare across a wrap.
+        return (self.xmin <= xmin and self.xmin >> 32 == xmax >> 32
+                and self.count == count and latest < (self.xmin & 0xffffffff))
+
+
+def _range_hash(connection, table, number):
+    # record_send includes the type, length and binary value of every field,
+    # including nulls. Avoid rebuilding wide submission contexts as JSON.
+    name = connection.dialect.identifier_preparer.format_table(table)
+    statement = select(func.sha256(func.record_send(table.table_valued()))).select_from(table).where(
+        text(f"{name}.ctid >= CAST(:lo AS tid) AND {name}.ctid < CAST(:hi AS tid)")
+    ).order_by(*table.primary_key.columns).execution_options(yield_per=BATCH_SIZE)
+    params = {'lo': f'({number * _RANGE_PAGES},0)', 'hi': f'({(number + 1) * _RANGE_PAGES},0)'}
     result = hashlib.sha256()
+    rows_hashed = 0
+    try:
+        with connection.execute(statement, params) as rows:
+            for batch in rows.scalars().partitions(BATCH_SIZE):
+                result.update(b''.join(batch))
+                rows_hashed += len(batch)
+    except DBAPIError as error:
+        statement_timeout = retryable_statement_timeout(error)
+        if statement_timeout or lost_database_reply(error):
+            logging.getLogger(__name__).warning(
+                'Recovery ledger read interrupted table=%s range=%s rows_hashed=%s fetch_size=%s',
+                table.name, number, rows_hashed, BATCH_SIZE,
+                extra={'event': 'recovery_ledger_read_interrupted', 'ledger_table': table.name,
+                       'ledger_range': number, 'rows_hashed': rows_hashed, 'fetch_size': BATCH_SIZE,
+                       'reason_code': 'statement_timeout' if statement_timeout else 'database_reply_lost'})
+        raise
+    return rows_hashed, result.digest()
+
+
+def _stream_ledger_hash(connection, *, counts=None, witness=None, cache=None):
+    """Hash all visible ranges, reusing only complete, proven unchanged reads."""
+    started = time.monotonic()
+    hashed = reused = 0
+    result = hashlib.sha256(b'ledger-ranges-v1')
+    reusable = cache is not None and witness is not None
+    if reusable:
+        xmin, xmax, relations = witness
+        if cache.get('relations') != relations:
+            cache.clear()
+            cache['relations'] = relations
     for model in LEDGER_MODELS:
         table = model.__table__
+        name = connection.dialect.identifier_preparer.format_table(table)
         result.update(table.name.encode() + b'\n')
-        # Hash every column without sending whole JSON payloads to Python.
-        row_hash = func.sha256(func.convert_to(cast(func.to_jsonb(table.table_valued()), Text), 'UTF8'))
-        statement = select(row_hash).select_from(table).order_by(*table.primary_key.columns).execution_options(yield_per=BATCH_SIZE)
-        rows_hashed = 0
-        try:
-            with connection.execute(statement) as rows:
-                for batch in rows.scalars().partitions(BATCH_SIZE):
-                    # Hash the same ordered byte stream with one update per batch.
-                    result.update(b''.join(batch))
-                    rows_hashed += len(batch)
-        except DBAPIError as error:
-            statement_timeout = retryable_statement_timeout(error)
-            if statement_timeout or lost_database_reply(error):
-                logging.getLogger(__name__).warning(
-                    'Recovery ledger read interrupted table=%s rows_hashed=%s fetch_size=%s', table.name, rows_hashed, BATCH_SIZE,
-                    extra={'event': 'recovery_ledger_read_interrupted', 'ledger_table': table.name,
-                           'rows_hashed': rows_hashed, 'fetch_size': BATCH_SIZE,
-                           'reason_code': 'statement_timeout' if statement_timeout else 'database_reply_lost'})
-            raise
+        # Probe heap headers only. Any newly visible tuple has an XID at
+        # least as new as the original snapshot's oldest open transaction.
+        # With no such tuple, equal cardinality also excludes deletion.
+        # A tid's first coordinate is the heap block number. Neither the
+        # payload nor its TOAST data is needed for this per-range census.
+        ranges = connection.execute(text(f"""
+            SELECT (ctid::text::point)[0]::bigint / :pages, count(*), max(xmin::text::bigint)
+            FROM {name} GROUP BY 1 ORDER BY 1
+        """), {'pages': _RANGE_PAGES}).all()
+        previous = cache.get(table.name, {}) if reusable else {}
+        current = {}
+        if reusable:
+            cache[table.name] = current
+        size = 0
+        for number, count, latest in ranges or [(0, 0, 0)]:
+            saved = previous.get(number)
+            if saved is not None and saved.unchanged(xmin, xmax, count, latest):
+                digest = saved.digest
+                reused += count
+            else:
+                actual, digest = _range_hash(connection, table, number)
+                if actual != count:
+                    from hummingbot.core.recovery import RecoveryBlocked
+                    raise RecoveryBlocked('recovery_state_changed')
+                hashed += actual
+            if reusable:
+                # A lost connection leaves only complete ranges for a retry.
+                current[number] = _RangeProof(xmin, count, digest)
+            result.update(number.to_bytes(8, 'big') + digest)
+            size += count
         if counts is not None:
-            counts.append(rows_hashed)
+            counts.append(size)
+    elapsed_ms = round(1000 * (time.monotonic() - started))
+    logging.getLogger(__name__).info(
+        'Recovery ledger fingerprint computed rows_hashed=%s rows_reused=%s elapsed_ms=%s', hashed, reused, elapsed_ms,
+        extra={'event': 'recovery_ledger_read_completed', 'rows_hashed': hashed, 'rows_reused': reused,
+               'elapsed_ms': elapsed_ms})
     return result.hexdigest()
 
 
@@ -248,9 +318,10 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
         pending = pending_candidates(connection, state, positions, bindings, checkpoint, anchor, defer_application=bool(uncertain))
         if pending is None:
             return None
-        # Only carry this witness to locked finalization within this worker.
-        # A new operation (including Reset) always hashes the full ledger.
-        repeatable = connection.get_execution_options().get('isolation_level') == 'REPEATABLE READ'
+        # Each new snapshot checks all tuple versions, including Reset.
+        # The final write still rechecks the ledger under SHARE locks.
+        options = connection.get_execution_options()
+        repeatable = options.get('isolation_level') == 'REPEATABLE READ'
         witness = _ledger_snapshot(connection) if repeatable else None
         counts = []
         digest = None
@@ -260,9 +331,11 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
             # anchor prove both fill coverage queries would give the same counts.
             if not repeatable and _unchanged_ledger(connection, checked_snapshot):
                 digest = checked_snapshot['ledger_hash']
-            else:
-                digest = _stream_ledger_hash(connection, counts=counts)
-        if digest is not None and digest == checked_snapshot['ledger_hash']:
+        else:
+            checked_snapshot = None
+        if digest is None:
+            digest = _stream_ledger_hash(connection, counts=counts, witness=witness, cache=options.get('recovery_ledger_cache'))
+        if checked_snapshot is not None and digest == checked_snapshot['ledger_hash']:
             unjournaled = checked_snapshot['checkpoint']['prefix_unjournaled_fills']
             expected = checked_snapshot['checkpoint']['expected_fills']
         else:
@@ -282,7 +355,7 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
                      watermark=checkpoint.watermark, payload=checkpoint.payload, anchor=anchor,
                      expected_fills=expected, prefix_unjournaled_fills=unjournaled)
     result = dict(mode=MODE, state=state, positions=positions, bindings=bindings, orders=[], fills=[], truncated=False,
-                  checkpoint=value, ledger_hash=digest or _stream_ledger_hash(connection, counts=counts), terminal_orders=terminal_orders)
+                  checkpoint=value, ledger_hash=digest, terminal_orders=terminal_orders)
     if witness:
         result['_ledger_read'] = _LedgerRead(witness[0], witness[2], tuple(counts), result['ledger_hash'])
     if len(uncertain) == 1:

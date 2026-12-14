@@ -804,6 +804,8 @@ async def test_final_venue_read_after_locked_ledger_validation(recovering, monke
     instance = recovery_host(store, owner).recovery_coordinator
     hashes = MagicMock(wraps=checkpoint_recovery._stream_ledger_hash)
     monkeypatch.setattr(checkpoint_recovery, '_stream_ledger_hash', hashes)
+    ranges = MagicMock(wraps=checkpoint_recovery._range_hash)
+    monkeypatch.setattr(checkpoint_recovery, '_range_hash', ranges)
     original = instance.store.operation_snapshot
 
     def after_read(payload, connection=None, **kwargs):
@@ -828,10 +830,13 @@ async def test_final_venue_read_after_locked_ledger_validation(recovering, monke
                 return
             assert receipt['status'] == 'succeeded', receipt['error']
             if phase == 'check':
+                assert ranges.called
+                ranges.reset_mock()
                 publish_heartbeat(store, owner)
                 row = store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'],
                                     confirmation_token=receipt['result']['confirmation_token']), ADMIN, 'reset')
         assert receipt['result']['stage'] == 'recovered'
-        assert hashes.call_count == 2  # One full hash each for Check and Reset.
+        assert hashes.call_count == 2  # Independent snapshots, fresh version probes.
+        ranges.assert_not_called()  # Reset did not rehash unchanged ledger rows.
     finally:
         await instance.close()

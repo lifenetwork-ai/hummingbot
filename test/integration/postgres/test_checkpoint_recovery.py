@@ -191,8 +191,11 @@ def test_checkpoint_reuses_fill_coverage_only_for_identical_ledger(recovering, m
                            dict(verified=True, scope='verified_checkpoint', venue_heads={'okx': '2'}), blockers=[])
         assert store.get(receipt['id'])['status'] == 'succeeded'
     coverage = []
+    hashes = []
 
     def capture(_db, _cursor, statement, _parameters, _context, _many):
+        if 'SELECT sha256(' in statement:
+            hashes.append(statement)
         if statement.startswith('SELECT count(') and 'trade_fills' in statement and 'runtime_journal' in statement:
             coverage.append(statement)
 
@@ -211,8 +214,156 @@ def test_checkpoint_reuses_fill_coverage_only_for_identical_ledger(recovering, m
         event.remove(store.engine, 'before_cursor_execute', capture)
 
     assert len(coverage) == (2 if changed else 0)
+    if not changed:
+        assert not hashes
+    elif from_receipt:
+        assert hashes and all('FROM orders ' in sql for sql in hashes)
     assert final['checkpoint'] == original['checkpoint']
     assert (final['ledger_hash'] != original['ledger_hash']) is changed
+
+
+@pytest.mark.parametrize('change', ['append', 'edit', 'delete', 'replace', 'concurrent', 'rollback', 'truncate'])
+def test_incremental_checkpoint_matches_independent_cold_read(recovering, monkeypatch, change):
+    from hummingbot.model.recovery_store import RecoveryStore
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    seed_checkpoint(store, orders=24, fills=3)
+    with store.engine.connect() as writer:
+        edit = update(Order).where(Order.id == 'o00000').values(price=101)
+        if change == 'concurrent':
+            writer.execute(edit)
+        original = store.snapshot()
+        if change in ('edit', 'rollback'):
+            writer.execute(edit)
+        if change in ('delete', 'replace'):
+            old = writer.execute(Order.__table__.delete().where(Order.id == 'o00023').returning(
+                *Order.__table__.c)).mappings().one()
+            if change == 'replace':
+                writer.execute(Order.__table__.insert().values(**{**old, 'price': 105}))
+        if change == 'append':
+            old = writer.execute(select(Order).where(Order.id == 'o00023')).mappings().one()
+            writer.execute(Order.__table__.insert().values(**{**old, 'id': 'new'}))
+        if change == 'truncate':
+            writer.execute(text('TRUNCATE order_statuses'))
+            writer.execute(text("INSERT INTO order_statuses (order_id, timestamp, status) VALUES ('o00000', 1, 'filled')"))
+        if change == 'rollback':
+            writer.rollback()
+        else:
+            writer.commit()
+    hashes = []
+
+    def capture(_db, _cursor, statement, _parameters, _context, _many):
+        if 'SELECT sha256(' in statement:
+            hashes.append(statement)
+
+    event.listen(store.engine, 'before_cursor_execute', capture)
+    try:
+        current = store.snapshot()
+    finally:
+        event.remove(store.engine, 'before_cursor_execute', capture)
+    assert current['ledger_hash'] == RecoveryStore(store.state).snapshot()['ledger_hash']
+    assert (current['ledger_hash'] == original['ledger_hash']) is (change == 'rollback')
+    if change == 'rollback':
+        assert not hashes
+    elif change != 'truncate':
+        assert all('FROM orders ' in sql for sql in hashes)
+
+
+@pytest.mark.parametrize('private', [False, True], ids=['external', 'concurrent'])
+def test_older_snapshot_never_borrows_a_newer_ledger_proof(recovering, monkeypatch, private):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    seed_checkpoint(store, orders=24, fills=3)
+    external = store.engine.connect().execution_options(isolation_level='REPEATABLE READ') if not private else None
+    with (store._snapshot_connection() if private else external) as db:
+        # Pin xmin across both snapshots. The older view cannot reuse a digest
+        # from after the edit, even though its row count and xmin still match.
+        db.execute(text("SELECT pg_current_xact_id()"))
+        before = store.snapshot(db)
+        with store.engine.begin() as writer:
+            writer.execute(update(Order).where(Order.id == 'o00000').values(price=101))
+        after = store.snapshot()
+        assert before['ledger_hash'] != after['ledger_hash']
+        assert store.snapshot(db)['ledger_hash'] == before['ledger_hash']
+    assert store.snapshot()['ledger_hash'] == after['ledger_hash']
+
+
+@pytest.mark.parametrize('fault', ['epoch', 'schema', 'missing'])
+def test_warm_checkpoint_requires_compatible_version_evidence(recovering, monkeypatch, fault):
+    from hummingbot.model import checkpoint_recovery
+    from hummingbot.model.recovery_store import RecoveryStore
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    before = store.snapshot()
+    if fault == 'schema':
+        with store.engine.begin() as db:
+            db.execute(text('ALTER TABLE orders ADD COLUMN reviewed boolean DEFAULT false'))
+    with monkeypatch.context() as capture:
+        if fault == 'epoch':
+            stamp = checkpoint_recovery._ledger_snapshot
+
+            def wrapped(connection):
+                low, high, relations = stamp(connection)
+                return low + 2 ** 32, high + 2 ** 32, relations
+
+            capture.setattr(checkpoint_recovery, '_ledger_snapshot', wrapped)
+        elif fault == 'missing':
+            capture.setattr(checkpoint_recovery, '_ledger_snapshot', lambda connection: None)
+        hashes = MagicMock(wraps=checkpoint_recovery._range_hash)
+        capture.setattr(checkpoint_recovery, '_range_hash', hashes)
+        after = store.snapshot()
+    assert any(call.args[1] is Order.__table__ for call in hashes.call_args_list)
+    assert after['ledger_hash'] == RecoveryStore(store.state).snapshot()['ledger_hash']
+    assert (before['ledger_hash'] != after['ledger_hash']) is (fault == 'schema')
+
+
+def test_interrupted_ledger_resumes_complete_ranges_and_rereads_edits(recovering, monkeypatch, caplog):
+    import json
+    import logging
+
+    from hummingbot.logger.service_logging import ServiceFormatter
+    from hummingbot.model import checkpoint_recovery
+    from hummingbot.model.recovery_store import RecoveryStore
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    monkeypatch.setattr(checkpoint_recovery, '_RANGE_PAGES', 2)
+    store, _ = recovering
+    seed_checkpoint(store, orders=500, fills=3)
+    original = checkpoint_recovery._range_hash
+    calls = []
+
+    def interrupt(connection, table, number):
+        if table.name == 'orders':
+            calls.append(number)
+            if calls == [0, 1, 2]:
+                raise RuntimeError('interrupt third range')
+        return original(connection, table, number)
+
+    with monkeypatch.context() as capture:
+        capture.setattr(checkpoint_recovery, '_range_hash', interrupt)
+        with pytest.raises(RuntimeError, match='interrupt third range'):
+            store.snapshot()
+        with store.engine.begin() as writer:
+            writer.execute(update(Order).where(Order.id == 'o00000').values(price=101))
+        calls.clear()
+        resumed = store.snapshot()
+        assert 0 in calls and 1 not in calls and 2 in calls
+        calls.clear()
+        with caplog.at_level(logging.INFO, logger=checkpoint_recovery.__name__):
+            assert store.snapshot()['ledger_hash'] == resumed['ledger_hash']
+        assert not calls
+        completed = [r for r in caplog.records if getattr(r, 'event', '') == 'recovery_ledger_read_completed']
+        metrics = json.loads(ServiceFormatter('json', {}).format(completed[-1]))
+        assert metrics['rows_hashed'] == 0 and metrics['rows_reused'] >= 500
+        assert metrics['elapsed_ms'] >= 0
+    assert resumed['ledger_hash'] == RecoveryStore(store.state).snapshot()['ledger_hash']
 
 
 def test_recovery_ledger_fetch_uses_a_bounded_budget_and_restores_the_runtime_timeout(recovering):

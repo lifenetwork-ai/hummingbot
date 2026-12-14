@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import threading
 import uuid
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
@@ -70,6 +71,24 @@ class RecoveryStore:
     def __init__(self, store):
         self.state, self.engine, self.bot_id = store, store.engine, store.bot_id
         self.access = AdminAccessStore(self.engine, self.bot_id)
+        self._ledger_cache = {}
+        self._ledger_lock = threading.Lock()
+
+    @contextmanager
+    def _snapshot_connection(self):
+        # xmin alone cannot order overlapping snapshots. Only lend the cache
+        # to a fresh, private transaction starting after its previous user.
+        # Concurrent readers and caller-owned transactions use a cold read.
+        exclusive = self._ledger_lock.acquire(blocking=False)
+        try:
+            with self.engine.connect().execution_options(
+                isolation_level='REPEATABLE READ', postgresql_readonly=True,
+                recovery_ledger_cache=self._ledger_cache if exclusive else None,
+            ) as db, db.begin():
+                yield db
+        finally:
+            if exclusive:
+                self._ledger_lock.release()
 
     def _state(self, connection, *, lock=False, eligible=None):
         statement = select(BotState).where(BotState.bot_id == self.bot_id)
@@ -85,7 +104,7 @@ class RecoveryStore:
 
     def snapshot(self, connection=None, *, uncertain_ids=(), checked_snapshot=None):
         if connection is None:
-            with self.engine.connect().execution_options(isolation_level='REPEATABLE READ') as connection, connection.begin():
+            with self._snapshot_connection() as connection:
                 return self.snapshot(connection, uncertain_ids=uncertain_ids, checked_snapshot=checked_snapshot)
         state = self._state(connection)
         from hummingbot.model.checkpoint_recovery import snapshot as checkpoint_snapshot
@@ -118,7 +137,7 @@ class RecoveryStore:
 
     def operation_snapshot(self, payload, connection=None, *, checked_snapshot=None):
         if connection is None:
-            with self.engine.connect().execution_options(isolation_level='REPEATABLE READ') as db, db.begin():
+            with self._snapshot_connection() as db:
                 return self.operation_snapshot(payload, db, checked_snapshot=checked_snapshot)
         if payload.get('drawdown_rearm') is True:
             state = self._state(connection)

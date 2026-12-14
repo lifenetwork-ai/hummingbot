@@ -1857,8 +1857,10 @@ TTL starts then and remains enforced at final Reset commit. Reset performs its
 own fresh two-pass proof; a long or interrupted Reset can expire the review and
 require a new Check. Owner/control/account/ledger/risk drift also requires a new
 Check. Migration023 adds temporary proof identity rows; no env toggle is needed.
-It streams the local ledger fingerprint in batches on the recovery DB worker;
-local hash work still grows with ledger size. Physical ownership is checked on
+The recovery worker checks PostgreSQL row versions on each snapshot and
+reuses verified hashes of unchanged ledger ranges. A cold worker reads the
+full ledger. Exchange verification still runs for both operations.
+Physical ownership is checked on
 its owning event loop, including immediately before commit. Cancellation drains
 the worker before another operation may proceed.
 

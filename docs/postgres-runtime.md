@@ -441,13 +441,25 @@ verifies the complete venue/journal suffix rather than loading lifetime history
 into the 5,000-order/2,000-fill repair window. It preserves financial rows and
 remaining cost basis. Reset advances the anchor atomically with its audit/receipt;
 additive migration023 supplies temporary per-operation fill identities for
-resumable verification; no deployment env change is required. Each technical Check and Reset
-starts with a full ledger hash under REPEATABLE READ. Within that operation
-only, the worker can validate it under financial-table SHARE locks by checking
-relation and column identity, row counts and PostgreSQL tuple versions. It
-hashes again if it cannot exclude changes, including a transaction ID wrap,
-a changed schema or an aggregate statement timeout. This optimization adds
-no triggers or writes to the order path.
+resumable verification. No deployment env change is required.
+
+Each Check and Reset reads a fresh REPEATABLE READ snapshot. The worker
+groups the six ledger tables into ranges of 1,024 PostgreSQL heap pages.
+The first read hashes every row in primary-key order within each range.
+Only completed range digests, row counts and snapshot metadata stay in
+worker memory. Subsequent reads still scan tuple headers across the ledger.
+They reuse a range only when the count matches and every visible row version
+predates the earlier snapshot's oldest open transaction. This detects old
+edits and deletions, including replacements that preserve the row count.
+An interrupted read can reuse completed ranges after the same checks.
+
+Concurrent readers, a new worker, changed relations or columns, and
+transaction ID wrap force fresh hashing. A table rewrite can also change
+the physical grouping and require a new review. Finalization independently
+checks the snapshot under financial-table SHARE locks. The trading path
+requires no extra writes or triggers. The `recovery_ledger_read_completed`
+log reports `rows_hashed`, `rows_reused` and `elapsed_ms` for the local
+fingerprint calculation. These counts exclude exchange requests.
 
 The worker rechecks the exchange account, open orders, exposure and latest
 fill IDs after validating the locked ledger. Each scan must start at the
