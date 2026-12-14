@@ -8,19 +8,20 @@ from scripts import test_e2e_offline
 class CommandHarness:
     mm_command = test_e2e_offline.Harness.mm_command
 
-    def __init__(self, reads):
+    def __init__(self, reads, writes=None):
         self.reads = deque(reads)
+        self.writes = deque(writes) if writes is not None else None
         self.posts = []
         self.gets = 0
         self.metrics = {}
 
     def state(self):
-        return dict(control_version=0)
+        return dict(control_version=0, mm_session=dict(id='original-session'))
 
     def admin(self, port, path, data=None, key=None):
         if data is not None:
             self.posts.append((path, data, key))
-            return 202, dict(id='accepted-command')
+            return (202, dict(id='accepted-command')) if self.writes is None else self.writes.popleft()
         if path == '/status':
             return 200, dict(phase='running', error=None)
         self.gets += 1
@@ -59,3 +60,55 @@ def test_receipt_definitive_http_failure_is_not_hidden_by_polling(monkeypatch):
     with pytest.raises(AssertionError, match='receipt unavailable HTTP 503'):
         harness.mm_command(8080, 'start', market_mode='spot')
     assert harness.gets == 1 and len(harness.posts) == 2
+
+
+@pytest.mark.parametrize('unavailable_at', [0, 1])
+def test_stop_post_retries_unknown_outcome_with_original_identity(monkeypatch, unavailable_at):
+    monkeypatch.setattr(test_e2e_offline, 'poll', bounded_poll)
+    monkeypatch.setattr(test_e2e_offline.time, 'sleep', lambda _: None)
+    writes = [(202, dict(id='stop-receipt'))] * 2
+    writes.insert(unavailable_at, (503, dict(code='unavailable', retry='same_request', request_id='unknown-stop')))
+    harness = CommandHarness([(200, dict(status='succeeded'))], writes=writes)
+
+    receipt = harness.mm_command(8080, 'stop')
+
+    assert receipt['id'] == 'stop-receipt' and harness.gets == 1
+    assert len(harness.posts) == 3 and harness.posts[0] == harness.posts[1] == harness.posts[2]
+    path, payload, key = harness.posts[0]
+    assert path == '/commands' and key
+    assert payload == dict(action='stop', expected_version=0, session_id='original-session')
+    assert harness.metrics['command_submission_retries'] == 1
+
+
+def test_stop_post_retries_are_bounded(monkeypatch):
+    monkeypatch.setattr(test_e2e_offline.time, 'sleep', lambda _: None)
+    unavailable = 503, dict(code='unavailable', retry='same_request', request_id='unknown-stop')
+    harness = CommandHarness([], writes=[unavailable] * 3)
+
+    with pytest.raises(AssertionError, match='unknown-stop'):
+        harness.mm_command(8080, 'stop')
+
+    assert len(harness.posts) == 3 and harness.posts[0] == harness.posts[1] == harness.posts[2]
+    assert harness.gets == 0
+
+
+@pytest.mark.parametrize('status, retry', [(409, 'refresh_state'), (503, 'wait')])
+def test_stop_post_other_failures_remain_immediate(status, retry):
+    harness = CommandHarness([], writes=[(status, dict(retry=retry, request_id='rejected-stop'))])
+
+    with pytest.raises(AssertionError, match='rejected-stop'):
+        harness.mm_command(8080, 'stop')
+
+    assert len(harness.posts) == 1 and harness.gets == 0
+
+
+def test_stop_post_requires_the_same_receipt_after_retry(monkeypatch):
+    monkeypatch.setattr(test_e2e_offline.time, 'sleep', lambda _: None)
+    harness = CommandHarness([], writes=[(202, dict(id='first-receipt')),
+                                         (503, dict(retry='same_request')),
+                                         (202, dict(id='different-receipt'))])
+
+    with pytest.raises(AssertionError, match='replay returned a different receipt'):
+        harness.mm_command(8080, 'stop')
+
+    assert harness.gets == 0

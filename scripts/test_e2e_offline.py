@@ -770,10 +770,21 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         if action in ("stop", "switch"):
             payload["session_id"] = state["mm_session"]["id"]
         key = str(uuid.uuid4())
-        status, receipt = self.admin(port, "/commands", payload, key)
-        assert status == 202, receipt
-        status, retried = self.admin(port, "/commands", payload, key)
-        assert status == 202 and retried["id"] == receipt["id"]
+
+        def submit():
+            for delay in (0.1, 0.2, None):
+                status, receipt = self.admin(port, "/commands", payload, key)
+                if (delay is None or status != 503 or not isinstance(receipt, dict)
+                        or receipt.get('retry') != 'same_request'):
+                    break
+                self.metrics['command_submission_retries'] = self.metrics.get('command_submission_retries', 0) + 1
+                time.sleep(delay)
+            assert status == 202, f"MM {action} submit HTTP {status}: {receipt}"
+            return receipt
+
+        receipt = submit()
+        retried = submit()
+        assert retried["id"] == receipt["id"], f"MM {action} replay returned a different receipt"
         if not wait:
             return receipt
         latest = {"id": receipt["id"]}
