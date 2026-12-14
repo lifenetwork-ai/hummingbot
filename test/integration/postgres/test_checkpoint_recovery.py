@@ -372,13 +372,13 @@ async def test_checkpoint_snapshot_rechecks_owner_and_reopens_discarded_postgres
     original = checkpoint_recovery._stream_ledger_hash
     sessions = []
 
-    def delay_first_read(connection):
+    def delay_first_read(connection, **kwargs):
         sessions.append(connection.connection.driver_connection.get_backend_pid())
         if len(sessions) == 1:
             with bootstrap_io_budget(connection, time.monotonic() + .15):
                 connection.exec_driver_sql('SELECT pg_sleep(1)')
         owner_check.assert_any_await(identity_only=True)
-        return original(connection)
+        return original(connection, **kwargs)
 
     monkeypatch.setattr(checkpoint_recovery, '_stream_ledger_hash', delay_first_read)
     try:
@@ -607,3 +607,76 @@ def test_reset_rechecks_proof_and_control_version_after_waiting_for_state_lock(r
         assert conflict.value.code == ('recovery_proof_expired' if change == 'expiry' else 'control_version_changed')
     assert owner.check_owner()['recovery_state']['halt']
     assert not owner.check_owner()['recovery_state'].get('recovery_operation')
+
+
+@pytest.mark.parametrize('change', ['update', 'delete', 'replace', 'uncommitted', 'rollback', 'schema'])
+def test_locked_ledger_validation_catches_intervening_writes(recovering, monkeypatch, change):
+    from hummingbot.model import checkpoint_recovery
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    with store.engine.connect() as writer:
+        edit = update(Order).where(Order.id == 'o00000').values(price=101)
+        if change == 'uncommitted':
+            writer.execute(edit)
+        original = store.snapshot()
+        if change in ('update', 'rollback'):
+            writer.execute(edit)
+        if change in ('delete', 'replace'):
+            old = writer.execute(Order.__table__.delete().where(Order.id == 'o00011').returning(
+                *Order.__table__.c)).mappings().one()
+            if change == 'replace':
+                writer.execute(Order.__table__.insert().values(**{**old, 'price': 105}))
+        if change == 'schema':
+            writer.execute(text('ALTER TABLE orders ADD COLUMN extra TEXT'))
+        if change == 'rollback':
+            writer.rollback()
+        else:
+            writer.commit()
+    hashes = MagicMock(wraps=checkpoint_recovery._stream_ledger_hash)
+    monkeypatch.setattr(checkpoint_recovery, '_stream_ledger_hash', hashes)
+    with store.engine.begin() as db:
+        store._lock_checkpoint_proof(db, original)
+        final = store.operation_snapshot({}, db, checked_snapshot=original)
+    assert (final['ledger_hash'] == original['ledger_hash']) is (change == 'rollback')
+    assert hashes.call_count == int(change != 'rollback')
+
+
+@pytest.mark.parametrize('fault', ['unlocked', 'epoch', 'statement_timeout'])
+def test_ledger_reuse_falls_back_when_version_proof_is_unavailable(recovering, monkeypatch, fault):
+    from hummingbot.model import checkpoint_recovery
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    original = store.snapshot()
+    hashes = MagicMock(wraps=checkpoint_recovery._stream_ledger_hash)
+    monkeypatch.setattr(checkpoint_recovery, '_stream_ledger_hash', hashes)
+    if fault == 'epoch':
+        snapshot = checkpoint_recovery._ledger_snapshot
+
+        def wrapped(*args, **kwargs):
+            xmin, xmax, relations = snapshot(*args, **kwargs)
+            return xmin, xmax + 2 ** 32, relations
+
+        monkeypatch.setattr(checkpoint_recovery, '_ledger_snapshot', wrapped)
+
+    def cancel_read(connection, _cursor, statement, parameters, _context, _many):
+        if 'bool_or(xmin' in statement:
+            with connection.connection.driver_connection.cursor() as settings:
+                settings.execute("SET LOCAL statement_timeout = '30ms'")
+            statement = 'SELECT pg_sleep(.2)'
+        return statement, parameters
+
+    with store.engine.begin() as db:
+        if fault != 'unlocked':
+            store._lock_checkpoint_proof(db, original)
+        if fault == 'statement_timeout':
+            event.listen(db, 'before_cursor_execute', cancel_read, retval=True)
+        final = store.operation_snapshot({}, db, checked_snapshot=original)
+        assert db.exec_driver_sql('SHOW statement_timeout').scalar_one() == '2s'
+    assert final['ledger_hash'] == original['ledger_hash']
+    hashes.assert_called_once()

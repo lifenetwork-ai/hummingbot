@@ -123,10 +123,19 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
             raise RecoveryBlocked('recovery_exchange_scope_incomplete')
         if page and int(page[0]['ts']) > end:
             raise RecoveryBlocked('recovery_exchange_changed')
-        return venue_id(page[0], 'billId') if page else None
+        # A timestamp-based scan excludes older fills. With a native ID
+        # anchor the page must include the anchor even on a quiet market.
+        identity = venue_id(page[0], 'billId') if page else None
+        before_window = page and (anchor.get('venue_heads') or {}).get(name) is None and int(page[0]['ts']) < since
+        return identity, None if before_window else identity
 
-    async def heads():
-        return dict(zip(names, await read_each(head)))
+    async def heads(scanned=None):
+        # Preserve the raw head for drift detection across jobs, even when
+        # the latest fill predates a timestamp-based scan.
+        observed = dict(zip(names, await read_each(head)))
+        if scanned is not None and scanned != {name: pair[1] for name, pair in observed.items()}:
+            raise RecoveryBlocked('recovery_exchange_changed')
+        return {name: pair[0] for name, pair in observed.items()}
 
     async def verify_account(name):
         account = await get(name, '/api/v5/account/config')
@@ -171,7 +180,7 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
                     raise RecoveryBlocked('recovery_fill_coverage_incomplete')
                 await exposure()
                 await open_orders()
-                if await heads() != progress['venue_heads']:
+                if await heads(progress['heads']) != progress['venue_heads']:
                     raise RecoveryBlocked('recovery_exchange_changed')
                 summary = dict(digest=progress['digest'], heads=progress['heads'], count=progress['count'])
                 if progress['scan'] == 1 and summary != progress['first']:
@@ -201,7 +210,8 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
                 raise RecoveryBlocked('recovery_exchange_scope_incomplete')
             after = deepcopy(progress)
             if progress['cursor'] is None:
-                after['heads'][name] = venue_id(page[0], 'billId') if page else None
+                in_window = page and (target is not None or int(page[0]['ts']) >= since)
+                after['heads'][name] = venue_id(page[0], 'billId') if in_window else None
             selected, found = [], False
             for raw in page:
                 bill = venue_id(raw, 'billId')
@@ -251,7 +261,7 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
     await exposure()
     # A Spot fill can leave neither an open order nor a SWAP position. Read
     # the fill heads after those checks so a fill during them blocks finalization.
-    if await heads() != progress['venue_heads']:
+    if await heads(progress['heads']) != progress['venue_heads']:
         raise RecoveryBlocked('recovery_exchange_changed')
     return dict(verified=True, segmented=True, proof_digest=progress['digest'],
                 scope='verified_checkpoint', fills_checked=expected, orders_checked=0,

@@ -279,9 +279,10 @@ class RecoveryCoordinator:
             if not retryable_database_error(error):
                 raise
             await self.host.owner._read_owner_async(identity_only=True)
+            # All retryable reads share one bounded extension, including a
+            # statement timeout late in a multi-fetch snapshot.
+            deadline.reschedule(min(read_limit, asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS))
             if lost_database_reply(error):
-                # Share one extension across both reads, even if both lose a connection.
-                deadline.reschedule(min(read_limit, asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS))
                 reason_code = 'postgres_io_timeout' if isinstance(error.orig, DatabaseIOTimeout) else 'postgres_connection_lost'
             elif transient_database_connect_error(error):
                 reason_code = 'postgres_connect_unavailable'
@@ -372,6 +373,9 @@ class RecoveryCoordinator:
             self.readers[name] = RecoveryReader(read_only_connector(name, config), fill_throttle=self.fill_throttle)
         self.stage = 'exchange_proof'
         if checkpoint:
+            # The 90s exchange segment needs its own 120s window after SQL.
+            # The persisted proof age still bounds the entire operation.
+            deadline.reschedule(asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS)
             self.segmented = True
             self.checkpoint_resume = row['id'], snapshot
             pending = fill_ids(snapshot)
@@ -380,10 +384,13 @@ class RecoveryCoordinator:
                 return await self.call(self.store.checkpoint_fill_rows, keys, watermark, pending_ids=pending)
 
             async def save(before, after, entries):
-                return await self.finish(self.store.save_proof_progress, row, snapshot, before, after, entries)
+                nonlocal progress
+                await self.finish(self.store.save_proof_progress, row, snapshot, before, after, entries)
+                progress = after
             proof = await verify_segment(snapshot, self.readers, lookup, progress, save, write_pages=PROOF_WRITE_PAGES)
             if proof is None:
                 return  # Same durable operation resumes on the next observer tick.
+            account_proof = dict(proof)
             if snapshot.get('terminal_orders') or uncertain or pending:
                 if uncertain:
                     from hummingbot.core.recovery_uncertain import verify_uncertain_orders
@@ -427,60 +434,77 @@ class RecoveryCoordinator:
             completed = await self.call(self.store.get, row['id'])
             progress = completed['result']['_private']['proof']
         self.finalizing = True  # Finalization may retry only when COMMIT could not have happened.
-        if risk_rearm:
-            self.stage = 'finish_check' if row['action'] == drawdown_rearm.CHECK else 'finish_drawdown_rearm'
-            loop = asyncio.get_running_loop()
-            marks_requested = asyncio.Event()
-            marks_result = Future()
-
-            async def fresh_marks():
-                await marks_requested.wait()
-                async with asyncio.timeout(drawdown_rearm.FINAL_MARKS_TIMEOUT_SECONDS):
-                    result = await verify_segment(snapshot, self.readers, lookup, progress, save)
-                    if result != proof:
-                        raise RecoveryBlocked('recovery_exchange_changed')
+        if checkpoint:
+            async def final_read():
+                # Only the completed cursor may be used here. The recovery
+                # worker holds the financial locks and cannot run a page job.
+                if not progress or progress.get('scan') != 2:
+                    raise RecoveryBlocked('recovery_check_unavailable')
+                result = await verify_segment(snapshot, self.readers, None, progress, None)
+                if result != account_proof:
+                    raise RecoveryBlocked('recovery_exchange_changed')
+                if risk_rearm:
                     return await self._drawdown_marks(snapshot)
 
-            def deliver_marks(task):
-                # Signal completion only after the GETs drain.
-                if task.cancelled():
-                    marks_result.cancel()
-                elif (error := task.exception()) is not None:
-                    marks_result.set_exception(error)
-                else:
-                    marks_result.set_result(task.result())
-
-            marks_task = asyncio.create_task(fresh_marks())
-            marks_task.add_done_callback(deliver_marks)
-
-            def read_marks():
-                loop.call_soon_threadsafe(marks_requested.set)
-                try:
-                    return marks_result.result(timeout=drawdown_rearm.FINAL_MARKS_WORKER_TIMEOUT_SECONDS)
-                except OwnershipLost:
-                    raise
-                except Exception as error:
-                    # The store calls this before applying any drawdown changes.
-                    raise RecoveryFinalReadFailed() from error
-
-            try:
-                safe = await self.finish(self.store.finish_drawdown, row, snapshot, proof, read_marks, cancel_read=marks_task.cancel)
-            finally:
-                if not marks_task.done() and not marks_task.cancelling():
-                    marks_task.cancel()
-                await asyncio.gather(marks_task, return_exceptions=True)
+        if risk_rearm:
+            self.stage = 'finish_check' if row['action'] == drawdown_rearm.CHECK else 'finish_drawdown_rearm'
+            safe = await self._finish_with_read(final_read, self.store.finish_drawdown, row, snapshot, proof)
             self.checkpoint_resume = None
             if not safe or row['action'] == drawdown_rearm.CHECK:
                 return
         elif row['action'] == 'recovery_check':
             self.stage = 'finish_check'
-            await self.finish(self.store.finish_check, row, snapshot, plan, proof, blockers=[])
+            if checkpoint:
+                await self._finish_with_read(final_read, self.store.finish_check, row, snapshot, plan, proof, blockers=[])
+            else:
+                await self.finish(self.store.finish_check, row, snapshot, plan, proof, blockers=[])
             self.checkpoint_resume = None
             return
         else:
             self.stage = 'finish_reset'
-            await self.finish(self.store.finish_reset, row, snapshot, plan, proof)
+            if checkpoint:
+                await self._finish_with_read(final_read, self.store.finish_reset, row, snapshot, plan, proof)
+            else:
+                await self.finish(self.store.finish_reset, row, snapshot, plan, proof)
         self._settle_reset(proof)
+
+    async def _finish_with_read(self, read, function, *args, **kwargs):
+        """Run the final GETs on the owner loop after the worker validates the ledger."""
+        loop = asyncio.get_running_loop()
+        requested = asyncio.Event()
+        result = Future()
+
+        async def fresh_read():
+            await requested.wait()
+            async with asyncio.timeout(drawdown_rearm.FINAL_MARKS_TIMEOUT_SECONDS):
+                return await read()
+
+        def deliver(task):
+            if task.cancelled():
+                result.cancel()
+            elif (error := task.exception()) is not None:
+                result.set_exception(error)
+            else:
+                result.set_result(task.result())
+
+        task = asyncio.create_task(fresh_read())
+        task.add_done_callback(deliver)
+
+        def read_in_worker():
+            loop.call_soon_threadsafe(requested.set)
+            try:
+                return result.result(timeout=drawdown_rearm.FINAL_MARKS_WORKER_TIMEOUT_SECONDS)
+            except OwnershipLost:
+                raise
+            except Exception as error:
+                raise RecoveryFinalReadFailed() from error
+
+        try:
+            return await self.finish(function, *args, read_in_worker, cancel_read=task.cancel, **kwargs)
+        finally:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def _settle_reset(self, verification):
         from hummingbot.core.automatic_recovery import AutomaticOrderRecovery

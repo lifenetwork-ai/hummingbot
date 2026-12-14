@@ -435,7 +435,7 @@ async def test_terminal_metadata_proof_waits_for_complete_checkpoint_scans(monke
         if complete:
             proof.assert_awaited_once_with(snapshot, {}, account_proof=account_proof)
             assert module.verify_segment.await_count == 2
-            verification = store.finish_check.call_args.args[-1]
+            verification = store.finish_check.call_args.args[4]
             assert verification['terminal_order_changes'] == [dict(id='reviewed-order')]
             assert verification['orders_checked'] == 1
         else:
@@ -1283,5 +1283,33 @@ async def test_segmented_worker_retries_only_read_evidence_and_never_financial_f
         assert instance.host.halt_requested and not instance.host.running
         assert not instance.host.owner.allow_new_orders
         assert 'CANARY' not in str(instance.host.log.mock_calls)
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['snapshot', 'exchange_proof'])
+async def test_slow_snapshot_leaves_time_for_retry_and_checkpoint_exchange(monkeypatch, stage):
+    instance, store = coordinator(monkeypatch)
+    snapshot = store.snapshot.return_value
+    snapshot['mode'] = 'verified_checkpoint'
+    loop = asyncio.get_running_loop()
+    deadline = MagicMock()
+    deadline.when.return_value = loop.time() + 1
+    deadline.reschedule.side_effect = lambda when: setattr(deadline.when, 'return_value', when)
+    if stage == 'snapshot':
+        cause = RuntimeError()
+        cause.pgcode = '57014'
+        cause.diag = SimpleNamespace(message_primary='canceling statement due to statement timeout')
+        store.operation_snapshot.side_effect = [OperationalError('FETCH', {}, cause), snapshot]
+    monkeypatch.setattr(module, 'verify_segment', AsyncMock(return_value=None))
+    try:
+        if stage == 'snapshot':
+            await instance._read_snapshot_with_retry(store.claim.return_value, deadline)
+            assert store.operation_snapshot.call_count == 2
+        else:
+            await instance._run('op', deadline)
+            module.verify_segment.assert_awaited_once()
+        assert deadline.when() - loop.time() >= module.RECOVERY_TIMEOUT_SECONDS - 2
     finally:
         await instance.close()

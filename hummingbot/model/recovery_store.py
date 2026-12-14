@@ -572,13 +572,24 @@ class RecoveryStore:
         except (DBAPIError, PoolTimeout) as error:
             raise RecoveryFinalReadFailed() from error
 
-    def finish_check(self, owner, row, snapshot, plan, verification, *, blockers):
+    @staticmethod
+    def _read_venue_locked(connection, read):
+        # Financial tables stay locked. The heartbeat row remains available.
+        idle_limit = f'{drawdown_rearm.FINAL_MARKS_WORKER_TIMEOUT_SECONDS + 2}s'
+        connection.execute(select(func.set_config('idle_in_transaction_session_timeout', idle_limit, True)))
+        return read()
+
+    def finish_check(self, owner, row, snapshot, plan, verification, read_account=None, *, blockers):
         owner.check_owner()
         with ExitStack() as transaction:
             with self._read_for_finalization(transaction, snapshot) as connection:
                 payload = row['payload']
                 checkpoint = snapshot.get('mode') == 'verified_checkpoint'
                 prepared = self.operation_snapshot(payload, connection, checked_snapshot=snapshot) if checkpoint else None
+                if read_account is not None:
+                    if fingerprint(prepared) != fingerprint(snapshot):
+                        _conflict('recovery_state_changed')
+                    self._read_venue_locked(connection, read_account)
                 state, actor = self._operation(connection, owner, row, checking=True)
                 if not blockers and (not verification.get('verified')
                                      or checkpoint and (plan != snapshot.get('pending_fill_plan', [])
@@ -621,9 +632,7 @@ class RecoveryStore:
                 # Read the venue again after the ledger scan, while financial
                 # rows are stable and the control row is unlocked.
                 # Leave the transaction open through the bounded marks read.
-                idle_limit = f'{drawdown_rearm.FINAL_MARKS_WORKER_TIMEOUT_SECONDS + 2}s'
-                connection.execute(select(func.set_config('idle_in_transaction_session_timeout', idle_limit, True)))
-                marks = read_marks()
+                marks = self._read_venue_locked(connection, read_marks)
                 state, actor = self._operation(connection, owner, row)
                 if fingerprint({**current, 'state': state}) != fingerprint(snapshot):
                     _conflict('recovery_state_changed')
@@ -650,13 +659,17 @@ class RecoveryStore:
             owner.check_owner()
             return safe
 
-    def finish_reset(self, owner, row, snapshot, plan, verification):
+    def finish_reset(self, owner, row, snapshot, plan, verification, read_account=None):
         owner.check_owner()
         with ExitStack() as transaction:
             with self._read_for_finalization(transaction, snapshot) as connection:
                 payload = row['payload']
                 checkpoint = snapshot.get('mode') == 'verified_checkpoint'
                 prepared = self.operation_snapshot(payload, connection, checked_snapshot=snapshot) if checkpoint else None
+                if read_account is not None:
+                    if fingerprint(prepared) != fingerprint(snapshot):
+                        _conflict('recovery_state_changed')
+                    self._read_venue_locked(connection, read_account)
                 state, actor = self._operation(connection, owner, row)
                 # A segmented reset was confirmed when queued. Its separately
                 # expiring, fresh exchange proof regulates execution duration.

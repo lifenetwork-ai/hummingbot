@@ -451,8 +451,15 @@ async def test_recovery_keeps_proof_while_waiting_for_transient_credential_depen
         code = 'kms_unavailable' if dependency == 'kms' else 'credential_decryption_failed'
         host.managed_credentials.reload.side_effect = [CredentialCryptoError(code), None]
 
+    reads = []
+
     async def read_exchange(snapshot, readers, lookup, saved, persist, **kwargs):
-        assert saved == progress
+        if not reads:
+            assert saved == progress
+        else:
+            assert saved['scan'] == 2 and saved['count'] == venue.size
+            assert lookup is None and persist is None
+        reads.append(saved['scan'])
         return await verify_segment(snapshot, {'okx': venue}, lookup, saved, persist, **kwargs)
 
     monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
@@ -471,6 +478,7 @@ async def test_recovery_keeps_proof_while_waiting_for_transient_credential_depen
             await instance.run(row['id'])
             receipt = store.get(row['id'])
             assert receipt['status'] == 'succeeded' and receipt['result']['stage'] == 'review_required'
+            assert reads == [progress['scan'], 2]
             assert evidence_count(store) == 0
         assert owner.check_owner()['recovery_state']['halt'] and not owner.allow_new_orders
     finally:
@@ -494,8 +502,15 @@ async def test_exchange_backoff_disconnect_keeps_the_recovery_owner_and_cursor(r
             store.defer_proof(*args, **kwargs)
         raise OperationalError(None, None, OSError(), connection_invalidated=True)
 
+    reads = []
+
     async def read_exchange(snapshot, readers, lookup, saved, persist, **kwargs):
-        assert saved == progress
+        if not reads:
+            assert saved == progress
+        else:
+            assert saved['scan'] == 2 and saved['count'] == venue.size
+            assert lookup is None and persist is None
+        reads.append(saved['scan'])
         return await verify_segment(snapshot, {'okx': venue}, lookup, saved, persist, **kwargs)
 
     try:
@@ -525,6 +540,7 @@ async def test_exchange_backoff_disconnect_keeps_the_recovery_owner_and_cursor(r
         monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
         await instance.run(row['id'])
         assert store.get(row['id'])['status'] == 'succeeded' and evidence_count(store) == 0
+        assert reads == [progress['scan'], 2]
         assert owner.check_owner()['recovery_state']['halt'] and not owner.lost
     finally:
         await instance.close()
@@ -724,3 +740,48 @@ def test_migration_023_upgrades_v22_and_replays_without_changing_financial_rows(
     with pg_engine.connect() as db:
         assert db.scalar(text("SELECT count(*) FROM hbot_schema_migrations WHERE name='023_create_recovery_proof_fills.sql'")) == 1
         assert db.scalar(select(func.count()).select_from(RecoveryProofFill)) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('late', ['check', 'reset', None])
+async def test_final_venue_read_after_locked_ledger_validation(recovering, monkeypatch, late):
+    from hummingbot.model import checkpoint_recovery
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    row, _, venue = begin(store, owner, size=1)
+    instance = recovery_host(store, owner).recovery_coordinator
+    hashes = MagicMock(wraps=checkpoint_recovery._stream_ledger_hash)
+    monkeypatch.setattr(checkpoint_recovery, '_stream_ledger_hash', hashes)
+    original = instance.store.operation_snapshot
+
+    def after_read(payload, connection=None, **kwargs):
+        data = original(payload, connection, **kwargs)
+        if connection is not None and kwargs.get('checked_snapshot') and late == phase:
+            venue.extra = dict(venue.fill(2), ts=str(int(data['state']['database_now'].timestamp() * 1000) + 1))
+        return data
+
+    async def read_exchange(snapshot, readers, *args, **kwargs):
+        return await verify_segment(snapshot, {'okx': venue}, *args, **kwargs)
+
+    monkeypatch.setattr(instance.store, 'operation_snapshot', after_read)
+    monkeypatch.setattr(recovery_runtime, 'verify_segment', read_exchange)
+    try:
+        for phase in ('check', 'reset'):
+            await instance.run(row['id'])
+            receipt = store.get(row['id'])
+            if phase == late:
+                assert venue.extra is not None
+                assert receipt['error'] == 'recovery_exchange_changed'
+                assert owner.check_owner()['recovery_state']['halt']
+                return
+            assert receipt['status'] == 'succeeded', receipt['error']
+            if phase == 'check':
+                publish_heartbeat(store, owner)
+                row = store.request('recovery_reset', 'reset', dict(expected_version=0, check_id=row['id'],
+                                    confirmation_token=receipt['result']['confirmation_token']), ADMIN, 'reset')
+        assert receipt['result']['stage'] == 'recovered'
+        assert hashes.call_count == 2  # One full hash each for Check and Reset.
+    finally:
+        await instance.close()

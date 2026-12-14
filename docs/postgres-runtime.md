@@ -441,19 +441,26 @@ verifies the complete venue/journal suffix rather than loading lifetime history
 into the 5,000-order/2,000-fill repair window. It preserves financial rows and
 remaining cost basis. Reset advances the anchor atomically with its audit/receipt;
 additive migration023 supplies temporary per-operation fill identities for
-resumable verification; no deployment env change is required. Snapshot and final
-ledger hashing run on the recovery worker in batches; physical owner checks stay
-on their owning loop. Finalization locks the proof tables while the core is
-stopped and rejects intervening changes. The suffix remains bounded by exchange
-retention and bounded verification jobs. For checkpoint recovery, the bulk ledger
-hash is read before taking the BotState row lock used by heartbeat publication.
-Final Check/Reset retain financial-table SHARE locks throughout that read, then
-compare fresh owner/control/risk state under the short final authority lock.
-Reset request acceptance is only a queue receipt: a financial edit racing its
-precomputed read is still rejected by the independent final locked proof before
-any repair or HALT removal. It cannot grant execution authority on its own.
-Each job reads at most100 history pages
-of100 fills and yields after90 seconds within the unchanged120-second deadline.
+resumable verification; no deployment env change is required. Each technical Check and Reset
+starts with a full ledger hash under REPEATABLE READ. Within that operation
+only, the worker can validate it under financial-table SHARE locks by checking
+relation and column identity, row counts and PostgreSQL tuple versions. It
+hashes again if it cannot exclude changes, including a transaction ID wrap,
+a changed schema or an aggregate statement timeout. This optimization adds
+no triggers or writes to the order path.
+
+The worker rechecks the exchange account, open orders, exposure and latest
+fill IDs after validating the locked ledger. Each scan must start at the
+latest fill inside its window. A fill older than a timestamp-based window
+is excluded from the scan but its ID must remain stable. Heartbeat publication
+can continue until the short final control-row lock, where the worker
+rechecks ownership, control version and risk state before applying any repair.
+
+The initial snapshot and its retry share a bounded extension of at most
+120 seconds. After the snapshot, each exchange segment has its own 120-second
+deadline and yields after 90 seconds or 100 pages of 100 fills. The final
+locked validation has a separate time allowance. All stages remain subject
+to proof expiry.
 Cursor, fixed venue cutoff/heads and digest advance atomically with per-pass
 identity deduplication. The same owner can resume a canceled worker from its last
 committed page; owner/control/account/ledger/risk changes invalidate the proof.

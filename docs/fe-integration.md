@@ -1826,10 +1826,13 @@ cross/hedge USDT perpetual, and at most 100 unambiguous existing position rows.
   not an unverified exchange account. Successful Reset records an auditable new
   anchor in the same transaction as the receipt and technical HALT removal.
 
-The checkpoint route resumes the same operation across bounded jobs: at most100
-history pages of100 fills per job, yielding by90 seconds within its120-second
-deadline. It permits250,000 suffix fills per scan, two complete matching scans,
-a30-minute proof lifetime and an anchor younger than89 days. Older suffixes use the official
+The checkpoint route resumes the same operation across bounded jobs. Each
+exchange segment reads up to 100 history pages of 100 fills and yields after
+90 seconds within a 120-second window. Database reads and final verification
+have separate budgets. Both scans must match the latest fill in their window.
+The worker checks the exchange again after validating the locked ledger.
+Each proof allows up to 250,000 suffix fills per scan, requires two matching
+scans and expires after 30 minutes. The anchor must be younger than 89 days. Older suffixes use the official
 [OKX historical fills endpoint](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-transaction-details-last-3-months);
 missing/repeated cursors, unknown venue fills and incomplete/changed evidence
 remain blocked. Reaching a job budget saves progress and resumes; it never means
@@ -1879,5 +1882,4 @@ maintenance; the new route cannot certify missing evidence.
 `valuation_basis=reconstructed_average_entry_not_live_pnl`: it is reconstruction
 at the average entry, not a current market valuation or a claim that losses were
 recovered. Use the existing fresh valuation panels for live PnL. Do not relabel
-risk stops as recoverable technical incidents. Each worker job retains its
-120-second timeout, with bounded GET requests and no background trading admission.
+risk stops as recoverable technical incidents. Recovery uses bounded GET requests and keeps background trading disabled.

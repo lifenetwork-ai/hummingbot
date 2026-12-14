@@ -8,8 +8,9 @@ import logging
 import re
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 
-from sqlalchemy import Text, and_, cast, exists, func, or_, select
+from sqlalchemy import Text, and_, cast, exists, func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -61,7 +62,74 @@ def ledger_hash(connection):
         return _stream_ledger_hash(connection)
 
 
-def _stream_ledger_hash(connection):
+@dataclass(frozen=True)
+class _LedgerRead:
+    """In-process evidence from a single REPEATABLE READ snapshot."""
+    xmin: int
+    relations: tuple
+    counts: tuple
+    digest: str
+
+
+def _ledger_snapshot(connection, *, locked=False):
+    # Include the physical relations and catalog column versions. A rewrite,
+    # TRUNCATE or metadata-only ALTER must invalidate the shortcut too.
+    rows = connection.execute(text("""
+        SELECT pg_snapshot_xmin(pg_current_snapshot())::text,
+               pg_snapshot_xmax(pg_current_snapshot())::text,
+               c.oid, c.relfilenode, c.relname,
+               array_agg(a.xmin::text ORDER BY a.attnum)
+        FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0
+        WHERE c.oid = ANY(CAST(:tables AS regclass[])) AND c.relkind = 'r'
+          AND NOT c.relhassubclass AND NOT c.relrowsecurity
+          AND (NOT :locked OR EXISTS (
+              SELECT 1 FROM pg_locks l WHERE l.pid = pg_backend_pid() AND l.granted
+                AND l.locktype = 'relation' AND l.relation = c.oid AND l.mode = 'ShareLock'))
+        GROUP BY c.oid ORDER BY c.oid
+    """), {'tables': [model.__tablename__ for model in LEDGER_MODELS], 'locked': locked}).all()
+    if len(rows) != len(LEDGER_MODELS):
+        return None
+    return int(rows[0][0]), int(rows[0][1]), tuple(row[2:] for row in rows)
+
+
+def _unchanged_ledger(connection, checked):
+    previous = checked.get('_ledger_read')
+    if not isinstance(previous, _LedgerRead) or previous.digest != checked['ledger_hash']:
+        return False
+    try:
+        with connection.begin_nested():
+            return _check_versions(connection, previous)
+    except DBAPIError as error:
+        # A whole-table aggregate may hit its statement limit on large
+        # histories. Roll back only this optimization and use paged hashing.
+        if not retryable_statement_timeout(error):
+            raise
+        return False
+
+
+def _check_versions(connection, previous):
+    current = _ledger_snapshot(connection, locked=True)
+    if current is None:
+        return False
+    xmin, xmax, relations = current
+    # Every INSERT or UPDATE becoming visible since the original snapshot
+    # has an inserting transaction at or above its oldest in-flight XID.
+    # Compare tuple XIDs only within one 32-bit epoch. A long-lived writer
+    # may force a full rehash even if it ultimately touched another table.
+    if (relations != previous.relations or xmin < previous.xmin or xmax >> 32 != previous.xmin >> 32):
+        return False
+    floor = previous.xmin & 0xffffffff
+    for model, count in zip(LEDGER_MODELS, previous.counts, strict=True):
+        table = connection.dialect.identifier_preparer.format_table(model.__table__)
+        size, recent = connection.execute(text(
+            f'SELECT count(*), bool_or(xmin::text::bigint >= :floor) FROM {table}'), {'floor': floor}).one()
+        # With no new visible versions, equal cardinality also rules out DELETE.
+        if recent or size != count:
+            return False
+    return True
+
+
+def _stream_ledger_hash(connection, *, counts=None):
     """Stream fixed-size hashes of the complete, primary-key-ordered ledger."""
     result = hashlib.sha256()
     for model in LEDGER_MODELS:
@@ -86,6 +154,8 @@ def _stream_ledger_hash(connection):
                            'rows_hashed': rows_hashed, 'fetch_size': BATCH_SIZE,
                            'reason_code': 'statement_timeout' if statement_timeout else 'database_reply_lost'})
             raise
+        if counts is not None:
+            counts.append(rows_hashed)
     return result.hexdigest()
 
 
@@ -178,12 +248,20 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
         pending = pending_candidates(connection, state, positions, bindings, checkpoint, anchor, defer_application=bool(uncertain))
         if pending is None:
             return None
+        # Only carry this witness to locked finalization within this worker.
+        # A new operation (including Reset) always hashes the full ledger.
+        repeatable = connection.get_execution_options().get('isolation_level') == 'REPEATABLE READ'
+        witness = _ledger_snapshot(connection) if repeatable else None
+        counts = []
         digest = None
         if checked_snapshot is not None and anchor == checked_snapshot['checkpoint']['anchor']:
             # The caller reads under REPEATABLE READ or keeps the ledger
             # tables locked until finalization. The same full digest and
             # anchor prove both fill coverage queries would give the same counts.
-            digest = _stream_ledger_hash(connection)
+            if not repeatable and _unchanged_ledger(connection, checked_snapshot):
+                digest = checked_snapshot['ledger_hash']
+            else:
+                digest = _stream_ledger_hash(connection, counts=counts)
         if digest is not None and digest == checked_snapshot['ledger_hash']:
             unjournaled = checked_snapshot['checkpoint']['prefix_unjournaled_fills']
             expected = checked_snapshot['checkpoint']['expected_fills']
@@ -204,7 +282,9 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
                      watermark=checkpoint.watermark, payload=checkpoint.payload, anchor=anchor,
                      expected_fills=expected, prefix_unjournaled_fills=unjournaled)
     result = dict(mode=MODE, state=state, positions=positions, bindings=bindings, orders=[], fills=[], truncated=False,
-                  checkpoint=value, ledger_hash=digest or _stream_ledger_hash(connection), terminal_orders=terminal_orders)
+                  checkpoint=value, ledger_hash=digest or _stream_ledger_hash(connection, counts=counts), terminal_orders=terminal_orders)
+    if witness:
+        result['_ledger_read'] = _LedgerRead(witness[0], witness[2], tuple(counts), result['ledger_hash'])
     if len(uncertain) == 1:
         result['uncertain_order'] = uncertain[0]  # Preserve existing single-order receipts and fingerprints.
     elif uncertain:

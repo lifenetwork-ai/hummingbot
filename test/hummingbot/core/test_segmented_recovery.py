@@ -335,3 +335,34 @@ async def test_completed_passes_still_recheck_venue_after_worker_restart(monkeyp
     monkeypatch.setattr(venue, '_api_get', open_order)
     with pytest.raises(RecoveryBlocked, match='recovery_open_orders_present'):
         await verify_segment(data, {'okx': venue}, venue.lookup, evidence.progress, evidence.save)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('size,stamp,blocked', [(1, '2000', True), (0, '1000', True), (0, '999', False)])
+async def test_scan_must_include_latest_fill_inside_window(monkeypatch, size, stamp, blocked):
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    venue, evidence, data = Venue(size), Evidence(), snapshot(size)
+    venue.extra = dict(venue.fill(size + 1), ts=stamp)
+    if blocked:
+        with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
+            await verify_segment(data, {'okx': venue}, venue.lookup, None, evidence.save)
+    else:
+        proof = await verify_segment(data, {'okx': venue}, venue.lookup, None, evidence.save)
+        assert proof['verified'] and proof['fills_checked'] == 0
+
+
+@pytest.mark.asyncio
+async def test_pre_window_head_changes_still_block_resume(monkeypatch):
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    venue, evidence, data = Venue(0), Evidence(), snapshot(0)
+    venue.extra = dict(venue.fill(1), ts='998')
+    assert await verify_segment(data, {'okx': venue}, venue.lookup, None, evidence.save, page_budget=1) is None
+    venue.extra = dict(venue.fill(2), ts='999')
+    with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
+        await verify_segment(data, {'okx': venue}, venue.lookup, evidence.progress, evidence.save)
