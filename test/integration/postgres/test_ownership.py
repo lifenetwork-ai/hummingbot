@@ -621,8 +621,7 @@ class Throttler:
 
 
 def assistant(throttler=None):
-    response = MagicMock()
-    response.status = 200
+    response = MagicMock(status=200, headers={})
     response.json = AsyncMock(return_value={"code": "0", "data": [{"clOrdId": "order-1", "ordId": "exchange-1", "sCode": "0"}]})
     connection = MagicMock()
     connection.call = AsyncMock(return_value=response)
