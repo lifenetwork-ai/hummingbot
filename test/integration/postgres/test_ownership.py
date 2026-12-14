@@ -2945,8 +2945,13 @@ def test_shutdown_skips_only_exact_object_with_durable_exchange_expiry_proof(own
         return True
 
     core.shutdown = AsyncMock(side_effect=shutdown)
-    owned.loop.run_until_complete(owned.owner.shutdown_core(core, timeout=1))
-    assert owned.owner._refresh_orders.await_count == int(replace_order)
+    assert owned.loop.run_until_complete(owned.owner.shutdown_core(core))
+    if replace_order:
+        owned.owner._refresh_orders.assert_awaited_once()
+        connector, orders = owned.owner._refresh_orders.await_args.args
+        assert connector is owned.market and len(orders) == 1 and orders[0] is order
+    else:
+        owned.owner._refresh_orders.assert_not_awaited()
 
 
 def test_expired_rejection_with_failed_durable_write_stays_unresolved(owned):
