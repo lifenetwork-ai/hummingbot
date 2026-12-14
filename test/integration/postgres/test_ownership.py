@@ -28,6 +28,7 @@ from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.cancellation_result import CancellationResult
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.event.events import MarketEvent, OrderCancelledEvent
 from hummingbot.core.order_submission_guard import SubmissionBlocked, install_guard, session_order_scope
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
@@ -1804,6 +1805,46 @@ def test_clean_shutdown_checkpoints_before_cleanup_and_closes_runtime_marker(own
     assert not recovery.get("shutdown_incomplete")
     checkpoint = recovery["strategy_checkpoints"]["test.yml"]
     assert not checkpoint["_is_stop_triggered"] and checkpoint["max_global_pnl"] == "42.5"
+
+
+def test_clean_shutdown_clears_settled_scoped_recovery_metadata(owned):
+    core = reconciliation_core(owned)
+    recovery = owned.owner.automatic_recovery
+    orders = [intent(owned, f'resolved-{index}') for index in range(5)]
+    for index, order in enumerate(orders):
+        venue_id = str(100 + index)
+        order.update_exchange_order_id(venue_id)
+        order.current_state = OrderState.CANCELED
+        owned.market.tracking_states[order.client_order_id] = order.to_json()
+        owned.recorder._did_cancel_order(MarketEvent.OrderCancelled.value, owned.market,
+                                         OrderCancelledEvent(1700000001, order.client_order_id, venue_id))
+    owned.market.in_flight_orders.clear()
+    recovery.status.update(phase='reconciling', isolated=True, quarantined_orders=5, admission_mode='funded_spot_sell',
+                           reserved_base={'BTC': '0.1'}, reserved_quote_worst_case='49.58',
+                           order_id=orders[0].client_order_id, started_at=1.0, next_retry_at=2.0, last_progress_at=1.5,
+                           cold_recovery_supported=True, reason_code='order_outcome_unknown')
+    recovery.quarantined = {order.client_order_id: {} for order in orders}
+    recovery.attempt_retry = {orders[0].client_order_id: (3, 1)}
+    recovery.resume_scope = ('old-session', 1)
+    recovery.next_poll, recovery.failures = 3, 1
+    owned.owner._mutate_recovery(lambda state: state.update(automatic_recovery=dict(recovery.status)))
+
+    async def shutdown(**kwargs):
+        await core.after_order_cancellation()
+        return True
+
+    core.shutdown = shutdown
+    assert owned.loop.run_until_complete(owned.owner.shutdown_core(core))
+    state = owned.store.read()['recovery_state']
+    assert not state.get('halt') and not state['runtime_active']
+    persisted = state['automatic_recovery']
+    assert persisted == recovery.status
+    assert persisted['phase'] == 'idle' and persisted['cold_recovery_supported'] is True
+    assert not persisted.get('isolated') and not persisted.get('quarantined_orders')
+    assert persisted.get('reserved_base', {}) == {} and Decimal(persisted.get('reserved_quote_worst_case', '0')) == 0
+    assert all(persisted.get(key) is None for key in ('order_id', 'started_at', 'next_retry_at', 'last_progress_at', 'reason_code'))
+    assert not recovery.quarantined and not recovery.attempt_retry and recovery.resume_scope is None
+    assert recovery.next_poll == recovery.failures == 0
 
 
 @pytest.mark.parametrize('late', [False, True])

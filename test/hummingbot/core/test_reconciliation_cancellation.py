@@ -390,6 +390,26 @@ async def test_managed_runtime_baseline_does_not_require_an_enabled_drawdown_pol
 
 
 @pytest.mark.asyncio
+async def test_verified_managed_startup_clears_legacy_idle_reservation(readiness_startup):
+    item = readiness_startup
+    item.connector.ready = True
+    legacy = dict(phase='idle', isolated=True, quarantined_orders=5, admission_mode='funded_spot_sell',
+                  reserved_base={'BTC': '0.1'}, reserved_quote_worst_case='49.58', order_id='resolved')
+    item.owner.automatic_recovery.status.update(legacy)
+    item.state['automatic_recovery'] = dict(legacy)
+    row = dict(config_type='mm-session', control_version=item.owner.version, config_file_path=item.owner.config_file_path,
+               desired_state='running', pending_intents=[], recovery_state=item.state)
+    item.owner._read_owner_async.return_value = row
+    item.owner._retry_recovery_write = AsyncMock(side_effect=lambda change: change(None, row, item.state)[1])
+    item.core.markets_recorder.checkpoint_for_startup = MagicMock(return_value=True)
+    await item.owner.reconcile(item.core)
+    saved = item.state['automatic_recovery']
+    assert item.owner.allow_new_orders and saved == item.owner.automatic_recovery.status
+    assert saved['phase'] == 'idle' and saved['cold_recovery_supported'] is True
+    assert not saved.get('isolated') and not saved.get('quarantined_orders') and saved.get('order_id') is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('unresolved', [False, True])
 async def test_explicit_start_retires_only_a_fully_settled_previous_recovery_scope(unresolved):
     owner = BotOwnership(MagicMock(), 'test')

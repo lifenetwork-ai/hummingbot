@@ -291,7 +291,7 @@ async def persist_proved_trades(recorder, connector, order, trades):
 class AutomaticOrderRecovery:
     def __init__(self, owner):
         self.owner = owner
-        self.status = {'phase': 'idle', 'operator_required': False, 'cold_recovery_supported': False}
+        self.status = self.idle_status()
         self.next_poll = 0
         self.failures = 0
         self.task = None
@@ -301,6 +301,18 @@ class AutomaticOrderRecovery:
         self.durable_read_slot = asyncio.Semaphore(1)
         self.quarantined = {}
         self.attempt_retry = {}
+
+    @staticmethod
+    def idle_status(cold_recovery_supported=False):
+        return dict(phase='idle', reason_code=None, operator_required=False, cold_recovery_supported=cold_recovery_supported)
+
+    def accept_committed_idle(self, status):
+        self.status = status
+        self.quarantined.clear()
+        self.attempt_retry.clear()
+        self.bootstrap_orders.clear()
+        self.resume_scope = None
+        self.next_poll = self.failures = 0
 
     @property
     def isolated(self):
@@ -1243,8 +1255,8 @@ class AutomaticOrderRecovery:
                 raise SubmissionBlocked('recovery_readiness_pending')
             self.owner._check_intents(core.markets_recorder, pending=row['pending_intents'])
             reconciling = self.status
-            idle = dict(reconciling, phase='idle', reason_code=None, operator_required=False)
-            identity = idle.pop('order_id', None) or 'runtime'
+            idle = self.idle_status(reconciling.get('cold_recovery_supported', False))
+            identity = reconciling.get('order_id') or 'runtime'
 
             version, config_path = self.owner.version, self.owner.config_file_path
 
@@ -1267,7 +1279,7 @@ class AutomaticOrderRecovery:
                     return
                 resumed, cancelled = await self.owner._drain_recovery_write(resume)
                 if resumed:
-                    self.status = idle
+                    self.accept_committed_idle(idle)
                     self.owner.allow_new_orders = not self.owner.shutdown_requested and not self.owner.stopping()
                 if cancelled is not None:
                     raise cancelled

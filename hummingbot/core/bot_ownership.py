@@ -2420,7 +2420,10 @@ class BotOwnership:
             if (saved is False or self.shutdown_requested or self.stopping()
                     or (self.version, self.config_file_path) != (start_version, start_config)):
                 raise asyncio.CancelledError()
-            self.automatic_recovery.status.update(saved)
+            if saved.get('phase') == 'idle':
+                self.automatic_recovery.accept_committed_idle(saved)
+            else:
+                self.automatic_recovery.status.update(saved)
         try:
             async with asyncio.timeout(30):
                 spot = self.connectors.get('okx')
@@ -2450,11 +2453,11 @@ class BotOwnership:
 
     async def _publish_startup_checkpoint(self, core, version, config_path, managed, automatic_bootstrap):
         status = dict(self.automatic_recovery.status)
-        if automatic_bootstrap:
-            isolated = self.automatic_recovery.isolated
-            operator_required = isolated and time.time() - status.get('started_at', time.time()) >= 300
-            status.update(phase='reconciling' if isolated else 'idle', reason_code='order_outcome_unknown' if isolated else None,
-                          operator_required=operator_required)
+        if automatic_bootstrap and self.automatic_recovery.isolated:
+            status.update(phase='reconciling', reason_code='order_outcome_unknown',
+                          operator_required=time.time() - status.get('started_at', time.time()) >= 300)
+        elif automatic_bootstrap or status['phase'] == 'idle':
+            status = self.automatic_recovery.idle_status(status.get('cold_recovery_supported', False))
 
         def publish(connection, row, state):
             if (row['control_version'], row['config_file_path'], row['desired_state']) != (version, config_path, 'running'):
@@ -3035,7 +3038,7 @@ class BotOwnership:
                     resumed = dict(recovery_status, phase='bootstrapping_recovery' if continuing else 'settled_stopped',
                                    reason_code='uncertain_effects_retained')
                 elif recovery_active or state.get('automatic_recovery'):
-                    resumed = dict(recovery_status, phase='idle', reason_code=None, operator_required=False)
+                    resumed = self.automatic_recovery.idle_status(recovery_status.get('cold_recovery_supported', False))
                 if resumed is not None:
                     state['automatic_recovery'] = resumed
             reuse = clear_halt and row['desired_state'] == 'running'
@@ -3048,7 +3051,10 @@ class BotOwnership:
             self._drain_mm_drawdown_checkpoint = None
             resumed, reuse = result
             if resumed is not None:
-                self.automatic_recovery.status.update(resumed)
+                if resumed['phase'] == 'idle':
+                    self.automatic_recovery.accept_committed_idle(resumed)
+                else:
+                    self.automatic_recovery.status.update(resumed)
             if reuse and not late_halt and keep_market_data and recoverable_shutdown and not deferred:
                 self._handoff_spot_outflow = self.spot_outflow
         if cancelled is not None:

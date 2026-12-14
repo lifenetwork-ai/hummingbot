@@ -337,6 +337,7 @@ def test_clean_shutdown_keeps_durable_unknown_intent_without_a_false_halt(manage
     from hummingbot.model.runtime_journal import SubmissionAttempt
     context, exchange, recorder, transport = managed_native
     isolate(context, exchange, recorder)
+    before = dict(context.owner.automatic_recovery.status)
     core = attached_core(context, exchange, recorder)
 
     async def shutdown(**kwargs):
@@ -356,6 +357,8 @@ def test_clean_shutdown_keeps_durable_unknown_intent_without_a_false_halt(manage
     state = context.store.read()['recovery_state']
     assert not state.get('halt') and not state.get('shutdown_incomplete') and not state['runtime_active']
     assert state['automatic_recovery']['phase'] == 'settled_stopped'
+    for key in ('isolated', 'quarantined_orders', 'admission_mode', 'reserved_base', 'reserved_quote_worst_case', 'order_id'):
+        assert state['automatic_recovery'][key] == before[key]
     assert not context.owner.allow_new_orders and transport.call.await_count == 1
     with context.manager.get_new_session() as db:
         assert db.get(Order, 'auto-order').creation_pending

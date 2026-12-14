@@ -283,6 +283,7 @@ def test_verified_unknown_send_recovers_automatically_without_a_second_post(mana
     assert isinstance(recovery, AutomaticOrderRecovery)
     assert not context.store.read()['recovery_state'].get('halt')
     assert recovery.active and not context.owner.allow_new_orders
+    cold_recovery_supported = recovery.status['cold_recovery_supported']
     amount = Decimal('.04') if state == 'PARTIALLY_FILLED' else Decimal('.1') if state == 'FILLED' else Decimal(0)
     status = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy',
                   ordType='post_only', px='100', sz='.1', accFillSz=str(amount), uTime='1700000001000',
@@ -296,7 +297,12 @@ def test_verified_unknown_send_recovers_automatically_without_a_second_post(mana
             patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': trades})):
         context.loop.run_until_complete(recovery.step(core, force=True))
     assert not recovery.active and context.owner.allow_new_orders
-    assert not context.store.read()['recovery_state'].get('halt')
+    saved_recovery = context.store.read()['recovery_state']
+    assert not saved_recovery.get('halt')
+    assert saved_recovery['automatic_recovery'] == recovery.status
+    assert recovery.status['phase'] == 'idle' and recovery.status['cold_recovery_supported'] is cold_recovery_supported
+    assert all(recovery.status.get(key) is None for key in ('order_id', 'started_at', 'next_retry_at', 'last_progress_at'))
+    assert recovery.resume_scope is None
     with context.manager.get_new_session() as db:
         saved = db.get(Order, 'auto-order')
         assert not saved.creation_pending and saved.exchange_order_id == 'venue-auto'
