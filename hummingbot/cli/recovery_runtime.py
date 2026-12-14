@@ -107,7 +107,9 @@ class RecoveryReader:
             self._api_get, order, order.trading_pair, after=after, archive=archive), 10)
 
     async def _initialize_trading_pair_symbol_map(self):
-        await self.connector._initialize_trading_pair_symbol_map()
+        # Each recovery job owns a fresh connector. Reuse its initialized
+        # contract sizes across proof passes, including the locked final read.
+        await self.connector.trading_pair_symbol_map()
 
     def _format_size_to_amount(self, pair, size):
         return self.connector._format_size_to_amount(pair, size)

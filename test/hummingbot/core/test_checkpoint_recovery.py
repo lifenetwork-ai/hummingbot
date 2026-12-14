@@ -50,13 +50,22 @@ async def context(monkeypatch):
     fee = reader.connector._trade_update_from_fill(tracked, reader.fills[0]).fee.to_json()
     fill = dict(market='okx', order_id='a', exchange_trade_id='1', symbol='BTC-USDT', trade_type='BUY', position='NIL',
                 amount=Decimal(1), price=Decimal(100), timestamp=0, trade_fee=fee, trade_fee_in_quote=Decimal('.1'))
-    row = dict(fill=fill, order=dict(id='a', exchange_order_id='10', creation_pending=False), journal=deepcopy(fill))
+    order = dict(id='a', exchange_order_id='10', creation_pending=False, order_type='LIMIT_MAKER', price=Decimal(100))
+    row = dict(fill=fill, order=order, journal=deepcopy(fill))
     data = dict(mode='verified_checkpoint', state=dict(database_now=datetime.fromtimestamp(3, timezone.utc)),
                 positions=[dict(connector_name='okx', trading_pair='BTC-USDT', side='BUY', amount='1', controller_id='spot')],
                 bindings=[dict(exchange='okx', connector='okx', state='active', environment='demo', account_id='www:42')],
                 checkpoint=dict(expected_fills=1, anchor=dict(verified_at_ms=1000, journal_watermark=0, venue_heads=None)))
     lookup = AsyncMock(return_value=[row])
     return reader, data, lookup, row
+
+
+@pytest.mark.asyncio
+async def test_matching_journal_cannot_prove_execution_above_buy_limit(context):
+    reader, data, lookup, row = context
+    row['order']['price'] = Decimal('99')
+    with pytest.raises(RecoveryBlocked, match='recovery_fill_mismatch'):
+        await verify_checkpoint_exchange(data, {'okx': reader}, lookup)
 
 
 @pytest.mark.asyncio

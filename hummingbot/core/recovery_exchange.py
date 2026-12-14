@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, fill_timestamp_ms, order_status_data
 from hummingbot.core.recovery import MAX_FILLS, RecoveryBlocked, decimal, gather_venue_proof_reads
-from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id
+from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id, verify_fill_terms
 
 PAGE_LIMIT = 100
 MAX_PAGES = MAX_FILLS // PAGE_LIMIT + 1
@@ -58,7 +58,7 @@ async def verify_exchange(snapshot, plan, readers):
                 return
             raise RecoveryBlocked('recovery_order_identity_unproven') from None
         if (actual.get('clOrdId') != order['id'] or str(actual.get('ordId')) != str(order['exchange_order_id'])
-                or actual.get('instId') != symbol):
+                or actual.get('instId') != symbol or order['market'] == 'okx' and actual.get('tdMode') != 'cash'):
             raise RecoveryBlocked('recovery_order_identity_unproven')
         total = sum((decimal(row['amount']) for row in fills[order['id']]), Decimal(0))
         cumulative = decimal(actual.get('accFillSz'))
@@ -101,9 +101,11 @@ async def verify_exchange(snapshot, plan, readers):
         for name in venue.names:
             reader = readers[name]
             params = {'instType': 'SWAP' if name == 'okx_perpetual' else 'SPOT', 'limit': str(PAGE_LIMIT)}
-            cursors = set()
+            bills = set()
             for page_index in range(MAX_PAGES):
                 page = await venue.get(name, venue.route, params)
+                if len(page) > PAGE_LIMIT:
+                    raise RecoveryBlocked('recovery_exchange_scope_incomplete')
                 if page_index == 0:
                     heads[name] = venue_id(page[0], 'billId') if page and int(page[0]['ts']) >= earliest else None
                 times = []
@@ -113,19 +115,15 @@ async def verify_exchange(snapshot, plan, readers):
                     if recorded < earliest:
                         continue
                     key = name, str(row['ordId']), str(row['tradeId'])
-                    if key in observed or key not in expected:
+                    bill = venue_id(row, 'billId')
+                    if key in observed or key not in expected or bill in bills:
                         raise RecoveryBlocked('recovery_unrecorded_or_duplicate_venue_fill')
+                    bills.add(bill)
                     fill = expected[key]
+                    verify_fill_terms(name, row, orders[fill['order_id']], fill)
                     amount = decimal(row['fillSz'])
                     if name == 'okx_perpetual':
                         amount = reader._format_size_to_amount(fill['symbol'], amount)
-                    symbol = fill['symbol'] + ('-SWAP' if name == 'okx_perpetual' else '')
-                    if row.get('instId') != symbol or row.get('side') != fill['trade_type'].lower():
-                        raise RecoveryBlocked('recovery_order_identity_unproven')
-                    if name == 'okx_perpetual':
-                        leg = 'long' if (fill['trade_type'] == 'BUY') == (fill['position'] == 'OPEN') else 'short'
-                        if row.get('posSide') != leg:
-                            raise RecoveryBlocked('recovery_position_scope_ambiguous')
                     # Native event-clock records can be quantized to a whole
                     # second; REST reports execution milliseconds. Identity and
                     # economic values remain exact. Do not rewrite either time
@@ -145,14 +143,12 @@ async def verify_exchange(snapshot, plan, readers):
                     actual_fees = {row['feeCcy']: -decimal(row['fee'])} if decimal(row['fee']) else {}
                     if decimal(fill['trade_fee'].get('percent', '0')) or recorded_fees != actual_fees:
                         raise RecoveryBlocked('recovery_original_fee_mismatch')
-                    observed[key] = (amount, decimal(row['fillPx']), str(row['feeCcy']), decimal(row['fee']), timestamp, recorded)
+                    observed[key] = (bill, amount, decimal(row['fillPx']), str(row['feeCcy']), decimal(row['fee']), timestamp, recorded)
                 if len(page) < PAGE_LIMIT or times and min(times) < earliest:
                     break
-                cursor = str(page[-1].get('billId', '')) if page else ''
-                if not cursor or cursor in cursors or page_index + 1 == MAX_PAGES:
+                if page_index + 1 == MAX_PAGES:
                     raise RecoveryBlocked('recovery_exchange_scope_incomplete')
-                cursors.add(cursor)
-                params['after'] = cursor
+                params['after'] = venue_id(page[-1], 'billId')
         if set(observed) != set(expected):
             raise RecoveryBlocked('recovery_fill_coverage_incomplete')
         return observed, heads

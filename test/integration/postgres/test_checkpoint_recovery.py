@@ -441,6 +441,7 @@ def test_bounded_native_lookup_joins_exact_order_trade_and_applied_journal(recov
     # Old unrelated venue orders should not make each recovery page scan
     # the entire order table.
     with store.engine.begin() as db:
+        db.execute(update(Order).where(Order.id == 'o00001').values(price=101))
         db.execute(text("""
             INSERT INTO orders (id, config_file_path, strategy, market, symbol, base_asset, quote_asset,
                                 creation_timestamp, order_type, amount, price, last_status,
@@ -464,7 +465,9 @@ def test_bounded_native_lookup_joins_exact_order_trade_and_applied_journal(recov
         event.remove(store.engine, 'before_cursor_execute', capture)
     assert sorted(row['fill']['exchange_trade_id'] for row in rows) == ['1', '2']
     assert all(row['journal']['exchange_trade_id'] == row['fill']['exchange_trade_id'] for row in rows)
-    assert all(set(row['order']) == {'id', 'exchange_order_id', 'creation_pending'} for row in rows)
+    assert all(set(row['order']) == {'id', 'exchange_order_id', 'creation_pending', 'order_type', 'price'} for row in rows)
+    assert all(row['order']['order_type'] == 'LIMIT_MAKER' for row in rows)
+    assert {row['order']['id']: row['order']['price'] for row in rows} == {'o00001': 101, 'o00002': 100}
     assert store.checkpoint_fill_rows([('okx', 'wrong-order', '1')], 0) == []
     assert store.checkpoint_fill_rows([('okx', '1', '1')], max(row['journal_id'] for row in rows)) == []
     [statement] = statements

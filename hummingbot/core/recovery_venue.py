@@ -3,6 +3,7 @@ import asyncio
 
 from hummingbot.connector.credential_adapters import OKXCredentialAdapter
 from hummingbot.connector.okx_environment import OKXEnvironment
+from hummingbot.connector.okx_order_status import valid_execution_price
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.recovery import RecoveryBlocked, decimal, gather_venue_proof_reads
 
@@ -13,6 +14,24 @@ def venue_id(raw, field):
             or not str(value).isascii() or not str(value).isdigit() or int(value) <= 0):
         raise RecoveryBlocked('recovery_exchange_scope_incomplete')
     return str(value)
+
+
+def verify_fill_terms(name, raw, order, fill):
+    """Check venue terms against the local order even if both fill ledgers agree."""
+    symbol = fill['symbol'] + ('-SWAP' if name == 'okx_perpetual' else '')
+    if (raw.get('instId') != symbol or raw.get('side') != fill['trade_type'].lower()
+            or raw.get('clOrdId') not in (None, '', order['id']) or order['creation_pending']):
+        raise RecoveryBlocked('recovery_order_identity_unproven')
+    if name == 'okx_perpetual':
+        leg = 'long' if (fill['trade_type'] == 'BUY') == (fill['position'] == 'OPEN') else 'short'
+        if fill['position'] not in ('OPEN', 'CLOSE') or raw.get('posSide') != leg:
+            raise RecoveryBlocked('recovery_position_scope_ambiguous')
+    price = decimal(raw['fillPx'])
+    if order['order_type'] in ('LIMIT', 'LIMIT_MAKER'):
+        if not valid_execution_price(fill['trade_type'], decimal(order['price']), price):
+            raise RecoveryBlocked('recovery_fill_mismatch')
+    elif order['order_type'] != 'MARKET' or price <= 0:
+        raise RecoveryBlocked('recovery_fill_mismatch')
 
 
 def active_bindings(snapshot, readers, *, required=(), missing='exchange_account_mismatch'):

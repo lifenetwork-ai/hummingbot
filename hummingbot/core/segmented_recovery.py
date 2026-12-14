@@ -86,15 +86,18 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
                        anchors=anchor.get('venue_heads'))
     started = time.monotonic()
     await venue.verify_accounts()
-    _, current_heads = await gather_venue_proof_reads(venue.open_orders(), venue.heads())
-    if progress is None:
-        after = dict(version=1, fingerprint=scope, now_ms=end, scan=0, connector_index=0, cursor=None,
-                     digest=EMPTY_DIGEST, heads={}, venue_heads=current_heads, count=0, expected=expected,
-                     pages=0, seq=0, verified=False, first=None)
-        await save(None, after, [])
-        progress = after
-    elif current_heads != progress['venue_heads']:
-        raise RecoveryBlocked('recovery_exchange_changed')
+    # A completed receipt has no pages left to protect. The final boundary
+    # below still reads open orders, exposure and both kinds of fill heads.
+    if progress is None or progress['scan'] < 2:
+        _, current_heads = await gather_venue_proof_reads(venue.open_orders(), venue.heads())
+        if progress is None:
+            after = dict(version=1, fingerprint=scope, now_ms=end, scan=0, connector_index=0, cursor=None,
+                         digest=EMPTY_DIGEST, heads={}, venue_heads=current_heads, count=0, expected=expected,
+                         pages=0, seq=0, verified=False, first=None)
+            await save(None, after, [])
+            progress = after
+        elif current_heads != progress['venue_heads']:
+            raise RecoveryBlocked('recovery_exchange_changed')
     committed, pending = progress, []
 
     async def flush_progress():

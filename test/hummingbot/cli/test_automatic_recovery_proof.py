@@ -42,6 +42,25 @@ def venue(perpetual):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('improved', [False, True])
+async def test_recovery_enforces_limit_in_the_order_direction(perpetual, side, improved):
+    connector, order, status, fill = venue(perpetual)
+    order.trade_type = side
+    status['side'] = fill['side'] = side.name.lower()
+    if perpetual and side == TradeType.SELL:
+        status['posSide'] = fill['posSide'] = 'short'
+    fill['fillPx'] = '99' if (side == TradeType.BUY) == improved else '101'
+    if improved:
+        _, trades = await read_order_proof(connector, order)
+        assert len(trades) == 1
+    else:
+        with pytest.raises(SubmissionBlocked, match='recovery_fill_values_invalid'):
+            await read_order_proof(connector, order)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('interruption', [None, 'stop', 'new_pause'])
 async def test_resume_keeps_recovery_active_until_fenced_commit(interruption):
     waiting, release = asyncio.Event(), asyncio.Event()

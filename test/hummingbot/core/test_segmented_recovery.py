@@ -67,7 +67,9 @@ class Venue:
             fill = dict(market=name, order_id=raw['clOrdId'], exchange_trade_id=trade_id, symbol='BTC-USDT',
                         trade_type='BUY', position='NIL', amount=Decimal(1), price=Decimal(100), timestamp=2000,
                         trade_fee=fee, trade_fee_in_quote=Decimal('.1'))
-            result.append(dict(fill=fill, order=dict(id=raw['clOrdId'], exchange_order_id=order_id, creation_pending=False), journal=deepcopy(fill)))
+            order = dict(id=raw['clOrdId'], exchange_order_id=order_id, creation_pending=False,
+                         order_type='LIMIT_MAKER', price=Decimal(100))
+            result.append(dict(fill=fill, order=order, journal=deepcopy(fill)))
         return result
 
 
@@ -78,6 +80,49 @@ def snapshot(size):
                 orders=[], fills=[], ledger_hash='fixed-ledger',
                 bindings=[dict(exchange='okx', connector='okx', state='active', version=1, environment='demo', account_id='www:42')],
                 checkpoint=dict(expected_fills=size, anchor=dict(verified_at_ms=1000, journal_watermark=0, venue_heads=None)))
+
+
+@pytest.mark.asyncio
+async def test_completed_proof_reuses_only_contract_metadata_within_one_reader(monkeypatch):
+    from hummingbot.cli.recovery_runtime import RecoveryReader
+    from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    data, evidence, calls = snapshot(0), Evidence(), []
+    data['bindings'].append({**data['bindings'][0], 'connector': 'okx_perpetual'})
+    data['positions'].append(dict(connector_name='okx_perpetual', trading_pair='BTC-USDT',
+                                  side='BUY', amount='.02', controller_id='perp'))
+    spot = Venue(0)
+
+    def reader():
+        connector = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+
+        async def get(*, path_url, **kwargs):
+            calls.append(path_url.split('/')[-1])
+            rows = []
+            if path_url == connector.trading_pairs_request_path:
+                rows = [dict(instType='SWAP', ctType='linear', state='live', instId='BTC-USDT-SWAP',
+                             ctValCcy='BTC', settleCcy='USDT', ctVal='.01')]
+            elif path_url.endswith('/config'):
+                rows = [dict(uid='42', posMode='long_short_mode', acctLv='2')]
+            elif path_url.endswith('/positions'):
+                rows = [dict(instId='BTC-USDT-SWAP', posSide='long', mgnMode='cross', pos='2')]
+            return dict(code='0', data=rows)
+
+        monkeypatch.setattr(connector, '_api_get', get)
+        return RecoveryReader(connector)
+
+    readers = {'okx': spot, 'okx_perpetual': reader()}
+    proof = await verify_segment(data, readers, None, None, evidence.save)
+    for restarted in (False, True):
+        calls.clear()
+        if restarted:
+            readers['okx_perpetual'] = reader()
+        assert await verify_segment(data, readers, None, evidence.progress, None) == proof
+        expected = ['config', 'fills', 'orders-pending', 'positions']
+        assert sorted(calls) == sorted(expected + (['instruments'] if restarted else []))
 
 
 @pytest.mark.asyncio
@@ -389,7 +434,7 @@ async def test_completed_proof_overlaps_independent_reads_then_rechecks_heads(mo
             await orders_started.wait()
             if late_fill:
                 venue.extra = venue.fill(2)
-        elif path.endswith('/orders-pending') and any(p.endswith('/fills') for p, _ in venue.calls):
+        elif path.endswith('/orders-pending'):
             orders_started.set()
             await positions_started.wait()
         return await original(**kwargs)
@@ -403,3 +448,5 @@ async def test_completed_proof_overlaps_independent_reads_then_rechecks_heads(mo
             assert await verify_segment(data, {'okx': venue}, None, evidence.progress, None) == proof
             assert venue.calls[-1][0].endswith('/fills')
             assert orders_started.is_set() and positions_started.is_set()
+            assert sorted(path.split('/')[-1] for path, _ in venue.calls) == [
+                'config', 'fills', 'orders-pending', 'positions']

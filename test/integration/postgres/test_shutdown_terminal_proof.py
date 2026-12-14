@@ -227,7 +227,7 @@ def canceled_buy(owned, monkeypatch, *, delayed=False):
     # simulated fill ahead of the end of its observed cashflow window.
     stamp = str(owned.owner.spot_outflow.projection.now_ms - 100)
     state = dict(ordId='42', clOrdId='a', instId='LIFE-USDT', side='buy', sz='5', px='10',
-                 state='canceled', accFillSz='2', uTime=stamp)
+                 state='canceled', accFillSz='2', uTime=stamp, tdMode='cash', ordType='post_only')
     fills = [dict(tradeId='1', billId='1', ordId='42', instId='LIFE-USDT', side='buy',
                   fillSz='2', fillPx='10', fee='-.2', feeCcy='USDT', ts=stamp)]
     requests = []
@@ -268,6 +268,39 @@ def canceled_buy(owned, monkeypatch, *, delayed=False):
     core.strategy.executor_orchestrator = object()
     core.cancel_outstanding_orders = AsyncMock(return_value=True)
     return core, order, state, fills, requests
+
+
+@pytest.mark.parametrize('fault', ['cross', 'market', 'missing_mode', 'missing_type', 'changed_mode',
+                                   'changed_type', 'worse_price', 'canceled_full'])
+def test_conflicting_spot_proof_keeps_reservation_and_writes_no_fills(owned, monkeypatch, fault):
+    _, order, state, fills, requests = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    reserved = guard.projection.reserved()
+    if fault == 'cross':
+        state['tdMode'] = 'cross'
+    elif fault == 'market':
+        state['ordType'] = 'market'
+    elif fault.startswith('missing'):
+        state.pop('tdMode' if fault == 'missing_mode' else 'ordType')
+    elif fault.startswith('changed'):
+        read = owned.market._request_order_update.side_effect
+
+        async def changed(order):
+            if 'status' in requests:
+                state.update({'tdMode': 'cross'} if fault == 'changed_mode' else {'ordType': 'market'})
+            return await read(order)
+        owned.market._request_order_update.side_effect = changed
+    elif fault == 'worse_price':
+        fills[0]['fillPx'] = '11'
+    else:
+        state['accFillSz'] = fills[0]['fillSz'] = '5'
+    with pytest.raises(ValueError):
+        owned.loop.run_until_complete(guard.refresh_canceled_order(owned.market, order))
+    assert guard.projection.reserved() == reserved > 0
+    assert order.client_order_id in guard.terminal_pending
+    assert not order.order_fills
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 0
 
 
 def test_cutover_retries_the_same_canceled_buy_recheck_without_replaying_fills(owned, monkeypatch):

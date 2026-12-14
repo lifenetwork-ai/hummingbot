@@ -10,7 +10,7 @@ from aiohttp import ClientError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE
+from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, valid_execution_price
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -500,7 +500,7 @@ class SpotOutflowGuard:
             return False
 
     async def _read_terminal_proof(self, connector, order, *, apply_terminal, retry_deadline, limiter):
-        from hummingbot.core.automatic_recovery import order_fill_request
+        from hummingbot.core.automatic_recovery import decode_order_evidence, order_fill_request
 
         client_id = order.client_order_id
         read = partial(shutdown_order_read, deadline=retry_deadline, limiter=limiter)
@@ -521,11 +521,13 @@ class SpotOutflowGuard:
             if first.get("state") not in ("filled", "canceled"):
                 return None
             self.terminal_stages[client_id] = 'order_identity'
-            if (first.get("clOrdId") != client_id or str(first.get("ordId")) != order.exchange_order_id
-                    or first.get("instId") != order.trading_pair or first.get("side") != "buy"
-                    or Decimal(first["sz"]) != order.amount or Decimal(first["px"]) != order.price):
+            if (order.trade_type != TradeType.BUY or order.order_type != OrderType.LIMIT_MAKER
+                    or not order.exchange_order_id or first.get('tdMode') != 'cash'):
                 raise ValueError("Terminal order identity/terms mismatch")
-            expected_amount = Decimal(first["accFillSz"])
+            try:
+                _, expected_amount = decode_order_evidence(connector, order, first)
+            except SubmissionBlocked as error:
+                raise ValueError("Terminal order identity/terms mismatch") from error
             if fetch is not None:
                 self.terminal_stages[client_id] = 'fills_read'
                 # Only an incomplete response can fall back to an ordered read.
@@ -548,15 +550,17 @@ class SpotOutflowGuard:
             if retry_deadline is None or loop.time() < retry_deadline:
                 fills, total = await self._terminal_fills(request_page, order, read, expected_amount)
         self.terminal_stages[client_id] = 'fill_coverage'
-        if total != expected_amount or (first["state"] == "filled" and total != order.amount):
+        if total != expected_amount:
             raise ValueError("Terminal cumulative fills are incomplete")
         self.terminal_stages[client_id] = 'order_recheck'
         final = await read(connector._request_order_update, order)
-        keys = ("ordId", "clOrdId", "instId", "side", "sz", "px", "state", "accFillSz", "uTime")
+        keys = ("ordId", "clOrdId", "instId", "side", "tdMode", "ordType", "sz", "px", "state", "accFillSz", "uTime")
         if (str(final.get("code")) != "0" or len(final.get("data", [])) != 1
                 or any(final["data"][0].get(key) != first.get(key) for key in keys)):
             raise ValueError("Order changed during terminal proof")
         proved_fills = [connector._trade_update_from_fill(order, raw) for raw in fills.values()]
+        if any(not valid_execution_price('BUY', order.price, fill.fill_price) for fill in proved_fills):
+            raise ValueError("Terminal fill exceeds the BUY limit")
         return first, final['data'][0], proved_fills, total
 
     async def _confirm(self, client_id, *, apply_terminal=False, retry_deadline=None, limiter=None):

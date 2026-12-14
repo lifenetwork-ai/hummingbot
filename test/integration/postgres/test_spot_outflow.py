@@ -295,7 +295,7 @@ def terminal_buys(owned):
 
 def canceled_without_fills(order):
     venue = dict(ordId=order.exchange_order_id, clOrdId=order.client_order_id, instId=order.trading_pair,
-                 side='buy', sz='2', px='10', state='canceled', accFillSz='0',
+                 side='buy', sz='2', px='10', state='canceled', accFillSz='0', tdMode='cash', ordType='post_only',
                  uTime=str(int(order.creation_timestamp * 1000) + 1000))
     return {'code': '0', 'data': [venue]}
 
@@ -404,16 +404,18 @@ def test_original_committed_fill_timestamp_wins_over_a_duplicate_event_timestamp
     assert owned.owner.spot_outflow.status()["recorded_net_outflow_quote"] == 10
 
 
-def test_terminal_proof_backfills_actual_fills_then_releases_only_unfilled_remainder(owned):
+@pytest.mark.parametrize('execution_price', ['10', '9.5'])
+def test_terminal_proof_backfills_actual_fills_then_releases_only_unfilled_remainder(owned, execution_price):
     session, _ = setup(owned)
     item = buy(owned, session)
     item.update_exchange_order_id("1")
     stamp = str(int(time.time() * 1000))
-    detail = dict(ordId="1", clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10", state="canceled", accFillSz="2", uTime=stamp)
+    detail = dict(ordId="1", clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10", state="canceled",
+                  accFillSz="2", uTime=stamp, tdMode="cash", ordType="post_only")
     owned.market._request_order_update = AsyncMock(return_value=dict(code="0", data=[detail]))
     owned.market._request_order_fills = AsyncMock(return_value=dict(code="0", data=[dict(
         tradeId="1", billId="2", ordId="1", instId="LIFE-USDT", side="buy",
-        fillSz="2", fillPx="10", fee="-.2", feeCcy="USDT", ts=str(int(stamp) - 1000))]))
+        fillSz="2", fillPx=execution_price, fee="-.2", feeCcy="USDT", ts=str(int(stamp) - 1000))]))
     owned.market._trade_update_from_fill = MethodType(OkxExchange._trade_update_from_fill, owned.market)
     owned.market.trade_fee_schema.return_value = TradeFeeSchema()
     write_threads = {}
@@ -431,7 +433,8 @@ def test_terminal_proof_backfills_actual_fills_then_releases_only_unfilled_remai
     assert write_threads.keys() == {'UPDATE orders', 'INSERT INTO trade_fills'}
     assert all(threading.get_ident() not in threads for threads in write_threads.values())
     status = owned.owner.spot_outflow.status()
-    assert status["reserved_quote"] == 0 and status["recorded_net_outflow_quote"] == Decimal("20.2")
+    assert status["reserved_quote"] == 0
+    assert status["recorded_net_outflow_quote"] == 2 * Decimal(execution_price) + Decimal(".2")
     assert not owned.owner.spot_outflow.terminal_pending
     with owned.manager.get_new_session() as session:
         assert session.query(TradeFill).count() == 1
@@ -450,7 +453,8 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
     order.update_exchange_order_id('1')
     order.current_state = OrderState.CANCELED
     stamp = str(int(time.time() * 1000))
-    detail = dict(ordId='1', clOrdId='a', instId='LIFE-USDT', side='buy', sz='5', px='10', state='canceled', accFillSz='2', uTime=stamp)
+    detail = dict(ordId='1', clOrdId='a', instId='LIFE-USDT', side='buy', sz='5', px='10', state='canceled',
+                  accFillSz='2', uTime=stamp, tdMode='cash', ordType='post_only')
     owned.market._request_order_update = AsyncMock(return_value=dict(code='0', data=[detail]))
     owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[dict(
         tradeId='1', billId='2', ordId='1', instId='LIFE-USDT', side='buy',
@@ -705,7 +709,8 @@ def test_terminal_replay_of_filled_base_fee_buy_keeps_committed_cash_and_clears_
     item.executed_amount_base = item.amount
     stamp = int(time.time() * 1000)
     detail = dict(ordId=item.exchange_order_id, clOrdId="a", instId="LIFE-USDT", side="buy", sz=str(item.amount),
-                  px=str(item.price), state="filled", accFillSz=str(item.amount), uTime=str(stamp))
+                  px=str(item.price), state="filled", accFillSz=str(item.amount), uTime=str(stamp),
+                  tdMode="cash", ordType="post_only")
     fill = dict(tradeId="1", billId="123", ordId=item.exchange_order_id, instId=item.trading_pair, side="buy", fillSz=str(item.amount),
                 fillPx=str(item.price), fee="-.000000573448", feeCcy="LIFE", ts=str(stamp - 500))
     owned.market._request_order_update = AsyncMock(return_value=dict(code="0", data=[detail]))
@@ -762,6 +767,7 @@ def test_committed_full_buy_avoids_rest_while_projection_clock_catches_up(owned)
     assert guard.projection.reservations['a'].committed == 0
     detail = dict(ordId=item.exchange_order_id, clOrdId='a', instId=item.trading_pair, side='buy',
                   sz=str(item.amount), px=str(item.price), state='filled', accFillSz=str(item.amount),
+                  tdMode='cash', ordType='post_only',
                   uTime=str(int(evt.timestamp * 1000)))
     owned.market._request_order_update = AsyncMock(return_value=dict(code='0', data=[detail]))
     owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[]))  # Lagging OKX fill history.

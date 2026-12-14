@@ -18,6 +18,13 @@ FILL_PAGE_SIZE = 100
 FILL_ARCHIVE_AGE_SECONDS = 2 * 86400
 
 
+def valid_execution_price(side: str, limit: Decimal, price: Decimal) -> bool:
+    """A limit fill may improve the price, but never cross the order's limit."""
+    if not price.is_finite() or price <= 0 or not limit.is_finite() or limit <= 0:
+        return False
+    return (side == 'BUY' and price <= limit) or (side == 'SELL' and price >= limit)
+
+
 async def fill_pages(request_page, *, order_id=None):
     """Walk OKX fills newest first using the last bill ID of each full page."""
     after = None

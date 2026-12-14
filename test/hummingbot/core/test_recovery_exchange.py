@@ -20,7 +20,7 @@ class Reader:
         self.name = name
         self.calls = []
         self.order = dict(clOrdId='a', ordId='10', instId='BTC-USDT', state='filled',
-                          accFillSz='1', sz='1', side='buy', px='100', ordType='post_only')
+                          accFillSz='1', sz='1', side='buy', px='100', ordType='post_only', tdMode='cash')
         self.fills = [dict(ordId='10', tradeId='1', ts='2000', fillSz='1', fillPx='100', feeCcy='USDT', fee='-.1',
                            instId='BTC-USDT', side='buy', billId='1')]
         self.pending = []
@@ -67,6 +67,71 @@ async def test_complete_order_and_original_fee_proof_uses_reads_only():
     assert [params['limit'] for path, params in reader.calls if path.endswith('/fills')] == ['100', '100', '1']
     assert all(path in {'/api/v5/account/config', '/api/v5/trade/orders-pending', '/api/v5/trade/order',
                         '/api/v5/trade/fills', '/api/v5/account/positions'} for path, _ in reader.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault,code', [
+    ('client', 'recovery_order_identity_unproven'), ('margin', 'recovery_order_identity_unproven'),
+    ('duplicate', 'recovery_unrecorded_or_duplicate_venue_fill'), ('missing', 'recovery_exchange_scope_incomplete'),
+    ('drift', 'recovery_exchange_changed'), ('price', 'recovery_fill_mismatch'),
+])
+async def test_bounded_proof_validates_every_fill_even_when_head_is_stable(fault, code):
+    reader, data = Reader(), snapshot()
+    data['orders'][0]['amount'] = '2'
+    data['fills'].append(dict(data['fills'][0], exchange_trade_id='2'))
+    reader.order.update(accFillSz='2', sz='2')
+    reader.fills.insert(0, dict(reader.fills[0], tradeId='2', billId='2'))
+    older = reader.fills[1]
+    if fault == 'client':
+        older['clOrdId'] = 'different'
+    elif fault == 'margin':
+        reader.order['tdMode'] = 'cross'
+    elif fault == 'duplicate':
+        older['billId'] = '2'
+    elif fault == 'missing':
+        del older['billId']
+    elif fault == 'price':
+        older['fillPx'] = data['fills'][0]['price'] = '101'
+    else:
+        get = reader._api_get
+
+        async def drift(**kwargs):
+            result = await get(**kwargs)
+            if kwargs['path_url'].endswith('/fills'):
+                older['billId'] = '9'
+            return result
+        reader._api_get = drift
+    with pytest.raises(RecoveryBlocked, match=code):
+        await verify_exchange(data, [], {'okx': reader})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('duplicate', [False, True])
+async def test_bill_identity_spans_pages_even_when_trade_ids_differ(monkeypatch, duplicate):
+    from hummingbot.core import recovery_exchange
+
+    monkeypatch.setattr(recovery_exchange, 'PAGE_LIMIT', 2)
+    reader, data = Reader(), snapshot()
+    data['orders'][0]['amount'] = '3'
+    reader.order.update(accFillSz='3', sz='3')
+    for identity in ('2', '3'):
+        data['fills'].append(dict(data['fills'][0], exchange_trade_id=identity))
+        reader.fills.insert(0, dict(reader.fills[0], tradeId=identity, billId=identity))
+    if duplicate:
+        reader.fills[-1]['billId'] = '3'
+    get = reader._api_get
+
+    async def paged(**kwargs):
+        if kwargs['path_url'].endswith('/fills') and kwargs['params'].get('after') == '2':
+            return dict(code='0', data=reader.fills[2:])
+        return await get(**kwargs)
+
+    reader._api_get = paged
+    if duplicate:
+        with pytest.raises(RecoveryBlocked, match='recovery_unrecorded_or_duplicate_venue_fill'):
+            await verify_exchange(data, [], {'okx': reader})
+    else:
+        assert (await verify_exchange(data, [], {'okx': reader}))['fills_checked'] == 3
 
 
 @pytest.mark.asyncio

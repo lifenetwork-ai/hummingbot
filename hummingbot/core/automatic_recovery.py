@@ -26,6 +26,7 @@ from hummingbot.connector.okx_order_status import (
     matches_order_creation_time,
     order_rejection_reason,
     order_status_data,
+    valid_execution_price,
 )
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.engine_diagnostics import trace_runtime
@@ -326,7 +327,7 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
             except (KeyError, ValueError, TypeError, ArithmeticError):
                 raise SubmissionBlocked('recovery_fill_values_invalid') from None
             if (not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0
-                    or not trade.fill_price.is_finite() or trade.fill_price <= 0):
+                    or not valid_execution_price(order.trade_type.name, order.price, trade.fill_price)):
                 raise SubmissionBlocked('recovery_fill_values_invalid')
             previous = observed.get(trade.trade_id)
             if previous is not None:

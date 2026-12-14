@@ -16,7 +16,7 @@ from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
 from hummingbot.core.spot_terminal_proof import committed_full_fill
 
 
-def completed():
+def completed(fill_price=None):
     order = InFlightOrder(client_order_id='buy', exchange_order_id='42', trading_pair='BTC-USDT',
                           order_type=OrderType.LIMIT_MAKER, trade_type=TradeType.BUY,
                           amount=Decimal('.00071681'), price=Decimal('69266'), creation_timestamp=1)
@@ -25,14 +25,21 @@ def completed():
     projection.advance(100000)
     assert projection.reserve(order)
     fee = AddedToCostTradeFee(percent_token='BTC', flat_fees=[TokenAmount('BTC', Decimal('.000000573448'))])
+    price = order.price if fill_price is None else fill_price
     trade = TradeUpdate(trade_id='1', client_order_id='buy', exchange_order_id='42', trading_pair='BTC-USDT',
-                        fill_timestamp=99, fill_price=order.price, fill_base_amount=order.amount,
-                        fill_quote_amount=order.amount * order.price, fee=fee)
+                        fill_timestamp=99, fill_price=price, fill_base_amount=order.amount,
+                        fill_quote_amount=order.amount * price, fee=fee)
     assert order.update_with_trade_update(trade)
     order.current_state = OrderState.FILLED
     projection.add_fill(dict(market='okx', symbol=order.trading_pair, order_id='buy', exchange_trade_id='1', timestamp=99000,
                              trade_type='BUY', price=trade.fill_price, amount=trade.fill_base_amount, trade_fee=fee.to_json()))
     return projection, SimpleNamespace(name='okx'), order
+
+
+@pytest.mark.parametrize('price,accepted', [('69265', True), ('69267', False)])
+def test_matching_committed_receipt_still_respects_buy_limit(price, accepted):
+    projection, connector, order = completed(Decimal(price))
+    assert committed_full_fill(projection, connector, order) is accepted
 
 
 def test_positive_receipt_uses_original_fee_without_changing_cash_or_native_fills():

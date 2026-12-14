@@ -565,7 +565,7 @@ async def test_perpetual_position_proof_retries_unavailable_exchange_only(monkey
         account = dict(uid='42', acctLv='2', posMode='long_short_mode')
         return dict(code='0', data=[account] if path_url == '/api/v5/account/config' else [])
 
-    connector = MagicMock(_api_get=AsyncMock(side_effect=get), _initialize_trading_pair_symbol_map=AsyncMock(),
+    connector = MagicMock(_api_get=AsyncMock(side_effect=get), trading_pair_symbol_map=AsyncMock(),
                           _web_assistants_factory=SimpleNamespace(close=AsyncMock()))
     connector.name = 'okx_perpetual'
     monkeypatch.setattr('hummingbot.connector.credential_adapters.read_only_connector', lambda *args: connector)

@@ -6,6 +6,7 @@ rolling projection only receives fills after the recorder transaction commits.
 import json
 from decimal import Decimal
 
+from hummingbot.connector.okx_order_status import valid_execution_price
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.spot_outflow import MAX_ORDER_FILLS
@@ -21,7 +22,7 @@ def committed_fill_receipt(projection, connector, order, identity, native):
             or saved is None or saved[2] is None
             or native.trade_id != identity or native.client_order_id != order.client_order_id
             or native.exchange_order_id != order.exchange_order_id or native.trading_pair != order.trading_pair
-            or native.fill_base_amount <= 0 or native.fill_price <= 0
+            or native.fill_base_amount <= 0 or not valid_execution_price('BUY', order.price, native.fill_price)
             or native.fill_base_amount != Decimal(saved[1]) or native.fill_price != Decimal(saved[4][0])
             or saved[4][1] != 'BUY' or native.fill_quote_amount != native.fill_base_amount * native.fill_price
             or not MarketsRecorder._same_trade_fee(json.loads(saved[4][2]), native.fee.to_json())):

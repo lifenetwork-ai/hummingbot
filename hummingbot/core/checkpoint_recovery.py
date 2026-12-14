@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import PositionAction, TradeType
 from hummingbot.core.recovery import RecoveryBlocked, decimal
-from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id
+from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id, verify_fill_terms
 
 PAGE_SIZE = 100
 MAX_PAGES = 100
@@ -50,14 +50,7 @@ def checked_trades(reader, name, selected, rows):
         raise RecoveryBlocked('recovery_unrecorded_or_duplicate_venue_fill')
     for key, raw in selected:
         row = local[key]; fill, order, journal = row['fill'], row['order'], row['journal']
-        if (raw.get('instId') != fill['symbol'] + ('-SWAP' if name == 'okx_perpetual' else '')
-                or raw.get('side') != fill['trade_type'].lower()
-                or raw.get('clOrdId') not in (None, '', order['id']) or order['creation_pending']):
-            raise RecoveryBlocked('recovery_order_identity_unproven')
-        if name == 'okx_perpetual':
-            leg = 'long' if (fill['trade_type'] == 'BUY') == (fill['position'] == 'OPEN') else 'short'
-            if fill['position'] not in ('OPEN', 'CLOSE') or raw.get('posSide') != leg:
-                raise RecoveryBlocked('recovery_position_scope_ambiguous')
+        verify_fill_terms(name, raw, order, fill)
         tracked = SimpleNamespace(client_order_id=order['id'], exchange_order_id=key[1], trading_pair=fill['symbol'],
                                   trade_type=TradeType[fill['trade_type']])
         if name == 'okx_perpetual':

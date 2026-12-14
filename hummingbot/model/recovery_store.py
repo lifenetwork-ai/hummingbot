@@ -185,7 +185,7 @@ class RecoveryStore:
             list(dict.fromkeys(tuple(key) for key in keys)))
         fill_fields = ('market', 'exchange_trade_id', 'symbol', 'trade_type', 'position', 'timestamp',
                        'amount', 'price', 'trade_fee', 'trade_fee_in_quote')
-        order_fields = ('id', 'exchange_order_id', 'creation_pending')
+        order_fields = ('id', 'exchange_order_id', 'creation_pending', 'order_type', 'price')
         columns = ([TradeFill.__table__.c[field].label('fill_' + field) for field in fill_fields]
                    + [Order.__table__.c[field].label('order_' + field) for field in order_fields]
                    + [RuntimeJournal.payload.label('journal'), RuntimeJournal.id.label('journal_id')])
