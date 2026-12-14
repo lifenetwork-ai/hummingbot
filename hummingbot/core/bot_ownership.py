@@ -1313,24 +1313,24 @@ class BotOwnership:
                 await self._require_recovery_async('An order submission did not finish with a durable acknowledgment.')
                 return True
             return False
-        # A profile can expire after preparation. Fence ownership in the rejection
-        # transaction so a busy owner session never needs a second pool checkout.
-        if (not isinstance(exception, (MarketReadinessBlocked, QuoteRefreshRequired, SessionSubmissionBlocked))
-                or identity not in self.active_intents or order.executed_amount_base or order.order_fills):
-            return self.order_failed(connector, order, exception)
-        recorder = MarketsRecorder.service_recorder_for(connector)
-        if recorder is None or recorder is not self._order_recorder():
+        if identity not in self.active_intents:
             return self.order_failed(connector, order, exception)
 
-        # The caller still holds the recorder slot. Keep the reservation and
-        # shutdown registration until the worker reports the durable result.
-        self.unsent_rejections[identity] = order
+        # Prove no transport in the same transaction that fences ownership,
+        # regardless of which gate failed or whether the submit task was cancelled.
+        # The caller holds the recorder slot until the worker drains.
         try:
+            recorder = MarketsRecorder.service_recorder_for(connector)
+            if recorder is None or recorder is not self._order_recorder():
+                raise SubmissionBlocked('Local rejection has no matching recorder.')
+            if order.executed_amount_base or order.executed_amount_quote or order.order_fills:
+                raise SubmissionBlocked('Local rejection conflicts with execution evidence.')
             cancelled = await recorder.reject_prepared_order(connector, identity)
         except Exception as error:
             self._log_unsent_rejection_failure(identity, error)
             await self._require_recovery_async(UNSENT_INTENT_HALT)
             return True
+        self.unsent_rejections[identity] = order
         self._release_unsent_admission(identity)
         if cancelled is not None:
             raise cancelled

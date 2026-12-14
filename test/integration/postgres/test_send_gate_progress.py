@@ -1433,8 +1433,9 @@ def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(na
     assert not native.store.read()['recovery_state'].get('halt')
 
 
-@pytest.mark.parametrize('conflict', ['owner_lock_lost', 'possibly_sent'])
-def test_step_expiry_cannot_release_intent_without_ownership_and_no_send_proof(owned, conflict):
+@pytest.mark.parametrize('cause', ['expiry', 'cancel', 'runtime'])
+@pytest.mark.parametrize('conflict', ['owner_lock_lost', 'possibly_sent', 'local_fill', 'recorder_changed'])
+def test_cannot_release_intent_without_ownership_and_no_send_proof(owned, monkeypatch, conflict, cause):
     from hummingbot.core.order_submission_guard import SessionSubmissionBlocked, resolve_order_failure
 
     order = intent(owned, order_type=OrderType.LIMIT_MAKER)
@@ -1443,12 +1444,17 @@ def test_step_expiry_cannot_release_intent_without_ownership_and_no_send_proof(o
         seed_sent_attempt(owned, identity)
         # The durable marker must prevail even if the local set is stale.
         owned.owner.sent_intents.remove(identity)
+    elif conflict == 'local_fill':
+        order.executed_amount_base = Decimal('0.01')
+    elif conflict == 'recorder_changed':
+        monkeypatch.setattr(owned.recorder, '_markets', [])
     else:
         owned.owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
         owned.owner.connection.commit()
 
-    assert owned.loop.run_until_complete(resolve_order_failure(
-        owned.market, order, SessionSubmissionBlocked('expired step')))
+    error = {'expiry': SessionSubmissionBlocked('expired step'), 'cancel': None,
+             'runtime': SubmissionBlocked('runtime unavailable')}[cause]
+    assert owned.loop.run_until_complete(resolve_order_failure(owned.market, order, error))
     assert identity in owned.owner.active_intents
     assert not owned.owner.allow_new_orders
     with owned.manager.get_new_session() as db:

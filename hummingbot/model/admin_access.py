@@ -135,19 +135,27 @@ class AdminAccessStore:
         current.require(required)
         return current
 
-    def audit(self, connection, *, actor, action, outcome, request_id, target_id=None,
-              reason_code=None, operation_id=None, event_key=None, details=None, exchange=None, connector=None, environment=None):
+    def audit(self, connection, **event):
+        connection.execute(AdminAuditEvent.__table__.insert().values(self._audit_values(**event)))
+
+    def audit_many(self, connection, events, **common):
+        rows = [self._audit_values(**common, **event) for event in events]
+        if rows:
+            connection.execute(AdminAuditEvent.__table__.insert().values(rows))
+
+    def _audit_values(self, *, actor, action, outcome, request_id, target_id=None, reason_code=None,
+                      operation_id=None, event_key=None, details=None, exchange=None, connector=None, environment=None):
         safe = details or {}
         if set(safe) - {"version", "previous_version", "role", "previous_role", "active", "previous_active", "target_email", "stage",
                         "order_id", "position_id", "pair", "position_side", "amount", "child_operation_id"}:
             raise ValueError("Unreviewed audit detail fields")
-        connection.execute(AdminAuditEvent.__table__.insert().values(
+        return dict(
             bot_id=self.bot_id, event_key=event_key or uuid.uuid4().hex, request_id=request_id,
             operation_id=operation_id, actor_kind=actor.kind if actor else "unknown",
             actor_id=actor.id if actor else None, actor_email=actor.email if actor else None,
             actor_role=actor.role if actor else None, action=action, target_id=target_id,
             exchange=exchange, connector=connector, environment=environment,
-            outcome=outcome, reason_code=reason_code, details=safe, created_at=func.clock_timestamp()))
+            outcome=outcome, reason_code=reason_code, details=safe, created_at=func.clock_timestamp())
 
     def bootstrap_status(self):
         with self.engine.connect() as connection:

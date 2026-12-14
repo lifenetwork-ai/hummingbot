@@ -710,16 +710,17 @@ class RecoveryStore:
             if order_changes != check['result'].get('proposed_order_changes', []):
                 _conflict('recovery_state_changed')
             apply_changes(connection, snapshot, order_changes)
-            for change in order_changes:
-                self.access.audit(connection, actor=actor, action='recovery_order_repaired', outcome='succeeded',
-                                  operation_id=row['id'], request_id=row['result']['_private']['request_id'],
-                                  target_id=change['id'], connector=change['connector'], exchange='okx',
-                                  environment=next(r['environment'] for r in snapshot['bindings']
-                                                   if r['connector'] == change['connector'] and r['state'] == 'active'),
-                                  reason_code=(PREPARED_NO_TRANSPORT if change['evidence'] == PREPARED_NO_TRANSPORT
-                                               else 'verified_native_cancellation'),
-                                  details=dict(order_id=change['id'], pair=change['pair'], amount=change['amount'],
-                                               stage='terminal_metadata_repaired'))
+            if order_changes:
+                environments = {r['connector']: r['environment'] for r in snapshot['bindings'] if r['state'] == 'active'}
+                events = [dict(target_id=change['id'], connector=change['connector'],
+                               environment=environments[change['connector']],
+                               reason_code=(PREPARED_NO_TRANSPORT if change['evidence'] == PREPARED_NO_TRANSPORT
+                                            else 'verified_native_cancellation'),
+                               details=dict(order_id=change['id'], pair=change['pair'], amount=change['amount'],
+                                            stage='terminal_metadata_repaired')) for change in order_changes]
+                self.access.audit_many(connection, events, actor=actor, action='recovery_order_repaired',
+                                       outcome='succeeded', exchange='okx', operation_id=row['id'],
+                                       request_id=row['result']['_private']['request_id'])
             for change in plan:
                 conditions = [Position.id == change['id'], Position.controller_id == change['controller_id'],
                               Position.connector_name == change['connector'], Position.trading_pair == change['pair']]

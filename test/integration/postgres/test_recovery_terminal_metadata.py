@@ -2,6 +2,7 @@
 from copy import deepcopy
 from decimal import Decimal
 from test.integration.postgres.test_checkpoint_recovery import publish_heartbeat, seed_checkpoint
+from test.integration.postgres.test_performance import queries
 from test.integration.postgres.test_recovery_store import ADMIN, recovering as _recovering
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from hummingbot.core.data_type.common import OrderType, PositionAction, TradeTyp
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.halt_diagnostics import UNSENT_INTENT_HALT
 from hummingbot.core.recovery import RecoveryBlocked
-from hummingbot.core.recovery_terminal import verify_terminal_orders
+from hummingbot.core.recovery_terminal import change_for, verify_terminal_orders
 from hummingbot.core.segmented_recovery import verify_segment
 from hummingbot.model.admin_access import AdminAuditEvent
 from hummingbot.model.bot_state import BotState
@@ -23,6 +24,7 @@ from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.position import Position
+from hummingbot.model.recovery_terminal import apply_changes, candidates
 from hummingbot.model.runtime_journal import (
     RuntimeCheckpoint,
     SubmissionAttempt,
@@ -334,7 +336,12 @@ async def test_review_then_fresh_reset_repairs_only_terminal_metadata(recovering
     row = store.claim(owner)
     fresh = store.snapshot()
     proof = await proof_for(store, owner, row, fresh, venue)
-    assert store.finish_reset(owner, row, fresh, [], proof)
+    with queries(store.engine) as statements:
+        assert store.finish_reset(owner, row, fresh, [], proof)
+    for prefix in ('UPDATE orders ', 'UPDATE submission_attempts ', 'INSERT INTO order_statuses '):
+        assert sum(sql.startswith(prefix) for sql in statements) == 1, prefix
+    # One batch of per-order audits plus the operation completion event.
+    assert sum(sql.startswith('INSERT INTO admin_audit_events ') for sql in statements) == 2
     result = store.get(row['id'])['result']
     assert result['repaired_positions'] == [] and len(result['repaired_orders']) == 5
     after = store.snapshot()
@@ -353,6 +360,7 @@ async def test_review_then_fresh_reset_repairs_only_terminal_metadata(recovering
                 assert recorded == [stamp + 20]
         audits = db.execute(select(AdminAuditEvent).where(AdminAuditEvent.action == 'recovery_order_repaired')).mappings().all()
         assert len(audits) == 5 and {r['operation_id'] for r in audits} == {row['id']}
+        assert sorted((r['target_id'], r['details']['order_id']) for r in audits) == [(key, key) for key in identities]
     state = owner.check_owner()
     assert state['desired_state'] == 'stopped' and not state['recovery_state'].get('halt')
 
@@ -426,6 +434,19 @@ def test_recorded_cancellation_with_conflicting_evidence_stays_unresolved(recove
     assert store.snapshot().get('mode') != 'verified_checkpoint'
 
 
+def test_duplicate_pending_status_blocks_the_whole_prepared_review(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, owner = recovering
+    unsent, _ = seed_terminal_work(store, count=2, prepared=True)
+    owner.require_recovery(UNSENT_INTENT_HALT)
+    snapshot = store.snapshot()
+    assert len(snapshot['terminal_orders']) == 2
+    with store.engine.begin() as db:
+        db.execute(OrderStatus.__table__.insert().values(order_id=unsent, timestamp=1700000000000, status='PendingSell'))
+    assert store.snapshot().get('mode') != 'verified_checkpoint'
+
+
 @pytest.mark.parametrize('count,supported', [(64, True), (65, False)])
 def test_candidate_budget_is_bounded(recovering, monkeypatch, count, supported):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
@@ -436,6 +457,34 @@ def test_candidate_budget_is_bounded(recovering, monkeypatch, count, supported):
     assert (snapshot.get('mode') == 'verified_checkpoint') is supported
     if supported:
         assert len(snapshot['terminal_orders']) == count
+        with store.engine.connect() as db, queries(store.engine) as statements:
+            assert candidates(db, snapshot['state'], snapshot['bindings'],
+                              snapshot['checkpoint']['payload']) == snapshot['terminal_orders']
+        # One round trip per evidence source at most, even for a full review.
+        assert len(statements) <= 5
+
+
+@pytest.mark.parametrize('conflict', ['order', 'attempt', 'recorded_cancel'])
+def test_partial_batch_match_rolls_back_every_repair(recovering, monkeypatch, conflict):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    first, second = seed_terminal_work(store, count=2)
+    if conflict == 'recorded_cancel':
+        record_uncertain_cancellation(store, second, tracked=True)
+    snapshot = store.snapshot()
+    changes = [change_for(row, row['last_update_timestamp']) for row in snapshot['terminal_orders']]
+    with pytest.raises(RecoveryBlocked, match='recovery_state_changed'), store.engine.begin() as db:
+        store._lock_checkpoint_proof(db, snapshot)
+        if conflict == 'attempt':
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == second).values(state='possibly_sent'))
+        else:
+            db.execute(update(Order).where(Order.id == second).values(exchange_order_id='different'))
+        apply_changes(db, snapshot, changes)
+    with store.engine.connect() as db:
+        assert db.scalar(select(Order.last_status).where(Order.id == first)) == 'BuyOrderCreated'
+        assert db.scalar(select(SubmissionAttempt.state).where(SubmissionAttempt.order_id == first)) == 'acknowledged'
+    assert store.snapshot()['ledger_hash'] == snapshot['ledger_hash']
 
 
 @pytest.mark.asyncio
@@ -497,14 +546,14 @@ async def test_late_failure_rolls_back_all_order_repairs_and_audits(recovering, 
                   confirmation_token=check['result']['confirmation_token'], confirm_order_changes=True), ADMIN, 'reset')
     row, snapshot = store.claim(owner), store.snapshot()
     proof = await proof_for(store, owner, row, snapshot, venue)
-    original = store.access.audit
+    original = store.access.audit_many
 
-    def fail_second(connection, **kwargs):
-        original(connection, **kwargs)
-        if kwargs.get('action') == 'recovery_order_repaired' and kwargs.get('target_id') == identities[1]:
-            raise RuntimeError('Injected failure after all metadata writes and audit inserts')
+    def fail_after_batch(connection, events, **kwargs):
+        original(connection, events, **kwargs)
+        assert [event['target_id'] for event in events] == identities
+        raise RuntimeError('Injected failure after all metadata writes and audit inserts')
 
-    monkeypatch.setattr(store.access, 'audit', fail_second)
+    monkeypatch.setattr(store.access, 'audit_many', fail_after_batch)
     with pytest.raises(RuntimeError, match='Injected failure'):
         store.finish_reset(owner, row, snapshot, [], proof)
     assert store.snapshot()['ledger_hash'] == snapshot['ledger_hash']

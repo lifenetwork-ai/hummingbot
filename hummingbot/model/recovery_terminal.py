@@ -1,5 +1,5 @@
 """Bounded local prerequisites for reviewing terminal maker-order metadata."""
-from sqlalchemy import exists, select, update
+from sqlalchemy import column, exists, func, select, update, values
 
 from hummingbot.core.automatic_recovery import eligible
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
@@ -14,7 +14,7 @@ from hummingbot.model.trade_fill import TradeFill
 MAX_TERMINAL_ORDERS = 64
 
 
-def _prepared_candidate(connection, state, order, attempt, tracker, credential):
+def _prepared_candidate(history, state, order, attempt, tracker, credential):
     identity = attempt['order_id']
     original = InFlightOrder.from_json(attempt['context']['order'])
     tracker_row, tracked, raw = tracker
@@ -33,8 +33,7 @@ def _prepared_candidate(connection, state, order, attempt, tracker, credential):
                 or native.price != decimal(order['price']) or native.amount <= 0 or native.price <= 0
                 or native.executed_amount_base or native.executed_amount_quote or native.order_fills):
             return None
-    history = connection.execute(select(OrderStatus.status).where(OrderStatus.order_id == identity).limit(2)).scalars().all()
-    if (history != [status] or connection.scalar(select(exists().where(TradeFill.order_id == identity)))
+    if (history != {status: 1}
             or not order['creation_timestamp'] <= order['last_update_timestamp'] <= int(state['database_now'].timestamp() * 1000)):
         return None
     return dict(id=identity, connector=order['market'], pair=order['symbol'], side=side, position=order['position'],
@@ -73,6 +72,22 @@ def candidates(connection, state, bindings, checkpoint):
                 live[identity] = row, tracked, raw
         expected_bindings = sorted((r['connector'], r['environment'], r['account_id'], r['version'])
                                    for r in bindings if r['state'] == 'active')
+        if not attempts:
+            return None if live else []
+        ids = [attempt['order_id'] for attempt in attempts]
+        # A single fill invalidates the entire zero-fill review. Preserve status
+        # multiplicity for prepared intents without loading duplicate events.
+        if connection.scalar(select(exists().where(TradeFill.order_id.in_(ids)))):
+            return None
+        orders = {row['id']: row for row in connection.execute(select(Order).where(Order.id.in_(ids))).mappings()}
+        histories = {identity: {} for identity in ids}
+        statuses = select(OrderStatus.order_id, OrderStatus.status, func.count()).where(
+            OrderStatus.order_id.in_(ids)).group_by(OrderStatus.order_id, OrderStatus.status)
+        # Only pending, created and cancelled are possible for each identity.
+        for identity, status, count in connection.execute(statuses.limit(3 * len(ids) + 1)):
+            histories[identity][status] = count
+            if len(histories[identity]) > 3:
+                return None
         for attempt in attempts:
             identity, context = attempt['order_id'], attempt['context']
             prepared = allow_prepared and attempt['state'] == 'prepared'
@@ -80,7 +95,8 @@ def candidates(connection, state, bindings, checkpoint):
             tracked_work = identity in live and (prepared or attempt['state'] == 'acknowledged')
             if not eligible(context) or not (already_canceled or tracked_work):
                 return None
-            order = connection.execute(select(Order).where(Order.id == identity)).mappings().one_or_none()
+            order = orders.get(identity)
+            history = histories[identity]
             credential = (checkpoint.get('credential_fingerprints') or {}).get(order['market']) if order else None
             if (not order or order['order_type'] != 'LIMIT_MAKER' or order['cleanup_operation_id'] is not None
                     or context['bot_id'] != state['bot_id'] or context['config_file_path'] != state['config_file_path']
@@ -91,7 +107,7 @@ def candidates(connection, state, bindings, checkpoint):
                     or order['config_file_path'] != state['config_file_path'] or context['executor']['connector_name'] != order['market']):
                 return None
             if prepared:
-                candidate = _prepared_candidate(connection, state, order, attempt, live[identity], credential)
+                candidate = _prepared_candidate(history, state, order, attempt, live[identity], credential)
                 if candidate is None:
                     return None
                 result.append(candidate)
@@ -121,15 +137,12 @@ def candidates(connection, state, bindings, checkpoint):
                     or tracked.amount != decimal(order['amount']) or tracked.price != decimal(order['price'])
                     or tracked.executed_amount_base != 0 or tracked.executed_amount_quote != 0 or tracked.order_fills):
                 return None
-            if connection.scalar(select(exists().where(TradeFill.order_id == identity))):
-                return None
             allowed = ('Pending' + side.title(), created)
             if already_canceled:
                 allowed += ('OrderCancelled',)
-                cancellation = exists().where(OrderStatus.order_id == identity, OrderStatus.status == 'OrderCancelled')
-                if not connection.scalar(select(cancellation)):
+                if 'OrderCancelled' not in history:
                     return None
-            if connection.scalar(select(exists().where(OrderStatus.order_id == identity, OrderStatus.status.notin_(allowed)))):
+            if not history.keys() <= set(allowed):
                 return None
             candidate = dict(id=identity, connector=order['market'], pair=order['symbol'], side=side,
                              position=order['position'], amount=str(order['amount']), price=str(order['price']),
@@ -145,40 +158,71 @@ def candidates(connection, state, bindings, checkpoint):
     return result if set(live) == {r['id'] for r in result if r['id'] not in uncertain_ids} else None
 
 
+def _repair_orders(connection, candidates, changes):
+    # Compare each row to its own reviewed version, including NULL exchange IDs
+    # for prepared orders. Recorded cancellations keep their original timestamp.
+    reviewed = values(
+        column('id', Order.id.type), column('pending', Order.creation_pending.type),
+        column('exchange_id', Order.exchange_order_id.type), column('status', Order.last_status.type),
+        column('stamp', Order.last_update_timestamp.type), column('new_status', Order.last_status.type),
+        column('new_stamp', Order.last_update_timestamp.type), name='reviewed_orders',
+    ).data([(row['id'], row.get('attempt_state') == 'prepared', row['exchange_order_id'],
+             row['last_status'], row['last_update_timestamp'], change['after']['status'], change['terminal_timestamp'])
+            for row, change in zip(candidates, changes)])
+    expected = reviewed.c
+    matches = (Order.id == expected.id, Order.creation_pending == expected.pending,
+               Order.exchange_order_id.is_not_distinct_from(expected.exchange_id),
+               Order.last_status == expected.status, Order.last_update_timestamp == expected.stamp)
+    recorded = {row['id'] for row in candidates if row['last_status'] == 'OrderCancelled'}
+    if recorded:
+        locked = connection.execute(select(Order.id).where(*matches, expected.status == 'OrderCancelled')
+                                    .with_for_update(of=Order)).scalars()
+        if set(locked) != recorded:
+            raise RecoveryBlocked('recovery_state_changed')
+    history = [dict(order_id=change['id'], status=change['after']['status'], timestamp=change['terminal_timestamp'])
+               for change in changes if change['id'] not in recorded]
+    if history:
+        updated = connection.execute(update(Order).where(*matches, expected.status != 'OrderCancelled').values(
+            creation_pending=False, last_status=expected.new_status, last_update_timestamp=expected.new_stamp
+        ).returning(Order.id)).scalars()
+        if set(updated) != {row['order_id'] for row in history}:
+            raise RecoveryBlocked('recovery_state_changed')
+    return history
+
+
 def apply_changes(connection, snapshot, changes):
     """Caller holds the stopped proof/authority locks and owns the transaction."""
     from hummingbot.core.recovery_terminal import validate_changes
     validate_changes(snapshot, changes)
-    by_id = {row['id']: row for row in snapshot.get('terminal_orders', [])}
+    if not changes:
+        return
+    candidates = snapshot['terminal_orders']
+    identities = {row['id'] for row in candidates}
+    if len(identities) != len(changes):
+        raise RecoveryBlocked('recovery_state_changed')
+    keys = {row['market_state_id'] for row in candidates if row['market_state_id'] is not None}
     trackers = {}
-    for change in changes:
-        candidate = by_id[change['id']]
-        identity, key = candidate['id'], candidate['market_state_id']
-        if key is not None:
-            if key not in trackers:
-                row = connection.execute(select(MarketState).where(MarketState.id == key)).mappings().one()
-                trackers[key] = dict(row['saved_state'])
-            if digest(trackers[key].get(identity)) != candidate['tracker_digest']:
-                raise RecoveryBlocked('recovery_state_changed')
-            trackers[key].pop(identity)
-        predicates = (
-            Order.id == identity, Order.creation_pending.is_(candidate.get('attempt_state') == 'prepared'),
-            Order.exchange_order_id == candidate['exchange_order_id'], Order.last_status == candidate['last_status'],
-            Order.last_update_timestamp == candidate['last_update_timestamp'])
-        if candidate['last_status'] == 'OrderCancelled':
-            # Keep the original local cancellation time and its existing history.
-            order_matches = connection.scalar(select(Order.id).where(*predicates).with_for_update()) is not None
-        else:
-            status = change['after']['status']
-            order_matches = connection.execute(update(Order).where(*predicates).values(
-                creation_pending=False, last_status=status, last_update_timestamp=change['terminal_timestamp'])).rowcount == 1
-        attempt = connection.execute(update(SubmissionAttempt).where(
-            SubmissionAttempt.order_id == identity,
-            SubmissionAttempt.state == change['before']['attempt_state']).values(state=change['after']['attempt_state']))
-        if not order_matches or attempt.rowcount != 1:
-            raise RecoveryBlocked('recovery_state_changed')
-        if candidate['last_status'] != 'OrderCancelled':
-            connection.execute(OrderStatus.__table__.insert().values(order_id=identity, status=change['after']['status'],
-                                                                     timestamp=change['terminal_timestamp']))
+    if keys:
+        trackers = {key: dict(saved) for key, saved in connection.execute(
+            select(MarketState.id, MarketState.saved_state).where(MarketState.id.in_(keys)))}
+        for row in candidates:
+            key, identity = row['market_state_id'], row['id']
+            if key is not None:
+                if key not in trackers or digest(trackers[key].get(identity)) != row['tracker_digest']:
+                    raise RecoveryBlocked('recovery_state_changed')
+                trackers[key].pop(identity)
+
+    history = _repair_orders(connection, candidates, changes)
+    attempts = values(
+        column('id', SubmissionAttempt.order_id.type), column('previous', SubmissionAttempt.state.type),
+        column('resolved', SubmissionAttempt.state.type), name='reviewed_attempts',
+    ).data([(change['id'], change['before']['attempt_state'], change['after']['attempt_state']) for change in changes])
+    updated = connection.execute(update(SubmissionAttempt).where(
+        SubmissionAttempt.order_id == attempts.c.id, SubmissionAttempt.state == attempts.c.previous
+    ).values(state=attempts.c.resolved).returning(SubmissionAttempt.order_id)).scalars()
+    if set(updated) != identities:
+        raise RecoveryBlocked('recovery_state_changed')
+    if history:
+        connection.execute(OrderStatus.__table__.insert().values(history))
     for key, saved in trackers.items():
         connection.execute(update(MarketState).where(MarketState.id == key).values(saved_state=saved))

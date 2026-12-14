@@ -105,7 +105,8 @@ def test_attempt_is_durable_before_transport_and_contains_no_auth_headers(owned)
 
 
 @pytest.fixture
-def managed_native(owned, expiry_code=None, *, perpetual=False, side=TradeType.BUY, connection_reset=False):
+def managed_native(owned, expiry_code=None, *, perpetual=False, side=TradeType.BUY, connection_reset=False,
+                   expect_cancelled=False):
     from test.integration.postgres.test_ownership import assistant
 
     from bidict import bidict
@@ -163,7 +164,8 @@ def managed_native(owned, expiry_code=None, *, perpetual=False, side=TradeType.B
         await asyncio.sleep(0)
 
     with patch.object(exchange._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)):
-        owned.loop.run_until_complete(create())
+        with pytest.raises(asyncio.CancelledError) if expect_cancelled else nullcontext():
+            owned.loop.run_until_complete(create())
         yield owned, exchange, recorder, transport
     recorder.stop()
     owned.loop.run_until_complete(exchange._web_assistants_factory.close())
@@ -171,8 +173,9 @@ def managed_native(owned, expiry_code=None, *, perpetual=False, side=TradeType.B
 
 @pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-def test_step_expiry_retires_unsent_intent_with_one_free_connection(owned, monkeypatch, perpetual, side):
-    from hummingbot.core.order_submission_guard import SessionSubmissionBlocked
+@pytest.mark.parametrize('cause', ['expiry', 'cancel', 'runtime'])
+def test_retires_unsent_intent_with_one_free_connection(owned, monkeypatch, perpetual, side, cause):
+    from hummingbot.core.order_submission_guard import SessionSubmissionBlocked, SubmissionBlocked
     from hummingbot.model.order import Order
     from hummingbot.model.runtime_journal import SubmissionAttempt
 
@@ -188,11 +191,13 @@ def test_step_expiry_retires_unsent_intent_with_one_free_connection(owned, monke
         assert release.wait(10)
         return read(*args)
 
-    async def expire_before_send(request):
+    async def block_before_send(request):
         nonlocal reader, blocked
-        # The intent is durable, but the profile expires before the final send gate.
-        with owned.engine.begin() as db:
-            db.execute(text("UPDATE bot_state SET mm_session=jsonb_set(mm_session, '{step_expires_at}', '1')"))
+        if cause == 'expiry':
+            with owned.engine.begin() as db:
+                db.execute(text("UPDATE bot_state SET mm_session=jsonb_set(mm_session, '{step_expires_at}', '1')"))
+        elif cause == 'runtime':
+            monkeypatch.setattr(owner, 'runtime_ready_check', lambda: False)
         monkeypatch.setattr(owner, '_execute_owner_read', hold_owner_read)
         reader = asyncio.create_task(owner._read_owner_async(identity_only=True))
         assert await asyncio.to_thread(entered.wait, 3)
@@ -200,16 +205,21 @@ def test_step_expiry_retires_unsent_intent_with_one_free_connection(owned, monke
         for _ in range(pool.size() - pool.checkedout() - 1):
             stack.enter_context(owned.engine.connect())
         assert pool.size() - pool.checkedout() == 1
+        if cause == 'cancel':
+            blocked = True
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
         try:
             return await authorize(request)
-        except SessionSubmissionBlocked:
-            blocked = True
+        except SubmissionBlocked as error:
+            blocked = type(error) is (SessionSubmissionBlocked if cause == 'expiry' else SubmissionBlocked)
             raise
 
-    monkeypatch.setattr(owner, 'authorize_rest', expire_before_send)
+    monkeypatch.setattr(owner, 'authorize_rest', block_before_send)
     with ExitStack() as stack:
         try:
-            fixture = contextmanager(managed_native.__wrapped__)(owned, perpetual=perpetual, side=side)
+            fixture = contextmanager(managed_native.__wrapped__)(owned, perpetual=perpetual, side=side,
+                                                                 expect_cancelled=cause == 'cancel')
             _, _, _, transport = stack.enter_context(fixture)
         finally:
             release.set()
@@ -224,7 +234,7 @@ def test_step_expiry_retires_unsent_intent_with_one_free_connection(owned, monke
         order = db.get(Order, 'auto-order')
         attempt = db.get(SubmissionAttempt, 'auto-order')
         assert order.last_status == 'OrderFailure' and not order.creation_pending
-        assert attempt.state == 'terminal'
+        assert attempt.state == ('rejected' if cause == 'cancel' else 'terminal')
         assert attempt.payload_hash is None and attempt.deadline_ms is None and attempt.receipt is None
 
 
