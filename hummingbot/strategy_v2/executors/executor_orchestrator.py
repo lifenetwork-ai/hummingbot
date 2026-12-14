@@ -439,12 +439,14 @@ class ExecutorOrchestrator:
 
     @classmethod
     @trace_runtime('startup.history')
-    def read_startup_performance(cls, recorder, controller_ids, initial=None, cancelled=None, *, compact=False):
+    def read_startup_performance(cls, recorder, controller_ids, initial=None, cancelled=None, *, compact=False, deadline=None):
         """Worker-safe streaming reduction; never access strategy/native ownership."""
         selected, totals = set(controller_ids), {}
         if cancelled is not None and cancelled.is_set():
             raise asyncio.CancelledError()
         options = {'compact': True} if compact else {}
+        if deadline is not None:
+            options['deadline'] = deadline
         with closing(recorder.iter_executor_performance(list(controller_ids), **options)) as db_executors:
             for executor in db_executors:
                 if cancelled is not None and cancelled.is_set():

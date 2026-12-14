@@ -188,6 +188,54 @@ def test_managed_history_uses_a_separate_bounded_budget_from_runtime_queries(rec
     assert pg_engine.pool.checkedout() == 0
 
 
+@pytest.mark.parametrize('prepared', [False, True])
+def test_managed_startup_streams_scoped_history_after_compaction_timeout(recording, pg_engine, prepared):
+    from hummingbot.core.startup_history import StartupHistoryRead
+
+    recorder = recording[0]
+    seed_executors(pg_engine)
+    with pg_engine.begin() as connection:
+        connection.execute(text("UPDATE executors SET controller_id = 'selected-' || (timestamp::int % 2) WHERE timestamp <= 2000"))
+    identities = ('selected-0', 'selected-1')
+    config = SimpleNamespace(mm_drawdown_scope=dict.fromkeys(identities))
+    expected = ExecutorOrchestrator.read_startup_performance(recorder, identities)
+    attempts, constructed = [], []
+
+    def delay_compaction(connection, cursor, statement, parameters, _context, _executemany):
+        if 'FROM executors' not in statement:
+            return statement, parameters
+        assert cursor.name  # Both reads must keep the results in a server-side cursor.
+        compact = 'WITH scoped AS MATERIALIZED' in statement
+        attempts.append(compact)
+        if compact:
+            with connection.connection.driver_connection.cursor() as settings:
+                settings.execute("SET LOCAL statement_timeout = '60ms'")
+            statement = ('WITH delay AS MATERIALIZED (SELECT pg_sleep(0.3)) '
+                         'SELECT history.* FROM delay CROSS JOIN (' + statement + ') AS history')
+        return statement, parameters
+
+    def build(connectors, config, *, startup_performance):
+        constructed.append(startup_performance)
+        return startup_performance
+
+    async def start():
+        history = StartupHistoryRead(recorder, identities) if prepared else None
+        return await V2WithControllers.create_with_async_history.__func__(build, {}, config, prepared_history=history)
+
+    event.listen(pg_engine, 'before_cursor_execute', delay_compaction, retval=True)
+    try:
+        result = asyncio.run(start())
+    finally:
+        event.remove(pg_engine, 'before_cursor_execute', delay_compaction)
+    assert attempts == [True, False]
+    assert dict((key, (pnl, volume, dict(counts))) for key, pnl, volume, counts in result.totals) == dict(
+        (key, (pnl, volume, dict(counts))) for key, pnl, volume, counts in expected.totals)
+    assert constructed == [result]
+    with pg_engine.connect() as connection:
+        assert connection.exec_driver_sql('SHOW statement_timeout').scalar_one() == '2s'
+    assert pg_engine.pool.checkedout() == 0
+
+
 @pytest.mark.parametrize('size', [3, 4002])
 def test_compact_history_stops_fetching_after_a_short_server_page(recording, pg_engine, size):
     with pg_engine.begin() as connection:

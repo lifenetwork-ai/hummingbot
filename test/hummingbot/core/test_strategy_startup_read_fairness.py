@@ -212,6 +212,51 @@ async def test_partial_history_transport_failure_cannot_publish_valid_prefix(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['first_timeout', 'both_timeout', 'operator_cancelled'])
+async def test_managed_history_restarts_only_after_server_statement_timeout(monkeypatch, fault):
+    from sqlalchemy.exc import OperationalError
+
+    core, _, release, _, _, _, constructed = setup(monkeypatch)
+    recorder = MarketsRecorder.get_instance()
+    recorder.durable_position_checkpoints = True
+    attempts, closed = [], []
+    original = recorder.iter_executor_performance
+
+    def history(ids, *, compact=False, deadline=None):
+        attempts.append((compact, deadline))
+        stream = original(ids)
+        try:
+            yield next(stream)
+            if compact or fault == 'both_timeout':
+                cause = 'user request' if fault == 'operator_cancelled' else 'statement timeout'
+                primary = f'canceling statement due to {cause}'
+                failure = RuntimeError(primary)
+                failure.pgcode = '57014'
+                failure.diag = SimpleNamespace(message_primary=primary)
+                raise OperationalError(None, None, failure)
+            yield from stream
+        finally:
+            stream.close()
+            closed.append(compact)
+
+    recorder.iter_executor_performance = history
+    release.set()
+    if fault == 'first_timeout':
+        await core._initialize_v2_strategy()
+        assert len(constructed) == 1
+        report = core.strategy.executor_orchestrator.cached_performance['a']
+        assert report.realized_pnl_quote == Decimal('.1231')
+        assert report.volume_traded == Decimal('.004')
+        assert report.close_type_counts == {CloseType.EARLY_STOP: 4}
+    else:
+        with pytest.raises(OperationalError):
+            await core._initialize_v2_strategy()
+        assert not constructed and core.strategy is None
+    assert [compact for compact, _ in attempts] == closed == ([True] if fault == 'operator_cancelled' else [True, False])
+    assert attempts[0][1] is not None and {deadline for _, deadline in attempts} == {attempts[0][1]}
+
+
+@pytest.mark.asyncio
 async def test_cancellation_closes_current_batch_without_scanning_remaining_history(monkeypatch):
     core, entered, release, _, _, closed, constructed = setup(monkeypatch)
     recorder = MarketsRecorder.get_instance()
