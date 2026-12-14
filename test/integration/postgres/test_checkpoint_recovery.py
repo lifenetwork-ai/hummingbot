@@ -138,6 +138,43 @@ def test_recovery_ledger_stream_projects_fixed_size_hashes_and_detects_edits(rec
         assert ledger_hash(db) != before
 
 
+@pytest.mark.parametrize('oversized', [False, True], ids=['bounded', 'old_fetch_size'])
+def test_recovery_hash_reads_slow_ledger_in_bounded_cursor_batches(recovering, monkeypatch, caplog, oversized):
+    from hummingbot.model import checkpoint_recovery
+
+    store, _ = recovering
+    seed_checkpoint(store, orders=16001, fills=3)
+    with store.engine.connect() as db:
+        expected = checkpoint_recovery.ledger_hash(db)
+    if oversized:
+        monkeypatch.setattr(checkpoint_recovery, 'BATCH_SIZE', 16000)
+
+    def slow_order_chunks(connection, _cursor, statement, parameters, _context, _executemany):
+        if 'SELECT sha256(' in statement and 'FROM orders ' in statement:
+            with connection.connection.driver_connection.cursor() as settings:
+                settings.execute("SET LOCAL statement_timeout = '1050ms'")
+                settings.execute('SET LOCAL enable_sort = off')
+            statement = statement.replace('FROM orders ', """FROM orders
+                CROSS JOIN LATERAL (SELECT pg_sleep(CASE WHEN mod(substring(orders.id from 2)::int, 1000) = 0
+                                                        THEN .1 ELSE 0 END)) AS delay """, 1)
+        return statement, parameters
+
+    event.listen(store.engine, 'before_cursor_execute', slow_order_chunks, retval=True)
+    try:
+        with store.engine.connect() as db:
+            if oversized:
+                with pytest.raises(OperationalError) as error:
+                    checkpoint_recovery.ledger_hash(db)
+                assert error.value.orig.pgcode == '57014'
+                failure, = [record for record in caplog.records if getattr(record, 'event', None) == 'recovery_ledger_read_interrupted']
+                assert (failure.ledger_table, failure.fetch_size, failure.reason_code) == ('orders', 16000, 'statement_timeout')
+            else:
+                assert checkpoint_recovery.ledger_hash(db) == expected
+            assert db.exec_driver_sql('SHOW statement_timeout').scalar_one() == '2s'
+    finally:
+        event.remove(store.engine, 'before_cursor_execute', slow_order_chunks)
+
+
 @pytest.mark.parametrize('changed', [False, True])
 @pytest.mark.parametrize('from_receipt', [False, True])
 def test_checkpoint_reuses_fill_coverage_only_for_identical_ledger(recovering, monkeypatch, changed, from_receipt):

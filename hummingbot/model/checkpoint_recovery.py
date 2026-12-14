@@ -4,15 +4,18 @@ No repair is inferred from a matching quantity alone. Unsettled or unanchored
 ledgers retain the existing complete-history recovery path.
 """
 import hashlib
+import logging
 import re
 import time
 from contextlib import contextmanager
 
 from sqlalchemy import Text, and_, cast, exists, func, or_, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from hummingbot.model.admin_access import AdminAuditEvent
 from hummingbot.model.admin_command import AdminCommand
+from hummingbot.model.db_migration.postgres.errors import lost_database_reply, retryable_statement_timeout
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
@@ -28,7 +31,9 @@ from hummingbot.model.runtime_journal import (
 )
 from hummingbot.model.trade_fill import TradeFill
 
-BATCH_SIZE = 16000
+# Each cursor FETCH has its own statement timeout. Wide ledger rows can
+# spend most of that time in PostgreSQL's JSON conversion and hashing.
+BATCH_SIZE = 4096
 MODE = 'verified_checkpoint'
 LEDGER_MODELS = (Order, OrderStatus, TradeFill, RuntimeJournal, SubmissionAttempt, MarketState)
 CHECKPOINT_READ_SECONDS = 75
@@ -65,9 +70,22 @@ def _stream_ledger_hash(connection):
         # Hash every column without sending whole JSON payloads to Python.
         row_hash = func.sha256(func.convert_to(cast(func.to_jsonb(table.table_valued()), Text), 'UTF8'))
         statement = select(row_hash).select_from(table).order_by(*table.primary_key.columns).execution_options(yield_per=BATCH_SIZE)
-        with connection.execute(statement) as rows:
-            for value in rows.scalars():
-                result.update(value)
+        rows_hashed = 0
+        try:
+            with connection.execute(statement) as rows:
+                for batch in rows.scalars().partitions(BATCH_SIZE):
+                    # Hash the same ordered byte stream with one update per batch.
+                    result.update(b''.join(batch))
+                    rows_hashed += len(batch)
+        except DBAPIError as error:
+            statement_timeout = retryable_statement_timeout(error)
+            if statement_timeout or lost_database_reply(error):
+                logging.getLogger(__name__).warning(
+                    'Recovery ledger read interrupted table=%s rows_hashed=%s fetch_size=%s', table.name, rows_hashed, BATCH_SIZE,
+                    extra={'event': 'recovery_ledger_read_interrupted', 'ledger_table': table.name,
+                           'rows_hashed': rows_hashed, 'fetch_size': BATCH_SIZE,
+                           'reason_code': 'statement_timeout' if statement_timeout else 'database_reply_lost'})
+            raise
     return result.hexdigest()
 
 
