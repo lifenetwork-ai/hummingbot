@@ -823,7 +823,7 @@ class AutomaticOrderRecovery:
 
     async def note_bootstrap_wait(self, error, delay, *, order_id=None):
         self.status.setdefault('started_at', time.time())
-        if isinstance(error, PoolTimeout):
+        if isinstance(error, (PoolTimeout, DBAPIError)):
             reason = 'recovery_storage_busy'
         else:
             reason = 'order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError) else 'order_proof_pending'
@@ -1070,10 +1070,10 @@ class AutomaticOrderRecovery:
         if not self.active:
             return set()
         # Keep recorder updates serialized with this proof while PostgreSQL
-        # runs off-loop. Tracker/executor changes stay on the event loop.
+        # runs off-loop. Read-only results can be discarded at the deadline.
         async with self.owner.order_write_scope():
-            row = await self.owner.observe_state()
-            pending, bindings = await self._read_recovery_storage(partial(self._read_cohort, retiring_state=row if retiring else None))
+            row = await self.owner.observe_shutdown_state()
+            pending, bindings = await asyncio.to_thread(self._read_cohort, retiring_state=row if retiring else None)
             if not pending or bindings is None:
                 return set()
             if self._isolate(pending, retiring=retiring, authority=self._cohort_authority(row, bindings)):
@@ -1083,7 +1083,7 @@ class AutomaticOrderRecovery:
             else:
                 return set()
             configs = {item['context']['executor']['id'] for item in records.values()}
-            applied = await self._read_recovery_storage(partial(core.markets_recorder.applied_position_executors, configs))
+            applied = await asyncio.to_thread(core.markets_recorder.applied_position_executors, configs)
             self.owner.require_owner_connection()
             if applied or self.owner.has_pending_halt:
                 return set()
@@ -1149,7 +1149,7 @@ class AutomaticOrderRecovery:
                     Order.exchange_order_id.is_(None), Order.position_applied.is_(False),
                     ~select(TradeFill.order_id).where(TradeFill.order_id == Order.id).exists())).all())
 
-        saved = await self._read_recovery_storage(read)
+        saved = await asyncio.to_thread(read)
         return saved == {identity: f'Pending{side.title()}' for identity, side in directions.items()}
 
     async def _publish_recovery_state(self, *, nowait=False):

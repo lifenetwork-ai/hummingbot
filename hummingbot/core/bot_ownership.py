@@ -62,6 +62,7 @@ from hummingbot.model.db_migration.postgres.connection import (
     checkout_for_observation,
     without_pool_wait,
 )
+from hummingbot.model.db_migration.postgres.errors import retryable_postgres_error
 from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESPACE
 from hummingbot.model.order import Order
 
@@ -570,6 +571,17 @@ class BotOwnership:
         if self.require_owner_connection() is not physical or row is None:
             raise self._lose_ownership("The bot ownership lock/generation no longer matches.", 'ownership_identity_mismatch')
         return row
+
+    async def observe_shutdown_state(self):
+        """Let Stop honor its deadline while a fallback read drains its physical connection."""
+        read = asyncio.create_task(self.observe_state())
+        try:
+            return await asyncio.shield(read)
+        except asyncio.CancelledError:
+            # _owner_read_task remains registered until the physical read exits.
+            read.cancel()
+            read.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
+            raise
 
     def _select_pooled_owner(self, statement, parameters=None, *, lease=None):
         def select_state(connection):
@@ -2217,14 +2229,18 @@ class BotOwnership:
                                or self.automatic_recovery.isolated)
         stage = 'startup_connector_readiness_failed'
 
-        async def retry_startup_read(operation, *args, proof=False, venue=True, retries=None):
+        async def retry_startup_read(operation, *args, proof=False, venue=True, storage=False, retries=None):
             while True:
                 try:
                     return await operation(*args)
-                except (PoolTimeout, OSError, ClientError) as error:
-                    storage_busy = isinstance(error, PoolTimeout)
-                    retryable = (automatic_bootstrap if storage_busy else venue and (
-                        retryable_order_read_error(error) or automatic_bootstrap and proof and transient_read(error)))
+                except (PoolTimeout, DBAPIError, OSError, ClientError) as error:
+                    storage_busy = isinstance(error, (PoolTimeout, DBAPIError))
+                    if isinstance(error, PoolTimeout):
+                        retryable = storage or automatic_bootstrap
+                    elif storage_busy:
+                        retryable = storage and retryable_postgres_error(error)
+                    else:
+                        retryable = venue and (retryable_order_read_error(error) or automatic_bootstrap and proof and transient_read(error))
                     if not retryable or retries == 0:
                         raise
                     if retries is not None:
@@ -2257,6 +2273,7 @@ class BotOwnership:
             stage = 'startup_open_orders_failed'
             snapshots = await retry_startup_read(read_open_orders)
             read_visibility = partial(retry_startup_read, retries=5 if managed else 2)
+            read_visibility_storage = partial(read_visibility, asyncio.to_thread, storage=True, venue=False)
             refresh = False
             for connector, open_orders in zip(connectors, snapshots):
                 if refresh:
@@ -2264,7 +2281,8 @@ class BotOwnership:
                     # snapshots older than the completed proof.
                     open_orders = await retry_startup_read(self._open_orders, connector)
                 waited = await reconcile_open_order_visibility(
-                    self, core.trade_fill_db, connector, open_orders, known, read=read_visibility, managed=managed)
+                    self, core.trade_fill_db, connector, open_orders, known, read=read_visibility,
+                    read_storage=read_visibility_storage, managed=managed)
                 refresh = refresh or waited
 
         async def perform():
@@ -2817,7 +2835,11 @@ class BotOwnership:
                 late_halt = True
             elif not begun[0] and not late_halt:
                 # The outflow task can also persist its pending HALT as it exits.
-                recovery = (await self.observe_state())['recovery_state'] or {}
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        recovery = (await self.observe_shutdown_state())['recovery_state'] or {}
+                except TimeoutError:
+                    return False
                 late_halt = recovery.get('halt_kind') == 'manual' or bool(recovery.get('reason'))
             if asyncio.get_running_loop().time() >= deadline:
                 return False

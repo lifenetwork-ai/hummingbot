@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.core import startup_order_reconciliation as visibility
@@ -77,6 +78,34 @@ def test_cancel_ack_then_cold_restore_waits_for_pending_view_to_catch_up(owned, 
     owned.market.cancel_all.assert_not_awaited()
     assert owned.market.tracking_states == before
     assert financial_rows(owned) == persisted
+
+
+@pytest.mark.parametrize('busy_at', [1, 2, 3])
+def test_cancel_visibility_retries_local_pool_contention(owned, monkeypatch, busy_at):
+    monkeypatch.setattr(visibility, 'CANCEL_VISIBILITY_INTERVAL', 0)
+    core = reconciliation_core(owned)
+    pending, _ = cancelled_restart(owned)
+    with owned.engine.begin() as connection:
+        connection.execute(text("UPDATE bot_state SET config_type='mm-session'"))
+    owned.owner._open_orders = AsyncMock(side_effect=[[pending], [pending], []])
+    lookup = visibility._canceled_without_local_fills
+    reads = 0
+
+    def lookup_once_busy(*args):
+        nonlocal reads
+        reads += 1
+        if reads == busy_at:
+            raise PoolTimeout('temporary visibility proof checkout failure')
+        return lookup(*args)
+
+    monkeypatch.setattr(visibility, '_canceled_without_local_fills', lookup_once_busy)
+
+    owned.loop.run_until_complete(owned.owner.reconcile(core))
+
+    assert reads == 4 and owned.owner._open_orders.await_count == 3
+    assert owned.market._api_get.await_count == 4
+    assert owned.owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
+    owned.market.cancel_all.assert_not_awaited()
 
 
 @pytest.mark.parametrize('buy_count,sell_count,mismatch', [(10, 5, None), (20, 20, None), (10, 5, 'foreign'), (10, 5, 'duplicate')])

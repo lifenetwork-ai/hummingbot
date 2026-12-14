@@ -1,5 +1,6 @@
 from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import BasicAuth, web
@@ -147,3 +148,40 @@ async def test_committed_stop_replay_bypasses_locked_control_row(pg_engine):
     with pg_engine.connect() as db:
         assert db.execute(select(AdminCommand.id).where(AdminCommand.action == 'stop')).scalars().all() == [receipt['id']]
     assert state.read()['control_version'] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['start', 'switch'])
+async def test_committed_command_replays_when_catalogue_is_unavailable(pg_engine, monkeypatch, action):
+    bootstrap_postgres(pg_engine, auto_migrate=True)
+    state = BotStateStore(pg_engine, 'hummingbot')
+    state.ensure()
+    settings = AdminSettings(True, 'operator', 'test-password', basic_auth_enabled=True)
+    catalogue = await MMProfilesConfig.load(CATALOGUE)
+    app = web.Application(middlewares=[admin_middleware(settings)])
+    api = AdminAPI(SimpleNamespace(store=state), settings, catalogue=catalogue)
+    api.register(app)
+    async with TestClient(TestServer(app), headers={'Authorization': BasicAuth('operator', 'test-password').encode()}) as client:
+        commands = ADMIN_PREFIX + '/commands'
+        headers = {'Idempotency-Key': 'committed-' + action}
+        payload = dict(action='start', expected_version=0, market_mode='spot', selection='fixed', profile_id='sideways', duration_seconds=60)
+        if action == 'switch':
+            start = await client.post(commands, json=payload, headers={'Idempotency-Key': 'previous-start'})
+            assert start.status == 202
+            payload.update(action='switch', expected_version=1, market_mode='both', session_id=(await start.json())['session_id'])
+        first = await client.post(commands, json=payload, headers=headers)
+        assert first.status == 202
+        receipt = await first.json()
+        api.catalogue = None
+        load = AsyncMock(side_effect=OSError('temporary catalogue failure'))
+        monkeypatch.setattr('hummingbot.cli.admin_api.load_deployed_mm_profiles', load)
+
+        replay = await client.post(commands, json=payload, headers=headers)
+        assert replay.status == 202 and (await replay.json())['id'] == receipt['id']
+        conflict = await client.post(commands, json={**payload, 'duration_seconds': 120}, headers=headers)
+        assert conflict.status == 409 and (await conflict.json())['code'] == 'idempotency_key_reused'
+        load.assert_not_awaited()
+        unavailable = await client.post(commands, json=payload, headers={'Idempotency-Key': 'new-command'})
+        assert unavailable.status == 503 and (await unavailable.json())['retry'] == 'same_request'
+        load.assert_awaited_once()
+    assert state.read()['control_version'] == payload['expected_version'] + 1

@@ -508,11 +508,17 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
         key = request.headers.get("Idempotency-Key", "")
         if not 1 <= len(key) <= 128 or any(not 33 <= ord(character) <= 126 for character in key):
             raise RequestError("Idempotency-Key is required", code="idempotency_key_required", field="Idempotency-Key")
-        catalogue = await self.deployed_profiles() if command.action != "stop" else None
-        session_request = command.session_request(catalogue) if command.action != "stop" else None
-        receipt = await self.run_control_database(self.storage().command, key, payload, catalogue=catalogue,
-                                                  request=session_request, principal=request["admin_principal"],
-                                                  audit_request_id=request_id(request))
+        storage = self.storage()
+        build_request = command.session_request if command.action != "stop" else None
+
+        async def submit(catalogue):
+            return await self.run_control_database(storage.command, key, payload, catalogue=catalogue,
+                                                   build_request=build_request, principal=request["admin_principal"],
+                                                   audit_request_id=request_id(request))
+
+        receipt = await submit(self.catalogue if build_request is not None else None)
+        if receipt is None:
+            receipt = await submit(await self.deployed_profiles())
         return web.json_response(self.command_response(receipt).model_dump(mode="json"), status=202)
 
     @api_operation(operation_id="getCommand", summary="Read accepted, applying or final command outcome", tag="Control",

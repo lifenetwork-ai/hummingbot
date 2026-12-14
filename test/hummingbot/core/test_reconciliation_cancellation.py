@@ -174,7 +174,7 @@ async def test_startup_refreshes_later_order_list_after_waiting_for_cancel_visib
         early_read.set()
         return []
 
-    async def visibility(owner, manager, connector, orders, known, *, read, managed):
+    async def visibility(owner, manager, connector, orders, known, *, read, read_storage, managed):
         if connector is item.connector:
             await asyncio.wait_for(early_read.wait(), timeout=5)
             return True

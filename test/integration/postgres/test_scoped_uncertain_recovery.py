@@ -10,11 +10,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
-from hummingbot.core.order_submission_guard import MarketReadinessBlocked
+from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SubmissionBlocked
 
 managed_native = managed_native_fixture
 base_owned = owned_fixture
@@ -384,6 +385,65 @@ def test_clean_shutdown_keeps_durable_unknown_intent_without_a_false_halt(manage
     with context.manager.get_new_session() as db:
         assert db.get(Order, 'auto-order').creation_pending
         assert db.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
+
+
+@pytest.mark.parametrize('blocked_read', ['control', 'physical_control', 'cohort'])
+def test_uncertainty_read_does_not_extend_shutdown_deadline(managed_native, monkeypatch, blocked_read):
+    context, exchange, recorder, _ = managed_native
+    isolate(context, exchange, recorder)
+    core = attached_core(context, exchange, recorder)
+    core.shutdown = AsyncMock(return_value=True)
+    owner = context.owner
+    started = asyncio.Event()
+    release = threading.Event()
+    completed = asyncio.Event()
+    if blocked_read == 'cohort':
+        target, method = owner.automatic_recovery, '_read_cohort'
+    else:
+        target, method = owner, '_execute_owner_read' if blocked_read == 'physical_control' else '_select_pooled_owner'
+    original = getattr(target, method)
+
+    def read(*args, **kwargs):
+        context.loop.call_soon_threadsafe(started.set)
+        try:
+            assert release.wait(5)
+            return original(*args, **kwargs)
+        finally:
+            context.loop.call_soon_threadsafe(completed.set)
+
+    async def initial_checkpoint(deadline):
+        if blocked_read == 'physical_control':
+            def busy(*args, **kwargs):
+                raise PoolTimeout('forced pooled observation miss')
+
+            monkeypatch.setattr(owner, '_select_pooled_owner', busy)
+        monkeypatch.setattr(target, method, read)
+        return True
+
+    async def exercise():
+        owner.automatic_recovery.attach_quarantined_entries(core)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 1.5
+        stopping = asyncio.create_task(owner.shutdown_core(core, deadline=deadline, after_initial_checkpoint=initial_checkpoint))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            done, _ = await asyncio.wait({stopping}, timeout=max(0, deadline - loop.time()) + .25)
+            assert stopping in done, 'A read-only worker outlived the Stop deadline and blocked its caller'
+            assert not stopping.result() and not completed.is_set()
+            if blocked_read == 'physical_control':
+                with pytest.raises(SubmissionBlocked, match='Drain the physical ownership read'):
+                    owner.release()
+        finally:
+            release.set()
+            await asyncio.wait_for(completed.wait(), 2)
+            await asyncio.gather(stopping, return_exceptions=True)
+            await owner._wait_owner_read()
+
+    context.loop.run_until_complete(exercise())
+    core.shutdown.assert_not_awaited()
+    assert core.strategy.executor_orchestrator.active_executors['maker']
+    assert owner.connection is not None and not owner.allow_new_orders
+    assert context.store.read()['recovery_state']['shutdown_incomplete']
 
 
 @pytest.fixture

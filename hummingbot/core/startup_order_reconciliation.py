@@ -127,7 +127,7 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
     return True
 
 
-async def reconcile_open_order_visibility(owner, manager, connector, open_orders, known, *, read, managed=False) -> bool:
+async def reconcile_open_order_visibility(owner, manager, connector, open_orders, known, *, read, read_storage, managed=False) -> bool:
     """Never restore/cancel/resubmit an untracked identity or clear a prior HALT.
 
     Only locally acknowledged zero-fill cancellations get a bounded visibility wait;
@@ -174,8 +174,12 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
                                         json.dumps(observation('untracked_order_observed'), sort_keys=True))
     if len(unknown) > MAX_CANCEL_VISIBILITY_ORDERS:
         reject('untracked_order_scope_limit')
+
+    async def read_local(items):
+        return await read_storage(_canceled_without_local_fills, owner, manager, items)
+
     try:
-        proof = await asyncio.to_thread(_canceled_without_local_fills, owner, manager, unknown)
+        proof = await read_local(unknown)
         if proof is None:
             reject('untracked_order_identity_unproven')
         if not await _venue_canceled_without_fills(owner, connector, proof, read):
@@ -187,7 +191,7 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
             open_orders = await read(owner._open_orders, connector)
             unknown = unknown_orders(open_orders)
             if not unknown:
-                if (await asyncio.to_thread(_canceled_without_local_fills, owner, manager, original) != proof
+                if (await read_local(original) != proof
                         or not await _venue_canceled_without_fills(owner, connector, proof, read)):
                     unknown = original
                     reject('untracked_order_terminal_proof_changed')
@@ -195,7 +199,7 @@ async def reconcile_open_order_visibility(owner, manager, connector, open_orders
                                                     len(proof), attempt + 1)
                 return True
             # A new or conflicting identity never inherits the earlier proof.
-            current = await asyncio.to_thread(_canceled_without_local_fills, owner, manager, unknown)
+            current = await read_local(unknown)
             if current != {item['clOrdId']: proof.get(item['clOrdId']) for item in unknown}:
                 reject('untracked_order_identity_changed')
             if managed and attempt + 1 == CANCEL_VISIBILITY_READS:

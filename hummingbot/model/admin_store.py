@@ -62,7 +62,7 @@ class AdminStore:
         self.engine = store.engine
         self.bot_id = store.bot_id
 
-    def command(self, idempotency_key, payload, *, catalogue, request=None, principal=None, audit_request_id=None):
+    def command(self, idempotency_key, payload, *, catalogue, request=None, build_request=None, principal=None, audit_request_id=None):
         if (not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128
                 or any(not 33 <= ord(character) <= 126 for character in idempotency_key)):
             raise ValueError("Idempotency-Key must contain 1–128 visible ASCII characters")
@@ -85,7 +85,9 @@ class AdminStore:
                 return dict(existing)
 
             # A committed receipt needs no lock on the runtime's control row.
-            if (existing := replay()) is not None:
+            existing = replay()
+            if existing is not None or (build_request is not None and catalogue is None):
+                # The HTTP caller loads the catalogue only when a new command needs it.
                 return existing
             # One bot has one control row. This also serializes first use of a
             # retry key, so its receipt and control change always commit together.
@@ -94,6 +96,8 @@ class AdminStore:
                 raise ControlConflict("Bot state is unavailable")
             if (existing := replay()) is not None:
                 return existing  # Another caller committed while we waited for the row.
+            if build_request is not None:
+                request = build_request(catalogue)
             expected_hash = payload.get("expected_catalogue_hash")
             if payload["action"] != "stop" and expected_hash is not None and expected_hash != catalogue.catalogue_hash():
                 raise ControlConflict("Deployed catalogue changed", code="catalogue_changed")
