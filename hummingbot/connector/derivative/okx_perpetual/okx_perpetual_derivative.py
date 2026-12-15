@@ -754,15 +754,19 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 return
             if page is None:
                 break
+            batches = {}
             for trade in page:
                 try:
                     stamp = int(trade['ts'])
                 except (KeyError, ValueError, TypeError, ArithmeticError):
                     complete = False
                     continue
-                if await self._process_trade_event_message(trade) is False:
+                if await self._process_trade_event_message(trade, batches=batches) is False:
                     complete = False
                 latest = max(latest, stamp)
+            for order, updates in batches.values():
+                if not await self._order_tracker.apply_trade_updates(order, updates):
+                    complete = False
         if complete and latest:
             self._last_trade_history_ms[trading_pair] = max(latest, self._last_trade_history_ms.get(trading_pair, 0))
 
@@ -1212,13 +1216,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 raise
             self._apply_position(trading_pair, position_side, keys[position_side], position_msg, position)
 
-    async def _process_trade_event_message(self, trade_msg: Dict[str, Any]):
-        """
-        Updates in-flight order and trigger order filled event for trade message received. Triggers order completed
-        event if the total executed amount equals to the specified order amount.
-        :param trade_msg: The trade event message payload
-        """
-
+    async def _process_trade_event_message(self, trade_msg: Dict[str, Any], *, batches=None):
+        """Group by acknowledged order, preserving venue order within each page."""
         client_order_id = str(trade_msg.get("clOrdId") or '')
         fillable_order = self._order_tracker.fetch_fillable_order(client_order_id)
 
@@ -1232,7 +1231,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         except (KeyError, ValueError, TypeError, ArithmeticError):
             self.logger().warning("Ignored invalid OKX perpetual fill for %s.", client_order_id)
             return False
-        await self._order_tracker.apply_trade_update(trade_update)
+        if batches is None:
+            return await self._order_tracker.apply_trade_updates(fillable_order, [trade_update])
+        batches.setdefault(client_order_id, (fillable_order, []))[1].append(trade_update)
 
     async def _process_order_event_message(self, order_msg: Dict[str, Any]):
         await apply_order_event(self, order_msg, CONSTANTS.ORDER_STATE, lambda order, fill: self._parse_trade_update(fill, order),

@@ -372,7 +372,7 @@ def test_native_fill_batch_respects_ledger_quantity_even_if_tracker_missed_exist
 
 
 @pytest.mark.parametrize('invalid', [dict(fillSz='0'), dict(fillSz='-.02'), dict(fillSz='NaN'),
-                                     dict(fillPx='0'), dict(side='sell'), dict(instId='ETH-USDT')])
+                                     dict(fillPx='0'), dict(fillPx='101'), dict(side='sell'), dict(instId='ETH-USDT')])
 def test_invalid_rest_fill_does_not_consume_the_trade_id(acknowledged_spot, monkeypatch, invalid):
     context, exchange, _, order, _ = acknowledged_spot
     fetch = AsyncMock()
@@ -765,3 +765,79 @@ def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_ord
                 if receipts:
                     assert receipts[0].amount == Decimal(quantity)
                     assert receipts[0].trade_fee['flat_fees'] == [{'token': 'USDT', 'amount': '0.01'}]
+
+
+@pytest.mark.parametrize('field,value', [('trade_type', 'SELL'), ('market', 'okx_perpetual')])
+def test_terminal_proof_rejects_mismatched_durable_receipt(acknowledged_spot, field, value):
+    context, exchange, _, order, live = acknowledged_spot
+    exchange._request_order_fills.return_value = dict(code='0', data=[spot_bill(1, '.02')])
+    context.loop.run_until_complete(exchange._update_orders_fills([order]))
+    with context.engine.begin() as db:
+        assert db.execute(TradeFill.__table__.update().where(TradeFill.order_id == order.client_order_id)
+                          .values(**{field: value})).rowcount == 1
+    live.update(state='canceled', accFillSz='.02', uTime='1700000012000')
+    status = context.loop.run_until_complete(exchange._request_order_status(order))
+    context.loop.run_until_complete(exchange._order_tracker.process_order_update(status))
+    assert order.is_open and not getattr(order, '_managed_terminal_proved', False)
+    assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == 'recovery_fill_conflict'
+
+
+@pytest.mark.parametrize('changes', [dict(fee='-.07'), dict(fillSz='.03'), dict(fillPx='99')])
+def test_conflicting_page_is_rejected_before_first_write(acknowledged_spot, changes, monkeypatch):
+    context, exchange, core, order, _ = acknowledged_spot
+    publish = Mock()
+    monkeypatch.setattr(core.markets_recorder, 'publish_recorded_order_event', publish)
+    bill = spot_bill(1, '.02')
+    exchange._request_order_fills.return_value = dict(code='0', data=[spot_bill(2), bill, dict(bill, **changes)])
+    context.loop.run_until_complete(exchange._update_orders_fills([order]))
+    assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == 'recovery_fill_conflict'
+    assert not order.order_fills and order.executed_amount_base == 0
+    publish.assert_not_called()
+    with context.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 0
+        assert db.query(RuntimeJournal).filter_by(kind='fill').count() == 0
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_swap_pair_history_batches_per_order_and_retains_cursor_on_invalid_price(owned, side):
+    with contextmanager(managed_native.__wrapped__)(owned, perpetual=True, side=side) as native:
+        context, exchange, recorder, _ = native
+        order = exchange.in_flight_orders['auto-order']
+        buy = side == TradeType.BUY
+        raw = dict(clOrdId=order.client_order_id, ordId='123', instId='BTC-USDT-SWAP', side=side.name.lower(),
+                   posSide='long' if buy else 'short', ordType='post_only', px='100', sz='10', accFillSz='0',
+                   cTime='1700000000000', uTime='1700000001000', state='live', tdMode='cross')
+        core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+        with patch.object(exchange, '_request_order_update', AsyncMock(return_value=dict(code='0', data=[raw]))), \
+                patch.object(exchange, '_request_order_fills', AsyncMock(return_value=dict(code='0', data=[]))):
+            context.loop.run_until_complete(context.owner.automatic_recovery.step(core, force=True))
+        bills = [dict(spot_bill(i, '.1'), ordId='123', instId=raw['instId'], side=raw['side'], posSide=raw['posSide'])
+                 for i in range(1, 33)]
+        exchange._api_get = AsyncMock(return_value=dict(code='0', data=bills))
+        with queries(context.engine) as sql:
+            context.loop.run_until_complete(exchange._update_pair_trade_history('BTC-USDT'))
+        assert len(order.order_fills) == 32 and order.executed_amount_base == Decimal('.032')
+        assert len(sql) <= 14
+        cursor = exchange._last_trade_history_ms['BTC-USDT']
+        bills.append(dict(bills[-1], tradeId='33', ts=str(cursor + 5000), fillPx='101' if buy else '99'))
+        context.loop.run_until_complete(exchange._update_pair_trade_history('BTC-USDT'))
+        assert len(order.order_fills) == 32 and exchange._last_trade_history_ms['BTC-USDT'] == cursor
+        bills[-1]['fillPx'] = '99' if buy else '101'
+        context.loop.run_until_complete(exchange._update_pair_trade_history('BTC-USDT'))
+        assert len(order.order_fills) == 33 and exchange._last_trade_history_ms['BTC-USDT'] == cursor + 5000
+
+
+def test_terminal_fast_path_cannot_certify_legacy_fill_above_limit(acknowledged_spot):
+    context, exchange, _, order, live = acknowledged_spot
+    exchange._request_order_fills.return_value = dict(code='0', data=[spot_bill(1, '.02')])
+    run = context.loop.run_until_complete
+    run(exchange._update_orders_fills([order]))
+    # Simulate a checkpoint and ledger that agree on a legacy out-of-limit execution.
+    order.order_fills['1'] = order.order_fills['1']._replace(fill_price=Decimal('101'), fill_quote_amount=Decimal('2.02'))
+    order.executed_amount_quote = Decimal('2.02')
+    with context.engine.begin() as db:
+        db.execute(TradeFill.__table__.update().where(TradeFill.order_id == order.client_order_id).values(price=101))
+    live.update(state='canceled', accFillSz='.02', uTime='1700000012000')
+    run(exchange._order_tracker.process_order_update(run(exchange._request_order_status(order))))
+    assert order.is_open and not getattr(order, '_managed_terminal_proved', False)
+    assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == 'recovery_fill_values_invalid'

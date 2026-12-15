@@ -1179,8 +1179,7 @@ class ExchangePyBase(ExchangeBase, ABC):
         async def poll():
             for order in pending:
                 try:
-                    async for page in self._trade_update_pages(order):
-                        await self._apply_trade_page(order, page)
+                    await self._poll_order_fills(order)
                 except asyncio.CancelledError:
                     raise
                 except Exception as request_error:
@@ -1198,6 +1197,10 @@ class ExchangePyBase(ExchangeBase, ABC):
             async with asyncio.TaskGroup() as tasks:
                 for _ in range(workers):
                     tasks.create_task(poll())
+
+    async def _poll_order_fills(self, order):
+        async for page in self._trade_update_pages(order):
+            await self._apply_trade_page(order, page)
 
     async def _apply_trade_page(self, order, page):
         for trade_update in page:

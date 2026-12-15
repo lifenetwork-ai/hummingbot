@@ -2527,9 +2527,8 @@ class BotOwnership:
                     remaining_read -= loop.time() - started
                 # Commit each validated page before fetching the next one.
                 # A later transport failure leaves these fills available to Retry.
-                for fill in page:
-                    await connector._order_tracker.apply_trade_update(fill, restore_cleanup_receipt=fill.trade_id in missing)
-                    missing.discard(fill.trade_id)
+                if not await connector._order_tracker.apply_trade_updates(order, page, missing_cleanup_receipts=missing):
+                    raise IOError('Cleanup order changed during fill verification.')
 
     @staticmethod
     async def _refresh_orders(connector, orders, *, limiter=None, terminal_guard=None, local_rejection=None,
@@ -2551,6 +2550,12 @@ class BotOwnership:
                 return rejected
             return await connector._request_order_status(order)
 
+        def check_identity(order):
+            if isinstance(connector, OKXAccountPolling):
+                current = connector._order_tracker.fetch_updatable_order(order.client_order_id)
+                if current is not None and current is not order:
+                    raise IOError('Tracked order was replaced during reconciliation.')
+
         async def refresh_order(order):
             if local_rejection is not None and local_rejection(order):
                 return None
@@ -2563,12 +2568,14 @@ class BotOwnership:
                 return error
             if status is rejected:
                 return None  # Proven local rejection while waiting for the read slot.
+            check_identity(order)
             if status.exchange_order_id:
                 order.update_exchange_order_id(status.exchange_order_id)
             recorder = MarketsRecorder.service_recorder_for(connector)
             # Recorder and tracker work must not occupy a shared REST slot.
             if recorder is not None and recorder.cleanup_operation_id is not None:
                 await BotOwnership._refresh_cleanup_fills(connector, order, recorder, limiter)
+                check_identity(order)
                 await connector._order_tracker.process_order_update(status, cleanup_history_checked=True)
                 return None
             read_fills = connector._all_trade_updates_for_order
@@ -2576,16 +2583,16 @@ class BotOwnership:
                 read_fills = partial(read_fills, reconcile=True)
             fills = await shutdown_order_read(read_fills, order,
                                               deadline=retry_deadline, timeout=5, limiter=limiter)
+            check_identity(order)
             recorder = MarketsRecorder.service_recorder_for(connector)
-            if recorder is not None and len(fills) > 1:
-                await connector._order_tracker.apply_trade_updates(order, fills)
-            elif recorder is not None:
-                for fill in fills:
-                    await connector._order_tracker.apply_trade_update(fill)
+            if recorder is not None:
+                if fills and not await connector._order_tracker.apply_trade_updates(order, fills):
+                    raise IOError('Order fill evidence is incomplete.')
             else:
                 for fill in fills:
                     connector._order_tracker.process_trade_update(fill)
             # Apply fills before terminal state for each individual order.
+            check_identity(order)
             await connector._order_tracker.process_order_update(status)
             if (retry_deadline is None and recorder is not None and order.is_open
                     and status.new_state in (OrderState.CANCELED, OrderState.FILLED)):

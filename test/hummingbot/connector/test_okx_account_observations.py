@@ -9,7 +9,7 @@ import pytest_asyncio
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
-from hummingbot.core.data_type.common import PositionAction, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 
 
 @pytest_asyncio.fixture(params=["spot", "perpetual"])
@@ -140,6 +140,7 @@ async def test_same_ms_private_replay_cannot_change_frozen_base_after_a_signed_r
 async def test_fill_uses_execution_time_with_legacy_fallback(connector, transport, fill_time):
     perp = isinstance(connector, OkxPerpetualDerivative)
     order = SimpleNamespace(client_order_id='entry', exchange_order_id='1', trading_pair='BTC-USDT',
+                            order_type=OrderType.LIMIT_MAKER, price=Decimal('100'),
                             trade_type=TradeType.BUY, position=PositionAction.OPEN)
     row = dict(clOrdId='entry', ordId='1', tradeId='7', instId='BTC-USDT-SWAP' if perp else order.trading_pair,
                posSide='long', side='buy', state='filled',
@@ -175,6 +176,7 @@ async def test_order_frame_delivers_valid_fill_after_bad_row(connector, invalid_
     for identity in ('entry', 'other'):
         tracker.start_tracking_order(SimpleNamespace(client_order_id=identity, exchange_order_id=identity,
                                                      trading_pair='BTC-USDT', trade_type=TradeType.BUY,
+                                                     order_type=OrderType.LIMIT_MAKER, price=Decimal('100'),
                                                      position=PositionAction.OPEN))
     tracker.apply_trade_update = AsyncMock()
     tracker.process_order_update = Mock()

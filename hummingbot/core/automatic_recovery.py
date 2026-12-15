@@ -351,14 +351,18 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     return update, list(observed.values())
 
 
-def durable_fills(connection, identity, trades, *, missing_ok=False, market=None, trade_type=None):
+def durable_fills(connection, identity, trades, *, market, trade_type, missing_ok=False, scope_by_market=False):
     from hummingbot.connector.markets_recorder import MarketsRecorder
     from hummingbot.model.trade_fill import TradeFill
     expected = {trade.trade_id: trade for trade in trades}
     query = select(*TradeFill.__table__.c).where(TradeFill.order_id == identity)
-    if market is not None:
+    # A native order ID has a single market. A receipt under another market
+    # is conflicting evidence, not a missing receipt that can be reinserted.
+    if scope_by_market:
         query = query.where(TradeFill.market == market)
     fills = connection.execute(query.limit(len(expected) + 1)).mappings().all()
+    if any(fill['market'] != market or fill['trade_type'] != trade_type for fill in fills):
+        raise SubmissionBlocked('recovery_fill_conflict')
     if len(fills) != len(expected) or {fill['exchange_trade_id'] for fill in fills} != expected.keys():
         if missing_ok:
             return False
@@ -367,7 +371,6 @@ def durable_fills(connection, identity, trades, *, missing_ok=False, market=None
         trade = expected[fill['exchange_trade_id']]
         if (fill['amount'] != trade.fill_base_amount or fill['price'] != trade.fill_price
                 or fill['symbol'] != trade.trading_pair
-                or (trade_type is not None and fill['trade_type'] != trade_type)
                 or not MarketsRecorder._same_trade_fee(fill['trade_fee'], trade.fee.to_json())):
             raise SubmissionBlocked('recovery_fill_conflict')
     return True
@@ -781,7 +784,8 @@ class AutomaticOrderRecovery:
                     or durable_terminal is not None and durable_terminal != status.new_state
                     or saved['context'] != attempt['context']):
                 raise IOError('The REST proof is older than durable order evidence')
-            durable_fills(connection, identity, snapshot)
+            durable_fills(connection, identity, snapshot, market=attempt['context']['executor']['connector_name'],
+                          trade_type=attempt['context']['order']['trade_type'])
             receipt = {'exchange_order_id': status.exchange_order_id, 'state': status.new_state.name,
                        'fill_ids': sorted(trade.trade_id for trade in snapshot)}
             connection.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity)
@@ -837,7 +841,7 @@ class AutomaticOrderRecovery:
             raise SubmissionBlocked('Terminal proof has no matching recorder')
         recorder.sql_manager.assert_persistence_healthy()
 
-    async def _read_durable_fills(self, identity, trades, *, missing_ok=False):
+    async def _read_durable_fills(self, identity, trades, *, market, trade_type, missing_ok=False):
         """One bounded read on a worker-owned connection; no writer/owner access.
 
         The caller holds terminal_slots until this read and its connection close
@@ -849,7 +853,8 @@ class AutomaticOrderRecovery:
 
             def read():
                 with engine.connect() as connection:
-                    return durable_fills(connection, identity, snapshot, missing_ok=missing_ok)
+                    return durable_fills(connection, identity, snapshot, market=market, trade_type=trade_type,
+                                         missing_ok=missing_ok)
 
             # A bare Future is not canceled by loop-wide Task cancellation.
             # Shield/drain it before returning either slot or the connection.
@@ -886,8 +891,12 @@ class AutomaticOrderRecovery:
                 from_history = evidence.get('spot_terminal_history') is True
                 raw = deepcopy(evidence.get('venue_order'))
                 if observation is not None and not from_history and observation.filled == order.executed_amount_base:
+                    local = list(order.order_fills.values())
+                    if any(not valid_execution_price(order.trade_type.name, order.price, fill.fill_price) for fill in local):
+                        raise SubmissionBlocked('recovery_fill_values_invalid')
                     durable, snapshot = await self._read_durable_fills(
-                        order.client_order_id, list(order.order_fills.values()), missing_ok=True)
+                        order.client_order_id, local, market=connector.display_name, trade_type=order.trade_type.name,
+                        missing_ok=True)
                     if durable:
                         await self._terminal_fence(recorder)
                         proof_covers_local(order, update, snapshot)
@@ -906,7 +915,8 @@ class AutomaticOrderRecovery:
                     await self._terminal_fence(recorder)
                     proof_covers_local(order, proof, trades)
                     await persist_proved_trades(recorder, connector, order, trades)
-                _, snapshot = await self._read_durable_fills(order.client_order_id, trades)
+                _, snapshot = await self._read_durable_fills(
+                    order.client_order_id, trades, market=connector.display_name, trade_type=order.trade_type.name)
                 await self._terminal_fence(recorder)
                 proof_covers_local(order, proof, snapshot)
                 order._managed_terminal_proved = True

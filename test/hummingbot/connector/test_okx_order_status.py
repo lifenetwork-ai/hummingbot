@@ -584,3 +584,138 @@ def test_status_error_retains_existing_time_sync_detection(connector):
         order_status_data({"code": "50113", "msg": "private-message", "data": []})
     assert connector._is_request_exception_related_to_time_synchronizer(None, error.value)
     assert "private-message" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+@pytest.mark.parametrize('missing', [False, True])
+async def test_stale_status_read_cannot_update_replacement(connector, missing):
+    spot = connector is OkxExchange
+    exchange = connector('', '', '', trading_pairs=[]) if spot else connector(trading_pairs=[])
+    tracker = exchange._order_tracker
+    old = InFlightOrder('reused', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                        Decimal('100'), exchange_order_id='111', initial_state=OrderState.OPEN)
+    replacement = InFlightOrder('reused', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 120,
+                                Decimal('100'))
+    tracker.start_tracking_order(old)
+
+    async def status(order):
+        assert order is old
+        tracker.start_tracking_order(replacement)
+        if missing:
+            return dict(code='51603', data=[])
+        return dict(code='0', data=[dict(instId='BTC-USDT' if spot else 'BTC-USDT-SWAP', clOrdId='reused',
+                                         ordId='111', state='live', side='buy', uTime='110000', cTime='100000',
+                                         posSide='long', ordType='post_only', px='100', sz='1', accFillSz='0')])
+
+    exchange._request_order_update = status
+    await exchange._update_orders_with_error_handler([old], exchange._handle_update_error_for_active_order)
+    await asyncio.sleep(0)
+    assert replacement.current_state is OrderState.PENDING_CREATE
+    assert replacement.exchange_order_id is None
+    assert 'reused' not in tracker._order_not_found_records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_overlapping_lost_and_regular_polls_share_fill_read(connector):
+    exchange = connector('', '', '', trading_pairs=[]) if connector is OkxExchange else connector(trading_pairs=[])
+    lost = InFlightOrder('lost', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                         Decimal('100'), exchange_order_id='111', initial_state=OrderState.FAILED)
+    exchange._order_tracker.restore_tracking_states({'lost': lost.to_json()})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fills(order):
+        started.set()
+        await release.wait()
+        return dict(code='0', data=[])
+
+    exchange._request_order_fills = AsyncMock(side_effect=fills)
+    exchange._request_order_status = AsyncMock(side_effect=asyncio.TimeoutError)
+    regular = asyncio.create_task(exchange._update_order_status())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        other = asyncio.create_task(exchange._update_lost_orders_status())
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        await asyncio.wait_for(regular, 2)
+    await asyncio.wait_for(other, 2)
+    assert exchange._request_order_fills.await_count == 1
+    await exchange._update_lost_orders_status()
+    assert exchange._request_order_fills.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_private_fill_cannot_cross_limit_and_can_be_corrected(connector, side):
+    spot = connector is OkxExchange
+    exchange = connector('', '', '', trading_pairs=[]) if spot else connector(trading_pairs=[])
+    if not spot:
+        exchange._contract_sizes['BTC-USDT'] = Decimal('1')
+    order = InFlightOrder('maker', 'BTC-USDT', OrderType.LIMIT_MAKER, side, Decimal('2'), 100,
+                          Decimal('100'), exchange_order_id='111', initial_state=OrderState.OPEN)
+    exchange._order_tracker.start_tracking_order(order)
+    buy = side == TradeType.BUY
+    row = dict(instId='BTC-USDT' if spot else 'BTC-USDT-SWAP', clOrdId='maker', ordId='111', side=side.name.lower(),
+               posSide='long' if buy else 'short', tradeId='77', fillSz='1', fillFee='0', fillFeeCcy='USDT',
+               fillPx='101' if buy else '99', state='partially_filled', uTime='110000')
+
+    async def receive():
+        if spot:
+            await apply_order_event(exchange, row, {'partially_filled': OrderState.PARTIALLY_FILLED},
+                                    exchange._trade_update_from_fill)
+        else:
+            await exchange._process_order_event_message(row)
+        await asyncio.sleep(0)
+
+    await receive()
+    assert not order.order_fills and exchange._poll_notifier.is_set()
+    row['fillPx'] = '99' if buy else '101'
+    await receive()
+    assert order.executed_amount_base == 1
+
+
+@pytest.mark.asyncio
+async def test_replacement_between_status_dispatch_and_processing_ignores_old_ack():
+    exchange = OkxExchange('', '', '', trading_pairs=[])
+    tracker = exchange._order_tracker
+    order = InFlightOrder('reused', 'BTC-USDT', OrderType.LIMIT, TradeType.BUY, Decimal('1'), 100, Decimal('100'))
+    tracker.start_tracking_order(order)
+    update = exchange._order_update_from_data(order, dict(state='live', ordId='111', uTime='110000'))
+    task = tracker.process_order_update(update)
+    replacement = InFlightOrder('reused', 'BTC-USDT', OrderType.LIMIT, TradeType.BUY, Decimal('1'), 120, Decimal('100'))
+    tracker.start_tracking_order(replacement)
+    await task
+    assert replacement.current_state is OrderState.PENDING_CREATE and replacement.exchange_order_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel_leader', [True, False])
+async def test_shared_fill_read_recovers_after_reader_cancellation(cancel_leader):
+    exchange = OkxExchange('', '', '', trading_pairs=[])
+    order = InFlightOrder('lost', 'BTC-USDT', OrderType.LIMIT, TradeType.BUY, Decimal('1'), 100, Decimal('100'),
+                          exchange_order_id='111', initial_state=OrderState.FAILED)
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def read(order):
+        calls.append(order.client_order_id)
+        started.set()
+        await release.wait()
+        return dict(code='0', data=[])
+
+    exchange._request_order_fills = read
+    first = asyncio.create_task(exchange._poll_order_fills(order))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(exchange._poll_order_fills(order))
+    await asyncio.sleep(0)
+    cancelled, remaining = (first, second) if cancel_leader else (second, first)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    release.set()
+    await asyncio.wait_for(remaining, 2)
+    assert not exchange._fill_reads
+    assert len(calls) == (2 if cancel_leader else 1)

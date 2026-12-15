@@ -462,7 +462,7 @@ class OkxExchangeTests(OKXOrderCreationMock, AbstractExchangeConnectorTests.Exch
 
     @property
     def expected_partial_fill_price(self) -> Decimal:
-        return Decimal(10500)
+        return Decimal(9950)
 
     @property
     def expected_partial_fill_amount(self) -> Decimal:

@@ -25,6 +25,11 @@ def valid_execution_price(side: str, limit: Decimal, price: Decimal) -> bool:
     return (side == 'BUY' and price <= limit) or (side == 'SELL' and price >= limit)
 
 
+def valid_fill_price(order, price):
+    return (not order.order_type.is_limit_type()
+            or valid_execution_price(order.trade_type.name, order.price, price))
+
+
 async def fill_pages(request_page, *, order_id=None):
     """Walk OKX fills newest first using the last bill ID of each full page."""
     after = None
@@ -164,6 +169,7 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
                 trade = parse_fill(fillable, fill)
                 if (not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0
                         or not trade.fill_price.is_finite() or trade.fill_price <= 0 or trade.fill_timestamp <= 0
+                        or not valid_fill_price(fillable, trade.fill_price)
                         or not fill['feeCcy'] or not trade.fee.flat_fees[0].amount.is_finite()):
                     raise ValueError("Invalid execution amounts or fee")
             else:
@@ -190,7 +196,7 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
             connector.logger().warning("Could not apply OKX fill for %s (%s). Requesting signed reconciliation.",
                                        identity, type(error).__name__)
             return
-    if update is not None:
+    if update is not None and tracker.fetch_updatable_order(identity) is updatable:
         if observe_cancel is not None:
             observe_cancel(updatable, row)
         tracker.process_order_update(update)

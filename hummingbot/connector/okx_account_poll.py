@@ -101,6 +101,7 @@ class OKXAccountPolling:
         self._clock_generation = 0
         self._cancel_read_slots = asyncio.Semaphore(self._urgent_status_workers)
         self._status_reads = {}
+        self._fill_reads = {}
 
     async def _api_get(self, *args, **kwargs):
         if not kwargs.get('is_auth_required'):
@@ -187,6 +188,22 @@ class OKXAccountPolling:
         if late:
             await self._update_orders_fills(late)
 
+    async def _poll_order_fills(self, order):
+        # Lost and regular polls can overlap. Only share an in-flight read
+        # for the same tracker object, never cache its result across polls.
+        identity = id(order)
+        while identity in self._fill_reads:
+            if await asyncio.shield(self._fill_reads[identity]):
+                return
+        done = self._fill_reads[identity] = asyncio.get_running_loop().create_future()
+        completed = False
+        try:
+            await super()._poll_order_fills(order)
+            completed = True
+        finally:
+            del self._fill_reads[identity]
+            done.set_result(completed)
+
     async def _apply_trade_page(self, order, page):
         await self._order_tracker.apply_trade_updates(order, page)
 
@@ -198,7 +215,12 @@ class OKXAccountPolling:
             notifier = self._poll_notifier
             self._status_reads[identity] = False
             try:
-                await super()._update_orders_with_error_handler((order,), error_handler)
+                update = await self._request_order_status(tracked_order=order)
+                if self._order_tracker.fetch_updatable_order(order.client_order_id) is order:
+                    self._order_tracker.process_order_update(update)
+            except Exception as error:
+                if self._order_tracker.fetch_updatable_order(order.client_order_id) is order:
+                    await error_handler(order, error)
             finally:
                 refresh = self._status_reads.pop(identity)
                 if refresh and order.is_open and notifier is self._poll_notifier:

@@ -278,18 +278,19 @@ async def test_recorder_wait_leaves_rest_slot_free(monkeypatch, paused_write):
     monkeypatch.setattr(MarketsRecorder, 'service_recorder_for', lambda market: recorder if market is connector else None)
     connector._request_order_status = AsyncMock(return_value=status)
     connector._all_trade_updates_for_order = AsyncMock(return_value=[fill])
-    connector._order_tracker.apply_trade_update = AsyncMock()
+    connector._order_tracker.apply_trade_updates = AsyncMock(return_value=True)
     other_connector._request_order_status = AsyncMock(return_value=other_status)
     other_connector._all_trade_updates_for_order = AsyncMock(return_value=[])
 
     async def pages(order, *, strict):
         assert strict and order is orders[0]
         yield [fill]
-        assert connector._order_tracker.apply_trade_update.await_count == 1
+        assert connector._order_tracker.apply_trade_updates.await_count == 1
 
     async def blocked(*args, **kwargs):
         entered.set()
         await release.wait()
+        return True
 
     async def apply_status(update, **kwargs):
         if paused_write == 'terminal':
@@ -299,7 +300,7 @@ async def test_recorder_wait_leaves_rest_slot_free(monkeypatch, paused_write):
     connector._trade_update_pages = pages
     connector._order_tracker.process_order_update.side_effect = apply_status
     if paused_write != 'terminal':
-        connector._order_tracker.apply_trade_update.side_effect = blocked
+        connector._order_tracker.apply_trade_updates.side_effect = blocked
     first = asyncio.create_task(BotOwnership._refresh_orders(connector, orders, limiter=limiter))
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -315,5 +316,28 @@ async def test_recorder_wait_leaves_rest_slot_free(monkeypatch, paused_write):
         connector._all_trade_updates_for_order.assert_not_awaited()
         connector._order_tracker.process_order_update.assert_awaited_once_with(status, cleanup_history_checked=True)
     else:
-        connector._order_tracker.apply_trade_update.assert_awaited_once_with(fill)
+        connector._order_tracker.apply_trade_updates.assert_awaited_once_with(order, [fill])
         connector._order_tracker.process_order_update.assert_awaited_once_with(status)
+
+
+@pytest.mark.asyncio
+async def test_readback_rejects_replacement_while_fill_read_is_pending():
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
+    exchange = OkxExchange('', '', '', trading_pairs=[])
+    old = InFlightOrder('same', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100, Decimal('100'),
+                        exchange_order_id='111', initial_state=OrderState.OPEN)
+    new = InFlightOrder('same', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 120, Decimal('100'))
+    tracker = exchange._order_tracker
+    tracker.start_tracking_order(old)
+    exchange._request_order_status = AsyncMock(return_value=OrderUpdate('BTC-USDT', 110, OrderState.OPEN, 'same', '111'))
+
+    async def fills(order, *, reconcile):
+        assert order is old and reconcile
+        tracker.start_tracking_order(new)
+        return []
+
+    exchange._all_trade_updates_for_order = fills
+    with pytest.raises(IOError, match='replaced'):
+        await BotOwnership._refresh_orders(exchange, [old])
+    assert new.current_state is OrderState.PENDING_CREATE and new.exchange_order_id is None

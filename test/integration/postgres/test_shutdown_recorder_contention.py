@@ -48,7 +48,8 @@ def test_stop_gives_an_in_flight_automatic_recovery_read_the_shared_deadline(own
     monkeypatch.setattr('hummingbot.core.automatic_recovery.durable_fills', read)
 
     async def exercise():
-        recovery.task = reading = asyncio.create_task(recovery._read_durable_fills('order', [], missing_ok=True))
+        recovery.task = reading = asyncio.create_task(
+            recovery._read_durable_fills('order', [], market='okx', trade_type='BUY', missing_ok=True))
         stopping = None
         try:
             await asyncio.wait_for(entered.wait(), 2)

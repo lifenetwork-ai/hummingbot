@@ -2235,7 +2235,8 @@ class MarketsRecorder:
                 normalized.append(trade._replace(fill_base_amount=amount, fill_price=price))
             trades = normalized
         with self._sql_manager.get_new_session() as session:
-            return durable_fills(session, order_id, trades, missing_ok=True, market=market.display_name, trade_type=side)
+            return durable_fills(session, order_id, trades, missing_ok=True, market=market.display_name, trade_type=side,
+                                 scope_by_market=not self.durable_position_checkpoints)
 
     async def restored_fills_are_durable(self, market, order):
         durable, cancelled = await self._drain_order_write(partial(
