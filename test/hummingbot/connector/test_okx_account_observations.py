@@ -1,4 +1,5 @@
 import asyncio
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -6,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import pytest_asyncio
 
+from hummingbot.cli.admin_observations import capture_reporting, reporting_view
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
@@ -126,6 +128,10 @@ async def test_signed_wallet_confirms_only_agreeing_private_changes_at_the_same_
     await connector._update_balances()
     assert connector.get_balance('BTC') == Decimal(2)
     assert connector.balance_snapshot.confirmed_times == ({'BTC': 1200} if rest_amount == '2' else {})
+    assert admission_balance(connector, 'BTC').trusted is (rest_amount == '2')
+    assert connector._poll_notifier.full_poll is (rest_amount != '2')
+    await read_wallet(connector, 1400, cash('BTC', rest_amount, 1200))
+    assert admission_balance(connector, 'BTC').spendable(spot=True) == Decimal(rest_amount)
 
 
 @pytest.mark.asyncio
@@ -135,6 +141,11 @@ async def test_same_ms_private_replay_cannot_change_frozen_base_after_a_signed_r
     await private_account_update(connector, dict(uTime='1200', details=[dict(row, frozenBal='0')]))
     assert connector.get_balance('BTC') == Decimal('.8')
     assert connector.get_available_balance('BTC') == Decimal('.5')
+    assert admission_balance(connector, 'BTC').trusted
+    # A newer envelope carrying the same contradictory currency row is not an old replay.
+    await private_account_update(connector, dict(uTime='1400', details=[dict(row, frozenBal='0')]))
+    assert not admission_balance(connector, 'BTC').trusted
+    assert connector._poll_notifier.full_poll
 
 
 @pytest.mark.asyncio
@@ -477,6 +488,83 @@ def assert_quote_blocked(connector):
 
 
 @pytest.mark.asyncio
+async def test_undated_invalid_cash_needs_a_new_signed_read(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    await private_account_update(connector, dict(details=[cash('USDT', 'NaN', '')]))
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+    await private_account_update(connector, dict(details=[cash('USDT', 'NaN', 1050)]))
+    await private_account_update(connector, dict(details=[cash('USDT', 70, 1100)]))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1200, cash('USDT', 5, 1100))
+    assert available_quote(connector) == 5
+
+
+@pytest.mark.asyncio
+async def test_single_detail_and_wallet_stream_enforce_the_same_tie_rule(connector):
+    connector._update_balance_from_details(cash('USDT', 1, 1100))
+    connector._update_balance_from_details(cash('USDT', 100, 1100))
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+
+
+@pytest.mark.asyncio
+async def test_undated_rows_with_the_same_account_time_cannot_disagree(connector):
+    for value in (1, 100):
+        await private_account_update(connector, dict(uTime='1100', details=[cash('USDT', value, '')]))
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('amounts', [(1, 100), (100, 1)])
+@pytest.mark.parametrize('split', [False, True])
+async def test_conflicting_private_wallet_rows_block_in_either_order(connector, amounts, split):
+    await read_wallet(connector, 1000, cash('USDT', 50, 1000))
+    rows = [cash('USDT', value, 1100) for value in amounts]
+    if split:
+        await private_account_update(connector, dict(details=[rows.pop(0)]))
+    await private_account_update(connector, dict(details=[*rows, cash('BTC', 2, 1100)]))
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+    assert admission_balance(connector, 'BTC').spendable(spot=True) == 2
+    await read_wallet(connector, 1200, cash('USDT', 5, 1100))
+    assert available_quote(connector) == 5
+
+
+@pytest.mark.asyncio
+async def test_identical_private_replay_does_not_renew_cash(connector):
+    await private_account_update(connector, dict(details=[cash('USDT', 10, 1100)]))
+    first = connector.account_balance_observations['USDT']
+    await private_account_update(connector, dict(details=[cash('USDT', '10.00', 1100)]))
+    assert connector.account_balance_observations['USDT'] is first
+    assert not connector._poll_notifier.full_poll
+    assert available_quote(connector) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad_row', [cash('USDT', 'NaN', 1100), {}], ids=['asset', 'wallet'])
+async def test_reporting_marks_only_untrusted_cash_stale_until_confirmed(connector, bad_row):
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors={connector.name: connector}), strategy=None)
+
+    def stale_currencies(report):
+        view = reporting_view(dict(database_now=time.time(), owner_uuid='test', heartbeat_age_s=1,
+                                   status=dict(running=True, reporting=report)))
+        balances = {row['currency']: row for row in view['accounts'][0]['balances']}
+        assert set(balances) == {'USDT', 'BTC'}
+        return {asset for asset, row in balances.items() if row['stale']}
+
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000), cash('BTC', 2, 1000))
+    previous = capture_reporting(core, None)
+    await private_account_update(connector, dict(details=[bad_row]))
+    blocked = capture_reporting(core, previous)
+    assert not stale_currencies(previous)
+    assert stale_currencies(blocked) == ({'USDT'} if bad_row else {'USDT', 'BTC'})
+    await read_wallet(connector, 1200, cash('USDT', 5, 1100), cash('BTC', 2, 1000))
+    assert not stale_currencies(capture_reporting(core, blocked))
+
+
+@pytest.mark.asyncio
 async def test_untrusted_wallet_blocks_funding_and_fill_handoff_until_new_evidence(connector):
     await read_wallet(connector, 1000, cash('BTC', 1, 1000), cash('USDT', 100, 1000))
     with admission_snapshot(object()):
@@ -581,11 +669,12 @@ async def test_wallet_resync_retries_a_full_poll_even_with_fill_confirmation_pen
 
 
 @pytest.mark.asyncio
-async def test_wallet_resync_does_not_use_a_pre_fault_zero_confirmation(connector):
+@pytest.mark.parametrize('stamp', [1200, ''])
+async def test_wallet_resync_does_not_use_a_pre_fault_zero_confirmation(connector, stamp):
     await read_wallet(connector, 1000, cash('BTC', 1, 1000))
     now = connector.balance_snapshot.observed_at
     assert BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, now, 5)
-    await private_account_update(connector, dict(details=[cash('USDT', 'NaN', 1200)]))
+    await private_account_update(connector, dict(details=[cash('USDT', 'NaN', stamp)]))
     assert not BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, now, 5)
     await read_wallet(connector, 1300, cash('BTC', 1, 1000))
     now = connector.balance_snapshot.observed_at

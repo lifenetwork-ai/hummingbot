@@ -42,6 +42,17 @@ class _BalanceFault(NamedTuple):
     currency_ms: int
     account_ms: int
     received_ns: int
+    needs_signed_read: bool
+
+
+class _BalanceConflict(ValueError):
+    """Concurrent wallet observations disagree at the same venue time."""
+
+
+def balance_trusted(connector, asset):
+    """Faults apply to a single currency or, for unidentified failures, the whole wallet."""
+    faults = getattr(connector, 'balance_faults', None)
+    return not isinstance(faults, dict) or (None not in faults and asset not in faults)
 
 
 def _currency(detail):
@@ -52,9 +63,19 @@ def _currency(detail):
 def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None):
     faults = connector.balance_faults
     previous = faults.get(asset)
+    if asset in (None, 'USDT'):
+        connector.frozen_quote_observation = None
+    # A later dated fault cannot establish the order of an earlier undated one.
+    needs_signed_read = not (currency_ms or account_ms) or bool(previous and previous.needs_signed_read)
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
-                                  monotonic_ns())
+                                  monotonic_ns(), needs_signed_read)
+
+
+def _request_balance_verification(connector, asset, currency_ms, account_ms):
+    _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms)
+    connector._poll_notifier.set()
+    connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.")
 
 
 def _confirm_wallet(connector):
@@ -198,6 +219,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     if len(present) != len(details) or None in present:
         raise ValueError('Invalid currencies in OKX account balance snapshot')
     confirmed = {}
+    conflicts = {}
     for detail in details:
         asset = detail['ccy']
         require_match = False
@@ -207,7 +229,14 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             if native_ms is None or confirmed_ms is None or native_ms < confirmed_ms:
                 continue
             require_match = native_ms == confirmed_ms
-        if apply_balance_detail(connector, detail, snapshot_ms=snapshot_ms, require_match=require_match):
+        try:
+            accepted = _merge_balance_detail(connector, detail, private=False, snapshot_ms=snapshot_ms,
+                                             require_match=require_match)
+        except _BalanceConflict:
+            # The read began before the conflicting update. It cannot settle this tie.
+            conflicts[asset] = venue_update_ms(detail)
+            continue
+        if accepted:
             _, native_ms = connector.balance_observation_times[asset]
             if native_ms is not None and snapshot_ms is not None and native_ms <= snapshot_ms:
                 confirmed[asset] = native_ms
@@ -241,6 +270,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         current.update(updated)
     live.frozen_quote_observation = connector.frozen_quote_observation
     live.balance_snapshot = connector.balance_snapshot
+    for asset, stamp in conflicts.items():
+        _request_balance_verification(live, asset, stamp, snapshot_ms)
     _confirm_wallet(live)
     _notify_balance_update(live)
 
@@ -258,22 +289,27 @@ def apply_private_account_update(connector, account):
         return
     event_ms = venue_update_ms(account)
     for detail in details:
-        asset = _currency(detail)
-        try:
-            if asset is None:
-                raise ValueError("Missing currency")
-            accepted = apply_balance_detail(connector, detail, event_ms=event_ms)
-        except (KeyError, TypeError, ValueError, ArithmeticError):
-            _invalidate(connector, asset, currency_ms=venue_update_ms(detail) if asset else None, account_ms=event_ms)
-            connector.logger().warning("Invalid OKX wallet currency row. Requesting a signed balance read.")
-            connector._poll_notifier.set()
-            continue
-        fault = connector.balance_faults.get(asset)
-        if accepted and fault and (venue_update_ms(detail) or 0) > max(fault.currency_ms, fault.account_ms) > 0:
-            del connector.balance_faults[asset]
+        apply_balance_detail(connector, detail, event_ms=event_ms)
 
 
-def apply_balance_detail(connector, details, *, snapshot_ms=None, event_ms=None, require_match=False):
+def apply_balance_detail(connector, detail, *, event_ms=None):
+    """Apply one private row, isolating faults so valid siblings can still advance."""
+    asset = _currency(detail)
+    try:
+        if asset is None:
+            raise ValueError("Missing currency")
+        accepted = _merge_balance_detail(connector, detail, private=True, event_ms=event_ms)
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        _request_balance_verification(connector, asset, venue_update_ms(detail) if asset else None, event_ms)
+        return False
+    fault = connector.balance_faults.get(asset)
+    if (accepted and fault and not fault.needs_signed_read
+            and (venue_update_ms(detail) or 0) > max(fault.currency_ms, fault.account_ms)):
+        del connector.balance_faults[asset]
+    return accepted
+
+
+def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, event_ms=None, require_match=False):
     """Publish engine balances and cash evidence from the same accepted currency row."""
     asset = details['ccy']
     native_ms = venue_update_ms(details)
@@ -285,23 +321,28 @@ def apply_balance_detail(connector, details, *, snapshot_ms=None, event_ms=None,
     # An envelope can order undated cash, but cannot attest to the time of a
     # currency change. Keep the last native currency time independent of it.
     undated_through = previous.get('undated_frame_ms', 0)
+    private_tie = private and native_ms is not None and native_ms == previous_ms
     if native_ms is None:
         if event_ms is not None and event_ms < connector._account_update_ms:
             return False
+        private_tie = private and event_ms is not None and event_ms == undated_through
         undated_through = max(undated_through, previous_ms or 0, snapshot.venue_ms)
     if undated_through:
         observed_ms = snapshot_ms or native_ms or event_ms or 0
-        if not observed_ms and previous:
+        if not observed_ms:
             # Retain the last ordered amounts, but this unorderable receipt can
             # no longer prove a fill or frozen collateral. Mark it for concurrent REST reads.
-            connector.account_balance_observations[asset] = previous.copy()
-            connector.balance_observation_times[asset] = (previous_ms, None)
-            if asset == 'USDT':
-                connector.frozen_quote_observation = None
-            _notify_balance_update(connector)
+            if previous:
+                connector.account_balance_observations[asset] = previous.copy()
+                connector.balance_observation_times[asset] = (previous_ms, None)
+                if asset == 'USDT':
+                    connector.frozen_quote_observation = None
+                _notify_balance_update(connector)
+            if private:
+                raise ValueError('Unordered OKX wallet update')
             return False
         if (observed_ms < undated_through or
-                observed_ms == undated_through and (native_ms is None or snapshot_ms is None)):
+                observed_ms == undated_through and not private_tie and (native_ms is None or snapshot_ms is None)):
             return False
     if asset not in connector.account_balance_observations:
         absent_through = max(previous_ms or 0, snapshot.venue_ms)
@@ -327,12 +368,19 @@ def apply_balance_detail(connector, details, *, snapshot_ms=None, event_ms=None,
         frozen = _wallet_amount(details.get('ordFrozen')) if connector.name == 'okx_perpetual' else frozen_balance
     frozen_observation = (frozen, native_ms) if frozen is not None and native_ms else None
     signed_tie = native_ms is not None and native_ms == snapshot.confirmed_times.get(asset) == previous_ms
-    if require_match or (snapshot_ms is None and signed_tie):
+    if private and signed_tie and (event_ms or 0) <= snapshot.venue_ms:
+        # A delayed private frame cannot supersede a completed signed confirmation.
+        _notify_balance_update(connector)
+        return False
+    if require_match or private_tie or (snapshot_ms is None and signed_tie):
         if (any(previous.get(key) != value for key, value in observation.items())
                 or connector._account_balances.get(asset) != total
                 or connector._account_available_balances.get(asset) != available
                 or (asset == 'USDT' and frozen_observation != connector.frozen_quote_observation)):
-            return False  # Conflicting same-ms values need another ordered observation.
+            raise _BalanceConflict('Conflicting same-ms OKX wallet values')
+        if private_tie:
+            _notify_balance_update(connector)
+            return False  # Replaying the same receipt cannot renew its freshness.
     # Receipt time measures freshness. Only the currency's venue update can cover a fill or an order.
     connector.balance_observation_times[asset] = (native_ms or previous_ms, native_ms)
     if asset == 'USDT':

@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
-from hummingbot.connector.okx_account_observations import BalanceSnapshot, PositionConfirmation
+from hummingbot.connector.okx_account_observations import BalanceSnapshot, PositionConfirmation, balance_trusted
 
 
 def _amount(value):
@@ -57,8 +57,6 @@ class BalanceVerifier:
         native = times.get(asset) if isinstance(times, dict) else None
         confirmed = native[1] if isinstance(native, tuple) and len(native) == 2 else None
         snapshot = getattr(connector, 'balance_snapshot', None)
-        faults = getattr(connector, 'balance_faults', None)
-        trusted = not isinstance(faults, dict) or (None not in faults and asset not in faults)
         fields = row if isinstance(row, dict) else {}
         limit = connector.get_available_balance(asset) if admission else None
         frozen = getattr(connector, 'frozen_quote_observation', None) if admission and asset == 'USDT' else None
@@ -66,7 +64,7 @@ class BalanceVerifier:
                    confirmed if type(confirmed) is int and confirmed > 0 else None,
                    snapshot if isinstance(snapshot, BalanceSnapshot) else None, row is not None, limit,
                    frozen if isinstance(frozen, tuple) else None, 'available_cash' in fields,
-                   trusted, time.time() if admission else None)
+                   balance_trusted(connector, asset), time.time() if admission else None)
 
     def fresh(self, now, max_age, *, tolerance=0):
         return (self.trusted and _timestamp(self.observed_at) and _timestamp(now)

@@ -214,6 +214,7 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
 @pytest.mark.parametrize('changed_after_auth', [
     False, True, 'payload', 'stale_balance', 'fee', 'bound', 'stop', 'risk', 'key', 'binding',
     'cash_during_marker', 'frozen_during_marker', 'invalid_during_marker',
+    'undated_during_marker', 'high_last_during_marker', 'low_last_during_marker',
     'aged_during_marker', 'renewed_during_marker', 'expired_during_marker',
 ])
 def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_order, changed_after_auth, monkeypatch):
@@ -281,11 +282,20 @@ def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_
 
         async def interrupt(identity, payload, deadline, prepared, authority, *args):
             await commit(identity, payload, deadline, prepared, authority, *args)
-            if changed_after_auth == 'invalid_during_marker':
+            private_amounts = {
+                'invalid_during_marker': ['NaN'], 'undated_during_marker': ['NaN'],
+                'high_last_during_marker': ['.01', '.5'], 'low_last_during_marker': ['.5', '.01'],
+            }
+            if changed_after_auth in private_amounts:
                 from hummingbot.connector.okx_account_observations import apply_private_account_update
                 stamp = str(exchange.balance_observation_times['BTC'][0] + 1)
-                apply_private_account_update(exchange, dict(uTime=stamp, details=[
-                    dict(ccy='BTC', cashBal='.5', eq='.5', availEq='.5', availBal='NaN', frozenBal='0', uTime=stamp)]))
+                if changed_after_auth == 'undated_during_marker':
+                    stamp = ''
+                with patch('hummingbot.connector.okx_account_observations.time') as clock:
+                    clock.time.return_value = float(authority['database_now'])
+                    apply_private_account_update(exchange, dict(uTime=stamp, details=[
+                        dict(ccy='BTC', cashBal='.5', eq='.5', availEq='.5', availBal=value, frozenBal='0', uTime=stamp)
+                        for value in private_amounts[changed_after_auth]]))
                 return
             if changed_after_auth == 'frozen_during_marker':
                 # Equity stays unchanged, but only .01 BTC remains spendable.

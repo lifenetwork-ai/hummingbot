@@ -493,13 +493,20 @@ collateral require a balance observed within two normal long poll intervals
 (currently 240 seconds). Scoped SELL admission retains its stricter five-second
 limit against the owner clock.
 
-A malformed private currency update leaves the last balance visible but
-blocks its use for spending, collateral and fill handoff. A strictly newer
-valid currency update can restore trust. Ties and missing currencies require
-a signed snapshot requested after the fault. A malformed full REST wallet
-or an unidentified private currency blocks the whole connector wallet until
-a fresh signed read. The connector uses its short poll interval while
-verification is pending, even when position confirmation is already active.
+Invalid private rows and conflicting amounts at the same venue timestamp
+trigger a signed balance read. The affected currency remains visible as
+stale in reporting and cannot fund orders, prove collateral or confirm a
+fill. Identical replays do not refresh the balance's age. A delayed frame
+covered by an already confirmed signed snapshot cannot override that snapshot.
+
+A strictly newer valid currency update can resolve a dated fault. Resolving
+a tie at the same timestamp, proving a currency absent or resolving a fault
+with no timestamps requires a signed read begun after the fault. A REST read
+that conflicts with a concurrent private update cannot resolve that conflict.
+A malformed full REST wallet or an unidentified private currency blocks the
+whole connector wallet until a fresh signed read. The connector uses its
+short poll interval while verification is pending, even when position
+confirmation is already active.
 
 A late local receipt cannot release a cached SELL reservation on its own.
 The currency update

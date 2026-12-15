@@ -1,6 +1,8 @@
 """Read-only projections of connector observations and existing V2 report caches."""
 import json
 
+from hummingbot.connector.okx_account_observations import balance_trusted
+
 # Preserve the existing import while storage uses the neutral projection directly.
 from hummingbot.core.reporting import reporting_view  # noqa: F401
 
@@ -56,7 +58,8 @@ def capture_reporting(core, previous):
             balances = {row["currency"]: row for row in account["balances"]}
             for currency, fields in observations.items():
                 if currency not in balances or fields["observed_at"] >= balances[currency]["observed_at"]:
-                    balances[currency] = dict(currency=currency, connector=name, present_in_latest_snapshot=True, **fields)
+                    balances[currency] = dict(currency=currency, connector=name, **fields,
+                                              present_in_latest_snapshot=balance_trusted(connector, currency))
             account["balances"] = [balances[key] for key in sorted(balances)]
         times = getattr(connector, "position_snapshot_times", {})
         if name == "okx_perpetual" and isinstance(times, dict) and times:
