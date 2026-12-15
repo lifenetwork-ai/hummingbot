@@ -23,12 +23,12 @@ from hummingbot.connector.okx_order_status import (
     OKXFillScopeLimit,
     OKXOrderNotFoundError,
     fill_pages,
-    matches_managed_order_mode,
     matches_order_creation_time,
     order_rejection_reason,
     order_status_data,
     valid_execution_price,
 )
+from hummingbot.connector.okx_order_terms import OrderTerms, trading_mode
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.engine_diagnostics import trace_runtime
 from hummingbot.core.okx_fill_proof import (
@@ -162,31 +162,10 @@ def order_fill_request(connector, order):
     return partial(connector._request_order_fills, order, after=None, limit=FILL_PAGE_SIZE, archive=archive)
 
 
-def _decode_managed_order(connector, order, actual, *, sparse, native_order_type='post_only'):
-    """Only a bound push may omit terms. Present terms must always match the original intent."""
-    perpetual = connector.name == 'okx_perpetual'
-    if (actual.get('clOrdId') != order.client_order_id or not actual.get('ordId')
-            or (sparse and actual['ordId'] != order.exchange_order_id)
-            or (order.exchange_order_id and str(actual['ordId']) != order.exchange_order_id)
-            or (not sparse and ('instId' not in actual or 'side' not in actual))
-            or actual.get('ordType', native_order_type if sparse else None) != native_order_type):
-        raise ForeignOrderProgress('recovery_order_identity_mismatch')
-    if not sparse or 'sz' in actual:
-        size = Decimal(str(actual['sz']))
-        if perpetual:
-            size = connector._format_size_to_amount(order.trading_pair, size)
-        if size != order.amount:
-            raise ForeignOrderProgress('recovery_order_identity_mismatch')
-    if (not sparse or 'px' in actual) and Decimal(str(actual['px'])) != order.price:
-        raise ForeignOrderProgress('recovery_order_identity_mismatch')
-    if not matches_managed_order_mode(actual, order, perpetual=perpetual, sparse=sparse):
-        raise ForeignOrderProgress('recovery_position_side_mismatch' if perpetual else 'recovery_order_identity_mismatch')
-    return decode_order_progress(connector, order, actual)
-
-
-def decode_order_evidence(connector, order, actual, *, native_order_type='post_only'):
+def decode_order_evidence(connector, order, actual, *, native_order_type='post_only', require_mode=False):
     try:
-        return _decode_managed_order(connector, order, actual, sparse=False, native_order_type=native_order_type)
+        return decode_order_progress(connector, order, actual, sparse=False, native_order_type=native_order_type,
+                                     require_mode=require_mode)
     except FillProofError as error:
         raise SubmissionBlocked(str(error)) from error
 
@@ -194,13 +173,13 @@ def decode_order_evidence(connector, order, actual, *, native_order_type='post_o
 def observe_managed_update(connector, order, update):
     """Retain a private or polled observation even while another proof is in flight."""
     raw = (update.misc_updates or {}).get('venue_order')
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or 'accFillSz' not in raw:
         return None
     # A sparse push for an already bound order can disprove a stale poll,
     # but cannot by itself authorize a terminal write.
     sparse = 'sz' not in raw or 'px' not in raw
     try:
-        state, filled = _decode_managed_order(connector, order, raw, sparse=sparse)
+        state, filled = decode_order_progress(connector, order, raw, sparse=sparse, native_order_type='post_only')
     except FillProofError as error:
         if sparse and isinstance(error, ForeignOrderProgress):
             return None
@@ -226,7 +205,7 @@ async def read_terminal_order_history(connector, order):
         created_ms, updated_ms = int(actual['cTime']), int(actual['uTime'])
     except (KeyError, TypeError, ValueError, OverflowError):
         raise SubmissionBlocked('recovery_order_identity_mismatch') from None
-    mode = 'cross' if connector.name == 'okx_perpetual' else 'cash'
+    mode = trading_mode(connector.name == 'okx_perpetual')
     if (actual.get('tdMode') != mode or actual.get('state') not in ('filled', 'canceled', 'mmp_canceled')
             or abs(created_ms - int(order.creation_timestamp * 1000)) > 60000 or updated_ms < created_ms
             or not matches_order_creation_time(actual, order)):
@@ -470,14 +449,13 @@ class AutomaticOrderRecovery:
         if order.client_order_id in self.quarantined:
             raise MarketReadinessBlocked('uncertain_identity_reserved')
         if payload is not None:
-            expected = dict(clOrdId=order.client_order_id, tdMode='cash', ordType='post_only', side='sell',
-                            instId=order.trading_pair)
             try:
                 original = authority['scoped_original_order']
-                if (set(payload) != {*expected, 'px', 'sz'} or any(payload.get(k) != v for k, v in expected.items())
+                terms = OrderTerms.tracked(order, perpetual=False)
+                if (terms.side != 'sell' or terms.native_type != 'post_only'
                         or original['trade_type'] != 'SELL' or original['trading_pair'] != order.trading_pair
                         or Decimal(original['amount']) != order.amount or Decimal(original['price']) != order.price
-                        or Decimal(str(payload['sz'])) != order.amount or Decimal(str(payload['px'])) != order.price):
+                        or not terms.matches_request(connector, order.trading_pair, payload)):
                     raise ValueError
             except (KeyError, ValueError, ArithmeticError, TypeError):
                 raise MarketReadinessBlocked('uncertain_transport_identity_mismatch') from None

@@ -1,8 +1,10 @@
 import sys
 
+from hummingbot.connector import okx_order_terms
 from hummingbot.core.api_throttler.data_types import RateLimit
-from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.data_type.in_flight_order import OrderState
+
+ORDER_TYPE_MAP = okx_order_terms.ORDER_TYPE_MAP
 
 CLIENT_ID_PREFIX = "93027a12dac34fBC"
 MAX_ID_LEN = 32
@@ -86,12 +88,6 @@ ORDER_STATE = {
     "filled": OrderState.FILLED,
     "partially_filled": OrderState.PARTIALLY_FILLED,
     "canceled": OrderState.CANCELED,
-}
-
-ORDER_TYPE_MAP = {
-    OrderType.LIMIT: "limit",
-    OrderType.MARKET: "market",
-    OrderType.LIMIT_MAKER: "post_only",
 }
 
 NO_LIMIT = sys.maxsize

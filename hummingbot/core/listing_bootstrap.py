@@ -7,6 +7,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from hummingbot.connector.okx_order_terms import OrderTerms, instrument_id
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.strategy_v2.utils.quote_guard import QuoteGuardConfig
 
@@ -253,7 +254,7 @@ class ListingBootstrapGuard:
         if original is None:
             # A configured bootstrap leg cannot bypass the pre-intent capture.
             instrument = data.get("instId", "")
-            if any(instrument == policy["trading_pair"] + ("-SWAP" if policy["connector_name"] == "okx_perpetual" else "")
+            if any(instrument == instrument_id(policy["trading_pair"], policy["connector_name"] == "okx_perpetual")
                    for policy in self.policies.values()):
                 raise SubmissionBlocked("bootstrap order identity unavailable")
             return None
@@ -262,12 +263,7 @@ class ListingBootstrapGuard:
         order = connector.in_flight_orders.get(identity)
         if order is None:
             raise SubmissionBlocked("bootstrap tracked order unavailable")
-        instrument = order.trading_pair + ("-SWAP" if name == "okx_perpetual" else "")
-        size = Decimal(str(data.get("sz")))
-        if name == "okx_perpetual":
-            size = connector._format_size_to_amount(order.trading_pair, size)
-        if (data.get("instId") != instrument or data.get("side") != order.trade_type.name.lower()
-                or Decimal(str(data.get("px"))) != order.price or size != order.amount
-                or data.get("ordType") != "post_only"):
+        terms = OrderTerms.tracked(order, perpetual=name == "okx_perpetual")
+        if terms.native_type != "post_only" or not terms.matches_request(connector, order.trading_pair, data):
             raise SubmissionBlocked("bootstrap order payload changed")
         return self._check(connector, order, row, original=deadline)

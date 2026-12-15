@@ -506,7 +506,7 @@ class PerpetualReductionMixin:
             self._quote_reason(reason if reason.startswith('reduction_') else 'proposal_evaluation_unavailable')
             return []
 
-    def reduction_order_valid(self, order, scope):
+    def reduction_order_valid(self, order, scope, *, state=None):
         """Validate exact effect/identity against live resident authority at send."""
         def reject(reason):
             self._reduction_rejection = reason
@@ -521,7 +521,7 @@ class PerpetualReductionMixin:
         if not self.processed_data.get('ready') or not self.market_data_provider.ready:
             return reject('reduction_market_not_ready')
         try:
-            state = self._reduction_runtime()
+            state = self._reduction_runtime() if state is None else state
             row = next((row for row in state.executors if row.config.id == scope.get('id')), None)
             if (row is None or row.applied or order.client_order_id not in row.order_ids
                     or row.status not in (RunnableStatus.NOT_STARTED, RunnableStatus.RUNNING)

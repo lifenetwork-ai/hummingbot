@@ -631,6 +631,36 @@ flushes/bulk writes, including tracking snapshots. A failed fill cannot be follo
 by a committed snapshot claiming it was recorded. Exit and reconcile from durable
 state and exchange fill truth in a fresh service; do not retry/reset that manager.
 
+### OKX order admission and verification
+
+The managed PostgreSQL service checks each new order twice. Both intent
+preparation and the final REST send use `BotOwnership._admit_order`. The
+second check happens after throttling and authentication. Each check gets
+its own `AdmissionSnapshot` for controller membership and reduction state.
+The snapshot expires on exit, including when a callback raises. Do not
+pass a successful decision across an await or reuse it for a retry.
+
+Disconnect closes require the stopped owner's durable cleanup scope.
+After reading that scope, the service rechecks the resident order and
+credential version. A request that changes before the send marker is
+rejected. A change detected after the marker leaves the attempt in
+`possibly_sent` for reconciliation. Never resubmit that identity.
+
+Use `hummingbot/connector/okx_order_terms.py` for native order fields,
+contract conversion and hedge direction. Add new order terms to the
+request builder and verifier together. The evidence available to each
+caller determines which fields it must supply.
+
+| Boundary | Required evidence |
+| --- | --- |
+| Managed send | Exact request fields matching the tracked order and authorized scope. |
+| Private update | Correlated identity and consistent supplied fields. A sparse update alone cannot authorize terminal recovery. |
+| Restart | A zero-fill cancellation also needs an independent empty fill read. |
+| Recovery and Admin | Compare full order terms, state and cumulative fills. Admin reports differences without granting permission to trade. |
+
+Exercise both Spot and Perpetual changes in `test_recovery_exchange.py`,
+`test_automatic_recovery_proof.py` and the PostgreSQL admission tests.
+
 ### OKX fill verification across retries
 
 Spot and Perpetual convert venue rows into `TradeUpdate` values in base units.

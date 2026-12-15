@@ -145,3 +145,53 @@ def test_changed_cleanup_authority_cannot_send_or_create_a_second_close(owned, c
                 connection.execute(update(BotState).values(recovery_state=recovery))
     with pytest.raises((SubmissionBlocked, OwnershipLost)):
         owned.loop.run_until_complete(owned.owner.authorize_rest(request()))
+
+
+@pytest.mark.parametrize('change', ['retired', 'credentials', 'payload'])
+def test_cleanup_rechecks_resident_authority_after_reading_durable_scope(owned, monkeypatch, change):
+    from hummingbot.connector.markets_recorder import MarketsRecorder
+
+    scope, order = prepare(owned)
+    with cleanup_order_scope(scope):
+        owned.owner.before_order(owned.market, order)
+    rest = request()
+    drain = MarketsRecorder._drain_order_write
+    completed = []
+
+    async def interrupt(write):
+        result = await drain(write)
+        if getattr(write, '__name__', '') == 'read_cleanup_scope':
+            completed.append(True)
+            if change == 'retired':
+                del owned.market.in_flight_orders[order.client_order_id]
+            elif change == 'credentials':
+                owned.owner.cleanup_versions[owned.market.name] += 1
+            else:
+                rest.data = request(posSide='short').data
+        return result
+
+    monkeypatch.setattr(MarketsRecorder, '_drain_order_write', staticmethod(interrupt))
+    with pytest.raises(SubmissionBlocked):
+        owned.loop.run_until_complete(owned.owner.authorize_rest(rest))
+    assert completed == [True] and not owned.owner.sent_intents
+    with owned.manager.get_new_session() as session:
+        assert session.get(SubmissionAttempt, order.client_order_id).state == 'prepared'
+
+
+def test_payload_change_during_marker_commit_preserves_uncertainty_without_authorizing_send(owned, monkeypatch):
+    scope, order = prepare(owned)
+    with cleanup_order_scope(scope):
+        owned.owner.before_order(owned.market, order)
+    rest = request()
+    commit = owned.owner._record_send_attempt
+
+    async def interrupt(*args, **kwargs):
+        await commit(*args, **kwargs)
+        rest.data = request(posSide='short').data
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', interrupt)
+    with pytest.raises(SubmissionBlocked, match='payload changed'):
+        owned.loop.run_until_complete(owned.owner.authorize_rest(rest))
+    assert order.client_order_id in owned.owner.sent_intents
+    with owned.manager.get_new_session() as session:
+        assert session.get(SubmissionAttempt, order.client_order_id).state == 'possibly_sent'

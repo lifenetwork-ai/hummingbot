@@ -51,6 +51,7 @@ from hummingbot.connector.okx_order_status import (
     order_update_evidence,
     validate_cleanup_order,
 )
+from hummingbot.connector.okx_order_terms import order_payload
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
@@ -372,25 +373,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if position_action == PositionAction.NIL:
             raise NotImplementedError
         ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
-        data = {
-            "clOrdId": order_id,
-            "tdMode": "cross",
-            "ordType": CONSTANTS.ORDER_TYPE_MAP[order_type],
-            "instId": ex_trading_pair,
-            "side": "buy" if trade_type.name == "BUY" else "sell",
-            "sz": str(self._format_amount_to_size(trading_pair, amount)),
-        }
-        if order_type.is_limit_type():
-            data["px"] = str(price)
-        if self.position_mode == PositionMode.HEDGE:
-            if position_action == PositionAction.OPEN:
-                data["posSide"] = "long" if trade_type is TradeType.BUY else "short"
-            else:
-                data["posSide"] = "short" if trade_type is TradeType.BUY else "long"
-        else:
-            data["posSide"] = "net"
-            if position_action == PositionAction.CLOSE:
-                data["reduceOnly"] = True
+        data = order_payload(order_id, ex_trading_pair, trade_type, order_type, price,
+                             self._format_amount_to_size(trading_pair, amount), perpetual=True,
+                             position_action=position_action, position_mode=self.position_mode)
 
         response = await self._api_post(
             path_url=CONSTANTS.REST_PLACE_ACTIVE_ORDER[CONSTANTS.ENDPOINT],

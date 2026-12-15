@@ -386,3 +386,68 @@ async def test_recovery_checks_terminal_quantity_and_direction(state, status):
         reader.order['sz'] = data['orders'][0]['amount'] = '2'
     with pytest.raises(RecoveryBlocked, match='recovery_order_state_mismatch'):
         await verify_exchange(data, [], {'okx': reader})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('currency', ['base_ccy', 'quote_ccy', None])
+async def test_stopped_recovery_requires_spot_market_size_in_base_currency(currency):
+    data, reader = snapshot(), Reader()
+    data['orders'][0]['order_type'] = 'MARKET'
+    reader.order.update(ordType='market', px='')
+    if currency:
+        reader.order['tgtCcy'] = currency
+    if currency == 'base_ccy':
+        assert (await verify_exchange(data, [], {'okx': reader}))['verified']
+    else:
+        with pytest.raises(RecoveryBlocked, match='recovery_order_state_mismatch'):
+            await verify_exchange(data, [], {'okx': reader})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', [
+    {}, {'clOrdId': 'other'}, {'ordId': 10}, {'ordId': '20'}, {'instId': 'ETH-USDT'}, {'side': 'sell'}, {'ordType': 'market'},
+    {'sz': '2'}, {'px': '101'}, {'tdMode': 'cross'}, {'accFillSz': '.5'}, {'state': 'live'},
+])
+async def test_full_spot_order_terms_agree_across_live_admin_and_stopped_recovery(change):
+    from test.hummingbot.core.test_admin_reconciliation import fixture
+
+    from hummingbot.core.admin_reconciliation import ReconciliationRequest, check_market
+    from hummingbot.core.automatic_recovery import decode_order_evidence, observe_managed_update
+    from hummingbot.core.data_type.common import OrderType, TradeType
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
+    from hummingbot.core.okx_fill_proof import FillProofError, observe_native_progress
+    from hummingbot.core.order_submission_guard import SubmissionBlocked
+
+    reader = Reader()
+    reader.order.update(uTime='2000', **change)
+    failed = bool(change)
+    order = InFlightOrder('a', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal(1), 1, Decimal(100),
+                          exchange_order_id='10')
+    event = OrderUpdate('BTC-USDT', 2, OrderState.FILLED, 'a', '10', {'venue_order': reader.order})
+    if failed:
+        with pytest.raises(FillProofError):
+            observe_native_progress(reader, order, event)
+    else:
+        assert observe_native_progress(reader, order, event) == Decimal(1)
+    for check in (lambda: decode_order_evidence(reader, order, reader.order),
+                  lambda: observe_managed_update(reader, order, event)):
+        if failed:
+            with pytest.raises(SubmissionBlocked):
+                check()
+        else:
+            assert check() is not None
+
+    now, ledger, admin = fixture()
+    ledger['orders'][0].update(id='a', exchange_order_id='10', pair='BTC-USDT', price=Decimal(100), amount=Decimal(1))
+    ledger['fills'][0].update(order_id='a', id='1', price='100', amount='1',
+                              fee={'percent': '0', 'flat_fees': [{'token': 'USDT', 'amount': '.1'}]})
+    admin.exchange_symbol_associated_to_pair.return_value = 'BTC-USDT'
+    admin._request_order_update.return_value['data'] = [reader.order]
+    admin._request_order_fills.return_value['data'] = reader.fills
+    report = await check_market(admin, 'spot', ledger, ReconciliationRequest(market='spot'), (None, False), now)
+    assert (report['state'] == 'matched') == (not failed), report
+    if failed:
+        with pytest.raises(RecoveryBlocked):
+            await verify_exchange(snapshot(), [], {'okx': reader})
+    else:
+        assert (await verify_exchange(snapshot(), [], {'okx': reader}))['verified']

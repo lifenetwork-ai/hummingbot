@@ -30,6 +30,7 @@ from hummingbot.connector.okx_order_status import (
     order_update_evidence,
     validate_cleanup_order,
 )
+from hummingbot.connector.okx_order_terms import order_payload
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -257,19 +258,8 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                            price: Decimal,
                            **kwargs) -> Tuple[str, float]:
 
-        data = {
-            "clOrdId": order_id,
-            "tdMode": "cash",
-            "ordType": CONSTANTS.ORDER_TYPE_MAP[order_type],
-            "side": trade_type.name.lower(),
-            "instId": await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair),
-            "sz": str(amount),
-        }
-        if order_type.is_limit_type():
-            data["px"] = f"{price:f}"
-        else:
-            # Specify that the order quantity for market orders is denominated in base currency
-            data["tgtCcy"] = "base_ccy"
+        instrument = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+        data = order_payload(order_id, instrument, trade_type, order_type, price, amount, perpetual=False)
 
         response = await self._api_request(
             path_url=CONSTANTS.OKX_PLACE_ORDER_PATH,

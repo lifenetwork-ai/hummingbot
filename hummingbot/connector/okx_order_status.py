@@ -6,8 +6,9 @@ from time import monotonic
 from cachetools import TTLCache
 
 from hummingbot.connector.okx_account_observations import venue_update_ms
+from hummingbot.connector.okx_order_terms import hedge_leg, matches_leg, matches_order_identity, valid_native_id
 from hummingbot.connector.trading_rule import s_decimal_max
-from hummingbot.core.data_type.common import PositionAction, PositionMode, TradeType
+from hummingbot.core.data_type.common import PositionAction, PositionMode
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
@@ -99,28 +100,16 @@ def validate_cleanup_order(connector, order, row):
         return
 
     perpetual = connector.name == 'okx_perpetual'
-    instrument = order.trading_pair + ('-SWAP' if perpetual else '')
-    matches = row.get('instId') == instrument and row.get('side') == order.trade_type.name.lower()
-    if perpetual and order.position in (PositionAction.OPEN, PositionAction.CLOSE):
-        long = (order.trade_type == TradeType.BUY) == (order.position == PositionAction.OPEN)
-        matches = matches and row.get('posSide') == ('long' if long else 'short')
+    matches = matches_order_market(row, order, instrument_suffix='-SWAP' if perpetual else '',
+                                   position_mode=PositionMode.HEDGE if perpetual else None)
     if not matches:
         from hummingbot.connector.credential_adapters import CredentialAdapterError
 
         raise CredentialAdapterError('cleanup_order_identity_mismatch', status=409)
 
 
-def _valid_native_id(value):
-    return isinstance(value, str) and bool(value) and value.strip() == value
-
-
 def matches_tracked_order(row, order):
-    native_id, echo = row.get('ordId'), row.get('clOrdId')
-    if not _valid_native_id(native_id):
-        return False
-    if order.exchange_order_id:
-        return native_id == order.exchange_order_id and echo in (None, '', order.client_order_id)
-    return echo == order.client_order_id
+    return matches_order_identity(row, order.client_order_id, order.exchange_order_id, allow_missing_echo=True)
 
 
 def matches_order_market(row, order, *, instrument_suffix='', position_mode=None):
@@ -133,28 +122,9 @@ def matches_order_market(row, order, *, instrument_suffix='', position_mode=None
 
 
 def matches_position_side(row, order, position_mode=None):
-    leg = row.get('posSide')
-    if leg == 'net':
-        return position_mode != PositionMode.HEDGE
-    if position_mode == PositionMode.ONEWAY or leg not in ('long', 'short'):
-        return False
-    if order.position not in (PositionAction.OPEN, PositionAction.CLOSE):
-        return True
-    long = (order.trade_type == TradeType.BUY) == (order.position == PositionAction.OPEN)
-    return leg == ('long' if long else 'short')
-
-
-def matches_managed_order_mode(row, order, *, perpetual, sparse=False, require_mode=False):
-    """An outgoing order must specify its mode. Incoming updates can omit unchanged terms."""
-    mode = 'cross' if perpetual else 'cash'
-    if row.get('tdMode', None if require_mode else mode) != mode:
-        return False
-    if not perpetual:
-        # Cash orders have no hedge leg. A private Spot update can still
-        # carry a placeholder posSide. Never send it on a cash request.
-        return not require_mode or 'posSide' not in row
-    return (order.position in (PositionAction.OPEN, PositionAction.CLOSE)
-            and ((sparse and 'posSide' not in row) or matches_position_side(row, order, PositionMode.HEDGE)))
+    expected = (hedge_leg(order.trade_type.name, order.position.value)
+                if order.position in (PositionAction.OPEN, PositionAction.CLOSE) else None)
+    return matches_leg(row.get('posSide'), expected, position_mode)
 
 
 def matches_order_creation_time(row, order):
@@ -331,7 +301,7 @@ def check_order_submission(response, client_order_id):
     if row.get("clOrdId") != client_order_id:
         raise IOError("OKX order submission returned a different client order ID.")
     envelope, code, native_id = str(response.get("code")), str(row.get("sCode")), row.get("ordId")
-    if envelope == "0" and code == "0" and _valid_native_id(native_id):
+    if envelope == "0" and code == "0" and valid_native_id(native_id):
         return native_id, (venue_update_ms(row, "ts") or 0) / 1000
     if envelope in ("0", "1") and native_id == "":
         if code in _EXPIRED_ORDER_CODES:

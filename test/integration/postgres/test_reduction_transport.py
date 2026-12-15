@@ -149,3 +149,26 @@ def test_close_first_session_cannot_trade_with_only_the_legacy_global_hook(owned
     with pytest.raises(SubmissionBlocked, match='authority is unavailable'):
         admit(owned, connector, config, order)
     assert 'close' not in owned.owner.active_intents
+
+
+@pytest.mark.parametrize('revoke', [True, False])
+def test_each_gate_uses_one_fresh_reduction_snapshot(owned, revoke):
+    from unittest.mock import Mock
+
+    _, controller, connector, state, config, order = prepare(owned)
+    source = Mock(wraps=controller._reduction_runtime_source)
+    controller.bind_reduction_runtime(source)
+    admit(owned, connector, config, order)
+    source.assert_called_once_with()
+    rest, transport = assistant()
+    if revoke:
+        state[0] = type(state[0])(state[0].long, state[0].short, (), True)
+    with session_order_scope('session', 0, level_id=config.level_id, executor=config.model_dump(mode='json')):
+        if revoke:
+            with pytest.raises(SubmissionBlocked):
+                owned.loop.run_until_complete(send(rest, body(order)))
+            transport.call.assert_not_awaited()
+        else:
+            owned.loop.run_until_complete(send(rest, body(order)))
+            transport.call.assert_awaited_once()
+    assert source.call_count == 2

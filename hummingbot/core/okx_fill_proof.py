@@ -1,16 +1,12 @@
 """Shared execution checks for live OKX fills, signed proofs and restoration."""
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
 from hummingbot.connector.okx_account_observations import venue_update_ms
-from hummingbot.connector.okx_order_status import (
-    matches_order_market,
-    matches_position_side,
-    matches_tracked_order,
-    valid_fill_price,
-)
-from hummingbot.core.data_type.common import OrderType, PositionAction
+from hummingbot.connector.okx_order_status import matches_order_market, matches_tracked_order, valid_fill_price
+from hummingbot.connector.okx_order_terms import BASE_CURRENCY, OrderTerms, base_quantity
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode
 from hummingbot.core.data_type.in_flight_order import OrderState, TradeUpdate
 
 
@@ -114,19 +110,14 @@ def recorded_order_state(status, side, amount, filled):
     return None
 
 
-def matches_empty_cancellation(row, *, client_id, exchange_id, instrument, side, order_type,
-                               amount, working_amount, price, mode, leg=None, require_mode=True):
-    """Both startup and recovery need the same zero-execution proof before checking fill history."""
+def matches_empty_cancellation(row, terms: OrderTerms, *, exchange_id, working_amount, require_mode=True):
+    """Check the same immutable terms during cold startup and stopped recovery."""
     try:
         filled = Decimal(str(row.get('accFillSz')))
-        return (row.get('clOrdId') == client_id and row.get('ordId') == exchange_id
-                and row.get('instId') == instrument and row.get('side') == side
-                and row.get('ordType') == order_type and row.get('state') == 'canceled'
-                and row.get('tdMode', None if require_mode else mode) == mode
-                and (leg is None or row.get('posSide') == leg)
-                and valid_order_state('canceled', working_amount, filled) == OrderState.CANCELED
-                and not filled and working_amount == amount and Decimal(str(row.get('px'))) == price)
-    except ArithmeticError:
+        return (bool(exchange_id) and terms.matches_identity(row, exchange_id) and row.get('state') == 'canceled'
+                and not terms.differences(row, working_amount, require_mode=require_mode, require_leg=terms.leg is not None)
+                and valid_order_state('canceled', working_amount, filled) == OrderState.CANCELED and not filled)
+    except (ArithmeticError, ValueError, TypeError):
         return False
 
 
@@ -326,25 +317,38 @@ def order_evidence(order):
     return evidence
 
 
-def decode_order_progress(connector, order, row, *, expected_state=None):
-    """Normalize native quantities and reject contradictory fields even in a sparse push."""
+def decode_order_progress(connector, order, row, *, expected_state=None, native_order_type=None, sparse=True,
+                          require_mode=False):
+    """Verify supplied terms on a push and require complete terms for a signed managed read."""
     perpetual = connector.name == 'okx_perpetual'
-    instrument = order.trading_pair + ('-SWAP' if perpetual else '')
-    side = order.trade_type.name.lower()
-    if row.get('instId', instrument) != instrument or row.get('side', side) != side:
+    terms = OrderTerms.tracked(order, perpetual=perpetual)
+    managed = native_order_type is not None
+    if managed and (not terms.matches_identity(row, order.exchange_order_id) or sparse and not order.exchange_order_id
+                    or terms.native_type != native_order_type):
         raise ForeignOrderProgress('recovery_order_identity_mismatch')
-    if perpetual and 'posSide' in row and not matches_position_side(row, order, getattr(connector, 'order_position_mode', None)):
+    try:
+        size = None
+        if not sparse or 'sz' in row:
+            size = base_quantity(connector, order.trading_pair, row['sz'], perpetual=perpetual)
+        filled = base_quantity(connector, order.trading_pair, row['accFillSz'], perpetual=perpetual)
+        if not filled.is_finite() or not 0 <= filled <= order.amount:
+            raise FillProofError('recovery_order_identity_mismatch')
+        if (not managed and not perpetual and expected_state == OrderState.FILLED and filled < order.amount
+                and row.get('ordType') == 'market' and row.get('tgtCcy') == BASE_CURRENCY and size is not None):
+            terms = replace(terms, amount=_working_amount(order, filled, size))
+        if expected_state == OrderState.FILLED and filled != terms.amount:
+            raise FillProofError('recovery_order_state_invalid')
+        mode = PositionMode.HEDGE if managed else getattr(connector, 'order_position_mode', None)
+        differences = terms.differences(row, size, sparse=sparse, require_mode=require_mode, position_mode=mode)
+    except FillProofError:
+        raise
+    except (KeyError, TypeError, ArithmeticError, ValueError) as exc:
+        raise FillProofError('recovery_order_identity_mismatch') from exc
+    if differences.keys() - {'posSide'}:
+        raise ForeignOrderProgress('recovery_order_identity_mismatch')
+    if perpetual and (managed and terms.leg is None or 'posSide' in differences):
         raise ForeignOrderProgress('recovery_position_side_mismatch')
-    filled = Decimal(str(row['accFillSz']))
-    if perpetual:
-        filled = connector._format_size_to_amount(order.trading_pair, filled)
-    if not filled.is_finite() or not 0 <= filled <= order.amount:
-        raise FillProofError('recovery_order_identity_mismatch')
-    amended = None
-    if (connector.name == 'okx' and expected_state == OrderState.FILLED and filled < order.amount
-            and row.get('ordType') == 'market' and row.get('tgtCcy') == 'base_ccy'):
-        amended = Decimal(str(row['sz']))
-    working_amount = _working_amount(order, filled, amended)
+    working_amount = terms.amount
     fallback = {OrderState.FILLED: 'filled', OrderState.CANCELED: 'canceled'}.get(expected_state)
     state = valid_order_state(row.get('state', fallback), working_amount, filled)
     if state is None or expected_state is not None and state != expected_state:

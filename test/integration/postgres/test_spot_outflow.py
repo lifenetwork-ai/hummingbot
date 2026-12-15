@@ -74,7 +74,8 @@ def test_binding_and_parallel_pre_intent_final_gate_count_one_reservation(owned)
         buy(owned, session, "b")
     assert owned.owner.spot_outflow.status()["reserved_quote"] == Decimal("50.5")
     request = RESTRequest(method=RESTMethod.POST, url="https://www.okx.com/api/v5/trade/order", is_auth_required=True,
-                          data=json.dumps(dict(clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10", tdMode="cash")))
+                          data=json.dumps(dict(clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10",
+                                               tdMode="cash", ordType="post_only")))
     asyncio.run(owned.owner.authorize_rest(request))
     assert owned.owner.spot_outflow.status()["reserved_quote"] == Decimal("50.5")
     assert first.client_order_id in owned.owner.sent_intents
@@ -167,7 +168,8 @@ def test_final_send_rechecks_cashflow_after_a_late_commit_and_unsent_denial_pres
                            trade_fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("21"))]), exchange_trade_id="1")
     owned.recorder._did_fill_order(MarketEvent.OrderFilled.value, owned.market, evt)
     request = RESTRequest(method=RESTMethod.POST, url="https://www.okx.com/api/v5/trade/order", is_auth_required=True,
-                          data=json.dumps(dict(clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10", tdMode="cash")))
+                          data=json.dumps(dict(clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10",
+                                               tdMode="cash", ordType="post_only")))
     with pytest.raises(SubmissionBlocked, match="spot_outflow_limit") as denied:
         asyncio.run(owned.owner.authorize_rest(request))
     assert type(denied.value).__name__ == 'SpotOutflowBlocked'
@@ -895,3 +897,14 @@ def test_late_commit_can_replace_unavailable_rest_only_if_observations_agree(own
     assert owned.loop.run_until_complete(guard.reconcile_terminal()) is not conflict
     assert (item.client_order_id in guard.terminal_pending) is conflict
     assert owned.market._request_order_update.await_count == (2 if conflict else 1)
+
+
+def test_outflow_reservation_requires_exact_maker_payload(owned):
+    session, _ = setup(owned)
+    buy(owned, session)
+    row = owned.owner.check_owner()
+    data = dict(clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10", tdMode="cash")
+    for changed in ({}, {'ordType': 'market'}, {'ordType': 'post_only', 'attachAlgoOrds': []}):
+        with pytest.raises(SubmissionBlocked, match="terms changed"):
+            owned.owner.spot_outflow.authorize({**data, **changed}, row)
+    assert 'a' not in owned.owner.sent_intents

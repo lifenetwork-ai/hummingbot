@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, fill_pages, order_status_data
+from hummingbot.connector.okx_order_terms import OrderTerms
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -38,10 +39,8 @@ OUTFLOW_AUTHORITY_REFRESH_SECONDS = .25
 def _observe_status(connector, order, row):
     from hummingbot.core.automatic_recovery import decode_order_evidence
 
-    if row.get('tdMode') != 'cash':
-        raise ValueError("Incomplete terminal order")
     try:
-        state, amount = decode_order_evidence(connector, order, row)
+        state, amount = decode_order_evidence(connector, order, row, require_mode=True)
     except SubmissionBlocked as error:
         raise ValueError("Terminal order identity/terms mismatch") from error
     return order_evidence(order).observe(row, state, amount)
@@ -358,8 +357,9 @@ class SpotOutflowGuard:
         client_id = data.get("clOrdId")
         if client_id in self.orders:
             connector, order = self.orders[client_id]
-            if (data.get("side") != "buy" or data.get("instId") != order.trading_pair or data.get("tdMode") != "cash"
-                    or Decimal(data.get("sz", "NaN")) != order.amount or Decimal(data.get("px", "NaN")) != order.price):
+            terms = OrderTerms.tracked(order, perpetual=False)
+            if (terms.side != "buy" or terms.native_type != "post_only"
+                    or not terms.matches_request(connector, order.trading_pair, data)):
                 raise SubmissionBlocked("spot_outflow order terms changed after reservation")
             self.before_order(connector, order, row)
         elif data.get("instId") == self.policy["trading_pair"] and data.get("side") == "buy":

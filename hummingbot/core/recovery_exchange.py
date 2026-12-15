@@ -4,6 +4,8 @@ from collections import defaultdict
 from decimal import Decimal
 
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, fill_timestamp_ms, order_status_data
+from hummingbot.connector.okx_order_terms import ORDER_TYPE_MAP, OrderTerms, base_quantity, hedge_leg, instrument_id
+from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.okx_fill_proof import recorded_order_state, valid_order_state
 from hummingbot.core.recovery import MAX_FILLS, RecoveryBlocked, decimal, gather_venue_proof_reads
 from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id, verify_fill_terms
@@ -44,7 +46,8 @@ async def verify_exchange(snapshot, plan, readers):
 
     async def check_order(order):
         reader = readers[order['market']]
-        symbol = order['symbol'] + ('-SWAP' if order['market'] == 'okx_perpetual' else '')
+        perpetual = order['market'] == 'okx_perpetual'
+        symbol = instrument_id(order['symbol'], perpetual)
         params = dict(instId=symbol, clOrdId=order['id'])
         if order['exchange_order_id'] is not None:
             params['ordId'] = order['exchange_order_id']
@@ -56,20 +59,14 @@ async def verify_exchange(snapshot, plan, readers):
             if order['exchange_order_id'] is None and order['last_status'] == 'OrderFailure' and not fills[order['id']]:
                 return
             raise RecoveryBlocked('recovery_order_identity_unproven') from None
-        if (actual.get('clOrdId') != order['id'] or str(actual.get('ordId')) != str(order['exchange_order_id'])
-                or actual.get('instId') != symbol or order['market'] == 'okx' and actual.get('tdMode') != 'cash'):
-            raise RecoveryBlocked('recovery_order_identity_unproven')
         total = sum((decimal(row['amount']) for row in fills[order['id']]), Decimal(0))
-        cumulative = decimal(actual.get('accFillSz'))
-        amount = decimal(actual.get('sz'))
-        if order['market'] == 'okx_perpetual':
-            cumulative = reader._format_size_to_amount(order['symbol'], cumulative)
-            amount = reader._format_size_to_amount(order['symbol'], amount)
+        cumulative = base_quantity(reader, order['symbol'], decimal(actual.get('accFillSz')), perpetual=perpetual)
+        amount = base_quantity(reader, order['symbol'], decimal(actual.get('sz')), perpetual=perpetual)
         side = order.get('side') or (fills[order['id']][0]['trade_type'] if fills[order['id']] else None)
         recorded_amount = decimal(order['amount'])
         status = recorded_order_state(order['last_status'], side, recorded_amount, total)
         if (status not in ('filled', 'canceled') or actual.get('state') != status
-                or cumulative != total or amount != recorded_amount
+                or cumulative != total
                 or valid_order_state(status, amount, cumulative) is None):
             raise RecoveryBlocked('recovery_order_state_mismatch')
         # A missing create event does not prove an order's intended side. For a
@@ -78,18 +75,37 @@ async def verify_exchange(snapshot, plan, readers):
         # independently agree. Preserve the missing side rather than invent it.
         missing_side_without_effects = (side is None and status == 'canceled' and total == 0
                                         and actual.get('side') in ('buy', 'sell'))
-        if (order.get('side_ambiguous') or not missing_side_without_effects
-                and (side not in ('BUY', 'SELL') or actual.get('side') != side.lower())):
+        if order.get('side_ambiguous') or not missing_side_without_effects and side not in ('BUY', 'SELL'):
             raise RecoveryBlocked('recovery_order_identity_unproven')
-        expected_type = {'LIMIT': {'limit'}, 'LIMIT_MAKER': {'post_only'}, 'MARKET': {'market'}}.get(order['order_type'], set())
-        if actual.get('ordType') not in expected_type:
-            raise RecoveryBlocked('recovery_order_state_mismatch')
-        if order['market'] == 'okx_perpetual':
-            legs = {('long' if (fill['trade_type'] == 'BUY') == (fill['position'] == 'OPEN') else 'short')
-                    for fill in fills[order['id']]}
-            if actual.get('tdMode') != 'cross' or actual.get('posSide') not in ('long', 'short') or (legs and legs != {actual['posSide']}):
+        try:
+            native_type = ORDER_TYPE_MAP[OrderType[order['order_type']]]
+        except KeyError:
+            raise RecoveryBlocked('recovery_order_state_mismatch') from None
+        leg = None
+        if perpetual:
+            try:
+                legs = {hedge_leg(fill['trade_type'], fill['position']) for fill in fills[order['id']]}
+                if order.get('position') in ('OPEN', 'CLOSE') and side is not None:
+                    legs.add(hedge_leg(side, order['position']))
+            except (KeyError, ValueError):
+                raise RecoveryBlocked('recovery_position_scope_ambiguous') from None
+            if len(legs) > 1:
                 raise RecoveryBlocked('recovery_position_scope_ambiguous')
-        if order['order_type'] in ('LIMIT', 'LIMIT_MAKER') and decimal(actual.get('px')) != decimal(order['price']):
+            leg = next(iter(legs), None)
+        terms = OrderTerms(order['id'], symbol, actual['side'] if missing_side_without_effects else side.lower(),
+                           native_type, recorded_amount, None if native_type == 'market' else decimal(order['price']),
+                           perpetual, leg)
+        if not order['exchange_order_id'] or not terms.matches_identity(actual, order['exchange_order_id']):
+            raise RecoveryBlocked('recovery_order_identity_unproven')
+        try:
+            differences = terms.differences(actual, amount, require_mode=True)
+        except (ValueError, ArithmeticError):
+            raise RecoveryBlocked('recovery_financial_data_invalid') from None
+        if differences.keys() & {'instId', 'side'} or not perpetual and 'tdMode' in differences:
+            raise RecoveryBlocked('recovery_order_identity_unproven')
+        if differences.keys() & {'tdMode', 'posSide'}:
+            raise RecoveryBlocked('recovery_position_scope_ambiguous')
+        if differences:
             raise RecoveryBlocked('recovery_order_state_mismatch')
 
     ordered = list(orders.values())

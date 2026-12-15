@@ -1,5 +1,8 @@
-from hummingbot.core.data_type.common import OrderType, PositionMode
+from hummingbot.connector import okx_order_terms
+from hummingbot.core.data_type.common import PositionMode
 from hummingbot.core.data_type.in_flight_order import OrderState
+
+ORDER_TYPE_MAP = okx_order_terms.ORDER_TYPE_MAP
 
 # Init connector
 EXCHANGE_NAME = "okx_perpetual"
@@ -28,12 +31,6 @@ POSITION_MODE_API_HEDGE = "long_short_mode"
 POSITION_MODE_MAP = {
     PositionMode.ONEWAY: POSITION_MODE_API_ONEWAY,
     PositionMode.HEDGE: POSITION_MODE_API_HEDGE,
-}
-
-ORDER_TYPE_MAP = {
-    OrderType.LIMIT: "limit",
-    OrderType.MARKET: "market",
-    OrderType.LIMIT_MAKER: "post_only",
 }
 
 GET = "GET"

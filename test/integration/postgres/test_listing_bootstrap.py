@@ -342,3 +342,14 @@ def test_expiry_inside_real_rest_throttle_rejects_unsent_and_allows_cancel(owned
             throttler_limit_id='cancel', is_auth_required=True, data={'clOrdId': 'a', 'instId': 'LIFE-USDT'}))
         assert transport.call.await_count == 1
     assert 'a' not in owned.owner.sent_intents and not owned.store.read()['recovery_state'].get('halt')
+
+
+def test_bootstrap_requires_exact_cash_payload(owned):
+    _, session, controller, guard, _ = setup(owned)
+    session = admit(owned, session, controller, guard)
+    proposal(owned, session)
+    row = owned.owner.check_owner()
+    for changed in ({'tdMode': 'cross'}, {'attachAlgoOrds': []}):
+        with pytest.raises(SubmissionBlocked, match='payload changed'):
+            guard.authorize({**json.loads(request().data), **changed}, row)
+    assert 'a' not in owned.owner.sent_intents

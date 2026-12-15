@@ -12,16 +12,9 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants
-from hummingbot.connector.exchange.okx import okx_constants
 from hummingbot.connector.okx_account_observations import venue_update_ms
-from hummingbot.connector.okx_order_status import (
-    FILL_PAGE_SIZE,
-    OKXFillPageInvalid,
-    OKXFillScopeLimit,
-    fill_pages,
-    matches_position_side,
-)
+from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, OKXFillPageInvalid, OKXFillScopeLimit, fill_pages
+from hummingbot.connector.okx_order_terms import OrderTerms, base_quantity
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
@@ -174,18 +167,16 @@ async def check_market(connector, market, snapshot, request, expected, started_a
                 result["reasons"].append("order_read_unavailable")
                 continue
             actual = response["data"][0]
-            if str(actual.get("ordId")) != str(local["exchange_order_id"]) or actual.get("clOrdId") != local["id"]:
+            perpetual = market == "perpetual"
+            symbol = await connector.exchange_symbol_associated_to_pair(trading_pair=local["pair"])
+            terms = OrderTerms.tracked(order, perpetual=perpetual, symbol=symbol)
+            if not terms.matches_identity(actual, local["exchange_order_id"]):
                 result["differences"].append(_difference("order_identity", local["exchange_order_id"], actual.get("ordId"), **identity))
                 continue
             working = pending_by_id.get(local["id"])
             if not _matches_pending(working, actual):
                 result["reasons"].append("exchange_open_order_conflict")
-            if (market == "perpetual" and (order.position != PositionAction.NIL or "posSide" in actual)
-                    and not matches_position_side(actual, order, getattr(connector, "order_position_mode", None))):
-                result["reasons"].append("order_position_side_conflict")
-            required = ("instId", "side", "sz", "ordType") + (("px",) if order.order_type.is_limit_type() else ())
-            if market == "spot" and order.order_type == OrderType.MARKET:
-                required += ("tgtCcy",)
+            required = terms.required_terms()
             updated_ms = venue_update_ms(actual)
             try:
                 quantity = Decimal(str(actual.get("accFillSz")))
@@ -195,35 +186,26 @@ async def check_market(connector, market, snapshot, request, expected, started_a
                     or any(actual.get(key) in (None, "") for key in required)):
                 result["reasons"].append("order_details_incomplete")
                 continue
-            symbol = await connector.exchange_symbol_associated_to_pair(trading_pair=local["pair"])
-            order_types = okx_constants.ORDER_TYPE_MAP if market == "spot" else okx_perpetual_constants.ORDER_TYPE_MAP
-            working_amount = Decimal(actual["sz"])
-            if market == "perpetual":
-                working_amount = connector._format_size_to_amount(local["pair"], working_amount)
-            terms = [("order_instrument", symbol, actual["instId"]),
-                     ("order_side", order.trade_type.name.lower(), actual["side"]),
-                     ("order_type", order_types[order.order_type], actual["ordType"]),
-                     ("order_quantity", order.amount, working_amount)]
-            if order.order_type.is_limit_type():
-                terms.append(("order_price", order.price, Decimal(actual["px"])))
-            elif market == "spot":
-                # The existing OKX connector always submits market quantities in base currency.
-                terms.append(("order_size_currency", "base_ccy", actual["tgtCcy"]))
-            for kind, recorded, observed in terms:
-                if recorded != observed:
-                    result["differences"].append(_difference(kind, recorded, observed, **identity))
+            working_amount = base_quantity(connector, local["pair"], actual["sz"], perpetual=perpetual)
+            discrepancies = terms.differences(actual, working_amount,
+                                              position_mode=getattr(connector, "order_position_mode", None),
+                                              require_leg=order.position != PositionAction.NIL)
+            if "posSide" in discrepancies:
+                result["reasons"].append("order_position_side_conflict")
+            if "tdMode" in discrepancies:
+                result["reasons"].append("order_mode_conflict")
+            for field, kind in (("instId", "order_instrument"), ("side", "order_side"), ("ordType", "order_type"),
+                                ("sz", "order_quantity"), ("px", "order_price"), ("tgtCcy", "order_size_currency")):
+                if field in discrepancies:
+                    result["differences"].append(_difference(kind, *discrepancies[field], **identity))
             if updated_ms > started_ms:
                 result["reasons"].append("exchange_changed_during_check")
             result["orders_checked"] += 1
             local_fills = {row["id"]: row for row in snapshot["fills"] if row["connector"] == name and row["order_id"] == local["id"]}
             cumulative = sum((Decimal(row["amount"]) for row in local_fills.values()), Decimal(0))
-            if market == "perpetual":
-                quantity = connector._format_size_to_amount(local["pair"], quantity)
+            quantity = base_quantity(connector, local["pair"], quantity, perpetual=perpetual)
             if valid_order_state(actual.get("state"), working_amount, quantity) is None:
                 result["reasons"].append("order_progress_invalid")
-            expected_mode = "cash" if market == "spot" else "cross"
-            if actual.get("tdMode", expected_mode) != expected_mode:
-                result["reasons"].append("order_mode_conflict")
             if cumulative != quantity:
                 result["differences"].append(_difference("order_cumulative", cumulative, quantity, **identity))
             local_status = recorded_order_state(local["status"], order.trade_type.name, order.amount, cumulative)

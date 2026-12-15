@@ -3,6 +3,7 @@ import asyncio
 
 from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants, okx_perpetual_web_utils
 from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_DETAILS_PATH
+from hummingbot.connector.okx_order_terms import OrderTerms, hedge_leg, instrument_id
 from hummingbot.core.okx_fill_proof import matches_empty_cancellation
 from hummingbot.core.recovery import RecoveryBlocked, decimal, gather_venue_proof_batches
 from hummingbot.model.runtime_journal import credential_fingerprint
@@ -82,7 +83,7 @@ async def verify_terminal_orders(snapshot, readers, *, account_proof=None):
                 raise RecoveryBlocked('recovery_terminal_order_unproven')
             return response['data']
 
-        symbol = pair + ('-SWAP' if name == 'okx_perpetual' else '')
+        symbol = instrument_id(pair, name == 'okx_perpetual')
         if candidate.get('attempt_state') == 'prepared':
             # The durable send marker is the primary proof. Also require the
             # stopped account reconciliation and an explicit native not-found.
@@ -113,13 +114,11 @@ async def verify_terminal_orders(snapshot, readers, *, account_proof=None):
             amount = decimal(actual.get('sz'))
             if name == 'okx_perpetual':
                 amount = reader._format_size_to_amount(pair, amount)
-            leg = None
-            if name == 'okx_perpetual':
-                leg = 'long' if (candidate['side'] == 'BUY') == (candidate['position'] == 'OPEN') else 'short'
-            if not matches_empty_cancellation(
-                    actual, client_id=candidate['id'], exchange_id=candidate['exchange_order_id'], instrument=symbol,
-                    side=candidate['side'].lower(), order_type='post_only', amount=decimal(candidate['amount']),
-                    working_amount=amount, price=decimal(candidate['price']), mode='cross' if leg else 'cash', leg=leg):
+            perpetual = name == 'okx_perpetual'
+            leg = hedge_leg(candidate['side'], candidate['position']) if perpetual else None
+            terms = OrderTerms(candidate['id'], symbol, candidate['side'].lower(), 'post_only',
+                               decimal(candidate['amount']), decimal(candidate['price']), perpetual, leg)
+            if not matches_empty_cancellation(actual, terms, exchange_id=candidate['exchange_order_id'], working_amount=amount):
                 raise RecoveryBlocked('recovery_terminal_order_unproven')
             stamp = actual.get('uTime')
             if not isinstance(stamp, str) or not stamp.isdecimal():

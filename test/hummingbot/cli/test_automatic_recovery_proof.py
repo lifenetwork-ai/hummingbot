@@ -18,7 +18,7 @@ from hummingbot.core.automatic_recovery import (
     proof_covers_local,
     read_order_proof,
 )
-from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 
@@ -1046,3 +1046,53 @@ async def test_spot_cash_cancel_does_not_treat_private_feed_pos_side_as_a_swap_l
     row['tdMode'] = 'cross'
     with pytest.raises(SubmissionBlocked, match='recovery_order_identity_mismatch'):
         observe_managed_update(connector, order, update)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side,action,leg', [
+    (TradeType.BUY, PositionAction.OPEN, 'long'), (TradeType.SELL, PositionAction.CLOSE, 'long'),
+    (TradeType.SELL, PositionAction.OPEN, 'short'), (TradeType.BUY, PositionAction.CLOSE, 'short'),
+])
+@pytest.mark.parametrize('change', [{}, {'posSide': 'net'}, {'tdMode': 'cash'}, {'sz': '11'}, {'ordType': 'limit'}])
+async def test_hedge_terms_agree_at_send_push_restart_and_recovery(side, action, leg, change):
+    from hummingbot.connector.okx_order_terms import OrderTerms, order_payload
+    from hummingbot.core.automatic_recovery import decode_order_evidence
+    from hummingbot.core.okx_fill_proof import FillProofError, matches_empty_cancellation, observe_native_progress
+
+    connector, order, row, _ = venue(True)
+    connector._confirmed_position_mode = PositionMode.HEDGE
+    order.position, order.trade_type = action, side
+    order.update_exchange_order_id('venue')
+    row.update(side=side.name.lower(), posSide=leg, tdMode='cross', state='canceled', accFillSz='0')
+    row.update(change)
+    terms = OrderTerms.tracked(order, perpetual=True)
+    request = {k: row[k] for k in ('clOrdId', 'instId', 'side', 'posSide', 'tdMode', 'ordType', 'sz', 'px')}
+    generated = order_payload('client', 'BTC-USDT-SWAP', side, OrderType.LIMIT_MAKER, Decimal('100'), Decimal(10),
+                              perpetual=True, position_action=action, position_mode=PositionMode.HEDGE)
+    assert (generated == request) == (not change)
+    assert terms.matches_request(connector, order.trading_pair, request) == (not change)
+    size = connector._format_size_to_amount(order.trading_pair, Decimal(row['sz']))
+    assert matches_empty_cancellation(row, terms, exchange_id='venue', working_amount=size) == (not change)
+    update = OrderUpdate(order.trading_pair, 1700000001, OrderState.CANCELED, 'client', 'venue', {'venue_order': row})
+    if change:
+        with pytest.raises(SubmissionBlocked):
+            decode_order_evidence(connector, order, row)
+        with pytest.raises(FillProofError):
+            observe_native_progress(connector, order, update)
+    else:
+        assert decode_order_evidence(connector, order, row) == (OrderState.CANCELED, Decimal(0))
+        assert observe_native_progress(connector, order, update) == 0
+
+
+@pytest.mark.asyncio
+async def test_incomplete_private_push_does_not_invalidate_a_signed_observation():
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    connector, order, row, _ = venue(False)
+    order.update_exchange_order_id('venue')
+    event = OrderUpdate(order.trading_pair, 1700000001, OrderState.FILLED, 'client', 'venue', {'venue_order': row})
+    assert observe_managed_update(connector, order, event) is not None
+    before = order_evidence(order).snapshot
+    row.pop('accFillSz')
+    assert observe_managed_update(connector, order, event) is None
+    assert order_evidence(order).snapshot == before

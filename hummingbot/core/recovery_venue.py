@@ -4,6 +4,7 @@ import asyncio
 from hummingbot.connector.credential_adapters import OKXCredentialAdapter
 from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.connector.okx_order_status import valid_execution_price
+from hummingbot.connector.okx_order_terms import hedge_leg, instrument_id
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.recovery import RecoveryBlocked, decimal, gather_venue_proof_reads
 
@@ -18,13 +19,16 @@ def venue_id(raw, field):
 
 def verify_fill_terms(name, raw, order, fill):
     """Check venue terms against the local order even if both fill ledgers agree."""
-    symbol = fill['symbol'] + ('-SWAP' if name == 'okx_perpetual' else '')
+    symbol = instrument_id(fill['symbol'], name == 'okx_perpetual')
     if (raw.get('instId') != symbol or raw.get('side') != fill['trade_type'].lower()
             or raw.get('clOrdId') not in (None, '', order['id']) or order['creation_pending']):
         raise RecoveryBlocked('recovery_order_identity_unproven')
     if name == 'okx_perpetual':
-        leg = 'long' if (fill['trade_type'] == 'BUY') == (fill['position'] == 'OPEN') else 'short'
-        if fill['position'] not in ('OPEN', 'CLOSE') or raw.get('posSide') != leg:
+        try:
+            leg = hedge_leg(fill['trade_type'], fill['position'])
+        except ValueError:
+            raise RecoveryBlocked('recovery_position_scope_ambiguous') from None
+        if raw.get('posSide') != leg:
             raise RecoveryBlocked('recovery_position_scope_ambiguous')
     price = decimal(raw['fillPx'])
     if order['order_type'] in ('LIMIT', 'LIMIT_MAKER'):

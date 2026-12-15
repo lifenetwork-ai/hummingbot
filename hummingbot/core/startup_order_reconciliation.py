@@ -17,6 +17,8 @@ from hummingbot.connector.okx_order_status import (
     matches_tracked_order,
     order_status_data,
 )
+from hummingbot.connector.okx_order_terms import ORDER_TYPE_MAP, OrderTerms, instrument_id
+from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.okx_fill_proof import matches_empty_cancellation
 from hummingbot.core.order_submission_guard import SUPPORTED_CONNECTORS, SubmissionBlocked
 from hummingbot.core.recovery import gather_venue_proof_reads
@@ -61,7 +63,7 @@ def _canceled_without_local_fills(owner, manager, items):
             if any(not value.is_finite() or value <= 0 for value in (Decimal(row.amount), Decimal(row.price))):
                 return None
             result[row.id] = dict(id=row.id, exchange_id=row.exchange_order_id, market=row.market,
-                                  symbol=row.symbol, instrument=row.symbol + ('-SWAP' if row.market == 'okx_perpetual' else ''),
+                                  symbol=row.symbol, instrument=instrument_id(row.symbol, row.market == 'okx_perpetual'),
                                   side='buy' if has_buy else 'sell', amount=Decimal(row.amount),
                                   price=Decimal(row.price), order_type=row.order_type)
     if set(result) != set(ids):
@@ -105,11 +107,10 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
         if local['market'] == 'okx_perpetual':
             size = (perpetual._format_size_to_amount(local['symbol'], size) if perpetual is not None
                     else size * sizes[local['instrument']])
-        if not matches_empty_cancellation(
-                actual, client_id=local['id'], exchange_id=local['exchange_id'], instrument=local['instrument'],
-                side=local['side'], order_type={'LIMIT': 'limit', 'LIMIT_MAKER': 'post_only'}[local['order_type']],
-                amount=local['amount'], working_amount=size, price=local['price'],
-                mode='cross' if local['market'] == 'okx_perpetual' else 'cash', require_mode=False):
+        terms = OrderTerms(local['id'], local['instrument'], local['side'], ORDER_TYPE_MAP[OrderType[local['order_type']]],
+                           local['amount'], local['price'], local['market'] == 'okx_perpetual')
+        if not matches_empty_cancellation(actual, terms, exchange_id=local['exchange_id'], working_amount=size,
+                                          require_mode=False):
             return False
         # Empty cumulative size alone is not sufficient if fill and status views
         # disagree. Any fill or invalid response requires recovery.

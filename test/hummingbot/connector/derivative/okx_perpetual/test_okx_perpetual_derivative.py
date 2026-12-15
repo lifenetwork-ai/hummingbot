@@ -1560,7 +1560,7 @@ class OkxPerpetualDerivativeTests(
                     "px": str(order.price),
                     "sz": str(self._format_amount_to_size(Decimal(order.amount))),
                     "notionalUsd": "",
-                    "ordType": "limit",
+                    "ordType": CONSTANTS.ORDER_TYPE_MAP[order.order_type],
                     "side": order.trade_type.name.lower(),
                     "posSide": "long",
                     "tdMode": "cross",
@@ -1620,7 +1620,7 @@ class OkxPerpetualDerivativeTests(
                     "px": str(order.price),
                     "sz": str(self._format_amount_to_size(Decimal(order.amount))),
                     "notionalUsd": "",
-                    "ordType": "limit",
+                    "ordType": CONSTANTS.ORDER_TYPE_MAP[order.order_type],
                     "side": order.trade_type.name.lower(),
                     "posSide": "long",
                     "tdMode": "cross",
@@ -1679,7 +1679,7 @@ class OkxPerpetualDerivativeTests(
                     "px": str(order.price),
                     "sz": self._format_amount_to_size(Decimal(order.amount)),
                     "notionalUsd": "",
-                    "ordType": "limit",
+                    "ordType": CONSTANTS.ORDER_TYPE_MAP[order.order_type],
                     "side": order.trade_type.name.lower(),
                     "posSide": "short" if (order.trade_type == TradeType.SELL and order.position == PositionAction.OPEN)
                     or (order.trade_type == TradeType.BUY and order.position == PositionAction.CLOSE) else "long",
@@ -2176,9 +2176,9 @@ class OkxPerpetualDerivativeTests(
                     "clOrdId": order.client_order_id,
                     "tag": "",
                     "px": str(order.price) or "",
-                    "sz": str(order.amount),
+                    "sz": str(self._format_amount_to_size(order.amount)),
                     "pnl": "5",
-                    "ordType": "limit",
+                    "ordType": CONSTANTS.ORDER_TYPE_MAP[order.order_type],
                     "side": order.trade_type.name.lower(),
                     "posSide": "short" if (order.trade_type == TradeType.SELL and order.position == PositionAction.OPEN)
                     or (order.trade_type == TradeType.BUY and order.position == PositionAction.CLOSE) else "long",
@@ -2230,7 +2230,6 @@ class OkxPerpetualDerivativeTests(
         resp["data"][0]["state"] = "partially_filled"
         resp["data"][0]["fillSz"] = str(self._format_amount_to_size(self.expected_partial_fill_amount))
         resp["data"][0]["accFillSz"] = str(self._format_amount_to_size(self.expected_partial_fill_amount))
-        resp["data"][0]["sz"] = str(self._format_amount_to_size(self.expected_partial_fill_amount))
         resp["data"][0]["fillPx"] = float(self.expected_partial_fill_price)
         return resp
 

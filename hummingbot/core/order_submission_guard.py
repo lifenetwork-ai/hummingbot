@@ -7,17 +7,60 @@ enabled for the service. Legacy tests/tooling without PG retain existing behavio
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from hummingbot.client.config.runtime_config import postgres_requested
 from hummingbot.core.engine_diagnostics import trace_runtime
 
 _guard = None
+_admission = ContextVar("order_admission", default=None)
 SUPPORTED_CONNECTORS = ("okx", "okx_perpetual")
 MAKER_REPRICE_REASONS = ("exchange_price_limit", "level_price_occupied", "order_size_rejected")
 _session_scope = ContextVar("mm_order_session_scope", default=None)
 _quote_level_scope = ContextVar("mm_order_quote_level", default=None)
 _executor_scope = ContextVar("mm_order_executor", default=None)
+
+
+@dataclass(slots=True)
+class AdmissionSnapshot:
+    """Observations only. A decision is never cached or shared across gates."""
+    order: object = None
+    controllers: tuple | None = None
+    reductions: dict = field(default_factory=dict)
+
+    def resolve(self, load, connector, pair):
+        if self.controllers is None:
+            self.controllers = tuple(load())
+        return next((value for value in self.controllers
+                     if (value.config.connector_name, value.config.trading_pair) == (connector.name, pair)), None)
+
+    def reduction_for(self, controller):
+        key = controller.config.id
+        if key not in self.reductions:
+            self.reductions[key] = controller._reduction_runtime()
+        return self.reductions[key]
+
+
+@contextmanager
+def admission_snapshot(order):
+    """Share observations only across synchronous checks of one order at one gate."""
+    scope = AdmissionSnapshot(order)
+    token = _admission.set(scope)
+    try:
+        yield
+    finally:
+        # A task created during a callback may have inherited the context.
+        # Never let it retain a previous decision's observations.
+        scope.order = None
+        scope.controllers = None
+        scope.reductions.clear()
+        _admission.reset(token)
+
+
+def admission_observations(order):
+    scope = _admission.get()
+    return scope if scope is not None and order is not None and scope.order is order else AdmissionSnapshot(order)
 
 
 @contextmanager

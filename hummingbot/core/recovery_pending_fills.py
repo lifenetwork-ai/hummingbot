@@ -43,12 +43,12 @@ async def verify_pending_fills(snapshot, readers):
                 actual = await read_terminal_order_history(reader, order)
             except IOError:
                 raise RecoveryBlocked('recovery_pending_fills_unproven') from None
-            state, filled = decode_order_evidence(reader.connector, order, actual)
+            state, filled = decode_order_evidence(reader.connector, order, actual, require_mode=True)
         except (OKXOrderNotFoundError, SubmissionBlocked, ValueError, TypeError, KeyError, ArithmeticError):
             raise RecoveryBlocked('recovery_pending_fills_unproven') from None
         except IOError as error:
             raise RecoveryBlocked('recovery_exchange_unavailable') from error
-        if state != OrderState.FILLED or filled != order.executed_amount_base or actual.get('tdMode') != 'cash':
+        if state != OrderState.FILLED or filled != order.executed_amount_base:
             raise RecoveryBlocked('recovery_pending_fills_unproven')
 
     await gather_venue_proof_batches(items, verify, concurrency=MAX_RECOVERY_WORKERS)

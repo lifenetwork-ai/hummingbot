@@ -46,7 +46,7 @@ def current_cleanup_scope():
     return _scope.get()
 
 
-def validate_close(owner, row, connector, order, scope, *, final=False, connection=None):
+def validate_close_scope(owner, row, connector, order, scope):
     owner._check_shutdown()
     operation = (row["recovery_state"] or {}).get("credential_operation") or {}
     now_ms = int(row["database_now"] * 1000)
@@ -64,6 +64,11 @@ def validate_close(owner, row, connector, order, scope, *, final=False, connecti
             or operation.get("affected_versions", {}).get(connector.name) != scope.credential_version
             or not now_ms < scope.deadline_ms <= now_ms + 5000):
         raise SubmissionBlocked("Disconnect close authority is unavailable, expired or changed")
+    return operation
+
+
+def validate_close(owner, row, connector, order, scope, *, final=False, connection=None):
+    operation = validate_close_scope(owner, row, connector, order, scope)
     with (owner.engine.connect() if connection is None else nullcontext(connection)) as connection:
         credential = connection.execute(select(ExchangeCredential.version, ExchangeCredential.state).where(
             ExchangeCredential.bot_id == owner.store.bot_id, ExchangeCredential.exchange == operation.get("exchange"),
@@ -86,11 +91,10 @@ def validate_close(owner, row, connector, order, scope, *, final=False, connecti
 
 
 def validate_payload(connector, order, scope, data):
-    expected = dict(clOrdId=order.client_order_id, instId=scope.pair + "-SWAP", tdMode="cross", ordType="market",
-                    side="sell" if scope.position_side == "LONG" else "buy", posSide=scope.position_side.lower())
-    try:
-        if (set(data) != set(expected) | {"sz"} or any(data.get(key) != value for key, value in expected.items())
-                or connector._format_size_to_amount(scope.pair, Decimal(str(data["sz"]))) != scope.amount):
-            raise ValueError
-    except Exception:
-        raise SubmissionBlocked("Disconnect close payload differs from its durable scope") from None
+    from hummingbot.connector.okx_order_terms import OrderTerms, instrument_id
+
+    terms = OrderTerms(order.client_order_id, instrument_id(scope.pair, True),
+                       'sell' if scope.position_side == 'LONG' else 'buy', 'market', scope.amount, None,
+                       perpetual=True, leg=scope.position_side.lower())
+    if not terms.matches_request(connector, scope.pair, data):
+        raise SubmissionBlocked("Disconnect close payload differs from its durable scope")

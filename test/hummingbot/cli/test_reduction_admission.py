@@ -119,3 +119,67 @@ def test_readiness_uses_one_reduction_snapshot_per_decision():
     source.side_effect = ValueError('reduction_basis_unavailable')
     assert not host.mm_runtime_ready()
     assert source.call_count == 2
+
+
+def test_native_close_uses_one_snapshot_for_reduction_and_joint_risk_checks():
+    from unittest.mock import Mock
+
+    host, controller, connector, _, config, order = closing_host()
+    source = Mock(wraps=controller._reduction_runtime_source)
+    controller.bind_reduction_runtime(source)
+    with session_order_scope('session', 0, level_id=config.level_id, executor=config.model_dump(mode='json')):
+        assert host.mm_runtime_order_ready(connector, order)
+        source.assert_called_once_with()
+        source.side_effect = ValueError('reduction_basis_unavailable')
+        assert not host.mm_runtime_order_ready(connector, order)
+        assert source.call_count == 2
+
+
+def test_admission_snapshot_ends_on_error_even_for_an_inherited_context():
+    from contextvars import copy_context
+
+    from hummingbot.core.order_submission_guard import admission_observations, admission_snapshot
+
+    order = object()
+    with pytest.raises(RuntimeError):
+        with admission_snapshot(order):
+            outer = admission_observations(order)
+            outer.reductions['controller'] = object()
+            assert not admission_observations(object()).reductions
+            with admission_snapshot(order):
+                assert not admission_observations(order).reductions
+            assert admission_observations(order) is outer
+            inherited = copy_context()
+            raise RuntimeError()
+    assert outer.order is None and outer.controllers is None and not outer.reductions
+    assert not admission_observations(order).reductions
+    assert inherited.run(admission_observations, order) is not outer
+
+
+def test_each_boundary_resolves_controller_membership_once_and_never_carries_it_to_send():
+    from unittest.mock import Mock
+
+    from hummingbot.core.order_submission_guard import admission_snapshot
+
+    host, controller, connector, _, config, order = closing_host()
+    host._mm_controllers = Mock(side_effect=[[controller], []])
+    with session_order_scope('session', 0, level_id=config.level_id, executor=config.model_dump(mode='json')):
+        with admission_snapshot(order):
+            assert host.mm_runtime_order_ready(connector, order)
+            host.mm_quote_valid(connector, order)
+            host._mm_controllers.assert_called_once_with()
+        with admission_snapshot(order):
+            assert not host.mm_runtime_order_ready(connector, order)
+            assert host.owner.mm_order_readiness_reason == 'controllers_unavailable'
+    assert host._mm_controllers.call_count == 2
+
+
+def test_insufficient_collateral_fallback_reuses_the_same_reduction_state():
+    from unittest.mock import Mock
+
+    host, controller, *_ = closing_host()
+    host._mm_available_quote = lambda _: Decimal('0')
+    source = Mock(wraps=controller._reduction_runtime_source)
+    controller.bind_reduction_runtime(source)
+    assert host.mm_runtime_ready()
+    source.assert_called_once_with()

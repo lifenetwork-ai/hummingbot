@@ -248,18 +248,31 @@ class ServiceHost:
         # Both adapters may expose the same collateral. Never add them together.
         return min(available)
 
+    @staticmethod
+    def _validate_reduction(controller, order, snapshot):
+        from hummingbot.core.order_submission_guard import current_executor_scope
+        try:
+            state = snapshot.reduction_for(controller)
+        except (ValueError, ArithmeticError, AttributeError, TypeError):
+            controller._reduction_rejection = 'reduction_basis_unavailable'
+            return False
+        return controller.reduction_order_valid(order, current_executor_scope(), state=state)
+
     def mm_quote_valid(self, connector, order):
-        from hummingbot.core.order_submission_guard import QuoteRefreshRequired, SubmissionBlocked
-        controller = next((value for value in self._mm_controllers()
-                           if (value.config.connector_name, value.config.trading_pair) == (connector.name, order.trading_pair)), None)
+        from hummingbot.core.order_submission_guard import (
+            QuoteRefreshRequired,
+            SubmissionBlocked,
+            admission_observations,
+        )
+        snapshot = admission_observations(order)
+        controller = snapshot.resolve(self._mm_controllers, connector, order.trading_pair)
         if controller is None:
             raise SubmissionBlocked("spread_policy_quote_rejected: controller unavailable")
         from hummingbot.core.data_type.common import PositionAction
-        from hummingbot.core.order_submission_guard import current_executor_scope
         reduction = getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first'
         if order.position == PositionAction.CLOSE and not reduction:
             raise SubmissionBlocked('reduction_disabled: managed closing quotes are not enabled')
-        if reduction and not controller.reduction_order_valid(order, current_executor_scope()):
+        if reduction and not self._validate_reduction(controller, order, snapshot):
             raise QuoteRefreshRequired('reduction_quote_rejected: ' + (getattr(controller, '_reduction_rejection', None) or 'authority unavailable'))
         try:
             if controller.config.spread_policy.volatility.defense is not None:
@@ -280,6 +293,7 @@ class ServiceHost:
         from hummingbot.core.data_type.common import OrderType, PositionAction
         from hummingbot.core.order_submission_guard import (
             QuoteRefreshRequired,
+            admission_observations,
             current_executor_scope,
             current_quote_level,
         )
@@ -288,9 +302,8 @@ class ServiceHost:
         if getattr(strategy, 'mm_drawdown_checkpoint_pending', False) is True:
             self.owner.mm_order_readiness_reason = 'drawdown_checkpoint_pending'
             return False
-        controllers = self._mm_controllers()
-        controller = next((value for value in controllers
-                           if (value.config.connector_name, value.config.trading_pair) == (connector.name, order.trading_pair)), None)
+        snapshot = admission_observations(order)
+        controller = snapshot.resolve(self._mm_controllers, connector, order.trading_pair)
         if controller is None:
             self.owner.mm_order_readiness_reason = 'controllers_unavailable'
             return False
@@ -309,13 +322,15 @@ class ServiceHost:
                 return False
         if order.position == PositionAction.CLOSE:
             if (getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) != 'close_first'
-                    or not controller.reduction_order_valid(order, current_executor_scope())):
+                    or not self._validate_reduction(controller, order, snapshot)):
                 self.mm_readiness_reason = getattr(controller, '_reduction_rejection', None) or 'reduction_quote_rejected'
                 self.owner.mm_order_readiness_reason = self.mm_readiness_reason
                 return False
-        return self.mm_runtime_ready(opening=order.position != PositionAction.CLOSE, controllers=controllers)
+        return self.mm_runtime_ready(opening=order.position != PositionAction.CLOSE, controllers=snapshot.controllers,
+                                     snapshot=snapshot)
 
-    def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False, controllers=None, retaining_quotes=False):
+    def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False, controllers=None, retaining_quotes=False,
+                         snapshot=None):
         self.mm_readiness_reason = None
 
         def waiting(reason):
@@ -352,7 +367,9 @@ class ServiceHost:
                 controllers = self._mm_controllers()
             if not controllers:
                 return waiting("controllers_unavailable")
-            reduction_states = {}
+            if snapshot is None:
+                from hummingbot.core.order_submission_guard import AdmissionSnapshot
+                snapshot = AdmissionSnapshot()
             for controller in controllers:
                 if ((controller.config.mm_session_id, controller.config.mm_generation)
                         != (self.mm_session.id, self.mm_session.generation)):
@@ -365,8 +382,7 @@ class ServiceHost:
                 if not controller.market_data_provider.ready:
                     return waiting("market_data_unavailable")
                 if getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first':
-                    state = controller._reduction_runtime()
-                    reduction_states[controller.config.id] = state
+                    state = snapshot.reduction_for(controller)
                     if not controller._within_caps(*controller._reduction_exposure(state)) and (
                             opening or not controller.reduction_ready(state)):
                         return waiting("exposure_limit")
@@ -375,9 +391,9 @@ class ServiceHost:
             from hummingbot.strategy_v2.utils.mm_admission import quote_collateral
             pending_quote = Decimal("0")
             for controller in controllers:
-                if controller.config.id in reduction_states:
+                if controller.config.id in snapshot.reductions:
                     from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import reduction_collateral
-                    state = reduction_states[controller.config.id]
+                    state = snapshot.reduction_for(controller)
                     pending_quote += reduction_collateral(controller._reduction_configs(state), controller._closing_fee,
                                                           include_openings=True)
                     continue
@@ -391,13 +407,13 @@ class ServiceHost:
                 return True
             # The adapters observe the same USDT pool. Limit their combined
             # credit to the smallest observation contributing working orders.
-            credits = [controller.frozen_opening_collateral(reduction_states.get(controller.config.id))
-                       for controller in controllers if controller.executors_info or controller.config.id in reduction_states]
+            credits = [controller.frozen_opening_collateral(snapshot.reductions.get(controller.config.id))
+                       for controller in controllers if controller.executors_info or controller.config.id in snapshot.reductions]
             ceilings = [frozen for credit, frozen in credits if credit > 0]
             if ceilings and pending_quote - min(sum(credit for credit, _ in credits), min(ceilings)) <= available:
                 return True
-            if not opening and any(getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first'
-                                   and controller.reduction_ready() for controller in controllers):
+            if not opening and any(controller.reduction_ready(snapshot.reduction_for(controller))
+                                   for controller in controllers if controller.config.id in snapshot.reductions):
                 return True
             return waiting("insufficient_collateral")
         except ValueError as error:

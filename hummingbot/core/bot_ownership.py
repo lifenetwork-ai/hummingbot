@@ -22,7 +22,6 @@ from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, Timeou
 
 from hummingbot.connector.okx_order_status import (
     OKXPriceLimitOrderRejection,
-    matches_managed_order_mode,
     price_recently_rejected,
     remember_rejected_price,
 )
@@ -1233,8 +1232,76 @@ class BotOwnership:
         self._intent_admission_retry_at = time.monotonic() + INTENT_ADMISSION_RETRY_DELAYS[index]
         self._intent_admission_retry_index = min(index + 1, len(INTENT_ADMISSION_RETRY_DELAYS) - 1)
 
+    def _admit_order(self, row, connector, order, scope, cleanup, *, staged=(), data=None, headers=None):
+        """One synchronous decision per boundary. Never reuse permission across an await."""
+        from hummingbot.core.cleanup_authority import validate_close, validate_close_scope, validate_payload
+        from hummingbot.core.order_submission_guard import admission_snapshot
+
+        sending = data is not None
+        client_id = data['clOrdId'] if sending else order.client_order_id
+        context = deadline = None
+        with admission_snapshot(order):
+            if cleanup is not None:
+                if sending:
+                    # The durable read yielded to the event loop. Recheck its resident inputs.
+                    if (self.cleanup_intents.get(client_id) is not cleanup
+                            or connector.in_flight_orders.get(client_id) is not order):
+                        raise SessionSubmissionBlocked("Disconnect close tracking changed during admission.")
+                    validate_close_scope(self, row, connector, order, cleanup)
+                    validate_payload(connector, order, cleanup, data)
+                else:
+                    validate_close(self, row, connector, order, cleanup)
+            else:
+                if self.runtime_ready_check is not None and not self.runtime_ready_check():
+                    raise SubmissionBlocked("A required runtime task is not healthy.")
+                self._check_mm_authority(row, scope, connector=connector, order=order)
+            recorder = self._order_recorder()
+            if recorder is None:
+                raise SubmissionBlocked("Order submission has no active recorder.")
+            if not sending:
+                if connector.name not in SUPPORTED_CONNECTORS:
+                    raise SubmissionBlocked("This connector has not been verified for the PostgreSQL service.")
+                if recorder.config_file_path != self.config_file_path or connector not in recorder._markets:
+                    raise SubmissionBlocked("The active recorder/configuration does not match the service owner.")
+            self._check_intents(recorder, admitting=not sending, staged=staged, pending=row['pending_intents'])
+            if sending and (client_id not in self.active_intents or client_id in self.sent_intents):
+                raise SubmissionBlocked("Order identity is absent or was already sent; reconcile instead of retrying.")
+            if cleanup is None and self.scoped_recovery_enabled and self.automatic_recovery.active:
+                if order is None:
+                    raise MarketReadinessBlocked('uncertain_order_tracking_unavailable')
+                self.automatic_recovery.authorize_isolated_order(connector, order, payload=data, authority=row)
+            try:
+                if cleanup is None:
+                    if self.listing_bootstrap is not None:
+                        if sending:
+                            deadline = self.listing_bootstrap.authorize(data, row)
+                        else:
+                            self.listing_bootstrap.before_order(connector, order, row)
+                    if self.spot_outflow is not None:
+                        if sending:
+                            self.spot_outflow.authorize(data, row)
+                        else:
+                            self.spot_outflow.before_order(connector, order, row)
+                if sending:
+                    context = self._validate_send_context(row, headers)
+                    if cleanup is None and (self.mm_quote_check is not None
+                                            or (current_executor_scope() or {}).get('mm_session_id') is not None
+                                            or (context.get('executor') or {}).get('mm_session_id') is not None):
+                        if order is None:
+                            raise SubmissionBlocked("Managed order tracking unavailable")
+                        self._validate_mm_transport(context, connector, order, data)
+                if cleanup is None and self.mm_quote_check is not None:
+                    self.mm_quote_check(connector, order)
+            except BaseException:
+                # Only unwind a new, local identity before any durable write.
+                if (not sending and client_id not in self.active_intents and client_id not in self.sent_intents
+                        and not order.exchange_order_id):
+                    self._release_unsent_admission(client_id)
+                raise
+        return recorder, context, deadline
+
     def _prepare_order_intent(self, connector, order, *, staged=(), authority=None):
-        from hummingbot.core.cleanup_authority import current_cleanup_scope, validate_close
+        from hummingbot.core.cleanup_authority import current_cleanup_scope
         from hummingbot.core.order_submission_guard import current_session_scope
         cleanup = current_cleanup_scope()
         row = (self.check_owner(new_risk=cleanup is None, include_pending=True, order_authority=cleanup is None)
@@ -1244,37 +1311,8 @@ class BotOwnership:
         if (connector.in_flight_orders.get(order.client_order_id) is not order
                 or not order.is_pending_create):
             raise SessionSubmissionBlocked("The native order was retired before submission admission.")
-        if cleanup is not None:
-            validate_close(self, row, connector, order, cleanup)
-        if cleanup is None and self.runtime_ready_check is not None and not self.runtime_ready_check():
-            raise SubmissionBlocked("A required runtime task is not healthy.")
         scope = current_session_scope()
-        if cleanup is None:
-            self._check_mm_authority(row, scope, connector=connector, order=order)
-        if connector.name not in SUPPORTED_CONNECTORS:
-            raise SubmissionBlocked("This connector has not been verified for the PostgreSQL service.")
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-        recorder = MarketsRecorder._shared_instance
-        if (recorder is None or recorder.sql_manager.engine is not self.engine
-                or recorder.config_file_path != self.config_file_path or connector not in recorder._markets):
-            raise SubmissionBlocked("The active recorder/configuration does not match the service owner.")
-        self._check_intents(recorder, admitting=True, staged=staged, pending=row['pending_intents'])
-        if cleanup is None and self.scoped_recovery_enabled and self.automatic_recovery.active:
-            self.automatic_recovery.authorize_isolated_order(connector, order, authority=row)
-        try:
-            if cleanup is None and self.listing_bootstrap is not None:
-                self.listing_bootstrap.before_order(connector, order, row)
-            if cleanup is None and self.spot_outflow is not None:
-                self.spot_outflow.before_order(connector, order, row)
-            if cleanup is None and self.mm_quote_check is not None:
-                self.mm_quote_check(connector, order)
-        except BaseException:
-            # Admission has not attempted a durable write or transport. Only
-            # unwind a new local identity, never an existing/acknowledged order.
-            if (order.client_order_id not in self.active_intents and order.client_order_id not in self.sent_intents
-                    and not order.exchange_order_id):
-                self._release_unsent_admission(order.client_order_id)
-            raise
+        recorder, _, _ = self._admit_order(row, connector, order, scope, cleanup, staged=staged)
         # Track the write attempt too: a lost commit acknowledgment still needs
         # a fenced durable rejection before releasing its local reservations.
         self.active_intents.add(order.client_order_id)
@@ -1575,7 +1613,7 @@ class BotOwnership:
             connection.commit()
             return written
 
-    async def _record_send_attempt(self, client_id, data, deadline, context, authority, lease, *, cleanup=None):
+    async def _record_send_attempt(self, client_id, data, deadline, context, authority, lease, cleanup=None):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import active_guard
         from hummingbot.model.runtime_journal import SubmissionAttempt, digest
@@ -1677,17 +1715,14 @@ class BotOwnership:
     @staticmethod
     def _validate_mm_transport(context, connector, order, data):
         """Match the native maker request to the tracked order and its original durable intent."""
+        from hummingbot.connector.okx_order_terms import OrderTerms
         from hummingbot.core.data_type.common import PositionAction
 
         try:
             original = context['order']
             config = context.get('executor')
             perpetual = connector.name == 'okx_perpetual'
-            fields = {'clOrdId', 'tdMode', 'ordType', 'instId', 'side', 'sz', 'px'}
-            size = Decimal(data['sz'])
-            if perpetual:
-                fields.add('posSide')
-                size = connector._format_size_to_amount(order.trading_pair, size)
+            terms = OrderTerms.tracked(order, perpetual=perpetual)
             if config != current_executor_scope():
                 raise ValueError
             if config is not None:
@@ -1698,17 +1733,13 @@ class BotOwnership:
                         or config['type'] != ('order_executor' if closing else 'position_executor')
                         or closing and config.get('position_action') != 'CLOSE'):
                     raise ValueError
-            if (set(data) != fields or not matches_managed_order_mode(data, order, perpetual=perpetual, require_mode=True)
-                    or not perpetual and order.position == PositionAction.CLOSE
-                    or not data['clOrdId'] == original['client_order_id'] == order.client_order_id
+            if (not perpetual and order.position == PositionAction.CLOSE
+                    or original['client_order_id'] != order.client_order_id
                     or original['trading_pair'] != order.trading_pair or original['position'] != order.position.value
-                    or original['trade_type'] != order.trade_type.name or data['side'] != order.trade_type.name.lower()
-                    or data['instId'] != order.trading_pair + ('-SWAP' if perpetual else '')
+                    or original['trade_type'] != order.trade_type.name
                     or original['order_type'] != 'LIMIT_MAKER' or order.order_type != OrderType.LIMIT_MAKER
-                    or data['ordType'] != 'post_only' or not size.is_finite() or size <= 0
-                    or not size == order.amount == Decimal(original['amount'])
-                    or not order.price.is_finite() or order.price <= 0
-                    or not Decimal(data['px']) == order.price == Decimal(original['price'])):
+                    or order.amount != Decimal(original['amount']) or order.price != Decimal(original['price'])
+                    or not terms.matches_request(connector, order.trading_pair, data)):
                 raise ValueError
         except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
             raise SubmissionBlocked('Managed order payload changed or executor authority unavailable') from None
@@ -1936,8 +1967,9 @@ class BotOwnership:
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import active_guard
 
+        payload = getattr(request, "data", None)
         try:
-            data = json.loads(getattr(request, "data", None) or "{}")
+            data = json.loads(payload or "{}")
             if not isinstance(data, dict):
                 raise ValueError
         except (TypeError, ValueError):
@@ -1950,10 +1982,10 @@ class BotOwnership:
             row = await self._read_send_authority(client_id, lease, new_risk=cleanup is None)
             if active_guard() is not self:
                 raise SubmissionBlocked('Trading owner changed while reading final send authority.')
+        connector, order = next(((connector, connector.in_flight_orders[client_id])
+                                 for connector in self.connectors.values() if client_id in connector.in_flight_orders), (None, None))
         if cleanup is not None:
-            from hummingbot.core.cleanup_authority import validate_close, validate_payload
-            connector, order = next(((connector, connector.in_flight_orders[client_id]) for connector in self.connectors.values()
-                                     if client_id in connector.in_flight_orders), (None, None))
+            from hummingbot.core.cleanup_authority import validate_close
             if order is None:
                 raise SubmissionBlocked("Disconnect close tracking is unavailable")
 
@@ -1969,23 +2001,6 @@ class BotOwnership:
                 raise cancelled
             if active_guard() is not self:
                 raise SubmissionBlocked('Trading owner changed while reading the Disconnect close scope.')
-            validate_payload(connector, order, cleanup, data)
-            recorder = MarketsRecorder._shared_instance
-            if recorder is None or recorder.sql_manager.engine is not self.engine:
-                raise SubmissionBlocked("Disconnect close recorder is unavailable")
-            self._check_intents(recorder, pending=row['pending_intents'])
-            if client_id not in self.active_intents or client_id in self.sent_intents:
-                raise SubmissionBlocked("Disconnect close was already sent or needs reconciliation")
-            headers = dict(request.headers or {})
-            headers["expTime"] = str(min(cleanup.deadline_ms, int(headers.get("expTime", cleanup.deadline_ms))))
-            request.headers = headers
-            context = self._validate_send_context(row, headers)
-            await self._record_send_attempt(client_id, data, int(headers['expTime']), context, row, lease, cleanup=cleanup)
-            return None
-        if self.runtime_ready_check is not None and not self.runtime_ready_check():
-            raise SubmissionBlocked("A required runtime task is not healthy.")
-        connector, order = next(((connector, connector.in_flight_orders[client_id])
-                                 for connector in self.connectors.values() if client_id in connector.in_flight_orders), (None, None))
         if (client_id in self.active_intents and client_id not in self.sent_intents
                 and (order is None or not order.is_pending_create and not order.exchange_order_id)):
             # The tracked order can retire during throttle/final admission.
@@ -1993,47 +2008,29 @@ class BotOwnership:
             # the native create handler reject that intent before the
             # global unresolved-intent check can misclassify it as sent.
             raise SessionSubmissionBlocked('The native order was retired before final send authorization.')
-        self._check_mm_authority(row, self.intent_scopes.get(client_id), connector=connector, order=order)
-        recorder = MarketsRecorder._shared_instance
-        if recorder is None:
-            raise SubmissionBlocked("Order submission has no active recorder.")
-        self._check_intents(recorder, pending=row['pending_intents'])
-        if client_id not in self.active_intents or client_id in self.sent_intents:
-            raise SubmissionBlocked("Order identity is absent or was already sent; reconcile instead of retrying.")
-        if self.scoped_recovery_enabled and self.automatic_recovery.active:
-            if order is None:
-                raise MarketReadinessBlocked('uncertain_order_tracking_unavailable')
-            # This gate is after throttling/authentication, before transport.
-            self.automatic_recovery.authorize_isolated_order(connector, order, payload=data, authority=row)
-        bootstrap_deadline = self.listing_bootstrap.authorize(data, row) if self.listing_bootstrap is not None else None
-        if self.spot_outflow is not None:
-            self.spot_outflow.authorize(data, row)
-        context = self._validate_send_context(row, request.headers or {})
-        # The spread policy is optional. Intent identity and native mode are
-        # mandatory even on a profile without a fee floor or volatility guard.
-        if (self.mm_quote_check is not None or (current_executor_scope() or {}).get('mm_session_id') is not None
-                or (context.get('executor') or {}).get('mm_session_id') is not None):
-            if order is None:
-                raise SubmissionBlocked("Managed order tracking unavailable")
-            self._validate_mm_transport(context, connector, order, data)
-            if self.mm_quote_check is not None:
-                self.mm_quote_check(connector, order)
+        if request.data != payload:
+            raise SessionSubmissionBlocked("Order payload changed while reading send authority.")
+        headers = dict(request.headers or {})
+        _, context, bootstrap_deadline = self._admit_order(
+            row, connector, order, self.intent_scopes.get(client_id), cleanup, data=data, headers=headers)
         # OKX's documented expTime deadline also constrains a process paused
         # after this gate but before transport. It does not replace recovery.
-        headers = dict(request.headers or {})
-        stamp = headers.get("OK-ACCESS-TIMESTAMP")
         try:
-            now = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() if stamp else time.time()
-            expiry = int(now * 1000) + 5000
-            if bootstrap_deadline is not None:
-                expiry = min(expiry, int(bootstrap_deadline * 1000))
-            if "expTime" in headers:
-                expiry = min(expiry, int(headers["expTime"]))
-            if row["config_type"] == "mm-session":
-                mm = row["mm_session"]
-                for deadline in (mm['expires_at'], mm['step_expires_at']):
-                    if deadline is not None:
-                        expiry = min(expiry, int(deadline * 1000))
+            if cleanup is not None:
+                expiry = min(cleanup.deadline_ms, int(headers.get('expTime', cleanup.deadline_ms)))
+            else:
+                stamp = headers.get("OK-ACCESS-TIMESTAMP")
+                now = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() if stamp else time.time()
+                expiry = int(now * 1000) + 5000
+                if bootstrap_deadline is not None:
+                    expiry = min(expiry, int(bootstrap_deadline * 1000))
+                if "expTime" in headers:
+                    expiry = min(expiry, int(headers["expTime"]))
+                if row["config_type"] == "mm-session":
+                    mm = row["mm_session"]
+                    for deadline in (mm['expires_at'], mm['step_expires_at']):
+                        if deadline is not None:
+                            expiry = min(expiry, int(deadline * 1000))
         except (ValueError, TypeError):
             raise SubmissionBlocked("Order request expiration header is invalid.") from None
         if after_checkpoint_wait and expiry <= int(float(row["database_now"]) * 1000):
@@ -2045,7 +2042,9 @@ class BotOwnership:
         if order is not None and getattr(order, '_managed_before_transport', False) is True:
             order._managed_before_transport = False
         with submission_timing('final_journal_ms'):
-            await self._record_send_attempt(client_id, data, expiry, context, row, lease)
+            await self._record_send_attempt(client_id, data, expiry, context, row, lease, cleanup)
+        if request.data != payload:
+            raise SessionSubmissionBlocked("Order payload changed while committing the send marker.")
         return None
 
     def _check_mm_authority(self, row, scope, *, connector=None, order=None, submission=True):
