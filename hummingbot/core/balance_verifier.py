@@ -1,5 +1,6 @@
 """Synchronous OKX wallet evidence for managed quotes, fill handoff and recovery."""
 import math
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -18,6 +19,11 @@ def _amount(value):
 
 def _timestamp(value):
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def _wallet_max_age():
+    from hummingbot.connector.exchange_py_base import ExchangePyBase
+    return 2 * ExchangePyBase.LONG_POLL_INTERVAL
 
 
 def _venue_ms(seconds):
@@ -40,6 +46,8 @@ class BalanceVerifier:
     engine_limit: Decimal | None
     frozen_quote: tuple | None
     reports_cash: bool
+    trusted: bool
+    captured_at: float | None
 
     @classmethod
     def capture(cls, connector, asset, *, admission=False):
@@ -49,32 +57,46 @@ class BalanceVerifier:
         native = times.get(asset) if isinstance(times, dict) else None
         confirmed = native[1] if isinstance(native, tuple) and len(native) == 2 else None
         snapshot = getattr(connector, 'balance_snapshot', None)
+        faults = getattr(connector, 'balance_faults', None)
+        trusted = not isinstance(faults, dict) or (None not in faults and asset not in faults)
         fields = row if isinstance(row, dict) else {}
         limit = connector.get_available_balance(asset) if admission else None
         frozen = getattr(connector, 'frozen_quote_observation', None) if admission and asset == 'USDT' else None
         return cls(asset, fields.get('observed_at'), fields.get('cash_balance'), fields.get('available_cash'),
                    confirmed if type(confirmed) is int and confirmed > 0 else None,
                    snapshot if isinstance(snapshot, BalanceSnapshot) else None, row is not None, limit,
-                   frozen if isinstance(frozen, tuple) else None, 'available_cash' in fields)
+                   frozen if isinstance(frozen, tuple) else None, 'available_cash' in fields,
+                   trusted, time.time() if admission else None)
 
     def fresh(self, now, max_age, *, tolerance=0):
-        return _timestamp(self.observed_at) and -tolerance <= now - self.observed_at <= max_age
+        return (self.trusted and _timestamp(self.observed_at) and _timestamp(now)
+                and -tolerance <= now - self.observed_at <= max_age)
 
-    def spendable(self, *, spot, require_cash=False):
+    def _usable(self, now=None, max_age=None):
+        if not self.trusted:
+            return False
+        if self.snapshot is None and not self.reports_cash and max_age is None:
+            return True  # Simulation adapters without native wallet evidence.
+        return self.fresh(self.captured_at if now is None else now,
+                          _wallet_max_age() if max_age is None else max_age)
+
+    def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin
         # equity, which is never additional spending power for a cash order.
         limit = _amount(self.engine_limit)
+        if self.trusted and self.snapshot is not None and not self.present and not require_cash:
+            return Decimal(0)
+        if not self._usable(now, max_age):
+            raise ValueError('account_balance_unavailable')
         if not spot:
             return limit
         if require_cash or self.snapshot is not None or self.reports_cash:
-            if not self.present and not require_cash:
-                return Decimal(0)
             return min(limit, _amount(self.cash), _amount(self.available_cash))
         # Legacy simulation providers only expose engine balances.
         return limit
 
     def frozen_collateral(self):
-        if self.frozen_quote is None or len(self.frozen_quote) != 2:
+        if self.frozen_quote is None or len(self.frozen_quote) != 2 or not self._usable():
             return None
         frozen, updated = self.frozen_quote
         if (not isinstance(frozen, Decimal) or not frozen.is_finite() or frozen <= 0
@@ -84,7 +106,7 @@ class BalanceVerifier:
 
     def covers(self, timestamp, received_ns=0):
         """Receipt time fences freshness. Only venue evidence can cover an execution."""
-        if not _timestamp(timestamp) or timestamp <= 0:
+        if not self.trusted or not _timestamp(timestamp) or timestamp <= 0:
             return False
         ms = _venue_ms(timestamp)
         snapshot = self.snapshot
@@ -102,6 +124,8 @@ class BalanceVerifier:
         base, quote = pair.split('-')
         for asset, spending_side in ((base, TradeType.SELL), (quote, TradeType.BUY)):
             balance = cls.capture(connector, asset)
+            if not balance.trusted:
+                return False
             if not balance.present and side == spending_side and balance.snapshot is not None:
                 if balance.snapshot.confirms_zero(asset, _venue_ms(fill_at), now, max_age, received_ns):
                     continue
@@ -132,13 +156,15 @@ class BalanceVerifier:
             isinstance(confirmation, PositionConfirmation) and 0 < received_ns < confirmation.read_started_ns)
 
 
-def inventory_cash(connector, assets, now, max_age):
+def inventory_cash(connector, assets, now, max_age=None):
     """Optional PMM skew may fall back to neutral, never mask a stale or invalid engine balance."""
     balances = []
+    if max_age is None:
+        max_age = _wallet_max_age()
     for asset in assets:
         _amount(connector.get_balance(asset))
         balance = BalanceVerifier.capture(connector, asset)
-        if balance.observed_at is not None and not balance.fresh(now, max_age, tolerance=1):
+        if not balance.trusted or (balance.observed_at is not None and not balance.fresh(now, max_age, tolerance=1)):
             raise ValueError('account_balance_unavailable')
         balances.append(balance)
     if any(b.observed_at is None for b in balances):

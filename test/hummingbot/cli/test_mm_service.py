@@ -1376,6 +1376,19 @@ async def test_one_market_guard_failure_blocks_both_and_readiness_does_not_advan
 
 
 @pytest.mark.asyncio
+async def test_wallet_resync_wait_reports_balance_reason_and_resumes_without_halt():
+    host, _, provider = await setup_host()
+    host.phase = 'waiting_for_mm_readiness'
+    connector = provider.get_connector_with_fallback('okx')
+    connector.balance_faults = {'USDT': object()}
+    assert not host.mm_runtime_ready()
+    assert host.service_status()['reason_code'] == 'account_balance_unavailable'
+    connector.balance_faults.clear()
+    assert host.mm_runtime_ready()
+    host.owner.require_recovery.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_collateral_readiness_wait_reports_its_actual_reason():
     host, controllers, _ = await setup_host()
     host.phase = "waiting_for_mm_readiness"

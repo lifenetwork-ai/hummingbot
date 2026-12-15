@@ -418,7 +418,8 @@ class ServiceHost:
             return waiting("insufficient_collateral")
         except ValueError as error:
             reason = str(error)
-            return waiting(reason if reason in {'reduction_position_unavailable', 'reduction_basis_unavailable',
+            return waiting(reason if reason in {'account_balance_unavailable',
+                                                'reduction_position_unavailable', 'reduction_basis_unavailable',
                                                 'reduction_runtime_conflict', 'reduction_fee_unavailable',
                                                 'reduction_reservation_limit'} else 'readiness_check_unavailable')
         except Exception:

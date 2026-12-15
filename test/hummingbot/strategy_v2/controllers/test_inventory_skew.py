@@ -260,8 +260,9 @@ def test_malformed_optional_cash_snapshot_cannot_fault_the_controller(optional_m
     assert item.processed_data['inventory_skew']['state'] == 'active'
 
 
-def test_spot_budget_caps_both_sides_by_spendable_cash_without_changing_inventory():
+def test_spot_budget_caps_both_sides_by_spendable_cash_without_changing_inventory(monkeypatch):
     item, exchange, _ = controller()
+    monkeypatch.setattr('hummingbot.core.balance_verifier.time', SimpleNamespace(time=item.market_data_provider.time))
     exchange.account_balance_observations['LIFE']['available_cash'] = Decimal('7')
     exchange.account_balance_observations['USDT']['available_cash'] = Decimal('2')
     budget = item._entry_budget(exchange, exposure=(Decimal(0), Decimal(0)))

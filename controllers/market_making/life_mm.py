@@ -640,9 +640,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         base_asset = self.config.trading_pair.split("-")[0]
-        from hummingbot.connector.exchange_py_base import ExchangePyBase
         now = self.market_data_provider.time()
-        cash = inventory_cash(connector, (base_asset, "USDT"), now, 2 * ExchangePyBase.LONG_POLL_INTERVAL)
+        cash = inventory_cash(connector, (base_asset, "USDT"), now)
         self._inventory_status = dict(state="neutral", reason_code="inventory_skew_unavailable",
                                       scope="account_cash", base_pct=None, valuation_price=None, cash_quote=None, base_cash=None,
                                       range_mode="portfolio_pct" if self.config.inventory_skew.inventory_range_pct is not None else "order_size",

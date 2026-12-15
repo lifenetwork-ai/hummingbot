@@ -9,7 +9,10 @@ import pytest_asyncio
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.core.balance_verifier import BalanceVerifier, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot
+from hummingbot.strategy_v2.utils.mm_admission import available_quote
 
 
 @pytest_asyncio.fixture(params=["spot", "perpetual"])
@@ -452,9 +455,12 @@ async def test_invalid_full_wallet_never_publishes_a_partial_generation(connecto
     assert connector.get_available_balance('BTC') == Decimal('.1')
     assert connector.balance_observation_times['BTC'] == (1000, 1000)
     assert not connector.account_balance_update_event.is_set()
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        available_quote(connector)
     await read_wallet(connector, 2001, cash('BTC', 1, 2001), cash('USDT', 20, 2001))
     assert connector.get_available_balance('BTC') == 1
     assert connector.get_available_balance('USDT') == 20
+    assert available_quote(connector) == 20
     assert connector.account_balance_update_event.is_set()
 
 
@@ -463,3 +469,124 @@ async def test_signed_confirmation_map_is_immutable(connector):
     await read_wallet(connector, 1000, cash('BTC', 1, 1000))
     with pytest.raises(TypeError):
         connector.balance_snapshot.confirmed_times['BTC'] = 2000
+
+
+def assert_quote_blocked(connector):
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        available_quote(connector)
+
+
+@pytest.mark.asyncio
+async def test_untrusted_wallet_blocks_funding_and_fill_handoff_until_new_evidence(connector):
+    await read_wallet(connector, 1000, cash('BTC', 1, 1000), cash('USDT', 100, 1000))
+    with admission_snapshot(object()):
+        assert available_quote(connector) == 100
+    bad = dict(cash('USDT', 80, 1200), availBal='NaN')
+    await private_account_update(connector, dict(uTime='1200', details=[bad, cash('BTC', 2, 1200)]))
+    assert connector.get_available_balance('USDT') == 100
+    assert connector._poll_notifier.full_poll
+    with admission_snapshot(object(), dispatch=True):
+        assert admission_balance(connector, 'BTC').spendable(spot=True) == 2
+        assert_quote_blocked(connector)
+    now = connector.account_balance_observations['BTC']['observed_at']
+    assert not BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, now, 5)
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        inventory_cash(connector, ('BTC', 'USDT'), now, 5)
+    for stamp in (1100, 1200):
+        await private_account_update(connector, dict(uTime=str(stamp), details=[cash('USDT', 99, stamp)]))
+        assert_quote_blocked(connector)
+    await private_account_update(connector, dict(uTime='1300', details=[cash('USDT', 4, 1300)]))
+    assert available_quote(connector) == 4
+
+
+@pytest.mark.asyncio
+async def test_untrusted_wallet_requires_new_evidence_not_an_inflight_reply(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+
+    async def read(**kwargs):
+        await private_account_update(connector, dict(uTime='1200', details=[cash('USDT', 'NaN', 1200)]))
+        return dict(code='0', data=[dict(uTime='1200', details=[cash('USDT', 90, 1200)])])
+
+    connector._api_get = connector._api_request = AsyncMock(side_effect=read)
+    await connector._update_balances()
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1300, cash('USDT', 99, 1100))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1400, cash('USDT', 3, 1200))
+    assert available_quote(connector) == 3
+
+
+@pytest.mark.asyncio
+async def test_untrusted_wallet_unknown_currency_requires_full_resync(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    await private_account_update(connector, dict(uTime='1200', details=[{}]))
+    await private_account_update(connector, dict(uTime='1300', details=[cash('USDT', 99, 1300)]))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1400, cash('USDT', 5, 1400))
+    assert available_quote(connector) == 5
+
+
+@pytest.mark.asyncio
+async def test_untrusted_wallet_missing_signed_data_cannot_reuse_previous_cash(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    connector._api_get = connector._api_request = AsyncMock(return_value={'code': '0'})
+    with pytest.raises(ValueError, match='Incomplete OKX account balance snapshot'):
+        await connector._update_balances()
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1300, cash('USDT', 10, 1300))
+    assert available_quote(connector) == 10
+
+
+@pytest.mark.asyncio
+async def test_untrusted_wallet_signed_row_cannot_be_repaired_with_older_currency_evidence(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    with pytest.raises(ValueError, match='Invalid OKX wallet amount'):
+        await read_wallet(connector, 1500, cash('USDT', 'NaN', 1200))
+    await read_wallet(connector, 1600, cash('USDT', 80, 1100))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1700, cash('USDT', 10, 1200))
+    assert available_quote(connector) == 10
+
+
+@pytest.mark.asyncio
+async def test_expired_wallet_cannot_fund_orders_or_supply_frozen_collateral(connector, monkeypatch):
+    await read_wallet(connector, 1000, dict(cash('USDT', 50, 1000), frozenBal='5', ordFrozen='5'))
+    assert available_quote(connector) == 50
+    assert admission_balance(connector, 'USDT').frozen_collateral() == (5, 1000)
+    later = connector.balance_snapshot.observed_at + 3600
+    monkeypatch.setattr(okx_account_observations.time, 'time', lambda: later)
+    assert_quote_blocked(connector)
+    assert admission_balance(connector, 'USDT').frozen_collateral() is None
+    await read_wallet(connector, 2000, cash('USDT', 10, 2000))
+    assert available_quote(connector) == 10
+
+
+@pytest.mark.asyncio
+async def test_wallet_resync_retries_a_full_poll_even_with_fill_confirmation_pending(connector):
+    connector._user_stream_tracker = SimpleNamespace(last_recv_time=12)
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    assert connector._get_poll_interval(12) == connector.LONG_POLL_INTERVAL
+    await private_account_update(connector, dict(details=[cash('USDT', 'NaN', 1200)]))
+    connector._poll_notifier.clear()
+    await read_wallet(connector, 1100, cash('USDT', 80, 1100))
+    assert_quote_blocked(connector)
+    assert connector._get_poll_interval(12) == connector.SHORT_POLL_INTERVAL
+    connector._fill_confirmation_pending = True
+    connector._last_timestamp = 11
+    connector._notify_status_poll(12)
+    assert connector._poll_notifier.full_poll
+    await read_wallet(connector, 1300, cash('USDT', 50, 1300))
+    connector._fill_confirmation_pending = False
+    assert connector._get_poll_interval(12) == connector.LONG_POLL_INTERVAL
+
+
+@pytest.mark.asyncio
+async def test_wallet_resync_does_not_use_a_pre_fault_zero_confirmation(connector):
+    await read_wallet(connector, 1000, cash('BTC', 1, 1000))
+    now = connector.balance_snapshot.observed_at
+    assert BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, now, 5)
+    await private_account_update(connector, dict(details=[cash('USDT', 'NaN', 1200)]))
+    assert not BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, now, 5)
+    await read_wallet(connector, 1300, cash('BTC', 1, 1000))
+    now = connector.balance_snapshot.observed_at
+    assert BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, now, 5)

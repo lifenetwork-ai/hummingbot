@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hummingbot.connector.okx_account_observations import BalanceSnapshot, apply_private_account_update
 from hummingbot.connector.okx_order_status import remember_rejected_price
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
@@ -197,24 +198,34 @@ def test_native_creator_retires_only_its_own_confirmed_marker_on_handoff(owned, 
 
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(owned, monkeypatch, side):
+@pytest.mark.parametrize('change', ['frozen', 'expired', 'invalid'])
+def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(owned, monkeypatch, side, change):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
     rest, transport = assistant()
     asset = 'USDT' if side == TradeType.BUY else order.trading_pair.split('-')[0]
+    connector.balance_snapshot = BalanceSnapshot()
+    connector.balance_faults = {}
+    connector.balance_observation_times = {}
+    connector._account_equity_version = (0, None)
     connector.account_balance_observations = {
         token: dict(cash_balance=Decimal('10000'), available_cash=Decimal('10000'), observed_at=time.time())
         for token in order.trading_pair.split('-')}
     commit = owned.owner._record_send_attempt
 
-    async def freeze(*args, **kwargs):
+    async def change_wallet(*args, **kwargs):
         await commit(*args, **kwargs)
-        connector.account_balance_observations[asset]['available_cash'] = Decimal(0)
+        if change == 'frozen':
+            connector.account_balance_observations[asset]['available_cash'] = Decimal(0)
+        elif change == 'expired':
+            connector.account_balance_observations[asset]['observed_at'] -= 3600
+        else:
+            apply_private_account_update(connector, dict(details=[dict(ccy=asset, cashBal='NaN', uTime='1000')]))
 
-    monkeypatch.setattr(owned.owner, '_record_send_attempt', freeze)
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', change_wallet)
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
         owned.owner.before_order(connector, order)
         with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
             owned.loop.run_until_complete(send(rest, data))
     transport.call.assert_not_awaited()
-    assert connector.account_balance_observations[asset]['available_cash'] == 0
+    assert connector.account_balance_observations[asset]['available_cash'] == (0 if change == 'frozen' else 10000)

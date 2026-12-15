@@ -1,5 +1,6 @@
 """Wallet rules must agree across the controller, service and final send gate."""
 import ast
+import time
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from hummingbot.strategy_v2.utils.mm_admission import available_quote
 def wallet():
     return SimpleNamespace(name='okx', get_available_balance=Mock(return_value=Decimal(80)),
                            balance_snapshot=BalanceSnapshot(), account_balance_observations={
-                               'USDT': dict(cash_balance=Decimal(100), available_cash=Decimal(60), observed_at=101)})
+                               'USDT': dict(cash_balance=Decimal(100), available_cash=Decimal(60), observed_at=time.time())})
 
 
 def test_one_wallet_observation_per_gate_and_connector_then_fresh_dispatch():
@@ -57,7 +58,7 @@ def test_managed_admission_does_not_reimplement_wallet_reads(module):
     path = Path(__file__).resolve().parents[3] / module
     tree = ast.parse(path.read_text())
     raw = {'get_available_balance', 'account_balance_observations', 'balance_observation_times',
-           '_account_available_balances', 'balance_snapshot', 'frozen_quote_observation'}
+           '_account_available_balances', 'balance_snapshot', 'balance_faults', 'frozen_quote_observation'}
     violations = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in raw:

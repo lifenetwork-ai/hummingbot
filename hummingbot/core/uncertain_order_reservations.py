@@ -140,10 +140,8 @@ def authorize_cash_sell(connector, order, base_holds, *, now, max_age, owner=Non
         raise MarketReadinessBlocked('uncertain_order_risk_paused')
     base = order.trading_pair.split('-')[0]
     balance = admission_balance(connector, base)
-    if not balance.fresh(now, max_age):
-        raise MarketReadinessBlocked('uncertain_balance_unavailable')
     try:
-        cash = balance.spendable(spot=True, require_cash=True)
+        cash = balance.spendable(spot=True, require_cash=True, now=now, max_age=max_age)
     except ValueError:
         raise MarketReadinessBlocked('uncertain_balance_unavailable') from None
     reserved = base_holds.get(base, ZERO)

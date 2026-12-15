@@ -60,6 +60,7 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
         native = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline',
                              trading_pairs=[pair])
         native._set_current_timestamp(1003)
+        monkeypatch.setattr('hummingbot.core.balance_verifier.time', SimpleNamespace(time=lambda: native.current_timestamp))
         native._set_trading_pair_symbol_map(bidict({pair: pair}))
         if btc_edge:
             native._trading_rules[pair] = state.connector.trading_rules[pair]

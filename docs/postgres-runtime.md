@@ -488,9 +488,21 @@ Stop and owner handoff. Neither 50013 nor 51603 releases their reservations.
 Each admission check captures one immutable balance per connector and currency.
 Dispatch captures balances again after the send marker commits. For OKX Spot,
 the spending ceiling is the lowest of the engine limit, cash balance and
-available cash. Perpetual orders use the margin limit. A malformed REST
-currency row prevents publication of the new wallet. A late local receipt
-cannot release a cached SELL reservation on its own. The currency update
+available cash. Perpetual orders use the margin limit. Admission and frozen
+collateral require a balance observed within two normal long poll intervals
+(currently 240 seconds). Scoped SELL admission retains its stricter five-second
+limit against the owner clock.
+
+A malformed private currency update leaves the last balance visible but
+blocks its use for spending, collateral and fill handoff. A strictly newer
+valid currency update can restore trust. Ties and missing currencies require
+a signed snapshot requested after the fault. A malformed full REST wallet
+or an unidentified private currency blocks the whole connector wallet until
+a fresh signed read. The connector uses its short poll interval while
+verification is pending, even when position confirmation is already active.
+
+A late local receipt cannot release a cached SELL reservation on its own.
+The currency update
 must cover the execution on OKX. For an equal millisecond, the signed read
 must confirm that currency timestamp and have started after the fill arrived.
 

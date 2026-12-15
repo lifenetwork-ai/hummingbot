@@ -9,8 +9,6 @@ import pytest
 import pytest_asyncio
 
 from controllers.market_making.life_mm import LifeMMController
-from hummingbot.client.config.client_config_map import ClientConfigMap
-from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_account_observations import apply_private_account_update
 from hummingbot.core import engine_diagnostics
@@ -27,7 +25,7 @@ async def entry_account(monkeypatch):
         'connector_name': 'okx', 'mm_session_id': 'cash-session', 'mm_generation': 1})
     executor.connectors = {'okx': next(iter(executor.connectors.values()))}
     executor.get_in_flight_order = lambda *args: order
-    exchange = OkxExchange(ClientConfigAdapter(ClientConfigMap()), 'offline-key', 'offline-secret', 'offline-pass',
+    exchange = OkxExchange('offline-key', 'offline-secret', 'offline-pass',
                            trading_pairs=['LIFE-USDT'], trading_required=False)
     exchange.account_balance_observations = {
         asset: dict(cash_balance=Decimal('100'), observed_at=1) for asset in ('LIFE', 'USDT')}

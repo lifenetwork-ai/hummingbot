@@ -37,6 +37,44 @@ class BalanceSnapshot:
                 and now - self.observed_at <= max_age)
 
 
+class _BalanceFault(NamedTuple):
+    """A bad currency update, or an unreadable whole wallet (key None)."""
+    currency_ms: int
+    account_ms: int
+    received_ns: int
+
+
+def _currency(detail):
+    asset = detail.get('ccy') if isinstance(detail, dict) else None
+    return asset if isinstance(asset, str) and asset and asset.strip() == asset else None
+
+
+def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None):
+    faults = connector.balance_faults
+    previous = faults.get(asset)
+    faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
+                                  max(account_ms or 0, previous.account_ms if previous else 0),
+                                  monotonic_ns())
+
+
+def _confirm_wallet(connector):
+    """Only a signed read begun after the fault can resolve ties, omissions or unknown assets."""
+    snapshot = connector.balance_snapshot
+    if snapshot.observed_at is None:
+        return
+    for asset, fault in tuple(connector.balance_faults.items()):
+        if (snapshot.read_started_ns <= fault.received_ns
+                or snapshot.venue_ms < max(fault.account_ms, fault.currency_ms)):
+            continue
+        if asset is not None:
+            if asset in snapshot.currencies:
+                if snapshot.confirmed_times.get(asset, -1) < fault.currency_ms:
+                    continue
+            elif asset in connector.account_balance_observations:
+                continue  # The merge preserved a concurrent private row.
+        del connector.balance_faults[asset]
+
+
 def account_identity(connectors):
     """Read the already-observed common OKX account; never make another request."""
     identities = {(getattr(connector, 'account_uid', None), getattr(connector, 'trading_environment', None))
@@ -99,16 +137,26 @@ async def refresh_account_balances(connector, request):
     equity_version = connector._account_equity_version
     started_ns = monotonic_ns()
     response = await request
-    if response['code'] != '0':
-        raise IOError(response['msg'])
-    accounts = response['data']
+    if isinstance(response, dict) and 'code' in response and response['code'] != '0':
+        raise IOError(response.get('msg', 'OKX account balance request failed'))
+    accounts = response.get('data') if isinstance(response, dict) and response.get('code') == '0' else None
     if (not isinstance(accounts, list) or len(accounts) != 1 or not isinstance(accounts[0], dict)
             or not isinstance(accounts[0].get('details'), list)):
+        _invalidate(connector)
         raise ValueError('Incomplete OKX account balance snapshot')
     account = accounts[0]
     snapshot_ms = venue_update_ms(account)
     if snapshot_ms is None or snapshot_ms >= connector.balance_snapshot.venue_ms:
-        _merge_balance_snapshot(connector, account['details'], before, snapshot_ms, started_ns)
+        try:
+            _merge_balance_snapshot(connector, account['details'], before, snapshot_ms, started_ns)
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            # The entire response was discarded, including otherwise valid changes.
+            _invalidate(connector, account_ms=snapshot_ms)
+            for row in account['details']:
+                asset = _currency(row)
+                if asset and (stamp := venue_update_ms(row)):
+                    _invalidate(connector, asset, currency_ms=stamp, account_ms=snapshot_ms)
+            raise
         if snapshot_ms is not None:
             connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
     if connector._trading_required:
@@ -146,8 +194,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         return (observations.get(asset) is not before.get(asset)
                 or newer_account and (asset in before or asset in observations))
 
-    present = frozenset(row['ccy'] for row in details)
-    if len(present) != len(details) or not all(isinstance(asset, str) and asset for asset in present):
+    present = frozenset(_currency(row) for row in details)
+    if len(present) != len(details) or None in present:
         raise ValueError('Invalid currencies in OKX account balance snapshot')
     confirmed = {}
     for detail in details:
@@ -193,6 +241,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         current.update(updated)
     live.frozen_quote_observation = connector.frozen_quote_observation
     live.balance_snapshot = connector.balance_snapshot
+    _confirm_wallet(live)
     _notify_balance_update(live)
 
 
@@ -203,18 +252,25 @@ def apply_private_account_update(connector, account):
     else:
         details = None
     if not isinstance(details, list):
+        _invalidate(connector, account_ms=venue_update_ms(account) if isinstance(account, dict) else None)
         connector.logger().warning("Incomplete OKX wallet update. Requesting a signed balance read.")
         connector._poll_notifier.set()
         return
     event_ms = venue_update_ms(account)
     for detail in details:
+        asset = _currency(detail)
         try:
-            if not isinstance(detail, dict) or not isinstance(detail.get('ccy'), str) or not detail['ccy']:
+            if asset is None:
                 raise ValueError("Missing currency")
-            apply_balance_detail(connector, detail, event_ms=event_ms)
+            accepted = apply_balance_detail(connector, detail, event_ms=event_ms)
         except (KeyError, TypeError, ValueError, ArithmeticError):
+            _invalidate(connector, asset, currency_ms=venue_update_ms(detail) if asset else None, account_ms=event_ms)
             connector.logger().warning("Invalid OKX wallet currency row. Requesting a signed balance read.")
             connector._poll_notifier.set()
+            continue
+        fault = connector.balance_faults.get(asset)
+        if accepted and fault and (venue_update_ms(detail) or 0) > max(fault.currency_ms, fault.account_ms) > 0:
+            del connector.balance_faults[asset]
 
 
 def apply_balance_detail(connector, details, *, snapshot_ms=None, event_ms=None, require_match=False):

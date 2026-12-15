@@ -98,6 +98,7 @@ class OKXAccountPolling:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.balance_faults = {}
         self._clock_refresh_lock = asyncio.Lock()
         self._clock_generation = 0
         self._cancel_read_slots = asyncio.Semaphore(self._urgent_status_workers)
@@ -323,7 +324,7 @@ class OKXAccountPolling:
             self._poll_notifier.request_refresh(active=self._active_poll_notifier is self._poll_notifier)
 
     def _get_poll_interval(self, timestamp):
-        if self._fill_confirmation_pending:
+        if self._fill_confirmation_pending or self.balance_faults:
             return self.SHORT_POLL_INTERVAL
         return super()._get_poll_interval(timestamp)
 
@@ -331,7 +332,9 @@ class OKXAccountPolling:
         if self._fill_confirmation_pending:
             self._poll_notifier.request_refresh(active=self._active_poll_notifier is self._poll_notifier)
             interval = super()._get_poll_interval(timestamp)
-            if int(timestamp / interval) == int(self._last_timestamp / interval):
+            # Perpetual fill confirmation reads positions only. A wallet
+            # fault also needs the signed balance request from a full poll.
+            if not self.balance_faults and int(timestamp / interval) == int(self._last_timestamp / interval):
                 return
         super()._notify_status_poll(timestamp)
 
