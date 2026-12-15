@@ -11,6 +11,7 @@ from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.event.events import MarketEvent
 from hummingbot.model.order import Order
 from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
 from hummingbot.model.trade_fill import TradeFill
@@ -82,6 +83,46 @@ async def test_sqlite_order_survives_restart_while_terminal_fill_is_missing(tmp_
                 assert session.scalars(select(TradeFill)).one().amount == Decimal('.123456')
         finally:
             restored_recorder.stop()
+    finally:
+        recorder.stop()
+        db.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('batch', [False, True])
+async def test_sqlite_rejects_overfill_and_accepts_corrected_execution(tmp_path, monkeypatch, batch):
+    monkeypatch.delenv('DATABASE_URL', raising=False)
+    monkeypatch.delenv('K_SERVICE', raising=False)
+    monkeypatch.setattr(MarketsRecorder, '_shared_instance', None)
+    db = SQLConnectionManager(ClientConfigAdapter(ClientConfigMap()), SQLConnectionType.TRADE_FILLS,
+                              db_path=str(tmp_path / 'orders.sqlite'))
+    connector = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline',
+                            trading_pairs=['BTC-USDT'])
+    recorder = MarketsRecorder(db, [connector], 'test.yml', 'pure_market_making',
+                               MarketDataCollectionConfigMap(market_data_collection_enabled=False))
+    recorder.start()
+    try:
+        order = InFlightOrder('probe', 'BTC-USDT', OrderType.LIMIT, TradeType.BUY, Decimal('.1'), time.time(), Decimal(100))
+        tracker = connector._order_tracker
+        tracker.start_tracking_order(order)
+        raw = dict(clOrdId='probe', instId='BTC-USDT', side='buy', ordId='123', state='live', accFillSz='0',
+                   uTime=str(int(time.time() * 1000)))
+        await tracker.process_order_update(connector._order_update_from_data(order, raw))
+        for identity, size, expected in [('1', '.07', '.07'), ('2', '.04', '.07'), ('2', '.03', '.10')]:
+            fill = dict(raw, tradeId=identity, fillSz=size, fillPx='100', fee='-.001', feeCcy='USDT', ts=raw['uTime'])
+            trade = connector._trade_update_from_fill(order, fill)
+            if size == '.04':
+                event = tracker._filled_event(order, trade.fill_base_amount, trade.fill_price, trade.fee,
+                                              trade.trade_id, trade.exchange_order_id, trade.fill_timestamp)
+                with pytest.raises(ValueError, match='exceeds the durable order quantity'):
+                    recorder._did_fill_order(MarketEvent.OrderFilled.value, connector, event)
+            if batch:
+                assert await tracker.apply_trade_updates(order, [trade]) is (size != '.04')
+            else:
+                await tracker.apply_trade_update(trade)
+            assert order.executed_amount_base == Decimal(expected)
+            with db.get_new_session() as session:
+                assert session.scalar(select(func.sum(TradeFill.amount))) == Decimal(expected)
     finally:
         recorder.stop()
         db.engine.dispose()

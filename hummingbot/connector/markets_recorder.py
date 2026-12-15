@@ -1810,7 +1810,8 @@ class MarketsRecorder:
         recorded_amount = None
         if batch is not None:
             order_record, recorded_amount = batch.order, batch.recorded_amount
-        elif native:
+        elif native or (getattr(market, 'name', None) in ('okx', 'okx_perpetual')
+                        and self._sql_manager.engine.dialect.name == 'sqlite'):
             order_record, recorded_amount = self._native_fill_order(session, order_id)
         else:
             order_record = session.scalar(select(Order).where(Order.id == order_id))
@@ -1822,8 +1823,10 @@ class MarketsRecorder:
             if save_tracking:
                 self.save_market_states(config_file_path, market, session=session, tracking_states=tracking_states)
         else:
-            if recorded_amount is not None and recorded_amount + evt.amount > order_record.amount:
-                raise ValueError("Native fill exceeds the durable order quantity.")
+            if recorded_amount is not None:
+                amount = evt.amount if native else self._stored_fill_values(evt.amount, evt.price)[0]
+                if recorded_amount + amount > order_record.amount:
+                    raise ValueError("Native fill exceeds the durable order quantity.")
             if fee_in_quote is _QUOTE_FEE_NOT_CALCULATED:
                 fee_in_quote = self._fill_quote_fee(evt)
             existing_fill = self._store_fill(session, market, evt, order_record, timestamp, event_type.name,

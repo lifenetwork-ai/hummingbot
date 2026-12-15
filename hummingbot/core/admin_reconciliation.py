@@ -15,7 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants
 from hummingbot.connector.exchange.okx import okx_constants
 from hummingbot.connector.okx_account_observations import venue_update_ms
-from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, OKXFillPageInvalid, OKXFillScopeLimit, fill_pages
+from hummingbot.connector.okx_order_status import (
+    FILL_PAGE_SIZE,
+    OKXFillPageInvalid,
+    OKXFillScopeLimit,
+    fill_pages,
+    matches_position_side,
+)
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
@@ -155,7 +161,8 @@ async def check_market(connector, market, snapshot, request, expected, started_a
                 continue
             order = InFlightOrder(client_order_id=local["id"], exchange_order_id=local["exchange_order_id"],
                                   trading_pair=local["pair"], order_type=OrderType[local["order_type"]], trade_type=TradeType[local["side"]],
-                                  amount=local["amount"], price=local["price"], creation_timestamp=local["created_at"].timestamp())
+                                  amount=local["amount"], price=local["price"], creation_timestamp=local["created_at"].timestamp(),
+                                  position=PositionAction(local.get("position") or PositionAction.NIL.value))
             response = await connector._request_order_update(order)
             if str(response.get("code")) != "0" or len(response.get("data", [])) != 1:
                 result["reasons"].append("order_read_unavailable")
@@ -167,6 +174,9 @@ async def check_market(connector, market, snapshot, request, expected, started_a
             working = pending_by_id.get(local["id"])
             if not _matches_pending(working, actual):
                 result["reasons"].append("exchange_open_order_conflict")
+            if (market == "perpetual" and (order.position != PositionAction.NIL or "posSide" in actual)
+                    and not matches_position_side(actual, order, getattr(connector, "order_position_mode", None))):
+                result["reasons"].append("order_position_side_conflict")
             required = ("instId", "side", "sz", "ordType") + (("px",) if order.order_type.is_limit_type() else ())
             if market == "spot" and order.order_type == OrderType.MARKET:
                 required += ("tgtCcy",)

@@ -612,6 +612,7 @@ def test_terminal_proof_reuses_exact_commits_and_records_only_missing_evidence(o
         update = update._replace(fill_timestamp=update.fill_timestamp - .05)
         owned.loop.run_until_complete(market._order_tracker._apply_recorded_trade_update(recorder, update))
     if proof == 'conflicting_fee':
+        original_fee = fills[0]['fee']
         fills[0]['fee'] = '-.3'
     creation = AsyncMock(wraps=recorder.persist_order_update)
     fill = AsyncMock(wraps=recorder.persist_fill)
@@ -619,15 +620,20 @@ def test_terminal_proof_reuses_exact_commits_and_records_only_missing_evidence(o
     monkeypatch.setattr(recorder, 'persist_fill', fill)
 
     assert owned.loop.run_until_complete(guard.reconcile_terminal()) is (proof != 'conflicting_fee')
-    assert requests == ['status', 'fills', 'status']
+    # A contradiction with a committed receipt must stop before the second GET or any write.
+    assert requests == (['status', 'fills'] if proof == 'conflicting_fee' else ['status', 'fills', 'status'])
     assert creation.await_count == int(proof == 'missing_creation')
-    assert fill.await_count == int(proof in ('missing_fill', 'mixed_fills', 'conflicting_fee'))
+    assert fill.await_count == int(proof in ('missing_fill', 'mixed_fills'))
     with owned.manager.get_new_session() as db:
         assert not db.get(Order, order.client_order_id).creation_pending
         assert db.query(TradeFill).count() == len(fills)
     if proof == 'conflicting_fee':
         assert order.client_order_id in guard.terminal_pending
         assert guard.projection.reserved() == Decimal('30.3')
+        fills[0]['fee'] = original_fee
+        assert owned.loop.run_until_complete(guard.reconcile_terminal())
+        assert fill.await_count == 0
+        assert guard.projection.reserved() == 0
     else:
         assert order.client_order_id not in guard.terminal_pending
         assert guard.projection.reserved() == 0

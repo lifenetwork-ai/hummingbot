@@ -942,3 +942,56 @@ def test_recovery_retry_does_not_commit_substituted_fill(managed_native, monkeyp
         assert recovery.status['phase'] == 'reconciling'
     else:
         assert recovery.status['phase'] == 'idle'
+
+
+@pytest.mark.parametrize('source', ['websocket', 'poll', 'batch'])
+@pytest.mark.parametrize('conflict', [None, 'fee', 'different_id'])
+def test_interrupted_proof_guards_every_live_fill_writer(acknowledged_spot, source, conflict):
+    from hummingbot.connector.okx_order_status import apply_order_event
+    from hummingbot.core.automatic_recovery import read_order_proof
+
+    context, exchange, _, order, live = acknowledged_spot
+    run = context.loop.run_until_complete
+    partial = dict(live, state='partially_filled', accFillSz='.03', uTime='1700000012000')
+    bill = spot_bill(701, '.03')
+    exchange._request_order_update.side_effect = [dict(code='0', data=[partial]), TimeoutError()]
+    exchange._request_order_fills.return_value = dict(code='0', data=[bill])
+    with pytest.raises(TimeoutError):
+        run(read_order_proof(exchange, order))
+    incoming = dict(bill, fee='-.002') if conflict == 'fee' else bill
+    if conflict == 'different_id':
+        incoming = spot_bill(703, '.07' if source == 'batch' else '.08')
+        partial['accFillSz'] = incoming['fillSz']
+    if source == 'websocket':
+        row = {**partial, **incoming, 'fillFee': incoming['fee'], 'fillFeeCcy': 'USDT'}
+        run(apply_order_event(exchange, row, {'partially_filled': OrderState.PARTIALLY_FILLED},
+                              exchange._trade_update_from_fill))
+        run(asyncio.sleep(0))
+    else:
+        page = [spot_bill(702), incoming] if source == 'batch' else [incoming]
+        exchange._request_order_fills.return_value = dict(code='0', data=page)
+        run(exchange._update_orders_fills([order]))
+    expected = set() if conflict else {'701', '702'} if source == 'batch' else {'701'}
+    with context.manager.get_new_session() as db:
+        assert set(db.scalars(select(TradeFill.exchange_trade_id).where(TradeFill.order_id == order.client_order_id))) == expected
+    assert set(order.order_fills) == expected
+    if conflict:
+        assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == 'recovery_fill_conflict'
+
+
+def test_impossible_fill_union_requires_review_instead_of_endless_retry(managed_native, monkeypatch):
+    context, exchange, recorder, _ = managed_native
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    status = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                  tdMode='cash', px='100', sz='.1', accFillSz='.1', uTime='1700000012000', state='filled')
+    ok = dict(code='0', data=[status])
+    monkeypatch.setattr(exchange, '_request_order_update', AsyncMock(side_effect=[ok, TimeoutError(), ok, ok]))
+    monkeypatch.setattr(exchange, '_request_order_fills', AsyncMock(side_effect=[
+        dict(code='0', data=[spot_bill(i, '.1')]) for i in (701, 702)]))
+    recovery = context.owner.automatic_recovery
+    for _ in range(2):
+        context.loop.run_until_complete(recovery.step(core, force=True))
+    assert recovery.status['phase'] == 'manual_required'
+    assert recovery.status['reason_code'] == 'recovery_fill_conflict'
+    with context.manager.get_new_session() as db:
+        assert not db.query(TradeFill).count()

@@ -267,6 +267,9 @@ class InFlightOrder:
             if order.last_venue_update_ms:
                 order.last_venue_update_ms = max(order.last_venue_update_ms, round(last_fill_time * 1000))
 
+        if 'okx_order_evidence' in data:
+            from hummingbot.core.okx_fill_proof import OrderEvidence
+            order._recovery_evidence = OrderEvidence.restore(order, data['okx_order_evidence'])
         if data.get('managed_terminal_proved') is True and order.current_state in (OrderState.CANCELED, OrderState.FILLED):
             order._managed_terminal_proved = True
         order.check_filled_condition()
@@ -300,6 +303,9 @@ class InFlightOrder:
             result['managed_terminal_proved'] = True
         if self.last_venue_update_ms:
             result["last_venue_update_ms"] = self.last_venue_update_ms
+        evidence = getattr(self, '_recovery_evidence', None)
+        if evidence is not None and (evidence.minimum > 0 or evidence.conflicts):
+            result['okx_order_evidence'] = evidence.checkpoint(self)
         if include_fee_totals:
             result['cumulative_fee_paid_base'] = float(self.cumulative_fee_paid(self.base_asset))
             result['cumulative_fee_paid_quote'] = float(self.cumulative_fee_paid(self.quote_asset))

@@ -1,5 +1,6 @@
 """Venue proof uses native Spot/contract conversions and exact original fees."""
 import asyncio
+import json
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -637,12 +638,10 @@ async def test_retry_keeps_signed_fills_after_final_status_timeout(perpetual, si
     if change == 'timestamp':
         _, trades = await read_order_proof(connector, order)
         assert [trade.trade_id for trade in trades] == ['trade']
-    elif change == 'trade_id':
-        with pytest.raises(IOError):
-            await read_order_proof(connector, order)
     else:
         with pytest.raises(SubmissionBlocked, match='recovery_fill_conflict'):
             await read_order_proof(connector, order)
+        assert order._recovery_evidence.minimum == order.amount
     assert not order.order_fills
 
 
@@ -770,3 +769,142 @@ async def test_commit_revalidates_exact_fill_scope_after_read(change):
         trades[0] = trade._replace(**changed[change])
     with pytest.raises(SubmissionBlocked, match='recovery_fill_conflict'):
         proof_covers_local(order, proof, trades)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('stale', ['older', 'smaller', 'legacy_zero'])
+async def test_checkpoint_preserves_partial_progress_before_fill_details(perpetual, stale):
+    from hummingbot.connector.okx_order_status import order_update_evidence
+
+    connector, order, row, fill = venue(perpetual)
+    order.update_exchange_order_id('venue')
+    order.current_state = OrderState.OPEN
+    connector._order_tracker.start_tracking_order(order)
+
+    async def push(order, state, quantity, stamp):
+        status = dict(row, state=state, accFillSz=quantity, uTime=str(stamp))
+        progress = OrderState.PARTIALLY_FILLED if state == 'partially_filled' else OrderState.CANCELED
+        await connector._order_tracker.process_order_update(OrderUpdate(
+            order.trading_pair, stamp / 1000, progress, 'client', 'venue', order_update_evidence(order, status)))
+
+    size = '5' if perpetual else '.05'
+    await push(order, 'partially_filled', size, 1700000001000)
+    saved = connector.tracking_states
+    if stale == 'legacy_zero':
+        saved['client'].pop('okx_order_evidence', None)
+    connector = venue(perpetual)[0]
+    connector.restore_tracking_states(saved)
+    order = connector._order_tracker.fetch_tracked_order('client')
+    assert order.current_state == OrderState.PARTIALLY_FILLED and not order.order_fills
+    if stale != 'legacy_zero':
+        fill['fillSz'] = size if stale == 'older' else ('2' if perpetual else '.02')
+        trade = connector._parse_trade_update(fill, order) if perpetual else connector._trade_update_from_fill(order, fill)
+        assert order.update_with_trade_update(trade)
+    await push(order, 'canceled', '0' if stale == 'legacy_zero' else fill['fillSz'],
+               1700000000999 if stale == 'older' else 1700000001001)
+    assert order.is_open
+    if stale != 'older':
+        fill.update(tradeId='rest', fillSz=size if stale == 'legacy_zero' else ('3' if perpetual else '.03'))
+        trade = connector._parse_trade_update(fill, order) if perpetual else connector._trade_update_from_fill(order, fill)
+        assert order.update_with_trade_update(trade)
+    await push(order, 'canceled', size, 1700000001002)
+    assert order.current_state == OrderState.CANCELED
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_preserves_uncommitted_signed_fill_without_publishing_it():
+    connector, order, row, fill = venue(False)
+    response = dict(code='0', data=[row])
+    connector._request_order_update.side_effect = [response, TimeoutError(), response, response]
+    with pytest.raises(TimeoutError):
+        await read_order_proof(connector, order)
+    restored = InFlightOrder.from_json(json.loads(json.dumps(order.to_json())))
+    assert not restored.order_fills and restored.executed_amount_base == 0
+    fill['fee'] = '-.02'
+    with pytest.raises(SubmissionBlocked, match='recovery_fill_conflict'):
+        await read_order_proof(connector, restored)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_reuses_committed_receipts_and_rejects_inconsistent_progress():
+    from hummingbot.core.okx_fill_proof import FillProofError
+
+    connector, order, _, _ = venue(False)
+    _, trades = await read_order_proof(connector, order)
+    assert order.update_with_trade_update(trades[0])
+    saved = json.loads(json.dumps(order.to_json()))
+    proof = saved['okx_order_evidence']
+    assert proof['trades'] == {'trade': None}
+    restored = InFlightOrder.from_json(saved)
+    assert restored._recovery_evidence.trades['trade'].same_economics(trades[0])
+    assert restored.executed_amount_base == order.amount
+    proof['latest']['filled'] = '-1'
+    with pytest.raises(FillProofError):
+        InFlightOrder.from_json(saved)
+    proof['latest']['filled'] = '.1'
+    del saved['order_fills']['trade']
+    with pytest.raises(FillProofError):
+        InFlightOrder.from_json(saved)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('change', ['fee', 'id', 'timestamp'])
+async def test_signed_read_checks_already_applied_receipt_before_final_status(perpetual, change):
+    connector, order, row, fill = venue(perpetual)
+    order.update_exchange_order_id('venue')
+    trade = connector._parse_trade_update(fill, order) if perpetual else connector._trade_update_from_fill(order, fill)
+    assert order.update_with_trade_update(trade)
+    fill.update({'fee': {'fee': '-.2'}, 'id': {'tradeId': 'other'}, 'timestamp': {'ts': '1700000000999'}}[change])
+    connector._request_order_update.side_effect = [dict(code='0', data=[row]), TimeoutError()]
+    if change == 'timestamp':
+        with pytest.raises(TimeoutError):
+            await read_order_proof(connector, order)
+    else:
+        with pytest.raises(SubmissionBlocked, match='recovery_fill_conflict'):
+            await read_order_proof(connector, order)
+        assert connector._request_order_update.await_count == 1
+    restored = InFlightOrder.from_json(order.to_json(include_fee_totals=False))
+    assert restored.order_fills.keys() == {'trade'}
+    assert bool(restored._recovery_evidence.conflicts) is (change != 'timestamp')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+async def test_live_replay_counts_signed_and_committed_trade_only_once(perpetual):
+    connector, order, row, fill = venue(perpetual)
+    row.update(state='partially_filled', accFillSz='3' if perpetual else '.03')
+    fill['fillSz'] = row['accFillSz']
+    _, trades = await read_order_proof(connector, order)
+    assert order.update_with_trade_update(trades[0])
+    order = InFlightOrder.from_json(json.loads(json.dumps(order.to_json(include_fee_totals=False))))
+    tracker = connector._order_tracker
+    tracker.start_tracking_order(order)
+    fill.update(tradeId='rest', fillSz='7' if perpetual else '.07')
+    rest = connector._parse_trade_update(fill, order) if perpetual else connector._trade_update_from_fill(order, fill)
+    assert await tracker.apply_trade_updates(order, [trades[0], rest, rest])
+    assert set(order.order_fills) == {'trade', 'rest'}
+    assert order.executed_amount_base == order.amount
+
+
+@pytest.mark.asyncio
+async def test_conflicting_live_fill_invalidates_inflight_status_read_until_fresh_proof():
+    connector, order, row, fill = venue(False)
+    tracker = connector._order_tracker
+    tracker.start_tracking_order(order)
+
+    async def status(tracked):
+        if connector._request_order_update.await_count == 2:
+            conflict = connector._trade_update_from_fill(order, dict(fill, fee='-.2'))
+            with pytest.raises(ValueError, match='conflicting'):
+                await tracker.apply_trade_update(conflict)
+        return dict(code='0', data=[row])
+
+    connector._request_order_update.side_effect = status
+    with pytest.raises(IOError, match='recovery_fill_coverage_incomplete'):
+        await read_order_proof(connector, order)
+    assert not order.order_fills
+    proof, trades = await read_order_proof(connector, order)
+    proof_covers_local(order, proof, trades)
+    assert [trade.trade_id for trade in trades] == ['trade']

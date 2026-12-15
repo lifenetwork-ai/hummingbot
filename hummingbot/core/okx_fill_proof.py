@@ -58,11 +58,12 @@ class OrderEvidence:
     minimum: Decimal = Decimal(0)
     trades: dict[str, TradeUpdate] = field(default_factory=dict)
     observed_total: Decimal = Decimal(0)
+    conflicts: int = 0
 
     @property
     def snapshot(self):
         # Entries are append-only. Compare without copying history under the recorder lock.
-        return self.latest, self.minimum, len(self.trades)
+        return self.latest, self.minimum, len(self.trades), self.conflicts
 
     def require_progress(self, exchange_id, state, filled, *, updated_ms=None):
         previous = self.latest
@@ -70,6 +71,7 @@ class OrderEvidence:
             raise FillProofError('recovery_order_identity_mismatch')
         if filled < self.minimum or previous and (
                 updated_ms is not None and updated_ms < previous.updated_ms
+                or previous.state == OrderState.PARTIALLY_FILLED and not filled
                 or previous.state in (OrderState.CANCELED, OrderState.FILLED) and state != previous.state):
             raise ProofRegressed('The venue order proof regressed')
 
@@ -88,11 +90,9 @@ class OrderEvidence:
         self.latest = latest
         return latest
 
-    def remember(self, trade, *, limit):
-        known = self.trades.get(trade.trade_id)
-        if known is not None:
-            if not same_execution(known, trade):
-                raise FillProofError('recovery_fill_conflict')
+    def remember(self, order, trade, *, limit):
+        self.check_incoming(order, (trade,))
+        if trade.trade_id in self.trades:
             return
         if len(self.trades) >= limit:
             raise FillProofError('recovery_fill_scope_limit')
@@ -109,12 +109,96 @@ class OrderEvidence:
             if not same_execution(previous, current):
                 raise FillProofError('recovery_fill_conflict')
 
+    def _conflict(self):
+        # A rejected receipt cannot be added to the total, but must still veto
+        # a local-only release or a proof already in flight.
+        self.conflicts += 1
+        raise FillProofError('recovery_fill_conflict')
+
+    def check_incoming(self, order, updates):
+        """A live page may be incomplete, but must fit alongside all signed and applied fills."""
+        total = self.observed_total
+        new = {}
+        for trade in updates:
+            identity = trade.trade_id
+            known = self.trades.get(identity) or new.get(identity)
+            applied = order.order_fills.get(identity)
+            if (known is not None and not same_execution(known, trade)
+                    or applied is not None and not same_execution(applied, trade)):
+                self._conflict()
+            if known is not None or applied is not None:
+                continue
+            if not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0:
+                self._conflict()
+            total += trade.fill_base_amount
+            new[identity] = trade
+        # Only scan the ledger when overlap could change the answer. A reported
+        # cumulative quantity without trade IDs is a floor, not another execution.
+        if new and total + order.executed_amount_base > order.amount:
+            total += sum(t.fill_base_amount for key, t in order.order_fills.items() if key not in self.trades)
+            if total > order.amount:
+                self._conflict()
+
+    def checkpoint(self, order):
+        # Reference committed executions by ID. A pending receipt is evidence only,
+        # never part of order_fills or of the executed quantity on restoration.
+        latest = self.latest
+        if latest and (not latest.updated_ms or latest.state == OrderState.PARTIALLY_FILLED
+                       and not 0 < latest.filled < order.amount):
+            latest = None  # A legacy partial may lack a signed timestamp or exact quantity.
+        trades = {}
+        for key, trade in self.trades.items():
+            applied = order.order_fills.get(key)
+            trades[key] = None if applied is not None and same_execution(applied, trade) else trade.to_json()
+        return dict(minimum=str(self.minimum), trades=trades, conflicts=self.conflicts, latest=None if latest is None else dict(
+            ordId=latest.exchange_id, uTime=latest.updated_ms, state=latest.state.name, filled=str(latest.filled)))
+
+    @classmethod
+    def restore(cls, order, saved):
+        from hummingbot.core.spot_outflow import MAX_ORDER_FILLS
+
+        evidence = cls(conflicts=saved.get('conflicts', 0))
+        if type(evidence.conflicts) is not int or evidence.conflicts < 0:
+            raise FillProofError('recovery_fill_conflict')
+        latest = saved['latest']
+        if latest is not None:
+            if not latest['ordId'] or order.exchange_order_id not in (None, latest['ordId']):
+                raise FillProofError('recovery_order_identity_mismatch')
+            state = OrderState[latest['state']]
+            filled = Decimal(latest['filled'])
+            amount = order.amount
+            if (order.order_type == OrderType.MARKET and state == OrderState.FILLED
+                    and filled.is_finite() and filled < amount):
+                amount = filled  # OKX may reduce the working size of a market order.
+            venue_state = 'live' if state == OrderState.OPEN else state.name.lower()
+            if valid_order_state(venue_state, amount, filled) != state or venue_update_ms(latest) is None:
+                raise FillProofError('recovery_order_state_invalid')
+            evidence.observe(latest, state, filled)
+        for key, raw in saved['trades'].items():
+            trade = order.order_fills.get(key) if raw is None else TradeUpdate.from_json(raw)
+            if (trade is None or trade.trade_id != key or trade.client_order_id != order.client_order_id
+                    or trade.exchange_order_id != order.exchange_order_id or trade.trading_pair != order.trading_pair
+                    or not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0):
+                raise FillProofError('recovery_fill_identity_mismatch')
+            evidence.remember(order, trade, limit=MAX_ORDER_FILLS)
+        minimum = Decimal(saved['minimum'])
+        if not minimum.is_finite() or not evidence.minimum <= minimum <= order.amount:
+            raise FillProofError('recovery_fill_conflict')
+        evidence.minimum = minimum
+        return evidence
+
 
 def order_evidence(order):
     # A reused client ID on a new InFlightOrder must start with a clean history.
     evidence = getattr(order, '_recovery_evidence', None)
     if evidence is None:
         evidence = order._recovery_evidence = OrderEvidence()
+        if order.current_state == OrderState.PARTIALLY_FILLED and order.exchange_order_id:
+            # Older checkpoints can lack the exact cumulative quantity, but a partial
+            # observation still rules out a zero-fill cancellation.
+            evidence.latest = OrderProgress(order.exchange_order_id, order.last_venue_update_ms,
+                                            OrderState.PARTIALLY_FILLED, order.executed_amount_base)
+            evidence.minimum = order.executed_amount_base
     return evidence
 
 

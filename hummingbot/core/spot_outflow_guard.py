@@ -438,6 +438,8 @@ class SpotOutflowGuard:
             return False
         await self.owner._read_owner_async(identity_only=True)
         evidence = order_evidence(order)
+        if evidence.conflicts:
+            return False  # A late local commit cannot resolve contradictory signed evidence.
         try:
             evidence.require_progress(order.exchange_order_id, order.current_state, order.executed_amount_base)
             evidence.require_coverage(order.order_fills)
@@ -523,6 +525,7 @@ class SpotOutflowGuard:
         read = partial(shutdown_order_read, deadline=retry_deadline, limiter=limiter)
         request_page = order_fill_request(connector, order)
         evidence = order_evidence(order)
+        conflicts = evidence.conflicts
         status_ready = asyncio.Event()
         scan = partial(self._terminal_fills, connector, order, partial(read, request_page), evidence, status_ready)
         self.terminal_stages[client_id] = 'order_read'
@@ -566,6 +569,8 @@ class SpotOutflowGuard:
         keys = ("ordId", "clOrdId", "instId", "side", "tdMode", "ordType", "sz", "px", "state", "accFillSz", "uTime")
         if any(final.get(key) != first.get(key) for key in keys):
             raise ValueError("Order changed during terminal proof")
+        if evidence.conflicts != conflicts:
+            raise ProofRegressed("Conflicting fill arrived during terminal proof")
         evidence.require_coverage(fills)
         return first, final, list(fills.values()), total, evidence.snapshot
 
@@ -649,7 +654,7 @@ class SpotOutflowGuard:
                 identity = trade.trade_id
                 if identity in fills:
                     raise ValueError("Overlapping fill identities")
-                evidence.remember(trade, limit=MAX_ORDER_FILLS)
+                evidence.remember(order, trade, limit=MAX_ORDER_FILLS)
                 fills[identity] = trade
                 total += trade.fill_base_amount
             if len(page) == FILL_PAGE_SIZE:

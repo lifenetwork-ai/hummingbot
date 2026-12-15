@@ -305,12 +305,13 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     order.update_exchange_order_id(str(first['ordId']))
     request_page = order_fill_request(connector, order)
     history = order_evidence(order)
+    conflicts = history.conflicts
     observed, observed_amount = {}, Decimal(0)
     try:
         async for page in fill_pages(request_page, max_pages=MAX_ORDER_PROOF_PAGES, probe_tail=True):
             for raw in page:
                 trade = verified_trade(connector, order, raw, position_side=first.get('posSide'))
-                history.remember(trade, limit=MAX_ORDER_PROOF_PAGES * FILL_PAGE_SIZE)
+                history.remember(order, trade, limit=MAX_ORDER_PROOF_PAGES * FILL_PAGE_SIZE)
                 if trade.trade_id not in observed:
                     observed[trade.trade_id] = trade
                     observed_amount += trade.fill_base_amount
@@ -321,7 +322,7 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     last, state, filled = await status()
     history_changed = history_used and (first_state, first_filled) != (state, filled)
     latest = _observe_evidence(order, last, state, filled, history_changed=history_changed)
-    if observed_amount != filled or not history.trades.keys() <= observed.keys():
+    if history.conflicts != conflicts or observed_amount != filled or not history.trades.keys() <= observed.keys():
         raise IOError('recovery_fill_coverage_incomplete')
     updated_ms = latest.updated_ms
     update = OrderUpdate(order.trading_pair, updated_ms / 1000, state, order.client_order_id, order.exchange_order_id,

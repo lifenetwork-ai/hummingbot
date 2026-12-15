@@ -451,3 +451,26 @@ async def test_admin_rejects_contradictory_order_terms(change):
         connector._api_get.return_value['data'] = [pending]
     result = await check_market(connector, 'spot', snapshot, ReconciliationRequest(), (None, False), now)
     assert result['state'] == 'incomplete', result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side,action,leg', [('buy', 'OPEN', 'long'), ('sell', 'OPEN', 'short'),
+                                             ('buy', 'CLOSE', 'short'), ('sell', 'CLOSE', 'long')])
+@pytest.mark.parametrize('correct', [True, False])
+async def test_perpetual_leg_must_match_local_action(side, action, leg, correct):
+    now, snapshot, connector = fixture()
+    if not correct:
+        leg = 'long' if leg == 'short' else 'short'
+    snapshot['orders'][0].update(connector='okx_perpetual', position=action, side=side.upper(),
+                                 status=side.title() + 'OrderCompleted')
+    snapshot['fills'][0]['connector'] = 'okx_perpetual'
+    connector.name = 'okx_perpetual'
+    connector.trading_pairs = ['LIFE-USDT']
+    connector.exchange_symbol_associated_to_pair.return_value = 'LIFE-USDT-SWAP'
+    connector._format_size_to_amount = lambda pair, size: size / 10
+    connector._request_order_update.return_value['data'][0].update(
+        instId='LIFE-USDT-SWAP', posSide=leg, side=side, sz='100', accFillSz='100', tdMode='cross')
+    connector._request_order_fills.return_value['data'][0].update(
+        instId='LIFE-USDT-SWAP', posSide=leg, side=side, fillSz='100')
+    result = await check_market(connector, 'perpetual', snapshot, ReconciliationRequest(), ({}, False), now)
+    assert result['state'] == ('matched' if correct else 'incomplete'), result

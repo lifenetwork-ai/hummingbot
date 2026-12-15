@@ -254,6 +254,13 @@ class ClientOrderTracker:
         tracked_order: Optional[InFlightOrder] = self.fetch_fillable_order(client_order_id)
 
         if tracked_order:
+            if getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual'):
+                self._check_observed_fills(None, tracked_order, (trade_update,))
+                if (trade_update.trade_id not in tracked_order.order_fills
+                        and trade_update.fill_base_amount.is_finite()
+                        and tracked_order.executed_amount_base + trade_update.fill_base_amount > tracked_order.amount):
+                    self.logger().warning("Ignoring fill that exceeds the recorded size of order %s.", client_order_id)
+                    return
             previous_executed_amount_base: Decimal = tracked_order.executed_amount_base
             updated: bool = tracked_order.update_with_trade_update(trade_update)
             if updated:
@@ -275,6 +282,17 @@ class ClientOrderTracker:
         with recorder.native_order_activity() as owner:
             owner.require_recovery('recovery_fill_conflict', component=self._connector.name)
         raise SubmissionBlocked('recovery_fill_conflict')
+
+    def _check_observed_fills(self, recorder, order, updates):
+        """Check signed receipts even if the final status read failed before publication."""
+        evidence = getattr(order, '_recovery_evidence', None)
+        if evidence is None or not evidence.trades:
+            return
+        from hummingbot.core.okx_fill_proof import FillProofError
+        try:
+            evidence.check_incoming(order, updates)
+        except FillProofError:
+            self._raise_fill_conflict(recorder)
 
     async def apply_trade_updates(self, order, updates, *, missing_cleanup_receipts=None):
         """Validate a complete OKX read before writing. False keeps the history cursor for retry."""
@@ -298,6 +316,7 @@ class ClientOrderTracker:
             if previous is not None and not previous.same_economics(update):
                 self._raise_fill_conflict(recorder)
             seen.setdefault(update.trade_id, update)
+        self._check_observed_fills(recorder, order, seen.values())
         verified = [update for update in seen.values() if valid_fill_price(order, update.fill_price)]
         if len(verified) != len(seen):
             complete = False
@@ -374,6 +393,7 @@ class ClientOrderTracker:
                 and (not order.exchange_order_id or order.exchange_order_id != update.exchange_order_id)):
             return
         recorder = MarketsRecorder.service_recorder_for(self._connector)
+        self._check_observed_fills(recorder, order, (update,))
         if recorder is None:
             if getattr(order, '_sqlite_fill_receipts_pending', False):
                 previous = order.order_fills.get(update.trade_id)
@@ -434,6 +454,7 @@ class ClientOrderTracker:
         if (order.exchange_order_id and update.exchange_order_id
                 and order.exchange_order_id != update.exchange_order_id):
             return False
+        self._check_observed_fills(recorder, order, (update,))
         # Stage a copy without changing execution totals or notifying live
         # waiters until the matching fill and tracker checkpoint commit.
         staged = copy(order)
@@ -482,7 +503,8 @@ class ClientOrderTracker:
 
     async def persist_proved_trade(self, recorder, order, update):
         """Record complete venue evidence while the caller holds the recorder lock."""
-        self._proof_target(order)
+        native = self._proof_target(order)
+        self._check_observed_fills(recorder, native or order, (update,))
         if await self._apply_recorded_trade_update(recorder, update):
             return
         # A retired order may lack a live tracker entry, or its existing local
@@ -504,6 +526,7 @@ class ClientOrderTracker:
             return
 
         native = self._proof_target(order)
+        self._check_observed_fills(recorder, native or order, updates)
         staged = None
         if native is not None:
             staged = copy(native)

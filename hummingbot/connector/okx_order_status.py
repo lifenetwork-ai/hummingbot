@@ -129,6 +129,10 @@ def matches_order_market(row, order, *, instrument_suffix='', position_mode=None
         return False
     if not instrument_suffix:
         return True
+    return matches_position_side(row, order, position_mode)
+
+
+def matches_position_side(row, order, position_mode=None):
     leg = row.get('posSide')
     if leg == 'net':
         return position_mode != PositionMode.HEDGE
