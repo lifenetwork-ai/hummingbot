@@ -1,4 +1,4 @@
-"""Validation shared by signed order proofs and read-only ledger comparisons."""
+"""Shared execution checks for live OKX fills, signed proofs and restoration."""
 from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -21,11 +21,71 @@ class ProofRegressed(IOError):
     """A fresh read must cover all previously observed order progress."""
 
 
+def matches_fill_order(order, trade):
+    """Converted executions need both the local and acknowledged venue identities."""
+    return (bool(order.exchange_order_id) and trade.exchange_order_id == order.exchange_order_id
+            and trade.client_order_id == order.client_order_id and trade.trading_pair == order.trading_pair)
+
+
 def same_execution(left, right):
     """REST and websocket timestamps can differ for the same execution."""
     return (left.trade_id == right.trade_id and left.client_order_id == right.client_order_id
             and left.exchange_order_id == right.exchange_order_id and left.trading_pair == right.trading_pair
             and left.same_economics(right))
+
+
+class FillQuantityExceeded(ValueError):
+    """A live read cannot fit the order. Retry without accepting a prefix."""
+
+
+@dataclass(frozen=True, slots=True)
+class CheckedFills:
+    # Replayed fills may still need durable receipts after a restart.
+    unique: tuple[TradeUpdate, ...]
+    fresh: tuple[TradeUpdate, ...]
+
+
+def check_fill_batch(order, updates, *, evidence: "OrderEvidence | None" = None) -> CheckedFills:
+    """Check one correlated read against the union of signed and already applied executions."""
+    def conflict():
+        if evidence is not None:
+            # Invalidate a proof in flight even though the receipt was rejected.
+            evidence.conflicts += 1
+        raise FillProofError('recovery_fill_conflict')
+
+    signed = evidence.trades if evidence is not None else {}
+    total = evidence.observed_total if evidence is not None else Decimal(0)
+    seen, fresh = {}, []
+    for trade in updates:
+        identity = trade.trade_id
+        previous = seen.get(identity)
+        if previous is not None:
+            if not same_execution(previous, trade):
+                conflict()
+            continue
+        seen[identity] = trade
+        known = signed.get(identity)
+        applied = order.order_fills.get(identity)
+        if (known is not None and not same_execution(known, trade)
+                or applied is not None and not same_execution(applied, trade)):
+            conflict()
+        if applied is not None:
+            continue
+        fresh.append(trade)
+        if known is None:
+            if not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0:
+                conflict()
+            total += trade.fill_base_amount
+
+    # Only scan the ledger if overlap might change the answer. Cumulative
+    # status without execution IDs is a floor, never another fill.
+    if fresh and total + order.executed_amount_base > order.amount:
+        if evidence is None:
+            raise FillQuantityExceeded('Fill exceeds the durable order quantity.')
+        total += sum(t.fill_base_amount for key, t in order.order_fills.items() if key not in signed)
+        if total > order.amount:
+            conflict()
+    return CheckedFills(tuple(seen.values()), tuple(fresh))
 
 
 def valid_order_state(state, amount, filled):
@@ -59,6 +119,7 @@ class OrderEvidence:
     trades: dict[str, TradeUpdate] = field(default_factory=dict)
     observed_total: Decimal = Decimal(0)
     conflicts: int = 0
+    unresolved_ids: set[str] = field(default_factory=set)
 
     @property
     def snapshot(self):
@@ -90,54 +151,49 @@ class OrderEvidence:
         self.latest = latest
         return latest
 
-    def remember(self, order, trade, *, limit):
-        self.check_incoming(order, (trade,))
-        if trade.trade_id in self.trades:
-            return
-        if len(self.trades) >= limit:
+    def read_page(self, connector, order, page, *, limit, position_side=None):
+        """Retain verified observations even if another row is malformed or the next GET fails."""
+        trades = []
+        invalid = None
+        for raw in page:
+            try:
+                trades.append(verified_trade(connector, order, raw, position_side=position_side))
+            except FillProofError as error:
+                invalid = invalid or error
+        self._remember(order, trades, limit=limit)
+        if invalid is not None:
+            raise invalid
+        return trades
+
+    def _remember(self, order, trades, *, limit):
+        incoming = {t.trade_id for t in trades if t.trade_id not in self.trades}
+        if len(self.trades) + len(self.unresolved_ids | incoming) > limit:
             raise FillProofError('recovery_fill_scope_limit')
-        # The tracker may mutate fees after a read. Keep the signed economics detached.
-        self.trades[trade.trade_id] = trade._replace(fee=deepcopy(trade.fee))
-        self.observed_total += trade.fill_base_amount
+        try:
+            checked = check_fill_batch(order, trades, evidence=self)
+        except FillProofError:
+            # An impossible signed page cannot choose a winner by row order.
+            # These IDs veto incomplete proofs but contribute no execution amount.
+            self.unresolved_ids.update(incoming)
+            raise
+        for trade in checked.unique:
+            if trade.trade_id in incoming:
+                # Tracker fees may be mutated after the read.
+                self.trades[trade.trade_id] = trade._replace(fee=deepcopy(trade.fee))
+                self.observed_total += trade.fill_base_amount
+        self.unresolved_ids.difference_update(incoming)
         self.minimum = max(self.minimum, self.observed_total)
 
+    def covered_by(self, trades):
+        return not self.unresolved_ids and self.trades.keys() <= trades.keys()
+
     def require_coverage(self, trades):
-        if not self.trades.keys() <= trades.keys():
+        if not self.covered_by(trades):
             raise ProofRegressed('Previously observed fills are missing from the fresh proof')
         for identity, previous in self.trades.items():
             current = trades[identity]
             if not same_execution(previous, current):
                 raise FillProofError('recovery_fill_conflict')
-
-    def _conflict(self):
-        # A rejected receipt cannot be added to the total, but must still veto
-        # a local-only release or a proof already in flight.
-        self.conflicts += 1
-        raise FillProofError('recovery_fill_conflict')
-
-    def check_incoming(self, order, updates):
-        """A live page may be incomplete, but must fit alongside all signed and applied fills."""
-        total = self.observed_total
-        new = {}
-        for trade in updates:
-            identity = trade.trade_id
-            known = self.trades.get(identity) or new.get(identity)
-            applied = order.order_fills.get(identity)
-            if (known is not None and not same_execution(known, trade)
-                    or applied is not None and not same_execution(applied, trade)):
-                self._conflict()
-            if known is not None or applied is not None:
-                continue
-            if not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0:
-                self._conflict()
-            total += trade.fill_base_amount
-            new[identity] = trade
-        # Only scan the ledger when overlap could change the answer. A reported
-        # cumulative quantity without trade IDs is a floor, not another execution.
-        if new and total + order.executed_amount_base > order.amount:
-            total += sum(t.fill_base_amount for key, t in order.order_fills.items() if key not in self.trades)
-            if total > order.amount:
-                self._conflict()
 
     def checkpoint(self, order):
         # Reference committed executions by ID. A pending receipt is evidence only,
@@ -150,8 +206,11 @@ class OrderEvidence:
         for key, trade in self.trades.items():
             applied = order.order_fills.get(key)
             trades[key] = None if applied is not None and same_execution(applied, trade) else trade.to_json()
-        return dict(minimum=str(self.minimum), trades=trades, conflicts=self.conflicts, latest=None if latest is None else dict(
+        result = dict(minimum=str(self.minimum), trades=trades, conflicts=self.conflicts, latest=None if latest is None else dict(
             ordId=latest.exchange_id, uTime=latest.updated_ms, state=latest.state.name, filled=str(latest.filled)))
+        if self.unresolved_ids:
+            result['unresolved_ids'] = sorted(self.unresolved_ids)
+        return result
 
     @classmethod
     def restore(cls, order, saved):
@@ -174,13 +233,20 @@ class OrderEvidence:
             if valid_order_state(venue_state, amount, filled) != state or venue_update_ms(latest) is None:
                 raise FillProofError('recovery_order_state_invalid')
             evidence.observe(latest, state, filled)
+        trades = []
         for key, raw in saved['trades'].items():
             trade = order.order_fills.get(key) if raw is None else TradeUpdate.from_json(raw)
-            if (trade is None or trade.trade_id != key or trade.client_order_id != order.client_order_id
-                    or trade.exchange_order_id != order.exchange_order_id or trade.trading_pair != order.trading_pair
+            if (trade is None or trade.trade_id != key or not matches_fill_order(order, trade)
                     or not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0):
                 raise FillProofError('recovery_fill_identity_mismatch')
-            evidence.remember(order, trade, limit=MAX_ORDER_FILLS)
+            trades.append(trade)
+        evidence._remember(order, trades, limit=MAX_ORDER_FILLS)
+        pending = saved.get('unresolved_ids', [])
+        if (not isinstance(pending, list) or len(pending) + len(trades) > MAX_ORDER_FILLS
+                or any(not isinstance(key, str) or not key or key in evidence.trades for key in pending)
+                or len(set(pending)) != len(pending) or pending and not evidence.conflicts):
+            raise FillProofError('recovery_fill_conflict')
+        evidence.unresolved_ids.update(pending)
         minimum = Decimal(saved['minimum'])
         if not minimum.is_finite() or not evidence.minimum <= minimum <= order.amount:
             raise FillProofError('recovery_fill_conflict')

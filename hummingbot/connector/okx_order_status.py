@@ -214,7 +214,9 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
         return
     if trade is not None:
         try:
-            await tracker.apply_trade_update(trade)
+            if await tracker.apply_trade_update(trade) is False:
+                connector._poll_notifier.set()
+                return
         except Exception as error:
             # Keep this order's terminal update behind its fill. The signed
             # poll can retry it while the stream processes other orders.

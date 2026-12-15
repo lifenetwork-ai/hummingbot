@@ -108,6 +108,15 @@ async def test_sqlite_rejects_overfill_and_accepts_corrected_execution(tmp_path,
         raw = dict(clOrdId='probe', instId='BTC-USDT', side='buy', ordId='123', state='live', accFillSz='0',
                    uTime=str(int(time.time() * 1000)))
         await tracker.process_order_update(connector._order_update_from_data(order, raw))
+        if batch:
+            trades = [connector._trade_update_from_fill(order, dict(
+                raw, tradeId=identity, fillSz=size, fillPx='100', fee='-.001', feeCcy='USDT', ts=raw['uTime']))
+                for identity, size in [('1', '.07'), ('2', '.04')]]
+            for page in (trades, trades[::-1]):
+                assert not await tracker.apply_trade_updates(order, page)
+                assert not order.order_fills and order.executed_amount_base == 0
+                with db.get_new_session() as session:
+                    assert session.query(TradeFill).count() == 0
         for identity, size, expected in [('1', '.07', '.07'), ('2', '.04', '.07'), ('2', '.03', '.10')]:
             fill = dict(raw, tradeId=identity, fillSz=size, fillPx='100', fee='-.001', feeCcy='USDT', ts=raw['uTime'])
             trade = connector._trade_update_from_fill(order, fill)

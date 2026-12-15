@@ -209,30 +209,25 @@ class OKXAccountPolling:
         done = self._fill_reads[identity] = asyncio.get_running_loop().create_future()
         completed = False
         try:
-            if self._settled_cache_entry(order):
-                # Always recheck once after settlement. Only throttle clean
-                # background reads, never proof, failed reads or private pushes.
-                before = order.executed_amount_base
-                complete = True
+            settled = self._settled_cache_entry(order)
+            before = order.executed_amount_base
+            complete = True
 
-                def incomplete():
-                    nonlocal complete
+            def incomplete():
+                nonlocal complete
+                complete = False
+
+            async for page in self._trade_update_pages(order, on_invalid=incomplete):
+                if not await self._order_tracker.apply_trade_updates(order, page):
                     complete = False
-
-                async for page in self._trade_update_pages(order, on_invalid=incomplete):
-                    if not await self._order_tracker.apply_trade_updates(order, page):
-                        complete = False
-                if complete and order.executed_amount_base == before:
-                    order._next_cached_fill_read = monotonic() + self.SHORT_POLL_INTERVAL
-            else:
-                await super()._poll_order_fills(order)
-            completed = True
+            # Only share successful reads. A waiting poll must retry a rejected
+            # page, and a settled order may only throttle a clean, unchanged read.
+            if settled and complete and order.executed_amount_base == before:
+                order._next_cached_fill_read = monotonic() + self.SHORT_POLL_INTERVAL
+            completed = complete
         finally:
             del self._fill_reads[identity]
             done.set_result(completed)
-
-    async def _apply_trade_page(self, order, page):
-        await self._order_tracker.apply_trade_updates(order, page)
 
     async def _update_orders_with_error_handler(self, orders, error_handler):
         for order in orders:

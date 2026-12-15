@@ -610,7 +610,7 @@ def test_terminal_proof_reuses_exact_commits_and_records_only_missing_evidence(o
         # The private order feed reports the order update time, while the
         # fills endpoint uses the timestamp of the execution.
         update = update._replace(fill_timestamp=update.fill_timestamp - .05)
-        owned.loop.run_until_complete(market._order_tracker._apply_recorded_trade_update(recorder, update))
+        assert owned.loop.run_until_complete(market._order_tracker._apply_recorded_page(recorder, order, (update,)))
     if proof == 'conflicting_fee':
         original_fee = fills[0]['fee']
         fills[0]['fee'] = '-.3'

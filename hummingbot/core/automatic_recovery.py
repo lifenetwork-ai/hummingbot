@@ -36,7 +36,6 @@ from hummingbot.core.okx_fill_proof import (
     order_evidence,
     same_execution,
     valid_order_state,
-    verified_trade,
 )
 from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
 from hummingbot.core.utils.read_retry import retry_after, transient_read
@@ -309,9 +308,8 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     observed, observed_amount = {}, Decimal(0)
     try:
         async for page in fill_pages(request_page, max_pages=MAX_ORDER_PROOF_PAGES, probe_tail=True):
-            for raw in page:
-                trade = verified_trade(connector, order, raw, position_side=first.get('posSide'))
-                history.remember(order, trade, limit=MAX_ORDER_PROOF_PAGES * FILL_PAGE_SIZE)
+            for trade in history.read_page(connector, order, page, position_side=first.get('posSide'),
+                                           limit=MAX_ORDER_PROOF_PAGES * FILL_PAGE_SIZE):
                 if trade.trade_id not in observed:
                     observed[trade.trade_id] = trade
                     observed_amount += trade.fill_base_amount
@@ -322,7 +320,7 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     last, state, filled = await status()
     history_changed = history_used and (first_state, first_filled) != (state, filled)
     latest = _observe_evidence(order, last, state, filled, history_changed=history_changed)
-    if history.conflicts != conflicts or observed_amount != filled or not history.trades.keys() <= observed.keys():
+    if history.conflicts != conflicts or observed_amount != filled or not history.covered_by(observed):
         raise IOError('recovery_fill_coverage_incomplete')
     updated_ms = latest.updated_ms
     update = OrderUpdate(order.trading_pair, updated_ms / 1000, state, order.client_order_id, order.exchange_order_id,

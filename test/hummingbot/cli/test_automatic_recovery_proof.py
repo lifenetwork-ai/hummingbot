@@ -908,3 +908,58 @@ async def test_conflicting_live_fill_invalidates_inflight_status_read_until_fres
     proof, trades = await read_order_proof(connector, order)
     proof_covers_local(order, proof, trades)
     assert [trade.trade_id for trade in trades] == ['trade']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('reverse', [False, True])
+async def test_impossible_signed_page_keeps_prior_evidence_without_choosing_a_prefix(perpetual, reverse):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    connector, order, _, fill = venue(perpetual)
+    prior = dict(fill, fillSz='2' if perpetual else '.02')
+    first = dict(fill, tradeId='a', fillSz='5' if perpetual else '.05')
+    second = dict(fill, tradeId='b', fillSz='4' if perpetual else '.04')
+    connector._request_order_fills = AsyncMock(return_value=dict(code='0', data=[prior]))
+    with pytest.raises(IOError, match='recovery_fill_coverage_incomplete'):
+        await read_order_proof(connector, order)
+    evidence = order_evidence(order)
+    connector._request_order_fills.return_value['data'] = [second, first] if reverse else [first, second]
+    with pytest.raises(SubmissionBlocked, match='recovery_fill_conflict'):
+        await read_order_proof(connector, order)
+    assert set(evidence.trades) == {'trade'} and evidence.observed_total == Decimal('.02')
+    assert evidence.conflicts == 1 and not order.order_fills
+    order = InFlightOrder.from_json(json.loads(json.dumps(order.to_json(include_fee_totals=False))))
+    evidence = order_evidence(order)
+    with pytest.raises(IOError):
+        evidence.require_coverage(evidence.trades)
+    assert evidence.unresolved_ids == {'a', 'b'}
+    connector._request_order_fills.return_value['data'] = [prior, dict(first, fillSz=second['fillSz']), second]
+    proof, trades = await read_order_proof(connector, order)
+    proof_covers_local(order, proof, trades)
+    assert evidence.observed_total == order.amount and not evidence.unresolved_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field', ['exchange_order_id', 'trading_pair'])
+async def test_direct_okx_fill_cannot_cross_native_order_or_market(field):
+    connector, order, _, fill = venue(False)
+    order.update_exchange_order_id('venue')
+    tracker = connector._order_tracker
+    tracker.start_tracking_order(order)
+    update = connector._trade_update_from_fill(order, fill)
+    tracker.process_trade_update(update._replace(**{field: 'other'}))
+    assert not order.order_fills and order.executed_amount_base == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pending', [['a', 'a'], ['trade'], [None], [''], 'a'])
+async def test_restored_fill_conflict_requires_well_formed_disjoint_ids(pending):
+    from hummingbot.core.okx_fill_proof import FillProofError, OrderEvidence
+
+    connector, order, _, fill = venue(False)
+    order.update_exchange_order_id('venue')
+    trade = connector._trade_update_from_fill(order, fill)
+    saved = dict(latest=None, minimum='.1', trades={'trade': trade.to_json()}, conflicts=1, unresolved_ids=pending)
+    with pytest.raises(FillProofError, match='recovery_fill_conflict'):
+        OrderEvidence.restore(order, saved)

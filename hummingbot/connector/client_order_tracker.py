@@ -24,6 +24,7 @@ from hummingbot.core.event.events import (
     SellOrderCompletedEvent,
     SellOrderCreatedEvent,
 )
+from hummingbot.core.okx_fill_proof import FillProofError, FillQuantityExceeded, check_fill_batch, matches_fill_order
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.logger.logger import HummingbotLogger
 
@@ -253,27 +254,43 @@ class ClientOrderTracker:
         client_order_id: str = trade_update.client_order_id
         tracked_order: Optional[InFlightOrder] = self.fetch_fillable_order(client_order_id)
 
-        if tracked_order:
-            if getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual'):
-                self._check_observed_fills(None, tracked_order, (trade_update,))
-                if (trade_update.trade_id not in tracked_order.order_fills
-                        and trade_update.fill_base_amount.is_finite()
-                        and tracked_order.executed_amount_base + trade_update.fill_base_amount > tracked_order.amount):
-                    self.logger().warning("Ignoring fill that exceeds the recorded size of order %s.", client_order_id)
-                    return
-            previous_executed_amount_base: Decimal = tracked_order.executed_amount_base
-            updated: bool = tracked_order.update_with_trade_update(trade_update)
-            if updated:
-                self._trigger_order_fills(
-                    tracked_order=tracked_order,
-                    prev_executed_amount_base=previous_executed_amount_base,
-                    fill_amount=trade_update.fill_base_amount,
-                    fill_price=trade_update.fill_price,
-                    fill_fee=trade_update.fee,
-                    trade_id=trade_update.trade_id,
-                    exchange_order_id=trade_update.exchange_order_id,
-                    fill_timestamp=trade_update.fill_timestamp,
-                )
+        if tracked_order is None:
+            return False
+        if getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual'):
+            if not matches_fill_order(tracked_order, trade_update):
+                return False
+            checked = self._checked_fills(None, tracked_order, (trade_update,))
+            if checked is None:
+                return False
+            if not checked.fresh:
+                if getattr(tracked_order, '_sqlite_fill_receipts_pending', False):
+                    self._restore_sqlite_receipt(tracked_order, trade_update)
+                return True
+
+        previous_executed_amount_base: Decimal = tracked_order.executed_amount_base
+        updated: bool = tracked_order.update_with_trade_update(trade_update)
+        if updated:
+            self._trigger_order_fills(
+                tracked_order=tracked_order,
+                prev_executed_amount_base=previous_executed_amount_base,
+                fill_amount=trade_update.fill_base_amount,
+                fill_price=trade_update.fill_price,
+                fill_fee=trade_update.fee,
+                trade_id=trade_update.trade_id,
+                exchange_order_id=trade_update.exchange_order_id,
+                fill_timestamp=trade_update.fill_timestamp,
+            )
+
+        return updated
+
+    def _restore_sqlite_receipt(self, order, update):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+        sqlite = MarketsRecorder.sqlite_recorder_for(self._connector)
+        if sqlite is not None:
+            evt = self._filled_event(order, update.fill_base_amount, update.fill_price, update.fee,
+                                     update.trade_id, update.exchange_order_id, update.fill_timestamp)
+            sqlite._did_fill_order(MarketEvent.OrderFilled.value, self._connector,
+                                   evt._replace(timestamp=update.fill_timestamp))
 
     def _raise_fill_conflict(self, recorder):
         from hummingbot.core.order_submission_guard import SubmissionBlocked
@@ -283,14 +300,15 @@ class ClientOrderTracker:
             owner.require_recovery('recovery_fill_conflict', component=self._connector.name)
         raise SubmissionBlocked('recovery_fill_conflict')
 
-    def _check_observed_fills(self, recorder, order, updates):
-        """Check signed receipts even if the final status read failed before publication."""
+    def _checked_fills(self, recorder, order, updates, *, strict=False):
         evidence = getattr(order, '_recovery_evidence', None)
-        if evidence is None or not evidence.trades:
-            return
-        from hummingbot.core.okx_fill_proof import FillProofError
         try:
-            evidence.check_incoming(order, updates)
+            return check_fill_batch(order, updates, evidence=evidence if evidence and evidence.trades else None)
+        except FillQuantityExceeded:
+            if strict:
+                raise
+            self.logger().warning("Ignoring fills exceeding the recorded size of order %s.", order.client_order_id)
+            return None
         except FillProofError:
             self._raise_fill_conflict(recorder)
 
@@ -305,20 +323,14 @@ class ClientOrderTracker:
         if self.fetch_fillable_order(order.client_order_id) is not order:
             return False
         recorder = MarketsRecorder.service_recorder_for(self._connector)
-        # Check conflicts before any fallback to single writes, including on restored orders.
-        seen = {}
-        complete = True
-        for update in updates:
-            if update.client_order_id != order.client_order_id or update.exchange_order_id != order.exchange_order_id:
-                complete = False
-                continue
-            previous = order.order_fills.get(update.trade_id) or seen.get(update.trade_id)
-            if previous is not None and not previous.same_economics(update):
-                self._raise_fill_conflict(recorder)
-            seen.setdefault(update.trade_id, update)
-        self._check_observed_fills(recorder, order, seen.values())
-        verified = [update for update in seen.values() if valid_fill_price(order, update.fill_price)]
-        if len(verified) != len(seen):
+        # Validate the entire read before splitting it into bounded writer turns.
+        correlated = [u for u in updates if matches_fill_order(order, u)]
+        checked = self._checked_fills(recorder, order, correlated)
+        if checked is None:
+            return False
+        complete = len(correlated) == len(updates)
+        verified = [u for u in checked.unique if valid_fill_price(order, u.fill_price)]
+        if len(verified) != len(checked.unique):
             complete = False
             self.logger().warning("Ignored OKX execution outside the limit for %s.", order.client_order_id)
             if missing_cleanup_receipts is not None:
@@ -326,112 +338,67 @@ class ClientOrderTracker:
         # Readback can aggregate several REST pages. Bound each turn on the shared writer.
         for offset in range(0, len(verified), FILL_PAGE_SIZE):
             page = verified[offset:offset + FILL_PAGE_SIZE]
-            if (recorder is not None and recorder.cleanup_operation_id is None and len(page) > 1
-                    and await self._apply_recorded_page(recorder, order, page)):
+            if recorder is not None and recorder.cleanup_operation_id is None:
+                if not await self._apply_recorded_page(recorder, order, page):
+                    return False
                 continue
+            # Cleanup has per-fill transitions. SQLite publishes through the event listener.
             for update in page:
                 if self.fetch_fillable_order(order.client_order_id) is not order:
                     return False
-                if missing_cleanup_receipts is not None and update.trade_id in missing_cleanup_receipts:
-                    await self.apply_trade_update(update, restore_cleanup_receipt=True)
+                restore = missing_cleanup_receipts is not None and update.trade_id in missing_cleanup_receipts
+                if await self.apply_trade_update(update, restore_cleanup_receipt=restore) is False:
+                    return False
+                if restore:
                     missing_cleanup_receipts.discard(update.trade_id)
-                else:
-                    await self.apply_trade_update(update)
-        return complete and seen.keys() <= order.order_fills.keys()
-
-    async def _apply_recorded_page(self, recorder, order, page):
-        identity = order.client_order_id
-        with recorder.native_order_activity() as owner:
-            async with self._order_event_lock(identity):
-                if self.fetch_fillable_order(identity) is not order:
-                    return True  # A stale GET must not write against a reused client ID.
-                if getattr(order, '_restored_fill_receipts_pending', False):
-                    if not await recorder.restored_fills_are_durable(self._connector, order):
-                        return False
-                    order._restored_fill_receipts_pending = False
-                fresh = self._new_page_fills(recorder, order, page)
-                if not fresh:
-                    return fresh is not None
-                async with recorder.native_order_lock(self._connector, owner, operation='fill'):
-                    # Recovery may have persisted fills while we waited for the writer.
-                    if self.fetch_fillable_order(identity) is not order:
-                        return True
-                    fresh = self._new_page_fills(recorder, order, page)
-                    if fresh:
-                        await self.persist_proved_trades(recorder, order, fresh)
-                    return fresh is not None
-
-    def _new_page_fills(self, recorder, order, page):
-        """Recheck an already deduplicated page after waiting for the order or writer lock."""
-        if not order.exchange_order_id:
-            return None
-        fresh = []
-        amount = order.executed_amount_base
-        for update in page:
-            if update.exchange_order_id != order.exchange_order_id:
-                return None
-            previous = order.order_fills.get(update.trade_id)
-            if previous is not None:
-                if previous.exchange_order_id != update.exchange_order_id or not previous.same_economics(update):
-                    self._raise_fill_conflict(recorder)
-                continue
-            if not update.fill_base_amount.is_finite() or update.fill_base_amount <= 0:
-                return None
-            amount += update.fill_base_amount
-            if amount > order.amount:
-                return None
-            fresh.append(update)
-        return fresh
+        return complete and all(u.trade_id in order.order_fills for u in verified)
 
     async def apply_trade_update(self, update: TradeUpdate, *, restore_cleanup_receipt=False):
         from hummingbot.connector.markets_recorder import MarketsRecorder
-        from hummingbot.core.order_submission_guard import SubmissionBlocked
+        if getattr(self._connector, 'name', None) not in ('okx', 'okx_perpetual'):
+            return self.process_trade_update(update)
         order = self.fetch_fillable_order(update.client_order_id)
-        if order is None:
-            return
-        if (getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
-                and (not order.exchange_order_id or order.exchange_order_id != update.exchange_order_id)):
-            return
+        if order is None or not matches_fill_order(order, update):
+            return False
         recorder = MarketsRecorder.service_recorder_for(self._connector)
-        self._check_observed_fills(recorder, order, (update,))
         if recorder is None:
-            if getattr(order, '_sqlite_fill_receipts_pending', False):
-                previous = order.order_fills.get(update.trade_id)
-                if previous is not None and previous.exchange_order_id == update.exchange_order_id:
-                    if not previous.same_economics(update):
-                        raise ValueError('Duplicate fill identity has conflicting economic values.')
-                    sqlite = MarketsRecorder.sqlite_recorder_for(self._connector)
-                    if sqlite is not None:
-                        evt = self._filled_event(order, update.fill_base_amount, update.fill_price, update.fee,
-                                                 update.trade_id, update.exchange_order_id, update.fill_timestamp)
-                        sqlite._did_fill_order(MarketEvent.OrderFilled.value, self._connector,
-                                               evt._replace(timestamp=update.fill_timestamp))
-            self.process_trade_update(update)
-            return
+            return self.process_trade_update(update)
+        return await self._apply_recorded_page(recorder, order, (update,), restore_cleanup_receipt=restore_cleanup_receipt)
+
+    async def _apply_recorded_page(self, recorder, order, page, *, restore_cleanup_receipt=False):
+        """Live pushes and polls share the same lock order and post-wait validation."""
+        identity = order.client_order_id
+
+        def still_tracked():
+            return self.fetch_fillable_order(identity) is order and matches_fill_order(order, page[0])
+
         with recorder.native_order_activity() as owner:
-            async with self._order_event_lock(update.client_order_id):
-                if self.fetch_fillable_order(update.client_order_id) is not order:
-                    return
-                previous = order.order_fills.get(update.trade_id)
-                if previous is not None:
-                    if previous.exchange_order_id != update.exchange_order_id:
-                        return
-                    # WS and REST can report different timestamps for the same
-                    # execution. Conflicting economic values need reconciliation.
-                    if not previous.same_economics(update):
-                        owner.require_recovery('recovery_fill_conflict', component=self._connector.name)
-                        raise SubmissionBlocked('recovery_fill_conflict')
-                    restored = getattr(order, '_restored_fill_receipts_pending', False)
-                    if restored and await recorder.restored_fills_are_durable(self._connector, order):
-                        order._restored_fill_receipts_pending = restored = False
-                    if ((restored or restore_cleanup_receipt and recorder.cleanup_operation_id is not None)
-                            and order.exchange_order_id == update.exchange_order_id):
-                        async with recorder.native_order_lock(self._connector, owner, operation='fill'):
-                            await self.persist_proved_trade(recorder, order, update)
-                    return
+            async with self._order_event_lock(identity):
+                if not still_tracked():
+                    return False
+                checked = self._checked_fills(recorder, order, page)
+                if checked is None:
+                    return False
+                replay = restore_cleanup_receipt and recorder.cleanup_operation_id is not None
+                if (getattr(order, '_restored_fill_receipts_pending', False)
+                        and (len(page) > 1 or not checked.fresh)):
+                    if await recorder.restored_fills_are_durable(self._connector, order):
+                        order._restored_fill_receipts_pending = False
+                    else:
+                        replay = True
+                if not checked.fresh and not replay:
+                    return True
                 async with recorder.native_order_lock(self._connector, owner, operation='fill'):
-                    if self.fetch_fillable_order(update.client_order_id) is order:
-                        await self._apply_recorded_trade_update(recorder, update)
+                    # Recovery can change the ledger or replace the order while we wait.
+                    if not still_tracked():
+                        return False
+                    checked = self._checked_fills(recorder, order, page)
+                    if checked is None:
+                        return False
+                    writes = checked.unique if replay else checked.fresh
+                    if writes:
+                        await self._persist_checked_trades(recorder, order, order, writes)
+                    return True
 
     def fetch_fillable_order(self, identity: str) -> Optional[InFlightOrder]:
         # Same precedence as all_fillable_orders, without copying the three trackers.
@@ -445,39 +412,6 @@ class ClientOrderTracker:
         if lock is None:
             lock = self._order_event_locks[identity] = asyncio.Lock()
         return lock
-
-    async def _apply_recorded_trade_update(self, recorder, update):
-        order = self.fetch_fillable_order(update.client_order_id)
-        if order is None or update.trade_id in order.order_fills:
-            return False
-        # A fill can wait on the recorder lock while its client ID is reused.
-        if (order.exchange_order_id and update.exchange_order_id
-                and order.exchange_order_id != update.exchange_order_id):
-            return False
-        self._check_observed_fills(recorder, order, (update,))
-        # Stage a copy without changing execution totals or notifying live
-        # waiters until the matching fill and tracker checkpoint commit.
-        staged = copy(order)
-        staged.order_fills = dict(order.order_fills)
-        staged.completely_filled_event = asyncio.Event()
-        if not staged.update_with_trade_update(update):
-            return False
-        if staged.executed_amount_base <= order.executed_amount_base:
-            return False
-        if staged.executed_amount_base > order.amount:
-            self.logger().warning("Ignoring fill that exceeds the recorded size of order %s.", order.client_order_id)
-            return False
-        evt = self._filled_event(order, update.fill_base_amount, update.fill_price, update.fee,
-                                 update.trade_id, update.exchange_order_id, update.fill_timestamp)
-        tracking = dict(self._connector.tracking_states)
-        if order.client_order_id in tracking:
-            tracking[order.client_order_id] = staged.to_json()
-        committed, cancelled = await recorder.persist_fill(self._connector, evt, tracking)
-        order.update_with_trade_update(update)
-        self._publish_recorded_trade(recorder, order, evt, committed)
-        if cancelled is not None:
-            raise cancelled
-        return True
 
     def _publish_recorded_trade(self, recorder, order, evt, committed):
         self.logger().info(
@@ -503,30 +437,20 @@ class ClientOrderTracker:
 
     async def persist_proved_trade(self, recorder, order, update):
         """Record complete venue evidence while the caller holds the recorder lock."""
-        native = self._proof_target(order)
-        self._check_observed_fills(recorder, native or order, (update,))
-        if await self._apply_recorded_trade_update(recorder, update):
-            return
-        # A retired order may lack a live tracker entry, or its existing local
-        # fill may still need a durable receipt. The recorder verifies deduplication.
-        evt = self._filled_event(order, update.fill_base_amount, update.fill_price, update.fee,
-                                 update.trade_id, update.exchange_order_id, update.fill_timestamp)
-        evt = evt._replace(timestamp=update.fill_timestamp)
-        committed, cancelled = await recorder.persist_fill(self._connector, evt, dict(self._connector.tracking_states))
-        recorder.finish_recorded_fill(self._connector, evt, committed)
-        if cancelled is not None:
-            raise cancelled
+        await self.persist_proved_trades(recorder, order, (update,))
 
     async def persist_proved_trades(self, recorder, order, updates):
         """Commit one order's verified fills together before publishing any of them."""
         if not updates:
             return
-        if len(updates) == 1:
-            await self.persist_proved_trade(recorder, order, updates[0])
-            return
-
         native = self._proof_target(order)
-        self._check_observed_fills(recorder, native or order, updates)
+        if not all(matches_fill_order(order, update) for update in updates):
+            self._raise_fill_conflict(recorder)
+        checked = self._checked_fills(recorder, native or order, updates, strict=True)
+        await self._persist_checked_trades(recorder, order, native, checked.unique)
+
+    async def _persist_checked_trades(self, recorder, order, native, updates):
+        """Stage a detached tracker, commit its receipts, then publish only new executions."""
         staged = None
         if native is not None:
             staged = copy(native)
@@ -543,14 +467,17 @@ class ClientOrderTracker:
             events.append(evt if applied else evt._replace(timestamp=update.fill_timestamp))
             publish.append(applied)
         tracking = dict(self._connector.tracking_states)
-        if staged is not None and order.client_order_id in tracking:
+        if any(publish) and order.client_order_id in tracking:
             tracking[order.client_order_id] = staged.to_json()
 
-        committed, cancelled = await recorder.persist_fill_batch(self._connector, events, tracking)
+        if len(events) == 1:
+            receipt, cancelled = await recorder.persist_fill(self._connector, events[0], tracking)
+            committed = (receipt,)
+        else:
+            committed, cancelled = await recorder.persist_fill_batch(self._connector, events, tracking)
         for update, evt, recorded, applied in zip(updates, events, committed, publish):
-            if native is not None:
-                native.update_with_trade_update(update)
             if applied:
+                native.update_with_trade_update(update)
                 self._publish_recorded_trade(recorder, native, evt, recorded)
             else:
                 recorder.finish_recorded_fill(self._connector, evt, recorded)

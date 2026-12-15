@@ -250,9 +250,8 @@ def test_one_fill_page_uses_bounded_sql_and_publishes_after_commit(acknowledged_
         assert db.query(OrderStatus).filter_by(order_id=order.client_order_id, status='OrderFilled').count() == 1
 
 
-@pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
-@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-def test_active_page_preserves_side_and_contract_units_on_replay(owned, perpetual, side):
+@contextmanager
+def acknowledged_native(owned, perpetual, side):
     with contextmanager(managed_native.__wrapped__)(owned, perpetual=perpetual, side=side) as native:
         context, exchange, recorder, _ = native
         order = exchange.in_flight_orders['auto-order']
@@ -265,18 +264,46 @@ def test_active_page_preserves_side_and_contract_units_on_replay(owned, perpetua
                 patch.object(exchange, '_request_order_fills', AsyncMock(return_value=dict(code='0', data=[]))) as fills:
             context.loop.run_until_complete(context.owner.automatic_recovery.step(core, force=True))
             assert order.current_state is OrderState.OPEN
-            bills = [dict(spot_bill(i, '1' if perpetual else '.01'), ordId='123', instId=raw['instId'],
-                          side=raw['side'], posSide=raw['posSide']) for i in range(1, 5)]
-            fills.return_value = dict(code='0', data=[*bills, bills[0]])
-            with queries(context.engine) as statements:
-                context.loop.run_until_complete(exchange._update_orders_fills([order]))
-                context.loop.run_until_complete(exchange._update_orders_fills([order]))
-            assert order.executed_amount_base == Decimal('.04')
-            assert len(statements) <= 14
+            yield context, exchange, order, raw, fills
+
+
+@pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_active_page_preserves_side_and_contract_units_on_replay(owned, perpetual, side):
+    with acknowledged_native(owned, perpetual, side) as (context, exchange, order, raw, fills):
+        bills = [dict(spot_bill(i, '1' if perpetual else '.01'), ordId='123', instId=raw['instId'],
+                      side=raw['side'], posSide=raw['posSide']) for i in range(1, 5)]
+        fills.return_value = dict(code='0', data=[*bills, bills[0]])
+        with queries(context.engine) as statements:
+            context.loop.run_until_complete(exchange._update_orders_fills([order]))
+            context.loop.run_until_complete(exchange._update_orders_fills([order]))
+        assert order.executed_amount_base == Decimal('.04')
+        assert len(statements) <= 14
+        with context.manager.get_new_session() as db:
+            rows = db.query(TradeFill).filter_by(order_id=order.client_order_id).all()
+            assert len(rows) == 4
+            assert all(row.amount == Decimal('.01') and row.trade_type == side.name for row in rows)
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_impossible_fill_page_never_commits_a_prefix_and_can_be_corrected(owned, side, perpetual, reverse):
+    with acknowledged_native(owned, perpetual, side) as (context, exchange, order, raw, fills):
+        half = '5' if perpetual else '.05'
+        for size, expected in [('7' if perpetual else '.07', 0), (half, 2), (half, 2)]:
+            bills = [dict(spot_bill(i, value), ordId='123', instId=raw['instId'], side=raw['side'],
+                          posSide=raw['posSide']) for i, value in enumerate((size, half), 100)]
+            if reverse:
+                bills.reverse()
+            fills.return_value = dict(code='0', data=bills)
+            context.loop.run_until_complete(exchange._update_orders_fills([order]))
+            assert len(order.order_fills) == expected
+            assert order.executed_amount_base == (order.amount if expected else 0)
+            assert not context.store.read()['recovery_state'].get('halt')
             with context.manager.get_new_session() as db:
-                rows = db.query(TradeFill).filter_by(order_id=order.client_order_id).all()
-                assert len(rows) == 4
-                assert all(row.amount == Decimal('.01') and row.trade_type == side.name for row in rows)
+                assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == expected
+                assert db.query(RuntimeJournal).filter_by(kind='fill').count() == expected
 
 
 def test_restored_page_rechecks_prior_receipts_once_before_batching_new_fills(acknowledged_spot):
@@ -352,6 +379,44 @@ def test_waiting_page_cannot_apply_to_reused_order_id(acknowledged_spot, monkeyp
     assert not tracker.fetch_fillable_order(order.client_order_id).order_fills
     with context.engine.connect() as db:
         assert not db.execute(select(TradeFill.exchange_trade_id)).all()
+
+
+def test_combined_read_is_checked_before_splitting_writer_batches(acknowledged_spot):
+    from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE
+
+    context, exchange, _, order, _ = acknowledged_spot
+    updates = [exchange._trade_update_from_fill(order, spot_bill(i)) for i in range(FILL_PAGE_SIZE)]
+    updates.append(exchange._trade_update_from_fill(order, spot_bill(FILL_PAGE_SIZE, '.1')))
+    assert not context.loop.run_until_complete(exchange._order_tracker.apply_trade_updates(order, updates))
+    assert not order.order_fills
+    with context.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 0
+
+
+def test_page_revalidated_after_concurrent_proof_cannot_fall_back_to_partial_writes(acknowledged_spot, monkeypatch):
+    context, exchange, core, order, _ = acknowledged_spot
+    tracker, recorder = exchange._order_tracker, core.markets_recorder
+    page = [exchange._trade_update_from_fill(order, spot_bill(i, '.04')) for i in (1, 2)]
+    concurrent = exchange._trade_update_from_fill(order, spot_bill(3, '.05'))
+    waiting = asyncio.Event()
+    acquire = recorder.order_writes.acquire
+
+    async def queued(**kwargs):
+        waiting.set()
+        return await acquire(**kwargs)
+
+    async def exercise():
+        async with recorder.native_order_write(exchange):
+            monkeypatch.setattr(recorder.order_writes, 'acquire', queued)
+            task = asyncio.create_task(tracker.apply_trade_updates(order, page))
+            await asyncio.wait_for(waiting.wait(), 2)
+            await tracker.persist_proved_trade(recorder, order, concurrent)
+        assert not await asyncio.wait_for(task, 2)
+
+    context.loop.run_until_complete(exercise())
+    assert set(order.order_fills) == {'3'}
+    with context.manager.get_new_session() as db:
+        assert db.query(TradeFill).filter_by(order_id=order.client_order_id).one().exchange_trade_id == '3'
 
 
 def test_native_fill_batch_respects_ledger_quantity_even_if_tracker_missed_existing_fill(acknowledged_spot):

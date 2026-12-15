@@ -631,6 +631,27 @@ flushes/bulk writes, including tracking snapshots. A failed fill cannot be follo
 by a committed snapshot claiming it was recorded. Exit and reconcile from durable
 state and exchange fill truth in a fresh service; do not retry/reset that manager.
 
+### OKX fill verification across retries
+
+Spot and Perpetual convert venue rows into `TradeUpdate` values in base units.
+Route live pushes and history reads through `ClientOrderTracker`. Use
+`OrderEvidence.read_page` for signed Recovery and shutdown reads. Both paths
+use `check_fill_batch` in `hummingbot/core/okx_fill_proof.py` to compare trade
+identities, amounts, prices and fees. The same execution can have different
+timestamps on the private stream and in REST history.
+
+The tracker checks a complete input before splitting it into writer batches.
+If the combined quantity exceeds the order size, the tracker rejects the read
+without committing its first few fills. A conflicting signed page retains
+previously verified receipts and records new IDs in the optional checkpoint
+field `okx_order_evidence.unresolved_ids`. Those IDs contribute zero quantity
+and block completion until a fresh signed read verifies them. Older checkpoints
+without this field load with an empty set.
+
+The PostgreSQL writer rechecks the order after waiting for locks, stages a
+detached tracker and publishes new fills only after commit. The database
+still checks the durable total in case the tracker is missing a receipt.
+
 ### Service availability and automatic read recovery
 
 Optional reporting errors are isolated from required control/receipt publication.

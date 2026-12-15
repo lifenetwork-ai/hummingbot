@@ -16,7 +16,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.engine_diagnostics import observe_spot_buy_outflow
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent
-from hummingbot.core.okx_fill_proof import FillProofError, ProofRegressed, order_evidence, verified_trade
+from hummingbot.core.okx_fill_proof import FillProofError, ProofRegressed, order_evidence
 from hummingbot.core.order_submission_guard import SpotOutflowBlocked, SpotOutflowPending, SubmissionBlocked
 from hummingbot.core.spot_outflow import (
     ADVANCE_BATCH,
@@ -561,7 +561,7 @@ class SpotOutflowGuard:
             if retry_deadline is None or loop.time() < retry_deadline:
                 fills, total = await scan()
         self.terminal_stages[client_id] = 'fill_coverage'
-        if total != expected_amount or not evidence.trades.keys() <= fills.keys():
+        if total != expected_amount or not evidence.covered_by(fills):
             raise ValueError("Terminal cumulative fills are incomplete")
         self.terminal_stages[client_id] = 'order_recheck'
         final = order_status_data(await read(connector._request_order_update, order))
@@ -649,12 +649,10 @@ class SpotOutflowGuard:
         async for page in fill_pages(request_page, max_pages=MAX_ORDER_FILLS // FILL_PAGE_SIZE, probe_tail=True):
             if status_ready.is_set():
                 self.terminal_stages[client_id] = 'fill_identity'
-            for raw in page:
-                trade = verified_trade(connector, order, raw)
+            for trade in evidence.read_page(connector, order, page, limit=MAX_ORDER_FILLS):
                 identity = trade.trade_id
                 if identity in fills:
                     raise ValueError("Overlapping fill identities")
-                evidence.remember(order, trade, limit=MAX_ORDER_FILLS)
                 fills[identity] = trade
                 total += trade.fill_base_amount
             if len(page) == FILL_PAGE_SIZE:

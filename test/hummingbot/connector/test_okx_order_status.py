@@ -229,7 +229,7 @@ async def test_pending_cancel_status_precedes_cached_history_and_still_reads_lat
     exchange._order_tracker.stop_tracking_order('closed')
     calls = []
 
-    async def fills(tracked):
+    async def fills(tracked, *, on_invalid):
         calls.append(('fills', tracked.client_order_id))
         yield []
 
@@ -256,7 +256,7 @@ async def test_open_status_waits_only_for_its_own_fills_and_bounds_concurrency(c
     finished, started = set(), []
     release_fill, release_status, saturated = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def fills(order):
+    async def fills(order, *, on_invalid):
         if order.client_order_id == 'slow':
             await release_fill.wait()
         yield []
@@ -298,7 +298,7 @@ async def test_active_spot_fills_are_polled_while_pending_cancel_status_is_block
             await release_cancel_read.wait()
         raise asyncio.TimeoutError
 
-    async def fills(tracked_order):
+    async def fills(tracked_order, *, on_invalid):
         if tracked_order.client_order_id == 'working':
             live_fills_started.set()
         yield []
@@ -649,7 +649,8 @@ async def test_overlapping_lost_and_regular_polls_share_fill_read(connector):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-async def test_private_fill_cannot_cross_limit_and_can_be_corrected(connector, side):
+@pytest.mark.parametrize('overfill', [False, True])
+async def test_private_invalid_fill_defers_status_and_can_be_corrected(connector, side, overfill):
     spot = connector is OkxExchange
     exchange = connector('', '', '', trading_pairs=[]) if spot else connector(trading_pairs=[])
     if not spot:
@@ -662,6 +663,9 @@ async def test_private_fill_cannot_cross_limit_and_can_be_corrected(connector, s
                posSide='long' if buy else 'short', tradeId='77', fillSz='1', fillFee='0', fillFeeCcy='USDT',
                fillPx='101' if buy else '99', state='partially_filled', uTime='110000')
 
+    if overfill:
+        row.update(fillSz='3', fillPx='100')
+
     async def receive():
         if spot:
             await apply_order_event(exchange, row, {'partially_filled': OrderState.PARTIALLY_FILLED},
@@ -672,7 +676,8 @@ async def test_private_fill_cannot_cross_limit_and_can_be_corrected(connector, s
 
     await receive()
     assert not order.order_fills and exchange._poll_notifier.is_set()
-    row['fillPx'] = '99' if buy else '101'
+    assert order.current_state == OrderState.OPEN
+    row.update(fillSz='1', fillPx='99' if buy else '101')
     await receive()
     assert order.executed_amount_base == 1
 
@@ -689,6 +694,33 @@ async def test_replacement_between_status_dispatch_and_processing_ignores_old_ac
     tracker.start_tracking_order(replacement)
     await task
     assert replacement.current_state is OrderState.PENDING_CREATE and replacement.exchange_order_id is None
+
+
+@pytest.mark.asyncio
+async def test_shared_poll_retries_a_rejected_page_instead_of_reusing_it():
+    exchange = OkxExchange('', '', '', trading_pairs=[])
+    order = InFlightOrder('maker', 'BTC-USDT', OrderType.LIMIT, TradeType.BUY, Decimal('1'), 100,
+                          Decimal('100'), exchange_order_id='111', initial_state=OrderState.OPEN)
+    exchange._order_tracker.start_tracking_order(order)
+    started, release = asyncio.Event(), asyncio.Event()
+    sizes = iter(['2', '1'])
+
+    async def read(order):
+        size = next(sizes)
+        started.set()
+        await release.wait()
+        fill = dict(instId='BTC-USDT', clOrdId='maker', ordId='111', side='buy', tradeId='77',
+                    fillSz=size, fee='0', feeCcy='USDT', fillPx='100', ts='110000')
+        return dict(code='0', data=[fill])
+
+    exchange._request_order_fills = read
+    first = asyncio.create_task(exchange._poll_order_fills(order))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(exchange._poll_order_fills(order))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first, second), 2)
+    assert order.executed_amount_base == order.amount and set(order.order_fills) == {'77'}
 
 
 @pytest.mark.asyncio
