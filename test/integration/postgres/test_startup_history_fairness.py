@@ -418,3 +418,94 @@ def test_profile_handoff_reads_the_final_archive_during_venue_proof(recording, p
         'rows': rows, 'venue_proof_ms': proof_seconds * 1000,
         'sequential_ms': durations[False], 'overlap_ms': durations[True],
     })
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'second_timeout', 'exhausted', 'invalid', 'cancel'])
+def test_managed_position_read_is_off_loop_and_retries_only_transient_errors(recording, pg_engine, failure):
+    config = SimpleNamespace(mm_drawdown_scope={'a': object()})
+    main = threading.get_ident()
+    threads, built = [], []
+    started, release = threading.Event(), threading.Event()
+    baseline = pg_engine.pool.checkedout()
+
+    def inject(conn, cursor, sql, params, *args):
+        if 'FROM positions' in sql:
+            threads.append(threading.get_ident())
+            if failure == 'exhausted' or len(threads) == (2 if failure == 'second_timeout' else 1):
+                started.set()
+                if failure == 'invalid':
+                    raise ValueError('invalid position')
+                if failure == 'cancel':
+                    release.wait(1)
+                else:
+                    with conn.connection.driver_connection.cursor() as settings:
+                        settings.execute("SET LOCAL statement_timeout='60ms'")
+                    sql = 'SELECT result.* FROM (SELECT pg_sleep(.2)) AS delay CROSS JOIN (' + sql + ') AS result'
+        return sql, params
+
+    class Strategy:
+        def __init__(self, connectors, config, *, startup_performance):
+            built.append(threading.get_ident())
+            self.config, self.controllers, self.markets = config, {}, {}
+            self.executor_orchestrator = ExecutorOrchestrator(self, startup_performance=startup_performance)
+
+    async def run():
+        task = asyncio.create_task(V2WithControllers.create_with_async_history.__func__(Strategy, {}, config))
+        if failure in ('timeout', 'second_timeout'):
+            await task
+            assert built == [main] and len(threads) == (3 if failure == 'timeout' else 4)
+            recording[0].sql_manager.assert_persistence_healthy()
+        elif failure == 'exhausted':
+            from sqlalchemy.exc import OperationalError
+            with pytest.raises(OperationalError) as exc:
+                await task
+            assert exc.value.orig.pgcode == '57014'
+            assert not built and len(threads) == 3
+        elif failure == 'invalid':
+            with pytest.raises(ValueError, match='invalid position'):
+                await task
+            assert not built and len(threads) == 1
+        else:
+            assert await asyncio.to_thread(started.wait, 3)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not built
+        assert main not in threads
+
+    event.listen(pg_engine, 'before_cursor_execute', inject, retval=True)
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        event.remove(pg_engine, 'before_cursor_execute', inject)
+    assert pg_engine.pool.checkedout() == baseline
+
+
+def test_perpetual_handoff_restores_basis_in_the_position_snapshot(owned, pg_engine):
+    from test.integration.postgres.test_reduction_cost_checkpoint import KEY, seeded
+
+    seeded(owned)
+    expected = owned.recorder.get_reduction_bases()[KEY]
+    config = SimpleNamespace(mm_drawdown_scope={'maker': SimpleNamespace(
+        connector_name='okx_perpetual', trading_pair='BTC-USDT')})
+    loop_thread = threading.get_ident()
+    queries = []
+
+    def capture(connection, cursor, statement, *args):
+        if 'FROM positions' in statement or 'FROM runtime_checkpoints' in statement:
+            queries.append((threading.get_ident(), connection.get_transaction()))
+
+    def build(connectors, config, *, startup_performance):
+        strategy = SimpleNamespace(config=config, controllers={}, markets={})
+        return ExecutorOrchestrator(strategy, startup_performance=startup_performance)
+
+    event.listen(pg_engine, 'before_cursor_execute', capture)
+    try:
+        result = asyncio.run(V2WithControllers.create_with_async_history.__func__(build, {}, config))
+    finally:
+        event.remove(pg_engine, 'before_cursor_execute', capture)
+    assert result.positions_held['maker'][0].reduction_basis == expected
+    assert len(queries) >= 3 and len(set(queries)) == 1
+    assert queries[0][0] != loop_thread and queries[0][1] is not None

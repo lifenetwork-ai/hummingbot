@@ -5,7 +5,7 @@ import json
 import logging
 import time
 from contextlib import closing
-from decimal import Decimal, getcontext
+from decimal import Decimal
 
 from sqlalchemy import text
 
@@ -17,8 +17,8 @@ _LOG = logging.getLogger(__name__)
 
 
 def _digest(controller, values):
-    context = getcontext()
-    data = json.dumps([1, controller, context.prec, context.rounding, values], sort_keys=True, allow_nan=False)
+    # v1 checkpoints rounded each addition. Rebuild them once from canonical rows.
+    data = json.dumps([2, controller, values], sort_keys=True, allow_nan=False)
     return hashlib.sha256(data.encode()).hexdigest()
 
 

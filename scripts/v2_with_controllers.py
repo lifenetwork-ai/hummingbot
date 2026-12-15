@@ -3,6 +3,7 @@ import logging
 import os
 import time
 from contextvars import Context
+from dataclasses import replace
 from decimal import Decimal
 from typing import Dict, List, Optional
 
@@ -14,7 +15,7 @@ from hummingbot.core.event.events import MarketOrderFailureEvent
 from hummingbot.core.listing_bootstrap import BootstrapMarketPolicy
 from hummingbot.core.mm_drawdown import MMDrawdownMarket, checkpoint_stop_triggered, drawdown_policy
 from hummingbot.core.spot_outflow import SpotOutflowPolicy
-from hummingbot.core.startup_history import StartupHistoryRead
+from hummingbot.core.startup_history import StartupHistoryRead, read_startup_positions
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base, StrategyV2ConfigBase
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -86,6 +87,9 @@ class V2WithControllers(StrategyV2Base):
                        "history_wait_ms": round((time.monotonic() - started) * 1000)})
         else:
             snapshot = await StartupHistoryRead(recorder, identities).task
+        if isinstance(recorder, MarketsRecorder) and recorder.durable_position_checkpoints:
+            positions = await read_startup_positions(recorder, identities)
+            snapshot = replace(snapshot, positions=positions)
         if MarketsRecorder.get_instance() is not recorder:
             raise RuntimeError('Startup history recorder changed')
         recorder.sql_manager.assert_persistence_healthy()

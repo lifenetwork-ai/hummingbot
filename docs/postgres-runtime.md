@@ -196,21 +196,36 @@ Migration 029 installs two derived tables and change capture on `executors`. The
 is no migration-time history scan. On an older schema the new image still reads
 the executor archive. After applying 029, grant the runtime role table DML on
 `executor_history_checkpoints` and `executor_history_changes` and sequence access
-as above if default privileges do not already cover them. Older images reject
-the new triggers during validation. Keep a rollback image with 029 support.
+as above if default privileges do not already cover them.
+
+Migration 030 adds an indexed executor ID to outstanding changes and replaces
+the capture function. It does not backfill the executor archive. This image
+also reads schema 029. After applying 030, use a rollback image that validates
+030 because a 029-only image rejects the changed columns and trigger body.
 
 The first managed start for a controller computes realized PnL, volume and close
 counts from the archive. Each subsequent insert records a narrow contribution in
 the same transaction. Outstanding changes are retained until that controller is
-read. Changes to a historical contribution, reassignment or deletion force a
-rebuild for affected controllers. Truncation clears all derived history. A
+read. With 030, a correction, reassignment or deletion before first consumption
+replaces or removes the pending contribution. If the prior contribution is
+already included in the baseline or lacks an executor ID, the old controller
+is rebuilt. Truncation clears all derived history. A
 missing or invalid checkpoint is rebuilt from the source. Never restore the
 derived tables separately from the archive or bypass the capture triggers.
 
 Startup and profile handoff use one repeatable-read transaction to read the
 checkpoint, apply visible changes and publish totals while consuming those
 changes. A late commit remains pending for the next read, even if its sequence
-number is lower. This checkpoint does not authorize trading or reset drawdown.
+number is lower. PnL and volume retain the exact binary64 contributions as
+decimals until the report is produced. The first read of an older, rounded
+checkpoint rebuilds it once. This checkpoint does not authorize trading or
+reset drawdown.
+
+After handoff, a separate worker reads position coverage, scoped positions and
+any perpetual cost basis from one fresh repeatable-read snapshot. Transient
+failures retry twice using the normal runtime limits. Check
+`startup_positions_retry` and `startup_positions_exhausted` for failures.
+The strategy is constructed only after these reads succeed.
 
 The compact attempt has a 20-second budget. Transient database failures allow
 two streaming attempts with 30 seconds each and short, cancellable backoffs.
@@ -482,7 +497,9 @@ worker memory. Subsequent reads still scan tuple headers across the ledger.
 They reuse a range only when the count matches and every visible row version
 predates the earlier snapshot's oldest open transaction. This detects old
 edits and deletions, including replacements that preserve the row count.
-An interrupted read can reuse completed ranges after the same checks.
+An interrupted read retains complete proofs from both the current attempt
+and earlier attempts, including ranges the interrupted read did not reach.
+Each retry checks the same visibility and count conditions before reuse.
 
 Concurrent readers, a new worker, changed relations or columns, and
 transaction ID wrap force fresh hashing. A table rewrite can also change

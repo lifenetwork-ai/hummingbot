@@ -5,13 +5,13 @@ import time
 import uuid
 from contextlib import closing, suppress
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from sqlalchemy.engine import Row
 
-from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.connector.markets_recorder import MarketsRecorder, StartupPositions
 from hummingbot.core.data_type.common import PositionAction, PositionMode, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
@@ -56,6 +56,8 @@ class StartupPerformance:
     controller_ids: tuple
     # Immutable, bounded by controller count; no ORM rows or open session escape.
     totals: tuple
+    # Fresh handoff data is independent of historical performance equality.
+    positions: Optional[StartupPositions] = field(default=None, compare=False, repr=False)
 
 
 class PositionHold:
@@ -441,7 +443,13 @@ class ExecutorOrchestrator:
     @trace_runtime('startup.history')
     def read_startup_performance(cls, recorder, controller_ids, initial=None, cancelled=None, *, compact=False, deadline=None):
         """Worker-safe streaming reduction; never access strategy/native ownership."""
+        from hummingbot.core.startup_history import history_arithmetic
+
         selected, totals = set(controller_ids), {}
+        # Persist exact binary64 contributions across checkpoints and round
+        # only for the report. Legacy incremental reports keep their context.
+        exact = initial is None and getattr(recorder, 'durable_position_checkpoints', False) is True
+        arithmetic = history_arithmetic() if exact else None
         if cancelled is not None and cancelled.is_set():
             raise asyncio.CancelledError()
 
@@ -459,8 +467,8 @@ class ExecutorOrchestrator:
                                              if report is not None else [Decimal(0), Decimal(0), {}])
                 values = totals[controller_id]
                 if close_type != CloseType.POSITION_HOLD:
-                    values[0] += pnl
-                    values[1] += volume
+                    values[0] = arithmetic.add(values[0], pnl) if exact else values[0] + pnl
+                    values[1] = arithmetic.add(values[1], volume) if exact else values[1] + volume
                 if close_type:
                     values[2][close_type] = values[2].get(close_type, 0) + getattr(executor, 'history_count', 1)
 
@@ -475,7 +483,7 @@ class ExecutorOrchestrator:
             with closing(recorder.iter_executor_performance(list(controller_ids), **options)) as rows:
                 reduce_rows(rows, totals)
         return StartupPerformance(tuple(controller_ids), tuple(
-            (identity, pnl, volume, tuple(sorted(counts.items(), key=lambda item: item[0].value)))
+            (identity, +pnl, +volume, tuple(sorted(counts.items(), key=lambda item: item[0].value)))
             for identity, (pnl, volume, counts) in totals.items()))
 
     def _initialize_cached_performance(self, startup_performance=None):
@@ -487,21 +495,23 @@ class ExecutorOrchestrator:
         controller_ids = list(scope or self.strategy.controllers)
         if startup_performance is not None and startup_performance.controller_ids != tuple(controller_ids):
             raise ValueError('Startup performance controller scope changed')
-        self.mm_scope_incomplete = bool(scope and MarketsRecorder.get_instance().has_uncovered_positions(controller_ids))
+        positions = startup_performance.positions if startup_performance is not None else None
+        self.mm_scope_incomplete = positions.uncovered if positions is not None else bool(
+            scope and MarketsRecorder.get_instance().has_uncovered_positions(controller_ids))
         for controller_id in controller_ids:
             if controller_id not in self.cached_performance:
                 self.cached_performance[controller_id] = PerformanceReport()
                 self.active_executors[controller_id] = []
                 self.positions_held[controller_id] = []
         snapshot = startup_performance if startup_performance is not None else self.read_startup_performance(
-            MarketsRecorder.get_instance(), controller_ids, self.cached_performance)
+            MarketsRecorder.get_instance(), controller_ids, None if scope else self.cached_performance)
         # A malformed row cannot publish a valid-looking prefix of the history.
         for controller_id, pnl, volume, counts in snapshot.totals:
             report = self.cached_performance[controller_id]
             report.realized_pnl_quote, report.volume_traded, report.close_type_counts = pnl, volume, dict(counts)
 
         # Load positions from database only for controllers without initial position overrides
-        db_positions = MarketsRecorder.get_instance().get_all_positions(
+        db_positions = positions.rows if positions is not None else MarketsRecorder.get_instance().get_all_positions(
             controller_ids=[cid for cid in controller_ids if cid not in self.initial_positions_by_controller])
         for position in db_positions:
             controller_id = position.controller_id
@@ -523,7 +533,10 @@ class ExecutorOrchestrator:
         # disabled reduction policy still restores an existing perpetual basis.
         perpetual_holds = any(hold.connector_name == 'okx_perpetual'
                               for holds in self.positions_held.values() for hold in holds)
-        bases = MarketsRecorder.get_instance().get_reduction_bases() if perpetual_holds else {}
+        if positions is not None:
+            bases = dict(positions.reduction_bases)
+        else:
+            bases = MarketsRecorder.get_instance().get_reduction_bases() if perpetual_holds else {}
         if isinstance(bases, dict):
             for controller_id, holds in self.positions_held.items():
                 for hold in holds:

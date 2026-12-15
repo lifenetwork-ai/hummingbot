@@ -298,7 +298,6 @@ class StrategyV2Base(StrategyPyBase):
         self._pub: Optional[ETopicPublisher] = None
 
         self.actions_queue = asyncio.Queue()
-        self.listen_to_executor_actions_task: asyncio.Task = asyncio.create_task(self.listen_to_executor_actions())
 
         # Initialize controllers from config if available
         if isinstance(config, StrategyV2ConfigBase):
@@ -311,6 +310,7 @@ class StrategyV2Base(StrategyPyBase):
             strategy=self,
             initial_positions_by_controller=self._collect_initial_positions(), **history
         )
+        self.listen_to_executor_actions_task: asyncio.Task = asyncio.create_task(self.listen_to_executor_actions())
         connector = self.connectors.get('okx')
         event = getattr(connector, 'account_balance_update_event', None)
         if isinstance(event, asyncio.Event) and any(

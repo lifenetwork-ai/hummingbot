@@ -162,6 +162,7 @@ class RecoveryStore:
     @staticmethod
     def _drawdown_basis(connection, snapshot):
         from hummingbot.core.checkpoint_recovery import position_scope
+        from hummingbot.core.startup_history import history_arithmetic
         from hummingbot.model.checkpoint_recovery import _recovery_read_budget
         from hummingbot.model.executors import Executors
         from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
@@ -174,6 +175,7 @@ class RecoveryStore:
         for row in snapshot['positions']:
             if decimal(row['amount']) and decimal(row['breakeven_price']) <= 0:
                 raise RecoveryBlocked('recovery_position_scope_ambiguous')
+        arithmetic = history_arithmetic()
         totals = dict.fromkeys(scope, decimal(0))
         rows = select(Executors.controller_id, Executors.status, Executors.close_type,
                       Executors.net_pnl_quote, Executors.filled_amount_quote).where(
@@ -186,7 +188,7 @@ class RecoveryStore:
                     raise RecoveryBlocked('drawdown_rearm_unsettled')
                 close_type, pnl, _ = ExecutorOrchestrator._executor_performance_values(row)
                 if close_type != CloseType.POSITION_HOLD:
-                    totals[row.controller_id] += pnl
+                    totals[row.controller_id] = arithmetic.add(totals[row.controller_id], pnl)
         return {identity: str(pnl.normalize()) for identity, pnl in totals.items()}
 
     def checkpoint_fill_rows(self, keys, watermark, *, pending_ids=()):

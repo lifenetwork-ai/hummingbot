@@ -341,3 +341,37 @@ async def test_demo_selects_percent_band_for_spot_only():
     catalogue = await MMProfilesConfig.load(path)
     assert catalogue.markets['spot'].inventory_skew.inventory_range_pct == Decimal('.02')
     assert not catalogue.markets['perpetual'].inventory_skew.enabled
+
+
+@pytest.mark.parametrize('reserved,denied', [('80', False), ('99', False), ('80', True)])
+def test_managed_buy_fits_free_allocation_before_outflow_preview(reserved, denied, monkeypatch):
+    from hummingbot.core import order_submission_guard
+
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    item.executors_info = [SimpleNamespace(
+        is_active=True, is_trading=False, status=RunnableStatus.RUNNING, custom_info={'level_id': 'sell_0'},
+        config=SimpleNamespace(side=TradeType.SELL, amount=Decimal(reserved) / 64000, entry_price=Decimal(64000)),
+    )]
+    seen = []
+    remaining = Decimal(100) - Decimal(reserved)
+
+    def preview(connector, amount, price, scope, *, planned_quote):
+        seen.append(amount * price)
+        return (None, 'spot_outflow_limit') if denied else (amount * price, None)
+
+    monkeypatch.setattr(order_submission_guard, 'spot_buy_preview', preview)
+    actions = [action.executor_config for action in item.create_actions_proposal()]
+    assert sum(config.amount * config.entry_price for config in actions) <= remaining
+    buys = [config for config in actions if config.side == TradeType.BUY]
+    if reserved == '99':
+        assert not buys and not seen
+    elif denied:
+        assert not buys and seen and max(seen) <= remaining
+    else:
+        buy, = buys
+        assert seen == [buy.amount * buy.entry_price]
+        assert 0 <= remaining - seen[0] < Decimal('.001')
+        assert buy.amount >= connector.trading_rules['BTC-USDT'].min_order_size
+        armed = item.prepare_entry_order(buy.model_copy(update={'controller_id': item.config.id}))
+        assert armed is not None and armed.amount * armed.entry_price <= remaining

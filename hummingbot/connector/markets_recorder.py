@@ -102,6 +102,13 @@ class _QueuedAcknowledgement(QueuedWrite):
     deadline: Optional[float]
 
 
+@dataclass(frozen=True)
+class StartupPositions:
+    uncovered: bool
+    rows: Tuple[Row, ...]
+    reduction_bases: tuple
+
+
 class MarketsRecorder:
     _logger = None
     _shared_instance: "MarketsRecorder" = None
@@ -796,20 +803,24 @@ class MarketsRecorder:
 
     def get_reduction_bases(self):
         """Startup-only read; no history scans or I/O on the quote/send path."""
-        from hummingbot.model.runtime_journal import RuntimeCheckpoint, financial_hash
-        from hummingbot.strategy_v2.utils.perpetual_reduction import restore_basis_checkpoint
         if not self.durable_position_checkpoints:
             return {}
         with self._sql_manager.get_new_session() as session:
-            checkpoint = session.get(RuntimeCheckpoint, self._config_file_path)
-            if checkpoint is None or 'reduction_basis' not in checkpoint.payload:
+            return self._read_reduction_bases(session)
+
+    def _read_reduction_bases(self, session):
+        from hummingbot.model.runtime_journal import RuntimeCheckpoint, financial_hash
+        from hummingbot.strategy_v2.utils.perpetual_reduction import restore_basis_checkpoint
+
+        checkpoint = session.get(RuntimeCheckpoint, self._config_file_path)
+        if checkpoint is None or 'reduction_basis' not in checkpoint.payload:
+            return {}
+        try:
+            if checkpoint.financial_hash != financial_hash(session):
                 return {}
-            try:
-                if checkpoint.financial_hash != financial_hash(session):
-                    return {}
-                return restore_basis_checkpoint(checkpoint.payload['reduction_basis'], checkpoint.financial_hash)
-            except (ValueError, ArithmeticError, TypeError):
-                return {}
+            return restore_basis_checkpoint(checkpoint.payload['reduction_basis'], checkpoint.financial_hash)
+        except (ValueError, ArithmeticError, TypeError):
+            return {}
 
     @trace_runtime('position.checkpoint')
     def checkpoint_held_positions(self, positions, infos, *, reduction_bases=None, defer_ownership_contention=False):
@@ -1080,14 +1091,34 @@ class MarketsRecorder:
             if connector_name is not None:
                 query = query.filter(Position.connector_name == connector_name)
             positions = query.all()
-            spot_scopes = set()
-            for position in positions:
-                if position.connector_name == 'okx':
-                    scope = (position.controller_id, position.connector_name, position.trading_pair)
-                    if scope in spot_scopes:
-                        raise ValueError('Ambiguous spot position history requires reconciliation')
-                    spot_scopes.add(scope)
+            self._validate_spot_scopes(positions)
             return positions
+
+    @staticmethod
+    def _validate_spot_scopes(positions):
+        spot_scopes = set()
+        for position in positions:
+            if position.connector_name == 'okx':
+                scope = (position.controller_id, position.connector_name, position.trading_pair)
+                if scope in spot_scopes:
+                    raise ValueError('Ambiguous spot position history requires reconciliation')
+                spot_scopes.add(scope)
+
+    def read_startup_positions(self, controller_ids, cancelled):
+        """Read coverage, scoped balances and any hedge basis in one fresh snapshot."""
+        with self._sql_manager.get_new_session() as session:
+            session.connection(execution_options={'isolation_level': 'REPEATABLE READ'})
+            uncovered = session.scalar(select(Position.id).where(
+                Position.amount != 0, ~Position.controller_id.in_(controller_ids)).limit(1)) is not None
+            if cancelled.is_set():
+                raise asyncio.CancelledError()
+            rows = tuple(session.execute(select(*Position.__table__.c).where(Position.controller_id.in_(controller_ids))))
+            self._validate_spot_scopes(rows)
+            if cancelled.is_set():
+                raise asyncio.CancelledError()
+            perpetual = any(row.connector_name == 'okx_perpetual' for row in rows)
+            bases = self._read_reduction_bases(session) if perpetual else {}
+            return StartupPositions(uncovered, rows, tuple(bases.items()))
 
     def has_uncovered_positions(self, controller_ids: List[str]) -> bool:
         """One startup coverage check; retained foreign exposure must not vanish."""

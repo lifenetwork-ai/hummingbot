@@ -198,10 +198,8 @@ def _stream_ledger_hash(connection, *, counts=None, witness=None, cache=None):
             SELECT (ctid::text::point)[0]::bigint / :pages, count(*), max(xmin::text::bigint)
             FROM {name} GROUP BY 1 ORDER BY 1
         """), {'pages': _RANGE_PAGES}).all()
-        previous = cache.get(table.name, {}) if reusable else {}
+        previous = cache.setdefault(table.name, {}) if reusable else {}
         current = {}
-        if reusable:
-            cache[table.name] = current
         size = 0
         for number, count, latest in ranges or [(0, 0, 0)]:
             saved = previous.get(number)
@@ -216,9 +214,12 @@ def _stream_ledger_hash(connection, *, counts=None, witness=None, cache=None):
                 hashed += actual
             if reusable:
                 # A lost connection leaves only complete ranges for a retry.
-                current[number] = _RangeProof(xmin, count, digest)
+                previous[number] = current[number] = _RangeProof(xmin, count, digest)
             result.update(number.to_bytes(8, 'big') + digest)
             size += count
+        if reusable:
+            # Prune vanished ranges only after the entire table was verified.
+            cache[table.name] = current
         if counts is not None:
             counts.append(size)
     elapsed_ms = round(1000 * (time.monotonic() - started))

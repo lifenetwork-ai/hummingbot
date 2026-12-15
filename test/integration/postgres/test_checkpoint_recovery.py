@@ -363,6 +363,22 @@ def test_interrupted_ledger_resumes_complete_ranges_and_rereads_edits(recovering
         metrics = json.loads(ServiceFormatter('json', {}).format(completed[-1]))
         assert metrics['rows_hashed'] == 0 and metrics['rows_reused'] >= 500
         assert metrics['elapsed_ms'] >= 0
+
+        # A second interruption on a changed range must retain the untouched suffix.
+        with store.engine.begin() as writer:
+            writer.execute(update(Order).where(Order.id == 'o00001').values(price=102))
+
+        def fail_first(connection, table, number):
+            if table.name == 'orders' and number == 0:
+                raise RuntimeError('interrupt first range')
+            return original(connection, table, number)
+
+        capture.setattr(checkpoint_recovery, '_range_hash', fail_first)
+        with pytest.raises(RuntimeError, match='interrupt first range'):
+            store.snapshot()
+        capture.setattr(checkpoint_recovery, '_range_hash', interrupt)
+        resumed = store.snapshot()
+        assert 0 in calls and 1 not in calls
     assert resumed['ledger_hash'] == RecoveryStore(store.state).snapshot()['ledger_hash']
 
 

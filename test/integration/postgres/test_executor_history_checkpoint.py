@@ -193,3 +193,107 @@ def test_failed_checkpoint_consumption_retries_the_whole_snapshot_once(recording
     with pg_engine.connect() as db:
         assert db.scalar(text('SELECT count(*) FROM executor_history_changes')) == 0
         assert db.exec_driver_sql('SHOW statement_timeout').scalar_one() == '2s'
+
+
+def test_opposite_floats_cancel_exactly_across_out_of_order_commits(recording, pg_engine):
+    recorder = recording[0]
+    startup(recorder)
+    with pg_engine.begin() as earlier:
+        insert(earlier, 'late', pnl='.1')
+        with pg_engine.begin() as later:
+            insert(later, 'first', pnl='-.1')
+        assert totals(startup(recorder))['a'][0] < 0
+    warm = totals(startup(recorder))
+    with pg_engine.begin() as db:
+        db.exec_driver_sql('DELETE FROM executor_history_checkpoints')
+    assert warm == totals(startup(recorder))
+    assert warm['a'][0] == 0
+
+
+def test_correcting_unconsumed_executors_keeps_history_incremental(recording, pg_engine):
+    recorder, scope = recording[0], ('a', 'b')
+    with pg_engine.begin() as db:
+        insert(db, 'history', pnl='8')
+    startup(recorder, scope)
+    with pg_engine.begin() as db:
+        for identity in ('edited', 'moved', 'deleted'):
+            insert(db, identity, pnl='1')
+    with pg_engine.begin() as db:
+        db.exec_driver_sql("UPDATE executors SET net_pnl_quote=2 WHERE id='edited'")
+        db.exec_driver_sql("UPDATE executors SET controller_id='b' WHERE id='moved'")
+        db.exec_driver_sql("DELETE FROM executors WHERE id='deleted'")
+    expected = totals(ExecutorOrchestrator.read_startup_performance(recorder, scope))
+    queries = []
+
+    def capture(conn, cursor, sql, *args):
+        queries.append(sql)
+
+    event.listen(pg_engine, 'before_cursor_execute', capture)
+    try:
+        assert totals(startup(recorder, scope)) == expected
+        assert totals(startup(recorder, scope)) == expected
+    finally:
+        event.remove(pg_engine, 'before_cursor_execute', capture)
+    assert not any('FROM executors' in sql or 'FROM public.executors' in sql for sql in queries)
+
+
+def test_pending_edit_racing_checkpoint_consumption_is_applied_once(recording, pg_engine):
+    recorder = recording[0]
+    startup(recorder)
+    with pg_engine.begin() as db:
+        insert(db, 'pending', pnl='3')
+    attempts = []
+
+    def correct_before_consumption(conn, cursor, statement, *args):
+        if statement.startswith('DELETE FROM public.executor_history_changes'):
+            attempts.append(1)
+            if len(attempts) == 1:
+                with pg_engine.begin() as writer:
+                    writer.exec_driver_sql("UPDATE executors SET net_pnl_quote=7 WHERE id='pending'")
+
+    event.listen(pg_engine, 'before_cursor_execute', correct_before_consumption)
+    try:
+        result = totals(startup(recorder))
+    finally:
+        event.remove(pg_engine, 'before_cursor_execute', correct_before_consumption)
+    assert len(attempts) == 2 and result['a'][0] == 7
+    assert result == totals(startup(recorder)) == totals(ExecutorOrchestrator.read_startup_performance(recorder, ('a',)))
+
+
+def test_upgrade_preserves_unidentified_pending_rows_and_validates_capture_version(recording, pg_engine):
+    from hummingbot.model.db_migration.postgres.runner import EXECUTOR_HISTORY_SCRIPT, SCRIPTS
+
+    recorder = recording[0]
+    with pg_engine.begin() as db:
+        db.exec_driver_sql("ALTER TABLE executor_history_changes DROP COLUMN executor_id")
+        db.exec_driver_sql((SCRIPTS / EXECUTOR_HISTORY_SCRIPT).read_text())
+        validate_schema(db)
+        insert(db, 'old', pnl='1')
+    assert totals(startup(recorder))['a'][0] == 1
+    with pg_engine.begin() as db:
+        insert(db, 'pending', pnl='2')
+        db.exec_driver_sql((SCRIPTS / '030_executor_history_pending.sql').read_text())
+        validate_schema(db)
+        db.exec_driver_sql("UPDATE executors SET net_pnl_quote=4 WHERE id='pending'")
+    assert totals(startup(recorder))['a'][0] == 5
+    with pg_engine.begin() as db:
+        db.exec_driver_sql((SCRIPTS / EXECUTOR_HISTORY_SCRIPT).read_text())
+        with pytest.raises(PostgreSQLBootstrapError, match='executor history'):
+            validate_schema(db)
+
+
+def test_rounded_v1_history_is_rebuilt_even_with_valid_legacy_digest(recording, pg_engine):
+    import hashlib
+    import json
+    from decimal import getcontext
+
+    context = getcontext()
+    values = dict(pnl='-2.57827021181583404541015625E-29', volume='2', counts={'3': 2})
+    old = json.dumps([1, 'a', context.prec, context.rounding, values], sort_keys=True)
+    payload = json.dumps(dict(values, digest=hashlib.sha256(old.encode()).hexdigest()))
+    with pg_engine.begin() as db:
+        insert(db, 'pos', pnl='.1')
+        insert(db, 'neg', pnl='-.1')
+        db.exec_driver_sql('DELETE FROM executor_history_changes')
+        db.execute(text("INSERT INTO executor_history_checkpoints VALUES ('a', CAST(:data AS jsonb))"), {'data': payload})
+    assert totals(startup(recording[0]))['a'][0] == 0

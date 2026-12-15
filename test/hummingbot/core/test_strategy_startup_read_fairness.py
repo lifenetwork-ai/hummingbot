@@ -363,3 +363,18 @@ async def test_cloud_log_reports_how_long_startup_actually_waited(monkeypatch, c
     payload = json.loads(ServiceFormatter('json', {}).format(event))
     assert payload['history_ready_at_start'] is ready and payload['history_wait_ms'] >= 0
     assert len(threads) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_orchestrator_initialization_does_not_leave_an_action_listener(monkeypatch):
+    from scripts.v2_with_controllers import V2WithControllersConfig
+
+    def fail(*args, **kwargs):
+        raise ValueError('invalid position history')
+
+    monkeypatch.setattr(ExecutorOrchestrator, '_initialize_cached_performance', fail)
+    before = asyncio.all_tasks()
+    with pytest.raises(ValueError, match='invalid position history'):
+        V2WithControllers({}, V2WithControllersConfig(), market_data_provider=SimpleNamespace(connectors={}))
+    assert not [task for task in asyncio.all_tasks() - before
+                if task.get_coro().__qualname__.endswith('.listen_to_executor_actions')]

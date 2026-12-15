@@ -1278,6 +1278,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 self._quote_reason('allocation_limit', trace_reason='allocation_waiting_retirement')
                 return []
             actions = super().create_actions_proposal()
+            if (self.config.runtime_config_managed and self.config.mm_session_id and self.config.connector_name == 'okx'
+                    and self.config.inventory_skew.enabled and self._spread_policy.defense is None):
+                # Additional levels must not take the last allocation from a missing side.
+                working = {executor.config.side for executor in self.executors_info if executor.is_active}
+                if len(working) == 1:
+                    actions.sort(key=lambda action: action.executor_config.side in working)
             if self._inventory_sell_floor is not None:
                 floor_level = self._inventory_sell_floor[0]
                 actions.sort(key=lambda action: action.executor_config.level_id != floor_level)
@@ -1288,7 +1294,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     self._quote_reason('uncertain_order_risk_paused', config.side, level_id=config.level_id)
                     continue
                 if quote_budget is not None and pending_allocation + config.amount * config.entry_price > quote_budget:
-                    fitted = self._fit_managed_spot_sell(connector, config, quote_budget - pending_allocation)
+                    fitted = self._fit_managed_spot_order(connector, config, quote_budget - pending_allocation)
                     if fitted is None:
                         self._quote_reason('allocation_limit', config.side, level_id=config.level_id,
                                            trace_reason='allocation_budget_exhausted')
@@ -1338,10 +1344,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._quote_reason('proposal_evaluation_unavailable')
             return []
 
-    def _fit_managed_spot_sell(self, connector, config, remaining_quote):
+    def _fit_managed_spot_order(self, connector, config, remaining_quote):
         """Use free allocation while retaining the full reservation of every working order."""
         if (not self.config.runtime_config_managed or not self.config.mm_session_id or self.config.connector_name != 'okx'
-                or config.side is not TradeType.SELL or not self.config.inventory_skew.enabled
+                or config.side not in (TradeType.BUY, TradeType.SELL) or not self.config.inventory_skew.enabled
                 or config.triple_barrier_config.open_order_type is not OrderType.LIMIT_MAKER
                 or self._spread_policy.defense is not None or remaining_quote <= 0):
             return None

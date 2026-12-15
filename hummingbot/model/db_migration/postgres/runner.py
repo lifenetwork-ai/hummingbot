@@ -166,7 +166,6 @@ def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoin
     expected = {'capture_executor_history': 29, 'clear_executor_history': 32}  # AFTER I/U/D ROW, AFTER TRUNCATE
     installed = bool(tables & EXECUTOR_HISTORY_TABLES)
     if installed:
-        body = (SCRIPTS / EXECUTOR_HISTORY_SCRIPT).read_text(encoding='utf-8').split('$history$')[1]
         columns = {table: {} for table in EXECUTOR_HISTORY_TABLES}
         for table, name, kind, required, identity in connection.execute(text("""
             SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity
@@ -175,7 +174,14 @@ def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoin
                 AND a.attnum > 0 AND NOT a.attisdropped
         """), {'tables': list(EXECUTOR_HISTORY_TABLES)}):
             columns[table][name] = (kind, required, identity)
-        if columns != EXECUTOR_HISTORY_COLUMNS:
+        script = EXECUTOR_HISTORY_SCRIPT
+        expected_columns = EXECUTOR_HISTORY_COLUMNS
+        if 'executor_id' in columns['executor_history_changes']:
+            script = '030_executor_history_pending.sql'
+            expected_columns = {**expected_columns, 'executor_history_changes': {
+                **expected_columns['executor_history_changes'], 'executor_id': ('text', False, '')}}
+        body = (SCRIPTS / script).read_text(encoding='utf-8').split('$history$')[1]
+        if columns != expected_columns:
             errors.append("incompatible executor history columns")
     for name, table, kind, enabled, unconditional, correct_function, source in triggers:
         if installed and table == 'executors' and name in expected:
