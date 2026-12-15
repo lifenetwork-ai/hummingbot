@@ -1,7 +1,6 @@
 """Owner adapter for spot cashflow; recorder rows remain the only fill ledger."""
 import asyncio
 import logging
-from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import partial
 from itertools import islice
@@ -11,14 +10,13 @@ from aiohttp import ClientError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, fill_pages, order_status_data
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.engine_diagnostics import observe_spot_buy_outflow
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent
-from hummingbot.core.okx_fill_proof import verified_trade
+from hummingbot.core.okx_fill_proof import FillProofError, ProofRegressed, order_evidence, verified_trade
 from hummingbot.core.order_submission_guard import SpotOutflowBlocked, SpotOutflowPending, SubmissionBlocked
 from hummingbot.core.spot_outflow import (
     ADVANCE_BATCH,
@@ -37,36 +35,16 @@ from hummingbot.model.trade_fill import TradeFill
 OUTFLOW_AUTHORITY_REFRESH_SECONDS = .25
 
 
-@dataclass(slots=True)
-class _TerminalEvidence:
-    # This can only veto a proof. Never apply a tracker update or a receipt
-    # from a previous scan, even if its cumulative quantity matches.
-    trades: dict = field(default_factory=dict)
-    minimum: Decimal = ZERO
-    updated_ms: int = 0
-    state: OrderState | None = None
+def _observe_status(connector, order, row):
+    from hummingbot.core.automatic_recovery import decode_order_evidence
 
-    def agrees_with_full_fill(self, order):
-        return (self.state in (None, OrderState.FILLED)
-                and all(identity in order.order_fills and trade.same_economics(order.order_fills[identity])
-                        for identity, trade in self.trades.items()))
-
-    def observe_status(self, connector, order, row):
-        from hummingbot.core.automatic_recovery import decode_order_evidence
-
-        stamp = venue_update_ms(row)
-        if not stamp or row.get('tdMode') != 'cash':
-            raise ValueError("Incomplete terminal order")
-        try:
-            state, amount = decode_order_evidence(connector, order, row)
-        except SubmissionBlocked as error:
-            raise ValueError("Terminal order identity/terms mismatch") from error
-        self.minimum = max(self.minimum, amount)
-        if stamp < self.updated_ms or amount < self.minimum:
-            raise ValueError("Terminal order evidence regressed")
-        self.updated_ms = stamp
-        self.state = state
-        return amount
+    if row.get('tdMode') != 'cash':
+        raise ValueError("Incomplete terminal order")
+    try:
+        state, amount = decode_order_evidence(connector, order, row)
+    except SubmissionBlocked as error:
+        raise ValueError("Terminal order identity/terms mismatch") from error
+    return order_evidence(order).observe(row, state, amount)
 
 
 class SpotOutflowGuard:
@@ -84,7 +62,6 @@ class SpotOutflowGuard:
         self.terminal_pending = {}
         self.terminal_stages = {}
         self.terminal_failures = {}
-        self._terminal_observations = {}
         self._on_terminal_pending = on_terminal_pending
         self.initializing = False
         self._advance_lock = asyncio.Lock()
@@ -460,8 +437,11 @@ class SpotOutflowGuard:
         if order.current_state != OrderState.FILLED:
             return False
         await self.owner._read_owner_async(identity_only=True)
-        evidence = self._terminal_observations.get(client_id)
-        if evidence is not None and not evidence.agrees_with_full_fill(order):
+        evidence = order_evidence(order)
+        try:
+            evidence.require_progress(order.exchange_order_id, order.current_state, order.executed_amount_base)
+            evidence.require_coverage(order.order_fills)
+        except (ProofRegressed, FillProofError):
             return False
         recorder = MarketsRecorder._shared_instance
         if (self.reason_code is not None or recorder is None or recorder.sql_manager.engine is not self.owner.engine
@@ -486,9 +466,12 @@ class SpotOutflowGuard:
             return False
         await self._check_terminal_identity(connector, order)
         self.mark_terminal_pending(order.client_order_id)
-        if not await self._confirm(order.client_order_id, apply_terminal=True, retry_deadline=retry_deadline,
-                                   limiter=limiter):
-            return False  # Stale/nonterminal venue data retains the native polling path.
+        try:
+            if not await self._confirm(order.client_order_id, apply_terminal=True, retry_deadline=retry_deadline,
+                                       limiter=limiter):
+                return False
+        except ProofRegressed:
+            return False  # Stale data retains the native polling path.
         self._forget_terminal_order(order.client_order_id)
         return True
 
@@ -506,7 +489,6 @@ class SpotOutflowGuard:
         self.terminal_pending.pop(client_id, None)
         self.orders.pop(client_id, None)
         self._recorded_creations.pop(client_id, None)
-        self._terminal_observations.pop(client_id, None)
         self.terminal_stages.pop(client_id, None)
         self.terminal_failures.pop(client_id, None)
 
@@ -540,7 +522,7 @@ class SpotOutflowGuard:
             raise ValueError("Terminal order identity/terms mismatch")
         read = partial(shutdown_order_read, deadline=retry_deadline, limiter=limiter)
         request_page = order_fill_request(connector, order)
-        evidence = self._terminal_observations.setdefault(client_id, _TerminalEvidence())
+        evidence = order_evidence(order)
         status_ready = asyncio.Event()
         scan = partial(self._terminal_fills, connector, order, partial(read, request_page), evidence, status_ready)
         self.terminal_stages[client_id] = 'order_read'
@@ -549,11 +531,13 @@ class SpotOutflowGuard:
         fetch = asyncio.create_task(scan()) if apply_terminal or order.is_done else None
         try:
             first = order_status_data(await read(connector._request_order_update, order))
-            self.terminal_stages[client_id] = 'order_terminal'
-            if first.get("state") not in ("filled", "canceled"):
-                return None
+            # A signed partial fill is a lower bound even if the history endpoint still lags.
             self.terminal_stages[client_id] = 'order_identity'
-            expected_amount = evidence.observe_status(connector, order, first)
+            progress = _observe_status(connector, order, first)
+            if progress.state not in (OrderState.FILLED, OrderState.CANCELED):
+                self.terminal_stages[client_id] = 'order_terminal'
+                return None
+            expected_amount = progress.filled
             self.terminal_stages[client_id] = 'fills_read'
             status_ready.set()
             fills, total = await fetch if fetch is not None else await scan()
@@ -578,11 +562,12 @@ class SpotOutflowGuard:
             raise ValueError("Terminal cumulative fills are incomplete")
         self.terminal_stages[client_id] = 'order_recheck'
         final = order_status_data(await read(connector._request_order_update, order))
-        evidence.observe_status(connector, order, final)
+        _observe_status(connector, order, final)
         keys = ("ordId", "clOrdId", "instId", "side", "tdMode", "ordType", "sz", "px", "state", "accFillSz", "uTime")
         if any(final.get(key) != first.get(key) for key in keys):
             raise ValueError("Order changed during terminal proof")
-        return first, final, list(fills.values()), total
+        evidence.require_coverage(fills)
+        return first, final, list(fills.values()), total, evidence.snapshot
 
     async def _confirm(self, client_id, *, apply_terminal=False, retry_deadline=None, limiter=None):
         from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -601,10 +586,12 @@ class SpotOutflowGuard:
         from hummingbot.core.automatic_recovery import require_applied_order_proof
 
         client_id = order.client_order_id
-        first, final, proved_fills, total = proof
+        first, final, proved_fills, total, snapshot = proof
         self.terminal_stages[client_id] = 'recording'
         async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
             await self._check_terminal_identity(connector, order)
+            if order_evidence(order).snapshot != snapshot:
+                return False
             recorded_order, recorded_terms = self._recorded_creations.get(client_id, (None, None))
             terms = (order.exchange_order_id, order.trading_pair, order.order_type,
                      order.amount, order.price, order.creation_timestamp)
@@ -646,12 +633,13 @@ class SpotOutflowGuard:
                 return False  # Keep the reservation until a fresh proof catches up.
             if order.executed_amount_base != total:
                 raise ValueError('Native terminal fill quantity does not match the proof')
+        if order_evidence(order).snapshot != snapshot:
+            return False
         self.projection.confirm_terminal(client_id, total)
         return True
 
     async def _terminal_fills(self, connector, order, request_page, evidence, status_ready):
         client_id = order.client_order_id
-        known = evidence.trades
         fills, total = {}, ZERO
         async for page in fill_pages(request_page, max_pages=MAX_ORDER_FILLS // FILL_PAGE_SIZE, probe_tail=True):
             if status_ready.is_set():
@@ -661,13 +649,7 @@ class SpotOutflowGuard:
                 identity = trade.trade_id
                 if identity in fills:
                     raise ValueError("Overlapping fill identities")
-                if identity in known:
-                    if not known[identity].same_economics(trade):
-                        raise ValueError("Conflicting terminal fill economics")
-                elif len(known) >= MAX_ORDER_FILLS:
-                    raise ValueError("Terminal fill scope exceeded")
-                else:
-                    known[identity] = trade
+                evidence.remember(trade, limit=MAX_ORDER_FILLS)
                 fills[identity] = trade
                 total += trade.fill_base_amount
             if len(page) == FILL_PAGE_SIZE:

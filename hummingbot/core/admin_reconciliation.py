@@ -19,7 +19,7 @@ from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, OKXFillPageInv
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
-from hummingbot.core.okx_fill_proof import FillLimitViolation, FillProofError, validate_fill
+from hummingbot.core.okx_fill_proof import FillLimitViolation, FillProofError, valid_order_state, validate_fill
 
 
 class ReconciliationRequest(BaseModel):
@@ -99,6 +99,27 @@ def _difference(kind, local, exchange, **identity):
                 exchange=None if exchange is None else str(exchange), **identity)
 
 
+def _matches_pending(pending, detail):
+    """A client ID can be reused. Require the same physical, still-working order."""
+    if pending is None:
+        return detail.get("state") not in ("live", "partially_filled")
+    if detail.get("state") not in ("live", "partially_filled"):
+        return False
+    if any(pending.get(key) != detail.get(key) for key in ("ordId", "instId", "side", "state")):
+        return False
+    if any(key in pending and pending[key] != detail.get(key) for key in ("tdMode", "posSide", "ordType", "tgtCcy", "uTime")):
+        return False
+    quantities = ("sz", "accFillSz") if detail.get("ordType") == "market" else ("sz", "accFillSz", "px")
+    try:
+        for key in quantities:
+            value = Decimal(str(pending.get(key)))
+            if not value.is_finite() or value != Decimal(str(detail.get(key))):
+                return False
+    except ArithmeticError:
+        return False
+    return True
+
+
 async def check_market(connector, market, snapshot, request, expected, started_at):
     name = "okx" if market == "spot" else "okx_perpetual"
     result = dict(market=market, state="unavailable", local_observed_at=started_at, exchange_observed_at=None,
@@ -114,13 +135,18 @@ async def check_market(connector, market, snapshot, request, expected, started_a
     try:
         pending = await BotOwnership._open_orders(connector, max_pages=request.max_pages)
         known = {row["id"] for row in local_orders}
+        pending_by_id = {}
         prefix = connector.client_order_id_prefix
         for row in pending:
             instrument_type = row.get("instType") or ("SWAP" if row.get("instId", "").endswith("-SWAP") else "SPOT")
             if instrument_type != ("SPOT" if market == "spot" else "SWAP"):
                 continue
             client_id = row.get("clOrdId") or ""
-            if client_id.startswith(prefix) and client_id not in known and (not request.pair or row.get("instId", "").removesuffix("-SWAP") == request.pair):
+            if client_id in known:
+                if client_id in pending_by_id:
+                    result["reasons"].append("duplicate_open_order_identity")
+                pending_by_id[client_id] = row
+            elif client_id.startswith(prefix) and (not request.pair or row.get("instId", "").removesuffix("-SWAP") == request.pair):
                 result["reasons"].append("exchange_open_order_outside_local_scope")
         for local in local_orders:
             identity = dict(order_id=local["id"], pair=local["pair"])
@@ -138,6 +164,9 @@ async def check_market(connector, market, snapshot, request, expected, started_a
             if str(actual.get("ordId")) != str(local["exchange_order_id"]) or actual.get("clOrdId") != local["id"]:
                 result["differences"].append(_difference("order_identity", local["exchange_order_id"], actual.get("ordId"), **identity))
                 continue
+            working = pending_by_id.get(local["id"])
+            if not _matches_pending(working, actual):
+                result["reasons"].append("exchange_open_order_conflict")
             required = ("instId", "side", "sz", "ordType") + (("px",) if order.order_type.is_limit_type() else ())
             if market == "spot" and order.order_type == OrderType.MARKET:
                 required += ("tgtCcy",)
@@ -174,12 +203,20 @@ async def check_market(connector, market, snapshot, request, expected, started_a
             cumulative = sum((Decimal(row["amount"]) for row in local_fills.values()), Decimal(0))
             if market == "perpetual":
                 quantity = connector._format_size_to_amount(local["pair"], quantity)
+            if valid_order_state(actual.get("state"), working_amount, quantity) is None:
+                result["reasons"].append("order_progress_invalid")
+            expected_mode = "cash" if market == "spot" else "cross"
+            if actual.get("tdMode", expected_mode) != expected_mode:
+                result["reasons"].append("order_mode_conflict")
             if cumulative != quantity:
                 result["differences"].append(_difference("order_cumulative", cumulative, quantity, **identity))
-            local_status = {"BuyOrderCompleted": "filled", "SellOrderCompleted": "filled", "OrderCancelled": "canceled",
-                            "OrderExpired": "canceled", "BuyOrderCreated": "live", "SellOrderCreated": "live", "OrderFailure": "failed"}.get(local["status"])
+            side = order.trade_type.name.title()
+            local_status = {f"{side}OrderCompleted": "filled", f"{side}OrderCreated": "live",
+                            "OrderCancelled": "canceled", "OrderExpired": "canceled", "OrderFailure": "failed"}.get(local["status"])
             if local["status"] == "OrderFilled":
                 local_status = "filled" if cumulative == local["amount"] else "partially_filled"
+            if local_status and valid_order_state(local_status, order.amount, cumulative) is None:
+                result["reasons"].append("local_order_progress_invalid")
             if local_status is None:
                 result["reasons"].append("unknown_local_order_status")
             elif local_status != actual.get("state"):
@@ -245,7 +282,7 @@ async def check_market(connector, market, snapshot, request, expected, started_a
             if str(final_response.get("code")) != "0" or len(final_rows) != 1:
                 result["reasons"].append("final_order_read_unavailable")
             elif any(final_rows[0].get(key) != actual.get(key) for key in
-                     ("ordId", "clOrdId", "instId", "side", "posSide", "ordType", "sz", "px", "tgtCcy", "state", "accFillSz", "uTime")):
+                     ("ordId", "clOrdId", "instId", "side", "posSide", "tdMode", "ordType", "sz", "px", "tgtCcy", "state", "accFillSz", "uTime")):
                 result["reasons"].append("exchange_changed_during_check")
         if market == "perpetual":
             positions, unsettled = expected

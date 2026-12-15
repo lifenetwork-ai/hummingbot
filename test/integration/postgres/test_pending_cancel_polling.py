@@ -914,3 +914,31 @@ def test_automatic_recovery_handles_full_pages_and_invalid_fees_without_rescanni
         assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == reason
     with context.manager.get_new_session() as db:
         assert db.query(TradeFill).count() == (len(page) if case == 'exact' else 0)
+
+
+@pytest.mark.parametrize('change', ['id', 'price', 'fee', 'same'])
+def test_recovery_retry_does_not_commit_substituted_fill(managed_native, monkeypatch, change):
+    context, exchange, recorder, _ = managed_native
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    status = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                  tdMode='cash', px='100', sz='.1', accFillSz='.03', cTime='1700000000000',
+                  uTime='1700000099000', state='canceled')
+    ok = dict(code='0', data=[status])
+    bill = spot_bill(1, '.03')
+    changed = dict(bill, **{'id': dict(tradeId='2', billId='20002'), 'fee': dict(fee='-.002'),
+                            'price': dict(fillPx='95'), 'same': {}}[change])
+    monkeypatch.setattr(exchange, '_request_order_update', AsyncMock(side_effect=[ok, TimeoutError(), ok, ok]))
+    monkeypatch.setattr(exchange, '_request_order_fills', AsyncMock(side_effect=[
+        dict(code='0', data=[bill]), dict(code='0', data=[changed])]))
+    recovery = context.owner.automatic_recovery
+    for attempt in range(2):
+        context.loop.run_until_complete(recovery.step(core, force=True))
+        with context.manager.get_new_session() as db:
+            assert db.query(TradeFill).count() == int(change == 'same' and attempt == 1)
+    if change in ('price', 'fee'):
+        assert recovery.status['phase'] == 'manual_required'
+        assert recovery.status['reason_code'] == 'recovery_fill_conflict'
+    elif change == 'id':
+        assert recovery.status['phase'] == 'reconciling'
+    else:
+        assert recovery.status['phase'] == 'idle'

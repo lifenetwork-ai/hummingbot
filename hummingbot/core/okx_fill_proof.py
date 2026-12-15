@@ -1,8 +1,12 @@
 """Validation shared by signed order proofs and read-only ledger comparisons."""
+from copy import deepcopy
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.okx_order_status import matches_order_market, matches_tracked_order, valid_fill_price
+from hummingbot.core.data_type.common import OrderType
+from hummingbot.core.data_type.in_flight_order import OrderState, TradeUpdate
 
 
 class FillProofError(ValueError):
@@ -11,6 +15,133 @@ class FillProofError(ValueError):
 
 class FillLimitViolation(FillProofError):
     """All fields can be compared, but the execution crossed the order limit."""
+
+
+class ProofRegressed(IOError):
+    """A fresh read must cover all previously observed order progress."""
+
+
+def same_execution(left, right):
+    """REST and websocket timestamps can differ for the same execution."""
+    return (left.trade_id == right.trade_id and left.client_order_id == right.client_order_id
+            and left.exchange_order_id == right.exchange_order_id and left.trading_pair == right.trading_pair
+            and left.same_economics(right))
+
+
+def valid_order_state(state, amount, filled):
+    """Quantities must be in the same units, including for perpetual orders."""
+    if not amount.is_finite() or amount <= 0 or not filled.is_finite() or not 0 <= filled <= amount:
+        return None
+    if state == 'live' and filled == 0:
+        return OrderState.OPEN
+    if state == 'partially_filled' and 0 < filled < amount:
+        return OrderState.PARTIALLY_FILLED
+    if state == 'filled' and filled == amount:
+        return OrderState.FILLED
+    if state in ('canceled', 'mmp_canceled') and filled < amount:
+        return OrderState.CANCELED
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class OrderProgress:
+    exchange_id: str
+    updated_ms: int
+    state: OrderState
+    filled: Decimal
+
+
+@dataclass(slots=True)
+class OrderEvidence:
+    """Per native order. Prior observations can veto, never complete, a fresh proof."""
+    latest: OrderProgress | None = None
+    minimum: Decimal = Decimal(0)
+    trades: dict[str, TradeUpdate] = field(default_factory=dict)
+    observed_total: Decimal = Decimal(0)
+
+    @property
+    def snapshot(self):
+        # Entries are append-only. Compare without copying history under the recorder lock.
+        return self.latest, self.minimum, len(self.trades)
+
+    def require_progress(self, exchange_id, state, filled, *, updated_ms=None):
+        previous = self.latest
+        if previous and previous.exchange_id != exchange_id:
+            raise FillProofError('recovery_order_identity_mismatch')
+        if filled < self.minimum or previous and (
+                updated_ms is not None and updated_ms < previous.updated_ms
+                or previous.state in (OrderState.CANCELED, OrderState.FILLED) and state != previous.state):
+            raise ProofRegressed('The venue order proof regressed')
+
+    def observe(self, row, state, amount):
+        stamp = venue_update_ms(row)
+        if stamp is None:
+            raise IOError('Missing venue order update time')
+        latest = OrderProgress(str(row['ordId']), stamp, state, amount)
+        try:
+            self.require_progress(latest.exchange_id, state, amount, updated_ms=stamp)
+        except ProofRegressed:
+            # Even an older positive observation disproves a later zero-fill cancel.
+            self.minimum = max(self.minimum, amount)
+            raise
+        self.minimum = max(self.minimum, amount)
+        self.latest = latest
+        return latest
+
+    def remember(self, trade, *, limit):
+        known = self.trades.get(trade.trade_id)
+        if known is not None:
+            if not same_execution(known, trade):
+                raise FillProofError('recovery_fill_conflict')
+            return
+        if len(self.trades) >= limit:
+            raise FillProofError('recovery_fill_scope_limit')
+        # The tracker may mutate fees after a read. Keep the signed economics detached.
+        self.trades[trade.trade_id] = trade._replace(fee=deepcopy(trade.fee))
+        self.observed_total += trade.fill_base_amount
+        self.minimum = max(self.minimum, self.observed_total)
+
+    def require_coverage(self, trades):
+        if not self.trades.keys() <= trades.keys():
+            raise ProofRegressed('Previously observed fills are missing from the fresh proof')
+        for identity, previous in self.trades.items():
+            current = trades[identity]
+            if not same_execution(previous, current):
+                raise FillProofError('recovery_fill_conflict')
+
+
+def order_evidence(order):
+    # A reused client ID on a new InFlightOrder must start with a clean history.
+    evidence = getattr(order, '_recovery_evidence', None)
+    if evidence is None:
+        evidence = order._recovery_evidence = OrderEvidence()
+    return evidence
+
+
+def observe_native_progress(connector, order, update):
+    """Keep a correlated native observation even when the fill callback is still pending."""
+    row = (update.misc_updates or {}).get('venue_order') or {}
+    native_id = update.exchange_order_id
+    if (not native_id or order.exchange_order_id not in (None, native_id)
+            or row.get('ordId', native_id) != native_id or row.get('clOrdId') not in (None, '', order.client_order_id)):
+        raise FillProofError('recovery_order_identity_mismatch')
+    filled = Decimal(str(row['accFillSz']))
+    if connector.name == 'okx_perpetual':
+        filled = connector._format_size_to_amount(order.trading_pair, filled)
+    working_amount = order.amount
+    if (connector.name == 'okx' and order.order_type == OrderType.MARKET and update.new_state == OrderState.FILLED
+            and row.get('ordType') == 'market' and row.get('tgtCcy') == 'base_ccy' and filled < order.amount):
+        # OKX can reduce a Spot market order to the available balance.
+        working_amount = Decimal(str(row['sz']))
+    state = row.get('state', 'filled' if update.new_state == OrderState.FILLED else 'canceled')
+    if valid_order_state(state, working_amount, filled) != update.new_state:
+        raise FillProofError('recovery_order_state_invalid')
+    evidence = order_evidence(order)
+    if 'ordId' in row or 'uTime' in row:
+        evidence.observe(row, update.new_state, filled)
+    elif evidence.latest is not None:
+        raise ProofRegressed('A sparse update cannot supersede signed order progress')
+    return filled
 
 
 def validate_fill(order, raw, *, perpetual, position_side=None):

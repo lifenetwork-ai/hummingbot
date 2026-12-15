@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 
 from cachetools import TTLCache
 
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.engine_diagnostics import observe_spot_quote_open, trace_runtime
@@ -639,6 +639,14 @@ class ClientOrderTracker:
                     return
                 if terminal:
                     return
+            elif (not managed and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+                  and getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+                  and 'accFillSz' in ((order_update.misc_updates or {}).get('venue_order') or {})):
+                from hummingbot.core.okx_fill_proof import observe_native_progress
+                try:
+                    observe_native_progress(self._connector, tracked_order, order_update)
+                except (KeyError, ValueError, TypeError, ArithmeticError, IOError):
+                    return
             if (recorder is None or not recorder.order_writes.locked()) and self._late_order_update(tracked_order, order_update):
                 return
             if terminal and managed:
@@ -702,7 +710,8 @@ class ClientOrderTracker:
 
     @staticmethod
     def _terminal_proof_snapshot(order):
-        return tuple(order.order_fills), getattr(order, '_recovery_evidence', None)
+        evidence = getattr(order, '_recovery_evidence', None)
+        return tuple(order.order_fills), evidence.snapshot if evidence is not None else None
 
     async def _apply_native_order_update(self, recorder, order, update, terminal_proof):
         with recorder.native_order_activity() as owner:
@@ -782,25 +791,17 @@ class ClientOrderTracker:
         order._terminal_proof_pending = True
 
     def _terminal_fills_complete(self, order, update):
-        if not update.exchange_order_id or order.exchange_order_id not in (None, update.exchange_order_id):
-            return False
-        venue_order = (update.misc_updates or {}).get('venue_order') or {}
+        from hummingbot.core.okx_fill_proof import observe_native_progress, order_evidence
+
         try:
-            filled = Decimal(venue_order['accFillSz'])
-            if self._connector.name == 'okx_perpetual':
-                filled = self._connector._format_size_to_amount(order.trading_pair, filled)
-            if not filled.is_finite() or not 0 <= filled <= order.amount or order.executed_amount_base != filled:
+            filled = observe_native_progress(self._connector, order, update)
+            if order.executed_amount_base != filled:
                 return False
-            if update.new_state == OrderState.FILLED and filled != order.amount:
-                # OKX can reduce a Spot market order to the available balance.
-                if (self._connector.name != 'okx' or order.order_type != OrderType.MARKET
-                        or venue_order.get('ordType') != 'market' or venue_order.get('tgtCcy') != 'base_ccy'
-                        or not filled or Decimal(venue_order['sz']) != filled):
-                    return False
+            order_evidence(order).require_coverage(order.order_fills)
             return (all(key == fill.trade_id and fill.exchange_order_id == update.exchange_order_id
                         for key, fill in order.order_fills.items())
                     and sum(fill.fill_base_amount for fill in order.order_fills.values()) == filled)
-        except (KeyError, ValueError, TypeError, ArithmeticError):
+        except (KeyError, ValueError, TypeError, ArithmeticError, IOError):
             return False
 
     def _late_order_update(self, order, update):

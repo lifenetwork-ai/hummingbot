@@ -9,7 +9,6 @@ import time
 from contextlib import nullcontext
 from contextvars import copy_context
 from copy import deepcopy
-from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import partial
 
@@ -31,7 +30,14 @@ from hummingbot.connector.okx_order_status import (
 )
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.engine_diagnostics import trace_runtime
-from hummingbot.core.okx_fill_proof import FillProofError, verified_trade
+from hummingbot.core.okx_fill_proof import (
+    FillProofError,
+    ProofRegressed,
+    order_evidence,
+    same_execution,
+    valid_order_state,
+    verified_trade,
+)
 from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
 from hummingbot.core.utils.read_retry import retry_after, transient_read
 from hummingbot.model.db_migration.postgres.errors import retryable_postgres_error
@@ -48,9 +54,10 @@ MAX_ATTEMPTS = 64
 MAX_RECOVERY_WORKERS = 3
 PAGE_SIZE = 100
 MAX_ORDER_PROOF_PAGES = 10
-FILL_PROOF_BLOCKERS = frozenset({'recovery_fill_fee_invalid', 'recovery_fill_scope_limit', 'recovery_fill_values_invalid'})
+FILL_PROOF_BLOCKERS = frozenset({'recovery_fill_fee_invalid', 'recovery_fill_scope_limit',
+                                'recovery_fill_values_invalid', 'recovery_fill_conflict'})
 MANUAL_PROOFS = frozenset({'recovery_order_identity_mismatch', 'recovery_position_side_mismatch',
-                           'recovery_fill_identity_mismatch', 'recovery_fill_conflict',
+                           'recovery_fill_identity_mismatch',
                            'recovery_account_binding_changed', 'recovery_position_application_conflict'}) | FILL_PROOF_BLOCKERS
 
 
@@ -95,60 +102,49 @@ def eligible(context):
     return bool(common and (opening or closing))
 
 
-@dataclass(frozen=True, slots=True)
-class _OrderEvidence:
-    exchange_id: str
-    updated_ms: int
-    state: OrderState
-    filled: Decimal
-
-
-def _retain_fill_floor(order, amount):
-    # Only a lower bound. Never publish an execution from an incomplete proof.
-    current = order._recovery_evidence
-    if amount > current.filled:
-        order._recovery_evidence = replace(current, filled=amount)
-
-
 def _observe_evidence(order, raw, state, filled, *, history_changed=False):
-    # Keep the strongest authenticated observation across pending polls. It is
-    # a lower bound for proof, never an execution or a durable acknowledgement.
-    stamp = venue_update_ms(raw)
-    if stamp is None:
-        raise IOError('Missing venue order update time')
-    latest = _OrderEvidence(str(raw['ordId']), stamp, state, filled)
-    previous = getattr(order, '_recovery_evidence', None)
-    if previous is not None:
-        if latest.exchange_id != previous.exchange_id:
-            raise SubmissionBlocked('recovery_order_identity_mismatch')
-        if (stamp < previous.updated_ms or filled < previous.filled
-                or previous.state in (OrderState.CANCELED, OrderState.FILLED) and state != previous.state):
-            # Even an out-of-order partial fill disproves a zero-fill cancel.
-            # Keep the quantity floor without reopening or backdating the order.
-            _retain_fill_floor(order, filled)
-            raise IOError('recovery_order_history_changed' if history_changed else 'The venue order proof regressed')
-    order._recovery_evidence = latest
+    try:
+        latest = order_evidence(order).observe(raw, state, filled)
+    except FillProofError as error:
+        raise SubmissionBlocked(str(error)) from error
+    except ProofRegressed:
+        if history_changed:
+            raise IOError('recovery_order_history_changed') from None
+        raise
     if history_changed:
         raise IOError('recovery_order_history_changed')
     return latest
 
 
 def proof_covers_local(order, status, trades):
-    observed = {trade.trade_id: trade for trade in trades}
+    observed, total = {}, Decimal(0)
+    for trade in trades:
+        if (trade.trade_id in observed or trade.client_order_id != order.client_order_id
+                or trade.exchange_order_id != status.exchange_order_id or trade.trading_pair != order.trading_pair):
+            raise SubmissionBlocked('recovery_fill_conflict')
+        observed[trade.trade_id] = trade
+        total += trade.fill_base_amount
     if not order.order_fills.keys() <= observed.keys():
         raise IOError('Newer native fills are not yet visible in the REST proof')
     if order.current_state in (OrderState.FILLED, OrderState.CANCELED) and status.new_state != order.current_state:
         raise IOError('The REST proof is older than native terminal evidence')
-    latest = getattr(order, '_recovery_evidence', None)
+    history = order_evidence(order)
+    try:
+        history.require_coverage(observed)
+    except FillProofError as error:
+        raise SubmissionBlocked(str(error)) from error
+    latest = history.latest
     if latest is not None:
         evidence = status.misc_updates or {}
         stamp = evidence.get('venue_update_ms') or venue_update_ms(evidence.get('venue_order') or {})
         if (status.exchange_order_id != latest.exchange_id or status.new_state != latest.state
                 or stamp is None or stamp < latest.updated_ms
-                or sum(trade.fill_base_amount for trade in trades) < latest.filled):
+                or total < history.minimum):
             raise IOError('Newer order evidence arrived during verification')
+        if total != latest.filled:
+            raise SubmissionBlocked('recovery_fill_conflict')
     for identity, local in order.order_fills.items():
-        if not observed[identity].same_economics(local):
+        if not same_execution(observed[identity], local):
             raise SubmissionBlocked('recovery_fill_conflict')
 
 
@@ -190,13 +186,8 @@ def _decode_order_progress(connector, order, actual):
         filled = connector._format_size_to_amount(order.trading_pair, filled)
     if not filled.is_finite() or not 0 <= filled <= order.amount:
         raise SubmissionBlocked('recovery_order_identity_mismatch')
-    state = {'live': OrderState.OPEN, 'partially_filled': OrderState.PARTIALLY_FILLED,
-             'filled': OrderState.FILLED, 'canceled': OrderState.CANCELED,
-             'mmp_canceled': OrderState.CANCELED}.get(actual.get('state'))
-    if (state is None or state == OrderState.FILLED and filled != order.amount
-            or state == OrderState.OPEN and filled != 0
-            or state == OrderState.PARTIALLY_FILLED and not 0 < filled < order.amount
-            or state == OrderState.CANCELED and filled == order.amount):
+    state = valid_order_state(actual.get('state'), order.amount, filled)
+    if state is None:
         raise SubmissionBlocked('recovery_order_state_invalid')
     return state, filled
 
@@ -313,20 +304,16 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     # after complete trade proof. This also enables the native fills endpoint.
     order.update_exchange_order_id(str(first['ordId']))
     request_page = order_fill_request(connector, order)
+    history = order_evidence(order)
     observed, observed_amount = {}, Decimal(0)
     try:
         async for page in fill_pages(request_page, max_pages=MAX_ORDER_PROOF_PAGES, probe_tail=True):
             for raw in page:
                 trade = verified_trade(connector, order, raw, position_side=first.get('posSide'))
-                previous = observed.get(trade.trade_id)
-                if previous is not None:
-                    if not previous.same_economics(trade):
-                        raise SubmissionBlocked('recovery_fill_conflict')
-                    continue
-                observed[trade.trade_id] = trade
-                observed_amount += trade.fill_base_amount
-                # A later page or the final status GET can fail or lag this fill.
-                _retain_fill_floor(order, observed_amount)
+                history.remember(trade, limit=MAX_ORDER_PROOF_PAGES * FILL_PAGE_SIZE)
+                if trade.trade_id not in observed:
+                    observed[trade.trade_id] = trade
+                    observed_amount += trade.fill_base_amount
     except OKXFillScopeLimit:
         raise SubmissionBlocked('recovery_fill_scope_limit') from None
     except FillProofError as error:
@@ -334,7 +321,7 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     last, state, filled = await status()
     history_changed = history_used and (first_state, first_filled) != (state, filled)
     latest = _observe_evidence(order, last, state, filled, history_changed=history_changed)
-    if observed_amount != filled:
+    if observed_amount != filled or not history.trades.keys() <= observed.keys():
         raise IOError('recovery_fill_coverage_incomplete')
     updated_ms = latest.updated_ms
     update = OrderUpdate(order.trading_pair, updated_ms / 1000, state, order.client_order_id, order.exchange_order_id,

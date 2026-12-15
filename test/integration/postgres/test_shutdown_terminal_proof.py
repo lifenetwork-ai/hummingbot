@@ -987,3 +987,51 @@ def test_terminal_proof_keeps_positive_evidence_when_status_is_inconclusive(owne
     owned.market._request_order_fills.return_value['data'] = base
     assert owned.loop.run_until_complete(guard.reconcile_terminal())
     assert not guard.projection.reserved()
+
+
+@pytest.mark.parametrize('first_state', ['partially_filled', 'canceled'])
+def test_outflow_rejects_regression_across_terminal_retries(owned, monkeypatch, first_state):
+    _, order, state, base, _ = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    order._managed_recovery_order = True
+    reserved = guard.projection.reserved()
+    state['state'] = first_state
+    owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[]))
+    run = owned.loop.run_until_complete
+    assert not run(guard.reconcile_terminal())
+    state.update(state='canceled', accFillSz='0', uTime=str(int(state['uTime']) + 1))
+    assert not run(guard.reconcile_terminal())
+    assert guard.projection.reserved() == reserved > 0
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 0
+    state.update(accFillSz='2', uTime=str(int(state['uTime']) + 1))
+    owned.market._request_order_fills.return_value['data'] = base
+    assert run(guard.reconcile_terminal())
+    assert not guard.projection.reserved()
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 1
+
+
+def test_outflow_retry_honors_signed_fill_seen_by_interrupted_recovery(owned, monkeypatch):
+    from hummingbot.core.automatic_recovery import read_order_proof
+
+    _, order, state, fills, _ = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    order._managed_recovery_order = True
+    reserved = guard.projection.reserved()
+    run = owned.loop.run_until_complete
+    response = dict(code='0', data=[state])
+    owned.market._request_order_update = AsyncMock(side_effect=[response, TimeoutError()])
+    with pytest.raises(TimeoutError):
+        run(read_order_proof(owned.market, order))
+    owned.market._request_order_update = AsyncMock(return_value=response)
+    owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[dict(fills[0], fee='-.3')]))
+    assert not run(guard.reconcile_terminal())
+    assert guard.projection.reserved() == reserved > 0
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 0
+    owned.market._request_order_fills.return_value['data'] = fills
+    assert run(guard.reconcile_terminal())
+    assert not guard.projection.reserved()
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 1

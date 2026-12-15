@@ -43,6 +43,7 @@ def open_order_fixture():
     snapshot["orders"][0]["status"] = "BuyOrderCreated"
     snapshot["fills"] = []
     connector._request_order_update.return_value["data"][0].update(state="live", accFillSz="0")
+    connector._api_get.return_value["data"] = connector._request_order_update.return_value["data"]
     connector._request_order_fills.return_value = {"code": "0", "data": []}
     return now, snapshot, connector
 
@@ -105,7 +106,7 @@ async def test_perpetual_order_quantity_uses_existing_contract_conversion():
     connector = OkxPerpetualDerivative(trading_pairs=["LIFE-USDT"], trading_required=False)
     connector._contract_sizes["LIFE-USDT"] = Decimal("0.1")
     connector.exchange_symbol_associated_to_pair = AsyncMock(return_value="LIFE-USDT-SWAP")
-    connector._api_get = fake._api_get
+    connector._api_get = AsyncMock(side_effect=[fake._api_get.return_value, {"code": "0", "data": []}])
     connector._request_order_update = fake._request_order_update
     connector._request_order_fills = fake._request_order_fills
     result = await check_market(connector, "perpetual", snapshot, ReconciliationRequest(market="perpetual"), ({}, False), now)
@@ -397,3 +398,56 @@ async def test_admin_perpetual_fill_requires_the_verified_order_leg(leg):
     connector._request_order_fills.return_value['data'][0].update(instId='LIFE-USDT-SWAP', posSide=leg, fillSz='100')
     result = await check_market(connector, 'perpetual', snapshot, ReconciliationRequest(), ({}, False), now)
     assert result['state'] == ('matched' if leg == 'long' else 'incomplete'), result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['native_id', 'instrument', 'side', 'terminal', 'duplicate', 'same',
+                                    'missing', 'wrong_scope', 'newer'])
+async def test_pending_order_requires_matching_live_identity(change):
+    now, snapshot, connector = (fixture if change == 'terminal' else open_order_fixture)()
+    pending = dict(connector._request_order_update.return_value['data'][0], state='live', accFillSz='0')
+    pending.update({'native_id': dict(ordId='99'), 'instrument': dict(instId='BTC-USDT'),
+                    'side': dict(side='sell'), 'wrong_scope': dict(instType='SWAP'),
+                    'newer': dict(uTime=str(int(pending['uTime']) + 100))}.get(change, {}))
+    connector._api_get.return_value['data'] = [pending] * {'duplicate': 2, 'missing': 0}.get(change, 1)
+    result = await check_market(connector, 'spot', snapshot, ReconciliationRequest(), (None, False), now)
+    assert result['state'] == ('matched' if change == 'same' else 'incomplete'), result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state,local,amount,valid', [
+    ('filled', 'BuyOrderCompleted', '3', False), ('filled', 'BuyOrderCompleted', '11', False),
+    ('filled', 'BuyOrderCompleted', '10', True), ('live', 'BuyOrderCreated', '1', False),
+    ('canceled', 'OrderCancelled', '10', False), ('canceled', 'OrderCancelled', '3', True),
+    ('partially_filled', 'OrderFilled', '3', True), ('partially_filled', 'OrderFilled', '11', False),
+])
+async def test_matching_ledger_still_requires_valid_order_progress(state, local, amount, valid):
+    now, snapshot, connector = fixture()
+    snapshot['orders'][0]['status'] = local
+    snapshot['fills'][0]['amount'] = amount
+    connector._request_order_update.return_value['data'][0].update(state=state, accFillSz=amount)
+    if state in ('live', 'partially_filled'):
+        connector._api_get.return_value['data'] = connector._request_order_update.return_value['data']
+    connector._request_order_fills.return_value['data'][0]['fillSz'] = amount
+    result = await check_market(connector, 'spot', snapshot, ReconciliationRequest(), (None, False), now)
+    assert result['state'] == ('matched' if valid else 'incomplete'), result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['order_mode', 'completed_side', 'pending_price', 'pending_missing_amount'])
+async def test_admin_rejects_contradictory_order_terms(change):
+    now, snapshot, connector = (open_order_fixture if change.startswith('pending') else fixture)()
+    detail = connector._request_order_update.return_value['data'][0]
+    if change == 'completed_side':
+        snapshot['orders'][0]['status'] = 'SellOrderCompleted'
+    elif change == 'order_mode':
+        detail['tdMode'] = 'cross'
+    else:
+        pending = dict(detail)
+        if change == 'pending_price':
+            pending['px'] = '1.1'
+        else:
+            del pending['accFillSz']
+        connector._api_get.return_value['data'] = [pending]
+    result = await check_market(connector, 'spot', snapshot, ReconciliationRequest(), (None, False), now)
+    assert result['state'] == 'incomplete', result

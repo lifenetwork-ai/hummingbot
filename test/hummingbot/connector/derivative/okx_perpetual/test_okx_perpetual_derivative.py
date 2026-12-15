@@ -1567,7 +1567,7 @@ class OkxPerpetualDerivativeTests(
                     "fillSz": "0",
                     "fillPx": "0",
                     "tradeId": "0",
-                    "accFillSz": "323",
+                    "accFillSz": "0",
                     "fillNotionalUsd": "",
                     "fillTime": "0",
                     "fillFee": "0",
