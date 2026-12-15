@@ -162,6 +162,10 @@ class ClientOrderTracker:
         self._lost_order_count_limit = value
 
     def start_tracking_order(self, order: InFlightOrder):
+        if getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual'):
+            # OKX allows reuse after settlement. A cached terminal order would
+            # otherwise shadow the new ACK in both exact and snapshot lookups.
+            self._cached_orders.pop(order.client_order_id, None)
         self._in_flight_orders[order.client_order_id] = order
 
     def stop_tracking_order(self, client_order_id: str):
@@ -232,7 +236,7 @@ class ClientOrderTracker:
         identity = order_update.client_order_id
         # The OKX response was correlated before scheduling. A replacement
         # may reuse its client ID before the coroutine gets an event-loop turn.
-        expected_order = (self.fetch_updatable_order(identity)
+        expected_order = (self.fetch_fillable_order(identity)
                           if getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual') else None)
         if (identity in self._order_not_found_records
                 and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
@@ -363,10 +367,15 @@ class ClientOrderTracker:
     async def apply_trade_update(self, update: TradeUpdate, *, restore_cleanup_receipt=False):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import SubmissionBlocked
+        order = self.fetch_fillable_order(update.client_order_id)
+        if order is None:
+            return
+        if (getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+                and (not order.exchange_order_id or order.exchange_order_id != update.exchange_order_id)):
+            return
         recorder = MarketsRecorder.service_recorder_for(self._connector)
         if recorder is None:
-            order = self.fetch_fillable_order(update.client_order_id)
-            if order is not None and getattr(order, '_sqlite_fill_receipts_pending', False):
+            if getattr(order, '_sqlite_fill_receipts_pending', False):
                 previous = order.order_fills.get(update.trade_id)
                 if previous is not None and previous.exchange_order_id == update.exchange_order_id:
                     if not previous.same_economics(update):
@@ -381,8 +390,7 @@ class ClientOrderTracker:
             return
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(update.client_order_id):
-                order = self.fetch_fillable_order(update.client_order_id)
-                if order is None:
+                if self.fetch_fillable_order(update.client_order_id) is not order:
                     return
                 previous = order.order_fills.get(update.trade_id)
                 if previous is not None:
@@ -402,7 +410,8 @@ class ClientOrderTracker:
                             await self.persist_proved_trade(recorder, order, update)
                     return
                 async with recorder.native_order_lock(self._connector, owner, operation='fill'):
-                    await self._apply_recorded_trade_update(recorder, update)
+                    if self.fetch_fillable_order(update.client_order_id) is order:
+                        await self._apply_recorded_trade_update(recorder, update)
 
     def fetch_fillable_order(self, identity: str) -> Optional[InFlightOrder]:
         # Same precedence as all_fillable_orders, without copying the three trackers.
@@ -458,8 +467,22 @@ class ClientOrderTracker:
         recorder.finish_recorded_fill(self._connector, evt, committed)
         recorder.publish_recorded_order_event(self._connector, MarketEvent.OrderFilled, evt)
 
+    def _proof_target(self, order):
+        native = self.fetch_fillable_order(order.client_order_id)
+        if native is not None and native is not order:
+            # Restoration can reconstruct the very same venue order. The
+            # client ID alone (especially before a new ACK) is insufficient.
+            if (not order.exchange_order_id or native.exchange_order_id != order.exchange_order_id
+                    or native.trading_pair != order.trading_pair or native.trade_type != order.trade_type
+                    or native.order_type != order.order_type or native.position != order.position
+                    or native.price != order.price or native.amount != order.amount
+                    or native.creation_timestamp != order.creation_timestamp):
+                raise IOError("Order was replaced during fill verification")
+        return native
+
     async def persist_proved_trade(self, recorder, order, update):
         """Record complete venue evidence while the caller holds the recorder lock."""
+        self._proof_target(order)
         if await self._apply_recorded_trade_update(recorder, update):
             return
         # A retired order may lack a live tracker entry, or its existing local
@@ -480,7 +503,7 @@ class ClientOrderTracker:
             await self.persist_proved_trade(recorder, order, updates[0])
             return
 
-        native = self.fetch_fillable_order(order.client_order_id)
+        native = self._proof_target(order)
         staged = None
         if native is not None:
             staged = copy(native)

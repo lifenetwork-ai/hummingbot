@@ -719,3 +719,65 @@ async def test_shared_fill_read_recovers_after_reader_cancellation(cancel_leader
     await asyncio.wait_for(remaining, 2)
     assert not exchange._fill_reads
     assert len(calls) == (2 if cancel_leader else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_new_order_receives_ack_and_fill_after_terminal_client_id_reuse(connector):
+    spot = connector is OkxExchange
+    exchange = connector('', '', '', trading_pairs=[]) if spot else connector(trading_pairs=[])
+    if not spot:
+        exchange._contract_sizes['BTC-USDT'] = Decimal('.01')
+    tracker = exchange._order_tracker
+    old = InFlightOrder('reuse', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                        Decimal('100'), exchange_order_id='111', initial_state=OrderState.CANCELED)
+    tracker.start_tracking_order(old)
+    tracker.stop_tracking_order(old.client_order_id)
+    new = InFlightOrder('reuse', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 120, Decimal('100'))
+    tracker.start_tracking_order(new)
+    row = dict(state='live', clOrdId='reuse', ordId='222', instId='BTC-USDT' if spot else 'BTC-USDT-SWAP',
+               side='buy', posSide='long', uTime='122000', cTime='120000')
+    exchange._request_order_update = AsyncMock(return_value=dict(code='0', data=[row]))
+    await tracker.process_order_update(await exchange._request_order_status(new))
+    assert new.current_state is OrderState.OPEN and new.exchange_order_id == '222'
+    assert tracker.all_fillable_orders['reuse'] is tracker.fetch_fillable_order('reuse') is new
+    fill = dict(row, tradeId='2', fee='0', feeCcy='USDT', fillPx='100', fillSz='.1' if spot else '10', ts='123000')
+    exchange._request_order_fills = AsyncMock(return_value=dict(code='0', data=[fill]))
+    await exchange._update_orders_fills([new])
+    assert new.executed_amount_base == Decimal('.1') and not old.order_fills
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_proved_cached_history_coalesces_only_successful_reads_and_keeps_late_fills(connector, monkeypatch):
+    spot = connector is OkxExchange
+    exchange = connector('', '', '', trading_pairs=[]) if spot else connector(trading_pairs=[])
+    if not spot:
+        exchange._contract_sizes['BTC-USDT'] = Decimal('.01')
+    tracker = exchange._order_tracker
+    order = InFlightOrder('closed', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100,
+                          Decimal('100'), exchange_order_id='111', initial_state=OrderState.CANCELED)
+    order._managed_terminal_proved = True
+    tracker.start_tracking_order(order)
+    tracker.stop_tracking_order('closed')
+    fill = dict(clOrdId='closed', ordId='111', instId='BTC-USDT' if spot else 'BTC-USDT-SWAP',
+                side='buy', posSide='long', tradeId='2', fee='0', feeCcy='USDT', fillPx='100',
+                fillSz='.1' if spot else '10', ts='123000')
+    empty = dict(code='0', data=[])
+    mixed = dict(code='0', data=[dict(fill, fee=''), fill])
+    exchange._request_order_fills = AsyncMock(side_effect=[IOError(), empty, mixed, mixed, empty, empty])
+    now = time.monotonic()
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now, raising=False)
+    for _ in range(4):
+        await exchange._update_order_status()
+    assert exchange._request_order_fills.await_count == 2
+    now += exchange.SHORT_POLL_INTERVAL
+    await exchange._update_order_status()
+    assert order.executed_amount_base == Decimal('.1')
+    # A malformed sibling must not hide a valid execution or suppress retries.
+    await exchange._update_order_status()
+    await exchange._update_order_status()
+    assert exchange._request_order_fills.await_count == 5
+    order._terminal_proof_pending = True
+    await exchange._update_order_status()
+    assert exchange._request_order_fills.await_count == 6

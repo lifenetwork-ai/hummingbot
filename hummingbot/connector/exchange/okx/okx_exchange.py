@@ -407,7 +407,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             trade_updates.extend(page)
         return trade_updates
 
-    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False, reconcile=False):
+    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False, reconcile=False, on_invalid=None):
         if order.exchange_order_id is not None:
             async for page in self._fill_pages_for_order(order, reconcile=reconcile):
                 updates, invalid = [], 0
@@ -419,6 +419,8 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                             raise OKXFillHistoryIncomplete('OKX spot fill history could not be verified.') from None
                         invalid += 1
                 if invalid:
+                    if on_invalid is not None:
+                        on_invalid()
                     self.logger().warning("Ignored %s invalid OKX fills for %s.", invalid, order.client_order_id)
                 yield updates
 

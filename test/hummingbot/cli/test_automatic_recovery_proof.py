@@ -377,11 +377,13 @@ async def test_incomplete_page_scan_preserves_fill_floor_and_stops_at_budget(mon
     status.update(state='canceled', accFillSz='0')
     page = [dict(fill, tradeId=str(n), billId=str(n), fillSz='.0004') for n in range(200, 100, -1)]
     monkeypatch.setattr('hummingbot.core.automatic_recovery.MAX_ORDER_PROOF_PAGES', 1)
-    connector._request_order_fills = AsyncMock(return_value={'code': '0', 'data': page})
+    connector._request_order_fills = AsyncMock(side_effect=[
+        dict(code='0', data=page), dict(code='0', data=[dict(page[0], tradeId='100', billId='100')])])
     with pytest.raises(SubmissionBlocked, match='recovery_fill_scope_limit'):
         await read_order_proof(connector, order)
-    connector._request_order_fills.assert_awaited_once()
-    connector._request_order_fills.return_value = {'code': '0', 'data': []}
+    assert connector._request_order_fills.await_count == 2
+    assert connector._request_order_fills.await_args.kwargs['limit'] == 1
+    connector._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
     with pytest.raises(IOError):
         await read_order_proof(connector, order)
     assert not order.order_fills
@@ -580,3 +582,35 @@ async def test_native_ack_separates_accepted_order_id_from_collateral_time(swap,
     else:
         assert await place == ('123', expected)
     transport.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('overflow', [False, True])
+async def test_full_proof_budget_requires_empty_tail_before_settlement(perpetual, overflow, monkeypatch):
+    connector, order, status, fill = venue(perpetual)
+    monkeypatch.setattr('hummingbot.core.automatic_recovery.MAX_ORDER_PROOF_PAGES', 1)
+    page = [dict(fill, tradeId=str(n), billId=str(n), fillSz='.1' if perpetual else '.001') for n in range(200, 100, -1)]
+    tail = [dict(page[0], tradeId='100', billId='100')] if overflow else []
+    connector._request_order_fills = AsyncMock(side_effect=[dict(code='0', data=page), dict(code='0', data=tail)])
+    if overflow:
+        with pytest.raises(SubmissionBlocked, match='recovery_fill_scope_limit'):
+            await read_order_proof(connector, order)
+    else:
+        update, trades = await read_order_proof(connector, order)
+        assert update.new_state == OrderState.FILLED and len(trades) == 100
+    assert connector._request_order_fills.await_count == 2
+    assert connector._request_order_fills.await_args.kwargs['after'] == '101'
+    assert connector._request_order_fills.await_args.kwargs['limit'] == 1
+
+
+@pytest.mark.asyncio
+async def test_full_page_with_more_fills_than_first_snapshot_checks_final_status(monkeypatch):
+    connector, order, status, fill = venue(False)
+    monkeypatch.setattr('hummingbot.core.automatic_recovery.MAX_ORDER_PROOF_PAGES', 1)
+    first = dict(status, state='partially_filled', accFillSz='.09', uTime='1700000000500')
+    connector._request_order_update.side_effect = [dict(code='0', data=[first]), dict(code='0', data=[status])]
+    page = [dict(fill, tradeId=str(n), billId=str(n), fillSz='.001') for n in range(200, 100, -1)]
+    connector._request_order_fills.side_effect = [dict(code='0', data=page), dict(code='0', data=[])]
+    update, trades = await read_order_proof(connector, order)
+    assert update.new_state is OrderState.FILLED and len(trades) == 100

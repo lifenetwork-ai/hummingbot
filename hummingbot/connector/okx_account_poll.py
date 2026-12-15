@@ -3,7 +3,7 @@ import asyncio
 import json
 from decimal import Decimal
 from functools import partial
-from time import time
+from time import monotonic, time
 
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
@@ -11,6 +11,7 @@ from hummingbot.connector.okx_order_status import (
     OKXRateLimitError,
     fill_pages,
 )
+from hummingbot.core.data_type.in_flight_order import OrderState
 
 
 def swap_contract_size(instrument):
@@ -150,7 +151,10 @@ class OKXAccountPolling:
     async def _update_order_status(self):
         tracker = self._order_tracker
         active = tracker.active_orders.copy()
-        late = [order for key, order in tracker.all_fillable_orders.items() if key not in active]
+        now = monotonic()
+        late = [order for key, order in tracker.all_fillable_orders.items()
+                if key not in active and (not self._settled_cache_entry(order)
+                                          or now >= getattr(order, '_next_cached_fill_read', 0))]
         canceling = {key: order for key, order in active.items()
                      if order.exchange_order_id and order.is_pending_cancel_confirmation}
         awaiting_ack = {key: order for key, order in active.items()
@@ -188,6 +192,13 @@ class OKXAccountPolling:
         if late:
             await self._update_orders_fills(late)
 
+    def _settled_cache_entry(self, order):
+        return (getattr(order, '_managed_terminal_proved', False) is True
+                and order.current_state in (OrderState.CANCELED, OrderState.FILLED)
+                and not getattr(order, '_terminal_proof_pending', False)
+                and not getattr(order, '_restored_fill_receipts_pending', False)
+                and self._order_tracker.fetch_cached_order(order.client_order_id) is order)
+
     async def _poll_order_fills(self, order):
         # Lost and regular polls can overlap. Only share an in-flight read
         # for the same tracker object, never cache its result across polls.
@@ -198,7 +209,23 @@ class OKXAccountPolling:
         done = self._fill_reads[identity] = asyncio.get_running_loop().create_future()
         completed = False
         try:
-            await super()._poll_order_fills(order)
+            if self._settled_cache_entry(order):
+                # Always recheck once after settlement. Only throttle clean
+                # background reads, never proof, failed reads or private pushes.
+                before = order.executed_amount_base
+                complete = True
+
+                def incomplete():
+                    nonlocal complete
+                    complete = False
+
+                async for page in self._trade_update_pages(order, on_invalid=incomplete):
+                    if not await self._order_tracker.apply_trade_updates(order, page):
+                        complete = False
+                if complete and order.executed_amount_base == before:
+                    order._next_cached_fill_read = monotonic() + self.SHORT_POLL_INTERVAL
+            else:
+                await super()._poll_order_fills(order)
             completed = True
         finally:
             del self._fill_reads[identity]

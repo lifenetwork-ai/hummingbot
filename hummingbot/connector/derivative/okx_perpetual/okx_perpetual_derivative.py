@@ -565,7 +565,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             trade_updates.extend(page)
         return trade_updates
 
-    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False, reconcile=False):
+    async def _trade_update_pages(self, order: InFlightOrder, *, strict=False, reconcile=False, on_invalid=None):
         if order.exchange_order_id is not None:
             async for page in self._fill_pages_for_order(order, reconcile=reconcile):
                 updates = []
@@ -575,6 +575,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                     except (KeyError, ValueError, TypeError, ArithmeticError):
                         if strict:
                             raise OKXFillHistoryIncomplete('OKX perpetual fill history could not be verified.') from None
+                        if on_invalid is not None:
+                            on_invalid()
                         self.logger().warning("Ignored invalid OKX perpetual fill for %s.", order.client_order_id)
                 yield updates
 

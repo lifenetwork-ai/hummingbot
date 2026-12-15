@@ -46,9 +46,10 @@ MAX_ATTEMPTS = 64
 MAX_RECOVERY_WORKERS = 3
 PAGE_SIZE = 100
 MAX_ORDER_PROOF_PAGES = 10
+FILL_PROOF_BLOCKERS = frozenset({'recovery_fill_fee_invalid', 'recovery_fill_scope_limit'})
 MANUAL_PROOFS = frozenset({'recovery_order_identity_mismatch', 'recovery_position_side_mismatch',
-                          'recovery_fill_identity_mismatch', 'recovery_fill_conflict', 'recovery_fill_fee_invalid',
-                           'recovery_account_binding_changed', 'recovery_position_application_conflict'})
+                           'recovery_fill_identity_mismatch', 'recovery_fill_conflict',
+                           'recovery_account_binding_changed', 'recovery_position_application_conflict'}) | FILL_PROOF_BLOCKERS
 
 
 async def run_recovery_workers(ready, run):
@@ -312,14 +313,28 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     request_page = order_fill_request(connector, order)
     observed, observed_amount = {}, Decimal(0)
     pages = 0
-    async for page in fill_pages(request_page):
+
+    def bounded_request(**cursor):
+        # A full last page is ambiguous. Probe just one more bill without
+        # admitting it into the bounded proof or trusting the reported total.
+        if pages == MAX_ORDER_PROOF_PAGES:
+            return request_page(limit=1, **cursor)
+        return request_page(**cursor)
+
+    async for page in fill_pages(bounded_request):
+        if pages == MAX_ORDER_PROOF_PAGES and page:
+            raise SubmissionBlocked('recovery_fill_scope_limit')
         pages += 1
         for raw in page:
             if (str(raw.get('ordId')) != order.exchange_order_id or raw.get('instId') != first['instId']
                     or raw.get('side') != first['side']
                     or connector.name == 'okx_perpetual' and raw.get('posSide') != first['posSide']):
                 raise SubmissionBlocked('recovery_fill_identity_mismatch')
-            if (not raw.get('tradeId') or not raw.get('feeCcy') or not Decimal(str(raw.get('fee'))).is_finite()):
+            try:
+                fee = Decimal(str(raw.get('fee')))
+            except ArithmeticError:
+                raise SubmissionBlocked('recovery_fill_fee_invalid') from None
+            if not raw.get('tradeId') or not raw.get('feeCcy') or not fee.is_finite():
                 raise SubmissionBlocked('recovery_fill_fee_invalid')
             try:
                 trade = (connector._trade_update_from_fill(order, raw) if connector.name == 'okx'
@@ -338,8 +353,6 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
             observed_amount += trade.fill_base_amount
             # A later page or the final status GET can fail or lag this fill.
             _retain_fill_floor(order, observed_amount)
-        if pages == MAX_ORDER_PROOF_PAGES and len(page) == FILL_PAGE_SIZE:
-            raise SubmissionBlocked('recovery_fill_scope_limit')
     last, state, filled = await status()
     history_changed = history_used and (first_state, first_filled) != (state, filled)
     latest = _observe_evidence(order, last, state, filled, history_changed=history_changed)
@@ -1445,8 +1458,10 @@ class AutomaticOrderRecovery:
             await self.owner.observe_halt()  # Never hide loss of the physical fence.
             core.trade_fill_db.assert_persistence_healthy()
             if isinstance(error, SubmissionBlocked) and str(error) in MANUAL_PROOFS:
+                reason = (str(error) if str(error) in FILL_PROOF_BLOCKERS else
+                          'Automatic recovery evidence conflicts with its durable account/financial scope.')
                 async with self.owner.order_write_scope():
-                    await self.owner._require_recovery_async('Automatic recovery evidence conflicts with its durable account/financial scope.')
+                    await self.owner._require_recovery_async(reason)
                 self.status.update(phase='manual_required', reason_code=str(error), operator_required=True)
                 await self._publish_recovery_state()
                 return

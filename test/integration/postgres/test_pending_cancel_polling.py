@@ -15,7 +15,7 @@ from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.runtime_journal import RuntimeJournal
@@ -325,10 +325,12 @@ def test_live_page_failure_never_publishes_an_uncommitted_fill(acknowledged_spot
         assert not db.execute(select(OrderStatus.id).where(OrderStatus.status == 'OrderFilled')).all()
 
 
-def test_waiting_page_cannot_apply_to_reused_order_id(acknowledged_spot, monkeypatch):
+@pytest.mark.parametrize('count', [1, 3])
+@pytest.mark.parametrize('new_id', [None, 'replacement'])
+def test_waiting_page_cannot_apply_to_reused_order_id(acknowledged_spot, monkeypatch, count, new_id):
     context, exchange, core, order, _ = acknowledged_spot
     tracker, recorder = exchange._order_tracker, core.markets_recorder
-    fills = [exchange._trade_update_from_fill(order, spot_bill(i)) for i in range(3)]
+    fills = [exchange._trade_update_from_fill(order, spot_bill(i)) for i in range(count)]
     waiting = asyncio.Event()
     acquire = recorder.order_writes.acquire
 
@@ -341,7 +343,9 @@ def test_waiting_page_cannot_apply_to_reused_order_id(acknowledged_spot, monkeyp
             monkeypatch.setattr(recorder.order_writes, 'acquire', queued)
             task = asyncio.create_task(tracker.apply_trade_updates(order, fills))
             await asyncio.wait_for(waiting.wait(), 2)
-            tracker.restore_tracking_states({order.client_order_id: dict(order.to_json(), exchange_order_id='replacement')})
+            tracker.start_tracking_order(InFlightOrder(
+                order.client_order_id, order.trading_pair, order.order_type, order.trade_type,
+                order.amount, order.creation_timestamp + 60, order.price, exchange_order_id=new_id))
         await asyncio.wait_for(task, 2)
 
     context.loop.run_until_complete(exercise())
@@ -841,3 +845,69 @@ def test_terminal_fast_path_cannot_certify_legacy_fill_above_limit(acknowledged_
     run(exchange._order_tracker.process_order_update(run(exchange._request_order_status(order))))
     assert order.is_open and not getattr(order, '_managed_terminal_proved', False)
     assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == 'recovery_fill_values_invalid'
+
+
+@pytest.mark.parametrize('fee', ['', None, 'NaN', 'bad'])
+def test_terminal_invalid_fee_reports_specific_halt_without_recording_fill(acknowledged_spot, fee):
+    context, exchange, _, order, live = acknowledged_spot
+    live.update(state='canceled', accFillSz='.02', uTime='1700000011000')
+    exchange._request_order_fills.return_value = dict(code='0', data=[dict(spot_bill(1, '.02'), fee=fee)])
+    run = context.loop.run_until_complete
+    run(exchange._order_tracker.process_order_update(run(exchange._request_order_status(order))))
+    assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == 'recovery_fill_fee_invalid'
+    assert order.is_open and not order.order_fills
+    with context.engine.connect() as db:
+        assert not db.execute(select(TradeFill.exchange_trade_id)).all()
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_proved_fills_cannot_be_written_to_a_reused_client_id(acknowledged_spot, count):
+    context, exchange, core, order, _ = acknowledged_spot
+    tracker, recorder = exchange._order_tracker, core.markets_recorder
+    updates = [exchange._trade_update_from_fill(order, spot_bill(i)) for i in range(count)]
+    replacement = InFlightOrder(order.client_order_id, order.trading_pair, order.order_type, order.trade_type,
+                                order.amount, order.creation_timestamp + 60, order.price)
+    tracker.start_tracking_order(replacement)
+
+    async def write():
+        async with recorder.native_order_write(exchange, operation='fill'):
+            await tracker.persist_proved_trades(recorder, order, updates)
+
+    with pytest.raises(IOError, match='replaced'):
+        context.loop.run_until_complete(write())
+    assert not replacement.order_fills
+    with context.engine.connect() as db:
+        assert not db.execute(select(TradeFill.exchange_trade_id)).all()
+
+
+@pytest.mark.parametrize('case', ['exact', 'overflow', 'missing-fee'])
+def test_automatic_recovery_handles_full_pages_and_invalid_fees_without_rescanning(managed_native, monkeypatch, case):
+    context, exchange, recorder, _ = managed_native
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    status = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
+                  tdMode='cash', px='100', sz='.1', accFillSz='.1', cTime='1700000000000',
+                  uTime='1700000099000', state='filled')
+    monkeypatch.setattr('hummingbot.core.automatic_recovery.MAX_ORDER_PROOF_PAGES', 1)
+    page = [spot_bill(i, '.001') for i in range(200, 100, -1)]
+    tail = []
+    if case == 'overflow':
+        page[0]['fillSz'] = '.0005'
+        tail = [spot_bill(100, '.0005')]
+    elif case == 'missing-fee':
+        page = [dict(spot_bill(200, '.1'), fee=None)]
+    reads = AsyncMock(side_effect=[dict(code='0', data=page), dict(code='0', data=tail)])
+    monkeypatch.setattr(exchange, '_request_order_update', AsyncMock(return_value=dict(code='0', data=[status])))
+    monkeypatch.setattr(exchange, '_request_order_fills', reads)
+    recovery = context.owner.automatic_recovery
+    for _ in range(2):
+        context.loop.run_until_complete(recovery.step(core, force=True))
+    assert reads.await_count == (1 if case == 'missing-fee' else 2)
+    if case == 'exact':
+        assert recovery.status['phase'] == 'idle'
+    else:
+        reason = 'recovery_fill_fee_invalid' if case == 'missing-fee' else 'recovery_fill_scope_limit'
+        assert recovery.status['phase'] == 'manual_required' and recovery.status['reason_code'] == reason
+        assert not context.owner.allow_new_orders
+        assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == reason
+    with context.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == (len(page) if case == 'exact' else 0)
