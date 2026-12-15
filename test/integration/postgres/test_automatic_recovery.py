@@ -221,13 +221,15 @@ def test_retires_unsent_intent_with_one_free_connection(owned, monkeypatch, perp
         try:
             fixture = contextmanager(managed_native.__wrapped__)(owned, perpetual=perpetual, side=side,
                                                                  expect_cancelled=cause == 'cancel')
-            _, _, _, transport = stack.enter_context(fixture)
+            _, exchange, _, transport = stack.enter_context(fixture)
         finally:
             release.set()
             if reader is not None:
                 owned.loop.run_until_complete(reader)
         transport.call.assert_not_awaited()
     assert blocked
+    assert 'auto-order' not in exchange.in_flight_orders
+    assert exchange._order_tracker.fetch_cached_order('auto-order').is_failure
     assert owned.manager.persistence_healthy
     assert owner.allow_new_orders and 'auto-order' not in owner.active_intents
     assert not owned.store.read()['recovery_state'].get('halt')
@@ -235,7 +237,7 @@ def test_retires_unsent_intent_with_one_free_connection(owned, monkeypatch, perp
         order = db.get(Order, 'auto-order')
         attempt = db.get(SubmissionAttempt, 'auto-order')
         assert order.last_status == 'OrderFailure' and not order.creation_pending
-        assert attempt.state == ('rejected' if cause == 'cancel' else 'terminal')
+        assert attempt.state == 'terminal'
         assert attempt.payload_hash is None and attempt.deadline_ms is None and attempt.receipt is None
 
 

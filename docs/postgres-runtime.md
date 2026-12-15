@@ -669,6 +669,13 @@ ownership or conflicting evidence still requires reconciliation. A restart
 cannot reconstruct local no-send proof from a missing order on OKX.
 Never retry a marked identity.
 
+When a create task is cancelled, the original owner finishes any local
+rejection before propagating cancellation. It can wait again for the
+recorder slot if interrupted, but writes the rejection only once. Once
+the exact unsent order is proven, the tracker publishes the failure and
+removes the order from active polling. A cancellation after dispatch
+retains the pending order for a late acknowledgement or reconciliation.
+
 Disconnect closes require the stopped owner's durable cleanup scope.
 After reading that scope, the service rechecks the resident order and
 credential version. A request that changes before the send marker is

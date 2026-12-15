@@ -39,7 +39,6 @@ from hummingbot.core.mm_readiness import MARKET_DATA_WAITS
 from hummingbot.core.operational_warnings import OperationalWarnings
 from hummingbot.core.order_submission_guard import (
     SUPPORTED_CONNECTORS,
-    CancelledBeforeDispatch,
     IntentAdmissionBusy,
     MarketDataOrderWait,
     MarketReadinessBlocked,
@@ -1337,6 +1336,14 @@ class BotOwnership:
             self.cleanup_intents[order.client_order_id] = cleanup
         return recorder
 
+    def pending_local_create(self, connector, order):
+        """Only the original creator can prove its exact tracked order never left this process."""
+        return (self._submission_order_tasks.get(id(order)) is asyncio.current_task()
+                and getattr(order, '_local_submission_in_progress', False) is True and not self.lost
+                and connector.in_flight_orders.get(order.client_order_id) is order and order.is_pending_create
+                and not order.exchange_order_id and not order.executed_amount_base
+                and not order.executed_amount_quote and not order.order_fills)
+
     async def resolve_order_failure(self, connector, order, exception):
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
@@ -2083,24 +2090,20 @@ class BotOwnership:
             except SubmissionBlocked as exc:
                 # Wait/refresh signals are only safe before the marker. Never retry a marked identity.
                 raise SessionSubmissionBlocked(str(exc)) from exc
-        except (SubmissionBlocked, asyncio.CancelledError) as error:
+        except (SubmissionBlocked, asyncio.CancelledError):
             # We are still inside before_rest, holding the final writer slot.
             # A lost marker reply, another task or a restored attempt cannot
             # supply this invocation's positive no-dispatch evidence.
             if (lease.confirmed_marker is not None and cleanup is None
-                    and self._submission_order_tasks.get(id(order)) is asyncio.current_task()
-                    and getattr(order, '_local_submission_in_progress', False) is True
-                    and active_guard() is self and not self.lost and self._order_recorder() is recorder
-                    and connector.in_flight_orders.get(client_id) is order and order.is_pending_create
-                    and not order.exchange_order_id and not order.executed_amount_base
-                    and not order.executed_amount_quote and not order.order_fills):
+                    and active_guard() is self and self._order_recorder() is recorder
+                    and self.pending_local_create(connector, order)):
                 cancelled = await recorder.reject_prepared_order(
                     connector, client_id, undispatched_marker=lease.confirmed_marker)
                 self.sent_intents.discard(client_id)
                 self.unsent_rejections[client_id] = order
                 self._release_unsent_admission(client_id)
-                if cancelled is not None or isinstance(error, asyncio.CancelledError):
-                    raise CancelledBeforeDispatch(order) from error
+                if cancelled is not None:
+                    raise cancelled
             raise
         return None
 

@@ -499,25 +499,26 @@ class ExchangePyBase(ExchangeBase, ABC):
                 await before_order(self, order)
             await self._place_order_and_process_update(order=order, **kwargs,)
 
-        except asyncio.CancelledError as error:
-            from hummingbot.core.order_submission_guard import (
-                CancelledBeforeDispatch,
-                SessionSubmissionBlocked,
-                resolve_order_failure,
-            )
-            if isinstance(error, CancelledBeforeDispatch) and error.order is order:
-                # The exact local intent is already durably retired. Publish
-                # the same terminal event as Stop before propagating cancellation.
-                await self._update_order_after_failure(
-                    order_id, trading_pair, SessionSubmissionBlocked('Cancelled before dispatch.'))
-            else:
-                await resolve_order_failure(self, order)
-            raise
-        except Exception as ex:
+        except (Exception, asyncio.CancelledError) as ex:
             from hummingbot.connector.markets_recorder import MarketsRecorder
             from hummingbot.connector.okx_order_status import OKXPriceLimitOrderRejection
-            from hummingbot.core.order_submission_guard import QuoteRefreshRequired, resolve_order_failure
-            if await resolve_order_failure(self, order, ex):
+            from hummingbot.core.order_submission_guard import (
+                QuoteRefreshRequired,
+                SessionSubmissionBlocked,
+                confirmed_unsent_create,
+                resolve_order_failure,
+            )
+            cancelled = ex if isinstance(ex, asyncio.CancelledError) else None
+            try:
+                unresolved = await resolve_order_failure(self, order, ex)
+            except asyncio.CancelledError as interruption:
+                # Cancellation can also arrive while the rejection commits.
+                cancelled = interruption
+            if cancelled is not None:
+                if not confirmed_unsent_create(self, order):
+                    raise cancelled
+                ex = SessionSubmissionBlocked('Cancelled before dispatch.')
+            elif unresolved:
                 self.logger().error(
                     "Order submission outcome unknown on %s: order_id=%s; reconciliation required, no automatic resubmission.",
                     self.name_cap, order_id, exc_info=True,
@@ -540,9 +541,12 @@ class ExchangePyBase(ExchangeBase, ABC):
                 **kwargs,
             )
             if failure_update is not None and recorder is not None:
-                # Keep the exact managed create task alive until its local
-                # failure and any required recorder changes are visible.
-                await failure_update
+                # Publish exactly once, outside the rejection writer slot. Stop
+                # must not interrupt the tracker between the commit and eviction.
+                _, interrupted = await recorder._drain_order_job(failure_update)
+                cancelled = cancelled or interrupted
+            if cancelled is not None:
+                raise cancelled
         finally:
             if getattr(order, "_local_submission_in_progress", False):
                 del order._local_submission_in_progress

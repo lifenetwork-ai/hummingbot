@@ -126,7 +126,7 @@ def _pause_intent_sql(native, matches, probe=None):
 
 
 @pytest.mark.parametrize(('after_probe', 'final_state'), [
-    ('send', 'acknowledged'), ('stop', 'terminal'), ('cancel', 'rejected'),
+    ('send', 'acknowledged'), ('stop', 'terminal'), ('cancel', 'terminal'),
 ])
 @pytest.mark.parametrize('read', ['authority', 'tracking'])
 def test_slow_intent_read_keeps_engine_live_until_durable_admission(native, after_probe, final_state, read):
@@ -534,7 +534,8 @@ def test_intent_batch_drains_after_cancellation_or_ownership_loss(native, interr
         if interrupt == 'cancel-peer':
             sent = {json.loads(call.args[0].data)['clOrdId'] for call in native.transport.call.await_args_list}
             assert sent == {'interrupted-0', 'interrupted-2', 'interrupted-3'}
-            assert db.get(SubmissionAttempt, 'interrupted-1').state == 'rejected'
+            assert 'interrupted-1' not in native.market.in_flight_orders
+            assert db.get(SubmissionAttempt, 'interrupted-1').state == 'terminal'
             assert native.manager.persistence_healthy
         else:
             native.transport.call.assert_not_awaited()

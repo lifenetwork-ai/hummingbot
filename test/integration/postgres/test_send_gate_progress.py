@@ -28,12 +28,14 @@ from hummingbot.cli.service import ServiceHost
 from hummingbot.cli.service_processes import probe_health
 from hummingbot.core.bot_ownership import ORDER_PATH, OwnershipLost, _SendConnection
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import MarketEvent, OrderCancelledEvent
 from hummingbot.core.order_submission_guard import QuoteRefreshRequired, SubmissionBlocked, session_order_scope
+from hummingbot.core.uncertain_order_reservations import authorize_cash_sell
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.order import Order
@@ -635,6 +637,18 @@ def test_native_final_send_commits_before_transport(native):
         assert db.get(SubmissionAttempt, 'one-write').state == 'acknowledged'
 
 
+def assert_unsent_terminal(native, identity):
+    assert identity not in native.market.in_flight_orders
+    cached = native.market._order_tracker.fetch_cached_order(identity)
+    assert cached.is_failure and cached is native.owner.unsent_rejections[identity]
+    assert identity not in native.owner.active_intents and identity not in native.owner.sent_intents
+    assert identity not in native.owner.spot_outflow.orders
+    with native.manager.get_new_session() as db:
+        order = db.get(Order, identity)
+        assert not order.creation_pending and order.last_status == 'OrderFailure'
+        assert db.get(SubmissionAttempt, identity).state == 'terminal'
+
+
 @pytest.mark.parametrize('stage,cancel', [('authority', False), ('journal', False), ('authority', True)])
 def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, cancel):
     entered, release = asyncio.Event(), threading.Event()
@@ -674,6 +688,18 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, canc
     assert observations == [True]
     assert native.transport.call.await_count == int(not cancel)
     assert native.engine.pool.checkedout() == initially_checked_out
+    if cancel:
+        # The cancelled SELL remains fillable in the tracker cache. Its local
+        # no-send proof must free enough base for a funded replacement.
+        now = time.time()
+        native.market.account_balance_observations['LIFE'] = dict(observed_at=now, cash_balance=Decimal('1.01'))
+        native.market._account_available_balances['LIFE'] = Decimal('1.01')
+        replacement = InFlightOrder('replacement', 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.SELL,
+                                    Decimal('1'), now, Decimal('10'))
+        authorize_cash_sell(native.market, replacement, {}, now=now, max_age=10,
+                            proven_unsent=native.owner.unsent_rejections)
+        assert_unsent_terminal(native, 'slow-final-' + stage)
+        assert native.loop.run_until_complete(acknowledged_sell(native, 'replacement')).exchange_order_id
 
 
 @pytest.mark.parametrize('action', ['stop', 'cancel', 'version', 'unlock', 'lost_reply'])
@@ -1473,12 +1499,7 @@ def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(na
         event.remove(native.engine, 'before_cursor_execute', locate_rejection)
         event.remove(native.engine, 'commit', hold_commit)
     native.transport.call.assert_not_awaited()
-    assert identity not in native.owner.active_intents
-    assert identity not in native.owner.spot_outflow.orders
-    with native.manager.get_new_session() as db:
-        order = db.get(Order, identity)
-        assert not order.creation_pending and order.last_status == 'OrderFailure'
-        assert db.get(SubmissionAttempt, identity).state == ('rejected' if cancel_during_commit else 'terminal')
+    assert_unsent_terminal(native, identity)
     assert not native.store.read()['recovery_state'].get('halt')
 
 
@@ -1565,9 +1586,80 @@ def test_failed_local_rejection_commit_keeps_the_reservation_and_closes_admissio
         assert db.get(SubmissionAttempt, identity).state == ('rejected' if committed else 'prepared')
 
 
-@pytest.mark.parametrize('retirement', ['task_cancel', 'tracker_cancel', 'tracker_remove'])
+def test_cancel_during_local_failure_publication_waits_for_tracker(native, monkeypatch):
+    identity = 'cancel-during-publication'
+    publishing, release = asyncio.Event(), asyncio.Event()
+    process = native.market._order_tracker._process_order_update
+
+    async def reject(request):
+        raise QuoteRefreshRequired('spread_policy_quote_rejected')
+
+    async def pause(update, **kwargs):
+        if update.client_order_id == identity and update.new_state == OrderState.FAILED:
+            publishing.set()
+            await release.wait()
+        await process(update, **kwargs)
+
+    async def run():
+        with session_order_scope(native.session.id, native.session.generation):
+            task = asyncio.create_task(native.market._create_order(
+                TradeType.BUY, identity, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10')))
+        try:
+            await asyncio.wait_for(publishing.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+
+    monkeypatch.setattr(native.owner, 'authorize_rest', reject)
+    monkeypatch.setattr(native.market._order_tracker, '_process_order_update', pause)
+    failures = EventLogger()
+    native.market.add_listener(MarketEvent.OrderFailure, failures)
+    try:
+        native.loop.run_until_complete(run())
+    finally:
+        native.market.remove_listener(MarketEvent.OrderFailure, failures)
+    native.transport.call.assert_not_awaited()
+    assert [failure.order_id for failure in failures.event_log] == [identity]
+    assert_unsent_terminal(native, identity)
+
+
+def test_cancel_after_dispatch_keeps_the_order_available_for_late_ack(native):
+    identity = 'cancel-after-dispatch'
+    dispatched = asyncio.Event()
+
+    async def lost_reply(request):
+        dispatched.set()
+        await asyncio.Event().wait()
+
+    native.transport.call.side_effect = lost_reply
+
+    async def run():
+        with session_order_scope(native.session.id, native.session.generation):
+            task = asyncio.create_task(native.market._create_order(
+                TradeType.SELL, identity, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10')))
+        try:
+            await asyncio.wait_for(dispatched.wait(), 3)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+
+    native.loop.run_until_complete(run())
+    native.transport.call.assert_awaited_once()
+    assert native.market.in_flight_orders[identity].is_pending_create
+    assert identity not in native.owner.unsent_rejections
+    with native.manager.get_new_session() as db:
+        assert db.get(Order, identity).creation_pending
+        assert db.get(SubmissionAttempt, identity).state in ('possibly_sent', 'uncertain')
+
+
+@pytest.mark.parametrize('retirement', ['task_cancel', 'repeated_cancel', 'tracker_cancel', 'tracker_remove'])
 @pytest.mark.parametrize('waiting_at', ['throttle', 'final_queue'])
 def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(native, retirement, waiting_at):
+    cancel_task = retirement in ('task_cancel', 'repeated_cancel')
     entered, release = asyncio.Event(), asyncio.Event()
     rest, transport = assistant(Throttler(entered, release))
 
@@ -1591,8 +1683,11 @@ def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(n
             await asyncio.sleep(0)
             assert task in native.owner.submission_tasks and not native.owner.sent_intents
             transport.call.assert_not_awaited()
-            if retirement == 'task_cancel':
+            if cancel_task:
                 task.cancel()
+                if retirement == 'repeated_cancel':
+                    await asyncio.sleep(0)  # Cancellation cleanup is waiting for the writer.
+                    task.cancel()
             elif retirement == 'tracker_remove':
                 native.market.stop_tracking_order('cancel-at-send')
         finally:
@@ -1601,7 +1696,7 @@ def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(n
             if terminal is not None:
                 await terminal
             result, = await asyncio.gather(task, return_exceptions=True)
-        if retirement == 'task_cancel':
+        if cancel_task:
             assert isinstance(result, asyncio.CancelledError)
         else:
             assert result is None
@@ -1616,8 +1711,10 @@ def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(n
         assert not order.creation_pending
         assert order.last_status == ('OrderCancelled' if retirement == 'tracker_cancel' else 'OrderFailure')
         row = db.get(SubmissionAttempt, 'cancel-at-send')
-        assert row.state == ('rejected' if retirement == 'task_cancel' else 'terminal')
         assert row.payload_hash is None and row.receipt is None
+        assert row.state == 'terminal'
+    if cancel_task:
+        assert_unsent_terminal(native, 'cancel-at-send')
     assert not native.store.read()['recovery_state'].get('halt')
 
 

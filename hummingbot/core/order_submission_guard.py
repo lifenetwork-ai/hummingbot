@@ -6,7 +6,7 @@ enabled for the service. Legacy tests/tooling without PG retain existing behavio
 """
 import asyncio
 import logging
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -95,14 +95,6 @@ def current_quote_level():
 
 def current_executor_scope():
     return _executor_scope.get()
-
-
-class CancelledBeforeDispatch(asyncio.CancelledError):
-    """The create task was cancelled after its unsent marker was retired."""
-
-    def __init__(self, order):
-        super().__init__()
-        self.order = order
 
 
 class SubmissionBlocked(RuntimeError):
@@ -295,15 +287,35 @@ def order_failed(connector, order, exception=None) -> bool:
     return False
 
 
+def confirmed_unsent_create(connector, order):
+    """Only the original native create may publish a local failure after cancellation."""
+    guard = _guard
+    identity = order.client_order_id
+    return (guard is not None and postgres_requested() and guard.unsent_rejections.get(identity) is order
+            and identity not in guard.active_intents and identity not in guard.sent_intents
+            and guard.pending_local_create(connector, order))
+
+
 async def resolve_order_failure(connector, order, exception=None) -> bool:
     guard = _guard
     if not postgres_requested() or guard is None:
         return False
-    async with guard.order_write_scope():
-        if _guard is not guard:
-            return True  # The next owner resolves any retained effects.
-        unresolved = await guard.resolve_order_failure(connector, order, exception)
-        return _guard is not guard or unresolved
+    if confirmed_unsent_create(connector, order):
+        return False  # The final send gate already retired this intent.
+    # A second cancellation can interrupt the wait for the writer. Retry only
+    # acquisition, never the write, and retain the original submit task identity.
+    cancelled = None
+    async with AsyncExitStack() as stack:
+        while _guard is guard:
+            try:
+                await stack.enter_async_context(guard.order_write_scope())
+                break
+            except asyncio.CancelledError as error:
+                cancelled = error
+        unresolved = _guard is not guard or await guard.resolve_order_failure(connector, order, exception)
+    if cancelled is not None:
+        raise cancelled
+    return _guard is not guard or unresolved
 
 
 def fill_committed(row) -> None:
