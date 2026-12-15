@@ -247,7 +247,7 @@ def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_
         'side': TradeType.SELL, 'mm_session_id': 'mm-auto', 'mm_generation': 0, 'level_id': 'sell_0'})
 
     async def create():
-        with session_order_scope('mm-auto', 0, executor=config.model_dump(mode='json')):
+        with session_order_scope('mm-auto', 0, level_id=config.level_id, executor=config.model_dump(mode='json')):
             await exchange._create_order(TradeType.SELL, 'safe-sell', 'BTC-USDT', Decimal('.1'),
                                          OrderType.LIMIT_MAKER, Decimal('100'))
         await asyncio.sleep(0)

@@ -23,6 +23,7 @@ from hummingbot.connector.okx_order_status import (
     OKXFillScopeLimit,
     OKXOrderNotFoundError,
     fill_pages,
+    matches_managed_order_mode,
     matches_order_creation_time,
     order_rejection_reason,
     order_status_data,
@@ -164,11 +165,9 @@ def order_fill_request(connector, order):
 def _decode_managed_order(connector, order, actual, *, sparse, native_order_type='post_only'):
     """Only a bound push may omit terms. Present terms must always match the original intent."""
     perpetual = connector.name == 'okx_perpetual'
-    mode = 'cross' if perpetual else 'cash'
     if (actual.get('clOrdId') != order.client_order_id or not actual.get('ordId')
             or (sparse and actual['ordId'] != order.exchange_order_id)
             or (order.exchange_order_id and str(actual['ordId']) != order.exchange_order_id)
-            or actual.get('tdMode', mode) != mode
             or (not sparse and ('instId' not in actual or 'side' not in actual))
             or actual.get('ordType', native_order_type if sparse else None) != native_order_type):
         raise ForeignOrderProgress('recovery_order_identity_mismatch')
@@ -180,10 +179,8 @@ def _decode_managed_order(connector, order, actual, *, sparse, native_order_type
             raise ForeignOrderProgress('recovery_order_identity_mismatch')
     if (not sparse or 'px' in actual) and Decimal(str(actual['px'])) != order.price:
         raise ForeignOrderProgress('recovery_order_identity_mismatch')
-    if perpetual and (not sparse or 'posSide' in actual):
-        side = 'long' if (order.trade_type.name == 'BUY') == (order.position.name == 'OPEN') else 'short'
-        if actual.get('posSide') != side:
-            raise ForeignOrderProgress('recovery_position_side_mismatch')
+    if not matches_managed_order_mode(actual, order, perpetual=perpetual, sparse=sparse):
+        raise ForeignOrderProgress('recovery_position_side_mismatch' if perpetual else 'recovery_order_identity_mismatch')
     return decode_order_progress(connector, order, actual)
 
 

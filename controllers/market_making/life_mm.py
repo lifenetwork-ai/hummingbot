@@ -1006,11 +1006,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if self._control_error or not self._session_admitted or not self.processed_data.get('ready') or not self.market_data_provider.ready:
                 return self.stop_quote_actions()
             try:
-                safety = self._reduction_refresh_actions()
+                state = self._reduction_runtime()
+                view = self._reduction_view(state)
+                safety = self._reduction_refresh_actions(state, view)
                 if safety:
                     return safety
                 refresh = self._completed_entry_actions() + self._defense_refresh_actions()
-                return refresh or (self._create_reduction_actions() + self.stop_actions_proposal())
+                return refresh or (self._create_reduction_actions(state, view) + self.stop_actions_proposal())
             except (ValueError, ArithmeticError, AttributeError, TypeError) as error:
                 self._reset_quote_diagnostics()
                 self._quote_reason(str(error) if str(error).startswith('reduction_') else 'reduction_basis_unavailable')
@@ -1217,7 +1219,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         # Publish the exact guard input, not a second reporting-time scan. The
         # reduction source can reconcile queued entries, so collectors must not call it.
         self._risk_exposure_observation = None
-        long, short = self._calculate_exposure()
+        return self._observe_exposure(*self._calculate_exposure())
+
+    def _observe_exposure(self, long, short):
+        self._risk_exposure_observation = None
         now = self.market_data_provider.time()
         if (isinstance(now, (int, float)) and not isinstance(now, bool) and math.isfinite(now)
                 and all(isinstance(v, Decimal) and v.is_finite() and v >= 0 for v in (long, short))):
@@ -1371,12 +1376,22 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         return config if amount == config.amount else config.model_copy(update={'amount': amount})
 
+    def _quote_executor_authorized(self, executor_id, controller_id, session_id, generation):
+        """Local authority can expire before the durable session changes or Stop completes."""
+        return (self._session_admitted and not self._control_error
+                and isinstance(executor_id, str) and bool(executor_id) and executor_id not in self._stops_requested
+                and (controller_id, session_id, generation) == (self.config.id, self.config.mm_session_id, self.config.mm_generation))
+
+    def _can_prepare_quote(self, config):
+        return (self._quote_executor_authorized(config.id, config.controller_id, config.mm_session_id, config.mm_generation)
+                and config.level_id in self.get_not_active_levels_ids([]))
+
     def native_entry_valid(self, connector, order, level_id, scope):
         """Recheck immutable orders at the intent and transport boundaries."""
         try:
-            if (not scope.get('id') or scope.get('controller_id') != self.config.id
-                    or scope.get('level_id') != level_id or scope.get('mm_session_id') != self.config.mm_session_id
-                    or scope.get('mm_generation') != self.config.mm_generation
+            if (not self._quote_executor_authorized(scope.get('id'), scope.get('controller_id'),
+                                                    scope.get('mm_session_id'), scope.get('mm_generation'))
+                    or scope.get('level_id') != level_id
                     or scope.get('connector_name') != self.config.connector_name
                     or scope.get('trading_pair') != order.trading_pair or scope.get('side') != order.trade_type.value
                     or Decimal(scope['entry_price']) != order.price or Decimal(scope['amount']) < order.amount):
@@ -1931,10 +1946,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         """
         if self.reduction_enabled:
             return self.prepare_reduction_quote(original)
-        if ((original.mm_session_id, original.mm_generation) != (self.config.mm_session_id, self.config.mm_generation)
-                or original.controller_id != self.config.id or not self._session_admitted or self._control_error
-                or original.id in self._stops_requested
-                or original.level_id not in self.get_not_active_levels_ids([])):
+        if not self._can_prepare_quote(original):
             return None
         self.update_reference()
         if not self.processed_data.get('ready') or not self.market_data_provider.ready:

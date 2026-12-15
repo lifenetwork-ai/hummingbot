@@ -352,6 +352,7 @@ class ServiceHost:
                 controllers = self._mm_controllers()
             if not controllers:
                 return waiting("controllers_unavailable")
+            reduction_states = {}
             for controller in controllers:
                 if ((controller.config.mm_session_id, controller.config.mm_generation)
                         != (self.mm_session.id, self.mm_session.generation)):
@@ -364,21 +365,19 @@ class ServiceHost:
                 if not controller.market_data_provider.ready:
                     return waiting("market_data_unavailable")
                 if getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first':
-                    within_caps = controller._within_caps(*controller._reduction_exposure())
-                else:
-                    within_caps = controller.exposure_within_caps()
-                if not within_caps:
-                    if (opening or getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) != 'close_first'
-                            or not controller.reduction_ready()):
-                        return waiting("exposure_limit")
-            from hummingbot.strategy_v2.utils.mm_admission import quote_collateral
-            pending_quote = Decimal("0")
-            reduction_states = {}
-            for controller in controllers:
-                if getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first':
-                    from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import reduction_collateral
                     state = controller._reduction_runtime()
                     reduction_states[controller.config.id] = state
+                    if not controller._within_caps(*controller._reduction_exposure(state)) and (
+                            opening or not controller.reduction_ready(state)):
+                        return waiting("exposure_limit")
+                elif not controller.exposure_within_caps():
+                    return waiting("exposure_limit")
+            from hummingbot.strategy_v2.utils.mm_admission import quote_collateral
+            pending_quote = Decimal("0")
+            for controller in controllers:
+                if controller.config.id in reduction_states:
+                    from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import reduction_collateral
+                    state = reduction_states[controller.config.id]
                     pending_quote += reduction_collateral(controller._reduction_configs(state), controller._closing_fee,
                                                           include_openings=True)
                     continue

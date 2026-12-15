@@ -22,6 +22,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, Timeou
 
 from hummingbot.connector.okx_order_status import (
     OKXPriceLimitOrderRejection,
+    matches_managed_order_mode,
     price_recently_rejected,
     remember_rejected_price,
 )
@@ -46,6 +47,8 @@ from hummingbot.core.order_submission_guard import (
     QuoteRefreshRequired,
     SessionSubmissionBlocked,
     SubmissionBlocked,
+    current_executor_scope,
+    current_quote_level,
 )
 from hummingbot.core.position_scope import checked_position_key
 from hummingbot.core.recovery import gather_venue_proof_reads
@@ -1572,17 +1575,13 @@ class BotOwnership:
             connection.commit()
             return written
 
-    async def _record_send_attempt(self, client_id, data, deadline, headers, authority, lease, *, cleanup=None):
+    async def _record_send_attempt(self, client_id, data, deadline, context, authority, lease, *, cleanup=None):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import active_guard
         from hummingbot.model.runtime_journal import SubmissionAttempt, digest
 
         physical = self.require_owner_connection()
         recorder, scope = self._order_recorder(), self.intent_scopes.get(client_id)
-        context = authority.get('prepared_send_context')
-        if context is None:
-            raise SessionSubmissionBlocked('The prepared order is no longer available for submission.')
-        self._validate_send_context(context, client_id, data, headers)
         # The marker uses the same control version as its authority read. A
         # concurrent Stop, profile change or cleanup transition must win or
         # lose against the marker on the control row itself.
@@ -1659,48 +1658,60 @@ class BotOwnership:
             raise SessionSubmissionBlocked('Submission authority changed while the send marker was committing.')
         self._check_shutdown()
 
-    def _validate_send_context(self, context, client_id, data, headers):
+    def _validate_send_context(self, authority, headers):
         from hummingbot.core.automatic_recovery import eligible
         from hummingbot.model.runtime_journal import digest
 
+        context = authority.get('prepared_send_context')
+        if context is None:
+            raise SessionSubmissionBlocked('The prepared order is no longer available for submission.')
         if context['owner_uuid'] != self.owner_uuid or context['generation'] != self.generation:
             raise SubmissionBlocked('Submission attempt was already sent or belongs to another owner.')
-        self._validate_close_transport(context, client_id, data)
         if eligible(context):
             key = headers.get('OK-ACCESS-KEY')
             expected = digest(['credential_identity', context['environment'], context['executor']['connector_name'], key])
             if not key or expected != context['credential_fingerprint']:
                 raise SubmissionBlocked('Authenticated transport identity does not match its recorded account scope.')
+        return context
 
-    def _validate_close_transport(self, context, identity, data):
-        """Bind a managed close to its immutable intent at the existing SQL gate."""
-        config = context.get('executor') or {}
-        if (config.get('type') != 'order_executor' or config.get('position_action') != 'CLOSE'
-                or config.get('mm_session_id') is None):
-            return
-        from hummingbot.core.data_type.common import OrderType, PositionAction
+    @staticmethod
+    def _validate_mm_transport(context, connector, order, data):
+        """Match the native maker request to the tracked order and its original durable intent."""
+        from hummingbot.core.data_type.common import PositionAction
+
         try:
             original = context['order']
-            connector = self.connectors[config['connector_name']]
-            order = connector.in_flight_orders[identity]
-            side = 'BUY' if config['side'] in (1, 'BUY') else 'SELL' if config['side'] in (2, 'SELL') else None
-            quantity, price = Decimal(original['amount']), Decimal(original['price'])
-            allowed = {'clOrdId', 'tdMode', 'ordType', 'instId', 'side', 'sz', 'px', 'posSide'}
-            if (connector.name != 'okx_perpetual' or set(data) != allowed or original['client_order_id'] != identity
-                    or original['trading_pair'] != config['trading_pair'] or original['trading_pair'] != order.trading_pair
-                    or original['trade_type'] != side or order.trade_type.name != side
-                    or original['position'] != 'CLOSE' or order.position != PositionAction.CLOSE
+            config = context.get('executor')
+            perpetual = connector.name == 'okx_perpetual'
+            fields = {'clOrdId', 'tdMode', 'ordType', 'instId', 'side', 'sz', 'px'}
+            size = Decimal(data['sz'])
+            if perpetual:
+                fields.add('posSide')
+                size = connector._format_size_to_amount(order.trading_pair, size)
+            if config != current_executor_scope():
+                raise ValueError
+            if config is not None:
+                closing = order.position == PositionAction.CLOSE
+                if (config.get('level_id') != current_quote_level()
+                        or config['connector_name'] != connector.name or config['trading_pair'] != order.trading_pair
+                        or config['side'] not in (order.trade_type.value, order.trade_type.name)
+                        or config['type'] != ('order_executor' if closing else 'position_executor')
+                        or closing and config.get('position_action') != 'CLOSE'):
+                    raise ValueError
+            if (set(data) != fields or not matches_managed_order_mode(data, order, perpetual=perpetual, require_mode=True)
+                    or not perpetual and order.position == PositionAction.CLOSE
+                    or not data['clOrdId'] == original['client_order_id'] == order.client_order_id
+                    or original['trading_pair'] != order.trading_pair or original['position'] != order.position.value
+                    or original['trade_type'] != order.trade_type.name or data['side'] != order.trade_type.name.lower()
+                    or data['instId'] != order.trading_pair + ('-SWAP' if perpetual else '')
                     or original['order_type'] != 'LIMIT_MAKER' or order.order_type != OrderType.LIMIT_MAKER
-                    or not quantity.is_finite() or quantity <= 0 or order.amount != quantity
-                    or not price.is_finite() or price <= 0 or order.price != price
-                    or data['clOrdId'] != identity or data['tdMode'] != 'cross' or data['ordType'] != 'post_only'
-                    or data['instId'] != order.trading_pair + '-SWAP' or data['side'] != side.lower()
-                    or data['posSide'] != ('short' if side == 'BUY' else 'long')
-                    or Decimal(data['px']) != price
-                    or connector._format_size_to_amount(order.trading_pair, Decimal(data['sz'])) != quantity):
+                    or data['ordType'] != 'post_only' or not size.is_finite() or size <= 0
+                    or not size == order.amount == Decimal(original['amount'])
+                    or not order.price.is_finite() or order.price <= 0
+                    or not Decimal(data['px']) == order.price == Decimal(original['price'])):
                 raise ValueError
         except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
-            raise SubmissionBlocked('reduction_transport_identity_mismatch: closing payload differs from its durable intent') from None
+            raise SubmissionBlocked('Managed order payload changed or executor authority unavailable') from None
 
     def transport_finished(self):
         task = asyncio.current_task()
@@ -1968,7 +1979,8 @@ class BotOwnership:
             headers = dict(request.headers or {})
             headers["expTime"] = str(min(cleanup.deadline_ms, int(headers.get("expTime", cleanup.deadline_ms))))
             request.headers = headers
-            await self._record_send_attempt(client_id, data, int(headers['expTime']), headers, row, lease, cleanup=cleanup)
+            context = self._validate_send_context(row, headers)
+            await self._record_send_attempt(client_id, data, int(headers['expTime']), context, row, lease, cleanup=cleanup)
             return None
         if self.runtime_ready_check is not None and not self.runtime_ready_check():
             raise SubmissionBlocked("A required runtime task is not healthy.")
@@ -1996,18 +2008,16 @@ class BotOwnership:
         bootstrap_deadline = self.listing_bootstrap.authorize(data, row) if self.listing_bootstrap is not None else None
         if self.spot_outflow is not None:
             self.spot_outflow.authorize(data, row)
-        if self.mm_quote_check is not None:
+        context = self._validate_send_context(row, request.headers or {})
+        # The spread policy is optional. Intent identity and native mode are
+        # mandatory even on a profile without a fee floor or volatility guard.
+        if (self.mm_quote_check is not None or (current_executor_scope() or {}).get('mm_session_id') is not None
+                or (context.get('executor') or {}).get('mm_session_id') is not None):
             if order is None:
-                raise SubmissionBlocked("Spread policy tracked order unavailable")
-            size = Decimal(str(data.get("sz")))
-            if connector.name == "okx_perpetual":
-                size = connector._format_size_to_amount(order.trading_pair, size)
-            instrument = order.trading_pair + ("-SWAP" if connector.name == "okx_perpetual" else "")
-            if (data.get("instId") != instrument or data.get("side") != order.trade_type.name.lower()
-                    or Decimal(str(data.get("px"))) != order.price or size != order.amount
-                    or data.get("ordType") != "post_only" or order.order_type != OrderType.LIMIT_MAKER):
-                raise SubmissionBlocked("Spread policy order payload changed")
-            self.mm_quote_check(connector, order)
+                raise SubmissionBlocked("Managed order tracking unavailable")
+            self._validate_mm_transport(context, connector, order, data)
+            if self.mm_quote_check is not None:
+                self.mm_quote_check(connector, order)
         # OKX's documented expTime deadline also constrains a process paused
         # after this gate but before transport. It does not replace recovery.
         headers = dict(request.headers or {})
@@ -2035,7 +2045,7 @@ class BotOwnership:
         if order is not None and getattr(order, '_managed_before_transport', False) is True:
             order._managed_before_transport = False
         with submission_timing('final_journal_ms'):
-            await self._record_send_attempt(client_id, data, expiry, headers, row, lease)
+            await self._record_send_attempt(client_id, data, expiry, context, row, lease)
         return None
 
     def _check_mm_authority(self, row, scope, *, connector=None, order=None, submission=True):

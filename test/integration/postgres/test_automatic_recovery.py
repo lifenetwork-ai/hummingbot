@@ -115,7 +115,7 @@ def managed_native(owned, expiry_code=None, *, perpetual=False, side=TradeType.B
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
     from hummingbot.connector.markets_recorder import MarketsRecorder
     from hummingbot.connector.trading_rule import TradingRule
-    from hummingbot.core.data_type.common import OrderType, PositionAction
+    from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode
     from hummingbot.core.order_submission_guard import session_order_scope
     session = dict(id='mm-auto', generation=0, status='running', started_at=time.time() - 1,
                    expires_at=time.time() + 120, step_expires_at=time.time() + 120)
@@ -127,6 +127,7 @@ def managed_native(owned, expiry_code=None, *, perpetual=False, side=TradeType.B
         exchange = OkxPerpetualDerivative(okx_perpetual_api_key='offline', okx_perpetual_secret_key='offline',
                                           okx_perpetual_passphrase='offline', trading_pairs=['BTC-USDT'])
         exchange._contract_sizes['BTC-USDT'] = Decimal('.01')
+        exchange._perpetual_trading.set_position_mode(PositionMode.HEDGE)
     else:
         exchange = OkxExchange(okx_api_key='offline', okx_secret_key='offline', okx_passphrase='offline',
                                trading_pairs=['BTC-USDT'])

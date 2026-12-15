@@ -144,6 +144,19 @@ def matches_position_side(row, order, position_mode=None):
     return leg == ('long' if long else 'short')
 
 
+def matches_managed_order_mode(row, order, *, perpetual, sparse=False, require_mode=False):
+    """An outgoing order must specify its mode. Incoming updates can omit unchanged terms."""
+    mode = 'cross' if perpetual else 'cash'
+    if row.get('tdMode', None if require_mode else mode) != mode:
+        return False
+    if not perpetual:
+        # Cash orders have no hedge leg. A private Spot update can still
+        # carry a placeholder posSide. Never send it on a cash request.
+        return not require_mode or 'posSide' not in row
+    return (order.position in (PositionAction.OPEN, PositionAction.CLOSE)
+            and ((sparse and 'posSide' not in row) or matches_position_side(row, order, PositionMode.HEDGE)))
+
+
 def matches_order_creation_time(row, order):
     if order.exchange_order_id:
         return True

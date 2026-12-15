@@ -3,7 +3,7 @@ import asyncio
 import math
 import time
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Optional, Tuple
 
@@ -96,8 +96,7 @@ class PerpetualReductionMixin:
         value['stale'] = stamp is None or not 0 <= now - stamp <= 5
         return value
 
-    def _cache_reduction_status(self, state):
-        view = self._reduction_view(state)
+    def _cache_reduction_status(self, view):
         try:
             self._closing_fee()
             fee_ready = True
@@ -256,16 +255,21 @@ class PerpetualReductionMixin:
             amounts.append((cross or ZERO) + isolated)
         return tuple(amounts)
 
+    @staticmethod
+    def _close_reservation(config):
+        leg = TradeType.SELL if config.side == TradeType.BUY else TradeType.BUY
+        return CloseReservation(config.id, leg, config.amount)
+
     def _reduction_view(self, state=None):
         state = self._reduction_runtime() if state is None else state
         long, short = self._reduction_venue()
-        reservations = tuple(CloseReservation(config.id, TradeType.SELL if config.side == TradeType.BUY else TradeType.BUY,
-                                              config.amount) for config in self._reduction_configs(state)
+        reservations = tuple(self._close_reservation(config) for config in self._reduction_configs(state)
                              if quote_effect(config) == PositionAction.CLOSE)
         return ReductionView(state.long, state.short, long, short, reservations)
 
-    def _reduction_exposure(self):
-        return self._reserved_exposure(self._reduction_configs(self._reduction_runtime()))
+    def _reduction_exposure(self, state=None):
+        state = self._reduction_runtime() if state is None else state
+        return self._reserved_exposure(self._reduction_configs(state))
 
     def _reserved_exposure(self, configs):
         long, short = self._reduction_venue(include_isolated=True)
@@ -277,12 +281,12 @@ class PerpetualReductionMixin:
                     short += config.amount
         return long, short
 
-    def reduction_ready(self):
+    def reduction_ready(self, state=None):
         if not self.reduction_enabled:
             return False
         try:
             self._closing_fee()
-            view = self._reduction_view()
+            view = self._reduction_view(state)
             # Reserved working quotes still make this a reduction-capable market.
             # This status projection grants no order authority; exact quantities
             # and other reservations are checked independently at each send gate.
@@ -293,9 +297,9 @@ class PerpetualReductionMixin:
         except (ValueError, ArithmeticError, AttributeError, TypeError):
             return False
 
-    def _reduction_levels(self):
-        state = self._reduction_runtime()
-        working = {config.level_id for config in self._reduction_configs(state)}
+    def _reduction_levels(self, state=None):
+        configs = self._reduction_configs(self._reduction_runtime() if state is None else state)
+        working = {config.level_id for config in configs}
         # Native scoped reservations are authoritative. An older report DTO may
         # still call a proved/released executor active; it cannot reclaim a level.
         # Preserve the existing explicit historical stop-loss cooldown only.
@@ -303,7 +307,7 @@ class PerpetualReductionMixin:
             if (info.close_type == CloseType.STOP_LOSS
                     and self.market_data_provider.time() - info.close_timestamp < self.config.cooldown_time):
                 working.add(info.config.level_id)
-        for config in self._reduction_configs(state):
+        for config in configs:
             self._quote_reason('active_executor', config.side)
         return self.get_not_active_levels_ids(working)
 
@@ -345,18 +349,19 @@ class PerpetualReductionMixin:
                 for limit, fraction in zip(hard, fractions)
             )
 
-    def _opening_cap_blocker(self):
+    def _opening_cap_blocker(self, state):
         limits = self.perpetual_opening_caps()
         if limits is None:
             return 'perpetual_mark_price_unavailable'
-        if not self._within_caps(*self._exposure(), limits=limits):
+        exposure = self._reserved_exposure(self._reduction_configs(state))
+        if not self._within_caps(*self._observe_exposure(*exposure), limits=limits):
             return 'inventory_limit'
         return None
 
-    def _make_reduction_config(self, level_id, price, amount, *, original=None, opening_exposure=None, opening_caps=None):
+    def _make_reduction_config(self, level_id, price, amount, *, original=None, opening_exposure=None, opening_caps=None, view=None):
         side = self.get_trade_type_from_level_id(level_id)
         try:
-            view = self._reduction_view()
+            view = self._reduction_view() if view is None else view
             decision = view.decide(side, reservation_id=original.id if original is not None else None)
             if decision.reason:
                 self._reduction_wait(decision.reason, side)
@@ -441,7 +446,9 @@ class PerpetualReductionMixin:
         # Existing closes still owe fees at every gate. The service checks
         # opening collateral across adapters, including frozen collateral.
         available -= reduction_collateral(peers, self._closing_fee, include_openings=False)
-        exposure = self._reserved_exposure(peers) if exclude_id is not None else self._exposure()
+        exposure = self._reserved_exposure(peers)
+        if exclude_id is None:
+            self._observe_exposure(*exposure)
         return QuoteBudget(*exposure, available, ZERO, allocation)
 
     def _reserve_reduction(self, budget, config, caps, *, amount=None):
@@ -452,7 +459,8 @@ class PerpetualReductionMixin:
                               spot=False, leverage=config.leverage, within_caps=self._within_caps, limits=caps,
                               closing_fee=self._closing_fee() if closing else None)
 
-    def _create_reduction_actions(self):
+    def _create_reduction_actions(self, state=None, view=None):
+        """Share resident observations for this synchronous proposal only. Recheck at dispatch."""
         self._reset_quote_diagnostics()
         if not recovery_side_permitted(self.config.connector_name, TradeType.SELL):
             self._quote_reason('uncertain_order_risk_paused')
@@ -462,27 +470,33 @@ class PerpetualReductionMixin:
             return []
         created = []
         try:
-            state = self._reduction_runtime()
+            if state is None:
+                state = self._reduction_runtime()
+            if view is None:
+                view = self._reduction_view(state)
             caps = self.perpetual_opening_caps()
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
             budget = self._reduction_budget(connector, state)
             actions = []
-            for level in self.get_levels_to_execute():
-                if sum(not row.applied for row in state.executors) + len(self._reduction_queued) >= MAX_LIVE_REDUCTION_EXECUTORS:
+            live = sum(not row.applied for row in state.executors)
+            for level in self._reduction_levels(state):
+                if live + len(self._reduction_queued) >= MAX_LIVE_REDUCTION_EXECUTORS:
                     self._quote_reason('reduction_reservation_limit')
                     break
                 config = self._make_reduction_config(level, *self.get_price_and_amount(level),
-                                                     opening_exposure=(budget.long, budget.short), opening_caps=caps)
+                                                     opening_exposure=(budget.long, budget.short), opening_caps=caps, view=view)
                 if config is None:
                     continue
                 if reason := self._reserve_reduction(budget, config, caps):
                     self._quote_reason(reason, config.side)
                     continue
+                if quote_effect(config) == PositionAction.CLOSE:
+                    view = replace(view, reservations=(*view.reservations, self._close_reservation(config)))
                 actions.append(CreateExecutorAction(controller_id=self.config.id, executor_config=config))
                 self._reduction_queued[config.id] = config
                 created.append(config.id)
                 self._quote_diagnostics['proposed'][config.side.name] += 1
-            self._cache_reduction_status(state)
+            self._cache_reduction_status(view)
             return actions
         except (ValueError, ArithmeticError, AttributeError, TypeError) as error:
             for identity in created:
@@ -501,15 +515,16 @@ class PerpetualReductionMixin:
 
         if not self.reduction_enabled or not isinstance(scope, dict):
             return reject('reduction_authority_unavailable')
-        if (not self._session_admitted or self._control_error or not self.processed_data.get('ready')
-                or not self.market_data_provider.ready):
+        if not self._quote_executor_authorized(scope.get('id'), scope.get('controller_id'),
+                                               scope.get('mm_session_id'), scope.get('mm_generation')):
+            return reject('reduction_authority_unavailable')
+        if not self.processed_data.get('ready') or not self.market_data_provider.ready:
             return reject('reduction_market_not_ready')
         try:
             state = self._reduction_runtime()
             row = next((row for row in state.executors if row.config.id == scope.get('id')), None)
             if (row is None or row.applied or order.client_order_id not in row.order_ids
                     or row.status not in (RunnableStatus.NOT_STARTED, RunnableStatus.RUNNING)
-                    or row.config.id in self._stops_requested
                     or not any(native is order for native in row.orders)):
                 return reject('reduction_authority_unavailable')
             config = row.config
@@ -553,27 +568,26 @@ class PerpetualReductionMixin:
 
     def prepare_reduction_quote(self, original):
         """Refresh before identity creation; neither effect nor budget can grow."""
-        if ((original.mm_session_id, original.mm_generation) != (self.config.mm_session_id, self.config.mm_generation)
-                or original.controller_id != self.config.id or not self._session_admitted or self._control_error
-                or original.id in self._stops_requested or original.level_id not in self.get_not_active_levels_ids([])):
+        if not self._can_prepare_quote(original):
             return None
         try:
             self.update_reference()
             if not self.processed_data.get('ready') or not self.market_data_provider.ready:
                 return None
-            if quote_effect(original) == PositionAction.OPEN and (reason := self._opening_cap_blocker()):
+            state = self._reduction_runtime()
+            if quote_effect(original) == PositionAction.OPEN and (reason := self._opening_cap_blocker(state)):
                 self._quote_reason(reason, original.side)
                 return None
             price, amount = self.get_price_and_amount(original.level_id)
             budget = original.amount * quote_price(original)
-            fresh = self._make_reduction_config(original.level_id, price, amount, original=original)
+            fresh = self._make_reduction_config(original.level_id, price, amount, original=original, view=self._reduction_view(state))
             if (fresh is None or fresh.type != original.type or quote_effect(fresh) != quote_effect(original)
                     or fresh.amount > original.amount or fresh.amount * quote_price(fresh) > budget):
                 return None
             field = 'price' if original.type == 'order_executor' else 'entry_price'
             prepared = original.model_copy(update={field: quote_price(fresh), 'amount': fresh.amount})
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-            available = self._reduction_budget(connector, self._reduction_runtime(), exclude_id=original.id)
+            available = self._reduction_budget(connector, state, exclude_id=original.id)
             if reason := self._reserve_reduction(available, prepared, self.perpetual_opening_caps()):
                 self._quote_reason(reason, original.side, level_id=original.level_id)
                 return None
@@ -581,14 +595,16 @@ class PerpetualReductionMixin:
         except (ValueError, ArithmeticError, AttributeError, TypeError):
             return None
 
-    def _reduction_refresh_actions(self):
-        state = self._reduction_runtime()
-        view = self._reduction_view(state)
-        self._cache_reduction_status(state)
+    def _reduction_refresh_actions(self, state=None, view=None):
+        if state is None:
+            state = self._reduction_runtime()
+        if view is None:
+            view = self._reduction_view(state)
+        self._cache_reduction_status(view)
         opening_blocker = None
         if self.config.perpetual_exposure_budget is not None and any(
                 quote_effect(config) == PositionAction.OPEN for config in self._reduction_configs(state)):
-            opening_blocker = self._opening_cap_blocker()
+            opening_blocker = self._opening_cap_blocker(state)
         actions = []
         for row in state.executors:
             config = row.config

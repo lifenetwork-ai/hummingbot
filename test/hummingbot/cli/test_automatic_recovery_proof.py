@@ -996,3 +996,53 @@ async def test_managed_sparse_progress_checks_every_present_order_field(missing,
     update = OrderUpdate(order.trading_pair, 1700000001, OrderState.FILLED, 'client', 'venue', {'venue_order': row})
     assert observe_managed_update(connector, order, update) is None
     assert order_evidence(order).minimum == (Decimal(0) if changed else order.amount)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [True, False])
+async def test_reduced_market_fill_needs_spot_amendment_proof_across_restart(perpetual):
+    from hummingbot.core.okx_fill_proof import FillProofError, observe_native_progress, order_evidence
+
+    connector, order, row, _ = venue(perpetual)
+    order.order_type = OrderType.MARKET
+    order.update_exchange_order_id('venue')
+    size = '5' if perpetual else '.05'
+    row.update(ordType='market', tgtCcy='base_ccy', sz=size, accFillSz=size)
+    update = OrderUpdate(order.trading_pair, 1700000001, OrderState.FILLED, order.client_order_id,
+                         'venue', misc_updates={'venue_order': row})
+    raw = order.to_json()
+    raw['okx_order_evidence'] = dict(latest=dict(ordId='venue', uTime=1700000001000, state='FILLED', filled='.05'),
+                                     minimum='.05', trades={})
+    if perpetual:
+        with pytest.raises(FillProofError, match='recovery_order_state_invalid'):
+            observe_native_progress(connector, order, update)
+    else:
+        assert observe_native_progress(connector, order, update) == Decimal('.05')
+        restored = InFlightOrder.from_json(json.loads(json.dumps(order.to_json())))
+        assert order_evidence(restored).latest == order_evidence(order).latest
+        assert restored.amount == Decimal('.1')
+    with pytest.raises(FillProofError, match='recovery_order_state_invalid'):
+        InFlightOrder.from_json(raw)
+    invalid_sizes = [None, True, 'not-a-size', '.04', 'NaN']
+    if perpetual:
+        invalid_sizes.append('.05')
+    for invalid in invalid_sizes:
+        raw['okx_order_evidence']['latest']['spot_market_size'] = invalid
+        with pytest.raises(FillProofError, match='recovery_order_state_invalid'):
+            InFlightOrder.from_json(raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_spot_cash_cancel_does_not_treat_private_feed_pos_side_as_a_swap_leg(side):
+    from hummingbot.core.automatic_recovery import observe_managed_update
+
+    connector, order, row, _ = venue(False)
+    order.trade_type = side
+    order.update_exchange_order_id('venue')
+    row.update(side=side.name.lower(), posSide='long', tdMode='cash', state='canceled', accFillSz='0')
+    update = OrderUpdate(order.trading_pair, 1700000001, OrderState.CANCELED, 'client', 'venue', {'venue_order': row})
+    assert observe_managed_update(connector, order, update) is not None
+    row['tdMode'] = 'cross'
+    with pytest.raises(SubmissionBlocked, match='recovery_order_identity_mismatch'):
+        observe_managed_update(connector, order, update)

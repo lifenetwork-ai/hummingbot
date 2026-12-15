@@ -622,3 +622,24 @@ def test_proposal_and_dispatch_reserve_the_same_queued_close_fee():
     for identity in (None, 'other'):
         assert controller._reduction_budget(connector, state[0], exclude_id=identity).quote == expected
     assert controller._reduction_budget(connector, state[0], exclude_id=close.id).quote == 1
+
+
+@pytest.mark.parametrize('levels', [1, 3, 10])
+@pytest.mark.parametrize('via_refresh', [True, False])
+def test_reduction_proposal_reads_one_snapshot_and_dispatch_reads_again(levels, via_refresh):
+    from unittest.mock import Mock
+
+    controller, connector, _ = maker('1', levels=levels)
+    source = Mock(wraps=controller._reduction_runtime_source)
+    controller.bind_reduction_runtime(source)
+    actions = controller.determine_executor_actions() if via_refresh else controller.create_actions_proposal()
+    assert len(actions) == 2 * levels
+    source.assert_called_once_with()
+    closes = [action.executor_config for action in actions if effect(action.executor_config) == PositionAction.CLOSE]
+    assert closes and sum(config.amount for config in closes) <= D(1)
+    controller.update_reference = lambda: None
+    controller._fresh_price = lambda *args: D(100)
+    closes[0].controller_id = controller.config.id
+    connector.get_available_balance.side_effect = lambda _: D(0)
+    assert controller.prepare_reduction_quote(closes[0]) is None
+    assert source.call_count == 2

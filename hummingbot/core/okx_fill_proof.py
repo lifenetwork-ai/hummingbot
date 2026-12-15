@@ -10,7 +10,7 @@ from hummingbot.connector.okx_order_status import (
     matches_tracked_order,
     valid_fill_price,
 )
-from hummingbot.core.data_type.common import OrderType
+from hummingbot.core.data_type.common import OrderType, PositionAction
 from hummingbot.core.data_type.in_flight_order import OrderState, TradeUpdate
 
 
@@ -145,12 +145,23 @@ def valid_order_state(state, amount, filled):
     return None
 
 
+def _working_amount(order, filled, spot_market_size):
+    """Only an explicit OKX Spot base-size amendment can reduce a MARKET fill target."""
+    if spot_market_size is None:
+        return order.amount
+    if (order.order_type != OrderType.MARKET or order.position != PositionAction.NIL
+            or not spot_market_size.is_finite() or not filled.is_finite() or not 0 < spot_market_size == filled < order.amount):
+        raise FillProofError('recovery_order_state_invalid')
+    return spot_market_size
+
+
 @dataclass(frozen=True, slots=True)
 class OrderProgress:
     exchange_id: str
     updated_ms: int
     state: OrderState
     filled: Decimal
+    spot_market_size: Decimal | None = None
 
 
 @dataclass(slots=True)
@@ -178,11 +189,11 @@ class OrderEvidence:
                 or previous.state in (OrderState.CANCELED, OrderState.FILLED) and state != previous.state):
             raise ProofRegressed('The venue order proof regressed')
 
-    def observe(self, row, state, amount):
+    def observe(self, row, state, amount, *, spot_market_size=None):
         stamp = venue_update_ms(row)
         if stamp is None:
             raise IOError('Missing venue order update time')
-        latest = OrderProgress(str(row['ordId']), stamp, state, amount)
+        latest = OrderProgress(str(row['ordId']), stamp, state, amount, spot_market_size)
         try:
             self.require_progress(latest.exchange_id, state, amount, updated_ms=stamp)
         except ProofRegressed:
@@ -250,6 +261,8 @@ class OrderEvidence:
             trades[key] = None if applied is not None and same_execution(applied, trade) else trade.to_json()
         result = dict(minimum=str(self.minimum), trades=trades, conflicts=self.conflicts, latest=None if latest is None else dict(
             ordId=latest.exchange_id, uTime=latest.updated_ms, state=latest.state.name, filled=str(latest.filled)))
+        if latest is not None and latest.spot_market_size is not None:
+            result['latest']['spot_market_size'] = str(latest.spot_market_size)
         if self.unresolved_ids:
             result['unresolved_ids'] = sorted(self.unresolved_ids)
         return result
@@ -267,14 +280,17 @@ class OrderEvidence:
                 raise FillProofError('recovery_order_identity_mismatch')
             state = OrderState[latest['state']]
             filled = Decimal(latest['filled'])
-            amount = order.amount
-            if (order.order_type == OrderType.MARKET and state == OrderState.FILLED
-                    and filled.is_finite() and filled < amount):
-                amount = filled  # OKX may reduce the working size of a market order.
+            amended = None
+            if 'spot_market_size' in latest:
+                try:
+                    amended = Decimal(str(latest['spot_market_size']))
+                except ArithmeticError:
+                    raise FillProofError('recovery_order_state_invalid') from None
+            amount = _working_amount(order, filled, amended)
             venue_state = 'live' if state == OrderState.OPEN else state.name.lower()
             if valid_order_state(venue_state, amount, filled) != state or venue_update_ms(latest) is None:
                 raise FillProofError('recovery_order_state_invalid')
-            evidence.observe(latest, state, filled)
+            evidence.observe(latest, state, filled, spot_market_size=amended)
         trades = []
         for key, raw in saved['trades'].items():
             trade = order.order_fills.get(key) if raw is None else TradeUpdate.from_json(raw)
@@ -324,11 +340,11 @@ def decode_order_progress(connector, order, row, *, expected_state=None):
         filled = connector._format_size_to_amount(order.trading_pair, filled)
     if not filled.is_finite() or not 0 <= filled <= order.amount:
         raise FillProofError('recovery_order_identity_mismatch')
-    working_amount = order.amount
-    if (connector.name == 'okx' and order.order_type == OrderType.MARKET and expected_state == OrderState.FILLED
-            and row.get('ordType') == 'market' and row.get('tgtCcy') == 'base_ccy' and filled < order.amount):
-        # OKX can reduce a Spot market order to the available balance.
-        working_amount = Decimal(str(row['sz']))
+    amended = None
+    if (connector.name == 'okx' and expected_state == OrderState.FILLED and filled < order.amount
+            and row.get('ordType') == 'market' and row.get('tgtCcy') == 'base_ccy'):
+        amended = Decimal(str(row['sz']))
+    working_amount = _working_amount(order, filled, amended)
     fallback = {OrderState.FILLED: 'filled', OrderState.CANCELED: 'canceled'}.get(expected_state)
     state = valid_order_state(row.get('state', fallback), working_amount, filled)
     if state is None or expected_state is not None and state != expected_state:
@@ -346,7 +362,8 @@ def observe_native_progress(connector, order, update):
     _, filled = decode_order_progress(connector, order, row, expected_state=update.new_state)
     evidence = order_evidence(order)
     if 'ordId' in row or 'uTime' in row:
-        evidence.observe(row, update.new_state, filled)
+        amended = filled if update.new_state == OrderState.FILLED and filled < order.amount else None
+        evidence.observe(row, update.new_state, filled, spot_market_size=amended)
     elif evidence.latest is not None:
         raise ProofRegressed('A sparse update cannot supersede signed order progress')
     return filled

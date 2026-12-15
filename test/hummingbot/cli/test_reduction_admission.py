@@ -106,3 +106,16 @@ def test_rejected_native_quantity_retains_its_controlled_reason_for_the_send_gat
     with session_order_scope('session', 0, level_id=config.level_id, executor=config.model_dump(mode='json')):
         assert not host.mm_runtime_order_ready(connector, order)
     assert host.owner.mm_order_readiness_reason == 'reduction_quantity_unavailable'
+
+
+def test_readiness_uses_one_reduction_snapshot_per_decision():
+    from unittest.mock import Mock
+
+    host, controller, *_ = closing_host()
+    source = Mock(wraps=controller._reduction_runtime_source)
+    controller.bind_reduction_runtime(source)
+    assert host.mm_runtime_ready()
+    source.assert_called_once_with()
+    source.side_effect = ValueError('reduction_basis_unavailable')
+    assert not host.mm_runtime_ready()
+    assert source.call_count == 2
