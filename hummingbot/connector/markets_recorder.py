@@ -655,6 +655,20 @@ class MarketsRecorder:
             session.add(position)
             session.commit()
 
+    async def persist_position_snapshots(self, snapshots):
+        """Drain the fenced shutdown write before the caller releases resident holds."""
+        if not snapshots:
+            return None
+
+        def stage(session):
+            self.update_or_store_positions([Position(**row) for row in snapshots], session=session)
+
+        with self.native_order_activity():
+            if self._shared_instance is not self:
+                raise RuntimeError('Position recorder changed during shutdown')
+            _, cancelled = await self._run_native_write(stage)
+            return cancelled
+
     def update_or_store_position(self, position: Position):
         self.update_or_store_positions([position])
 

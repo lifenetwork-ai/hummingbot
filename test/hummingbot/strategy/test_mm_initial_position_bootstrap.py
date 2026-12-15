@@ -62,12 +62,34 @@ def test_postfill_restart_uses_durable_quantity_and_original_fees(monkeypatch):
     assert sum((p.cum_fees_quote for p in positions), Decimal(0)) == Decimal('.0125863994')
 
 
+@pytest.mark.parametrize('fault', ['repeated_leg', 'negative_amount'])
+def test_matching_total_cannot_approve_an_invalid_seed(monkeypatch, fault):
+    strategy, connector, config, _ = setup(monkeypatch, [])
+    buy, sell = config.initial_positions
+    if fault == 'repeated_leg':
+        config.initial_positions.append(buy)
+        connector.account_positions[PositionSide.LONG].amount = 2 * buy.amount
+        connector.account_positions[PositionSide.SHORT].amount = sell.amount
+    else:
+        config.initial_positions[0] = buy.model_copy(update={'amount': -buy.amount})
+        connector.account_positions[PositionSide.LONG].amount = Decimal(0)
+        connector.account_positions[PositionSide.SHORT].amount = buy.amount + sell.amount
+    runtime = restore(strategy)
+    with pytest.raises(ValueError):
+        BotOwnership._verify_positions(SimpleNamespace(strategy=strategy), connector)
+    assert runtime.positions_held['maker'] == []
+
+
 def test_empty_database_still_bootstraps_reviewed_initial_exposure(monkeypatch):
     strategy, connector, _, _ = setup(monkeypatch, [])
     connector.account_positions[PositionSide.LONG].amount = Decimal('.0081')
     connector.account_positions[PositionSide.SHORT].amount = Decimal('.0022')
     restored = restore(strategy)
-    BotOwnership._verify_positions(SimpleNamespace(strategy=strategy), connector)
+    core = SimpleNamespace(strategy=strategy)
+    restored.initialize_initial_positions()
+    BotOwnership._verify_positions(core, SimpleNamespace(name='okx', account_positions={}))
+    assert restored.positions_held['maker'] == []
+    BotOwnership._verify_positions(core, connector)
     assert len(restored.positions_held['maker']) == 2
 
 

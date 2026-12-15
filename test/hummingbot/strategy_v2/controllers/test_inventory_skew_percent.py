@@ -424,11 +424,8 @@ def test_consolidated_bid_still_obeys_outflow_limit_without_blocking_asks(monkey
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize('reserved', ['40', '48.5'])
-def test_both_sides_retiring_reserve_full_cost_but_share_remaining_budget(reserved):
-    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
-    item.admit_session('mm', 1)
-    item.executors_info = [
+def retiring_quotes(reserved):
+    return [
         SimpleNamespace(
             id=side.name, is_active=False, is_trading=False, status=RunnableStatus.SHUTTING_DOWN,
             close_type=None, custom_info={'level_id': side.name.lower() + '_1'},
@@ -436,6 +433,44 @@ def test_both_sides_retiring_reserve_full_cost_but_share_remaining_budget(reserv
                                    amount=Decimal(reserved) / 64000, entry_price=Decimal(64000)))
         for side in (TradeType.BUY, TradeType.SELL)
     ]
+
+
+@pytest.mark.parametrize('cash,base', [('5', '.1'), ('100', '.00008'), ('5', '.00008')])
+def test_retiring_quotes_share_budget_within_available_cash_and_base(cash, base):
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    item.executors_info = retiring_quotes('40')
+    connector.get_available_balance.side_effect = lambda asset: Decimal(cash if asset == 'USDT' else base)
+    proposals = [a.executor_config for a in item.create_actions_proposal()]
+    assert {c.side for c in proposals} == {TradeType.BUY, TradeType.SELL}
+    assert sum(c.entry_price * c.amount for c in proposals) <= 20
+    assert sum(c.entry_price * c.amount for c in proposals if c.side == TradeType.BUY) <= Decimal(cash)
+    assert sum(c.amount for c in proposals if c.side == TradeType.SELL) <= Decimal(base)
+    for config in proposals:
+        assert config.amount >= connector.trading_rules['BTC-USDT'].min_order_size
+        queued = config.model_copy(update={'controller_id': item.config.id})
+        assert item.prepare_entry_order(queued) == queued
+
+
+@pytest.mark.parametrize('cash,base,blocked,reason', [
+    ('1', '.1', TradeType.BUY, 'insufficient_quote_balance'),
+    ('100', '.00001', TradeType.SELL, 'insufficient_base_balance'),
+])
+def test_retiring_quotes_never_round_up_to_an_unfunded_lot(cash, base, blocked, reason):
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    item.executors_info = retiring_quotes('40')
+    connector.get_available_balance.side_effect = lambda asset: Decimal(cash if asset == 'USDT' else base)
+    proposals = [a.executor_config for a in item.create_actions_proposal()]
+    assert {c.side for c in proposals} == {TradeType.BUY, TradeType.SELL} - {blocked}
+    assert reason in item._quote_diagnostics['reasons'][blocked.name]
+
+
+@pytest.mark.parametrize('reserved', ['40', '48.5'])
+def test_both_sides_retiring_reserve_full_cost_but_share_remaining_budget(reserved):
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    item.executors_info = retiring_quotes(reserved)
     proposals = [a.executor_config for a in item.create_actions_proposal()]
     assert {c.side for c in proposals} == {TradeType.BUY, TradeType.SELL}
     assert sum(c.entry_price * c.amount for c in proposals) + Decimal(reserved) * 2 <= 100

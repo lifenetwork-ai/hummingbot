@@ -2324,7 +2324,7 @@ class BotOwnership:
                 if isinstance(connector, OkxPerpetualDerivative):
                     position_proofs[connector] = await retry_startup_read(connector.reconcile_position_snapshot)
                 if hasattr(connector, '_update_positions'):
-                    self._verify_positions(core, connector)
+                    self._verify_positions(core, connector, publish_initial=connector not in position_proofs)
             stage = 'startup_checkpoint_verification_failed'
             core.trade_fill_db.assert_persistence_healthy()
             # Start a fresh read after the cancellation and projection work.
@@ -2685,29 +2685,32 @@ class BotOwnership:
         await spot.reconcile_swap_exposure(expected)
 
     @staticmethod
-    def _verify_positions(core, connector):
+    def _verify_positions(core, connector, *, publish_initial=True):
         orchestrator = getattr(core.strategy, "executor_orchestrator", None)
-        expected = {}
-        if orchestrator is not None:
-            orchestrator.initialize_initial_positions()
-            for positions in orchestrator.positions_held.values():
+        if getattr(orchestrator, 'initial_positions_by_controller', None):
+            verification = orchestrator.position_verification(connector.name, publish=publish_initial)
+        else:
+            verification = nullcontext(orchestrator.positions_held.values() if orchestrator is not None else ())
+        with verification as holdings:
+            expected = {}
+            for positions in holdings:
                 for position in positions:
                     if position.connector_name != connector.name or not position.net_amount_base:
                         continue
                     side = "LONG" if position.net_amount_base > 0 else "SHORT"
                     key = (position.trading_pair, side)
                     expected[key] = expected.get(key, Decimal("0")) + abs(position.net_amount_base)
-        actual = {}
-        for position in connector.account_positions.values():
-            amount = Decimal(position.amount)
-            if amount:
-                side = position.position_side.name
-                if side not in ("LONG", "SHORT"):
-                    side = "LONG" if amount > 0 else "SHORT"
-                key = (position.trading_pair, side)
-                actual[key] = actual.get(key, Decimal("0")) + abs(amount)
-        if actual != expected:
-            raise SubmissionBlocked("Exchange positions do not match restored position holds/configured initial positions.")
+            actual = {}
+            for position in connector.account_positions.values():
+                amount = Decimal(position.amount)
+                if amount:
+                    side = position.position_side.name
+                    if side not in ("LONG", "SHORT"):
+                        side = "LONG" if amount > 0 else "SHORT"
+                    key = (position.trading_pair, side)
+                    actual[key] = actual.get(key, Decimal("0")) + abs(amount)
+            if actual != expected:
+                raise SubmissionBlocked("Exchange positions do not match restored position holds/configured initial positions.")
 
     def release(self):
         """Caller must stop all order-producing tasks before releasing the session."""

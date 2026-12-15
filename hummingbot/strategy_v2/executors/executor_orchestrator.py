@@ -3,7 +3,7 @@ import logging
 import math
 import time
 import uuid
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -314,6 +314,7 @@ class ExecutorOrchestrator:
         self.cached_performance = {}
         self.initial_positions_by_controller = initial_positions_by_controller or {}
         self._initial_positions_initialized = False
+        self._initial_position_proof_required = self._requires_initial_position_proof()
         self._checkpoint_candidates = []
         self._position_checkpoint_retry_at = 0.0
         self._position_checkpoint_task = None
@@ -633,32 +634,56 @@ class ExecutorOrchestrator:
         # Add to positions held
         self.positions_held[controller_id].append(position_hold)
 
-    def initialize_initial_positions(self):
-        """
-        Initialize initial positions from config overrides.
-        Must be called after connectors are ready (order books available).
-        """
-        if self._initial_positions_initialized:
-            return
-        self._initial_positions_initialized = True
-        self._create_initial_positions()
+    def _requires_initial_position_proof(self):
+        for cid, positions in self.initial_positions_by_controller.items():
+            controller = self.strategy.controllers.get(cid)
+            session_id = getattr(getattr(controller, 'config', None), 'mm_session_id', None)
+            if isinstance(session_id, str) and session_id.strip() and any(p.connector_name == 'okx_perpetual' for p in positions):
+                return True
+        return False
 
-    def _create_initial_positions(self):
-        """
-        Create initial positions from config overrides.
-        Quote amounts are calculated using current mid_price.
-        """
-        for controller_id, initial_positions in self.initial_positions_by_controller.items():
+    def initialize_initial_positions(self):
+        """A clock tick may bootstrap legacy positions but cannot approve managed SWAP exposure."""
+        if not self._initial_positions_initialized and not self._initial_position_proof_required:
+            self._publish_initial_positions(self._initial_position_candidates())
+
+    @contextmanager
+    def position_verification(self, connector_name, *, publish):
+        """Only a successful final comparison can make the entire seed checkpointable."""
+        if self._initial_positions_initialized or (connector_name != 'okx_perpetual' and self._initial_position_proof_required):
+            yield self.positions_held.values()
+            return
+        candidates = self._initial_position_candidates()
+        yield (*self.positions_held.values(), *candidates.values())
+        if publish:
+            self._publish_initial_positions(candidates)
+
+    def _publish_initial_positions(self, candidates):
+        for controller_id, positions in candidates.items():
             if controller_id not in self.cached_performance:
                 self.cached_performance[controller_id] = PerformanceReport()
                 self.active_executors[controller_id] = []
-                self.positions_held[controller_id] = []
+            self.positions_held.setdefault(controller_id, []).extend(positions)
+        self._initial_positions_initialized = True
 
+    def _initial_position_candidates(self):
+        candidates = {}
+        for controller_id, initial_positions in self.initial_positions_by_controller.items():
+            candidates[controller_id] = []
+            seen = set()
             for position_config in initial_positions:
+                if self._initial_position_proof_required and position_config.connector_name == 'okx_perpetual':
+                    key = (position_config.trading_pair, position_config.side)
+                    if (key in seen or position_config.side not in (TradeType.BUY, TradeType.SELL)
+                            or not position_config.amount.is_finite() or position_config.amount <= 0):
+                        raise ValueError('Invalid or duplicate initial hedge leg')
+                    seen.add(key)
                 # Get mid_price for quote amount calculation
                 mid_price = self.strategy.market_data_provider.get_price_by_type(
                     position_config.connector_name, position_config.trading_pair, PriceType.MidPrice
                 )
+                if not mid_price.is_finite() or mid_price <= 0:
+                    raise ValueError('Initial position requires a positive finite mid price')
                 quote_amount = position_config.amount * mid_price
 
                 # Create PositionHold object
@@ -679,11 +704,8 @@ class ExecutorOrchestrator:
                     position_hold.sell_amount_quote = quote_amount
                 position_hold.avg_entry_price = mid_price
 
-                # Add to positions held
-                self.positions_held[controller_id].append(position_hold)
-
-                self.logger().info(f"Created initial position for controller {controller_id}: {position_config.amount} "
-                                   f"{position_config.side.name} {position_config.trading_pair} on {position_config.connector_name}")
+                candidates[controller_id].append(position_hold)
+        return candidates
 
     def _all_executors_done(self) -> bool:
         return all(executor.executor_info.is_done
@@ -859,25 +881,26 @@ class ExecutorOrchestrator:
         if self._executor_archive_task is not None:
             await asyncio.shield(self._executor_archive_task)
         await self.update_positions_from_done_executors()
-        # Store all positions and executors
-        self.store_all_positions()
         from hummingbot.client.config.runtime_config import postgres_requested
         if postgres_requested():
+            recorder = MarketsRecorder.get_instance()
+            cancelled = await recorder.persist_position_snapshots(self._position_snapshots())
+            self.positions_held.clear()
+            if cancelled is not None:
+                raise cancelled
             pending = [(controller_id, executor) for controller_id, rows in self.active_executors.items()
                        for executor in rows]
             if pending:
-                await self._persist_executor_archives(MarketsRecorder.get_instance(), pending, defer_contention=False)
+                await self._persist_executor_archives(recorder, pending, defer_contention=False)
         else:
+            self.store_all_positions()
             self.store_all_executors()
         # Clear executors and trigger garbage collection
         self.active_executors.clear()
         self.executors_ids_position_held.clear()
 
-    def store_all_positions(self):
-        """
-        Store or update all positions in the database.
-        """
-        markets_recorder = MarketsRecorder.get_instance()
+    def _position_snapshots(self):
+        """Capture all loop-owned marks before writing any part of the checkpoint."""
         snapshots = []
         for controller_id, positions_list in self.positions_held.items():
             if controller_id is None:
@@ -903,7 +926,7 @@ class ExecutorOrchestrator:
                 position_summary = position.get_position_summary(mid_price if not mid_price.is_nan() else Decimal("0"))
 
                 # Create a Position record (id will only be used for new positions)
-                position_record = Position(
+                position_record = dict(
                     id=str(uuid.uuid4()),
                     controller_id=controller_id,
                     connector_name=position_summary.connector_name,
@@ -923,11 +946,11 @@ class ExecutorOrchestrator:
                 )
                 snapshots.append(position_record)
 
-        # Validate/prepare every loop-owned mark before any write. One failed
-        # batch must leave all holds resident for recovery, rather than commit
-        # a prefix of the checkpoint or clear exposure before its acknowledgment.
-        markets_recorder.update_or_store_positions(snapshots)
-        # Clear all positions after storing (avoid modifying list while iterating)
+        return snapshots
+
+    def store_all_positions(self):
+        positions = [Position(**row) for row in self._position_snapshots()]
+        MarketsRecorder.get_instance().update_or_store_positions(positions)
         self.positions_held.clear()
 
     def store_all_executors(self):

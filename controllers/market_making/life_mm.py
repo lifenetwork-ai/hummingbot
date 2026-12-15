@@ -1303,8 +1303,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             first_limit = None
             if self._inventory_floor is not None:
                 actions.sort(key=lambda action: action.executor_config.level_id != self._inventory_floor.level_id)
-            if (self.config.runtime_config_managed and self.config.mm_session_id and self.config.connector_name == 'okx'
-                    and self.config.inventory_skew.enabled and self._spread_policy.defense is None):
+            fit_spot = (self.config.runtime_config_managed and self.config.mm_session_id and self.config.connector_name == 'okx'
+                        and self.config.inventory_skew.enabled and self._spread_policy.defense is None
+                        and (self._bootstrap is None or self._bootstrap.market_qualified))
+            if fit_spot:
                 first_limit = self._prioritize_missing_sides(connector, actions, quote_budget - pending_allocation)
             for action in actions:
                 config = action.executor_config
@@ -1315,15 +1317,23 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 available = quote_budget - pending_allocation if quote_budget is not None else None
                 if first_limit is not None and action is actions[0]:
                     available = first_limit
+                is_buy = config.side == TradeType.BUY
+                limit_reason = 'allocation_limit'
+                if fit_spot:
+                    # Retiring orders still reserve budget. The venue can also
+                    # lock cash/base independently until cancellation is final.
+                    funded = available_quote * config.leverage if is_buy else available_base * config.entry_price
+                    if funded < available:
+                        available = funded
+                        limit_reason = 'insufficient_quote_balance' if is_buy else 'insufficient_base_balance'
                 if available is not None and config.amount * config.entry_price > available:
-                    fitted = self._fit_managed_spot_order(connector, config, available)
+                    fitted = self._fit_managed_spot_order(connector, config, available) if fit_spot else None
                     if fitted is None:
-                        self._quote_reason('allocation_limit', config.side, level_id=config.level_id,
-                                           trace_reason='allocation_budget_exhausted')
+                        self._quote_reason(limit_reason, config.side, level_id=config.level_id,
+                                           trace_reason='allocation_budget_exhausted' if limit_reason == 'allocation_limit' else None)
                         continue
                     config = fitted
                     action = action.model_copy(update={'executor_config': config})
-                is_buy = config.side == TradeType.BUY
                 proposed_long = long + config.amount if is_buy else long
                 proposed_short = short + config.amount if not is_buy and self.config.connector_name == "okx_perpetual" else short
                 required_quote = config.amount * config.entry_price / config.leverage
@@ -1379,8 +1389,6 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             actions.sort(key=lambda action: action.executor_config.side in working)
         if working or len(actions) < 2 or remaining <= 0 or remaining >= self._quote_budget():
             return None
-        if self._bootstrap is not None and not self._bootstrap.market_qualified:
-            return None
         first = actions[0].executor_config
         other = next((i for i, action in enumerate(actions) if action.executor_config.side != first.side), None)
         if other is None:
@@ -1402,12 +1410,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
     def _fit_managed_spot_order(self, connector, config, remaining_quote):
         """Use free allocation while retaining the full reservation of every working order."""
-        if (not self.config.runtime_config_managed or not self.config.mm_session_id or self.config.connector_name != 'okx'
-                or config.side not in (TradeType.BUY, TradeType.SELL) or not self.config.inventory_skew.enabled
-                or config.triple_barrier_config.open_order_type is not OrderType.LIMIT_MAKER
-                or self._spread_policy.defense is not None or remaining_quote <= 0):
-            return None
-        if self._bootstrap is not None and not self._bootstrap.market_qualified:
+        if (config.side not in (TradeType.BUY, TradeType.SELL) or remaining_quote <= 0
+                or config.triple_barrier_config.open_order_type is not OrderType.LIMIT_MAKER):
             return None
         pair = self.config.trading_pair
         price = config.entry_price
