@@ -7,15 +7,19 @@ import asyncio
 import copy
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants
 from hummingbot.connector.exchange.okx import okx_constants
+from hummingbot.connector.okx_account_observations import venue_update_ms
+from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, OKXFillPageInvalid, OKXFillScopeLimit, fill_pages
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
+from hummingbot.core.okx_fill_proof import FillLimitViolation, FillProofError, validate_fill
 
 
 class ReconciliationRequest(BaseModel):
@@ -105,6 +109,7 @@ async def check_market(connector, market, snapshot, request, expected, started_a
     result["state"] = "matched"
     if snapshot["truncated"]:
         result["reasons"].append("local_scope_limit")
+    started_ms = int(started_at.timestamp() * 1000)
     local_orders = [row for row in snapshot["orders"] if row["connector"] == name]
     try:
         pending = await BotOwnership._open_orders(connector, max_pages=request.max_pages)
@@ -136,7 +141,13 @@ async def check_market(connector, market, snapshot, request, expected, started_a
             required = ("instId", "side", "sz", "ordType") + (("px",) if order.order_type.is_limit_type() else ())
             if market == "spot" and order.order_type == OrderType.MARKET:
                 required += ("tgtCcy",)
-            if any(actual.get(key) in (None, "") for key in required):
+            updated_ms = venue_update_ms(actual)
+            try:
+                quantity = Decimal(str(actual.get("accFillSz")))
+            except ArithmeticError:
+                quantity = Decimal("NaN")
+            if (updated_ms is None or not quantity.is_finite() or quantity < 0
+                    or any(actual.get(key) in (None, "") for key in required)):
                 result["reasons"].append("order_details_incomplete")
                 continue
             symbol = await connector.exchange_symbol_associated_to_pair(trading_pair=local["pair"])
@@ -156,12 +167,11 @@ async def check_market(connector, market, snapshot, request, expected, started_a
             for kind, recorded, observed in terms:
                 if recorded != observed:
                     result["differences"].append(_difference(kind, recorded, observed, **identity))
-            if int(actual.get("uTime", "0")) > int(started_at.timestamp() * 1000):
+            if updated_ms > started_ms:
                 result["reasons"].append("exchange_changed_during_check")
             result["orders_checked"] += 1
             local_fills = {row["id"]: row for row in snapshot["fills"] if row["connector"] == name and row["order_id"] == local["id"]}
             cumulative = sum((Decimal(row["amount"]) for row in local_fills.values()), Decimal(0))
-            quantity = Decimal(actual.get("accFillSz", "0"))
             if market == "perpetual":
                 quantity = connector._format_size_to_amount(local["pair"], quantity)
             if cumulative != quantity:
@@ -174,27 +184,30 @@ async def check_market(connector, market, snapshot, request, expected, started_a
                 result["reasons"].append("unknown_local_order_status")
             elif local_status != actual.get("state"):
                 result["differences"].append(_difference("order_status", local_status, actual.get("state"), **identity))
-            exchange_fills, after, seen_pages = {}, None, set()
-            for page_index in range(request.max_pages):
-                response = await connector._request_order_fills(order, after=after, limit=100)
-                if str(response.get("code")) != "0" or not isinstance(response.get("data"), list):
-                    raise ValueError("Invalid fill response")
-                page = response["data"]
-                for fill in page:
-                    trade_id = str(fill["tradeId"])
-                    if str(fill.get("ordId")) != str(order.exchange_order_id) or trade_id in exchange_fills:
-                        result["reasons"].append("fill_identity_or_pagination_overlap")
-                    exchange_fills[trade_id] = fill
-                    if int(fill.get("ts", "0")) > int(started_at.timestamp() * 1000):
-                        result["reasons"].append("exchange_changed_during_check")
-                if len(page) < 100:
-                    break
-                cursor = page[-1].get("billId")
-                if not cursor or str(cursor) in seen_pages or page_index + 1 == request.max_pages:
-                    result["reasons"].append("fill_page_limit_or_gap")
-                    break
-                after = str(cursor)
-                seen_pages.add(after)
+            exchange_fills = {}
+            request_page = partial(connector._request_order_fills, order, after=None, limit=FILL_PAGE_SIZE)
+            try:
+                async for page in fill_pages(request_page, max_pages=request.max_pages):
+                    for fill in page:
+                        try:
+                            stamp = validate_fill(order, fill, perpetual=market == "perpetual",
+                                                  position_side=actual.get("posSide"))
+                        except FillLimitViolation:
+                            # Retain comparable fields so the report still shows the price difference.
+                            result["reasons"].append("fill_price_outside_limit")
+                        except FillProofError as error:
+                            result["reasons"].append(str(error))
+                            continue
+                        else:
+                            if stamp > started_ms or (venue_update_ms(fill, "ts") or 0) > started_ms:
+                                result["reasons"].append("exchange_changed_during_check")
+                        trade_id = str(fill["tradeId"])
+                        if trade_id in exchange_fills:
+                            result["reasons"].append("fill_identity_or_pagination_overlap")
+                            continue
+                        exchange_fills[trade_id] = fill
+            except (OKXFillScopeLimit, OKXFillPageInvalid):
+                result["reasons"].append("fill_page_limit_or_gap")
             exchange_total = sum((Decimal(fill["fillSz"]) for fill in exchange_fills.values()), Decimal(0))
             if market == "perpetual":
                 exchange_total = connector._format_size_to_amount(local["pair"], exchange_total)
@@ -232,7 +245,7 @@ async def check_market(connector, market, snapshot, request, expected, started_a
             if str(final_response.get("code")) != "0" or len(final_rows) != 1:
                 result["reasons"].append("final_order_read_unavailable")
             elif any(final_rows[0].get(key) != actual.get(key) for key in
-                     ("ordId", "clOrdId", "instId", "side", "ordType", "sz", "px", "tgtCcy", "state", "accFillSz", "uTime")):
+                     ("ordId", "clOrdId", "instId", "side", "posSide", "ordType", "sz", "px", "tgtCcy", "state", "accFillSz", "uTime")):
                 result["reasons"].append("exchange_changed_during_check")
         if market == "perpetual":
             positions, unsettled = expected

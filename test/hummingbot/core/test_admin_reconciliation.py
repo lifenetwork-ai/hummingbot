@@ -18,7 +18,8 @@ def fixture():
                     fee={"percent": "0", "flat_fees": [{"token": "USDT", "amount": "0.01"}]})])
     detail = dict(ordId="17", clOrdId="order-1", instId="LIFE-USDT", side="buy", ordType="post_only",
                   sz="10", px="0.1", state="filled", accFillSz="10", uTime=str(int(now.timestamp() * 1000) - 1000))
-    fill = dict(ordId="17", clOrdId="order-1", tradeId="fill-1", billId="bill-1", fillSz="10", fillPx="0.1",
+    fill = dict(ordId="17", clOrdId="order-1", instId="LIFE-USDT", side="buy",
+                tradeId="fill-1", billId="bill-1", fillSz="10", fillPx="0.1",
                 fee="-0.01", feeCcy="USDT", ts=str(int(now.timestamp() * 1000) - 1000))
     connector = SimpleNamespace(client_order_id_prefix="order-", _api_get=AsyncMock(return_value={"code": "0", "data": []}),
                                 name="okx", _request_order_update=AsyncMock(return_value={"code": "0", "data": [detail]}),
@@ -147,10 +148,11 @@ async def test_precision_sub_micro_difference_is_not_reported_as_matched(field, 
 async def test_full_fill_page_is_incomplete_and_uses_bill_cursor():
     now, snapshot, connector = fixture()
     fill = connector._request_order_fills.return_value["data"][0]
-    connector._request_order_fills.return_value = {"code": "0", "data": [{**fill, "tradeId": str(index), "billId": str(index)} for index in range(100)]}
+    connector._request_order_fills.return_value = {"code": "0", "data": [{**fill, "tradeId": str(index), "billId": str(index)} for index in range(100, 0, -1)]}
     result = await check_market(connector, "spot", snapshot, ReconciliationRequest(max_pages=1), (None, False), now)
     assert result["state"] == "incomplete" and not result["complete"]
     assert "fill_page_limit_or_gap" in result["reasons"]
+    assert connector._request_order_fills.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -338,3 +340,60 @@ async def test_account_pending_orders_from_other_market_do_not_pollute_scope():
     connector._api_get.return_value = {"code": "0", "data": [dict(instId="LIFE-USDT-SWAP", clOrdId="order-perpetual", ordId="18")]}
     result = await check_market(connector, "spot", snapshot, ReconciliationRequest(), (None, False), now)
     assert result["state"] == "matched", result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field,value', [
+    ('instId', 'BTC-USDT'), ('side', 'sell'), ('clOrdId', 'another'), ('ts', None), ('fillPx', '0.2'),
+])
+async def test_matching_ledger_cannot_certify_invalid_venue_fill(field, value):
+    now, snapshot, connector = fixture()
+    fill = connector._request_order_fills.return_value['data'][0]
+    if value is None:
+        del fill[field]
+    else:
+        fill[field] = value
+    if field == 'fillPx':
+        snapshot['fills'][0]['price'] = value
+    result = await check_market(connector, 'spot', snapshot, ReconciliationRequest(), (None, False), now)
+    assert not result['complete'] and result['state'] == 'incomplete', result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field', ['accFillSz', 'uTime'])
+async def test_missing_venue_evidence_cannot_certify_unfilled_order(field):
+    now, snapshot, connector = open_order_fixture()
+    del connector._request_order_update.return_value['data'][0][field]
+    result = await check_market(connector, 'spot', snapshot, ReconciliationRequest(), (None, False), now)
+    assert not result['complete'] and result['state'] == 'incomplete', result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('market_order', [False, True])
+async def test_admin_accepts_price_improvement_or_market_fill_with_no_client_echo(market_order):
+    now, snapshot, connector = fixture()
+    price = '0.2' if market_order else '0.09'
+    if market_order:
+        snapshot['orders'][0].update(order_type='MARKET', price=Decimal('NaN'))
+        connector._request_order_update.return_value['data'][0].update(ordType='market', px='', tgtCcy='base_ccy')
+    snapshot['fills'][0]['price'] = price
+    connector._request_order_fills.return_value['data'][0].update(fillPx=price, clOrdId='')
+    result = await check_market(connector, 'spot', snapshot, ReconciliationRequest(), (None, False), now)
+    assert result['complete'] and result['state'] == 'matched', result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('leg', ['long', 'short'])
+async def test_admin_perpetual_fill_requires_the_verified_order_leg(leg):
+    now, snapshot, connector = fixture()
+    for key in ('orders', 'fills'):
+        snapshot[key][0]['connector'] = 'okx_perpetual'
+    connector.name = 'okx_perpetual'
+    connector.trading_pairs = ['LIFE-USDT']
+    connector.exchange_symbol_associated_to_pair.return_value = 'LIFE-USDT-SWAP'
+    connector._format_size_to_amount = lambda pair, size: size / 10
+    connector._request_order_update.return_value['data'][0].update(
+        instId='LIFE-USDT-SWAP', posSide='long', sz='100', accFillSz='100')
+    connector._request_order_fills.return_value['data'][0].update(instId='LIFE-USDT-SWAP', posSide=leg, fillSz='100')
+    result = await check_market(connector, 'perpetual', snapshot, ReconciliationRequest(), ({}, False), now)
+    assert result['state'] == ('matched' if leg == 'long' else 'incomplete'), result

@@ -897,3 +897,93 @@ def test_spot_proof_selects_one_history_window_for_prefetch_and_retry(owned, mon
     owned.market._request_order_fills.side_effect = history
     assert owned.loop.run_until_complete(owned.owner.spot_outflow.refresh_canceled_order(owned.market, order))
     assert reads == [bool(days)] * 2
+
+
+@pytest.mark.parametrize('case', ['exact', 'extra', 'multi'])
+def test_terminal_proof_reads_the_tail_once_even_if_page_one_matches_status(owned, monkeypatch, case):
+    _, order, state, base, _ = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    order._managed_recovery_order = True
+    reserved = guard.projection.reserved()
+    head = [dict(base[0], tradeId=str(i), billId=str(i), fillSz='.02', fee='-.001') for i in range(200, 100, -1)]
+    tail = [] if case == 'exact' else [dict(head[0], tradeId='100', billId='100')]
+    if case == 'multi':
+        state['accFillSz'] = '2.02'
+    pages = []
+
+    async def read(order, after=None, **kwargs):
+        pages.append(after)
+        return dict(code='0', data=head if after is None else tail)
+
+    owned.market._request_order_fills = AsyncMock(side_effect=read)
+    settled = owned.loop.run_until_complete(guard.reconcile_terminal())
+    assert settled is (case != 'extra')
+    assert pages == [None, '101']
+    assert guard.projection.reserved() == (0 if settled else reserved)
+    assert (order.client_order_id in guard.terminal_pending) is not settled
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == (len(head) + len(tail) if settled else 0)
+
+
+@pytest.mark.parametrize('conflict', ['missing', 'replaced', 'fee'])
+def test_terminal_proof_cannot_lose_observed_trades_on_retry(owned, monkeypatch, conflict):
+    _, order, state, base, _ = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    order._managed_recovery_order = True
+    reserved = guard.projection.reserved()
+    state['accFillSz'] = '0'
+    retry = [] if conflict == 'missing' else [dict(base[0], **(
+        {'tradeId': '2'} if conflict == 'replaced' else {'fee': '-.3'}))]
+    reads = AsyncMock(return_value=dict(code='0', data=base))
+    owned.market._request_order_fills = reads
+    assert not owned.loop.run_until_complete(guard.reconcile_terminal())
+    if retry:
+        state['accFillSz'] = '2'
+    reads.return_value = dict(code='0', data=retry)
+    assert not owned.loop.run_until_complete(guard.reconcile_terminal())
+    assert guard.projection.reserved() == reserved > 0
+    assert order.client_order_id in guard.terminal_pending
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 0
+    complete = base + retry if conflict == 'replaced' else base
+    state['accFillSz'] = str(2 * len(complete))
+    reads.return_value = dict(code='0', data=complete)
+    assert owned.loop.run_until_complete(guard.reconcile_terminal())
+    assert not guard.projection.reserved()
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == len(complete)
+
+
+@pytest.mark.parametrize('interruption', ['status_failed', 'status_live', 'recheck_more'])
+def test_terminal_proof_keeps_positive_evidence_when_status_is_inconclusive(owned, monkeypatch, interruption):
+    _, order, state, base, _ = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    reserved = guard.projection.reserved()
+    state['accFillSz'] = '0'
+    ready = asyncio.Event()
+
+    async def fills(*args, **kwargs):
+        ready.set()
+        return dict(code='0', data=[] if interruption == 'recheck_more' else base)
+
+    async def status(order):
+        await ready.wait()
+        if interruption == 'status_failed':
+            raise OSError('status unavailable')
+        if interruption == 'status_live':
+            return dict(code='0', data=[dict(state, state='live')])
+        if owned.market._request_order_update.await_count == 2:
+            return dict(code='0', data=[dict(state, accFillSz='2')])
+        return dict(code='0', data=[state])
+
+    owned.market._request_order_update = AsyncMock(side_effect=status)
+    owned.market._request_order_fills = AsyncMock(side_effect=fills)
+    assert not owned.loop.run_until_complete(guard.reconcile_terminal())
+    owned.market._request_order_update = AsyncMock(return_value=dict(code='0', data=[state]))
+    owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[]))
+    assert not owned.loop.run_until_complete(guard.reconcile_terminal())
+    assert guard.projection.reserved() == reserved > 0
+    state['accFillSz'] = '2'
+    owned.market._request_order_fills.return_value['data'] = base
+    assert owned.loop.run_until_complete(guard.reconcile_terminal())
+    assert not guard.projection.reserved()

@@ -781,3 +781,14 @@ async def test_proved_cached_history_coalesces_only_successful_reads_and_keeps_l
     order._terminal_proof_pending = True
     await exchange._update_order_status()
     assert exchange._request_order_fills.await_count == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad_bill', ['102', '201'])
+async def test_full_page_cannot_skip_or_replay_a_bill_inside_the_page(bad_bill):
+    page = [dict(billId=str(i), ordId='venue') for i in range(200, 100, -1)]
+    page[-1]['billId'] = bad_bill
+    fetch = AsyncMock(return_value=dict(code='0', data=page))
+    with pytest.raises(IOError, match='cursor'):
+        await anext(fill_pages(fetch, order_id='venue'))
+    fetch.assert_awaited_once()

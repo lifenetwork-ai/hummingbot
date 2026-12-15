@@ -21,6 +21,7 @@ from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
     FILL_PAGE_SIZE,
+    OKXFillScopeLimit,
     OKXOrderNotFoundError,
     fill_pages,
     matches_order_creation_time,
@@ -30,6 +31,7 @@ from hummingbot.connector.okx_order_status import (
 )
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.engine_diagnostics import trace_runtime
+from hummingbot.core.okx_fill_proof import FillProofError, verified_trade
 from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
 from hummingbot.core.utils.read_retry import retry_after, transient_read
 from hummingbot.model.db_migration.postgres.errors import retryable_postgres_error
@@ -46,7 +48,7 @@ MAX_ATTEMPTS = 64
 MAX_RECOVERY_WORKERS = 3
 PAGE_SIZE = 100
 MAX_ORDER_PROOF_PAGES = 10
-FILL_PROOF_BLOCKERS = frozenset({'recovery_fill_fee_invalid', 'recovery_fill_scope_limit'})
+FILL_PROOF_BLOCKERS = frozenset({'recovery_fill_fee_invalid', 'recovery_fill_scope_limit', 'recovery_fill_values_invalid'})
 MANUAL_PROOFS = frozenset({'recovery_order_identity_mismatch', 'recovery_position_side_mismatch',
                            'recovery_fill_identity_mismatch', 'recovery_fill_conflict',
                            'recovery_account_binding_changed', 'recovery_position_application_conflict'}) | FILL_PROOF_BLOCKERS
@@ -312,47 +314,23 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
     order.update_exchange_order_id(str(first['ordId']))
     request_page = order_fill_request(connector, order)
     observed, observed_amount = {}, Decimal(0)
-    pages = 0
-
-    def bounded_request(**cursor):
-        # A full last page is ambiguous. Probe just one more bill without
-        # admitting it into the bounded proof or trusting the reported total.
-        if pages == MAX_ORDER_PROOF_PAGES:
-            return request_page(limit=1, **cursor)
-        return request_page(**cursor)
-
-    async for page in fill_pages(bounded_request):
-        if pages == MAX_ORDER_PROOF_PAGES and page:
-            raise SubmissionBlocked('recovery_fill_scope_limit')
-        pages += 1
-        for raw in page:
-            if (str(raw.get('ordId')) != order.exchange_order_id or raw.get('instId') != first['instId']
-                    or raw.get('side') != first['side']
-                    or connector.name == 'okx_perpetual' and raw.get('posSide') != first['posSide']):
-                raise SubmissionBlocked('recovery_fill_identity_mismatch')
-            try:
-                fee = Decimal(str(raw.get('fee')))
-            except ArithmeticError:
-                raise SubmissionBlocked('recovery_fill_fee_invalid') from None
-            if not raw.get('tradeId') or not raw.get('feeCcy') or not fee.is_finite():
-                raise SubmissionBlocked('recovery_fill_fee_invalid')
-            try:
-                trade = (connector._trade_update_from_fill(order, raw) if connector.name == 'okx'
-                         else connector._parse_trade_update(raw, order))
-            except (KeyError, ValueError, TypeError, ArithmeticError):
-                raise SubmissionBlocked('recovery_fill_values_invalid') from None
-            if (not trade.fill_base_amount.is_finite() or trade.fill_base_amount <= 0
-                    or not valid_execution_price(order.trade_type.name, order.price, trade.fill_price)):
-                raise SubmissionBlocked('recovery_fill_values_invalid')
-            previous = observed.get(trade.trade_id)
-            if previous is not None:
-                if not previous.same_economics(trade):
-                    raise SubmissionBlocked('recovery_fill_conflict')
-                continue
-            observed[trade.trade_id] = trade
-            observed_amount += trade.fill_base_amount
-            # A later page or the final status GET can fail or lag this fill.
-            _retain_fill_floor(order, observed_amount)
+    try:
+        async for page in fill_pages(request_page, max_pages=MAX_ORDER_PROOF_PAGES, probe_tail=True):
+            for raw in page:
+                trade = verified_trade(connector, order, raw, position_side=first.get('posSide'))
+                previous = observed.get(trade.trade_id)
+                if previous is not None:
+                    if not previous.same_economics(trade):
+                        raise SubmissionBlocked('recovery_fill_conflict')
+                    continue
+                observed[trade.trade_id] = trade
+                observed_amount += trade.fill_base_amount
+                # A later page or the final status GET can fail or lag this fill.
+                _retain_fill_floor(order, observed_amount)
+    except OKXFillScopeLimit:
+        raise SubmissionBlocked('recovery_fill_scope_limit') from None
+    except FillProofError as error:
+        raise SubmissionBlocked(str(error)) from error
     last, state, filled = await status()
     history_changed = history_used and (first_state, first_filled) != (state, filled)
     latest = _observe_evidence(order, last, state, filled, history_changed=history_changed)

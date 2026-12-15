@@ -869,3 +869,29 @@ def test_lost_owner_cannot_accept_a_committed_full_fill_proof(owned):
         asyncio.run(owned.owner.spot_outflow.reconcile_terminal(all_orders=True))
     assert set(owned.owner.spot_outflow.terminal_pending) == {'a'}
     assert 'a' in owned.owner.spot_outflow.projection.reservations
+
+
+@pytest.mark.parametrize('conflict', [False, True])
+def test_late_commit_can_replace_unavailable_rest_only_if_observations_agree(owned, conflict):
+    item, evt = fully_executed_buy(owned, commit=False)
+    guard = owned.owner.spot_outflow
+    ready = asyncio.Event()
+
+    async def status(order):
+        await ready.wait()
+        raise OSError('status unavailable')
+
+    async def fills(order, **kwargs):
+        ready.set()
+        return dict(code='0', data=[dict(
+            tradeId='other' if conflict else '1', ordId=item.exchange_order_id, instId=item.trading_pair, side='buy',
+            fillSz=str(item.amount), fillPx=str(item.price), fee='-.000000573448', feeCcy='LIFE',
+            ts=str(int(evt.timestamp * 1000)))])
+
+    owned.market._request_order_update = AsyncMock(side_effect=status)
+    owned.market._request_order_fills = AsyncMock(side_effect=fills)
+    assert not owned.loop.run_until_complete(guard.reconcile_terminal())
+    owned.recorder._did_fill_order(MarketEvent.OrderFilled.value, owned.market, evt)
+    assert owned.loop.run_until_complete(guard.reconcile_terminal()) is not conflict
+    assert (item.client_order_id in guard.terminal_pending) is conflict
+    assert owned.market._request_order_update.await_count == (2 if conflict else 1)

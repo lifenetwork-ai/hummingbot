@@ -30,11 +30,29 @@ def valid_fill_price(order, price):
             or valid_execution_price(order.trade_type.name, order.price, price))
 
 
-async def fill_pages(request_page, *, order_id=None):
+class OKXFillPageInvalid(IOError):
+    """The page cannot prove progress through the requested history."""
+
+
+class OKXFillScopeLimit(IOError):
+    """A bounded scan cannot establish that it reached the end."""
+
+
+async def fill_pages(request_page, *, order_id=None, max_pages=None, probe_tail=False):
     """Walk OKX fills newest first using the last bill ID of each full page."""
     after = None
+    pages = 0
     while True:
-        response = await request_page() if after is None else await request_page(after=after)
+        at_limit = pages == max_pages
+        if at_limit:
+            if not probe_tail:
+                raise OKXFillScopeLimit('OKX fill page budget reached.')
+            # A full last page needs an empty tail, even when the quantity matches.
+            response = await request_page(after=after, limit=1)
+        elif after is None:
+            response = await request_page()
+        else:
+            response = await request_page(after=after)
         code = str(response.get('code')) if isinstance(response, dict) else None
         if code == OKX_RATE_LIMIT_CODE:
             raise OKXRateLimitError('OKX rate limited the fill history request.')
@@ -42,7 +60,9 @@ async def fill_pages(request_page, *, order_id=None):
             raise IOError('OKX fill history request failed.')
         rows = response.get('data')
         if not isinstance(rows, list) or len(rows) > FILL_PAGE_SIZE or any(not isinstance(row, dict) for row in rows):
-            raise IOError('Malformed OKX fill history page.')
+            raise OKXFillPageInvalid('Malformed OKX fill history page.')
+        if at_limit and rows:
+            raise OKXFillScopeLimit('OKX fill history exceeds the proof budget.')
         if order_id is not None and any(str(row.get('ordId')) != order_id for row in rows):
             raise IOError('OKX fill history returned a different order.')
         if after is not None or len(rows) == FILL_PAGE_SIZE:
@@ -50,9 +70,11 @@ async def fill_pages(request_page, *, order_id=None):
             for row in rows:
                 bill = str(row.get('billId') or '')
                 if not bill.isascii() or not bill.isdecimal() or int(bill) <= 0:
-                    raise IOError('Invalid bill ID in OKX fill history.')
+                    raise OKXFillPageInvalid('Invalid bill ID in OKX fill history.')
                 if boundary is not None and int(bill) >= boundary:
-                    raise IOError('OKX fill history cursor did not advance.')
+                    raise OKXFillPageInvalid('OKX fill history cursor did not advance.')
+                boundary = int(bill)
+        pages += 1
         yield rows
         if len(rows) < FILL_PAGE_SIZE:
             return

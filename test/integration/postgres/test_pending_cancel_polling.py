@@ -880,7 +880,7 @@ def test_proved_fills_cannot_be_written_to_a_reused_client_id(acknowledged_spot,
         assert not db.execute(select(TradeFill.exchange_trade_id)).all()
 
 
-@pytest.mark.parametrize('case', ['exact', 'overflow', 'missing-fee'])
+@pytest.mark.parametrize('case', ['exact', 'overflow', 'missing-fee', 'invalid-price'])
 def test_automatic_recovery_handles_full_pages_and_invalid_fees_without_rescanning(managed_native, monkeypatch, case):
     context, exchange, recorder, _ = managed_native
     core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
@@ -895,17 +895,20 @@ def test_automatic_recovery_handles_full_pages_and_invalid_fees_without_rescanni
         tail = [spot_bill(100, '.0005')]
     elif case == 'missing-fee':
         page = [dict(spot_bill(200, '.1'), fee=None)]
+    elif case == 'invalid-price':
+        page = [dict(spot_bill(200, '.1'), fillPx='101')]
     reads = AsyncMock(side_effect=[dict(code='0', data=page), dict(code='0', data=tail)])
     monkeypatch.setattr(exchange, '_request_order_update', AsyncMock(return_value=dict(code='0', data=[status])))
     monkeypatch.setattr(exchange, '_request_order_fills', reads)
     recovery = context.owner.automatic_recovery
     for _ in range(2):
         context.loop.run_until_complete(recovery.step(core, force=True))
-    assert reads.await_count == (1 if case == 'missing-fee' else 2)
+    assert reads.await_count == (1 if case in ('missing-fee', 'invalid-price') else 2)
     if case == 'exact':
         assert recovery.status['phase'] == 'idle'
     else:
-        reason = 'recovery_fill_fee_invalid' if case == 'missing-fee' else 'recovery_fill_scope_limit'
+        reason = {'missing-fee': 'recovery_fill_fee_invalid', 'invalid-price': 'recovery_fill_values_invalid',
+                  'overflow': 'recovery_fill_scope_limit'}[case]
         assert recovery.status['phase'] == 'manual_required' and recovery.status['reason_code'] == reason
         assert not context.owner.allow_new_orders
         assert context.store.read()['recovery_state']['halt_diagnostic']['reason_code'] == reason
