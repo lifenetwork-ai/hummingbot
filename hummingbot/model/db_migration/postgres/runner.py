@@ -17,6 +17,18 @@ LOGGER = logging.getLogger(__name__)
 SCRIPTS = Path(__file__).resolve().parent / "scripts"
 MIGRATION_LOCK = 0x48424F544D494752  # HBOTMIGR; locks are scoped to the connected database
 HISTORY_TABLE = "hbot_schema_migrations"
+EXECUTOR_HISTORY_COLUMNS = {
+    'executor_history_checkpoints': {
+        'controller_id': ('text', True, ''), 'payload': ('jsonb', True, ''),
+    },
+    'executor_history_changes': {
+        'controller_id': ('text', True, ''), 'change_id': ('bigint', True, 'a'),
+        'close_type': ('integer', False, ''), 'net_pnl_quote': ('double precision', False, ''),
+        'filled_amount_quote': ('double precision', False, ''),
+    },
+}
+EXECUTOR_HISTORY_TABLES = set(EXECUTOR_HISTORY_COLUMNS)
+EXECUTOR_HISTORY_SCRIPT = "029_executor_history_checkpoints.sql"
 BOOTSTRAP_TIMEOUT = 180
 LIQUIDITY_CHECKPOINT_MIGRATION = "025_create_bot_liquidity_checkpoints.sql"
 LIQUIDITY_CHECKPOINT_TABLE = "bot_liquidity_checkpoints"
@@ -142,13 +154,38 @@ def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoin
     if unvalidated:
         errors.append("unvalidated constraints: " + ", ".join(unvalidated))
     triggers = connection.execute(text("""
-        SELECT t.tgname, c.relname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+        SELECT t.tgname, c.relname, t.tgtype, t.tgenabled,
+               t.tgqual IS NULL AND t.tgnargs = 0 AND t.tgattr = ''::int2vector,
+               t.tgfoid = to_regprocedure('public.capture_executor_history()'), p.prosrc
+        FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
         JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='public' AND NOT t.tgisinternal
     """)).all()
-    for name, table in triggers:
-        if table in metadata.tables:
+    # Old schemas remain readable during a rolling migration. Never use a
+    # checkpoint with absent, disabled, filtered or substituted change capture.
+    expected = {'capture_executor_history': 29, 'clear_executor_history': 32}  # AFTER I/U/D ROW, AFTER TRUNCATE
+    installed = bool(tables & EXECUTOR_HISTORY_TABLES)
+    if installed:
+        body = (SCRIPTS / EXECUTOR_HISTORY_SCRIPT).read_text(encoding='utf-8').split('$history$')[1]
+        columns = {table: {} for table in EXECUTOR_HISTORY_TABLES}
+        for table, name, kind, required, identity in connection.execute(text("""
+            SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity
+            FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+            WHERE c.relnamespace = 'public'::regnamespace AND c.relname = ANY(:tables)
+                AND a.attnum > 0 AND NOT a.attisdropped
+        """), {'tables': list(EXECUTOR_HISTORY_TABLES)}):
+            columns[table][name] = (kind, required, identity)
+        if columns != EXECUTOR_HISTORY_COLUMNS:
+            errors.append("incompatible executor history columns")
+    for name, table, kind, enabled, unconditional, correct_function, source in triggers:
+        if installed and table == 'executors' and name in expected:
+            if (kind == expected[name] and enabled in ('O', 'A') and unconditional and correct_function
+                    and source == body):
+                del expected[name]
+        elif table in metadata.tables or table in EXECUTOR_HISTORY_TABLES:
             errors.append(f"unexpected trigger {table}.{name}")
+    if installed and (expected or not EXECUTOR_HISTORY_TABLES <= tables):
+        errors.append("incomplete executor history change capture")
     if "bot_state" in tables:
         checks = {item["name"]: item["sqltext"] for item in inspector.get_check_constraints("bot_state", schema="public")}
         expected = "desired_state = ANY (ARRAY['stopped'::text, 'running'::text])"

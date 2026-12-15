@@ -444,10 +444,8 @@ class ExecutorOrchestrator:
         selected, totals = set(controller_ids), {}
         if cancelled is not None and cancelled.is_set():
             raise asyncio.CancelledError()
-        options = {'compact': True} if compact else {}
-        if deadline is not None:
-            options['deadline'] = deadline
-        with closing(recorder.iter_executor_performance(list(controller_ids), **options)) as db_executors:
+
+        def reduce_rows(db_executors, totals):
             for executor in db_executors:
                 if cancelled is not None and cancelled.is_set():
                     raise asyncio.CancelledError()
@@ -465,8 +463,20 @@ class ExecutorOrchestrator:
                     values[1] += volume
                 if close_type:
                     values[2][close_type] = values[2].get(close_type, 0) + getattr(executor, 'history_count', 1)
+
+        if initial is None and deadline is not None and cancelled is not None and isinstance(recorder, MarketsRecorder):
+            from hummingbot.model.executor_history import checkpointed_history
+            totals = checkpointed_history(recorder, list(dict.fromkeys(controller_ids)), reduce_rows,
+                                          cancelled, compact, deadline)
+        else:
+            options = {'compact': True} if compact else {}
+            if deadline is not None:
+                options['deadline'] = deadline
+            with closing(recorder.iter_executor_performance(list(controller_ids), **options)) as rows:
+                reduce_rows(rows, totals)
         return StartupPerformance(tuple(controller_ids), tuple(
-            (identity, pnl, volume, tuple(counts.items())) for identity, (pnl, volume, counts) in totals.items()))
+            (identity, pnl, volume, tuple(sorted(counts.items(), key=lambda item: item[0].value)))
+            for identity, (pnl, volume, counts) in totals.items()))
 
     def _initialize_cached_performance(self, startup_performance=None):
         """

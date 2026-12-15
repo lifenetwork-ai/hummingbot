@@ -16,6 +16,7 @@ from hummingbot.client.config.runtime_config import RuntimeSettings
 from hummingbot.model import get_declarative_base
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.db_migration.postgres.runner import (
+    EXECUTOR_HISTORY_TABLES,
     HISTORY_TABLE,
     MIGRATION_LOCK,
     SCRIPTS,
@@ -38,7 +39,7 @@ def test_unqualified_scripts_use_runner_search_path_and_replay(pg_engine):
             bootstrap_postgres(pg_engine, auto_migrate=enabled)
         with pg_engine.connect() as connection:
             assert set(inspect(connection).get_table_names(schema="public")) == (
-                set(get_declarative_base().metadata.tables) | set(ReportingBase.metadata.tables) | {HISTORY_TABLE})
+                set(get_declarative_base().metadata.tables) | set(ReportingBase.metadata.tables) | {HISTORY_TABLE} | EXECUTOR_HISTORY_TABLES)
             assert inspect(connection).get_table_names(schema="hbot_test_shadow") == []
             validate_schema(connection)
     finally:
@@ -71,7 +72,7 @@ def test_empty_and_populated_replay_100_times(pg_engine):
         """)).scalars().all()
         assert all(name == name.lower() and len(name) <= 63 for name in identifiers)
         assert set(inspect(connection).get_table_names(schema="public")) == (
-            set(get_declarative_base().metadata.tables) | set(ReportingBase.metadata.tables) | {HISTORY_TABLE})
+            set(get_declarative_base().metadata.tables) | set(ReportingBase.metadata.tables) | {HISTORY_TABLE} | EXECUTOR_HISTORY_TABLES)
 
 
 def test_populated_previous_canonical_schema_adds_recovery_columns_without_data_loss(pg_engine):

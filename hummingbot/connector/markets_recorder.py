@@ -4,7 +4,7 @@ import logging
 import os.path
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass
 from decimal import Decimal
@@ -987,7 +987,7 @@ class MarketsRecorder:
             return [executor.to_executor_info() for executor in executors]
 
     def iter_executor_performance(self, controller_ids: List[str], *, compact: bool = False,
-                                  deadline: Optional[float] = None) -> Iterator[Row]:
+                                  deadline: Optional[float] = None, connection=None) -> Iterator[Row]:
         """Stream only historical PnL fields for the selected controllers.
 
         Keep aggregation in the existing orchestrator: SQL SUM on Float columns
@@ -996,13 +996,17 @@ class MarketsRecorder:
         """
         if not controller_ids:
             return
-        with self._sql_manager.get_new_session() as session:
-            if not compact and deadline is None:
+        with (self._sql_manager.get_new_session() if connection is None else nullcontext()) as session:
+            if not compact and deadline is None and connection is None:
                 yield from (session.query(Executors.id, Executors.close_type, Executors.net_pnl_quote,
                                           Executors.filled_amount_quote, Executors.controller_id)
                             .filter(Executors.controller_id.in_(controller_ids)).yield_per(1000))
                 return
-            from hummingbot.core.startup_history import STARTUP_HISTORY_READ_SECONDS
+            from hummingbot.core.startup_history import (
+                HISTORY_PAGE_SIZE,
+                STARTUP_HISTORY_READ_SECONDS,
+                set_history_timeout,
+            )
             from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 
             if compact:
@@ -1036,20 +1040,17 @@ class MarketsRecorder:
                     ORDER BY ordinal
                 """).bindparams(bindparam('controller_ids', expanding=True))
                 parameters = {'controller_ids': controller_ids, 'held': CloseType.POSITION_HOLD.value}
-                page_size = 4000
             else:
                 statement = select(Executors.controller_id, Executors.close_type, Executors.net_pnl_quote,
                                    Executors.filled_amount_quote).where(Executors.controller_id.in_(controller_ids))
-                parameters, page_size = {}, 1000
+                parameters = {}
 
+            page_size = HISTORY_PAGE_SIZE
             deadline = time.monotonic() + STARTUP_HISTORY_READ_SECONDS if deadline is None else deadline
-            connection = session.connection()
+            if connection is None:
+                connection = session.connection()
+                set_history_timeout(connection, deadline)
             with bootstrap_io_budget(connection, deadline):
-                # Leave time for the server cancellation reply and cursor cleanup.
-                statement_ms = min(12000, int((deadline - time.monotonic() - .25) * 1000))
-                if statement_ms <= 0:
-                    raise TimeoutError('Executor history read budget expired.')
-                connection.exec_driver_sql(f"SET LOCAL statement_timeout = '{statement_ms}ms'")
                 with connection.execute(statement, parameters, execution_options={'yield_per': page_size}) as rows:
                     while page := rows.fetchmany(page_size):
                         yield from page

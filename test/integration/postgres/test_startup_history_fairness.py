@@ -135,13 +135,14 @@ def test_managed_startup_counts_inactive_history_without_streaming_each_row(reco
         if 'FROM executors' in statement:
             statements.append((statement, parameters))
 
-    measured = {}
+    measured, baseline = {}, None
     for label, read in [
         ('uncompressed', lambda: ExecutorOrchestrator.read_startup_performance(recorder, controller_ids)),
+        ('compact', lambda: ExecutorOrchestrator.read_startup_performance(recorder, controller_ids, compact=True)),
         ('managed', lambda: asyncio.run(V2WithControllers.create_with_async_history.__func__(build, {}, config))),
     ]:
         elapsed = []
-        for _ in range(3 if benchmark else 1):
+        for iteration in range(3 if benchmark else 1):
             rows_seen.clear()
             statements.clear()
             start = time.perf_counter()
@@ -151,21 +152,30 @@ def test_managed_startup_counts_inactive_history_without_streaming_each_row(reco
             finally:
                 event.remove(pg_engine, 'after_cursor_execute', capture)
             elapsed.append((time.perf_counter() - start) * 1000)
-        assert len(statements) == 1
-        measured[label] = dict(rows=len(rows_seen), elapsed_ms=elapsed)
+            if label == 'managed' and iteration:
+                assert not statements
+                assert result == baseline
+            else:
+                assert len(statements) == 1
+                if label == 'managed':
+                    baseline = result
+                    cold_statement, cold_parameters = statements[0]
+                    cold_rows = len(rows_seen)
+        measured[label] = dict(rows=cold_rows if label == 'managed' else len(rows_seen), elapsed_ms=elapsed)
+        if label == 'managed' and benchmark:
+            measured[label]['warm_rows'] = len(rows_seen)
         if label == 'uncompressed':
             reference = dict((key, (pnl, volume, dict(counts))) for key, pnl, volume, counts in result.totals)
         else:
             assert dict((key, (pnl, volume, dict(counts))) for key, pnl, volume, counts in result.totals) == reference
     report('managed_startup_history', measured)
-    assert measured['managed']['rows'] < measured['uncompressed']['rows'] / 10
+    assert cold_rows == measured['compact']['rows'] < measured['uncompressed']['rows'] / 10
     assert pg_engine.pool.checkedout() == 0
-    statement, parameters = statements[0]
-    explain = 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ' + statement
+    explain = 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ' + cold_statement
     with pg_engine.connect() as connection:
-        plan = connection.exec_driver_sql(explain, parameters).scalar_one()[0]['Plan']
+        plan = connection.exec_driver_sql(explain, cold_parameters).scalar_one()[0]['Plan']
     numbered_rows = sum(node['Actual Rows'] * node['Actual Loops'] for node in nodes(plan) if node['Node Type'] == 'WindowAgg')
-    assert numbered_rows <= measured['managed']['rows'], 'Only individual contributions need a scan ordinal'
+    assert numbered_rows <= cold_rows, 'Only individual contributions need a scan ordinal'
     assert sum(node.get('Relation Name') == 'executors' for node in nodes(plan)) == 1
 
 

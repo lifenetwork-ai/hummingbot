@@ -171,7 +171,8 @@ Migrations must remain transactional (no manual COMMIT or session-lock changes).
 This coordination covers cooperating native engines, not external SQL writers.
 Stop external writers before schema changes. Large backfills/long DDL still
 belong in maintenance; automatic migration does not guarantee uninterrupted trading.
-SQL scripts use unqualified table/index/sequence references (no `public.` prefix).
+SQL scripts use unqualified table/index/sequence references during migration.
+Trigger functions qualify runtime tables with `public.` because they run in the writer's session.
 The shared runner sets `SET LOCAL search_path = public` for each script, including
 legacy cutover, and connections/validation continue to target the canonical schema.
 
@@ -188,6 +189,36 @@ database, not superuser privileges.
 Migration 027 adds the partial index for open-order history. A DML-only
 deployment can serve reads on the prior schema, and gains the faster paging
 plan after the migration is applied.
+
+### Managed executor history at startup
+
+Migration 029 installs two derived tables and change capture on `executors`. There
+is no migration-time history scan. On an older schema the new image still reads
+the executor archive. After applying 029, grant the runtime role table DML on
+`executor_history_checkpoints` and `executor_history_changes` and sequence access
+as above if default privileges do not already cover them. Older images reject
+the new triggers during validation. Keep a rollback image with 029 support.
+
+The first managed start for a controller computes realized PnL, volume and close
+counts from the archive. Each subsequent insert records a narrow contribution in
+the same transaction. Outstanding changes are retained until that controller is
+read. Changes to a historical contribution, reassignment or deletion force a
+rebuild for affected controllers. Truncation clears all derived history. A
+missing or invalid checkpoint is rebuilt from the source. Never restore the
+derived tables separately from the archive or bypass the capture triggers.
+
+Startup and profile handoff use one repeatable-read transaction to read the
+checkpoint, apply visible changes and publish totals while consuming those
+changes. A late commit remains pending for the next read, even if its sequence
+number is lower. This checkpoint does not authorize trading or reset drawdown.
+
+The compact attempt has a 20-second budget. Transient database failures allow
+two streaming attempts with 30 seconds each and short, cancellable backoffs.
+Each attempt has a fresh accumulator and transaction with a maximum 12-second
+statement timeout. Runtime query limits are unchanged. Look for
+`startup_history_ready`, `startup_history_stream_retry` and
+`startup_history_exhausted`. Invalid financial inputs and operator cancellation
+do not trigger retries. Startup still requires a verified result.
 
 Explicitly apply SQL regardless of the automatic flag or local trading backend:
 

@@ -212,21 +212,29 @@ async def test_partial_history_transport_failure_cannot_publish_valid_prefix(mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', ['first_timeout', 'both_timeout', 'operator_cancelled'])
-async def test_managed_history_restarts_only_after_server_statement_timeout(monkeypatch, fault):
+@pytest.mark.parametrize('fault', ['first_timeout', 'stream_io_timeout', 'both_timeout', 'operator_cancelled'])
+async def test_managed_history_retries_transient_errors_with_fresh_budgets(monkeypatch, fault):
     from sqlalchemy.exc import OperationalError
+
+    from hummingbot.core import startup_history
 
     core, _, release, _, _, _, constructed = setup(monkeypatch)
     recorder = MarketsRecorder.get_instance()
     recorder.durable_position_checkpoints = True
     attempts, closed = [], []
     original = recorder.iter_executor_performance
+    clock = [0.]
+    monkeypatch.setattr(startup_history, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
 
     def history(ids, *, compact=False, deadline=None):
         attempts.append((compact, deadline))
         stream = original(ids)
         try:
             yield next(stream)
+            clock[0] += 12.22 if compact else 7.78
+            if fault == 'stream_io_timeout' and len(attempts) == 2:
+                from hummingbot.model.db_migration.postgres.io_deadline import DatabaseIOTimeout
+                raise OperationalError(None, None, DatabaseIOTimeout('incomplete'), connection_invalidated=True)
             if compact or fault == 'both_timeout':
                 cause = 'user request' if fault == 'operator_cancelled' else 'statement timeout'
                 primary = f'canceling statement due to {cause}'
@@ -241,7 +249,7 @@ async def test_managed_history_restarts_only_after_server_statement_timeout(monk
 
     recorder.iter_executor_performance = history
     release.set()
-    if fault == 'first_timeout':
+    if fault in ('first_timeout', 'stream_io_timeout'):
         await core._initialize_v2_strategy()
         assert len(constructed) == 1
         report = core.strategy.executor_orchestrator.cached_performance['a']
@@ -252,8 +260,15 @@ async def test_managed_history_restarts_only_after_server_statement_timeout(monk
         with pytest.raises(OperationalError):
             await core._initialize_v2_strategy()
         assert not constructed and core.strategy is None
-    assert [compact for compact, _ in attempts] == closed == ([True] if fault == 'operator_cancelled' else [True, False])
-    assert attempts[0][1] is not None and {deadline for _, deadline in attempts} == {attempts[0][1]}
+    expected = [True] if fault == 'operator_cancelled' else [True, False]
+    if fault in ('both_timeout', 'stream_io_timeout'):
+        expected.append(False)
+    assert [compact for compact, _ in attempts] == closed == expected
+    assert attempts[0][1] == startup_history.STARTUP_HISTORY_READ_SECONDS
+    if len(attempts) > 1:
+        assert attempts[1][1] == pytest.approx(12.22 + startup_history.STREAM_HISTORY_READ_SECONDS)
+    if len(attempts) > 2:
+        assert attempts[2][1] == pytest.approx(20 + startup_history.STREAM_HISTORY_READ_SECONDS)
 
 
 @pytest.mark.asyncio
