@@ -361,7 +361,7 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
                 <div
                   key={slot.index}
                   className={cn(
-                    'flex-1 rounded-[1px] transition-all hover:scale-y-125 hover:brightness-110',
+                    'flex-1 rounded-[1px] transition-[filter,opacity] duration-150 hover:brightness-110',
                     slot.status === 'eligible' && 'bg-app-action',
                     slot.status === 'not_eligible' && 'bg-app-warning',
                     slot.status === 'unverified' && 'bg-app-border',
@@ -380,75 +380,38 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
             </div>
             </> : <CoverageTimeBreakdown market={market} elapsed={elapsed} />}
 
-            {/* Detailed Breakdown Legend with % and mm:ss + Instant Floating Tooltips */}
+            {/* Detailed Breakdown Legend with % and mm:ss (state definitions live in the Info toggle above) */}
             <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[10px]">
               {/* Eligible */}
-              <div className="relative group/tip flex items-center gap-1.5 cursor-help py-0.5">
+              <div className="flex items-center gap-1.5 py-0.5">
                 <span className="h-2 w-2 rounded-full bg-app-action" />
-                <span className="border-b border-dotted border-app-border/80 text-app-muted">Eligible:</span>
-                <span className="font-mono font-semibold text-app-text">{formatDuration(w.eligibleSeconds)}</span>
-                <span className="font-mono text-app-muted/70">({((w.eligibleSeconds / elapsed) * 100).toFixed(1)}%)</span>
-                {/* Floating tooltip */}
-                <div className="pointer-events-none absolute bottom-full left-0 mb-2 hidden group-hover/tip:flex flex-col z-50 w-56 rounded-md border border-app-border bg-app-surface p-2.5 shadow-xl text-[11px] leading-relaxed text-app-text">
-                  <div className="font-bold text-app-action flex items-center gap-1.5 mb-1 text-[10px]">
-                    <span className="h-2 w-2 rounded-full bg-app-action" />
-                    Eligible to quote
-                  </div>
-                  <p className="text-app-muted text-[10px]">
-                    Time when quoting was eligible under the observed policy.
-                  </p>
-                </div>
+                <span className="text-app-muted">Eligible:</span>
+                <span className="font-mono tabular-nums font-semibold text-app-text">{formatDuration(w.eligibleSeconds)}</span>
+                <span className="font-mono tabular-nums text-app-muted/70">({((w.eligibleSeconds / elapsed) * 100).toFixed(1)}%)</span>
               </div>
 
               {/* Not eligible */}
-              <div className="relative group/tip flex items-center gap-1.5 cursor-help py-0.5">
+              <div className="flex items-center gap-1.5 py-0.5">
                 <span className="h-2 w-2 rounded-full bg-app-warning" />
-                <span className="border-b border-dotted border-app-warning/50 text-app-warning">Not eligible:</span>
-                <span className="font-mono font-semibold text-app-warning">{formatDuration(w.notEligibleSeconds)}</span>
-                <span className="font-mono text-app-muted/70">({((w.notEligibleSeconds / elapsed) * 100).toFixed(1)}%)</span>
-                {/* Floating tooltip */}
-                <div className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover/tip:flex flex-col z-50 w-56 rounded-md border border-app-border bg-app-surface p-2.5 shadow-xl text-[11px] leading-relaxed text-app-text">
-                  <div className="font-bold text-app-warning flex items-center gap-1.5 mb-1 text-[10px]">
-                    <span className="h-2 w-2 rounded-full bg-app-warning" />
-                    Not Eligible (Restricted)
-                  </div>
-                  <p className="text-app-muted text-[10px]">
-                    Bot is running but restricted by risk guards, inventory limits, insufficient balance, or wide spread.
-                  </p>
-                </div>
+                <span className="text-app-warning">Not eligible:</span>
+                <span className="font-mono tabular-nums font-semibold text-app-warning">{formatDuration(w.notEligibleSeconds)}</span>
+                <span className="font-mono tabular-nums text-app-muted/70">({((w.notEligibleSeconds / elapsed) * 100).toFixed(1)}%)</span>
               </div>
 
               {/* Unverified */}
-              <div className="relative group/tip flex items-center gap-1.5 cursor-help py-0.5">
+              <div className="flex items-center gap-1.5 py-0.5">
                 <span className="h-2 w-2 rounded-full bg-app-border" />
-                <span className="border-b border-dotted border-app-border/80 text-app-muted">Unverified:</span>
-                <span className="font-mono font-semibold text-app-text">{formatDuration(w.unknownSeconds)}</span>
-                <span className="font-mono text-app-muted/70">({((w.unknownSeconds / elapsed) * 100).toFixed(1)}%)</span>
-                {/* Floating tooltip */}
-                <div className="pointer-events-none absolute bottom-full right-0 mb-2 hidden group-hover/tip:flex flex-col z-50 w-56 rounded-md border border-app-border bg-app-surface p-2.5 shadow-xl text-[11px] leading-relaxed text-app-text">
-                  <div className="font-bold text-app-muted flex items-center gap-1.5 mb-1 text-[10px]">
-                    <span className="h-2 w-2 rounded-full bg-app-border" />
-                    Unverified (Data Unconfirmed)
-                  </div>
-                  <p className="text-app-muted text-[10px]">
-                    Market data unconfirmed or connection dropped. Cannot verify quoting status, counted against SLA.
-                  </p>
-                </div>
+                <span className="text-app-muted">Unverified:</span>
+                <span className="font-mono tabular-nums font-semibold text-app-text">{formatDuration(w.unknownSeconds)}</span>
+                <span className="font-mono tabular-nums text-app-muted/70">({((w.unknownSeconds / elapsed) * 100).toFixed(1)}%)</span>
               </div>
 
               {/* Unobserved */}
               {unobserved > 0 && (
-                <div className="relative group/tip flex items-center gap-1.5 cursor-help py-0.5">
+                <div className="flex items-center gap-1.5 py-0.5">
                   <span className="h-2 w-2 rounded-full border border-dashed border-app-border bg-app-surface-muted" />
-                  <span className="border-b border-dotted border-app-border/80 text-app-muted">Unobserved:</span>
-                  <span className="font-mono font-semibold text-app-text">{formatDuration(unobserved)}</span>
-                  {/* Floating tooltip */}
-                  <div className="pointer-events-none absolute bottom-full right-0 mb-2 hidden group-hover/tip:flex flex-col z-50 w-52 rounded-md border border-app-border bg-app-surface p-2.5 shadow-xl text-[11px] leading-relaxed text-app-text">
-                    <div className="font-bold text-app-muted mb-1 text-[10px]">Unobserved</div>
-                    <p className="text-app-muted text-[10px]">
-                      Time interval outside the current session observation window.
-                    </p>
-                  </div>
+                  <span className="text-app-muted">Unobserved:</span>
+                  <span className="font-mono tabular-nums font-semibold text-app-text">{formatDuration(unobserved)}</span>
                 </div>
               )}
             </div>
