@@ -36,6 +36,7 @@ from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.db_migration.postgres.connection import without_pool_wait
+from hummingbot.model.db_migration.postgres.io_deadline import RUNTIME_IO_SECONDS, bootstrap_io_budget
 from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESPACE
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
 from hummingbot.model.market_state import MarketState
@@ -105,13 +106,23 @@ def _release_test_owner(owner):
 def owned(pg_engine, monkeypatch):
     bootstrap_postgres(pg_engine, auto_migrate=True)
     store = BotStateStore(pg_engine, "hummingbot")
-    store.ensure()
-    store.control(expected_version=0, desired_state="running", config_file_path="test.yml", config_type="v1-strategy")
-    owner = BotOwnership(pg_engine, "hummingbot")
-    assert owner.try_acquire()
     with ExitStack() as cleanup:
-        cleanup.callback(_release_test_owner, owner)
-        asyncio.run(owner.prepare(1, "test.yml"))
+        # Fixture writes share one setup deadline, including their COMMIT replies.
+        # Restore the retained owner socket and pooled readers before the test.
+        with ExitStack() as setup:
+            deadline = time.monotonic() + 10
+
+            def budget(connection):
+                setup.enter_context(bootstrap_io_budget(connection, deadline))
+
+            event.listen(pg_engine, 'engine_connect', budget)
+            setup.callback(event.remove, pg_engine, 'engine_connect', budget)
+            store.ensure()
+            store.control(expected_version=0, desired_state="running", config_file_path="test.yml", config_type="v1-strategy")
+            owner = BotOwnership(pg_engine, "hummingbot")
+            assert owner.try_acquire()
+            cleanup.callback(_release_test_owner, owner)
+            asyncio.run(owner.prepare(1, "test.yml"))
         owner.allow_new_orders = True
         owner.reconciling = False
         monkeypatch.setenv("DATABASE_URL", "postgresql://test-unused/db")
@@ -135,6 +146,42 @@ def owned(pg_engine, monkeypatch):
         cleanup.callback(_cancel_owner_tasks, loop)
         yield SimpleNamespace(owner=owner, store=store, engine=pg_engine, market=market,
                               manager=manager, recorder=recorder, loop=loop)
+
+
+def test_slow_fixture_acquisition_commit_restores_runtime_deadline(pg_engine, monkeypatch):
+    acquire = BotOwnership.try_acquire
+
+    def delayed_acquire(owner):
+        # Delay only the COMMIT that publishes the initial owner generation.
+        with pg_engine.begin() as db:
+            db.execute(text("""
+                CREATE FUNCTION delay_owner_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_sleep(3.2); RETURN NEW; END $$
+            """))
+            db.execute(text("""
+                CREATE CONSTRAINT TRIGGER delay_owner_commit
+                AFTER UPDATE ON bot_state DEFERRABLE INITIALLY DEFERRED
+                FOR EACH ROW WHEN (NEW.owner_generation = 1 AND OLD.owner_generation = 0)
+                EXECUTE FUNCTION delay_owner_commit()
+            """))
+        # Let the injected delay exercise the client I/O deadline, not the 2s SQL limit.
+        event.listen(pg_engine, 'begin', lambda db: db.exec_driver_sql("SET LOCAL statement_timeout = '8s'"), once=True)
+        return acquire(owner)
+
+    monkeypatch.setattr(BotOwnership, 'try_acquire', delayed_acquire)
+    fixture = owned.__wrapped__(pg_engine, monkeypatch)
+    try:
+        context = next(fixture)
+        assert context.owner.check_owner()['owner_generation'] == 1
+        with pg_engine.connect() as reader:
+            for connection in (context.owner.connection, reader):
+                raw = connection.connection.driver_connection
+                assert raw.io_timeout == RUNTIME_IO_SECONDS
+                assert raw.io_deadline is None
+                assert connection.scalar(text('SHOW statement_timeout')) == '2s'
+                connection.rollback()
+    finally:
+        fixture.close()
 
 
 def test_failed_release_still_cleans_up_owner_fixture(pg_engine, monkeypatch):

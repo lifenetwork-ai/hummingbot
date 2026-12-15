@@ -12,6 +12,7 @@ from controllers.market_making.life_mm import LifeMMController
 from hummingbot.client.config.client_config_map import ClientConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.connector.okx_account_observations import apply_private_account_update
 from hummingbot.core import engine_diagnostics
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -53,8 +54,9 @@ async def entry_account(monkeypatch):
     monkeypatch.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: 3)
 
     def observe(asset, value='100', *, updated_ms='3000'):
-        exchange._update_balance_from_details(dict(ccy=asset, cashBal=value, availBal='100', frozenBal='0',
-                                                   eq='100', availEq='100', uTime=updated_ms))
+        # Use the same row validation and resync path as the OKX private account stream.
+        row = dict(ccy=asset, cashBal=value, availBal='100', frozenBal='0', eq='100', availEq='100', uTime=updated_ms)
+        apply_private_account_update(exchange, dict(uTime=updated_ms, details=[row]))
 
     try:
         yield SimpleNamespace(strategy=strategy, controller=controller, executor=executor, order=order,
@@ -192,14 +194,23 @@ async def test_later_account_update_does_not_report_again_after_native_handoff_i
 async def test_bad_cash_cannot_release_handoff_from_an_observation_signal(entry_account, monkeypatch, invalid):
     state = entry_account
     await completed_report(state)
-    if invalid == 'old':
-        monkeypatch.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: 1)
-    state.observe('LIFE', '100' if invalid == 'old' else invalid)
+    previous = state.exchange.account_balance_observations['LIFE'].copy()
+    with monkeypatch.context() as clock:
+        if invalid == 'old':
+            clock.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: 1)
+        state.observe('LIFE', '100' if invalid == 'old' else invalid)
+    if invalid == 'NaN':
+        assert state.exchange.account_balance_observations['LIFE'] == previous
+        assert state.exchange._poll_notifier.full_poll
     state.observe('USDT')
     await asyncio.sleep(.07)
     assert not state.controller.executors_update_event.is_set()
     state.strategy.update_executors_info.assert_not_called()
     assert state.executor.is_active and not state.executor._held_position_orders
+
+    state.observe('LIFE', updated_ms='3001')
+    await asyncio.wait_for(state.controller.executors_update_event.wait(), .3)
+    state.strategy.update_executors_info.assert_called_once()
 
 
 @pytest.mark.asyncio
