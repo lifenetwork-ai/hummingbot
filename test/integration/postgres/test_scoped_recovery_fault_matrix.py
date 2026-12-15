@@ -72,29 +72,34 @@ def test_simultaneous_native_sells_cannot_each_spend_the_same_unreserved_cash(ma
     response.text = AsyncMock(return_value=json.dumps(body))
 
     async def scenario():
-        entered, release = asyncio.Event(), asyncio.Event()
+        entered_or_done, release = asyncio.Event(), asyncio.Event()
         posted = []
 
         async def delayed_post(request):
             posted.append(json.loads(request.data)['clOrdId'])
-            entered.set()
+            entered_or_done.set()
             await release.wait()
             return response
 
         async def create(identity):
-            config = executor_info(identity).config.model_copy(update={
-                'side': TradeType.SELL, 'mm_session_id': 'mm-auto', 'mm_generation': 0,
-                'level_id': 'sell_' + identity, 'amount': Decimal('.25')})
-            with session_order_scope('mm-auto', 0, executor=config.model_dump(mode='json')):
-                await exchange._create_order(TradeType.SELL, identity, 'BTC-USDT', Decimal('.25'),
-                                             OrderType.LIMIT_MAKER, Decimal('100'))
+            config = executor_info(identity, side='SELL', amount='.25').config.model_copy(update={
+                'mm_session_id': 'mm-auto', 'mm_generation': 0, 'level_id': 'sell_' + identity})
+            with session_order_scope(config.mm_session_id, config.mm_generation,
+                                     level_id=config.level_id, executor=config.model_dump(mode='json')):
+                await exchange._create_order(config.side, identity, config.trading_pair, config.amount,
+                                             OrderType.LIMIT_MAKER, config.entry_price)
 
         with patch.object(transport, 'call', AsyncMock(side_effect=delayed_post)):
             first = asyncio.create_task(create('first-sale'))
+            first.add_done_callback(lambda _: entered_or_done.set())
             try:
-                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(entered_or_done.wait(), 2)
+                assert posted == ['first-sale'] and not first.done(), 'First SELL must be in flight before the second'
                 # Cash .5 - unknown BUY .1 - first possibly-sent SELL .25 = .15.
-                await asyncio.wait_for(create('second-sale'), 2)
+                with patch.object(exchange, '_update_order_after_failure', wraps=exchange._update_order_after_failure) as failed:
+                    await asyncio.wait_for(create('second-sale'), 2)
+                failed.assert_called_once()
+                assert str(failed.call_args.kwargs['exception']) == 'uncertain_base_reserved'
                 assert posted == ['first-sale']
                 with context.manager.get_new_session() as db:
                     assert db.get(SubmissionAttempt, 'first-sale').state == 'possibly_sent'

@@ -17,6 +17,7 @@ from sqlalchemy import event, text
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.connector.okx_order_terms import order_payload
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeSchema
@@ -67,16 +68,20 @@ def buy(context, session, identity="a", side=TradeType.BUY, amount="5", price="1
     return item
 
 
+def spot_order_request(order):
+    data = order_payload(order.client_order_id, order.trading_pair, order.trade_type, order.order_type,
+                         order.price, order.amount, perpetual=False)
+    return RESTRequest(method=RESTMethod.POST, url="https://www.okx.com/api/v5/trade/order",
+                       is_auth_required=True, data=json.dumps(data))
+
+
 def test_binding_and_parallel_pre_intent_final_gate_count_one_reservation(owned):
     session, _ = setup(owned)
     first = buy(owned, session)
     with pytest.raises(SubmissionBlocked, match="outflow"):
         buy(owned, session, "b")
     assert owned.owner.spot_outflow.status()["reserved_quote"] == Decimal("50.5")
-    request = RESTRequest(method=RESTMethod.POST, url="https://www.okx.com/api/v5/trade/order", is_auth_required=True,
-                          data=json.dumps(dict(clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10",
-                                               tdMode="cash", ordType="post_only")))
-    asyncio.run(owned.owner.authorize_rest(request))
+    asyncio.run(owned.owner.authorize_rest(spot_order_request(first)))
     assert owned.owner.spot_outflow.status()["reserved_quote"] == Decimal("50.5")
     assert first.client_order_id in owned.owner.sent_intents
     assert owned.store.read()["recovery_state"]["spot_outflow"]["binding"] == dict(account_id="account-A", environment="demo", trading_pair="LIFE-USDT")
@@ -167,9 +172,7 @@ def test_final_send_rechecks_cashflow_after_a_late_commit_and_unsent_denial_pres
                            order_type=OrderType.LIMIT_MAKER, price=Decimal("10"), amount=Decimal("4"),
                            trade_fee=AddedToCostTradeFee(flat_fees=[TokenAmount("USDT", Decimal("21"))]), exchange_trade_id="1")
     owned.recorder._did_fill_order(MarketEvent.OrderFilled.value, owned.market, evt)
-    request = RESTRequest(method=RESTMethod.POST, url="https://www.okx.com/api/v5/trade/order", is_auth_required=True,
-                          data=json.dumps(dict(clOrdId="a", instId="LIFE-USDT", side="buy", sz="5", px="10",
-                                               tdMode="cash", ordType="post_only")))
+    request = spot_order_request(queued)
     with pytest.raises(SubmissionBlocked, match="spot_outflow_limit") as denied:
         asyncio.run(owned.owner.authorize_rest(request))
     assert type(denied.value).__name__ == 'SpotOutflowBlocked'

@@ -1,17 +1,15 @@
 """A partial local risk projection cannot become durable final-send permission."""
 import asyncio
 import copy
-import json
 from decimal import Decimal
 from test.hummingbot.core.test_spot_outflow import fill
-from test.integration.postgres.test_spot_outflow import buy, owned as _owned, setup
+from test.integration.postgres.test_spot_outflow import buy, owned as _owned, setup, spot_order_request
 
 import pytest
 from sqlalchemy import func, select
 
 from hummingbot.core.data_type.common import TradeType
-from hummingbot.core.order_submission_guard import SubmissionBlocked
-from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
+from hummingbot.core.order_submission_guard import SpotOutflowPending
 from hummingbot.model.trade_fill import TradeFill
 
 owned = _owned
@@ -40,15 +38,12 @@ def test_partial_expiry_rejects_final_send_without_halt_and_resumes_after_proof(
     queued = buy(owned, session)
     stamp = expiring(owned)
     guard = owned.owner.spot_outflow
-    request = RESTRequest(method=RESTMethod.POST, url='https://www.okx.com/api/v5/trade/order',
-                          is_auth_required=True, data=json.dumps(dict(
-                              clOrdId='a', instId='LIFE-USDT', side='buy', sz='5', px='10', tdMode='cash')))
+    request = spot_order_request(queued)
 
     async def scenario():
         await wait_for_expiry(owned, stamp)
-        with pytest.raises(SubmissionBlocked, match='spot_outflow_projection_catching_up') as denied:
+        with pytest.raises(SpotOutflowPending, match='spot_outflow_projection_catching_up'):
             await owned.owner.authorize_rest(request)
-        assert type(denied.value).__name__ == 'SpotOutflowPending'
         assert guard.projection.catching_up() and guard.status()['stale']
         assert 'a' not in owned.owner.sent_intents
         owned.owner.order_failed(owned.market, queued)
