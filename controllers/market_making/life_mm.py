@@ -1402,10 +1402,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return False
 
     def _create_actions_proposal(self, exposure=None):
+        from hummingbot.core.order_submission_guard import scoped_sell_wait
+
         observe_spot_quote_controller(self.config, 'evaluate')
         self._reset_quote_diagnostics()
         if not self._session_admitted or not self.processed_data.get("ready") or not self.market_data_provider.ready:
             self._quote_reason(self._quote_readiness_reason() or 'readiness_unavailable')
+            return []
+        wait = scoped_sell_wait(self.config.connector_name, self.config.trading_pair)
+        if wait:
+            self._quote_reason('uncertain_order_risk_paused', TradeType.BUY)
+            self._quote_reason(wait, TradeType.SELL)
             return []
         try:
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)

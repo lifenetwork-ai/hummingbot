@@ -499,9 +499,19 @@ class ExchangePyBase(ExchangeBase, ABC):
                 await before_order(self, order)
             await self._place_order_and_process_update(order=order, **kwargs,)
 
-        except asyncio.CancelledError:
-            from hummingbot.core.order_submission_guard import resolve_order_failure
-            await resolve_order_failure(self, order)
+        except asyncio.CancelledError as error:
+            from hummingbot.core.order_submission_guard import (
+                CancelledBeforeDispatch,
+                SessionSubmissionBlocked,
+                resolve_order_failure,
+            )
+            if isinstance(error, CancelledBeforeDispatch) and error.order is order:
+                # The exact local intent is already durably retired. Publish
+                # the same terminal event as Stop before propagating cancellation.
+                await self._update_order_after_failure(
+                    order_id, trading_pair, SessionSubmissionBlocked('Cancelled before dispatch.'))
+            else:
+                await resolve_order_failure(self, order)
             raise
         except Exception as ex:
             from hummingbot.connector.markets_recorder import MarketsRecorder

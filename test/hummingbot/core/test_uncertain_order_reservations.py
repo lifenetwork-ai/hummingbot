@@ -253,3 +253,25 @@ def test_resident_limit_counts_all_orders_even_other_pairs_and_rejected_cache():
     exchange.in_flight_orders['overflow'] = overflow
     with pytest.raises(MarketReadinessBlocked, match='uncertain_reservation_limit'):
         authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=101, max_age=5)
+
+
+def test_local_failures_cannot_fill_resident_budget_or_mask_late_evidence():
+    from hummingbot.connector.client_order_tracker import ClientOrderTracker
+
+    exchange = connector('10')
+    tracker = exchange._order_tracker = ClientOrderTracker(exchange)
+    rejected = {}
+    for i in range(100):
+        item = native('.001', str(i))
+        item.is_done, item.last_update_timestamp = True, 101
+        item.exchange_order_id, item.executed_amount_base, item.order_fills = None, D(0), {}
+        tracker.start_tracking_order(item)
+        tracker.stop_tracking_order(item.client_order_id)
+        rejected[item.client_order_id] = item
+    for i in range(64):
+        tracker.start_tracking_order(native('.001', f'open-{i}'))
+    authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, proven_unsent=rejected)
+    assert len(tracker.all_fillable_orders) == 164
+    rejected['0'].exchange_order_id = 'late'
+    with pytest.raises(MarketReadinessBlocked, match='uncertain_reservation_limit'):
+        authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, proven_unsent=rejected)

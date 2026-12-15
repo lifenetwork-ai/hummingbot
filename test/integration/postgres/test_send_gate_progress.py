@@ -735,9 +735,49 @@ def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(nativ
         marked = action not in ('version', 'unlock')
         assert (attempt.payload_hash is not None) is marked
         assert attempt.receipt is None
-        assert attempt.state in (('possibly_sent', 'uncertain') if marked else ('prepared', 'terminal'))
+        if action in ('stop', 'cancel'):
+            assert order_id not in native.market.in_flight_orders
+            assert native.market._order_tracker.fetch_cached_order(order_id).is_failure
+            assert attempt.state == 'terminal'
+            order = db.get(Order, order_id)
+            assert not order.creation_pending and order.last_status == 'OrderFailure'
+        else:
+            assert attempt.state in (('possibly_sent', 'uncertain') if marked else ('prepared', 'terminal'))
     if action == 'unlock':
         assert native.owner.lost
+
+
+@pytest.mark.parametrize('conflict', ['receipt', 'hash', 'deadline', 'ack', 'uncertain'])
+def test_no_dispatch_proof_cannot_override_conflicting_durable_evidence(native, conflict):
+    identity = 'marker-conflict'
+
+    async def change_evidence():
+        with native.manager.get_new_session() as db, db.begin():
+            attempt = db.get(SubmissionAttempt, identity)
+            if conflict == 'receipt':
+                attempt.receipt = {'http_status': 504}
+            elif conflict == 'hash':
+                attempt.payload_hash = 'x' * 64
+            elif conflict == 'deadline':
+                attempt.deadline_ms += 1
+            elif conflict == 'ack':
+                db.get(Order, identity).exchange_order_id = 'late-ack'
+            else:
+                attempt.state = 'uncertain'
+        native.owner.allow_new_orders = False
+
+    async def exercise():
+        with session_order_scope(native.session.id, native.session.generation):
+            await native.market._create_order(
+                TradeType.SELL, identity, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10'))
+
+    with patch.object(native.owner, '_drain_mm_drawdown_checkpoint', change_evidence):
+        native.loop.run_until_complete(exercise())
+    native.transport.call.assert_not_awaited()
+    assert identity not in native.owner.unsent_rejections
+    with native.manager.get_new_session() as db:
+        assert db.get(SubmissionAttempt, identity).state in ('possibly_sent', 'uncertain')
+        assert db.get(Order, identity).creation_pending
 
 
 def test_pooled_send_marker_row_lock_timeout_releases_the_proven_unsent_intent(native):
@@ -1345,6 +1385,15 @@ def test_drawdown_checkpoint_that_overlaps_send_marker_fences_transport(native, 
     with patch.object(native.owner, '_drain_mm_drawdown_checkpoint', drain_checkpoint):
         native.loop.run_until_complete(exercise())
     assert native.transport.call.await_count == int(not breach)
+    if breach:
+        with native.manager.get_new_session() as db:
+            attempt = db.get(SubmissionAttempt, identity)
+            assert attempt.state == 'terminal' and attempt.receipt is None
+            assert attempt.payload_hash and attempt.deadline_ms
+            order = db.get(Order, identity)
+            assert not order.creation_pending and order.last_status == 'OrderFailure'
+        assert identity not in native.owner.sent_intents | native.owner.active_intents
+        assert not native.owner.automatic_recovery.active
 
 
 @pytest.mark.parametrize('cancel_during_commit', [False, True])

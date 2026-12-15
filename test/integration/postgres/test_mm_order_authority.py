@@ -167,3 +167,30 @@ def test_risk_change_during_marker(owned, monkeypatch, venue, side, change, reas
     assert order.client_order_id in owned.owner.sent_intents
     with owned.manager.get_new_session() as db:
         assert db.get(SubmissionAttempt, order.client_order_id).state == 'possibly_sent'
+
+
+@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_native_creator_retires_only_its_own_confirmed_marker_on_handoff(owned, monkeypatch, venue, side):
+    _, _, connector, entry, order, data = prepare_opening(owned, venue, side)
+    rest, transport = assistant()
+    order._local_submission_in_progress = True
+
+    async def handoff():
+        owned.owner.allow_new_orders = False
+
+    async def create():
+        with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                                 executor=entry.model_dump(mode='json')):
+            await owned.owner.admit_order(connector, order)
+            with pytest.raises(SessionSubmissionBlocked, match='authority changed'):
+                await send(rest, data)
+
+    monkeypatch.setattr(owned.owner, '_drain_mm_drawdown_checkpoint', handoff)
+    owned.loop.run_until_complete(create())
+    transport.call.assert_not_awaited()
+    assert owned.owner.unsent_rejections[order.client_order_id] is order
+    with owned.manager.get_new_session() as db:
+        attempt = db.get(SubmissionAttempt, order.client_order_id)
+        assert attempt.state == 'rejected' and attempt.receipt is None
+        assert attempt.payload_hash and attempt.deadline_ms

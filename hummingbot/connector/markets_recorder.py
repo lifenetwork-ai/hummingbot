@@ -1452,9 +1452,10 @@ class MarketsRecorder:
                                          rejection_receipt=rejection_receipt, rejection_reason=rejection_reason)
 
     @trace_runtime('order.reject', order_parameter='order_id')
-    async def reject_prepared_order(self, market: ConnectorBase, order_id: str):
+    async def reject_prepared_order(self, market: ConnectorBase, order_id: str, *, undispatched_marker=None):
         def stage(session):
-            self._stage_unsent_rejection(session, market_name, order_id, require_existing=True, prepared_only=True)
+            self._stage_unsent_rejection(session, market_name, order_id, require_existing=True, prepared_only=True,
+                                         undispatched_marker=undispatched_marker)
 
         market_name = market.display_name
         _, cancelled = await self._run_native_write(stage)
@@ -1474,18 +1475,18 @@ class MarketsRecorder:
         return cancelled
 
     def _stage_unsent_rejection(self, session, market_name, order_id, *, require_existing, prepared_only=False,
-                                rejection_receipt=None, rejection_reason=None):
+                                rejection_receipt=None, rejection_reason=None, undispatched_marker=None):
         from hummingbot.connector.okx_order_status import order_rejection_reason
         from hummingbot.model.runtime_journal import SubmissionAttempt
 
         exchange_rejected = rejection_receipt is not None or rejection_reason is not None
-        if exchange_rejected:
+        if exchange_rejected or undispatched_marker is not None:
             from hummingbot.core.order_submission_guard import active_guard
 
             worker = session.info.get('worker_order_owner')
             guard = worker if worker is not None else active_guard()
             if guard is None or guard.engine is not self.sql_manager.engine:
-                raise ValueError('Exchange rejection requires the current trading owner.')
+                raise ValueError('Order rejection requires the current trading owner.')
             if worker is None:
                 guard.check_owner()
             else:
@@ -1501,6 +1502,16 @@ class MarketsRecorder:
             if proof is None:
                 raise ValueError("Local rejection requires a durable submission intent.")
             order, attempt = proof
+            if undispatched_marker is not None:
+                # Only the originating pre-REST callback can supply this proof.
+                # Preserve the hash and deadline for audit and late evidence.
+                if (attempt.state != 'possibly_sent' or attempt.receipt is not None
+                        or (attempt.context, attempt.payload_hash, attempt.deadline_ms) != undispatched_marker
+                        or attempt.context['owner_uuid'] != guard.owner_uuid
+                        or attempt.context['generation'] != guard.generation
+                        or order.last_status not in ('PendingBuy', 'PendingSell')
+                        or session.query(TradeFill.order_id).filter_by(order_id=order_id).first() is not None):
+                    raise ValueError('Local pre-dispatch rejection conflicts with durable evidence.')
         else:
             order = session.get(Order, order_id, with_for_update=True)
             attempt = None
@@ -1531,9 +1542,10 @@ class MarketsRecorder:
                         or session.query(TradeFill.order_id).filter_by(order_id=order_id).first() is not None):
                     raise ValueError('Local cancellation requires a terminal order with no durable transport attempt or fill.')
             else:
-                if prepared_only and (attempt.state != 'prepared' or attempt.payload_hash is not None
-                                      or attempt.deadline_ms is not None or attempt.receipt is not None
-                                      or session.query(TradeFill.order_id).filter_by(order_id=order_id).first() is not None):
+                if prepared_only and undispatched_marker is None and (
+                        attempt.state != 'prepared' or attempt.payload_hash is not None
+                        or attempt.deadline_ms is not None or attempt.receipt is not None
+                        or session.query(TradeFill.order_id).filter_by(order_id=order_id).first() is not None):
                     raise ValueError('Local rejection requires a prepared order with no durable transport attempt.')
                 order.last_status = MarketEvent.OrderFailure.name
             order.creation_pending = False

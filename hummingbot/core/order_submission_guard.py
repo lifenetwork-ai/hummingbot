@@ -4,6 +4,7 @@ The connector persists an intent, and REST rechecks ownership after throttling a
 authentication, immediately before transport. Only the reviewed OKX connectors are
 enabled for the service. Legacy tests/tooling without PG retain existing behavior.
 """
+import asyncio
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -94,6 +95,14 @@ def current_quote_level():
 
 def current_executor_scope():
     return _executor_scope.get()
+
+
+class CancelledBeforeDispatch(asyncio.CancelledError):
+    """The create task was cancelled after its unsent marker was retired."""
+
+    def __init__(self, order):
+        super().__init__()
+        self.order = order
 
 
 class SubmissionBlocked(RuntimeError):
@@ -236,6 +245,15 @@ def managed_terminal_order(order):
 def acknowledged_managed_order(order):
     return (managed_terminal_order(order) and bool(order.exchange_order_id)
             and not order.is_pending_create and not unresolved_submission(order.client_order_id))
+
+
+def scoped_sell_wait(connector_name, pair):
+    if (connector_name == 'okx' and postgres_requested() and _guard is not None
+            and getattr(_guard, 'scoped_recovery_enabled', False) is True):
+        recovery = _guard.automatic_recovery
+        if recovery.isolated:
+            return recovery.sell_wait_reason(pair)
+    return None
 
 
 def recovery_side_permitted(connector_name, side):

@@ -7,6 +7,8 @@ from hummingbot.core.mm_liquidity import LiquidityObserver, liquidity_view, own_
 
 @pytest.mark.parametrize('reason', ['reduction_basis_unavailable', 'reduction_reserved', 'reduction_dust',
                                     'reduction_fee_unavailable', 'reduction_price_not_profitable',
+                                    'uncertain_reservation_limit', 'uncertain_fee_unavailable',
+                                    'uncertain_balance_unavailable', 'uncertain_base_reserved',
                                     'uncertain_order_risk_paused', 'inventory_skew_sell_suppressed',
                                     'inventory_skew_sell_below_minimum'])
 def test_controller_wait_is_visible_without_counting_a_proposal_as_working(reason):

@@ -39,6 +39,7 @@ from hummingbot.core.mm_readiness import MARKET_DATA_WAITS
 from hummingbot.core.operational_warnings import OperationalWarnings
 from hummingbot.core.order_submission_guard import (
     SUPPORTED_CONNECTORS,
+    CancelledBeforeDispatch,
     IntentAdmissionBusy,
     MarketDataOrderWait,
     MarketReadinessBlocked,
@@ -135,6 +136,7 @@ class _SendConnection:
 
     def __init__(self):
         self.connection = None
+        self.confirmed_marker = None
 
     def take(self):
         connection, self.connection = self.connection, None
@@ -1659,10 +1661,11 @@ class BotOwnership:
                 mm = authority['mm_session']
                 session = {key: mm[key] for key in ('id', 'generation', 'status', 'started_at', 'expires_at', 'step_expires_at')}
                 owner = owner.where(BotState.mm_session.contains(session))
+        payload_hash = digest(data)
         transition = update(SubmissionAttempt).where(
             SubmissionAttempt.order_id == client_id, SubmissionAttempt.state == 'prepared',
             SubmissionAttempt.context == context, owner.exists(),
-        ).values(state='possibly_sent', payload_hash=digest(data), deadline_ms=deadline)
+        ).values(state='possibly_sent', payload_hash=payload_hash, deadline_ms=deadline)
 
         def write():
             try:
@@ -1694,6 +1697,8 @@ class BotOwnership:
                 raise MarketReadinessBlocked('final_send_storage_busy')
             await self.observe_state(identity_only=True)
             raise SessionSubmissionBlocked('Submission authority or its prepared order changed before the send marker.')
+        if changed == 1:
+            lease.confirmed_marker = (context, payload_hash, deadline)
         if cancelled is not None:
             raise cancelled
         if changed != 1:
@@ -2027,7 +2032,7 @@ class BotOwnership:
             raise SessionSubmissionBlocked("Order payload changed while reading send authority.")
         headers = dict(request.headers or {})
         scope = self.intent_scopes.get(client_id)
-        _, context, bootstrap_deadline = self._admit_order(
+        recorder, context, bootstrap_deadline = self._admit_order(
             row, connector, order, scope, cleanup, data=data, headers=headers)
         # OKX's documented expTime deadline also constrains a process paused
         # after this gate but before transport. It does not replace recovery.
@@ -2058,25 +2063,45 @@ class BotOwnership:
         if order is not None and getattr(order, '_managed_before_transport', False) is True:
             order._managed_before_transport = False
         outflow, bootstrap = self.spot_outflow, self.listing_bootstrap
-        with submission_timing('final_journal_ms'):
-            await self._record_send_attempt(client_id, data, expiry, context, row, lease, cleanup)
-        if request.data != payload:
-            raise SessionSubmissionBlocked("Order payload changed while committing the send marker.")
-        if cleanup is None and (self.spot_outflow is not outflow or self.listing_bootstrap is not bootstrap):
-            raise SessionSubmissionBlocked("Order admission policy changed while committing the send marker.")
-        if request.headers != headers:
-            raise SessionSubmissionBlocked("Order headers changed while committing the send marker.")
         try:
-            # Keep one database time base across all dispatch checks, including
-            # account observations refreshed while the marker was committing.
-            now = float(row['database_now']) + (time.monotonic() - observed_at)
-            if int(now * 1000) >= expiry:
-                raise SessionSubmissionBlocked("Order expired while committing the send marker.")
-            self._admit_order(dict(row, database_now=now), connector, order, scope, cleanup,
-                              data=data, dispatch_context=context)
-        except SubmissionBlocked as exc:
-            # Wait/refresh signals are only safe before the marker. Keep possibly_sent.
-            raise SessionSubmissionBlocked(str(exc)) from exc
+            with submission_timing('final_journal_ms'):
+                await self._record_send_attempt(client_id, data, expiry, context, row, lease, cleanup)
+            if request.data != payload:
+                raise SessionSubmissionBlocked("Order payload changed while committing the send marker.")
+            if cleanup is None and (self.spot_outflow is not outflow or self.listing_bootstrap is not bootstrap):
+                raise SessionSubmissionBlocked("Order admission policy changed while committing the send marker.")
+            if request.headers != headers:
+                raise SessionSubmissionBlocked("Order headers changed while committing the send marker.")
+            try:
+                # Keep one database time base across all dispatch checks, including
+                # account observations refreshed while the marker was committing.
+                now = float(row['database_now']) + (time.monotonic() - observed_at)
+                if int(now * 1000) >= expiry:
+                    raise SessionSubmissionBlocked("Order expired while committing the send marker.")
+                self._admit_order(dict(row, database_now=now), connector, order, scope, cleanup,
+                                  data=data, dispatch_context=context)
+            except SubmissionBlocked as exc:
+                # Wait/refresh signals are only safe before the marker. Never retry a marked identity.
+                raise SessionSubmissionBlocked(str(exc)) from exc
+        except (SubmissionBlocked, asyncio.CancelledError) as error:
+            # We are still inside before_rest, holding the final writer slot.
+            # A lost marker reply, another task or a restored attempt cannot
+            # supply this invocation's positive no-dispatch evidence.
+            if (lease.confirmed_marker is not None and cleanup is None
+                    and self._submission_order_tasks.get(id(order)) is asyncio.current_task()
+                    and getattr(order, '_local_submission_in_progress', False) is True
+                    and active_guard() is self and not self.lost and self._order_recorder() is recorder
+                    and connector.in_flight_orders.get(client_id) is order and order.is_pending_create
+                    and not order.exchange_order_id and not order.executed_amount_base
+                    and not order.executed_amount_quote and not order.order_fills):
+                cancelled = await recorder.reject_prepared_order(
+                    connector, client_id, undispatched_marker=lease.confirmed_marker)
+                self.sent_intents.discard(client_id)
+                self.unsent_rejections[client_id] = order
+                self._release_unsent_admission(client_id)
+                if cancelled is not None or isinstance(error, asyncio.CancelledError):
+                    raise CancelledBeforeDispatch(order) from error
+            raise
         return None
 
     def _check_mm_authority(self, row, scope, *, connector=None, order=None, submission=True):

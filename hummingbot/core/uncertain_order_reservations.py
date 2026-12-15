@@ -11,6 +11,12 @@ from hummingbot.core.order_submission_guard import MarketReadinessBlocked
 
 MAX_UNCERTAIN = 64
 MAX_RESIDENT = 64
+SELL_RECHECK_SECONDS = {
+    'uncertain_reservation_limit': 3,
+    'uncertain_fee_unavailable': 1,
+    'uncertain_balance_unavailable': 1,
+    'uncertain_base_reserved': 1,
+}
 ZERO = Decimal(0)
 
 
@@ -144,12 +150,19 @@ def authorize_cash_sell(connector, order, base_holds, *, now, max_age, proven_un
     # A cached terminal SELL may have executed after the balance sample. Its
     # debit must remain reserved until that account observation catches up.
     orders = tracker.all_fillable_orders if tracker is not None else connector.in_flight_orders
-    if len(orders) > MAX_RESIDENT:
+    # A burst of local denials must not exhaust the exposure budget for
+    # another 30 seconds. Only discount exact, still unfilled local proofs.
+    proven_unsent = proven_unsent or {}
+    if len(orders) > MAX_RESIDENT + len(proven_unsent):
         raise MarketReadinessBlocked('uncertain_reservation_limit')
+    count = 0
     for identity, resident in orders.items():
-        if ((proven_unsent or {}).get(identity) is resident and resident.is_done and not resident.exchange_order_id
+        if (proven_unsent.get(identity) is resident and resident.is_done and not resident.exchange_order_id
                 and resident.executed_amount_base == ZERO and not resident.order_fills):
-            continue  # Same-owner positive no-transport proof, not an inference from FAILED.
+            continue
+        count += 1
+        if count > MAX_RESIDENT:
+            raise MarketReadinessBlocked('uncertain_reservation_limit')
         if (identity != order.client_order_id and resident.trading_pair == order.trading_pair
                 and resident.trade_type == TradeType.SELL
                 and (not resident.is_done or resident.last_update_timestamp > stamp)):

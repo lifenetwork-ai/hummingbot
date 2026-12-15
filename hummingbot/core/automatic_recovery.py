@@ -39,7 +39,12 @@ from hummingbot.core.okx_fill_proof import (
     order_evidence,
     same_execution,
 )
-from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SessionSubmissionBlocked, SubmissionBlocked
+from hummingbot.core.order_submission_guard import (
+    MarketDataOrderWait,
+    MarketReadinessBlocked,
+    SessionSubmissionBlocked,
+    SubmissionBlocked,
+)
 from hummingbot.core.utils.read_retry import retry_after, transient_read
 from hummingbot.model.db_migration.postgres.errors import retryable_postgres_error
 from hummingbot.model.order import Order
@@ -352,6 +357,7 @@ class AutomaticOrderRecovery:
         self.quarantined = {}
         self.attempt_retry = {}
         self.venue_retry_at = {}
+        self._sell_waits = {}
 
     @staticmethod
     def idle_status(cold_recovery_supported=False):
@@ -360,6 +366,7 @@ class AutomaticOrderRecovery:
     def accept_committed_idle(self, status):
         self.status = status
         self.quarantined.clear()
+        self._sell_waits.clear()
         self.attempt_retry.clear()
         self.venue_retry_at.clear()
         self.bootstrap_orders.clear()
@@ -421,7 +428,35 @@ class AutomaticOrderRecovery:
                            order_id=pending[0]['order_id'])
         return True
 
+    def sell_wait_reason(self, pair):
+        wait = self._sell_waits.get(pair)
+        if wait is not None:
+            reason, until, identities = wait
+            if self.isolated and identities == self.quarantined.keys() and time.monotonic() < until:
+                return reason
+            del self._sell_waits[pair]
+        return None
+
     def authorize_isolated_order(self, connector, order, *, payload=None, authority=None, dispatch=False):
+        from hummingbot.core.data_type.common import TradeType
+        from hummingbot.core.uncertain_order_reservations import SELL_RECHECK_SECONDS
+
+        try:
+            self._authorize_isolated_order(connector, order, payload=payload, authority=authority, dispatch=dispatch)
+        except MarketReadinessBlocked as error:
+            reason = str(error)
+            if (not self.isolated or connector.name != 'okx' or order.trade_type != TradeType.SELL
+                    or reason not in SELL_RECHECK_SECONDS):
+                raise
+            # Throttle new proposals only. Other native orders must still
+            # prove their own terms, balance and fees at every boundary.
+            self._sell_waits[order.trading_pair] = (
+                reason, time.monotonic() + SELL_RECHECK_SECONDS[reason], frozenset(self.quarantined))
+            raise MarketDataOrderWait(reason) from error
+        if dispatch:
+            self._sell_waits.pop(order.trading_pair, None)
+
+    def _authorize_isolated_order(self, connector, order, *, payload, authority, dispatch):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.uncertain_order_reservations import authorize_cash_sell, cohort
         if authority is None:

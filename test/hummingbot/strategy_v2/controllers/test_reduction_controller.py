@@ -27,7 +27,7 @@ D = Decimal
 async def test_controller_tick_respects_scoped_recovery_without_leaking_queued_levels(monkeypatch):
     from hummingbot.core import order_submission_guard
 
-    recovery = SimpleNamespace(active=True, isolated=True)
+    recovery = SimpleNamespace(active=True, isolated=True, sell_wait_reason=lambda pair: None)
     owner = SimpleNamespace(scoped_recovery_enabled=True, automatic_recovery=recovery)
     monkeypatch.setattr(order_submission_guard, '_guard', owner)
     monkeypatch.setattr(order_submission_guard, 'postgres_requested', lambda: True)
@@ -44,6 +44,45 @@ async def test_controller_tick_respects_scoped_recovery_without_leaking_queued_l
     recovery.active = False
     assert any(effect(action.executor_config) == PositionAction.CLOSE
                for action in controller.determine_executor_actions())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['uncertain_reservation_limit', 'uncertain_fee_unavailable', 'uncertain_balance_unavailable'])
+async def test_scoped_sell_wait_returns_to_controller_without_retrying_each_tick(monkeypatch, reason):
+    from hummingbot.core import order_submission_guard
+    from hummingbot.core.automatic_recovery import AutomaticOrderRecovery
+    from hummingbot.core.order_submission_guard import MarketDataOrderWait, MarketReadinessBlocked
+
+    owner = SimpleNamespace(scoped_recovery_enabled=True)
+    recovery = owner.automatic_recovery = AutomaticOrderRecovery(owner)
+    recovery.status.update(phase='reconciling', cold_recovery_supported=True)
+    recovery.quarantined = {'old': {}}
+    monkeypatch.setattr(order_submission_guard, '_guard', owner)
+    monkeypatch.setattr(order_submission_guard, 'postgres_requested', lambda: True)
+    spot, _ = make_controller(configuration())
+    await spot.update_processed_data()
+    pair = spot.config.trading_pair
+    order = SimpleNamespace(trading_pair=pair, trade_type=TradeType.SELL)
+    now = 100
+    monkeypatch.setattr('hummingbot.core.automatic_recovery.time', SimpleNamespace(monotonic=lambda: now))
+
+    def denied(*args, **kwargs):
+        raise MarketReadinessBlocked(reason)
+
+    monkeypatch.setattr(recovery, '_authorize_isolated_order', denied)
+    with pytest.raises(MarketDataOrderWait, match=reason):
+        recovery.authorize_isolated_order(SimpleNamespace(name='okx'), order)
+    assert recovery.sell_wait_reason('OTHER-USDT') is None
+    for _ in range(10):
+        assert spot.determine_executor_actions() == []
+        assert spot.quote_diagnostics['reasons'] == {'BUY': ['uncertain_order_risk_paused'], 'SELL': [reason]}
+    now += 10
+    resumed = spot.determine_executor_actions()
+    assert resumed and all(action.executor_config.side == TradeType.SELL for action in resumed)
+    with pytest.raises(MarketDataOrderWait):
+        recovery.authorize_isolated_order(SimpleNamespace(name='okx'), order)
+    recovery.accept_committed_idle(recovery.idle_status())
+    assert recovery.sell_wait_reason(pair) is None
 
 
 def maker(long='0', short='0', *, levels=1, **updates):

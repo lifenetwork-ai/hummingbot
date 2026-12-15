@@ -469,7 +469,17 @@ credentials, and the immutable original fee reservation recorded before send.
 An uncertain cash SELL reserves its full possible base debit, including fees,
 without making its potential quote proceeds available.
 All new BUY and Perpetual mutations remain paused. Unknown client IDs survive
-Stop and owner handoff; neither50013 nor51603 releases their reservations.
+Stop and owner handoff. Neither 50013 nor 51603 releases their reservations.
+
+The 64-order resident limit still counts active, lost and cached orders
+across pairs. It excludes only the original terminal object with positive
+local no-send evidence, no exchange ID and no fills. The tracker keeps the
+object so late evidence restores its place in the count. A reservation
+limit pauses new Spot SELL proposals for that pair for three seconds.
+Missing fees, stale balances and insufficient unreserved base trigger a
+one-second wait. The dashboard reports the blocking reason. Each retry
+requires fresh admission, and a new recovery cohort discards the wait.
+
 Legacy/unsupported effects retain the ordinary shared-account pause. This mode
 keeps startup/live available while readiness stays degraded503 and exact native
 proof runs in background. It does not change risk stops or allow unchecked
@@ -650,8 +660,14 @@ Use it for both request expiry and balance freshness, with no extra SQL.
 Only the exact pending order being dispatched is excluded from its own
 depth calculation during that check. A tracker entry with the same ID
 still counts if it is a different object. The exclusion expires on exit.
-If authority changes during commit, retain `possibly_sent` for reconciliation.
-A wait or refresh at this point must never retry the send.
+If a native create is blocked or cancelled before REST dispatch, only
+that same task can retire its own confirmed marker while it still holds
+the final writer slot. The recorder fences ownership, matches the context,
+payload hash and deadline, and checks for conflicting order, receipt and
+fill evidence before recording a local failure. A lost commit reply, lost
+ownership or conflicting evidence still requires reconciliation. A restart
+cannot reconstruct local no-send proof from a missing order on OKX.
+Never retry a marked identity.
 
 Disconnect closes require the stopped owner's durable cleanup scope.
 After reading that scope, the service rechecks the resident order and
