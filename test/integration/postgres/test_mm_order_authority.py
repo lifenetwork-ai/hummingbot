@@ -194,3 +194,27 @@ def test_native_creator_retires_only_its_own_confirmed_marker_on_handoff(owned, 
         attempt = db.get(SubmissionAttempt, order.client_order_id)
         assert attempt.state == 'rejected' and attempt.receipt is None
         assert attempt.payload_hash and attempt.deadline_ms
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(owned, monkeypatch, side):
+    _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
+    rest, transport = assistant()
+    asset = 'USDT' if side == TradeType.BUY else order.trading_pair.split('-')[0]
+    connector.account_balance_observations = {
+        token: dict(cash_balance=Decimal('10000'), available_cash=Decimal('10000'), observed_at=time.time())
+        for token in order.trading_pair.split('-')}
+    commit = owned.owner._record_send_attempt
+
+    async def freeze(*args, **kwargs):
+        await commit(*args, **kwargs)
+        connector.account_balance_observations[asset]['available_cash'] = Decimal(0)
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', freeze)
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode='json')):
+        owned.owner.before_order(connector, order)
+        with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
+            owned.loop.run_until_complete(send(rest, data))
+    transport.call.assert_not_awaited()
+    assert connector.account_balance_observations[asset]['available_cash'] == 0

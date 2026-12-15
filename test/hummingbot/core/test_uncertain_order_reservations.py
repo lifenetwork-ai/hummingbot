@@ -33,7 +33,9 @@ def native(amount='.2', identity='new'):
 
 
 def connector(cash='.5'):
-    return SimpleNamespace(name='okx', account_balance_observations={'BTC': {'observed_at': 100, 'cash_balance': D(cash)}},
+    wallet = dict(observed_at=100, cash_balance=D(cash), available_cash=D(cash))
+    return SimpleNamespace(name='okx', account_balance_observations={'BTC': wallet},
+                           balance_observation_times={'BTC': (100000, 100000)},
                            get_available_balance=lambda _: D(cash), in_flight_orders={},
                            get_fee=Mock(return_value=DeductedFromReturnsTradeFee(percent=D('.001'))))
 
@@ -198,6 +200,11 @@ def test_terminal_sell_debit_remains_reserved_until_balance_covers_it():
     with pytest.raises(MarketReadinessBlocked, match='uncertain_base_reserved'):
         authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5)
     exchange.account_balance_observations['BTC']['observed_at'] = 102
+    for venue_ms in (None, 100000, 101000):
+        exchange.balance_observation_times['BTC'] = (100000, venue_ms)
+        with pytest.raises(MarketReadinessBlocked, match='uncertain_base_reserved'):
+            authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5)
+    exchange.balance_observation_times['BTC'] = (102000, 102000)
     authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5)
 
 
@@ -293,3 +300,11 @@ def test_proven_rejections_cannot_fill_resident_budget_or_mask_late_evidence(sou
     rejected['0'].exchange_order_id = 'late'
     with pytest.raises(MarketReadinessBlocked, match='uncertain_reservation_limit'):
         authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, owner=owner)
+
+
+@pytest.mark.parametrize('available', [None, 'NaN', '-1', '.01'])
+def test_scoped_sell_cannot_spend_frozen_or_unverified_cash(available):
+    exchange = connector()
+    exchange.account_balance_observations['BTC']['available_cash'] = available
+    with pytest.raises(MarketReadinessBlocked):
+        authorize_cash_sell(exchange, native(), {'BTC': D('.1')}, now=101, max_age=5)

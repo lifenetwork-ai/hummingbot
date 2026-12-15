@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from hummingbot.client.config.runtime_config import postgres_requested
+from hummingbot.core.balance_verifier import BalanceVerifier
 from hummingbot.core.engine_diagnostics import trace_runtime
 
 _guard = None
@@ -30,6 +31,7 @@ class AdmissionSnapshot:
     controllers: tuple | None = None
     reductions: dict = field(default_factory=dict)
     dispatch: bool = False
+    balances: dict = field(default_factory=dict)
 
     def resolve(self, load, connector, pair):
         if self.controllers is None:
@@ -57,7 +59,19 @@ def admission_snapshot(order, *, dispatch=False):
         scope.order = None
         scope.controllers = None
         scope.reductions.clear()
+        scope.balances.clear()
         _admission.reset(token)
+
+
+def admission_balance(connector, asset):
+    """Never reuse a pre-commit wallet sample for the final dispatch check."""
+    scope = _admission.get()
+    if scope is None or scope.order is None:
+        return BalanceVerifier.capture(connector, asset, admission=True)
+    key = (id(connector), asset)
+    if key not in scope.balances:
+        scope.balances[key] = BalanceVerifier.capture(connector, asset, admission=True)
+    return scope.balances[key]
 
 
 def current_dispatch_order():

@@ -695,7 +695,8 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, canc
         # The cancelled SELL remains fillable in the tracker cache. Its local
         # no-send proof must free enough base for a funded replacement.
         now = time.time()
-        native.market.account_balance_observations['LIFE'] = dict(observed_at=now, cash_balance=Decimal('1.01'))
+        native.market.account_balance_observations['LIFE'] = dict(
+            observed_at=now, cash_balance=Decimal('1.01'), available_cash=Decimal('1.01'))
         native.market._account_available_balances['LIFE'] = Decimal('1.01')
         replacement = InFlightOrder('replacement', 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.SELL,
                                     Decimal('1'), now, Decimal('10'))

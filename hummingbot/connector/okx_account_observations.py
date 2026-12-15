@@ -8,7 +8,8 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from time import monotonic_ns
-from typing import NamedTuple
+from types import MappingProxyType
+from typing import Mapping, NamedTuple
 
 
 class PositionConfirmation(NamedTuple):
@@ -23,7 +24,11 @@ class BalanceSnapshot:
     observed_at: float | None = None
     currencies: frozenset[str] = frozenset()
     read_started_ns: int = 0
-    confirmed_times: dict[str, int] = field(default_factory=dict)
+    confirmed_times: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self):
+        object.__setattr__(self, 'currencies', frozenset(self.currencies))
+        object.__setattr__(self, 'confirmed_times', MappingProxyType(dict(self.confirmed_times)))
 
     def confirms_zero(self, asset, fill_ms, now, max_age, received_ns):
         return (asset not in self.currencies and self.observed_at is not None
@@ -70,6 +75,15 @@ def optional_decimal(value):
         return None
 
 
+def _wallet_amount(value):
+    if value is None or value == '':
+        return None
+    amount = optional_decimal(value)
+    if amount is None:
+        raise ValueError('Invalid OKX wallet amount')
+    return amount
+
+
 def venue_update_ms(details, field='uTime'):
     value = str(details.get(field, ''))
     if len(value) <= 19 and value.isascii() and value.isdigit():
@@ -105,7 +119,26 @@ async def refresh_account_balances(connector, request):
         record_account_equity(connector, account)
 
 
-def _merge_balance_snapshot(connector, details, before, snapshot_ms, started_ns):
+@dataclass(slots=True)
+class _WalletUpdate:
+    """Stage a full response against the latest WS state, without publishing individual rows."""
+    name: str
+    _account_update_ms: int
+    balance_snapshot: BalanceSnapshot
+    frozen_quote_observation: tuple | None
+    _account_balances: dict
+    _account_available_balances: dict
+    account_balance_observations: dict
+    balance_observation_times: dict
+
+
+def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
+    # Each accepted currency replaces its whole observation. Shallow copies
+    # preserve the identity checks for private updates during the REST read.
+    connector = _WalletUpdate(
+        live.name, live._account_update_ms, live.balance_snapshot, live.frozen_quote_observation,
+        live._account_balances.copy(), live._account_available_balances.copy(),
+        live.account_balance_observations.copy(), live.balance_observation_times.copy())
     observations = connector.account_balance_observations
     newer_account = snapshot_ms is not None and connector._account_update_ms > snapshot_ms
 
@@ -150,7 +183,17 @@ def _merge_balance_snapshot(connector, details, before, snapshot_ms, started_ns)
     connector.balance_snapshot = BalanceSnapshot(snapshot_ms or connector.balance_snapshot.venue_ms,
                                                  time.time() if snapshot_ms is not None else None, present,
                                                  started_ns, confirmed)
-    _notify_balance_update(connector)
+    # No await or notification until every balance and confirmation is ready.
+    # Controllers can hold references to these maps across refreshes.
+    for current, updated in ((live._account_balances, connector._account_balances),
+                             (live._account_available_balances, connector._account_available_balances),
+                             (live.account_balance_observations, connector.account_balance_observations),
+                             (live.balance_observation_times, connector.balance_observation_times)):
+        current.clear()
+        current.update(updated)
+    live.frozen_quote_observation = connector.frozen_quote_observation
+    live.balance_snapshot = connector.balance_snapshot
+    _notify_balance_update(live)
 
 
 def apply_private_account_update(connector, account):
@@ -210,21 +253,22 @@ def apply_balance_detail(connector, details, *, snapshot_ms=None, event_ms=None,
         if absent_through and (present_at is None or present_at < absent_through or
                                present_at == absent_through and (snapshot_ms or 0) <= absent_through):
             return False
-    if details['eq'] and details['availEq']:
-        total, available = Decimal(details['eq']), Decimal(details['availEq'])
-    else:
-        available = Decimal(details['availBal'])
-        total = available + Decimal(details['frozenBal'])
-    if not total.is_finite() or not available.is_finite():
-        raise ValueError('Non-finite OKX balance')
     observation = {
-        "cash_balance": optional_decimal(details.get("cashBal")),
-        "available_cash": optional_decimal(details.get("availBal")),
-        "equity": optional_decimal(details.get("eq")),
-        "available_equity": optional_decimal(details.get("availEq")),
+        "cash_balance": _wallet_amount(details.get("cashBal")),
+        "available_cash": _wallet_amount(details.get("availBal")),
+        "equity": _wallet_amount(details['eq']),
+        "available_equity": _wallet_amount(details['availEq']),
     }
-    frozen_field = 'ordFrozen' if connector.name == 'okx_perpetual' else 'frozenBal'
-    frozen = optional_decimal(details.get(frozen_field)) if asset == 'USDT' else None
+    total, available = observation['equity'], observation['available_equity']
+    frozen_balance = _wallet_amount(details.get('frozenBal'))
+    if total is None or available is None:
+        available = observation['available_cash']
+        if available is None or frozen_balance is None:
+            raise ValueError('Incomplete OKX wallet amounts')
+        total = available + frozen_balance
+    frozen = None
+    if asset == 'USDT':
+        frozen = _wallet_amount(details.get('ordFrozen')) if connector.name == 'okx_perpetual' else frozen_balance
     frozen_observation = (frozen, native_ms) if frozen is not None and native_ms else None
     signed_tie = native_ms is not None and native_ms == snapshot.confirmed_times.get(asset) == previous_ms
     if require_match or (snapshot_ms is None and signed_tie):

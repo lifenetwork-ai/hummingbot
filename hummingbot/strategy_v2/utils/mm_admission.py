@@ -4,15 +4,21 @@ from decimal import Decimal
 from typing import Optional
 
 from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.order_submission_guard import admission_balance
 
 ZERO = Decimal(0)
 
 
-def available_quote(connector):
-    balance = Decimal(str(connector.get_available_balance('USDT')))
-    if not balance.is_finite() or balance < 0:
-        raise ValueError('account_balance_unavailable')
-    return balance
+def available_quote(connector, *, spot=None):
+    if spot is None:
+        spot = getattr(connector, 'name', None) == 'okx'
+    return admission_balance(connector, 'USDT').spendable(spot=spot)
+
+
+def entry_funds(connector, pair, *, spot):
+    quote = available_quote(connector, spot=spot)
+    base = admission_balance(connector, pair.split('-')[0]).spendable(spot=True) if spot else ZERO
+    return quote, base
 
 
 def quote_collateral(notional, leverage, *, closing_fee=None):

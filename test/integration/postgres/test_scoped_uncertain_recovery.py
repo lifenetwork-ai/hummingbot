@@ -50,6 +50,24 @@ def isolate(context, exchange, recorder):
     observe_cash(exchange, 'BTC', '.5', observed_at)
 
 
+def assert_wallet_gate(owner, exchange):
+    # The same wallet and reservation must yield the same decision after handoff.
+    candidate = InFlightOrder('wallet-check', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.SELL,
+                              Decimal('.1'), time.time(), Decimal('100'))
+    for available in ('.01', '.5'):
+        now = float(owner.check_owner()['database_now'])
+        with patch('hummingbot.connector.okx_account_observations.time') as clock:
+            clock.time.return_value = now
+            exchange._update_balance_from_details(dict(
+                ccy='BTC', cashBal='.5', eq='.5', availEq='.5', availBal=available,
+                frozenBal=str(Decimal('.5') - Decimal(available)), uTime=str(int(now * 1000))))
+        if available == '.01':
+            with pytest.raises(MarketReadinessBlocked, match='uncertain_base_reserved'):
+                owner.automatic_recovery.authorize_isolated_order(exchange, candidate)
+        else:
+            owner.automatic_recovery.authorize_isolated_order(exchange, candidate)
+
+
 def test_busy_order_keeps_reservation_and_does_not_close_all_admission(managed_native):
     context, exchange, recorder, transport = managed_native
     isolate(context, exchange, recorder)
@@ -141,6 +159,7 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
 
     context, exchange, recorder, transport = rotation_order
     isolate(context, exchange, recorder)
+    assert_wallet_gate(context.owner, exchange)
     started = time.time() - 360
     context.owner._mutate_recovery(lambda state: state['automatic_recovery'].update(started_at=started))
     with context.engine.begin() as db:
@@ -174,6 +193,7 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
                 patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []})):
             context.loop.run_until_complete(restore_and_poll())
         assert recovery.isolated
+        assert_wallet_gate(successor, exchange)
         status = recovery.status
         assert status['started_at'] <= started
         assert status['operator_required'] and status['order_id'] == 'auto-order'
@@ -193,7 +213,7 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
 @pytest.mark.parametrize('rotation_order', [TradeType.BUY, TradeType.SELL], ids=['buy', 'sell'], indirect=True)
 @pytest.mark.parametrize('changed_after_auth', [
     False, True, 'payload', 'stale_balance', 'fee', 'bound', 'stop', 'risk', 'key', 'binding',
-    'cash_during_marker', 'aged_during_marker', 'renewed_during_marker', 'expired_during_marker',
+    'cash_during_marker', 'frozen_during_marker', 'aged_during_marker', 'renewed_during_marker', 'expired_during_marker',
 ])
 def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_order, changed_after_auth, monkeypatch):
     import asyncio
@@ -260,6 +280,14 @@ def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_
 
         async def interrupt(identity, payload, deadline, prepared, authority, *args):
             await commit(identity, payload, deadline, prepared, authority, *args)
+            if changed_after_auth == 'frozen_during_marker':
+                # Equity stays unchanged, but only .01 BTC remains spendable.
+                with patch('hummingbot.connector.okx_account_observations.time') as clock:
+                    clock.time.return_value = float(authority['database_now'])
+                    exchange._update_balance_from_details(dict(
+                        ccy='BTC', cashBal='.5', eq='.5', availEq='.5', availBal='.01', frozenBal='.49',
+                        uTime=str(exchange.balance_observation_times['BTC'][0] + 1)))
+                return
             if changed_after_auth == 'cash_during_marker':
                 exchange._account_available_balances['BTC'] = Decimal('0')
                 return

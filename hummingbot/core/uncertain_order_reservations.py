@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee
-from hummingbot.core.order_submission_guard import MarketReadinessBlocked, has_rejection_proof
+from hummingbot.core.order_submission_guard import MarketReadinessBlocked, admission_balance, has_rejection_proof
 
 MAX_UNCERTAIN = 64
 MAX_RESIDENT = 64
@@ -139,12 +139,13 @@ def authorize_cash_sell(connector, order, base_holds, *, now, max_age, owner=Non
             or order.trading_pair.split('-')[0] in ('', 'USDT')):
         raise MarketReadinessBlocked('uncertain_order_risk_paused')
     base = order.trading_pair.split('-')[0]
-    observation = connector.account_balance_observations.get(base, {})
-    stamp = observation.get('observed_at')
-    if (not isinstance(stamp, (float, int)) or isinstance(stamp, bool)
-            or not 0 <= now - stamp <= max_age):
+    balance = admission_balance(connector, base)
+    if not balance.fresh(now, max_age):
         raise MarketReadinessBlocked('uncertain_balance_unavailable')
-    cash = min(number(observation.get('cash_balance')), number(connector.get_available_balance(base)))
+    try:
+        cash = balance.spendable(spot=True, require_cash=True)
+    except ValueError:
+        raise MarketReadinessBlocked('uncertain_balance_unavailable') from None
     reserved = base_holds.get(base, ZERO)
     tracker = getattr(connector, '_order_tracker', None)
     # A cached terminal SELL may have executed after the balance sample. Its
@@ -164,7 +165,8 @@ def authorize_cash_sell(connector, order, base_holds, *, now, max_age, owner=Non
             raise MarketReadinessBlocked('uncertain_reservation_limit')
         if (identity != order.client_order_id and resident.trading_pair == order.trading_pair
                 and resident.trade_type == TradeType.SELL
-                and (not resident.is_done or resident.last_update_timestamp > stamp)):
+                and (not resident.is_done or not balance.covers(
+                    resident.last_update_timestamp, getattr(resident, 'last_fill_received_ns', 0)))):
             if getattr(resident, '_cash_sell_reserved_base', None) is None:
                 raise MarketReadinessBlocked('uncertain_fee_unavailable')
             # Reserve the whole native amount, including unacknowledged creates.

@@ -430,3 +430,36 @@ async def test_ws_balance_records_current_total_and_clears_absent_equity(connect
     assert connector.get_balance('USDT') == Decimal('120')
     await private_account_update(connector, dict(details=[detail()]))
     assert connector.account_equity_observation is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('invalid', [
+    {'eq': 'invalid'}, {'availBal': 'invalid'}, {'cashBal': 'NaN'},
+    {'eq': '', 'availEq': 'invalid'}, {'eq': 'Infinity', 'availEq': ''},
+    {'frozenBal': 'NaN', 'ordFrozen': 'NaN'},
+])
+async def test_invalid_full_wallet_never_publishes_a_partial_generation(connector, invalid):
+    await read_wallet(connector, 1000, cash('BTC', '.1', 1000), cash('USDT', 100, 1000))
+    before = connector.balance_snapshot
+    rows = connector.account_balance_observations.copy()
+    connector.account_balance_update_event = asyncio.Event()
+    broken = cash('USDT', 20, 2000)
+    broken.update(invalid)
+    with pytest.raises((ValueError, ArithmeticError)):
+        await read_wallet(connector, 2000, cash('BTC', 1, 2000), broken)
+    assert connector.balance_snapshot is before
+    assert connector.account_balance_observations == rows
+    assert connector.get_available_balance('BTC') == Decimal('.1')
+    assert connector.balance_observation_times['BTC'] == (1000, 1000)
+    assert not connector.account_balance_update_event.is_set()
+    await read_wallet(connector, 2001, cash('BTC', 1, 2001), cash('USDT', 20, 2001))
+    assert connector.get_available_balance('BTC') == 1
+    assert connector.get_available_balance('USDT') == 20
+    assert connector.account_balance_update_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_signed_confirmation_map_is_immutable(connector):
+    await read_wallet(connector, 1000, cash('BTC', 1, 1000))
+    with pytest.raises(TypeError):
+        connector.balance_snapshot.confirmed_times['BTC'] = 2000

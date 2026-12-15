@@ -485,6 +485,15 @@ without making its potential quote proceeds available.
 All new BUY and Perpetual mutations remain paused. Unknown client IDs survive
 Stop and owner handoff. Neither 50013 nor 51603 releases their reservations.
 
+Each admission check captures one immutable balance per connector and currency.
+Dispatch captures balances again after the send marker commits. For OKX Spot,
+the spending ceiling is the lowest of the engine limit, cash balance and
+available cash. Perpetual orders use the margin limit. A malformed REST
+currency row prevents publication of the new wallet. A late local receipt
+cannot release a cached SELL reservation on its own. The currency update
+must cover the execution on OKX. For an equal millisecond, the signed read
+must confirm that currency timestamp and have started after the fill arrived.
+
 The 64-order resident limit still counts active, lost and cached orders
 across pairs. The owner can exclude the exact terminal order if it proved
 the request never left the process or committed a matching OKX rejection.

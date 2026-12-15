@@ -11,8 +11,8 @@ from async_timeout import timeout
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from controllers.market_making import pmm_simple
-from hummingbot.connector.okx_account_observations import BalanceSnapshot, PositionConfirmation
 from hummingbot.connector.okx_order_status import price_recently_rejected
+from hummingbot.core.balance_verifier import BalanceVerifier, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
@@ -22,6 +22,7 @@ from hummingbot.core.engine_diagnostics import (
     trace_runtime,
 )
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
+from hummingbot.core.order_submission_guard import admission_balance
 from hummingbot.core.position_scope import validate_initial_positions
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
@@ -30,7 +31,7 @@ from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.utils.inventory_skew import InventorySkewConfig, inventory_skew_ratios
 from hummingbot.strategy_v2.utils.listing_bootstrap import ListingBootstrap
-from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, available_quote
+from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, entry_funds
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig, prepare_natr
 from hummingbot.strategy_v2.utils.perpetual_reduction import InventoryReductionConfig, PerpetualExposureBudget
 from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import PerpetualReductionMixin, quote_effect, quote_price
@@ -639,28 +640,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         base_asset = self.config.trading_pair.split("-")[0]
-        # Existing mandatory engine balances still fence admission. Optional
-        # cash metadata/ratio failures below must not conceal corrupt balances.
-        balances = [Decimal(str(connector.get_balance(asset))) for asset in (base_asset, "USDT")]
-        if any(not value.is_finite() or value < 0 for value in balances):
-            raise ValueError("account_balance_unavailable")
-        now = self.market_data_provider.time()
         from hummingbot.connector.exchange_py_base import ExchangePyBase
-        maximum_age = 2 * ExchangePyBase.LONG_POLL_INTERVAL
-        observations = getattr(connector, "account_balance_observations", {})
-        # A known stale account observation invalidates its engine balance too.
-        # Absent optional cash metadata alone still permits neutral fallback.
-        if isinstance(observations, dict):
-            for asset in (base_asset, "USDT"):
-                snapshot = observations.get(asset)
-                stamp = snapshot.get("observed_at") if isinstance(snapshot, dict) else None
-                if stamp is not None:
-                    try:
-                        fresh = -1 <= now - float(stamp) <= maximum_age
-                    except (ValueError, TypeError, OverflowError):
-                        fresh = False
-                    if not fresh:
-                        raise ValueError("account_balance_unavailable")
+        now = self.market_data_provider.time()
+        cash = inventory_cash(connector, (base_asset, "USDT"), now, 2 * ExchangePyBase.LONG_POLL_INTERVAL)
         self._inventory_status = dict(state="neutral", reason_code="inventory_skew_unavailable",
                                       scope="account_cash", base_pct=None, valuation_price=None, cash_quote=None, base_cash=None,
                                       range_mode="portfolio_pct" if self.config.inventory_skew.inventory_range_pct is not None else "order_size",
@@ -668,14 +650,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                       buy_multiplier=Decimal("1"), sell_multiplier=Decimal("1"), budget_scale=Decimal("1"),
                                       balance_observed_at=None, evaluated_at=now)
         try:
-            observations = connector.account_balance_observations
-            base, quote = observations[base_asset], observations["USDT"]
-            # Reuse the connector's normal 120s REST fallback cadence; a quiet
-            # account must not become stale on a ten-second market-price timer.
-            stamps = [float(value["observed_at"]) for value in (base, quote)]
-            if any(not -1 <= now - stamp <= maximum_age for stamp in stamps):
-                raise ValueError("Inventory cash observations are stale")
-            base, quote = Decimal(str(base["cash_balance"])), Decimal(str(quote["cash_balance"]))
+            if cash is None:
+                raise ValueError("Inventory cash observations are unavailable")
+            (base, quote), observed_at = cash
             price = self._inventory_valuation_price(guard_status)
             levels = [(level, self.get_trade_type_from_level_id(level), *self._baseline_price_and_amount(level))
                       for level in self.get_not_active_levels_ids([])]
@@ -693,7 +670,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._inventory_status.update(state="active", reason_code=None, base_pct=base * price / portfolio_value,
                                           inventory_range_pct=min(base_range * price / portfolio_value, Decimal('.5')),
                                           valuation_price=price, cash_quote=quote, base_cash=base, buy_multiplier=buy, sell_multiplier=sell,
-                                          budget_scale=scale, balance_observed_at=min(stamps))
+                                          budget_scale=scale, balance_observed_at=observed_at)
             if self._inside_sell_band():
                 self._inventory_floor = self._minimum_spot_plan(connector, levels)
         except Exception:
@@ -1083,78 +1060,23 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def _entry_account_covers_fill(self, executor, fill_at, received_ns=0, trade_id=None):
         now = self.market_data_provider.time()
 
-        def fresh(observation):
-            stamp = observation.get('observed_at') if isinstance(observation, dict) else None
-            return (isinstance(stamp, (float, int)) and not isinstance(stamp, bool) and math.isfinite(stamp)
-                    and stamp >= fill_at and 0 <= now - stamp <= self.config.max_data_age_seconds)
-
         if not isinstance(fill_at, (float, int)) or isinstance(fill_at, bool) or not math.isfinite(fill_at) or fill_at <= 0:
             return False
         if type(received_ns) is not int:
             received_ns = 0
-        fill_ms = fill_at * 1000
-        nearest = round(fill_ms)
-        if abs(fill_ms - nearest) <= math.ulp(fill_ms):
-            fill_ms = nearest  # Both historical float encodings of an OKX millisecond compare equally.
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-
-        def wait_for_read():
-            request = getattr(connector, 'request_fill_confirmation', None)
-            if received_ns > 0 and callable(request):
-                request(received_ns)
-            return False
-
+        pair, max_age = self.config.trading_pair, self.config.max_data_age_seconds
         if self.config.connector_name == 'okx':
-            observations = connector.account_balance_observations
-            if not isinstance(observations, dict):
-                return False
-            times = getattr(connector, 'balance_observation_times', None)
-            if not isinstance(times, dict):
-                return wait_for_read()
-            snapshot = getattr(connector, 'balance_snapshot', None)
-            base, quote = self.config.trading_pair.split('-')
-            for asset, spending_side in ((base, TradeType.SELL), (quote, TradeType.BUY)):
-                observation = observations.get(asset)
-                if observation is None and getattr(getattr(executor, 'config', None), 'side', None) == spending_side:
-                    if isinstance(snapshot, BalanceSnapshot) and snapshot.confirms_zero(
-                            asset, fill_ms, now, self.config.max_data_age_seconds, received_ns):
-                        continue
-                    if isinstance(snapshot, BalanceSnapshot) and fill_ms == snapshot.venue_ms:
-                        return wait_for_read()
-                if not fresh(observation):
-                    return wait_for_read()
-                _, confirmed_ms = times.get(asset, (None, None))
-                if confirmed_ms is None or fill_ms > confirmed_ms:
-                    return wait_for_read()
-                if confirmed_ms == fill_ms and not (
-                        isinstance(snapshot, BalanceSnapshot) and 0 < received_ns < snapshot.read_started_ns
-                        and snapshot.confirmed_times.get(asset) == fill_ms):
-                    return wait_for_read()
-                cash = observation.get('cash_balance')
-                if not isinstance(cash, Decimal) or not cash.is_finite() or cash < 0:
-                    return False
-            return True
-        side = PositionSide.LONG if executor.config.side == TradeType.BUY else PositionSide.SHORT
-        observations = connector.position_observations
-        if not isinstance(observations, dict):
-            return False
-        keys = [key for key, position in connector.account_positions.items()
-                if position.trading_pair == self.config.trading_pair and position.position_side == side
-                and observations.get(key, {}).get('margin_mode') == 'cross']
-        if len(keys) != 1 or not fresh(observations[keys[0]]):
-            return wait_for_read()
-        key = keys[0]
-        native_ms = connector.position_update_ms.get(key)
-        if type(native_ms) is not int or native_ms < fill_ms:
-            return wait_for_read()
-        confirmation = connector.position_fill_confirmations.get(key)
-        if isinstance(confirmation, PositionConfirmation) and type(trade_id) is int and confirmation.trade_id is not None:
-            return confirmation.trade_id >= trade_id or wait_for_read()
-        if native_ms > fill_ms:
-            return True
-        if isinstance(confirmation, PositionConfirmation) and 0 < received_ns < confirmation.read_started_ns:
-            return True
-        return wait_for_read()
+            side = getattr(getattr(executor, 'config', None), 'side', None)
+            covered = BalanceVerifier.spot_covers_fill(connector, pair, side, fill_at, received_ns, now, max_age)
+        else:
+            side = PositionSide.LONG if executor.config.side == TradeType.BUY else PositionSide.SHORT
+            covered = BalanceVerifier.position_covers_fill(connector, pair, side, fill_at, received_ns, trade_id, now, max_age)
+        if not covered and received_ns > 0:
+            request = getattr(connector, 'request_fill_confirmation', None)
+            if callable(request):
+                request(received_ns)
+        return covered
 
     def _resting_quote_amount(self, executor):
         # Only quote validity uses the acknowledged remainder. Account exposure
@@ -1299,12 +1221,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         spot = self.config.connector_name == 'okx'
         try:
-            quote = available_quote(connector)
+            quote, base = entry_funds(connector, self.config.trading_pair, spot=spot)
         except ValueError:
-            self._quote_reason('account_balance_unavailable')
-            return None
-        base = Decimal(str(connector.get_available_balance(self.config.trading_pair.split('-')[0]))) if spot else Decimal(0)
-        if not base.is_finite() or base < 0:
             self._quote_reason('account_balance_unavailable')
             return None
         defense = self._spread_policy.defense is not None
@@ -1547,12 +1465,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def frozen_opening_collateral(self, reduction_state=None):
         """Return proven working-order collateral and its account-wide USDT ceiling."""
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-        observation = getattr(connector, 'frozen_quote_observation', None)
-        if not isinstance(observation, tuple):
+        observation = admission_balance(connector, 'USDT').frozen_collateral()
+        if observation is None:
             return Decimal(0), Decimal(0)
         frozen, updated = observation
-        if frozen <= 0:
-            return Decimal(0), Decimal(0)
         if reduction_state is None:
             residents = ((e.config, (getattr(e, 'custom_info', None) or {}).get('order_ids'), None)
                          for e in self.executors_info if e.is_active and not e.is_trading)
