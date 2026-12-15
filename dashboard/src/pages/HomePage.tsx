@@ -3,7 +3,7 @@ import { useCallback, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { useOverviewController } from '../features/overview/useOverviewController'
 import { useOperationalContext } from '../features/operational-context/useOperationalContext'
-import { AutomaticRecoveryCard } from '../features/overview/AutomaticRecoveryCard'
+import { LiveAutomaticRecoveryCard } from '../features/overview/AutomaticRecoveryCard'
 import { CapitalRiskCard, RiskLimitsList } from '../features/overview/CapitalRiskCard'
 import { DataSourceErrorBanner } from '../features/overview/DataSourceErrorBanner'
 import { CurrentOperation } from '../features/overview/CurrentOperation'
@@ -12,7 +12,7 @@ import { LiquidityVerdictCard, type DetailMode } from '../features/overview/Liqu
 import { MandateBar } from '../features/overview/MandateBar'
 import { NoSessionNotice } from '../features/overview/NoSessionNotice'
 import { OperatorAttentionBanner } from '../features/overview/OperatorAttentionBanner'
-import { OperationalDiagnosticsCard } from '../features/overview/OperationalDiagnosticsCard'
+import { LiveOperationalDiagnosticsCard } from '../features/overview/OperationalDiagnosticsCard'
 import { OverviewKpiStripV2 } from '../features/overview/OverviewKpiStripV2'
 import { ProfileExplorerDialog } from '../features/overview/ProfileExplorerDialog'
 import { RiskGuardsCard } from '../features/overview/RiskGuardsCard'
@@ -27,6 +27,7 @@ export function HomePage() {
   const [riskGuardsOpen, setRiskGuardsOpen] = useState(false)
   const closeRiskGuards = useCallback(() => setRiskGuardsOpen(false), [])
   const [profileExplorerOpen, setProfileExplorerOpen] = useState(false)
+  const closeProfileExplorer = useCallback(() => setProfileExplorerOpen(false), [])
 
   const [quoteMarket, setQuoteMarket] = useState<string | null>(null)
   const closeQuoteDetails = useCallback(() => setQuoteMarket(null), [])
@@ -103,7 +104,7 @@ export function HomePage() {
           ) : undefined}
         />
         <NoSessionNotice status={statusData} />
-        <AutomaticRecoveryCard presentation={model.recoveryPresentation} />
+        <LiveAutomaticRecoveryCard status={statusData} fresh={model.statusFresh} />
 
         {/* Vùng 2 — nhiệm vụ hiện tại */}
         <MandateBar
@@ -137,7 +138,11 @@ export function HomePage() {
         </section>
 
         {/* Service phase/incidents, perpetual reduction, Spot BUY terminal verification */}
-        <OperationalDiagnosticsCard diagnostics={model.diagnostics} processDiagnostics={model.processDiagnostics} />
+        <LiveOperationalDiagnosticsCard
+          status={statusData}
+          fresh={model.statusFresh}
+          processDiagnostics={model.processDiagnostics}
+        />
       </div>
 
       <Dialog
@@ -169,7 +174,7 @@ export function HomePage() {
 
       <ProfileExplorerDialog
         open={profileExplorerOpen}
-        onClose={() => setProfileExplorerOpen(false)}
+        onClose={closeProfileExplorer}
         activeProfileId={mandate.profileId}
         anchorLife={anchorLifeNum !== null && Number.isFinite(anchorLifeNum) && anchorLifeNum > 0 ? anchorLifeNum : null}
         spreadBps={spreadTargetForExplorer}

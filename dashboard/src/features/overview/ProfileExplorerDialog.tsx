@@ -59,7 +59,7 @@ function ContributionBar({ contribution, label }: { contribution: number; label:
       <span className="absolute inset-y-0 left-1/2 w-px bg-app-border" aria-hidden="true" />
       <span
         className={cn(
-          'absolute inset-y-0 rounded-pill transition-all duration-200',
+          'absolute inset-y-0 rounded-pill transition-[width,left,right] duration-150',
           contribution >= 0 ? 'bg-app-action' : 'bg-app-warning',
         )}
         style={contribution >= 0 ? { left: '50%', width } : { right: '50%', width }}
@@ -88,12 +88,12 @@ function PriceMap({ anchorLife, move, target, spreadBps }: { anchorLife: number 
           để không bao giờ đè nhau khi anchor tiến gần target mid. */}
       <div className="relative h-40">
         {/* hàng 1 — weighted move */}
-        <span className="absolute left-1/2 top-0 -translate-x-1/2 whitespace-nowrap font-mono text-[10px] font-bold text-app-action">
+        <span className="absolute left-1/2 top-0 -translate-x-1/2 whitespace-nowrap font-mono text-[10px] font-bold tabular-nums text-app-action">
           {formatPct(move)} weighted move
         </span>
 
         {/* hàng 2 — target mid */}
-        <span className="absolute left-1/2 top-5 -translate-x-1/2 whitespace-nowrap rounded-card border border-app-action/40 bg-app-action/10 px-1.5 py-0.5 font-mono text-xs font-bold text-app-text">
+        <span className="absolute left-1/2 top-5 -translate-x-1/2 whitespace-nowrap rounded-card border border-app-action/40 bg-app-action/10 px-1.5 py-0.5 font-mono text-xs font-bold tabular-nums text-app-text">
           {target !== null ? fmt(target) : '—'}
           <span className="ml-1 text-[9px] font-normal uppercase tracking-wider text-app-muted">target mid</span>
         </span>
@@ -101,7 +101,7 @@ function PriceMap({ anchorLife, move, target, spreadBps }: { anchorLife: number 
         {/* hàng 3 — anchor (dịch trái/phải theo move) */}
         {anchorLife != null && (
           <span
-            className="absolute top-11 -translate-x-1/2 whitespace-nowrap font-mono text-xs text-app-muted"
+            className="absolute top-11 -translate-x-1/2 whitespace-nowrap font-mono text-xs tabular-nums text-app-muted"
             style={{ left: `calc(50% + ${anchorOffset}%)` }}
           >
             {fmt(anchorLife)}<span className="ml-1 text-[9px] uppercase tracking-wider">anchor</span>
@@ -123,15 +123,15 @@ function PriceMap({ anchorLife, move, target, spreadBps }: { anchorLife: number 
         </div>
 
         {/* hàng 5 — bid / ask tại hai mép dải */}
-        <span className="absolute top-[118px] -translate-x-1/2 whitespace-nowrap font-mono text-xs font-bold text-app-success" style={{ left: '18%' }}>
+        <span className="absolute top-[118px] -translate-x-1/2 whitespace-nowrap font-mono text-xs font-bold tabular-nums text-app-success" style={{ left: '18%' }}>
           {bid !== null ? fmt(bid) : '—'}<span className="ml-1 text-[9px] font-normal uppercase tracking-wider text-app-muted">bid</span>
         </span>
-        <span className="absolute top-[118px] translate-x-1/2 whitespace-nowrap font-mono text-xs font-bold text-app-danger" style={{ right: '18%' }}>
+        <span className="absolute top-[118px] translate-x-1/2 whitespace-nowrap font-mono text-xs font-bold tabular-nums text-app-danger" style={{ right: '18%' }}>
           <span className="mr-1 text-[9px] font-normal uppercase tracking-wider text-app-muted">ask</span>{ask !== null ? fmt(ask) : '—'}
         </span>
 
         {/* hàng 6 — độ rộng spread */}
-        <span className="absolute bottom-0 left-1/2 -translate-x-1/2 text-[9px] text-app-muted">
+        <span className="absolute bottom-0 left-1/2 -translate-x-1/2 font-mono text-[9px] tabular-nums text-app-muted">
           ± {spreadBps ?? '—'} bps
         </span>
       </div>
@@ -187,7 +187,7 @@ export function ProfileExplorerDialog({ open, onClose, activeProfileId, anchorLi
       onClose={onClose}
       title="How this profile prices the traded pair"
       description="A profile answers one question: where is the centre that quotes hug? target mid = baseline anchor × (1 + Σ weightᵢ × pair moveᵢ) — multi-level quotes and spread policies then deploy around it."
-      className={cn('max-w-xl', className)}
+      className={cn('max-w-xl h-[min(720px,calc(100dvh-2rem))]', className)}
     >
       <div className="flex flex-col gap-4">
         {isPending ? (
@@ -208,7 +208,7 @@ export function ProfileExplorerDialog({ open, onClose, activeProfileId, anchorLi
                   aria-selected={id === currentId}
                   onClick={() => setSelectedId(id)}
                   className={cn(
-                    'rounded-button px-2.5 py-1 font-mono text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action',
+                    'rounded-button px-2.5 py-1 font-mono text-xs font-semibold transition-[background-color,color,transform] active:scale-[0.96] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action',
                     id === currentId
                       ? 'bg-app-action text-app-action-foreground'
                       : 'bg-app-surface-muted text-app-muted hover:text-app-text',
@@ -252,7 +252,7 @@ export function ProfileExplorerDialog({ open, onClose, activeProfileId, anchorLi
                     {/* dòng 1 — tên pair + trọng số, mỗi bên một mép, không chung hàng với số khác */}
                     <div className="flex items-baseline justify-between gap-2 text-xs">
                       <span className="font-mono font-semibold text-app-text">{pair}</span>
-                      <span className="text-app-muted">weight <span className="font-mono text-app-text">{weight.toFixed(2)}</span></span>
+                      <span className="text-app-muted">weight <span className="font-mono tabular-nums text-app-text">{weight.toFixed(2)}</span></span>
                     </div>
                     {/* dòng 2 — slider mô phỏng + thanh đóng góp */}
                     <div className="flex items-center gap-2">
@@ -269,7 +269,7 @@ export function ProfileExplorerDialog({ open, onClose, activeProfileId, anchorLi
                       <ContributionBar contribution={contribution} label={`${pair} contribution`} />
                     </div>
                     {/* dòng 3 — readout move → đóng góp, căn phải dưới thanh */}
-                    <p className="text-right font-mono text-[10px] text-app-muted">
+                    <p className="text-right font-mono text-[10px] tabular-nums text-app-muted">
                       move {formatPct(delta)} → contribution {formatPct(contribution)}
                     </p>
                   </div>

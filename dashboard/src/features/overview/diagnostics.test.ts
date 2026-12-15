@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ReadResponse } from '../../core/api/admin'
 import { contextStatus } from '../../test/mocks/contextFixtures'
-import { deriveOperationalDiagnostics, deriveProcessDiagnostics } from './diagnostics'
+import { deriveOperationalDiagnostics, deriveProcessDiagnostics, diagnosticsNeedClock } from './diagnostics'
 import { ApiError } from '../../core/api/client'
 
 type Status = ReadResponse<'getRuntimeStatus'>
@@ -98,5 +98,18 @@ describe('deriveOperationalDiagnostics', () => {
 
   it('only passes through known terminal-verification incident stages', () => {
     expect(deriveOperationalDiagnostics(base, true, now).terminalIncidents.map(({ terminalStage }) => terminalStage)).toEqual(['fill_coverage'])
+  })
+
+  it('requests a live clock only while time can still change a diagnostic state', () => {
+    // base has an inventory_reduction right at the 5s boundary (still fresh → will turn stale)
+    expect(diagnosticsNeedClock(base, true, now)).toBe(true)
+    // once past the 5s window, neither reduction nor past service/outflow timestamps need polling
+    expect(diagnosticsNeedClock(base, true, now + 1)).toBe(false)
+    // service/outflow alone with observed_at <= now never expire over time
+    const serviceOnly = { ...base, markets: [{ ...base.markets![0]!, inventory_reduction: null }] }
+    expect(diagnosticsNeedClock(serviceOnly, true, now)).toBe(false)
+    // future service timestamp still needs a clock until wall time catches up
+    const futureService = { ...serviceOnly, service: { ...serviceOnly.service!, observed_at: new Date(now + 2000).toISOString() } }
+    expect(diagnosticsNeedClock(futureService, true, now)).toBe(true)
   })
 })

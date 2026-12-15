@@ -66,4 +66,28 @@ describe('Dialog', () => {
     fireEvent.keyDown(window, { key: 'Tab' })
     expect(close).toHaveFocus()
   })
+
+  it('does not steal focus when parent rerenders with a new onClose handler', () => {
+    const firstClose = vi.fn()
+    const secondClose = vi.fn()
+    const { rerender } = render(
+      <Dialog open onClose={firstClose} title="Live dialog">
+        <button type="button">Inner control</button>
+      </Dialog>,
+    )
+    const inner = screen.getByRole('button', { name: 'Inner control' })
+    inner.focus()
+    expect(inner).toHaveFocus()
+
+    rerender(
+      <Dialog open onClose={secondClose} title="Live dialog">
+        <button type="button">Inner control</button>
+      </Dialog>,
+    )
+    expect(inner).toHaveFocus()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(firstClose).not.toHaveBeenCalled()
+    expect(secondClose).toHaveBeenCalledTimes(1)
+  })
 })

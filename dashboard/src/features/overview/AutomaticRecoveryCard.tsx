@@ -1,7 +1,9 @@
 import { AlertTriangle, RefreshCw, ShieldCheck } from 'lucide-react'
-import type { deriveRecoveryPresentation } from '../recovery/presentation'
+import type { ReadResponse } from '../../core/api/admin'
+import { deriveRecoveryPresentation, recoveryNeedsClock } from '../recovery/presentation'
 import { Badge } from '../../shared/components/Badge'
 import { Surface } from '../../shared/components/Surface'
+import { useObservationTime } from '../../shared/utils/useObservationTime'
 import { parseAmount } from './parseAmount'
 import { formatUsdtForDisplay } from './formatNumbers'
 
@@ -139,4 +141,19 @@ export function AutomaticRecoveryCard({ presentation, className }: { presentatio
       </div>
     </Surface>
   )
+}
+
+/** Isolates the 1s observation clock to this card so Overview and its dialogs do not re-render. */
+export function LiveAutomaticRecoveryCard({
+  status,
+  fresh,
+  className,
+}: {
+  status: ReadResponse<'getRuntimeStatus'> | undefined
+  fresh: boolean
+  className?: string
+}) {
+  const now = useObservationTime(recoveryNeedsClock(status, fresh, Date.now()))
+  const presentation = deriveRecoveryPresentation(status, fresh, now)
+  return <AutomaticRecoveryCard presentation={presentation} className={className} />
 }

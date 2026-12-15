@@ -1,8 +1,16 @@
 import { Link } from '@tanstack/react-router'
 import { Activity, AlertTriangle, ArrowDownUp, ArrowUpRight, ChevronDown, Database } from 'lucide-react'
-import type { OperationalDiagnostics, DiagnosticObservation, deriveProcessDiagnostics } from './diagnostics'
+import type { ReadResponse } from '../../core/api/admin'
+import {
+  deriveOperationalDiagnostics,
+  diagnosticsNeedClock,
+  type OperationalDiagnostics,
+  type DiagnosticObservation,
+  type deriveProcessDiagnostics,
+} from './diagnostics'
 import { Badge } from '../../shared/components/Badge'
 import { Surface } from '../../shared/components/Surface'
+import { useObservationTime } from '../../shared/utils/useObservationTime'
 
 const OBSERVATION_LABELS: Record<string, string> = {
   fresh: 'Live',
@@ -249,5 +257,28 @@ export function OperationalDiagnosticsCard({ diagnostics, processDiagnostics, cl
       </div>
       </details>
     </Surface>
+  )
+}
+
+/** Isolates the 1s observation clock to diagnostics so Overview and its dialogs do not re-render. */
+export function LiveOperationalDiagnosticsCard({
+  status,
+  fresh,
+  processDiagnostics,
+  className,
+}: {
+  status: ReadResponse<'getRuntimeStatus'> | undefined
+  fresh: boolean
+  processDiagnostics?: ProcessDiagnostics
+  className?: string
+}) {
+  const now = useObservationTime(diagnosticsNeedClock(status, fresh, Date.now()))
+  const diagnostics = deriveOperationalDiagnostics(status, fresh, now)
+  return (
+    <OperationalDiagnosticsCard
+      diagnostics={diagnostics}
+      processDiagnostics={processDiagnostics}
+      className={className}
+    />
   )
 }
