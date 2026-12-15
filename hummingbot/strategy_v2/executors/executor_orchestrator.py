@@ -505,7 +505,7 @@ class ExecutorOrchestrator:
                 self.positions_held[controller_id] = []
         snapshot = startup_performance if startup_performance is not None else self.read_startup_performance(
             MarketsRecorder.get_instance(), controller_ids, None if scope else self.cached_performance)
-        self._exact_history = dict(snapshot.exact_totals) if scope and snapshot.exact_totals is not None else None
+        self._exact_history = dict(snapshot.exact_totals) if snapshot.exact_totals is not None else None
         self._history_arithmetic = history_arithmetic() if self._exact_history is not None else None
         # A malformed row cannot publish a valid-looking prefix of the history.
         for controller_id, pnl, volume, counts in snapshot.totals:

@@ -300,14 +300,16 @@ def test_rounded_v1_history_is_rebuilt_even_with_valid_legacy_digest(recording, 
 
 
 @pytest.mark.parametrize('restart', [False, True])
-def test_managed_live_totals_match_restart_after_offsetting_executors(recording, pg_engine, restart):
+@pytest.mark.parametrize('drawdown', [False, True])
+def test_managed_live_totals_match_restart_after_offsetting_executors(recording, pg_engine, restart, drawdown):
     from types import SimpleNamespace
 
     from hummingbot.strategy_v2.models.executors import CloseType
 
     recorder = recording[0]
-    strategy = SimpleNamespace(config=SimpleNamespace(mm_drawdown_scope={'a': object()}), controllers={}, markets={})
-    runtime = ExecutorOrchestrator(strategy)
+    scope = {'a': object()} if drawdown else None
+    strategy = SimpleNamespace(config=SimpleNamespace(mm_drawdown_scope=scope), controllers={'a': object()}, markets={})
+    runtime = ExecutorOrchestrator(strategy, startup_performance=None if drawdown else startup(recorder))
     for index, value in enumerate(['.1', '-.1']):
         if index and restart:
             runtime = ExecutorOrchestrator(strategy, startup_performance=startup(recorder))

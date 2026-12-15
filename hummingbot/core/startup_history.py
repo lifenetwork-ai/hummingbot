@@ -11,6 +11,17 @@ STREAM_HISTORY_READ_SECONDS = 30
 HISTORY_PAGE_SIZE = 4000
 
 
+def startup_history_scope(drawdown_scope, overrides):
+    """Drawdown covers retained markets too. Otherwise read just the promoted controllers."""
+    if drawdown_scope:
+        return tuple(drawdown_scope)
+    identities = tuple(config.get('id') for config in overrides or ())
+    if (not identities or any(not isinstance(key, str) or not key.strip() for key in identities)
+            or len(set(identities)) != len(identities)):
+        raise ValueError('Managed startup requires unique, nonempty controller IDs')
+    return identities
+
+
 def history_arithmetic():
     # A binary64 value has at most 309 integer and 1074 fractional decimal
     # places. Allow another 19 digits for a bigint count of contributions.
@@ -77,11 +88,12 @@ def _retry_read(cancelled, stage, read):
                 raise asyncio.CancelledError from None
 
 
-async def read_startup_positions(recorder, identities):
+async def read_startup_positions(recorder, identities, *, check_coverage=True):
     # Always read after handoff. Each retry owns a new snapshot and retains
     # the ordinary short PostgreSQL statement and I/O limits.
     def worker(cancelled):
-        return _retry_read(cancelled, 'positions', lambda *_: recorder.read_startup_positions(identities, cancelled))
+        return _retry_read(cancelled, 'positions', lambda *_: recorder.read_startup_positions(
+            identities, cancelled, check_coverage=check_coverage))
 
     return await _run_worker(worker)
 

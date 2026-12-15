@@ -1035,6 +1035,7 @@ class ServiceHost:
 
     def prepare_profile_switch(self, target, *, automatic=False):
         from hummingbot.cli.profile_switch import ProfileSwitchPreparation
+        from hummingbot.core.startup_history import startup_history_scope
 
         if not self._profile_cleanup_finished():
             return
@@ -1042,7 +1043,7 @@ class ServiceHost:
         provider = self.hb.trading_core.strategy.market_data_provider
         self.profile_switch = ProfileSwitchPreparation(
             target, provider, config['controller_config_overrides'], automatic=automatic,
-            history_scope=config.get('mm_drawdown_scope') or (),
+            history_scope=startup_history_scope(config.get('mm_drawdown_scope'), config['controller_config_overrides']),
             wake_observer=None if automatic else self._observer_wakeup.set)
 
     async def observe_profile_switch(self, row):

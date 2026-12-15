@@ -15,7 +15,7 @@ from hummingbot.core.event.events import MarketOrderFailureEvent
 from hummingbot.core.listing_bootstrap import BootstrapMarketPolicy
 from hummingbot.core.mm_drawdown import MMDrawdownMarket, checkpoint_stop_triggered, drawdown_policy
 from hummingbot.core.spot_outflow import SpotOutflowPolicy
-from hummingbot.core.startup_history import StartupHistoryRead, read_startup_positions
+from hummingbot.core.startup_history import StartupHistoryRead, read_startup_positions, startup_history_scope
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base, StrategyV2ConfigBase
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -70,17 +70,21 @@ class V2WithControllers(StrategyV2Base):
     async def create_with_async_history(cls, connectors, config, *, market_data_provider=None, prepared_history=None):
         """Read managed history before constructing any native strategy/tasks."""
         market_data = {} if market_data_provider is None else {'market_data_provider': market_data_provider}
-        if not config.mm_drawdown_scope:
-            if isinstance(config, V2WithControllersConfig) and config.controller_config_overrides:
-                from hummingbot.connector.markets_recorder import MarketsRecorder
-                recorder = MarketsRecorder.get_instance()
-                if recorder.durable_position_checkpoints:
-                    return await cls._create_managed(connectors, config, recorder, market_data_provider)
+        drawdown = bool(config.mm_drawdown_scope)
+        # TradingCore reloads this script, but the base config class stays stable.
+        managed = isinstance(config, StrategyV2ConfigBase) and bool(config.controller_config_overrides)
+        if not drawdown and not managed:
             return cls(connectors, config, **market_data)
         from hummingbot.connector.markets_recorder import MarketsRecorder
         recorder = MarketsRecorder.get_instance()
+        if not drawdown and not recorder.durable_position_checkpoints:
+            return cls(connectors, config, **market_data)
         recorder.sql_manager.assert_persistence_healthy()
-        identities = tuple(config.mm_drawdown_scope)
+
+        def current_scope():
+            return startup_history_scope(config.mm_drawdown_scope, getattr(config, 'controller_config_overrides', None))
+
+        identities = current_scope()
         if (prepared_history is not None and prepared_history.recorder is recorder
                 and prepared_history.identities == identities):
             started = time.monotonic()
@@ -93,21 +97,21 @@ class V2WithControllers(StrategyV2Base):
         else:
             snapshot = await StartupHistoryRead(recorder, identities).task
         if isinstance(recorder, MarketsRecorder) and recorder.durable_position_checkpoints:
-            positions = await read_startup_positions(recorder, identities)
+            positions = await read_startup_positions(recorder, identities, check_coverage=drawdown)
             snapshot = replace(snapshot, positions=positions)
         if MarketsRecorder.get_instance() is not recorder:
             raise RuntimeError('Startup history recorder changed')
         recorder.sql_manager.assert_persistence_healthy()
-        if tuple(config.mm_drawdown_scope) != identities:
+        if bool(config.mm_drawdown_scope) != drawdown or current_scope() != identities:
             raise ValueError('Startup performance controller scope changed')
         # Physical owner/control/credential checks still run on the loop in
         # before_strategy_start before the strategy is added to the clock.
-        if isinstance(config, V2WithControllersConfig) and config.controller_config_overrides:
+        if managed:
             return await cls._create_managed(connectors, config, recorder, market_data_provider, snapshot)
         return cls(connectors, config, startup_performance=snapshot, **market_data)
 
     @classmethod
-    async def _create_managed(cls, connectors, config, recorder, retained, snapshot=None):
+    async def _create_managed(cls, connectors, config, recorder, retained, snapshot):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.data_feed.market_data_provider import MarketDataProvider
 

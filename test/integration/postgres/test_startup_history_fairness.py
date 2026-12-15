@@ -511,6 +511,80 @@ def test_perpetual_handoff_restores_basis_in_the_position_snapshot(owned, pg_eng
     assert queries[0][0] != loop_thread and queries[0][1] is not None
 
 
+@pytest.mark.parametrize('stored', [None, 'zero', 'open'])
+def test_managed_startup_without_drawdown_reads_history_and_seed_once_off_loop(owned, monkeypatch, stored):
+    from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration
+    from test.integration.postgres.test_executor_history_checkpoint import insert
+    from test.integration.postgres.test_reduction_cost_checkpoint import KEY, seeded
+
+    from scripts.v2_with_controllers import V2WithControllersConfig
+
+    if stored:
+        seeded(owned)
+    with owned.engine.begin() as db:
+        if stored == 'zero':
+            db.execute(text("UPDATE positions SET amount = 0 WHERE controller_id = 'maker'"))
+        insert(db, 'closed', 'maker', pnl='2.5')
+        insert(db, 'other', 'foreign', pnl='100')
+    controller = configuration(
+        id='maker', mm_session_id='s', mm_generation=1, runtime_config_managed=True,
+        connector_name='okx_perpetual', trading_pair='BTC-USDT',
+        initial_positions=[dict(connector_name='okx_perpetual', trading_pair='BTC-USDT', amount='1', side=1)])
+    config = V2WithControllersConfig(controller_config_overrides=[controller.model_dump(mode='json')])
+    monkeypatch.setattr(V2WithControllers, 'markets', {'okx_perpetual': {'BTC-USDT'}})
+    queries = []
+
+    def capture(connection, cursor, sql, *args):
+        if any(table in sql for table in ('FROM positions', 'FROM executors', 'FROM runtime_checkpoints')):
+            queries.append((sql, threading.get_ident(), connection.get_transaction()))
+
+    event.listen(owned.engine, 'before_cursor_execute', capture)
+    try:
+        strategy = owned.loop.run_until_complete(V2WithControllers.create_with_async_history({}, config))
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', capture)
+    runtime = strategy.executor_orchestrator
+    assert runtime.cached_performance['maker'].realized_pnl_quote == 2.5
+    assert ('maker' in runtime.initial_positions_by_controller) is (stored is None)
+    holds = runtime.positions_held['maker']
+    assert [hold.net_amount_base for hold in holds] == {None: [], 'zero': [0], 'open': [2]}[stored]
+    if stored == 'open':
+        assert holds[0].reduction_basis == owned.recorder.get_reduction_bases()[KEY]
+    assert queries and all(thread != threading.get_ident() for _, thread, _ in queries)
+    # The independent financial_hash check reads a bounded global projection for
+    # perpetual cost evidence. Only one scoped read may restore the actual holds.
+    positions = [sql for sql, _, _ in queries if 'FROM positions' in sql]
+    assert sum('positions.controller_id IN' in sql for sql in positions) == 1
+    assert len(positions) == 1 + int(stored is not None)
+    assert len({tx for sql, _, tx in queries if 'FROM positions' in sql or 'FROM runtime_checkpoints' in sql}) == 1
+
+
+def test_without_drawdown_reuses_history_but_requires_fresh_positions_before_start(owned, monkeypatch):
+    from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration
+
+    from hummingbot.core.startup_history import StartupHistoryRead
+    from scripts.v2_with_controllers import V2WithControllersConfig
+
+    controller = configuration(id='maker', mm_session_id='s', mm_generation=1, runtime_config_managed=True)
+    config = V2WithControllersConfig(controller_config_overrides=[controller.model_dump(mode='json')])
+
+    def fail_read(*args, **kwargs):
+        raise ValueError('invalid handoff positions')
+
+    async def run():
+        prepared = StartupHistoryRead(owned.recorder, ('maker',))
+        await prepared.task
+        monkeypatch.setattr(ExecutorOrchestrator, 'read_startup_performance',
+                            lambda *a, **kw: pytest.fail('Read prepared history twice'))
+        monkeypatch.setattr(owned.recorder, 'read_startup_positions', fail_read)
+        with pytest.raises(ValueError, match='invalid handoff positions'):
+            await V2WithControllers.create_with_async_history({}, config, prepared_history=prepared)
+
+    owned.loop.run_until_complete(run())
+    with owned.engine.connect() as db:
+        assert db.scalar(text('SELECT count(*) FROM controllers')) == 0
+
+
 @pytest.mark.parametrize('failure', [None, 'constructor', 'commit'])
 def test_managed_controller_startup_is_fenced_off_loop_and_all_or_nothing(owned, monkeypatch, failure):
     from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration

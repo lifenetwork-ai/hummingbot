@@ -10,9 +10,9 @@ import pytest
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.trading_core import TradingCore
-from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
+from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator, StartupPerformance
 from hummingbot.strategy_v2.models.executors import CloseType
-from scripts.v2_with_controllers import V2WithControllers
+from scripts.v2_with_controllers import V2WithControllers, V2WithControllersConfig
 
 
 def setup(monkeypatch, *, bad=False):
@@ -162,6 +162,41 @@ async def test_startup_rechecks_scope_and_persistence_after_read(monkeypatch, ch
         release.set()
         await task
     assert closed and not constructed and core.strategy is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ids', [('a', 'a'), ('',), (None,)])
+async def test_no_drawdown_rejects_invalid_scope_before_history_io(monkeypatch, ids):
+    config = V2WithControllersConfig(controller_config_overrides=[{'id': key} for key in ids])
+    _, _, _, _, threads, _, _ = setup(monkeypatch)
+    MarketsRecorder.get_instance().durable_position_checkpoints = True
+    with pytest.raises(ValueError, match='controller IDs'):
+        await V2WithControllers.create_with_async_history({}, config)
+    assert not threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reload_script', [False, True])
+async def test_no_drawdown_rechecks_active_controller_ids_after_prefetch(monkeypatch, reload_script):
+    config = V2WithControllersConfig(controller_config_overrides=[{'id': 'a'}])
+    if reload_script:
+        # TradingCore reloads the script. Simulate rebinding its config class
+        # without changing module identities for other tests.
+        class ReloadedConfig(V2WithControllersConfig):
+            pass
+
+        monkeypatch.setattr('scripts.v2_with_controllers.V2WithControllersConfig', ReloadedConfig)
+    setup(monkeypatch)
+    recorder = MarketsRecorder.get_instance()
+    recorder.durable_position_checkpoints = True
+
+    async def change_profile():
+        config.controller_config_overrides[0]['id'] = 'b'
+        return StartupPerformance(('a',), ())
+
+    read = SimpleNamespace(identities=('a',), recorder=recorder, task=asyncio.create_task(change_profile()))
+    with pytest.raises(ValueError, match='scope changed'):
+        await V2WithControllers.create_with_async_history({}, config, prepared_history=read)
 
 
 @pytest.mark.asyncio
@@ -367,8 +402,6 @@ async def test_cloud_log_reports_how_long_startup_actually_waited(monkeypatch, c
 
 @pytest.mark.asyncio
 async def test_failed_orchestrator_initialization_does_not_leave_an_action_listener(monkeypatch):
-    from scripts.v2_with_controllers import V2WithControllersConfig
-
     def fail(*args, **kwargs):
         raise ValueError('invalid position history')
 

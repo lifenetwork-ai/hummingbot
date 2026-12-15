@@ -1120,11 +1120,11 @@ class MarketsRecorder:
                     raise ValueError('Ambiguous spot position history requires reconciliation')
                 spot_scopes.add(scope)
 
-    def read_startup_positions(self, controller_ids, cancelled):
+    def read_startup_positions(self, controller_ids, cancelled, *, check_coverage=True):
         """Read coverage, scoped balances and any hedge basis in one fresh snapshot."""
         with self._sql_manager.get_new_session() as session:
             session.connection(execution_options={'isolation_level': 'REPEATABLE READ'})
-            uncovered = session.scalar(select(Position.id).where(
+            uncovered = check_coverage and session.scalar(select(Position.id).where(
                 Position.amount != 0, ~Position.controller_id.in_(controller_ids)).limit(1)) is not None
             if cancelled.is_set():
                 raise asyncio.CancelledError()

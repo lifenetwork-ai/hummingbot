@@ -71,6 +71,35 @@ async def setup_host():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('drawdown', [False, True])
+async def test_profile_switch_prepares_active_history_or_full_drawdown_scope(monkeypatch, drawdown):
+    host, _, provider = await setup_host()
+    session = host.mm_session
+    config = host.mm_effective_config(session)
+    active, other = config['controller_config_overrides']
+    config['controller_config_overrides'] = [active]
+    config.pop('mm_drawdown_scope', None)
+    if drawdown:
+        config['mm_drawdown_scope'] = {entry['id']: {} for entry in (active, other)}
+    monkeypatch.setattr(host, 'mm_effective_config', lambda _: config)
+    read = MagicMock()
+    monkeypatch.setattr(profile_switch, 'StartupHistoryRead', read)
+    host.prepare_profile_switch(session)
+    preparation = host.profile_switch
+    try:
+        recorder = object()
+        preparation.start_history(recorder)
+        expected = (active['id'], other['id']) if drawdown else (active['id'],)
+        read.assert_called_once_with(recorder, expected)
+        preparation.promoted = True
+        assert preparation.claim_history(session, provider) is read.return_value
+        assert preparation.claim_history(session, provider) is None
+    finally:
+        preparation.history = None
+        await preparation.close()
+
+
+@pytest.mark.asyncio
 async def test_effective_service_config_reuses_runner_and_binds_session_scope():
     host, _, _ = await setup_host()
     config = host.mm_effective_config(host.mm_session)

@@ -301,9 +301,12 @@ class StrategyV2Base(StrategyPyBase):
 
         controller_configs = None
         if isinstance(config, StrategyV2ConfigBase):
-            controller_configs = self.initialize_controllers(controller_config_batch)
             if controller_config_batch is None:
+                # Existing strategies can override the original no-argument hook.
+                controller_configs = self.initialize_controllers()
                 self.initialize_candles()
+            else:
+                controller_configs = self.initialize_controllers(controller_config_batch=controller_config_batch)
 
         history = {} if startup_performance is None else {'startup_performance': startup_performance}
         self.executor_orchestrator = _get_executor_orchestrator_class()(
