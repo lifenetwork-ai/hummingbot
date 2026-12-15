@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.order_submission_guard import current_dispatch_order
 
 
 class SidewaysRange(BaseModel):
@@ -91,6 +92,7 @@ def _decimal(value):
 def _orders(connector, pair, maximum):
     tracker = getattr(connector, "_order_tracker", None)
     sources = (connector.in_flight_orders, getattr(tracker, "cached_orders", {}), getattr(tracker, "lost_orders", {}))
+    dispatching = current_dispatch_order()
     values, seen = [], set()
     scan_limit = maximum + ClientOrderTracker.MAX_CACHE_SIZE
     for scanned, order in enumerate(chain.from_iterable(source.values() for source in sources), 1):
@@ -101,7 +103,11 @@ def _orders(connector, pair, maximum):
             continue
         # A process-local proof applies only to this object. A second tracker
         # entry for the same identity can still carry transport evidence.
-        if (getattr(order, '_managed_before_transport', False) is True
+        # The durable marker clears the persistent local flag before it yields.
+        # During final validation the same pending object has yet to reach REST.
+        local = (getattr(order, '_managed_before_transport', False) is True
+                 or order is dispatching and order.current_state == OrderState.PENDING_CREATE)
+        if (local
                 and order.exchange_order_id is None and order.executed_amount_base == 0
                 and order.current_state in (OrderState.PENDING_CREATE, OrderState.FAILED, OrderState.CANCELED)):
             continue

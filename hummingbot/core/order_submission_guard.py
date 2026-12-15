@@ -59,6 +59,12 @@ def admission_snapshot(order, *, dispatch=False):
         _admission.reset(token)
 
 
+def current_dispatch_order():
+    """Only this exact order is still local inside the synchronous post-marker gate."""
+    scope = _admission.get()
+    return scope.order if scope is not None and scope.dispatch else None
+
+
 def admission_observations(order):
     scope = _admission.get()
     return scope if scope is not None and order is not None and scope.order is order else AdmissionSnapshot(order)

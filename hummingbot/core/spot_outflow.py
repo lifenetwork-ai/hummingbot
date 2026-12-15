@@ -247,6 +247,9 @@ class SpotOutflowProjection:
                                            + item.flat_fee - self.future_costs.get(identity, ZERO))
                                        for identity, item in self.reservations.items()), ZERO)
 
+    def within_limit(self, additional=ZERO):
+        return max(ZERO, self.net) + self.reserved() + additional <= self.config.max_net_outflow_quote
+
     def reserve(self, order, flat_fee=ZERO):
         if self.reason():
             return False
@@ -256,9 +259,9 @@ class SpotOutflowProjection:
         existing = self.reservations.get(order.client_order_id)
         if existing is not None:
             return ((existing.amount, existing.price, existing.flat_fee) == (amount, price, flat_fee)
-                    and max(ZERO, self.net) + self.reserved() <= self.config.max_net_outflow_quote)
+                    and self.within_limit())
         cost = amount * price * (1 + self.config.fee_allowance_rate) + flat_fee
-        if len(self.reservations) >= MAX_RESERVATIONS or max(ZERO, self.net) + self.reserved() + cost > self.config.max_net_outflow_quote:
+        if len(self.reservations) >= MAX_RESERVATIONS or not self.within_limit(cost):
             return False
         self.reservations[order.client_order_id] = Reservation(amount, price, flat_fee)
         return True

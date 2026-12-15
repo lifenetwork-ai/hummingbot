@@ -81,7 +81,8 @@ def test_binding_and_parallel_pre_intent_final_gate_count_one_reservation(owned)
     with pytest.raises(SubmissionBlocked, match="outflow"):
         buy(owned, session, "b")
     assert owned.owner.spot_outflow.status()["reserved_quote"] == Decimal("50.5")
-    asyncio.run(owned.owner.authorize_rest(spot_order_request(first)))
+    with patch.object(owned.owner.spot_outflow.projection, 'reserve', side_effect=AssertionError("Already reserved")):
+        asyncio.run(owned.owner.authorize_rest(spot_order_request(first)))
     assert owned.owner.spot_outflow.status()["reserved_quote"] == Decimal("50.5")
     assert first.client_order_id in owned.owner.sent_intents
     assert owned.store.read()["recovery_state"]["spot_outflow"]["binding"] == dict(account_id="account-A", environment="demo", trading_pair="LIFE-USDT")
@@ -911,3 +912,34 @@ def test_outflow_reservation_requires_exact_maker_payload(owned):
         with pytest.raises(SubmissionBlocked, match="terms changed"):
             owned.owner.spot_outflow.authorize({**data, **changed}, row)
     assert 'a' not in owned.owner.sent_intents
+
+
+@pytest.mark.parametrize('change,reason', [
+    ('lost', 'spot_outflow reservation is missing'),
+    ('guard', 'admission policy changed'),
+    ('fee', 'spot_outflow_fee_allowance_insufficient'),
+    ('late_cost', 'spot_outflow_limit'),
+])
+def test_spot_outflow_dispatch_only_verifies_existing_reservation(owned, monkeypatch, change, reason):
+    session, _ = setup(owned)
+    order = buy(owned, session)
+    guard = owned.owner.spot_outflow
+    projection = guard.projection
+    commit = owned.owner._record_send_attempt
+
+    async def interrupt(*args, **kwargs):
+        await commit(*args, **kwargs)
+        if change == 'lost':
+            projection.release_unsent(order.client_order_id)
+        elif change == 'guard':
+            owned.owner.spot_outflow = None
+        elif change == 'fee':
+            owned.market.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.2'))
+        else:
+            projection.net = projection.config.max_net_outflow_quote
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', interrupt)
+    with pytest.raises(SubmissionBlocked, match=reason):
+        asyncio.run(owned.owner.authorize_rest(spot_order_request(order)))
+    assert order.client_order_id in owned.owner.sent_intents
+    assert (order.client_order_id in projection.reservations) is (change != 'lost')

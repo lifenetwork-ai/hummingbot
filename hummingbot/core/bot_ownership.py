@@ -1242,9 +1242,6 @@ class BotOwnership:
         client_id = data['clOrdId'] if sending else order.client_order_id
         context = deadline = None
         dispatch = dispatch_context is not None
-        managed = (self.mm_quote_check is not None
-                   or (current_executor_scope() or {}).get('mm_session_id') is not None
-                   or ((row.get('prepared_send_context') or {}).get('executor') or {}).get('mm_session_id') is not None)
         with admission_snapshot(order, dispatch=dispatch):
             if dispatch and (order is None or order.client_order_id != client_id
                              or not any(market is connector for market in self.connectors.values())
@@ -1265,14 +1262,7 @@ class BotOwnership:
             else:
                 if self.runtime_ready_check is not None and not self.runtime_ready_check():
                     raise SubmissionBlocked("A required runtime task is not healthy.")
-                if not dispatch or managed:
-                    self._check_mm_authority(row, scope, connector=connector, order=order)
-            if dispatch:
-                # Only resident checks remain. The marker consumed this identity, so
-                # never repeat admission against pre-commit reservations or pending rows.
-                if cleanup is None and managed:
-                    self._validate_mm_transport(dispatch_context, connector, order, data)
-                return
+                self._check_mm_authority(row, scope, connector=connector, order=order)
             recorder = self._order_recorder()
             if recorder is None:
                 raise SubmissionBlocked("Order submission has no active recorder.")
@@ -1281,33 +1271,31 @@ class BotOwnership:
                     raise SubmissionBlocked("This connector has not been verified for the PostgreSQL service.")
                 if recorder.config_file_path != self.config_file_path or connector not in recorder._markets:
                     raise SubmissionBlocked("The active recorder/configuration does not match the service owner.")
-            self._check_intents(recorder, admitting=not sending, staged=staged, pending=row['pending_intents'])
-            if sending and (client_id not in self.active_intents or client_id in self.sent_intents):
-                raise SubmissionBlocked("Order identity is absent or was already sent; reconcile instead of retrying.")
+            if not dispatch:
+                self._check_intents(recorder, admitting=not sending, staged=staged, pending=row['pending_intents'])
+                if sending and (client_id not in self.active_intents or client_id in self.sent_intents):
+                    raise SubmissionBlocked("Order identity is absent or was already sent; reconcile instead of retrying.")
             if cleanup is None and self.scoped_recovery_enabled and self.automatic_recovery.active:
                 if order is None:
                     raise MarketReadinessBlocked('uncertain_order_tracking_unavailable')
-                self.automatic_recovery.authorize_isolated_order(connector, order, payload=data, authority=row)
+                self.automatic_recovery.authorize_isolated_order(
+                    connector, order, payload=data, authority=row, dispatch=dispatch)
             try:
                 if cleanup is None:
                     if self.listing_bootstrap is not None:
                         if sending:
-                            deadline = self.listing_bootstrap.authorize(data, row)
+                            deadline = self.listing_bootstrap.authorize(data, row, dispatch=dispatch)
                         else:
                             self.listing_bootstrap.before_order(connector, order, row)
                     if self.spot_outflow is not None:
                         if sending:
-                            self.spot_outflow.authorize(data, row)
+                            self.spot_outflow.authorize(data, row, dispatch=dispatch)
                         else:
                             self.spot_outflow.before_order(connector, order, row)
                 if sending:
-                    context = self._validate_send_context(row, headers)
-                    if cleanup is None and managed:
-                        if order is None:
-                            raise SubmissionBlocked("Managed order tracking unavailable")
-                        self._validate_mm_transport(context, connector, order, data)
-                if cleanup is None and self.mm_quote_check is not None:
-                    self.mm_quote_check(connector, order)
+                    context = dispatch_context if dispatch else self._validate_send_context(row, headers)
+                if cleanup is None:
+                    self._check_mm_quote(connector, order, data, context)
             except BaseException:
                 # Only unwind a new, local identity before any durable write.
                 if (not sending and client_id not in self.active_intents and client_id not in self.sent_intents
@@ -1315,6 +1303,16 @@ class BotOwnership:
                     self._release_unsent_admission(client_id)
                 raise
         return recorder, context, deadline
+
+    def _check_mm_quote(self, connector, order, data, context):
+        if data is not None and (self.mm_quote_check is not None
+                                 or (current_executor_scope() or {}).get('mm_session_id') is not None
+                                 or (context.get('executor') or {}).get('mm_session_id') is not None):
+            if order is None:
+                raise SubmissionBlocked("Managed order tracking unavailable")
+            self._validate_mm_transport(context, connector, order, data)
+        if self.mm_quote_check is not None:
+            self.mm_quote_check(connector, order)
 
     def _prepare_order_intent(self, connector, order, *, staged=(), authority=None):
         from hummingbot.core.cleanup_authority import current_cleanup_scope
@@ -1996,6 +1994,7 @@ class BotOwnership:
         cleanup = self.cleanup_intents.get(client_id)
         with submission_timing('final_owner_read_ms'):
             row = await self._read_send_authority(client_id, lease, new_risk=cleanup is None)
+            observed_at = time.monotonic()
             if active_guard() is not self:
                 raise SubmissionBlocked('Trading owner changed while reading final send authority.')
         connector, order = next(((connector, connector.in_flight_orders[client_id])
@@ -2058,14 +2057,23 @@ class BotOwnership:
         # A lost COMMIT reply cannot establish that this order stayed local.
         if order is not None and getattr(order, '_managed_before_transport', False) is True:
             order._managed_before_transport = False
+        outflow, bootstrap = self.spot_outflow, self.listing_bootstrap
         with submission_timing('final_journal_ms'):
             await self._record_send_attempt(client_id, data, expiry, context, row, lease, cleanup)
         if request.data != payload:
             raise SessionSubmissionBlocked("Order payload changed while committing the send marker.")
+        if cleanup is None and (self.spot_outflow is not outflow or self.listing_bootstrap is not bootstrap):
+            raise SessionSubmissionBlocked("Order admission policy changed while committing the send marker.")
         if request.headers != headers:
             raise SessionSubmissionBlocked("Order headers changed while committing the send marker.")
         try:
-            self._admit_order(row, connector, order, scope, cleanup, data=data, dispatch_context=context)
+            # Keep one database time base across all dispatch checks, including
+            # account observations refreshed while the marker was committing.
+            now = float(row['database_now']) + (time.monotonic() - observed_at)
+            if int(now * 1000) >= expiry:
+                raise SessionSubmissionBlocked("Order expired while committing the send marker.")
+            self._admit_order(dict(row, database_now=now), connector, order, scope, cleanup,
+                              data=data, dispatch_context=context)
         except SubmissionBlocked as exc:
             # Wait/refresh signals are only safe before the marker. Keep possibly_sent.
             raise SessionSubmissionBlocked(str(exc)) from exc
@@ -2093,9 +2101,9 @@ class BotOwnership:
         self.mm_order_readiness_reason = None
         ready = (self.mm_order_ready_check(connector, order) if self.mm_order_ready_check is not None
                  and connector is not None and order is not None else self.mm_ready_check())
-        unsent_maker = (submission and getattr(order, 'order_type', None) == OrderType.LIMIT_MAKER
-                        and getattr(order, 'is_pending_create', False) and not order.exchange_order_id
-                        and order.client_order_id not in self.sent_intents)
+        pending_maker = (submission and getattr(order, 'order_type', None) == OrderType.LIMIT_MAKER
+                         and getattr(order, 'is_pending_create', False) and not order.exchange_order_id)
+        unsent_maker = pending_maker and order.client_order_id not in self.sent_intents
         if not ready:
             reason = getattr(self, 'mm_order_readiness_reason', None)
             if submission and reason == 'drawdown_checkpoint_pending':
@@ -2109,7 +2117,7 @@ class BotOwnership:
             if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
                 raise MarketDataOrderWait(message)
             raise MarketReadinessBlocked(message)
-        if unsent_maker and price_recently_rejected(connector, order.trading_pair, order.trade_type, order.price):
+        if pending_maker and price_recently_rejected(connector, order.trading_pair, order.trade_type, order.price):
             # A sibling may have received a rejection while this quote waited
             # between preparation and the post-throttle native send gate.
             raise QuoteRefreshRequired('exchange_price_limit')

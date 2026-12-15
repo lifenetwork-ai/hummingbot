@@ -6,7 +6,7 @@ from decimal import Decimal
 from test.integration.postgres.test_automatic_recovery import managed_native as managed_native_fixture
 from test.integration.postgres.test_ownership import owned as owned_fixture
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from aiohttp import ClientPayloadError
@@ -191,8 +191,11 @@ def test_cold_restore_returns_with_unknown_reservation_instead_of_waiting_foreve
 
 
 @pytest.mark.parametrize('rotation_order', [TradeType.BUY, TradeType.SELL], ids=['buy', 'sell'], indirect=True)
-@pytest.mark.parametrize('changed_after_auth', [False, True, 'payload', 'stale_balance', 'fee', 'bound', 'stop', 'risk', 'key', 'binding'])
-def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_order, changed_after_auth):
+@pytest.mark.parametrize('changed_after_auth', [
+    False, True, 'payload', 'stale_balance', 'fee', 'bound', 'stop', 'risk', 'key', 'binding',
+    'cash_during_marker', 'aged_during_marker', 'renewed_during_marker', 'expired_during_marker',
+])
+def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_order, changed_after_auth, monkeypatch):
     import asyncio
     import json
     from test.integration.postgres.test_automatic_recovery import executor_info
@@ -252,6 +255,25 @@ def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_
                                          OrderType.LIMIT_MAKER, Decimal('100'))
         await asyncio.sleep(0)
 
+    if isinstance(changed_after_auth, str) and changed_after_auth.endswith('_during_marker'):
+        commit = context.owner._record_send_attempt
+
+        async def interrupt(identity, payload, deadline, prepared, authority, *args):
+            await commit(identity, payload, deadline, prepared, authority, *args)
+            if changed_after_auth == 'cash_during_marker':
+                exchange._account_available_balances['BTC'] = Decimal('0')
+                return
+            # Advance only the owner's clock. The balance may age or be
+            # refreshed by the account stream while the marker is in flight.
+            elapsed = 7 if changed_after_auth == 'expired_during_marker' else 2
+            clock = Mock(wraps=time)
+            clock.monotonic.side_effect = lambda: time.monotonic() + elapsed
+            monkeypatch.setattr('hummingbot.core.bot_ownership.time', clock)
+            observed = -4 if changed_after_auth == 'aged_during_marker' else elapsed - 1
+            exchange.account_balance_observations['BTC']['observed_at'] = float(authority['database_now']) + observed
+
+        monkeypatch.setattr(context.owner, '_record_send_attempt', interrupt)
+
     recovery = context.owner.automatic_recovery
     authorize = recovery.authorize_isolated_order
     validation_reads = []
@@ -266,9 +288,10 @@ def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_
     with (patch.object(assistant._auth, 'rest_authenticate', authenticate),
           patch.object(recovery, 'authorize_isolated_order', record_validation), queries(context.engine) as statements):
         context.loop.run_until_complete(create())
-    assert transport.call.await_count == (1 if changed_after_auth else 2)
-    if changed_after_auth is False:
-        assert [len(reads) for reads in validation_reads] == [0, 0]
+    allowed = changed_after_auth in (False, 'renewed_during_marker')
+    assert transport.call.await_count == (2 if allowed else 1)
+    if allowed:
+        assert [len(reads) for reads in validation_reads] == [0, 0, 0]
         authority = [sql for sql in statements if 'pg_locks' in sql and 'AS pending_intents' in sql]
         assert len(authority) == 2
         assert all('submission_attempts' in sql and 'exchange_credentials' in sql for sql in authority)
@@ -277,7 +300,7 @@ def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_
         assert original_order.creation_pending and original_order.exchange_order_id is None
         sale = db.get(Order, 'safe-sell')
         assert sale is not None
-        assert sale.exchange_order_id == (None if changed_after_auth else 'venue-sell')
+        assert sale.exchange_order_id == ('venue-sell' if allowed else None)
     state = context.store.read()['recovery_state']
     assert bool(state.get('halt')) is (changed_after_auth == 'risk')
     if changed_after_auth == 'risk':
@@ -285,8 +308,6 @@ def test_native_sell_rechecks_reservations_after_auth_before_transport(rotation_
 
 
 def attached_core(context, exchange, recorder):
-    from unittest.mock import Mock
-
     from controllers.market_making.life_mm import LifeMMController
     from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
     from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
@@ -460,7 +481,6 @@ def test_random_rotation_keeps_engine_up_when_an_uncertain_spot_order_is_not_fou
     import asyncio
     from random import Random
     from test.hummingbot.client.config.test_mm_profiles import CATALOGUE
-    from unittest.mock import Mock
 
     from sqlalchemy import update
 

@@ -37,5 +37,6 @@ def test_final_payload_cannot_bypass_policy_after_leaving_bootstrap(owned):
         asyncio.run(owned.owner.authorize_rest(request(price='.1')))
     assert check.call_count == 1
     asyncio.run(owned.owner.authorize_rest(request()))
-    assert check.call_count == 2
+    # Intent, authenticated request and the final check after the marker commits.
+    assert check.call_count == 3
     assert owned.owner.sent_intents == {'a'}

@@ -353,3 +353,22 @@ def test_bootstrap_requires_exact_cash_payload(owned):
         with pytest.raises(SubmissionBlocked, match='payload changed'):
             guard.authorize({**json.loads(request().data), **changed}, row)
     assert 'a' not in owned.owner.sent_intents
+
+
+def test_bootstrap_rechecks_opposite_book_after_marker(owned, monkeypatch):
+    from hummingbot.core.data_type.order_book_row import OrderBookRow
+
+    _, session, controller, guard, book = setup(owned)
+    session = admit(owned, session, controller, guard)
+    order = proposal(owned, session)
+    commit = owned.owner._record_send_attempt
+
+    async def interrupt(*args, **kwargs):
+        await commit(*args, **kwargs)
+        stamp = time.time()
+        book.apply_snapshot([], [OrderBookRow(.098, 100, stamp)], stamp)
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', interrupt)
+    with pytest.raises(SubmissionBlocked, match='bootstrap_quote_crossing'):
+        asyncio.run(owned.owner.authorize_rest(request()))
+    assert order.client_order_id in owned.owner.sent_intents

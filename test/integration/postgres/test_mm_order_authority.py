@@ -1,6 +1,7 @@
 """Exercise controller withdrawal and OKX order terms through the durable send gate."""
 import time
 from decimal import Decimal
+from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import observe_account
 from test.integration.postgres.test_mm_joint_send_readiness import jointly_ready
 from test.integration.postgres.test_ownership import assistant, owned as _owned
 from test.integration.postgres.test_reduction_transport import send
@@ -8,21 +9,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from hummingbot.connector.okx_order_status import remember_rejected_price
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
-from hummingbot.core.order_submission_guard import SubmissionBlocked, session_order_scope
+from hummingbot.core.order_submission_guard import SessionSubmissionBlocked, SubmissionBlocked, session_order_scope
+from hummingbot.model.runtime_journal import SubmissionAttempt
 from hummingbot.strategy_v2.models.base import RunnableStatus
 
 owned = _owned
 
 
-@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
-@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-@pytest.mark.parametrize('change', [
-    'none', 'no_spread', 'revoke', 'stop', 'wrong_mode', 'wrong_mode_no_spread', 'missing_mode',
-    'lost_scope', 'extra_algo', 'stop_before_intent', 'revoke_before_intent', 'stop_during_marker', 'revoke_during_marker',
-])
-def test_opening_authority_after_intent(owned, monkeypatch, venue, side, change):
+def prepare_opening(owned, venue, side):
     host, controllers = jointly_ready(owned, False)
     controller = next(item for item in controllers if item.config.connector_name == venue)
     connector = controller.market_data_provider.get_connector_with_fallback(venue)
@@ -36,8 +33,6 @@ def test_opening_authority_after_intent(owned, monkeypatch, venue, side, change)
     owned.recorder._markets = [connector]
     owned.owner.connectors = {venue: connector}
     owned.owner.mm_order_ready_check = host.mm_runtime_order_ready
-    if change in ('no_spread', 'wrong_mode_no_spread'):
-        owned.owner.mm_quote_check = None
 
     entry = next(action.executor_config for action in controller.create_actions_proposal()
                  if action.executor_config.side == side)
@@ -54,6 +49,20 @@ def test_opening_authority_after_intent(owned, monkeypatch, venue, side, change)
                 px=str(order.price), ordType='post_only', tdMode='cash')
     if venue == 'okx_perpetual':
         data.update(instId=order.trading_pair + '-SWAP', tdMode='cross', posSide='long' if side == TradeType.BUY else 'short')
+    return host, controller, connector, entry, order, data
+
+
+@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('change', [
+    'none', 'no_spread', 'revoke', 'stop', 'wrong_mode', 'wrong_mode_no_spread', 'missing_mode',
+    'lost_scope', 'extra_algo', 'stop_before_intent', 'revoke_before_intent', 'stop_during_marker', 'revoke_during_marker',
+])
+def test_opening_authority_after_intent(owned, monkeypatch, venue, side, change):
+    _, controller, connector, entry, order, data = prepare_opening(owned, venue, side)
+    identity = order.client_order_id
+    if change in ('no_spread', 'wrong_mode_no_spread'):
+        owned.owner.mm_quote_check = None
     rest, transport = assistant()
     with session_order_scope('joint-session', 0, level_id=entry.level_id, executor=entry.model_dump(mode='json')):
         if change in ('stop_before_intent', 'revoke_before_intent'):
@@ -108,3 +117,53 @@ def test_opening_authority_after_intent(owned, monkeypatch, venue, side, change)
                 owned.loop.run_until_complete(send(rest, data))
     transport.call.assert_not_awaited()
     assert identity not in owned.owner.sent_intents
+
+
+@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('change,reason', [
+    ('checkpoint', 'position_checkpoint_pending'),
+    ('peer', 'market_data_unavailable'),
+    ('cap', 'exposure_limit'),
+    ('collateral', 'insufficient_collateral'),
+    ('price', 'exchange_price_limit'),
+    ('spread', 'spread_policy_quote_rejected'),
+])
+def test_risk_change_during_marker(owned, monkeypatch, venue, side, change, reason):
+    host, controller, connector, entry, order, data = prepare_opening(owned, venue, side)
+    peer = next(item for item in host._mm_controllers() if item is not controller)
+    rest, transport = assistant()
+    commit = owned.owner._record_send_attempt
+
+    async def interrupt(*args, **kwargs):
+        await commit(*args, **kwargs)
+        if change == 'checkpoint':
+            host.hb.trading_core.strategy = SimpleNamespace(controller_reports_error=reason)
+        elif change == 'peer':
+            peer.market_data_provider.ready = False
+        elif change == 'cap':
+            name = peer.config.connector_name
+            market = peer.market_data_provider.get_connector_with_fallback(name)
+            observe_account(market, name, (1701, 200 if name == 'okx_perpetual' else 0))
+        elif change == 'collateral':
+            host._mm_available_quote = lambda controllers: Decimal(0)
+        elif change == 'price':
+            remember_rejected_price(connector, order.trading_pair, side, order.price)
+        elif change == 'spread':
+            monkeypatch.setattr(controller, 'spread_quote_valid', lambda *args, **kwargs: False)
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', interrupt)
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode='json')):
+        owned.owner.before_order(connector, order)
+        if change == 'collateral' and venue == 'okx' and side == TradeType.SELL:
+            # A funded Spot sale consumes base, not the shared quote balance.
+            owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_awaited_once()
+            return
+        with pytest.raises(SessionSubmissionBlocked, match=reason):
+            owned.loop.run_until_complete(send(rest, data))
+    transport.call.assert_not_awaited()
+    assert order.client_order_id in owned.owner.sent_intents
+    with owned.manager.get_new_session() as db:
+        assert db.get(SubmissionAttempt, order.client_order_id).state == 'possibly_sent'

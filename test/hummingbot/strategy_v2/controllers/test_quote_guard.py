@@ -8,6 +8,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_row import OrderBookRow
+from hummingbot.core.order_submission_guard import admission_snapshot
 from hummingbot.strategy_v2.utils.quote_guard import QuoteGuard, QuoteGuardConfig, SidewaysRange, observe_market
 
 
@@ -103,6 +104,29 @@ def test_proven_local_sell_cannot_mask_external_depth_or_restart_guard_recovery(
     own._managed_before_transport = False
     possibly_sent = observation([own], timestamp=1004, now=1004)
     assert not guard.evaluate(possibly_sent, Decimal('100'), 4, sample=True)['ready']
+
+
+def test_dispatch_depth_excludes_only_the_current_unsent_object_until_the_gate_exits():
+    from contextvars import copy_context
+
+    local = order(state=OrderState.PENDING_CREATE, exchange_id=None)
+    other = order(state=OrderState.PENDING_CREATE, exchange_id=None)
+    local._managed_before_transport = False
+
+    def midpoint(item):
+        return observation([item], bids=[(99, 10)]).market_mid
+
+    assert midpoint(local) is None
+    with admission_snapshot(local, dispatch=True):
+        assert midpoint(local) == Decimal('100')
+        assert midpoint(other) is None  # Same client ID can have separate tracker evidence.
+        local.executed_amount_base = Decimal('1')
+        assert midpoint(local) is None
+        local.executed_amount_base = Decimal('0')
+        inherited = copy_context()
+    assert midpoint(local) is None
+    assert inherited.run(midpoint, local) is None
+    assert local._managed_before_transport is False
 
 
 def test_proven_local_quote_cannot_hide_uncertain_tracker_evidence():

@@ -197,8 +197,8 @@ class ListingBootstrapGuard:
                 episode.update(started_at=now, expires_at=expiry)
         recovery["listing_bootstrap"] = frame
 
-    def _market(self, connector, pair, row):
-        frame = self._validated(row["recovery_state"] or {})
+    def _market(self, connector, pair, row, *, dispatch=False):
+        frame = self._validated({'listing_bootstrap': self.frame} if dispatch else row["recovery_state"] or {})
         matches = [key for key, policy in self.policies.items()
                    if (policy["connector_name"], policy["trading_pair"]) == (connector.name, pair)]
         if not matches:
@@ -207,15 +207,16 @@ class ListingBootstrapGuard:
         controller = self.controllers.get(key)
         if controller is None:
             raise SubmissionBlocked("bootstrap controller unavailable")
-        controller.restore_bootstrap_episode(frame["episodes"][key])
-        controller.update_reference()
+        if not dispatch:
+            controller.restore_bootstrap_episode(frame["episodes"][key])
+            controller.update_reference()
         if not controller.processed_data.get("ready"):
             raise SubmissionBlocked(controller.processed_data.get("reason", "bootstrap market unavailable"))
         return key, frame["episodes"][key], controller
 
-    def _check(self, connector, order, row, *, original=None):
+    def _check(self, connector, order, row, *, original=None, dispatch=False):
         from hummingbot.core.data_type.common import OrderType
-        key, episode, controller = self._market(connector, order.trading_pair, row)
+        key, episode, controller = self._market(connector, order.trading_pair, row, dispatch=dispatch)
         # Other configured markets retain their normal path when only one leg bootstraps.
         if order.order_type != OrderType.LIMIT_MAKER:
             raise SubmissionBlocked("bootstrap requires post-only maker orders")
@@ -239,7 +240,10 @@ class ListingBootstrapGuard:
                     amount += price * size  # Original sizes retain partially filled allocations.
             if amount > controller.config.quote_guards.bootstrap.max_quote:
                 raise SubmissionBlocked("bootstrap_quote_budget")
-        controller.check_maker_crossing(order.price, order.trade_type)
+        try:
+            controller.check_maker_crossing(order.price, order.trade_type)
+        except ValueError as error:
+            raise SubmissionBlocked(str(error)) from error
         return deadline
 
     def before_order(self, connector, order, row):
@@ -248,7 +252,7 @@ class ListingBootstrapGuard:
         deadline = self._check(connector, order, row)
         self.deadlines[order.client_order_id] = (connector.name, deadline)
 
-    def authorize(self, data, row):
+    def authorize(self, data, row, *, dispatch=False):
         identity = data.get("clOrdId")
         original = self.deadlines.get(identity)
         if original is None:
@@ -266,4 +270,4 @@ class ListingBootstrapGuard:
         terms = OrderTerms.tracked(order, perpetual=name == "okx_perpetual")
         if terms.native_type != "post_only" or not terms.matches_request(connector, order.trading_pair, data):
             raise SubmissionBlocked("bootstrap order payload changed")
-        return self._check(connector, order, row, original=deadline)
+        return self._check(connector, order, row, original=deadline, dispatch=dispatch)

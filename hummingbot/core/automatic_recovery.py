@@ -421,14 +421,20 @@ class AutomaticOrderRecovery:
                            order_id=pending[0]['order_id'])
         return True
 
-    def authorize_isolated_order(self, connector, order, *, payload=None, authority=None):
+    def authorize_isolated_order(self, connector, order, *, payload=None, authority=None, dispatch=False):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.uncertain_order_reservations import authorize_cash_sell, cohort
         if authority is None:
             authority = self.owner.check_owner(new_risk=True, order_authority=True,
                                                isolated_order_id=order.client_order_id if payload is not None else None)
         self._require_terminal_recorder(MarketsRecorder._shared_instance)
-        if 'scoped_pending' not in authority or not self._isolate(authority['scoped_pending'], authority=authority):
+        if dispatch:
+            # Never restore a quarantined cohort from the pre-marker read. Recheck
+            # live balances and fees below only if that cohort is still current.
+            pending = authority.get('scoped_pending') or ()
+            if not self.isolated or self.quarantined != {a['order_id']: a for a in pending}:
+                raise MarketReadinessBlocked('uncertain_reservation_unavailable')
+        elif 'scoped_pending' not in authority or not self._isolate(authority['scoped_pending'], authority=authority):
             self.owner.allow_new_orders = False
             raise MarketReadinessBlocked('uncertain_reservation_unavailable')
         # Other live POSTs may have crossed transport before their callback

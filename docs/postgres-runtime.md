@@ -639,11 +639,19 @@ after the send marker commits. Each gate gets its own `AdmissionSnapshot`
 for controller membership and reduction state. The snapshot expires on
 exit, including when a callback raises.
 
-The last gate checks resident tracking, request integrity and the managed
-executor's current authority synchronously before dispatch. It adds no SQL
-and does not repeat reservations or count the possibly sent order against
-its own market depth. If authority changes during commit, keep the marker
-for reconciliation. A wait or refresh at this point must never retry the send.
+After the marker commits, the same synchronous checks cover joint market
+readiness, checkpoints, exposure, collateral, rejected prices and quote
+terms. A Spot BUY must still have its original reservation. Scoped SELL
+orders recheck available cash and fees against the current cohort. Listing
+orders recheck the opposite book. At dispatch, advance the time sampled
+from PostgreSQL by the monotonic time elapsed since the authority read.
+Use it for both request expiry and balance freshness, with no extra SQL.
+
+Only the exact pending order being dispatched is excluded from its own
+depth calculation during that check. A tracker entry with the same ID
+still counts if it is a different object. The exclusion expires on exit.
+If authority changes during commit, retain `possibly_sent` for reconciliation.
+A wait or refresh at this point must never retry the send.
 
 Disconnect closes require the stopped owner's durable cleanup scope.
 After reading that scope, the service rechecks the resident order and

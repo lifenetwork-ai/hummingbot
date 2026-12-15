@@ -274,12 +274,16 @@ class SpotOutflowGuard:
         return flat
 
     def before_order(self, connector, order, row):
+        self._check_order(connector, order, row, reserve=True)
+
+    def _check_order(self, connector, order, row, *, reserve=False, dispatch=False):
         self._require_bound_identity(spot_order=connector.name == 'okx')
         if connector.name != "okx" or order.trade_type != TradeType.BUY:
             return
-        now_ms = int(row['database_now'] * 1000)
-        if self.projection is not None and (not self._catching_up() or now_ms < self.projection.now_ms):
-            self.projection.advance(now_ms, max_work=ADVANCE_BATCH)
+        if not dispatch:
+            now_ms = int(row['database_now'] * 1000)
+            if self.projection is not None and (not self._catching_up() or now_ms < self.projection.now_ms):
+                self.projection.advance(now_ms, max_work=ADVANCE_BATCH)
         self._mark_terminal_orders()
         try:
             if order.trading_pair != self.policy["trading_pair"] or order.order_type != OrderType.LIMIT_MAKER:
@@ -299,9 +303,17 @@ class SpotOutflowGuard:
             if any(not value.is_finite() or value <= ZERO for value in (amount, price)):
                 raise ValueError("spot_outflow_order_terms_unavailable")
             existing = self.projection.reservations.get(order.client_order_id)
+            if not reserve and existing is None:
+                raise SubmissionBlocked("spot_outflow reservation is missing")
             if existing is not None and (existing.amount, existing.price, existing.flat_fee) != (amount, price, flat):
                 raise ValueError("spot_outflow_order_terms_changed")
-            if not self.projection.reserve(order, flat):
+            # Only intent admission can create a hold. Both transport checks
+            # must find the original terms and count the existing hold once.
+            if reserve:
+                covered = self.projection.reserve(order, flat)
+            else:
+                covered = self.projection.reason() is None and self.projection.within_limit()
+            if not covered:
                 reason = self.projection.reason()
                 if reason:
                     raise ValueError(reason)
@@ -311,7 +323,8 @@ class SpotOutflowGuard:
             self.last_buy_denial = str(error)
             raise SubmissionBlocked(self.last_buy_denial) from None
         self.last_buy_denial = None
-        self.orders[order.client_order_id] = (connector, order)
+        if reserve:
+            self.orders[order.client_order_id] = (connector, order)
 
     def preview(self, connector, amount, price, quote_scope=None, *, planned_quote=ZERO):
         """Return the cost of a feasible proposal without creating a reservation."""
@@ -352,7 +365,7 @@ class SpotOutflowGuard:
             )
         return (required if allowed else None), self.last_buy_denial
 
-    def authorize(self, data, row):
+    def authorize(self, data, row, *, dispatch=False):
         self._require_bound_identity(spot_order=data.get('instId') == self.policy['trading_pair'])
         client_id = data.get("clOrdId")
         if client_id in self.orders:
@@ -361,7 +374,7 @@ class SpotOutflowGuard:
             if (terms.side != "buy" or terms.native_type != "post_only"
                     or not terms.matches_request(connector, order.trading_pair, data)):
                 raise SubmissionBlocked("spot_outflow order terms changed after reservation")
-            self.before_order(connector, order, row)
+            self._check_order(connector, order, row, dispatch=dispatch)
         elif data.get("instId") == self.policy["trading_pair"] and data.get("side") == "buy":
             raise SubmissionBlocked("spot_outflow reservation is missing")
 

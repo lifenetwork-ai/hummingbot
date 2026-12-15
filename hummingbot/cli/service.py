@@ -320,16 +320,12 @@ class ServiceHost:
                     and not controller.native_entry_valid(connector, order, level_id, scope)):
                 self.owner.mm_order_readiness_reason = 'entry_admission_changed'
                 return False
-        if order.position == PositionAction.CLOSE or (snapshot.dispatch and controller.reduction_enabled):
+        if order.position == PositionAction.CLOSE:
             if (getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) != 'close_first'
                     or not self._validate_reduction(controller, order, snapshot)):
                 self.mm_readiness_reason = getattr(controller, '_reduction_rejection', None) or 'reduction_quote_rejected'
                 self.owner.mm_order_readiness_reason = self.mm_readiness_reason
                 return False
-        if snapshot.dispatch:
-            # The committed marker makes this order potentially visible on the book.
-            # Recheck executor authority above without counting it against its own depth.
-            return True
         return self.mm_runtime_ready(opening=order.position != PositionAction.CLOSE, controllers=snapshot.controllers,
                                      snapshot=snapshot)
 

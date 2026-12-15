@@ -240,24 +240,41 @@ async def test_startup_refreshes_later_order_list_after_waiting_for_cancel_visib
     assert item.state['startup_untracked_orders']['reason_code'] == 'untracked_order_identity_unproven'
 
 
+@pytest.fixture
+def reconciliation_deadlines(monkeypatch):
+    # Observe when the budget starts without imposing a 20 ms deadline on
+    # successful work after the connector or the read-only phase recovers.
+    started = []
+    wait_for = asyncio.wait_for
+
+    async def observe(awaitable, timeout):
+        if timeout == 30:
+            started.append(asyncio.current_task())
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr('hummingbot.core.bot_ownership.asyncio.wait_for', observe)
+    return started
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', ['recover', 'stop', 'prior_halt'])
 async def test_connector_outage_outlasts_reconciliation_deadline_without_inventing_halt(
-        readiness_startup, monkeypatch, outcome):
+        readiness_startup, reconciliation_deadlines, outcome):
     item = readiness_startup
     if outcome == 'prior_halt':
         item.state.update(halt=True, reason='existing unresolved send')
-    wait_for = asyncio.wait_for
+    waiting = asyncio.Event()
 
-    async def short_deadline(awaitable, timeout):
-        return await wait_for(awaitable, .02 if timeout == 30 else timeout)
+    async def read_owner(*, identity_only=False, include_pending=False):
+        if identity_only:
+            waiting.set()
+        return item.owner._read_owner_async.return_value
 
-    monkeypatch.setattr('hummingbot.core.bot_ownership.asyncio.wait_for', short_deadline)
+    item.owner._read_owner_async.side_effect = read_owner
     task = asyncio.create_task(item.owner.reconcile(item.core))
     try:
-        # Three reconciliation budgets elapse while the connector reconnects.
-        # Only shorten the deadline; the readiness waiter runs normally.
-        await asyncio.sleep(.06)
+        await asyncio.wait_for(waiting.wait(), 1)
+        assert not reconciliation_deadlines
         assert not task.done(), 'Connector readiness consumed the reconciliation deadline'
         assert not item.owner.allow_new_orders and item.owner.reconciling
         item.owner._open_orders.assert_not_awaited()
@@ -278,7 +295,7 @@ async def test_connector_outage_outlasts_reconciliation_deadline_without_inventi
                 assert (await host.health(SimpleNamespace(path=path))).status == status
             loop = asyncio.get_running_loop()
             before_stop = loop.time()
-            assert await wait_for(host.stop_core(), 1)
+            assert await asyncio.wait_for(host.stop_core(), 1)
             after_stop = loop.time()
             assert task.cancelled() and host.start_task is None
             item.owner.shutdown_core.assert_awaited_once_with(item.core, deadline=ANY)
@@ -288,14 +305,15 @@ async def test_connector_outage_outlasts_reconciliation_deadline_without_inventi
             item.connector.ready = True
             if outcome == 'prior_halt':
                 with pytest.raises(SubmissionBlocked, match='prior unresolved'):
-                    await wait_for(task, 1)
+                    await asyncio.wait_for(task, 1)
                 assert item.state == {'halt': True, 'reason': 'existing unresolved send'}
             else:
-                await wait_for(task, 1)
+                await asyncio.wait_for(task, 1)
                 assert item.owner.allow_new_orders
             item.owner._open_orders.assert_awaited_once()
             item.owner._check_intents.assert_called_once()
             item.core.trade_fill_db.assert_persistence_healthy.assert_called_once()
+        assert reconciliation_deadlines == ([] if outcome == 'stop' else [task])
         assert item.owner.allow_new_orders is (outcome == 'recover')
         assert not item.owner.reconciling
         item.owner._require_recovery_async.assert_not_awaited()
@@ -306,23 +324,20 @@ async def test_connector_outage_outlasts_reconciliation_deadline_without_inventi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', ['recover', 'stop', 'read_deadline'])
-async def test_managed_read_only_recovery_does_not_spend_the_cancellation_deadline(readiness_startup, monkeypatch, outcome):
+async def test_managed_read_only_recovery_does_not_spend_the_cancellation_deadline(
+        readiness_startup, monkeypatch, reconciliation_deadlines, outcome):
     item = readiness_startup
     item.connector.ready = True
     row = {'config_type': 'mm-session', 'recovery_state': item.state, 'pending_intents': []}
     item.owner._read_owner_async.return_value = row
     item.owner._publish_startup_checkpoint = AsyncMock(return_value={'cold_recovery_supported': True})
-    release = asyncio.Event()
-    wait_for = asyncio.wait_for
-
-    async def short_deadline(awaitable, timeout):
-        return await wait_for(awaitable, .02 if timeout == 30 else timeout)
+    reading, release = asyncio.Event(), asyncio.Event()
 
     async def delayed_read(_):
+        reading.set()
         await release.wait()
         return []
 
-    monkeypatch.setattr('hummingbot.core.bot_ownership.asyncio.wait_for', short_deadline)
     if outcome == 'read_deadline':
         monkeypatch.setattr('hummingbot.core.bot_ownership.STARTUP_OPEN_ORDER_PROOF_SECONDS', .02)
     item.owner._open_orders.side_effect = delayed_read
@@ -330,13 +345,15 @@ async def test_managed_read_only_recovery_does_not_spend_the_cancellation_deadli
     try:
         if outcome == 'read_deadline':
             with pytest.raises(TimeoutError):
-                await wait_for(task, 1)
+                await asyncio.wait_for(task, 1)
             item.owner._require_recovery_async.assert_awaited_once()
             assert item.owner._require_recovery_async.await_args.kwargs['runtime_reason'] == 'startup_open_orders_failed'
+            assert not reconciliation_deadlines
             assert not item.owner.allow_new_orders
             item.connector.cancel_all.assert_not_awaited()
             return
-        await asyncio.sleep(.06)
+        await asyncio.wait_for(reading.wait(), 1)
+        assert not reconciliation_deadlines
         assert not task.done()
         assert not item.owner.allow_new_orders
         item.owner._refresh_orders.assert_not_awaited()
@@ -347,7 +364,8 @@ async def test_managed_read_only_recovery_does_not_spend_the_cancellation_deadli
                 await task
         else:
             release.set()
-            await wait_for(task, 1)
+            await asyncio.wait_for(task, 1)
+        assert reconciliation_deadlines == ([task] if outcome == 'recover' else [])
         assert item.owner.allow_new_orders is (outcome == 'recover')
         item.owner._require_recovery_async.assert_not_awaited()
     finally:
