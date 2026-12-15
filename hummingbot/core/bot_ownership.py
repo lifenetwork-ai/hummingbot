@@ -48,6 +48,8 @@ from hummingbot.core.order_submission_guard import (
     SubmissionBlocked,
     current_executor_scope,
     current_quote_level,
+    has_rejection_proof,
+    no_ack_or_fill,
 )
 from hummingbot.core.position_scope import checked_position_key
 from hummingbot.core.recovery import gather_venue_proof_reads
@@ -331,6 +333,7 @@ class BotOwnership:
         if not started:
             raise ControlConflict("Trading start was superseded before its recovery fence was written.")
         self.unsent_rejections.clear()
+        self.exchange_rejections.clear()
         self._unresolved_intent_batch.clear()
         self.reconciling = True
         self.version = version
@@ -1337,12 +1340,11 @@ class BotOwnership:
         return recorder
 
     def pending_local_create(self, connector, order):
-        """Only the original creator can prove its exact tracked order never left this process."""
+        """Check the original create task and tracked order. Rejection proof is separate."""
         return (self._submission_order_tasks.get(id(order)) is asyncio.current_task()
                 and getattr(order, '_local_submission_in_progress', False) is True and not self.lost
                 and connector.in_flight_orders.get(order.client_order_id) is order and order.is_pending_create
-                and not order.exchange_order_id and not order.executed_amount_base
-                and not order.executed_amount_quote and not order.order_fills)
+                and no_ack_or_fill(order))
 
     async def resolve_order_failure(self, connector, order, exception):
         from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -1388,7 +1390,7 @@ class BotOwnership:
             recorder = MarketsRecorder.service_recorder_for(connector)
             if recorder is None or recorder is not self._order_recorder():
                 raise SubmissionBlocked('Local rejection has no matching recorder.')
-            if order.executed_amount_base or order.executed_amount_quote or order.order_fills:
+            if not no_ack_or_fill(order):
                 raise SubmissionBlocked('Local rejection conflicts with execution evidence.')
             cancelled = await recorder.reject_prepared_order(connector, identity)
         except Exception as error:
@@ -1407,8 +1409,7 @@ class BotOwnership:
         return (isinstance(exception, OKXOrderRejection)
                 and exception.client_order_id == order.client_order_id
                 and connector is not None and connector.name in SUPPORTED_CONNECTORS
-                and order.client_order_id in self.sent_intents and not order.exchange_order_id
-                and not order.executed_amount_base and not order.order_fills)
+                and order.client_order_id in self.sent_intents and no_ack_or_fill(order))
 
     def _finish_exchange_rejection(self, connector, order, rejection):
         if order.order_type == OrderType.LIMIT_MAKER and isinstance(rejection, OKXPriceLimitOrderRejection):
@@ -2950,9 +2951,7 @@ class BotOwnership:
                                  for _, orders in tracked for order in orders}
 
         def local_rejection(order):
-            return (order.is_done and (self.unsent_rejections.get(order.client_order_id) is order
-                                       or self.exchange_rejections.get(order.client_order_id) is order)
-                    and not order.exchange_order_id and order.client_order_id not in self.sent_intents)
+            return order.is_done and has_rejection_proof(self, order)
 
         async def wait_for_local_rejection(order):
             if order.exchange_order_id or order.client_order_id in self.sent_intents:

@@ -501,11 +501,11 @@ class ExchangePyBase(ExchangeBase, ABC):
 
         except (Exception, asyncio.CancelledError) as ex:
             from hummingbot.connector.markets_recorder import MarketsRecorder
-            from hummingbot.connector.okx_order_status import OKXPriceLimitOrderRejection
+            from hummingbot.connector.okx_order_status import OKXOrderRejection, OKXPriceLimitOrderRejection
             from hummingbot.core.order_submission_guard import (
                 QuoteRefreshRequired,
                 SessionSubmissionBlocked,
-                confirmed_unsent_create,
+                confirmed_rejected_create,
                 resolve_order_failure,
             )
             cancelled = ex if isinstance(ex, asyncio.CancelledError) else None
@@ -515,9 +515,11 @@ class ExchangePyBase(ExchangeBase, ABC):
                 # Cancellation can also arrive while the rejection commits.
                 cancelled = interruption
             if cancelled is not None:
-                if not confirmed_unsent_create(self, order):
+                if not confirmed_rejected_create(self, order):
                     raise cancelled
-                ex = SessionSubmissionBlocked('Cancelled before dispatch.')
+                # The exchange rejection already has its own executor policy.
+                if not isinstance(ex, OKXOrderRejection):
+                    ex = SessionSubmissionBlocked('Cancelled before dispatch.')
             elif unresolved:
                 self.logger().error(
                     "Order submission outcome unknown on %s: order_id=%s; reconciliation required, no automatic resubmission.",

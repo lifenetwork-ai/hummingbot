@@ -697,7 +697,7 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, canc
         replacement = InFlightOrder('replacement', 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.SELL,
                                     Decimal('1'), now, Decimal('10'))
         authorize_cash_sell(native.market, replacement, {}, now=now, max_age=10,
-                            proven_unsent=native.owner.unsent_rejections)
+                            owner=native.owner)
         assert_unsent_terminal(native, 'slow-final-' + stage)
         assert native.loop.run_until_complete(acknowledged_sell(native, 'replacement')).exchange_order_id
 

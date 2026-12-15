@@ -2,6 +2,7 @@
 import asyncio
 import threading
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from decimal import Decimal
 from test.integration.postgres.test_automatic_recovery import (
@@ -14,8 +15,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import event, select, update
 
+from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.event.events import MarketEvent
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import SubmissionAttempt
 
@@ -310,3 +313,54 @@ def test_native_price_rejection_settles_without_pausing_trading(owned, perpetual
         assert transport.call.await_count == 1
     finally:
         fixture.close()
+
+
+@pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('code,error_type', [
+    ('51006', 'QuoteRefreshRequired'),
+    ('50037', 'OKXExpiredOrderRejection'),
+    ('51008', 'OKXInsufficientFundsRejection'),
+])
+def test_cancel_during_exchange_rejection_publishes_original_failure_once(
+        owned, monkeypatch, perpetual, side, code, error_type):
+    interrupted = threading.Event()
+    failures = []
+    publish = MarketsRecorder.publish_recorded_order_event
+
+    def record(recorder, market, tag, payload):
+        if tag == MarketEvent.OrderFailure:
+            failures.append((payload.order_id, payload.error_type))
+        publish(recorder, market, tag, payload)
+
+    def cancel_creator():
+        task, = owned.owner.submission_tasks
+        task.cancel()
+        interrupted.set()
+
+    def interrupt(connection, cursor, statement, parameters, *_):
+        if statement.startswith('INSERT INTO admin_audit') and parameters.get('action') == 'automatic_recovery_order_rejected':
+            owned.loop.call_soon_threadsafe(cancel_creator)
+            assert interrupted.wait(3)
+
+    monkeypatch.setattr(MarketsRecorder, 'publish_recorded_order_event', record)
+    event.listen(owned.engine, 'before_cursor_execute', interrupt)
+    try:
+        with contextmanager(managed_native_fixture.__wrapped__)(
+                owned, expiry_code=code, side=side, perpetual=perpetual, expect_cancelled=True) as native:
+            _, exchange, _, transport = native
+            transport.call.assert_awaited_once()
+            assert failures == [('auto-order', error_type)]
+            assert 'auto-order' not in exchange.in_flight_orders
+            cached = exchange._order_tracker.fetch_cached_order('auto-order')
+            assert cached.is_failure and owned.owner.exchange_rejections['auto-order'] is cached
+            assert 'auto-order' not in owned.owner.unsent_rejections
+            assert 'auto-order' not in owned.owner.sent_intents | owned.owner.active_intents
+            assert not owned.owner.automatic_recovery.active and not owned.store.read()['recovery_state'].get('halt')
+            with owned.manager.get_new_session() as db:
+                order = db.get(Order, 'auto-order')
+                assert order.last_status == 'OrderFailure' and not order.creation_pending
+                attempt = db.get(SubmissionAttempt, 'auto-order')
+                assert attempt.state == 'terminal' and attempt.receipt == receipt(code=code)
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', interrupt)

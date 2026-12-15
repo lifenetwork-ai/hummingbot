@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee
-from hummingbot.core.order_submission_guard import MarketReadinessBlocked
+from hummingbot.core.order_submission_guard import MarketReadinessBlocked, has_rejection_proof
 
 MAX_UNCERTAIN = 64
 MAX_RESIDENT = 64
@@ -133,7 +133,7 @@ def sell_cost(connector, order):
     return max(cost, number(original, positive=True)) if original is not None else cost
 
 
-def authorize_cash_sell(connector, order, base_holds, *, now, max_age, proven_unsent=None, reserved_sells=None):
+def authorize_cash_sell(connector, order, base_holds, *, now, max_age, owner=None, reserved_sells=None):
     if (connector.name != 'okx' or order.trade_type != TradeType.SELL
             or order.order_type != OrderType.LIMIT_MAKER or not order.trading_pair.endswith('-USDT')
             or order.trading_pair.split('-')[0] in ('', 'USDT')):
@@ -150,15 +150,14 @@ def authorize_cash_sell(connector, order, base_holds, *, now, max_age, proven_un
     # A cached terminal SELL may have executed after the balance sample. Its
     # debit must remain reserved until that account observation catches up.
     orders = tracker.all_fillable_orders if tracker is not None else connector.in_flight_orders
-    # A burst of local denials must not exhaust the exposure budget for
-    # another 30 seconds. Only discount exact, still unfilled local proofs.
-    proven_unsent = proven_unsent or {}
-    if len(orders) > MAX_RESIDENT + len(proven_unsent):
+    # The map sizes only bound the scan. Recheck each exact object for late
+    # exchange evidence, without copying the full rejection history per send.
+    proof_limit = len(owner.unsent_rejections) + len(owner.exchange_rejections) if owner is not None else 0
+    if len(orders) > MAX_RESIDENT + proof_limit:
         raise MarketReadinessBlocked('uncertain_reservation_limit')
     count = 0
     for identity, resident in orders.items():
-        if (proven_unsent.get(identity) is resident and resident.is_done and not resident.exchange_order_id
-                and resident.executed_amount_base == ZERO and not resident.order_fills):
+        if resident.is_done and has_rejection_proof(owner, resident):
             continue
         count += 1
         if count > MAX_RESIDENT:

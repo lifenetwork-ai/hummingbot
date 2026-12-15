@@ -472,9 +472,11 @@ All new BUY and Perpetual mutations remain paused. Unknown client IDs survive
 Stop and owner handoff. Neither 50013 nor 51603 releases their reservations.
 
 The 64-order resident limit still counts active, lost and cached orders
-across pairs. It excludes only the original terminal object with positive
-local no-send evidence, no exchange ID and no fills. The tracker keeps the
-object so late evidence restores its place in the count. A reservation
+across pairs. The owner can exclude the exact terminal order if it proved
+the request never left the process or committed a matching OKX rejection.
+An active intent, outstanding send, exchange ID, fill or nonzero execution
+in either asset disqualifies the order. The tracker keeps the object so
+late evidence restores its place in the count. A reservation
 limit pauses new Spot SELL proposals for that pair for three seconds.
 Missing fees, stale balances and insufficient unreserved base trigger a
 one-second wait. The dashboard reports the blocking reason. Each retry
@@ -669,12 +671,14 @@ ownership or conflicting evidence still requires reconciliation. A restart
 cannot reconstruct local no-send proof from a missing order on OKX.
 Never retry a marked identity.
 
-When a create task is cancelled, the original owner finishes any local
-rejection before propagating cancellation. It can wait again for the
-recorder slot if interrupted, but writes the rejection only once. Once
-the exact unsent order is proven, the tracker publishes the failure and
-removes the order from active polling. A cancellation after dispatch
-retains the pending order for a late acknowledgement or reconciliation.
+If cancellation interrupts a rejection, the original create task waits for
+the recorder to finish. It can wait again for the recorder slot if interrupted,
+but writes the rejection only once. For a proven local failure or a committed
+OKX rejection matching the exact request, the tracker publishes one failure
+and removes the order from active polling before cancellation propagates.
+The executor retains the exchange rejection reason, including price refresh
+instructions. When the outcome after dispatch is unknown, the order stays
+pending for a late acknowledgement or reconciliation.
 
 Disconnect closes require the stopped owner's durable cleanup scope.
 After reading that scope, the service rechecks the resident order and

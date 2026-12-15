@@ -212,24 +212,39 @@ def test_original_resident_sell_base_fee_does_not_shrink_when_current_fee_change
         authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=101, max_age=5)
 
 
-def test_proven_unsent_rejection_is_not_a_possible_cash_debit():
+def proof_owner(**proofs):
+    owner = SimpleNamespace(unsent_rejections={}, exchange_rejections={}, sent_intents=set(),
+                            active_intents=set(), lost=False)
+    vars(owner).update(proofs)
+    return owner
+
+
+@pytest.mark.parametrize('source', ['unsent_rejections', 'exchange_rejections'])
+def test_only_exact_zero_fill_rejection_is_exempt_from_cash_debit(source):
     exchange, rejected = connector('.35'), native('.2', 'rejected')
     rejected.is_done, rejected.last_update_timestamp = True, 101
-    rejected.exchange_order_id, rejected.executed_amount_base, rejected.order_fills = None, D(0), {}
+    rejected.exchange_order_id, rejected.order_fills = None, {}
+    rejected.executed_amount_base = rejected.executed_amount_quote = D(0)
     del rejected._cash_sell_reserved_base
     exchange._order_tracker = SimpleNamespace(all_fillable_orders={'rejected': rejected})
-    authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5,
-                        proven_unsent={'rejected': rejected})
+    owner = proof_owner(**{source: {'rejected': rejected}})
+
+    def authorize(current):
+        authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, owner=current)
+
+    authorize(owner)
     for unproved in ({}, {'rejected': native('.2', 'rejected')}):
         with pytest.raises(MarketReadinessBlocked):
-            authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, proven_unsent=unproved)
-    for field, value in (('exchange_order_id', 'late-ack'), ('executed_amount_base', D('.01'))):
-        previous = getattr(rejected, field)
-        setattr(rejected, field, value)
+            authorize(proof_owner(**{source: unproved}))
+    for obj, field, value in (
+            (rejected, 'exchange_order_id', 'late-ack'), (rejected, 'executed_amount_base', D('.01')),
+            (rejected, 'executed_amount_quote', D('1')), (rejected, 'order_fills', {'late': object()}),
+            (owner, 'lost', True), (owner, 'active_intents', {'rejected'}), (owner, 'sent_intents', {'rejected'})):
+        previous = getattr(obj, field)
+        setattr(obj, field, value)
         with pytest.raises(MarketReadinessBlocked):
-            authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5,
-                                proven_unsent={'rejected': rejected})
-        setattr(rejected, field, previous)
+            authorize(owner)
+        setattr(obj, field, previous)
 
 
 def test_exact_cohort_limit_keeps_every_reservation_and_rejects_the_next_order():
@@ -255,7 +270,8 @@ def test_resident_limit_counts_all_orders_even_other_pairs_and_rejected_cache():
         authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=101, max_age=5)
 
 
-def test_local_failures_cannot_fill_resident_budget_or_mask_late_evidence():
+@pytest.mark.parametrize('source', ['unsent_rejections', 'exchange_rejections'])
+def test_proven_rejections_cannot_fill_resident_budget_or_mask_late_evidence(source):
     from hummingbot.connector.client_order_tracker import ClientOrderTracker
 
     exchange = connector('10')
@@ -264,14 +280,16 @@ def test_local_failures_cannot_fill_resident_budget_or_mask_late_evidence():
     for i in range(100):
         item = native('.001', str(i))
         item.is_done, item.last_update_timestamp = True, 101
-        item.exchange_order_id, item.executed_amount_base, item.order_fills = None, D(0), {}
+        item.exchange_order_id, item.order_fills = None, {}
+        item.executed_amount_base = item.executed_amount_quote = D(0)
         tracker.start_tracking_order(item)
         tracker.stop_tracking_order(item.client_order_id)
         rejected[item.client_order_id] = item
     for i in range(64):
         tracker.start_tracking_order(native('.001', f'open-{i}'))
-    authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, proven_unsent=rejected)
+    owner = proof_owner(**{source: rejected})
+    authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, owner=owner)
     assert len(tracker.all_fillable_orders) == 164
     rejected['0'].exchange_order_id = 'late'
     with pytest.raises(MarketReadinessBlocked, match='uncertain_reservation_limit'):
-        authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, proven_unsent=rejected)
+        authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=102, max_age=5, owner=owner)

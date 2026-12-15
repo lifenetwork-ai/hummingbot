@@ -1068,3 +1068,49 @@ def test_disconnect_handoff_keeps_original_reservation_and_never_restores_send_a
     assert not context.owner.allow_new_orders and transport.call.await_count == 1
     assert store.load('okx', 'okx', 'live')['state'] == 'revoking'
     assert store.load('okx', 'okx', 'live')['envelope'] is not None
+
+
+@pytest.mark.parametrize('code', ['50037', '51006', '51008'])
+@pytest.mark.parametrize('late_ack', [False, True])
+def test_scoped_sell_after_rejection_requires_unchanged_evidence(managed_native, code, late_ack):
+    import json
+    from test.integration.postgres.test_automatic_recovery import executor_info
+
+    from hummingbot.core.order_submission_guard import session_order_scope
+
+    context, exchange, recorder, transport = managed_native
+    isolate(context, exchange, recorder)
+    recovery = context.owner.automatic_recovery
+    # Balance covers the quarantined BUY and one SELL. A rejected order
+    # newer than that balance must not consume the replacement's budget.
+    stamp = float(context.owner.check_owner()['database_now'])
+    observe_cash(exchange, 'BTC', '.25', stamp)
+    exchange._set_current_timestamp(stamp + .01)
+    response = transport.call.return_value
+    response.status = 200
+
+    def submit(identity, price, reply):
+        response.json = AsyncMock(return_value=reply)
+        response.text = AsyncMock(return_value=json.dumps(reply))
+        config = executor_info(identity, side='SELL', price=price).config.model_copy(update={
+            'mm_session_id': 'mm-auto', 'mm_generation': 0, 'level_id': 'sell_0'})
+        with session_order_scope('mm-auto', 0, level_id=config.level_id, executor=config.model_dump(mode='json')):
+            context.loop.run_until_complete(exchange._create_order(
+                TradeType.SELL, identity, 'BTC-USDT', Decimal('.1'), OrderType.LIMIT_MAKER, Decimal(price)))
+
+    submit('rejected', '100', dict(code='1', data=[dict(clOrdId='rejected', ordId='', sCode=code, sMsg='rejected')]))
+    assert transport.call.await_count == 2
+    rejected = exchange._order_tracker.fetch_cached_order('rejected')
+    assert rejected is context.owner.exchange_rejections['rejected'] and rejected.is_failure
+    assert rejected.last_update_timestamp > stamp
+    if late_ack:
+        rejected.exchange_order_id = 'late-ack'
+
+    submit('replacement', '101', dict(code='0', data=[dict(clOrdId='replacement', ordId='venue-next', sCode='0')]))
+    assert set(recovery.quarantined) == {'auto-order'}
+    if late_ack:
+        assert transport.call.await_count == 2
+        assert 'replacement' not in exchange.in_flight_orders
+    else:
+        assert transport.call.await_count == 3
+        assert exchange.in_flight_orders['replacement'].exchange_order_id == 'venue-next'

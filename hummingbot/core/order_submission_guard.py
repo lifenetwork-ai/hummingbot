@@ -219,15 +219,23 @@ def unresolved_submission(client_order_id):
     return postgres_requested() and _guard is not None and client_order_id in _guard.sent_intents
 
 
-def proved_zero_fill_rejection(order):
-    """Require an exact native rejection with no remaining send or ledger obligation."""
-    owner = _guard
-    if owner is None or owner.lost or order is None or not postgres_requested():
+def no_ack_or_fill(order):
+    return (not order.exchange_order_id and not order.order_fills
+            and order.executed_amount_base == 0 and order.executed_amount_quote == 0)
+
+
+def has_rejection_proof(owner, order):
+    """Exact owner evidence of no send or a correlated, committed exchange rejection."""
+    if owner is None or owner.lost or order is None:
         return False
     identity = order.client_order_id
-    return (order.is_failure and not order.exchange_order_id and not order.executed_amount_base and not order.order_fills
+    return ((owner.unsent_rejections.get(identity) is order or owner.exchange_rejections.get(identity) is order)
             and identity not in owner.sent_intents and identity not in owner.active_intents
-            and (owner.unsent_rejections.get(identity) is order or owner.exchange_rejections.get(identity) is order))
+            and no_ack_or_fill(order))
+
+
+def proved_zero_fill_rejection(order):
+    return postgres_requested() and has_rejection_proof(_guard, order) and order.is_failure
 
 
 def managed_terminal_order(order):
@@ -287,12 +295,10 @@ def order_failed(connector, order, exception=None) -> bool:
     return False
 
 
-def confirmed_unsent_create(connector, order):
-    """Only the original native create may publish a local failure after cancellation."""
+def confirmed_rejected_create(connector, order):
+    """Only the original native create may publish a failure after cancellation."""
     guard = _guard
-    identity = order.client_order_id
-    return (guard is not None and postgres_requested() and guard.unsent_rejections.get(identity) is order
-            and identity not in guard.active_intents and identity not in guard.sent_intents
+    return (postgres_requested() and has_rejection_proof(guard, order)
             and guard.pending_local_create(connector, order))
 
 
@@ -300,7 +306,7 @@ async def resolve_order_failure(connector, order, exception=None) -> bool:
     guard = _guard
     if not postgres_requested() or guard is None:
         return False
-    if confirmed_unsent_create(connector, order):
+    if confirmed_rejected_create(connector, order):
         return False  # The final send gate already retired this intent.
     # A second cancellation can interrupt the wait for the writer. Retry only
     # acquisition, never the write, and retain the original submit task identity.

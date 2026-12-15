@@ -2920,6 +2920,20 @@ def test_correlated_expired_submission_requires_a_matching_durable_receipt(owned
         owned.owner._check_intents(owned.recorder, pending=owned.owner.check_owner(include_pending=True)['pending_intents'])
 
 
+def test_exchange_rejection_cannot_release_an_order_with_local_quote_execution(owned):
+    from hummingbot.connector.okx_order_status import OKXExpiredOrderRejection
+
+    order = intent(owned)
+    owned.loop.run_until_complete(send(expired_order_assistant()))
+    order.executed_amount_quote = Decimal('1')
+    unresolved = owned.loop.run_until_complete(owned.owner.resolve_order_failure(
+        owned.market, order, OKXExpiredOrderRejection(order.client_order_id)))
+    assert unresolved
+    assert order.client_order_id not in owned.owner.exchange_rejections
+    with owned.manager.get_new_session() as db:
+        assert db.get(Order, order.client_order_id).creation_pending
+
+
 def test_mismatched_expired_response_remains_unresolved_and_halted(owned):
     from hummingbot.connector.okx_order_status import OKXExpiredOrderRejection
 

@@ -500,8 +500,6 @@ class AutomaticOrderRecovery:
                     raise ValueError
             except (KeyError, ValueError, ArithmeticError, TypeError):
                 raise MarketReadinessBlocked('uncertain_transport_identity_mismatch') from None
-        unsent = {identity: native for identity, native in self.owner.unsent_rejections.items()
-                  if identity not in self.owner.sent_intents}
         reserved_sells = {}
         for attempt in normalized:
             context = attempt['context']
@@ -510,7 +508,7 @@ class AutomaticOrderRecovery:
                 reserved_sells[attempt['order_id']] = (original['trading_pair'], Decimal(original['amount']),
                                                        Decimal(context['reservation']['cash_sell_base_cost']))
         authorize_cash_sell(connector, order, holds, now=float(authority['database_now']), max_age=5,
-                            proven_unsent=unsent, reserved_sells=reserved_sells)
+                            owner=self.owner, reserved_sells=reserved_sells)
         self.owner._check_shutdown()
 
     @property
