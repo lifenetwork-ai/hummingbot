@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import unittest
 from logging import Handler, LogRecord
 from types import UnionType
 from typing import Callable, List, Protocol
@@ -84,6 +85,9 @@ class LoggerMixinForTest(LoggerMixinProtocol):
 
         for logger in loggers:
             if logger is not None:
+                if isinstance(self, unittest.TestCase):
+                    self.addCleanup(logger.setLevel, logger.level)
+                    self.addCleanup(logger.removeHandler, self)
                 logger.setLevel(self.level)
                 logger.addHandler(self)
 

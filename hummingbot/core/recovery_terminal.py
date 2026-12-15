@@ -3,6 +3,7 @@ import asyncio
 
 from hummingbot.connector.derivative.okx_perpetual import okx_perpetual_constants, okx_perpetual_web_utils
 from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LIMIT_ID, OKX_ORDER_DETAILS_PATH
+from hummingbot.core.okx_fill_proof import matches_empty_cancellation
 from hummingbot.core.recovery import RecoveryBlocked, decimal, gather_venue_proof_batches
 from hummingbot.model.runtime_journal import credential_fingerprint
 
@@ -112,17 +113,13 @@ async def verify_terminal_orders(snapshot, readers, *, account_proof=None):
             amount = decimal(actual.get('sz'))
             if name == 'okx_perpetual':
                 amount = reader._format_size_to_amount(pair, amount)
-            if (actual.get('clOrdId') != candidate['id'] or actual.get('ordId') != candidate['exchange_order_id']
-                    or actual.get('instId') != symbol or actual.get('side') != candidate['side'].lower()
-                    or actual.get('ordType') != 'post_only' or actual.get('state') != 'canceled'
-                    or decimal(actual.get('accFillSz')) != 0 or amount != decimal(candidate['amount'])
-                    or decimal(actual.get('px')) != decimal(candidate['price'])):
-                raise RecoveryBlocked('recovery_terminal_order_unproven')
+            leg = None
             if name == 'okx_perpetual':
                 leg = 'long' if (candidate['side'] == 'BUY') == (candidate['position'] == 'OPEN') else 'short'
-                if actual.get('posSide') != leg or actual.get('tdMode') != 'cross':
-                    raise RecoveryBlocked('recovery_terminal_order_unproven')
-            elif actual.get('tdMode') != 'cash':
+            if not matches_empty_cancellation(
+                    actual, client_id=candidate['id'], exchange_id=candidate['exchange_order_id'], instrument=symbol,
+                    side=candidate['side'].lower(), order_type='post_only', amount=decimal(candidate['amount']),
+                    working_amount=amount, price=decimal(candidate['price']), mode='cross' if leg else 'cash', leg=leg):
                 raise RecoveryBlocked('recovery_terminal_order_unproven')
             stamp = actual.get('uTime')
             if not isinstance(stamp, str) or not stamp.isdecimal():

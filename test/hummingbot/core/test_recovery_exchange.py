@@ -373,3 +373,16 @@ async def test_recovery_uses_execution_time_and_still_fences_record_time(executi
     else:
         with pytest.raises(RecoveryBlocked, match='recovery_exchange_changed'):
             await verify_exchange(data, [], {'okx': reader})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state,status', [('canceled', 'OrderCancelled'), ('filled', 'SellOrderCompleted'),
+                                          ('filled', 'BuyOrderCompleted')])
+async def test_recovery_checks_terminal_quantity_and_direction(state, status):
+    reader, data = Reader(), snapshot()
+    reader.order['state'] = state
+    data['orders'][0]['last_status'] = status
+    if status == 'BuyOrderCompleted':
+        reader.order['sz'] = data['orders'][0]['amount'] = '2'
+    with pytest.raises(RecoveryBlocked, match='recovery_order_state_mismatch'):
+        await verify_exchange(data, [], {'okx': reader})

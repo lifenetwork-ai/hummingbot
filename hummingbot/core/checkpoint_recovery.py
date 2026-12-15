@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import PositionAction, TradeType
-from hummingbot.core.recovery import RecoveryBlocked, decimal
+from hummingbot.core.recovery import RecoveryBlocked, decimal, recovery_positions
 from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id, verify_fill_terms
 
 PAGE_SIZE = 100
@@ -23,22 +23,11 @@ def checkpoint_history_route(anchor, now_ms):
 
 
 def position_scope(snapshot):
-    positions, seen = {}, set()
+    positions = {}
     active = {row['connector'] for row in snapshot['bindings'] if row['state'] == 'active'}
-    scopes = [value['mm_drawdown_policy']['scope']
-              for value in (snapshot['state'].get('recovery_state', {}).get('strategy_checkpoints') or {}).values()
-              if isinstance(value, dict) and isinstance(value.get('mm_drawdown_policy'), dict)]
-    for row in snapshot['positions']:
-        connector, pair, side = row['connector_name'], row['trading_pair'], row['side']
-        key = connector, pair, side if connector == 'okx_perpetual' else 'NET'
-        if (connector not in active or not pair.endswith('-USDT') or side not in ('BUY', 'SELL')
-                or not row['controller_id'] or key in seen or decimal(row['amount']) < 0):
-            raise RecoveryBlocked('recovery_position_scope_ambiguous')
-        if any(scope.get(row['controller_id']) != dict(connector_name=connector, trading_pair=pair) for scope in scopes):
-            raise RecoveryBlocked('recovery_position_scope_ambiguous')
-        seen.add(key)
-        if connector == 'okx_perpetual' and decimal(row['amount']):
-            positions[pair, 'LONG' if side == 'BUY' else 'SHORT'] = decimal(row['amount'])
+    for (connector, pair, side), row in recovery_positions(snapshot, active=active).items():
+        if connector == 'okx_perpetual' and (amount := decimal(row['amount'])):
+            positions[pair, 'LONG' if side == 'BUY' else 'SHORT'] = amount
     return positions
 
 

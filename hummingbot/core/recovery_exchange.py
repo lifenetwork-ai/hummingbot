@@ -4,13 +4,12 @@ from collections import defaultdict
 from decimal import Decimal
 
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError, fill_timestamp_ms, order_status_data
+from hummingbot.core.okx_fill_proof import recorded_order_state, valid_order_state
 from hummingbot.core.recovery import MAX_FILLS, RecoveryBlocked, decimal, gather_venue_proof_reads
 from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id, verify_fill_terms
 
 PAGE_LIMIT = 100
 MAX_PAGES = MAX_FILLS // PAGE_LIMIT + 1
-TERMINAL = {'BuyOrderCompleted': 'filled', 'SellOrderCompleted': 'filled', 'OrderCancelled': 'canceled',
-            'OrderExpired': 'canceled', 'OrderFailure': 'failed'}
 
 
 async def verify_exchange(snapshot, plan, readers):
@@ -66,12 +65,13 @@ async def verify_exchange(snapshot, plan, readers):
         if order['market'] == 'okx_perpetual':
             cumulative = reader._format_size_to_amount(order['symbol'], cumulative)
             amount = reader._format_size_to_amount(order['symbol'], amount)
-        status = TERMINAL.get(order['last_status'])
-        if order['last_status'] == 'OrderFilled' and total == decimal(order['amount']):
-            status = 'filled'
-        if status is None or actual.get('state') != status or cumulative != total or amount != decimal(order['amount']):
-            raise RecoveryBlocked('recovery_order_state_mismatch')
         side = order.get('side') or (fills[order['id']][0]['trade_type'] if fills[order['id']] else None)
+        recorded_amount = decimal(order['amount'])
+        status = recorded_order_state(order['last_status'], side, recorded_amount, total)
+        if (status not in ('filled', 'canceled') or actual.get('state') != status
+                or cumulative != total or amount != recorded_amount
+                or valid_order_state(status, amount, cumulative) is None):
+            raise RecoveryBlocked('recovery_order_state_mismatch')
         # A missing create event does not prove an order's intended side. For a
         # confirmed canceled/expired zero-fill order, identity, price, size and
         # terminal state above prove no execution; full fill scans below must

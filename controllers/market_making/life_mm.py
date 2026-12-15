@@ -22,6 +22,7 @@ from hummingbot.core.engine_diagnostics import (
     trace_runtime,
 )
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
+from hummingbot.core.position_scope import validate_initial_positions
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -29,6 +30,7 @@ from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.utils.inventory_skew import InventorySkewConfig, inventory_skew_ratios
 from hummingbot.strategy_v2.utils.listing_bootstrap import ListingBootstrap
+from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, available_quote
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig, prepare_natr
 from hummingbot.strategy_v2.utils.perpetual_reduction import InventoryReductionConfig, PerpetualExposureBudget
 from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import PerpetualReductionMixin, quote_effect, quote_price
@@ -143,6 +145,7 @@ class LifeMMConfig(pmm_simple.PMMSimpleConfig):
 
     @model_validator(mode="after")
     def validate_mm_policy(self):
+        validate_initial_positions(self, self.initial_positions or ())
         if self.perpetual_exposure_budget is not None and self.inventory_reduction.mode != 'close_first':
             raise ValueError('Perpetual exposure budget requires close-first reduction')
         if self.inventory_reduction.mode == 'close_first' and (
@@ -1223,7 +1226,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._risk_exposure_observation = (now, identity, long, short)
         return long, short
 
-    def _calculate_exposure(self):
+    def _calculate_exposure(self, *, exclude_id=None):
         if self.reduction_enabled:
             return self._reduction_exposure()
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
@@ -1243,12 +1246,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         # true on the first partial fill, while the remainder can still fill and
         # account updates may lag. Counting its full amount is conservative until
         # the executor terminates; then only the account exposure remains.
-        for executor in self.executors_info:
-            if executor.is_active or executor.status == RunnableStatus.SHUTTING_DOWN:
-                if executor.config.side == TradeType.BUY:
-                    long += executor.config.amount
-                elif self.config.connector_name == "okx_perpetual":
-                    short += executor.config.amount
+        for config in self._reserved_entries(exclude_id):
+            if config.side == TradeType.BUY:
+                long += config.amount
+            elif self.config.connector_name == "okx_perpetual":
+                short += config.amount
         if any(not value.is_finite() or value < 0 for value in (long, short)):
             raise ValueError("Invalid account exposure")
         return long, short
@@ -1272,6 +1274,118 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return self._create_reduction_actions()
         return self._create_actions_proposal()
 
+    def _reserved_entries(self, exclude_id=None):
+        for executor in self.executors_info:
+            if (executor.is_active or executor.status == RunnableStatus.SHUTTING_DOWN) and (
+                    exclude_id is None or getattr(executor, 'id', None) != exclude_id):
+                yield executor.config
+
+    def _reserved_quote(self, *, side=None, exclude_id=None):
+        return sum((config.amount * config.entry_price for config in self._reserved_entries(exclude_id)
+                    if side is None or config.side == side), Decimal(0))
+
+    def _entry_budget(self, connector, *, exclude_id=None, exposure=None):
+        # A queued entry may already be in the executor report. Replace only its
+        # reservation, never that of a peer still awaiting cancellation.
+        if exposure is None:
+            exposure = self._exposure() if exclude_id is None else self._calculate_exposure(exclude_id=exclude_id)
+        if not self._within_caps(*exposure):
+            self._quote_reason('inventory_limit')
+            return None
+        spot = self.config.connector_name == 'okx'
+        try:
+            quote = available_quote(connector)
+        except ValueError:
+            self._quote_reason('account_balance_unavailable')
+            return None
+        base = Decimal(str(connector.get_available_balance(self.config.trading_pair.split('-')[0]))) if spot else Decimal(0)
+        if not base.is_finite() or base < 0:
+            self._quote_reason('account_balance_unavailable')
+            return None
+        defense = self._spread_policy.defense is not None
+        if defense and any(e.status == RunnableStatus.SHUTTING_DOWN for e in self.executors_info):
+            self._quote_reason('allocation_limit', trace_reason='allocation_waiting_retirement')
+            return None
+        allocation = None
+        if self.config.inventory_skew.enabled or defense:
+            allocation = self._quote_budget() - self._reserved_quote(exclude_id=exclude_id)
+        fit_spot = (spot and self.config.inventory_skew.enabled and not defense and self.config.runtime_config_managed
+                    and bool(self.config.mm_session_id) and (self._bootstrap is None or self._bootstrap.market_qualified))
+        return QuoteBudget(*exposure, quote, base, allocation, fit_spot)
+
+    def _admit_entry(self, connector, budget, side, level_id, price, amount, *, candidate=None, first_limit=None):
+        """Consume the budget only on acceptance. Native orders have immutable terms."""
+        from hummingbot.core.order_submission_guard import recovery_side_permitted, spot_buy_preview
+
+        if budget is None:
+            return None
+        if not recovery_side_permitted(self.config.connector_name, side):
+            self._quote_reason('uncertain_order_risk_paused', side, level_id=level_id)
+            return None
+        if (side not in (TradeType.BUY, TradeType.SELL) or not price.is_finite() or price <= 0
+                or not amount.is_finite() or amount <= 0):
+            self._quote_reason('order_size_rejected', side, level_id=level_id)
+            return None
+        spot = self.config.connector_name == 'okx'
+        buy = side == TradeType.BUY
+        available = first_limit if first_limit is not None else budget.allocation
+        reason = 'allocation_limit'
+        if budget.fit_spot:
+            funded = budget.quote if buy else budget.base * price
+            if funded < available:
+                available = funded
+                reason = 'insufficient_quote_balance' if buy else 'insufficient_base_balance'
+            if buy and (headroom := (self.config.max_base_inventory - budget.long) * price) < available:
+                available = headroom
+                reason = 'inventory_limit'
+        if available is not None and amount * price > available:
+            fitted = (self._fit_managed_spot_order(connector, candidate, available)
+                      if budget.fit_spot and candidate is not None else None)
+            if fitted is None:
+                self._quote_reason(reason, side, level_id=level_id,
+                                   trace_reason='allocation_budget_exhausted' if reason == 'allocation_limit' else None)
+                return None
+            amount = fitted.amount
+            candidate = fitted
+        cost = Decimal(0)
+        # At transport the durable outflow guard already owns this reservation.
+        if candidate is not None and self.config.runtime_config_managed and spot and buy:
+            cost, denial = spot_buy_preview(connector, amount, price, (candidate, self.config.id),
+                                            planned_quote=budget.planned_buy)
+            if cost is None:
+                reason = (denial if denial in ('spot_outflow_limit', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up')
+                          else 'spot_outflow_unavailable')
+                self._quote_reason(reason, side, level_id=level_id)
+                return None
+        denial = budget.reserve(side, amount, price, spot=spot, leverage=self.config.leverage, within_caps=self._within_caps)
+        if denial:
+            self._quote_reason(denial, side, level_id=level_id)
+            return None
+        budget.planned_buy += cost
+        return amount
+
+    def _admit_candidate(self, connector, budget, config, *, first_limit=None):
+        amount = self._admit_entry(connector, budget, config.side, config.level_id, config.entry_price, config.amount,
+                                   candidate=config, first_limit=first_limit)
+        if amount is None:
+            return None
+        return config if amount == config.amount else config.model_copy(update={'amount': amount})
+
+    def native_entry_valid(self, connector, order, level_id, scope):
+        """Recheck immutable orders at the intent and transport boundaries."""
+        try:
+            if (not scope.get('id') or scope.get('controller_id') != self.config.id
+                    or scope.get('level_id') != level_id or scope.get('mm_session_id') != self.config.mm_session_id
+                    or scope.get('mm_generation') != self.config.mm_generation
+                    or scope.get('connector_name') != self.config.connector_name
+                    or scope.get('trading_pair') != order.trading_pair or scope.get('side') != order.trade_type.value
+                    or Decimal(scope['entry_price']) != order.price or Decimal(scope['amount']) < order.amount):
+                return False
+            budget = self._entry_budget(connector, exclude_id=scope['id'])
+            return self._admit_entry(connector, budget, order.trade_type, level_id, order.price, order.amount) is not None
+        except (ArithmeticError, TypeError, ValueError, KeyError):
+            return False
+
     def _create_actions_proposal(self, exposure=None):
         observe_spot_quote_controller(self.config, 'evaluate')
         self._reset_quote_diagnostics()
@@ -1279,91 +1393,22 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._quote_reason(self._quote_readiness_reason() or 'readiness_unavailable')
             return []
         try:
-            long, short = self._exposure() if exposure is None else exposure
-            if not self._within_caps(long, short):
-                self._quote_reason('inventory_limit')
-                return []
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-            available_quote = Decimal(str(connector.get_available_balance("USDT")))
-            available_base = Decimal(str(connector.get_available_balance(self.config.trading_pair.split("-")[0]))) \
-                if self.config.connector_name == "okx" else Decimal("0")
-            if any(not value.is_finite() or value < 0 for value in (available_quote, available_base)):
-                self._quote_reason('account_balance_unavailable')
-                return []
-            accepted = []
-            planned_buy_quote = Decimal("0")
-            limit_allocation = self.config.inventory_skew.enabled or self._spread_policy.defense is not None
-            quote_budget = self._quote_budget() if limit_allocation else None
-            pending_allocation = self._reserved_quote() if limit_allocation else Decimal("0")
-            if self._spread_policy.defense is not None and any(
-                    executor.status == RunnableStatus.SHUTTING_DOWN for executor in self.executors_info):
-                self._quote_reason('allocation_limit', trace_reason='allocation_waiting_retirement')
+            budget = self._entry_budget(connector, exposure=exposure)
+            if budget is None:
                 return []
             actions = super().create_actions_proposal()
-            first_limit = None
             if self._inventory_floor is not None:
                 actions.sort(key=lambda action: action.executor_config.level_id != self._inventory_floor.level_id)
-            fit_spot = (self.config.runtime_config_managed and self.config.mm_session_id and self.config.connector_name == 'okx'
-                        and self.config.inventory_skew.enabled and self._spread_policy.defense is None
-                        and (self._bootstrap is None or self._bootstrap.market_qualified))
-            if fit_spot:
-                first_limit = self._prioritize_missing_sides(connector, actions, quote_budget - pending_allocation)
-            for action in actions:
-                config = action.executor_config
-                from hummingbot.core.order_submission_guard import recovery_side_permitted
-                if not recovery_side_permitted(self.config.connector_name, config.side):
-                    self._quote_reason('uncertain_order_risk_paused', config.side, level_id=config.level_id)
+            first_limit = self._prioritize_missing_sides(connector, actions, budget.allocation) if budget.fit_spot else None
+            accepted = []
+            for index, action in enumerate(actions):
+                config = self._admit_candidate(connector, budget, action.executor_config,
+                                               first_limit=first_limit if index == 0 else None)
+                if config is None:
                     continue
-                available = quote_budget - pending_allocation if quote_budget is not None else None
-                if first_limit is not None and action is actions[0]:
-                    available = first_limit
-                is_buy = config.side == TradeType.BUY
-                limit_reason = 'allocation_limit'
-                if fit_spot:
-                    # Retiring orders still reserve budget. The venue can also
-                    # lock cash/base independently until cancellation is final.
-                    funded = available_quote * config.leverage if is_buy else available_base * config.entry_price
-                    if funded < available:
-                        available = funded
-                        limit_reason = 'insufficient_quote_balance' if is_buy else 'insufficient_base_balance'
-                if available is not None and config.amount * config.entry_price > available:
-                    fitted = self._fit_managed_spot_order(connector, config, available) if fit_spot else None
-                    if fitted is None:
-                        self._quote_reason(limit_reason, config.side, level_id=config.level_id,
-                                           trace_reason='allocation_budget_exhausted' if limit_reason == 'allocation_limit' else None)
-                        continue
-                    config = fitted
+                if config is not action.executor_config:
                     action = action.model_copy(update={'executor_config': config})
-                proposed_long = long + config.amount if is_buy else long
-                proposed_short = short + config.amount if not is_buy and self.config.connector_name == "okx_perpetual" else short
-                required_quote = config.amount * config.entry_price / config.leverage
-                buy_cost = None
-                if self.config.runtime_config_managed and self.config.connector_name == "okx" and is_buy:
-                    from hummingbot.core.order_submission_guard import spot_buy_preview
-                    buy_cost, denial = spot_buy_preview(connector, config.amount, config.entry_price, (config, action.controller_id),
-                                                        planned_quote=planned_buy_quote)
-                    if buy_cost is None:
-                        reason = (denial if denial in ('spot_outflow_limit', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up')
-                                  else 'spot_outflow_unavailable')
-                        self._quote_reason(reason, config.side, level_id=config.level_id)
-                        continue
-                if not self._within_caps(proposed_long, proposed_short):
-                    self._quote_reason('inventory_limit', config.side, level_id=config.level_id)
-                    continue
-                if self.config.connector_name == "okx" and not is_buy:
-                    if config.amount > available_base:
-                        self._quote_reason('insufficient_base_balance', config.side, level_id=config.level_id)
-                        continue
-                    available_base -= config.amount
-                else:
-                    if required_quote > available_quote:
-                        self._quote_reason('insufficient_quote_balance', config.side, level_id=config.level_id)
-                        continue
-                    available_quote -= required_quote
-                long, short = proposed_long, proposed_short
-                pending_allocation += config.amount * config.entry_price
-                if buy_cost is not None:
-                    planned_buy_quote += buy_cost
                 accepted.append(action)
                 self._quote_diagnostics['proposed'][config.side.name] += 1
             if self.config.connector_name == "okx":
@@ -1375,12 +1420,6 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._quote_diagnostics['error_type'] = type(error).__name__
             self._quote_reason('proposal_evaluation_unavailable')
             return []
-
-    def _reserved_quote(self, *, side=None, exclude_id=None):
-        return sum((e.config.amount * e.config.entry_price for e in self.executors_info
-                    if (e.is_active or e.status == RunnableStatus.SHUTTING_DOWN)
-                    and (side is None or e.config.side == side)
-                    and (exclude_id is None or e.id != exclude_id)), Decimal(0))
 
     def _prioritize_missing_sides(self, connector, actions, remaining):
         """Keep retiring orders reserved and give each missing side a viable first level."""
@@ -1898,10 +1937,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 or original.level_id not in self.get_not_active_levels_ids([])):
             return None
         self.update_reference()
-        if not self.processed_data.get('ready') or not self.market_data_provider.ready or not self.exposure_within_caps():
+        if not self.processed_data.get('ready') or not self.market_data_provider.ready:
             return None
         price, amount = self.get_price_and_amount(original.level_id)
         fresh = self._maker_entry_config(original.level_id, price, amount, original=original)
         if fresh is None:
             return None
-        return original.model_copy(update={'entry_price': fresh.entry_price, 'amount': fresh.amount})
+        queued = original.model_copy(update={'entry_price': fresh.entry_price, 'amount': fresh.amount})
+        connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+        try:
+            budget = self._entry_budget(connector, exclude_id=original.id)
+            return self._admit_candidate(connector, budget, queued)
+        except (ArithmeticError, ValueError, TypeError, KeyError):
+            self._quote_reason('proposal_evaluation_unavailable', original.side, level_id=original.level_id)
+            return None

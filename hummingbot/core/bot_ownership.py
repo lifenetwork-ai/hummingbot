@@ -47,6 +47,7 @@ from hummingbot.core.order_submission_guard import (
     SessionSubmissionBlocked,
     SubmissionBlocked,
 )
+from hummingbot.core.position_scope import checked_position_key
 from hummingbot.core.recovery import gather_venue_proof_reads
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders, reconcile_open_order_visibility
 from hummingbot.core.submission_admission import QueuedIntent, SubmissionAdmission
@@ -2675,11 +2676,13 @@ class BotOwnership:
             raise cancelled
         expected = {}
         for row in rows:
-            amount = Decimal(row.amount)
+            try:
+                amount = Decimal(row.amount)
+                checked_position_key('okx_perpetual', row.trading_pair, row.side, amount)
+            except (ValueError, ArithmeticError, TypeError):
+                raise SubmissionBlocked('Recorded OKX SWAP position holds are invalid.') from None
             if not amount:
                 continue
-            if not amount.is_finite() or amount < 0 or row.side not in ('BUY', 'SELL'):
-                raise SubmissionBlocked('Recorded OKX SWAP position holds are invalid.')
             key = f'{row.trading_pair}-SWAP', 'long' if row.side == 'BUY' else 'short'
             expected[key] = expected.get(key, Decimal(0)) + amount
         await spot.reconcile_swap_exposure(expected)

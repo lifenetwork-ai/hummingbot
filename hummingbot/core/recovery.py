@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 
 from hummingbot.core.halt_diagnostics import UNSENT_INTENT_HALT, halt_cause, is_risk_halt
+from hummingbot.core.position_scope import managed_position_key, position_key
 from hummingbot.core.utils.read_retry import retry_after, transient_read
 
 MAX_FILLS = 2000
@@ -254,23 +255,32 @@ def fingerprint(snapshot):
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str, separators=(',', ':')).encode()).hexdigest()
 
 
+def recovery_positions(snapshot, *, active=None):
+    """One durable owner per native leg across the whole account."""
+    scopes = [checkpoint['mm_drawdown_policy']['scope']
+              for checkpoint in (snapshot['state'].get('recovery_state', {}).get('strategy_checkpoints') or {}).values()
+              if isinstance(checkpoint, dict) and isinstance(checkpoint.get('mm_drawdown_policy'), dict)]
+    positions = {}
+    for row in snapshot['positions']:
+        try:
+            key = managed_position_key(row['connector_name'], row['trading_pair'], row['side'], decimal(row['amount']))
+        except ValueError:
+            raise RecoveryBlocked('recovery_position_scope_ambiguous') from None
+        if not row['controller_id'] or key in positions or (active is not None and key[0] not in active):
+            raise RecoveryBlocked('recovery_position_scope_ambiguous')
+        if scopes and any(scope.get(row['controller_id']) != dict(connector_name=key[0], trading_pair=key[1]) for scope in scopes):
+            raise RecoveryBlocked('recovery_position_scope_ambiguous')
+        positions[key] = row
+    return positions
+
+
 def replay_positions(snapshot):
     """Only extend a checkpoint already proved to be a prefix of its own fills."""
     from hummingbot.core.data_type.common import TradeType
     from hummingbot.strategy_v2.executors.executor_orchestrator import PositionHold
     if snapshot.get('truncated') or len(snapshot['fills']) > MAX_FILLS or len(snapshot.get('orders', [])) > MAX_ORDERS:
         raise RecoveryBlocked('recovery_scope_limit')
-    scopes = [checkpoint['mm_drawdown_policy']['scope']
-              for checkpoint in (snapshot['state'].get('recovery_state', {}).get('strategy_checkpoints') or {}).values()
-              if isinstance(checkpoint, dict) and isinstance(checkpoint.get('mm_drawdown_policy'), dict)]
-    positions = {}
-    for row in snapshot['positions']:
-        key = row['connector_name'], row['trading_pair'], row['side'] if row['connector_name'] == 'okx_perpetual' else 'NET'
-        if not row['controller_id'] or not row['trading_pair'].endswith('-USDT') or key in positions or row['connector_name'] not in ('okx', 'okx_perpetual') or row['side'] not in ('BUY', 'SELL'):
-            raise RecoveryBlocked('recovery_position_scope_ambiguous')
-        if scopes and any(scope.get(row['controller_id']) != dict(connector_name=key[0], trading_pair=key[1]) for scope in scopes):
-            raise RecoveryBlocked('recovery_position_scope_ambiguous')
-        positions[key] = row
+    positions = recovery_positions(snapshot)
     grouped = defaultdict(list)
     identities = set()
     for fill in snapshot['fills']:
@@ -287,7 +297,7 @@ def replay_positions(snapshot):
                 raise RecoveryBlocked('recovery_position_scope_ambiguous')
             if fill['position'] == 'CLOSE':
                 leg = 'SELL' if side == 'BUY' else 'BUY'
-        key = fill['market'], fill['symbol'], leg if fill['market'] == 'okx_perpetual' else 'NET'
+        key = position_key(fill['market'], fill['symbol'], leg)
         if key not in positions:
             raise RecoveryBlocked('recovery_position_scope_ambiguous')
         grouped[key].append(fill)

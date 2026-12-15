@@ -478,3 +478,77 @@ def test_both_sides_retiring_reserve_full_cost_but_share_remaining_budget(reserv
         assert config.amount >= connector.trading_rules['BTC-USDT'].min_order_size
         queued = config.model_copy(update={'controller_id': item.config.id})
         assert item.prepare_entry_order(queued) == queued
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('change', ['balance', 'allocation', 'recovery', 'partial_balance'])
+def test_dispatch_revalidates_the_same_constraints_as_proposal(monkeypatch, side, change):
+    from hummingbot.core import order_submission_guard
+
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    retiring = retiring_quotes('50')
+    item.executors_info = retiring[:1]
+    original = next(a.executor_config for a in item.create_actions_proposal() if a.executor_config.side == side)
+    queued = original.model_copy(update={'controller_id': item.config.id})
+    if change == 'allocation':
+        item.executors_info = retiring
+    elif change == 'recovery':
+        monkeypatch.setattr(order_submission_guard, 'recovery_side_permitted', lambda *_: False)
+    else:
+        remaining = Decimal('0') if change == 'balance' else Decimal('.00008')
+        connector.get_available_balance.side_effect = lambda asset: remaining * queued.entry_price if asset == 'USDT' else remaining
+    result = item.prepare_entry_order(queued)
+    if change == 'partial_balance':
+        assert result is not None and Decimal('.00002') <= result.amount <= remaining < queued.amount
+    else:
+        assert result is None
+
+
+def test_spot_inventory_headroom_limits_size_at_proposal_and_dispatch():
+    item, _ = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    item.executors_info = retiring_quotes('40')
+    long, _ = item._exposure()
+    item.config.max_base_inventory = long + Decimal('.00008')
+    buy, = [a.executor_config for a in item.create_actions_proposal() if a.executor_config.side == TradeType.BUY]
+    assert buy.amount == Decimal('.00008')
+    item.config.max_base_inventory = long + Decimal('.00004')
+    queued = buy.model_copy(update={'controller_id': item.config.id})
+    assert item.prepare_entry_order(queued).amount == Decimal('.00004')
+    item.config.max_base_inventory = long + Decimal('.00001')
+    assert item.prepare_entry_order(queued) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_native_gate_rechecks_without_resizing_or_double_counting(monkeypatch, side):
+    from test.hummingbot.cli.test_mm_service import setup_host
+
+    from hummingbot.core.data_type.common import OrderType, PositionAction
+    from hummingbot.core.order_submission_guard import session_order_scope
+
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    item.executors_info = retiring_quotes('40')
+    entry = next(a.executor_config for a in item.create_actions_proposal() if a.executor_config.side == side)
+    entry.controller_id = item.config.id
+    item.executors_info.append(SimpleNamespace(id=entry.id, is_active=True, is_trading=False,
+                                               config=entry, custom_info={'level_id': entry.level_id}))
+    connector.name = 'okx'
+    order = SimpleNamespace(client_order_id='pending', trading_pair=entry.trading_pair, trade_type=side,
+                            amount=entry.amount, price=entry.entry_price, position=PositionAction.OPEN,
+                            order_type=OrderType.LIMIT_MAKER)
+    host, _, _ = await setup_host()
+    monkeypatch.setattr(host, '_mm_controllers', lambda: [item])
+    monkeypatch.setattr(host, 'mm_runtime_ready', lambda **kwargs: True)
+    scope = entry.model_dump(mode='json')
+    for field, value in [('connector_name', 'other'), ('trading_pair', 'ETH-USDT'), ('side', None),
+                         ('entry_price', '1'), ('amount', '0')]:
+        with session_order_scope('mm', 1, level_id=entry.level_id, executor={**scope, field: value}):
+            assert not host.mm_runtime_order_ready(connector, order), field
+    with session_order_scope('mm', 1, level_id=entry.level_id, executor=scope):
+        assert host.mm_runtime_order_ready(connector, order)
+        connector.get_available_balance.side_effect = lambda _: Decimal('.00004')
+        assert not host.mm_runtime_order_ready(connector, order)
+        assert order.amount == entry.amount

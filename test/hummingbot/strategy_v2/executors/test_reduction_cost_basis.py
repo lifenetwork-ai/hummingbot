@@ -74,3 +74,26 @@ def test_legacy_missing_fee_field_does_not_prove_zero_remaining_opening_fees():
     del info.custom_info['held_position_orders'][0]['cumulative_fee_paid_quote']
     hold.add_orders_from_executor(info)
     assert hold.reduction_basis is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side,amount', [('UNKNOWN', '0'), ('BUY', '-1'), ('SELL', 'NaN')])
+async def test_invalid_hold_cannot_enter_restored_positions_or_retained_swap_proof(side, amount):
+    from unittest.mock import AsyncMock, Mock
+
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.order_submission_guard import SubmissionBlocked
+
+    row = SimpleNamespace(connector_name='okx_perpetual', trading_pair='BTC-USDT', side=side,
+                          volume_traded_quote=Decimal(0), cum_fees_quote=Decimal(0),
+                          amount=Decimal(amount), breakeven_price=Decimal(100))
+    recorder = SimpleNamespace(get_all_positions=Mock(), _drain_order_write=AsyncMock(return_value=([row], None)))
+    spot = SimpleNamespace(reconcile_swap_exposure=AsyncMock())
+    with pytest.raises(SubmissionBlocked, match='holds are invalid'):
+        await BotOwnership._verify_retained_swap_positions(recorder, spot)
+    spot.reconcile_swap_exposure.assert_not_called()
+    orchestrator = object.__new__(ExecutorOrchestrator)
+    orchestrator.positions_held = {'maker': []}
+    with pytest.raises(ValueError, match='Invalid position'):
+        orchestrator._load_position_from_db('maker', row)
+    assert not orchestrator.positions_held['maker']

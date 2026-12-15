@@ -20,6 +20,7 @@ from hummingbot.core.engine_diagnostics import (
     trace_runtime,
 )
 from hummingbot.core.operational_warnings import ExecutorArchiveBusy, PositionCheckpointBusy, PositionCheckpointPending
+from hummingbot.core.position_scope import checked_position_key, validate_initial_positions
 from hummingbot.core.startup_history import history_arithmetic
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.executors import Executors
@@ -314,7 +315,15 @@ class ExecutorOrchestrator:
         self.cached_performance = {}
         self.initial_positions_by_controller = initial_positions_by_controller or {}
         self._initial_positions_initialized = False
-        self._initial_position_proof_required = self._requires_initial_position_proof()
+        self._managed_seeds = {}
+        for cid in self.initial_positions_by_controller:
+            config = getattr(self.strategy.controllers.get(cid), 'config', None)
+            session_id = getattr(config, 'mm_session_id', None)
+            if isinstance(session_id, str) and session_id.strip():
+                self._managed_seeds[cid] = config
+        self._initial_position_proof_required = any(
+            position.connector_name == 'okx_perpetual' for cid in self._managed_seeds
+            for position in self.initial_positions_by_controller[cid])
         self._checkpoint_candidates = []
         self._position_checkpoint_retry_at = 0.0
         self._position_checkpoint_task = None
@@ -609,6 +618,8 @@ class ExecutorOrchestrator:
         Since the database only stores net position data, we reconstruct the PositionHold
         with the assumption that it represents the remaining net position.
         """
+        if db_position.connector_name in ('okx', 'okx_perpetual'):
+            checked_position_key(db_position.connector_name, db_position.trading_pair, db_position.side, db_position.amount)
         # Convert the database position back to a PositionHold object
         side = TradeType.BUY if db_position.side == "BUY" else TradeType.SELL
         position_hold = PositionHold(db_position.connector_name, db_position.trading_pair, side)
@@ -633,14 +644,6 @@ class ExecutorOrchestrator:
 
         # Add to positions held
         self.positions_held[controller_id].append(position_hold)
-
-    def _requires_initial_position_proof(self):
-        for cid, positions in self.initial_positions_by_controller.items():
-            controller = self.strategy.controllers.get(cid)
-            session_id = getattr(getattr(controller, 'config', None), 'mm_session_id', None)
-            if isinstance(session_id, str) and session_id.strip() and any(p.connector_name == 'okx_perpetual' for p in positions):
-                return True
-        return False
 
     def initialize_initial_positions(self):
         """A clock tick may bootstrap legacy positions but cannot approve managed SWAP exposure."""
@@ -669,15 +672,10 @@ class ExecutorOrchestrator:
     def _initial_position_candidates(self):
         candidates = {}
         for controller_id, initial_positions in self.initial_positions_by_controller.items():
+            if controller_id in self._managed_seeds:
+                validate_initial_positions(self._managed_seeds[controller_id], initial_positions)
             candidates[controller_id] = []
-            seen = set()
             for position_config in initial_positions:
-                if self._initial_position_proof_required and position_config.connector_name == 'okx_perpetual':
-                    key = (position_config.trading_pair, position_config.side)
-                    if (key in seen or position_config.side not in (TradeType.BUY, TradeType.SELL)
-                            or not position_config.amount.is_finite() or position_config.amount <= 0):
-                        raise ValueError('Invalid or duplicate initial hedge leg')
-                    seen.add(key)
                 # Get mid_price for quote amount calculation
                 mid_price = self.strategy.market_data_provider.get_price_by_type(
                     position_config.connector_name, position_config.trading_pair, PriceType.MidPrice

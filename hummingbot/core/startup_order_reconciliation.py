@@ -17,6 +17,7 @@ from hummingbot.connector.okx_order_status import (
     matches_tracked_order,
     order_status_data,
 )
+from hummingbot.core.okx_fill_proof import matches_empty_cancellation
 from hummingbot.core.order_submission_guard import SUPPORTED_CONNECTORS, SubmissionBlocked
 from hummingbot.core.recovery import gather_venue_proof_reads
 from hummingbot.model.order import Order
@@ -104,11 +105,11 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
         if local['market'] == 'okx_perpetual':
             size = (perpetual._format_size_to_amount(local['symbol'], size) if perpetual is not None
                     else size * sizes[local['instrument']])
-        if (actual.get('clOrdId') != local['id'] or actual.get('ordId') != local['exchange_id']
-                or actual.get('instId') != local['instrument'] or actual.get('side') != local['side']
-                or actual.get('state') != 'canceled' or Decimal(str(actual.get('accFillSz'))) != 0
-                or size != local['amount'] or Decimal(str(actual.get('px'))) != local['price']
-                or actual.get('ordType') != {'LIMIT': 'limit', 'LIMIT_MAKER': 'post_only'}.get(local['order_type'])):
+        if not matches_empty_cancellation(
+                actual, client_id=local['id'], exchange_id=local['exchange_id'], instrument=local['instrument'],
+                side=local['side'], order_type={'LIMIT': 'limit', 'LIMIT_MAKER': 'post_only'}[local['order_type']],
+                amount=local['amount'], working_amount=size, price=local['price'],
+                mode='cross' if local['market'] == 'okx_perpetual' else 'cash', require_mode=False):
             return False
         # Empty cumulative size alone is not sufficient if fill and status views
         # disagree. Any fill or invalid response requires recovery.

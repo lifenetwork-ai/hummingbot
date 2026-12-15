@@ -45,6 +45,7 @@ from hummingbot.core.event.events import (
     SellOrderCreatedEvent,
 )
 from hummingbot.core.operational_warnings import OrderAcknowledgementBusy
+from hummingbot.core.position_scope import checked_position_key, position_key
 from hummingbot.core.submission_admission import QueuedWrite, SubmissionAdmission
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.controllers import Controllers
@@ -675,8 +676,8 @@ class MarketsRecorder:
     def update_or_store_positions(self, positions: List[Position], *, session=None):
         """Commit a complete hold snapshot with one lookup and recorder fence.
 
-        Preserve existing row identities and last-snapshot-wins behavior for
-        repeated natural keys, including the legacy single-position entrypoint.
+        Keep existing row identities and legacy hedge snapshot updates.
+        Never collapse multiple Spot holds into a single last-write-wins row.
         The caller retains in-memory exposure until the entire commit succeeds.
         """
         if not positions:
@@ -688,16 +689,12 @@ class MarketsRecorder:
         keys = ('controller_id', 'connector_name', 'trading_pair', 'side')
 
         def identity(position):
-            # Reviewed OKX spot holds are a single net position. Direction is
-            # mutable when a sell crosses the managed net through zero; it is
-            # still part of identity for independent perpetual hedge legs.
-            return tuple(getattr(position, key) for key in keys[:3]) + (
-                None if position.connector_name == 'okx' else position.side,)
+            return (position.controller_id, *position_key(position.connector_name, position.trading_pair, position.side))
 
         snapshots = {}
         for position in positions:
             key = identity(position)
-            if key in snapshots and snapshots[key].side != position.side:
+            if key in snapshots and position.connector_name == 'okx':
                 raise ValueError('Ambiguous spot position snapshots require reconciliation')
             snapshots[key] = position
         spot = [key[:3] for key in snapshots if key[1] == 'okx']
@@ -1121,18 +1118,21 @@ class MarketsRecorder:
             if connector_name is not None:
                 query = query.filter(Position.connector_name == connector_name)
             positions = query.all()
-            self._validate_spot_scopes(positions)
+            self._validate_position_scopes(positions)
             return positions
 
     @staticmethod
-    def _validate_spot_scopes(positions):
-        spot_scopes = set()
+    def _validate_position_scopes(positions):
+        seen = set()
         for position in positions:
-            if position.connector_name == 'okx':
-                scope = (position.controller_id, position.connector_name, position.trading_pair)
-                if scope in spot_scopes:
-                    raise ValueError('Ambiguous spot position history requires reconciliation')
-                spot_scopes.add(scope)
+            if position.connector_name not in ('okx', 'okx_perpetual'):
+                continue
+            key = checked_position_key(position.connector_name, position.trading_pair, position.side, position.amount)
+            scope = position.controller_id, key
+            if scope in seen:
+                kind = 'spot' if position.connector_name == 'okx' else 'perpetual'
+                raise ValueError(f'Ambiguous {kind} position history requires reconciliation')
+            seen.add(scope)
 
     def read_startup_positions(self, controller_ids, cancelled, *, check_coverage=True):
         """Read coverage, scoped balances and any hedge basis in one fresh snapshot."""
@@ -1143,7 +1143,7 @@ class MarketsRecorder:
             if cancelled.is_set():
                 raise asyncio.CancelledError()
             rows = tuple(session.execute(select(*Position.__table__.c).where(Position.controller_id.in_(controller_ids))))
-            self._validate_spot_scopes(rows)
+            self._validate_position_scopes(rows)
             if cancelled.is_set():
                 raise asyncio.CancelledError()
             perpetual = any(row.connector_name == 'okx_perpetual' for row in rows)

@@ -17,6 +17,7 @@ from hummingbot.strategy_v2.executors.position_executor.data_types import Positi
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
+from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, available_quote, quote_collateral
 from hummingbot.strategy_v2.utils.perpetual_reduction import CloseReservation, HedgeCostBasis, ReductionView
 
 ZERO = Decimal(0)
@@ -31,6 +32,20 @@ def quote_effect(config):
 
 def quote_price(config):
     return config.price if isinstance(config, OrderExecutorConfig) else config.entry_price
+
+
+def reduction_collateral(configs, closing_fee, *, include_openings):
+    """Charge each close its fee, and optionally include opening margin in the shared account check."""
+    required = ZERO
+    fee = None
+    for config in configs:
+        if quote_effect(config) == PositionAction.CLOSE:
+            if fee is None:
+                fee = closing_fee()
+            required += quote_collateral(config.amount * quote_price(config), config.leverage, closing_fee=fee)
+        elif include_openings:
+            required += quote_collateral(config.amount * quote_price(config), config.leverage)
+    return required
 
 
 @dataclass(frozen=True)
@@ -250,9 +265,11 @@ class PerpetualReductionMixin:
         return ReductionView(state.long, state.short, long, short, reservations)
 
     def _reduction_exposure(self):
-        state = self._reduction_runtime()
+        return self._reserved_exposure(self._reduction_configs(self._reduction_runtime()))
+
+    def _reserved_exposure(self, configs):
         long, short = self._reduction_venue(include_isolated=True)
-        for config in self._reduction_configs(state):
+        for config in configs:
             if quote_effect(config) == PositionAction.OPEN:
                 if config.side == TradeType.BUY:
                     long += config.amount
@@ -417,6 +434,24 @@ class PerpetualReductionMixin:
             self._reduction_wait(reason if reason.startswith('reduction_') else 'reduction_basis_unavailable', side)
             return None
 
+    def _reduction_budget(self, connector, state, *, exclude_id=None):
+        peers = [c for c in self._reduction_configs(state) if c.id != exclude_id]
+        allocation = self._quote_budget() - sum((c.amount * quote_price(c) for c in peers), ZERO)
+        available = available_quote(connector)
+        # Existing closes still owe fees at every gate. The service checks
+        # opening collateral across adapters, including frozen collateral.
+        available -= reduction_collateral(peers, self._closing_fee, include_openings=False)
+        exposure = self._reserved_exposure(peers) if exclude_id is not None else self._exposure()
+        return QuoteBudget(*exposure, available, ZERO, allocation)
+
+    def _reserve_reduction(self, budget, config, caps, *, amount=None):
+        closing = quote_effect(config) == PositionAction.CLOSE
+        if not closing and caps is None:
+            return 'perpetual_mark_price_unavailable'
+        return budget.reserve(config.side, config.amount if amount is None else amount, quote_price(config),
+                              spot=False, leverage=config.leverage, within_caps=self._within_caps, limits=caps,
+                              closing_fee=self._closing_fee() if closing else None)
+
     def _create_reduction_actions(self):
         self._reset_quote_diagnostics()
         if not recovery_side_permitted(self.config.connector_name, TradeType.SELL):
@@ -428,44 +463,24 @@ class PerpetualReductionMixin:
         created = []
         try:
             state = self._reduction_runtime()
-            long, short = self._exposure()
             caps = self.perpetual_opening_caps()
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-            available = Decimal(str(connector.get_available_balance('USDT')))
-            if not available.is_finite() or available < 0:
-                raise ValueError('account_balance_unavailable')
-            allocation = sum((config.amount * quote_price(config) for config in self._reduction_configs(state)), ZERO)
+            budget = self._reduction_budget(connector, state)
             actions = []
             for level in self.get_levels_to_execute():
                 if sum(not row.applied for row in state.executors) + len(self._reduction_queued) >= MAX_LIVE_REDUCTION_EXECUTORS:
                     self._quote_reason('reduction_reservation_limit')
                     break
                 config = self._make_reduction_config(level, *self.get_price_and_amount(level),
-                                                     opening_exposure=(long, short), opening_caps=caps)
+                                                     opening_exposure=(budget.long, budget.short), opening_caps=caps)
                 if config is None:
                     continue
-                price = quote_price(config)
-                if allocation + config.amount * price > self._quote_budget():
-                    self._quote_reason('allocation_limit', config.side)
-                    continue
-                closing = quote_effect(config) == PositionAction.CLOSE
-                proposed_long = long + (config.amount if not closing and config.side == TradeType.BUY else ZERO)
-                proposed_short = short + (config.amount if not closing and config.side == TradeType.SELL else ZERO)
-                if not closing and not self._within_caps(proposed_long, proposed_short, limits=caps):
-                    self._quote_reason('inventory_limit', config.side)
-                    continue
-                fee = self._closing_fee() if closing else None
-                required = config.amount * price * fee.rate + fee.flat_quote if closing else config.amount * price / config.leverage
-                if required > available:
-                    self._quote_reason('insufficient_quote_balance', config.side)
+                if reason := self._reserve_reduction(budget, config, caps):
+                    self._quote_reason(reason, config.side)
                     continue
                 actions.append(CreateExecutorAction(controller_id=self.config.id, executor_config=config))
                 self._reduction_queued[config.id] = config
                 created.append(config.id)
-                available -= required
-                allocation += config.amount * price
-                # Reserve new openings immediately. A queued close frees no exposure.
-                long, short = proposed_long, proposed_short
                 self._quote_diagnostics['proposed'][config.side.name] += 1
             self._cache_reduction_status(state)
             return actions
@@ -518,18 +533,15 @@ class PerpetualReductionMixin:
                 connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
                 if not self._reduction_close_book_ready(connector, config.side):
                     return reject('reduction_waiting_for_public_book')
-                available = Decimal(str(connector.get_available_balance('USDT')))
-                reserved = sum((other.amount * quote_price(other) * fee.rate + fee.flat_quote
-                                for other in self._reduction_configs(state)
-                                if other.id != config.id and quote_effect(other) == PositionAction.CLOSE), ZERO)
                 if order.amount > decision.available:
                     return reject('reduction_quantity_unavailable')
                 if not basis.covers(order.price, order.amount, fee):
                     return reject('reduction_price_not_profitable')
-                if (not available.is_finite() or available < 0
-                        or reserved + order.amount * order.price * fee.rate + fee.flat_quote > available):
-                    return reject('reduction_fee_balance_unavailable')
-            elif self.config.perpetual_exposure_budget is not None and (reason := self._opening_cap_blocker()):
+            connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+            budget = self._reduction_budget(connector, state, exclude_id=config.id)
+            if reason := self._reserve_reduction(budget, config, self.perpetual_opening_caps(), amount=order.amount):
+                if decision.effect == PositionAction.CLOSE and reason == 'insufficient_quote_balance':
+                    reason = 'reduction_fee_balance_unavailable'
                 return reject(reason)
             if not self.quote_price_valid(order.price) or not self.spread_quote_valid(
                     config.side, order.price, order.amount, level_id=config.level_id):
@@ -559,7 +571,13 @@ class PerpetualReductionMixin:
                     or fresh.amount > original.amount or fresh.amount * quote_price(fresh) > budget):
                 return None
             field = 'price' if original.type == 'order_executor' else 'entry_price'
-            return original.model_copy(update={field: quote_price(fresh), 'amount': fresh.amount})
+            prepared = original.model_copy(update={field: quote_price(fresh), 'amount': fresh.amount})
+            connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+            available = self._reduction_budget(connector, self._reduction_runtime(), exclude_id=original.id)
+            if reason := self._reserve_reduction(available, prepared, self.perpetual_opening_caps()):
+                self._quote_reason(reason, original.side, level_id=original.level_id)
+                return None
+            return prepared
         except (ValueError, ArithmeticError, AttributeError, TypeError):
             return None
 

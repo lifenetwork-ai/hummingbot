@@ -27,7 +27,8 @@ class AsyncThrottlerUnitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.ev_loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
+        cls.ev_loop = asyncio.new_event_loop()
+        cls.addClassCleanup(cls.ev_loop.close)
 
         cls.rate_limits: List[RateLimit] = [
             RateLimit(limit_id=TEST_POOL_ID, limit=1, time_interval=5.0),

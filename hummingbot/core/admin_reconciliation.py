@@ -25,7 +25,13 @@ from hummingbot.connector.okx_order_status import (
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
-from hummingbot.core.okx_fill_proof import FillLimitViolation, FillProofError, valid_order_state, validate_fill
+from hummingbot.core.okx_fill_proof import (
+    FillLimitViolation,
+    FillProofError,
+    recorded_order_state,
+    valid_order_state,
+    validate_fill,
+)
 
 
 class ReconciliationRequest(BaseModel):
@@ -220,11 +226,7 @@ async def check_market(connector, market, snapshot, request, expected, started_a
                 result["reasons"].append("order_mode_conflict")
             if cumulative != quantity:
                 result["differences"].append(_difference("order_cumulative", cumulative, quantity, **identity))
-            side = order.trade_type.name.title()
-            local_status = {f"{side}OrderCompleted": "filled", f"{side}OrderCreated": "live",
-                            "OrderCancelled": "canceled", "OrderExpired": "canceled", "OrderFailure": "failed"}.get(local["status"])
-            if local["status"] == "OrderFilled":
-                local_status = "filled" if cumulative == local["amount"] else "partially_filled"
+            local_status = recorded_order_state(local["status"], order.trade_type.name, order.amount, cumulative)
             if local_status and valid_order_state(local_status, order.amount, cumulative) is None:
                 result["reasons"].append("local_order_progress_invalid")
             if local_status is None:

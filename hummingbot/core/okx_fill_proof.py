@@ -97,6 +97,39 @@ def check_fill_batch(order, updates, *, evidence: "OrderEvidence | None" = None)
     return CheckedFills(tuple(seen.values()), tuple(fresh))
 
 
+def recorded_order_state(status, side, amount, filled):
+    """Map a local event without losing the direction of a create/completion."""
+    if status in ('OrderCancelled', 'OrderExpired'):
+        return 'canceled'
+    if status == 'OrderFailure':
+        return 'failed'
+    if side not in ('BUY', 'SELL'):
+        return None
+    if status == 'OrderFilled':
+        return 'filled' if filled == amount else 'partially_filled'
+    if status == f'{side.title()}OrderCompleted':
+        return 'filled'
+    if status == f'{side.title()}OrderCreated':
+        return 'live'
+    return None
+
+
+def matches_empty_cancellation(row, *, client_id, exchange_id, instrument, side, order_type,
+                               amount, working_amount, price, mode, leg=None, require_mode=True):
+    """Both startup and recovery need the same zero-execution proof before checking fill history."""
+    try:
+        filled = Decimal(str(row.get('accFillSz')))
+        return (row.get('clOrdId') == client_id and row.get('ordId') == exchange_id
+                and row.get('instId') == instrument and row.get('side') == side
+                and row.get('ordType') == order_type and row.get('state') == 'canceled'
+                and row.get('tdMode', None if require_mode else mode) == mode
+                and (leg is None or row.get('posSide') == leg)
+                and valid_order_state('canceled', working_amount, filled) == OrderState.CANCELED
+                and not filled and working_amount == amount and Decimal(str(row.get('px'))) == price)
+    except ArithmeticError:
+        return False
+
+
 def valid_order_state(state, amount, filled):
     """Quantities must be in the same units, including for perpetual orders."""
     if not amount.is_finite() or amount <= 0 or not filled.is_finite() or not 0 <= filled <= amount:

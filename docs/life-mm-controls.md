@@ -21,6 +21,25 @@ recovery use [PostgreSQL operations](postgres-runtime.md). Verification commands
 below exercise individual policies; use the [load guide](life-mm-load-tests.md)
 for whole-release acceptance. Measured outcomes belong in [reports](../reports/README.md).
 
+## Shared checks for managed OKX orders
+
+When changing a rule, update its shared implementation and test each entry
+point that relies on it. A decision made before queueing can expire while the
+order waits for an account update.
+
+| Decision | Shared implementation | What callers supply |
+|---|---|---|
+| Which position does this update belong to? | [Position keys and validation](../hummingbot/core/position_scope.py) | Spot has one net hold per market. A hedge has separate BUY and SELL legs. Configured seeds need a positive quantity. A persisted leg can be flat. The recorder scopes keys by controller and Recovery checks ownership across the account. |
+| Can this quote consume the current budget? | [QuoteBudget.reserve](../hummingbot/strategy_v2/utils/mm_admission.py) | The controller supplies fresh balances, reservations and exposure caps. Only an accepted quote consumes budget. A perpetual close reserves fees and releases no exposure in advance. |
+| Do order status and fills agree? | [OKX order and fill proof](../hummingbot/core/okx_fill_proof.py) | Convert contract sizes to base units before comparing quantities. Check completion direction and cumulative fills. Startup and Recovery also check fill history before accepting an empty cancellation. |
+
+For a replacement, exclude only the executor being checked. Keep peers that
+are still canceling in the reservation set. A managed Spot inventory-skew
+quote may shrink before submission if its trading rules and price checks
+still pass. Once the native order exists, reject changed terms or insufficient
+funds and let the controller propose again. The service checks shared USDT
+across connectors, and the durable outflow gate owns the Spot BUY reservation.
+
 ## Session duration defaults
 
 The Demo preset uses:

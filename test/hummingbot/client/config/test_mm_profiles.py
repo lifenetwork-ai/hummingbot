@@ -209,3 +209,28 @@ async def test_random_defaults_reject_empty_duplicate_and_unknown_profiles(pool)
     data["random"] = {"profile_ids": pool, "step_duration_seconds": 600}
     with pytest.raises(ValueError):
         MMProfilesConfig.model_validate(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('market', ['spot', 'perpetual'])
+@pytest.mark.parametrize('fault', ['duplicate', 'negative', 'zero', 'wrong_pair', 'wrong_connector', 'valid'])
+async def test_initial_positions_follow_market_and_checkpoint_identity(market, fault):
+    raw = (await MMProfilesConfig.load(CATALOGUE)).model_dump(mode='json')
+    template = raw['markets'][market]
+    leg = dict(connector_name=template['connector_name'], trading_pair=template['trading_pair'], side='BUY', amount='1')
+    template['initial_positions'] = [leg]
+    if fault == 'duplicate':
+        template['initial_positions'].append(dict(leg, amount='2'))
+    elif fault == 'wrong_pair':
+        leg['trading_pair'] = 'ETH-USDT'
+    elif fault == 'wrong_connector':
+        leg['connector_name'] = 'okx' if market == 'perpetual' else 'okx_perpetual'
+    elif fault in ('negative', 'zero'):
+        leg['amount'] = '-1' if fault == 'negative' else '0'
+    else:
+        if market == 'perpetual':
+            template['initial_positions'].append(dict(leg, side='SELL'))
+        assert MMProfilesConfig.model_validate(raw)
+        return
+    with pytest.raises(ValueError):
+        MMProfilesConfig.model_validate(raw)

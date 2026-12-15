@@ -242,10 +242,9 @@ class ServiceHost:
         return False
 
     def _mm_available_quote(self, controllers):
-        available = [Decimal(str(controller.market_data_provider.get_connector_with_fallback(
-            controller.config.connector_name).get_available_balance("USDT"))) for controller in controllers]
-        if any(not value.is_finite() or value < 0 for value in available):
-            raise ValueError("Account collateral is unavailable")
+        from hummingbot.strategy_v2.utils.mm_admission import available_quote
+        available = [available_quote(controller.market_data_provider.get_connector_with_fallback(
+            controller.config.connector_name)) for controller in controllers]
         # Both adapters may expose the same collateral. Never add them together.
         return min(available)
 
@@ -303,6 +302,11 @@ class ServiceHost:
             if controller.entry_tick_occupied(connector, level_id, order.trade_type, order.price,
                                               order_id=order.client_order_id):
                 raise QuoteRefreshRequired('level_price_occupied')
+            scope = current_executor_scope()
+            if (order.position != PositionAction.CLOSE and isinstance(scope, dict) and not controller.reduction_enabled
+                    and not controller.native_entry_valid(connector, order, level_id, scope)):
+                self.owner.mm_order_readiness_reason = 'entry_admission_changed'
+                return False
         if order.position == PositionAction.CLOSE:
             if (getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) != 'close_first'
                     or not controller.reduction_order_valid(order, current_executor_scope())):
@@ -367,29 +371,22 @@ class ServiceHost:
                     if (opening or getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) != 'close_first'
                             or not controller.reduction_ready()):
                         return waiting("exposure_limit")
+            from hummingbot.strategy_v2.utils.mm_admission import quote_collateral
             pending_quote = Decimal("0")
             reduction_states = {}
             for controller in controllers:
                 if getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) == 'close_first':
-                    from hummingbot.core.data_type.common import PositionAction
-                    from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import quote_effect, quote_price
+                    from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import reduction_collateral
                     state = controller._reduction_runtime()
                     reduction_states[controller.config.id] = state
-                    configs = controller._reduction_configs(state)
-                    closing = [config for config in configs if quote_effect(config) == PositionAction.CLOSE]
-                    if closing:
-                        fee = controller._closing_fee()
-                        pending_quote += sum((config.amount * quote_price(config) * fee.rate + fee.flat_quote
-                                              for config in closing), Decimal(0))
-                    pending_quote += sum((config.amount * quote_price(config) / config.leverage
-                                          for config in configs
-                                          if quote_effect(config) != PositionAction.CLOSE), Decimal(0))
+                    pending_quote += reduction_collateral(controller._reduction_configs(state), controller._closing_fee,
+                                                          include_openings=True)
                     continue
                 for executor in controller.executors_info:
                     if executor.is_active and not executor.is_trading:
                         config = executor.config
                         if config.connector_name != "okx" or config.side.name == "BUY":
-                            pending_quote += config.amount * config.entry_price / config.leverage
+                            pending_quote += quote_collateral(config.amount * config.entry_price, config.leverage)
             available = self._mm_available_quote(controllers)
             if pending_quote <= available:
                 return True

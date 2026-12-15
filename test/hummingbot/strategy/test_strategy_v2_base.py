@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
+from test.logger_mixin_for_test import LoggerMixinForTest
 from typing import List
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -509,19 +510,14 @@ class TestStrategyV2Base(IsolatedAsyncioWrapperTestCase):
             self.assertIs(self.strategy._stop_triggered_before_cleanup, True)
 
 
-class StrategyV2BaseBasicTest(unittest.TestCase):
+class StrategyV2BaseBasicTest(unittest.TestCase, LoggerMixinForTest):
     """Legacy tests for basic StrategyV2Base functionality"""
-    level = 0
-
-    def handle(self, record):
-        self.log_records.append(record)
 
     def _is_logged(self, log_level: str, message: str) -> bool:
         return any(record.levelname == log_level and record.getMessage().startswith(message)
                    for record in self.log_records)
 
     def setUp(self):
-        self.log_records = []
         self.start: pd.Timestamp = pd.Timestamp("2019-01-01", tz="UTC")
         self.end: pd.Timestamp = pd.Timestamp("2019-01-01 01:00:00", tz="UTC")
         self.start_timestamp: float = self.start.timestamp()
@@ -555,8 +551,7 @@ class StrategyV2BaseBasicTest(unittest.TestCase):
                 with patch('hummingbot.strategy.strategy_v2_base.ExecutorOrchestrator'):
                     with patch('hummingbot.strategy.strategy_v2_base.MarketDataProvider'):
                         self.strategy = StrategyV2Base({self.connector_name: self.connector})
-        self.strategy.logger().setLevel(1)
-        self.strategy.logger().addHandler(self)
+        self.set_loggers([self.strategy.logger()])
 
     def test_start_basic(self):
         self.assertFalse(self.strategy.ready_to_trade)

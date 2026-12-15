@@ -202,3 +202,28 @@ def test_duplicate_spot_in_another_controller_does_not_poison_a_filtered_read(ow
         session.add_all([first, second, separate])
     rows = owned.recorder.get_all_positions(controller_ids=['other-controller'])
     assert len(rows) == 1 and rows[0].id == 'other'
+
+
+def test_same_side_spot_holds_cannot_silently_overwrite_one_another(owned):
+    first, second = snapshot('a', 'BUY', '1'), snapshot('b', 'BUY', '2')
+    first.connector_name = second.connector_name = 'okx'
+    with pytest.raises(ValueError, match='[Aa]mbiguous spot'):
+        owned.recorder.update_or_store_positions([first, second])
+    assert not owned.recorder.get_all_positions()
+
+
+@pytest.mark.parametrize('fault', ['negative', 'side', 'duplicate_leg'])
+def test_durable_hedge_scope_is_verified_before_startup(owned, fault):
+    from sqlalchemy.orm import Session
+
+    leg = snapshot('long', 'BUY', '.0084')
+    if fault == 'negative':
+        leg.amount = Decimal('-.0084')
+    if fault == 'side':
+        leg.side = 'OTHER'
+    with Session(owned.engine) as session, session.begin():
+        session.add(leg)
+        if fault == 'duplicate_leg':
+            session.add(snapshot('other', 'BUY', '.002'))
+    with pytest.raises(ValueError):
+        owned.recorder.get_all_positions(controller_ids=['maker'])

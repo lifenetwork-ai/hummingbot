@@ -597,3 +597,28 @@ def test_disabled_policy_preserves_the_existing_open_only_nonflat_proposals():
     assert len(actions) == 2
     assert all(action.executor_config.type == 'position_executor' for action in actions)
     assert all(effect(action.executor_config) == PositionAction.OPEN for action in actions)
+
+
+@pytest.mark.parametrize('long,short,level', [('0', '0', 'buy_0'), ('0', '0', 'sell_0'),
+                                              ('1', '0', 'sell_0'), ('0', '1', 'buy_0')])
+def test_reduction_preparation_rechecks_collateral_for_each_effect(long, short, level):
+    controller, connector, _ = maker(long, short)
+    controller.update_reference = lambda: None
+    controller._fresh_price = lambda *args: D(100)
+    original = next(action.executor_config for action in controller.create_actions_proposal()
+                    if action.executor_config.level_id == level)
+    original.controller_id = controller.config.id
+    assert controller.prepare_reduction_quote(original) is not None
+    connector.get_available_balance.side_effect = lambda _: D(0)
+    assert controller.prepare_reduction_quote(original) is None
+
+
+def test_proposal_and_dispatch_reserve_the_same_queued_close_fee():
+    controller, connector, state = maker('1')
+    close = controller.get_executor_config('sell_0', D(101), D('.1'))
+    controller._reduction_queued[close.id] = close
+    connector.get_available_balance.side_effect = lambda _: D(1)
+    expected = D(1) - close.price * close.amount * D('.001')
+    for identity in (None, 'other'):
+        assert controller._reduction_budget(connector, state[0], exclude_id=identity).quote == expected
+    assert controller._reduction_budget(connector, state[0], exclude_id=close.id).quote == 1
