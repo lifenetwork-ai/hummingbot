@@ -1232,7 +1232,8 @@ class BotOwnership:
         self._intent_admission_retry_at = time.monotonic() + INTENT_ADMISSION_RETRY_DELAYS[index]
         self._intent_admission_retry_index = min(index + 1, len(INTENT_ADMISSION_RETRY_DELAYS) - 1)
 
-    def _admit_order(self, row, connector, order, scope, cleanup, *, staged=(), data=None, headers=None):
+    def _admit_order(self, row, connector, order, scope, cleanup, *, staged=(), data=None, headers=None,
+                     dispatch_context=None):
         """One synchronous decision per boundary. Never reuse permission across an await."""
         from hummingbot.core.cleanup_authority import validate_close, validate_close_scope, validate_payload
         from hummingbot.core.order_submission_guard import admission_snapshot
@@ -1240,7 +1241,17 @@ class BotOwnership:
         sending = data is not None
         client_id = data['clOrdId'] if sending else order.client_order_id
         context = deadline = None
-        with admission_snapshot(order):
+        dispatch = dispatch_context is not None
+        managed = (self.mm_quote_check is not None
+                   or (current_executor_scope() or {}).get('mm_session_id') is not None
+                   or ((row.get('prepared_send_context') or {}).get('executor') or {}).get('mm_session_id') is not None)
+        with admission_snapshot(order, dispatch=dispatch):
+            if dispatch and (order is None or order.client_order_id != client_id
+                             or not any(market is connector for market in self.connectors.values())
+                             or connector.in_flight_orders.get(client_id) is not order
+                             or not order.is_pending_create or order.exchange_order_id
+                             or client_id not in self.sent_intents):
+                raise SessionSubmissionBlocked("Order tracking changed during the send marker commit.")
             if cleanup is not None:
                 if sending:
                     # The durable read yielded to the event loop. Recheck its resident inputs.
@@ -1254,7 +1265,14 @@ class BotOwnership:
             else:
                 if self.runtime_ready_check is not None and not self.runtime_ready_check():
                     raise SubmissionBlocked("A required runtime task is not healthy.")
-                self._check_mm_authority(row, scope, connector=connector, order=order)
+                if not dispatch or managed:
+                    self._check_mm_authority(row, scope, connector=connector, order=order)
+            if dispatch:
+                # Only resident checks remain. The marker consumed this identity, so
+                # never repeat admission against pre-commit reservations or pending rows.
+                if cleanup is None and managed:
+                    self._validate_mm_transport(dispatch_context, connector, order, data)
+                return
             recorder = self._order_recorder()
             if recorder is None:
                 raise SubmissionBlocked("Order submission has no active recorder.")
@@ -1284,9 +1302,7 @@ class BotOwnership:
                             self.spot_outflow.before_order(connector, order, row)
                 if sending:
                     context = self._validate_send_context(row, headers)
-                    if cleanup is None and (self.mm_quote_check is not None
-                                            or (current_executor_scope() or {}).get('mm_session_id') is not None
-                                            or (context.get('executor') or {}).get('mm_session_id') is not None):
+                    if cleanup is None and managed:
                         if order is None:
                             raise SubmissionBlocked("Managed order tracking unavailable")
                         self._validate_mm_transport(context, connector, order, data)
@@ -2011,8 +2027,9 @@ class BotOwnership:
         if request.data != payload:
             raise SessionSubmissionBlocked("Order payload changed while reading send authority.")
         headers = dict(request.headers or {})
+        scope = self.intent_scopes.get(client_id)
         _, context, bootstrap_deadline = self._admit_order(
-            row, connector, order, self.intent_scopes.get(client_id), cleanup, data=data, headers=headers)
+            row, connector, order, scope, cleanup, data=data, headers=headers)
         # OKX's documented expTime deadline also constrains a process paused
         # after this gate but before transport. It does not replace recovery.
         try:
@@ -2036,7 +2053,7 @@ class BotOwnership:
         if after_checkpoint_wait and expiry <= int(float(row["database_now"]) * 1000):
             raise PositionCheckpointOrderWait("The unsent quote expired while waiting for its position checkpoint.")
         headers["expTime"] = str(expiry)
-        request.headers = headers
+        request.headers = headers.copy()
         # Stop granting local-only depth evidence before the journal write.
         # A lost COMMIT reply cannot establish that this order stayed local.
         if order is not None and getattr(order, '_managed_before_transport', False) is True:
@@ -2045,6 +2062,13 @@ class BotOwnership:
             await self._record_send_attempt(client_id, data, expiry, context, row, lease, cleanup)
         if request.data != payload:
             raise SessionSubmissionBlocked("Order payload changed while committing the send marker.")
+        if request.headers != headers:
+            raise SessionSubmissionBlocked("Order headers changed while committing the send marker.")
+        try:
+            self._admit_order(row, connector, order, scope, cleanup, data=data, dispatch_context=context)
+        except SubmissionBlocked as exc:
+            # Wait/refresh signals are only safe before the marker. Keep possibly_sent.
+            raise SessionSubmissionBlocked(str(exc)) from exc
         return None
 
     def _check_mm_authority(self, row, scope, *, connector=None, order=None, submission=True):

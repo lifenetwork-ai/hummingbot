@@ -3,6 +3,7 @@ from functools import cache, partial
 
 from sqlalchemy import exists, func, select, tuple_, update
 
+from hummingbot.connector import okx_order_terms
 from hummingbot.connector.okx_order_status import OKXPriceLimitOrderRejection, order_rejection_reason
 from hummingbot.core.automatic_recovery import eligible
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
@@ -226,9 +227,6 @@ def _candidate(db, state, bindings, checkpoint, anchor, order, attempt, tracker_
     amount, price = decimal(order['amount']), decimal(order['price'])
     pair = order['symbol']
     _require(amount > 0 and price > 0 and pair == f"{order['base_asset']}-{order['quote_asset']}")
-    _require(attempt['payload_hash'] == digest(dict(
-        clOrdId=identity, instId=pair, tdMode='cash', ordType='post_only', side=side.lower(),
-        sz=str(original.amount), px=f"{original.price:f}")))
     _require(tracker_row['config_file_path'] == state['config_file_path']
              and tracker_row['market'] == 'okx')
     for native in (original, InFlightOrder.from_json(raw)):
@@ -238,6 +236,9 @@ def _candidate(db, state, bindings, checkpoint, anchor, order, attempt, tracker_
                  and native.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL)
                  and native.amount == amount and native.price == price
                  and not native.executed_amount_base and not native.executed_amount_quote and not native.order_fills)
+    payload = okx_order_terms.order_payload(identity, pair, original.trade_type, original.order_type,
+                                            original.price, original.amount, perpetual=False)
+    _require(attempt['payload_hash'] == digest(payload))
     candidate = dict(id=identity, pair=pair, side=side, amount=str(amount), price=str(price), created_ms=created,
                      deadline_ms=deadline, market_state_id=tracker_row['id'], tracker_digest=digest(raw),
                      credential_fingerprint=context['credential_fingerprint'])

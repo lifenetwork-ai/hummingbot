@@ -178,7 +178,8 @@ def test_cleanup_rechecks_resident_authority_after_reading_durable_scope(owned, 
         assert session.get(SubmissionAttempt, order.client_order_id).state == 'prepared'
 
 
-def test_payload_change_during_marker_commit_preserves_uncertainty_without_authorizing_send(owned, monkeypatch):
+@pytest.mark.parametrize('change', ['payload', 'credential', 'retired', 'expiry'])
+def test_change_during_marker_commit_preserves_uncertainty_without_authorizing_send(owned, monkeypatch, change):
     scope, order = prepare(owned)
     with cleanup_order_scope(scope):
         owned.owner.before_order(owned.market, order)
@@ -187,10 +188,17 @@ def test_payload_change_during_marker_commit_preserves_uncertainty_without_autho
 
     async def interrupt(*args, **kwargs):
         await commit(*args, **kwargs)
-        rest.data = request(posSide='short').data
+        if change == 'expiry':
+            rest.headers.pop('expTime')
+        elif change == 'credential':
+            owned.owner.cleanup_versions[owned.market.name] += 1
+        elif change == 'retired':
+            del owned.market.in_flight_orders[order.client_order_id]
+        else:
+            rest.data = request(posSide='short').data
 
     monkeypatch.setattr(owned.owner, '_record_send_attempt', interrupt)
-    with pytest.raises(SubmissionBlocked, match='payload changed'):
+    with pytest.raises(SubmissionBlocked, match='payload changed' if change == 'payload' else None):
         owned.loop.run_until_complete(owned.owner.authorize_rest(rest))
     assert order.client_order_id in owned.owner.sent_intents
     with owned.manager.get_new_session() as session:

@@ -622,3 +622,19 @@ def test_unproven_uncertain_order_stays_blocked(recovering, monkeypatch, fault):
     else:
         with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
             store.operation_snapshot(payload)
+
+
+def test_revalidate_uncertain_hash_with_the_native_spot_payload_builder(recovering, monkeypatch):
+    from unittest.mock import Mock
+
+    from hummingbot.connector import okx_order_terms
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    ids = seed_uncertain(store, count=2, sell_last=True)
+    build = Mock(wraps=okx_order_terms.order_payload)
+    monkeypatch.setattr(okx_order_terms, 'order_payload', build)
+    snapshot = store.operation_snapshot({'uncertain_order_ids': ids})
+    assert [item['id'] for item in snapshot['uncertain_orders']] == ids
+    assert {call.args[0] for call in build.call_args_list} == set(ids)

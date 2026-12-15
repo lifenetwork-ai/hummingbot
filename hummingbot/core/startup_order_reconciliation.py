@@ -17,7 +17,7 @@ from hummingbot.connector.okx_order_status import (
     matches_tracked_order,
     order_status_data,
 )
-from hummingbot.connector.okx_order_terms import ORDER_TYPE_MAP, OrderTerms, instrument_id
+from hummingbot.connector.okx_order_terms import ORDER_TYPE_MAP, OrderTerms, hedge_leg, instrument_id
 from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.okx_fill_proof import matches_empty_cancellation
 from hummingbot.core.order_submission_guard import SUPPORTED_CONNECTORS, SubmissionBlocked
@@ -62,15 +62,25 @@ def _canceled_without_local_fills(owner, manager, items):
                 return None
             if any(not value.is_finite() or value <= 0 for value in (Decimal(row.amount), Decimal(row.price))):
                 return None
-            result[row.id] = dict(id=row.id, exchange_id=row.exchange_order_id, market=row.market,
+            side = 'BUY' if has_buy else 'SELL'
+            leg = None
+            # Legacy cancellations may predate position tracking. Never discard a known effect.
+            if row.market == 'okx_perpetual' and row.position not in (None, 'NIL'):
+                try:
+                    leg = hedge_leg(side, row.position)
+                except ValueError:
+                    return None
+            result[row.id] = dict(id=row.id, exchange_id=row.exchange_order_id, market=row.market, leg=leg,
                                   symbol=row.symbol, instrument=instrument_id(row.symbol, row.market == 'okx_perpetual'),
-                                  side='buy' if has_buy else 'sell', amount=Decimal(row.amount),
+                                  side=side.lower(), amount=Decimal(row.amount),
                                   price=Decimal(row.price), order_type=row.order_type)
     if set(result) != set(ids):
         return None
-    if any(item.get('ordId') != result[item['clOrdId']]['exchange_id']
-           or item.get('instId') != result[item['clOrdId']]['instrument'] for item in items):
-        return None
+    for item in items:
+        local = result[item['clOrdId']]
+        if (item.get('ordId') != local['exchange_id'] or item.get('instId') != local['instrument']
+                or local['leg'] is not None and 'posSide' in item and item['posSide'] != local['leg']):
+            return None
     return result
 
 
@@ -108,7 +118,7 @@ async def _venue_canceled_without_fills(owner, connector, proof, read):
             size = (perpetual._format_size_to_amount(local['symbol'], size) if perpetual is not None
                     else size * sizes[local['instrument']])
         terms = OrderTerms(local['id'], local['instrument'], local['side'], ORDER_TYPE_MAP[OrderType[local['order_type']]],
-                           local['amount'], local['price'], local['market'] == 'okx_perpetual')
+                           local['amount'], local['price'], local['market'] == 'okx_perpetual', local['leg'])
         if not matches_empty_cancellation(actual, terms, exchange_id=local['exchange_id'], working_amount=size,
                                           require_mode=False):
             return False

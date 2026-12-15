@@ -28,6 +28,7 @@ class AdmissionSnapshot:
     order: object = None
     controllers: tuple | None = None
     reductions: dict = field(default_factory=dict)
+    dispatch: bool = False
 
     def resolve(self, load, connector, pair):
         if self.controllers is None:
@@ -43,9 +44,9 @@ class AdmissionSnapshot:
 
 
 @contextmanager
-def admission_snapshot(order):
+def admission_snapshot(order, *, dispatch=False):
     """Share observations only across synchronous checks of one order at one gate."""
-    scope = AdmissionSnapshot(order)
+    scope = AdmissionSnapshot(order, dispatch=dispatch)
     token = _admission.set(scope)
     try:
         yield

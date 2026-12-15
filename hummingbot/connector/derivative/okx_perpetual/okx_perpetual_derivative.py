@@ -650,13 +650,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         return self._post_only_close_cancel_ms.get((trading_pair, side))
 
     def _observe_post_only_close_cancel(self, order: InFlightOrder, data: Dict[str, Any]):
-        if (getattr(order, '_managed_recovery_order', False) is not True or order.position != PositionAction.CLOSE
-                or order.order_type != OrderType.LIMIT_MAKER or data.get('state') != 'canceled'
-                or str(data.get('cancelSource')) != '31' or data.get('clOrdId') != order.client_order_id
-                or data.get('instId') != f'{order.trading_pair}-SWAP'
-                or data.get('side') != order.trade_type.name.lower()
-                or data.get('posSide') != ('short' if order.trade_type == TradeType.BUY else 'long')
-                or not matches_tracked_order(data, order)):
+        from hummingbot.core.okx_fill_proof import matches_close_book_cancel
+
+        if getattr(order, '_managed_recovery_order', False) is not True or not matches_close_book_cancel(self, order, data):
             return
         rejected_at = venue_update_ms(data)
         if rejected_at is None:

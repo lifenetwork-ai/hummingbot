@@ -1096,3 +1096,35 @@ async def test_incomplete_private_push_does_not_invalidate_a_signed_observation(
     row.pop('accFillSz')
     assert observe_managed_update(connector, order, event) is None
     assert order_evidence(order).snapshot == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['rest', 'ws'])
+@pytest.mark.parametrize('change', [
+    {}, {'ordType': 'market'}, {'tdMode': 'cash'}, {'sz': '8'}, {'px': '111'}, {'px': 'bad'}, {'accFillSz': '10'},
+])
+async def test_revalidate_close_cancel_before_fencing_book(source, change):
+    from hummingbot.core.automatic_recovery import decode_order_evidence
+
+    connector, order, row, _ = venue(True)
+    order.position = PositionAction.CLOSE
+    order.update_exchange_order_id('venue')
+    order._managed_recovery_order = True
+    row.update(posSide='short', tdMode='cross', cancelSource='31', state='canceled', accFillSz='0')
+    row.update(change)
+    if source == 'rest':
+        del connector._request_order_update  # Exercise the connector, not the fixture's stub.
+        connector.exchange_symbol_associated_to_pair = AsyncMock(return_value=row['instId'])
+        connector._api_get = AsyncMock(return_value={'code': '0', 'data': [row]})
+        await connector._request_order_update(order)
+    else:
+        connector._order_tracker.start_tracking_order(order)
+        connector._order_tracker.process_order_update = Mock()
+        await connector._process_order_event_message(row)
+    if change:
+        with pytest.raises(SubmissionBlocked):
+            decode_order_evidence(connector, order, row)
+    else:
+        assert decode_order_evidence(connector, order, row) == (OrderState.CANCELED, 0)
+    assert connector.post_only_close_cancel_ms(order.trading_pair, order.trade_type) == (
+        None if change else int(row['uTime']))

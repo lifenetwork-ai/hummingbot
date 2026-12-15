@@ -462,3 +462,35 @@ def test_order_status_transport_or_not_found_never_counts_as_cancel_proof(owned,
     evidence = owned.store.read()['recovery_state']['startup_untracked_orders']
     assert evidence['reason_code'] == 'untracked_order_read_unavailable'
     assert 'PRIVATE_DO_NOT_LOG' not in caplog.text
+
+
+@pytest.mark.parametrize('position,leg,allowed', [
+    ('OPEN', 'long', True), ('CLOSE', 'short', True), ('OPEN', 'short', False), ('CLOSE', 'long', False),
+    ('OPEN', None, False), ('CLOSE', 'net', False), ('invalid', 'long', False),
+    ('OPEN', 'conflicting_pending', False),
+])
+def test_revalidate_canceled_swap_leg_on_restart(owned, monkeypatch, position, leg, allowed):
+    monkeypatch.setattr(visibility, 'CANCEL_VISIBILITY_INTERVAL', 0)
+    owned.market.name = owned.market.display_name = 'okx_perpetual'
+    core = reconciliation_core(owned)
+    core.connector_manager.connectors = {'okx_perpetual': owned.market}
+    owned.owner.connectors = core.connector_manager.connectors
+    pending, terminal = cancelled_restart(owned)
+    with owned.manager.get_new_session() as session:
+        session.get(Order, pending['clOrdId']).position = position
+        session.commit()
+    terminal.update(sz='10', tdMode='cross')
+    if leg == 'conflicting_pending':
+        pending['posSide'] = 'short'
+        terminal['posSide'] = 'long'
+    elif leg is not None:
+        terminal['posSide'] = leg
+    owned.market._format_size_to_amount = MagicMock(side_effect=lambda symbol, size: size * Decimal('0.01'))
+    owned.owner._open_orders = AsyncMock(side_effect=[[pending], []])
+    if allowed:
+        owned.loop.run_until_complete(owned.owner.reconcile(core))
+        assert owned.owner.allow_new_orders
+    else:
+        with pytest.raises(SubmissionBlocked, match='untracked'):
+            owned.loop.run_until_complete(owned.owner.reconcile(core))
+        assert owned.store.read()['recovery_state']['halt'] and not owned.owner.allow_new_orders

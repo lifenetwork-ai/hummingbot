@@ -171,4 +171,31 @@ def test_each_gate_uses_one_fresh_reduction_snapshot(owned, revoke):
         else:
             owned.loop.run_until_complete(send(rest, body(order)))
             transport.call.assert_awaited_once()
-    assert source.call_count == 2
+    # Dispatch takes one fresh observation only after a successful marker.
+    assert source.call_count == (2 if revoke else 3)
+
+
+@pytest.mark.parametrize('change', ['retired', 'replaced', 'revoked'])
+def test_revalidate_before_dispatch_after_marker(owned, monkeypatch, change):
+    _, _, connector, state, config, order = prepare(owned)
+    admit(owned, connector, config, order)
+    rest, transport = assistant()
+    commit = owned.owner._record_send_attempt
+
+    async def interrupt(*args, **kwargs):
+        await commit(*args, **kwargs)
+        if change == 'revoked':
+            state[0] = type(state[0])(state[0].long, state[0].short, (), True)
+        elif change == 'retired':
+            connector.in_flight_orders.clear()
+        else:
+            connector.in_flight_orders[order.client_order_id] = deepcopy(order)
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', interrupt)
+    with session_order_scope('session', 0, level_id=config.level_id, executor=config.model_dump(mode='json')):
+        with pytest.raises(SubmissionBlocked):
+            owned.loop.run_until_complete(send(rest, body(order)))
+    transport.call.assert_not_awaited()
+    assert order.client_order_id in owned.owner.sent_intents
+    with owned.manager.get_new_session() as session:
+        assert session.get(SubmissionAttempt, order.client_order_id).state == 'possibly_sent'

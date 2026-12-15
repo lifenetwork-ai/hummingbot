@@ -633,12 +633,17 @@ state and exchange fill truth in a fresh service; do not retry/reset that manage
 
 ### OKX order admission and verification
 
-The managed PostgreSQL service checks each new order twice. Both intent
-preparation and the final REST send use `BotOwnership._admit_order`. The
-second check happens after throttling and authentication. Each check gets
-its own `AdmissionSnapshot` for controller membership and reduction state.
-The snapshot expires on exit, including when a callback raises. Do not
-pass a successful decision across an await or reuse it for a retry.
+The managed PostgreSQL service uses `BotOwnership._admit_order` at intent
+preparation, after REST throttling and authentication, and immediately
+after the send marker commits. Each gate gets its own `AdmissionSnapshot`
+for controller membership and reduction state. The snapshot expires on
+exit, including when a callback raises.
+
+The last gate checks resident tracking, request integrity and the managed
+executor's current authority synchronously before dispatch. It adds no SQL
+and does not repeat reservations or count the possibly sent order against
+its own market depth. If authority changes during commit, keep the marker
+for reconciliation. A wait or refresh at this point must never retry the send.
 
 Disconnect closes require the stopped owner's durable cleanup scope.
 After reading that scope, the service rechecks the resident order and

@@ -110,6 +110,27 @@ def recorded_order_state(status, side, amount, filled):
     return None
 
 
+def matches_close_book_cancel(connector, order, row):
+    """A sparse cancellation can fence the book, but cannot prove terminal settlement."""
+    if (order.position != PositionAction.CLOSE or order.order_type != OrderType.LIMIT_MAKER
+            or row.get('state') != 'canceled' or str(row.get('cancelSource')) != '31'
+            or not all(key in row for key in ('instId', 'side', 'posSide'))):
+        return False
+    terms = OrderTerms.tracked(order, perpetual=True)
+    if not terms.matches_identity(row, order.exchange_order_id):
+        return False
+    try:
+        size = base_quantity(connector, order.trading_pair, row['sz'], perpetual=True) if 'sz' in row else None
+        if terms.differences(row, size, sparse=True):
+            return False
+        if 'accFillSz' in row:
+            filled = base_quantity(connector, order.trading_pair, row['accFillSz'], perpetual=True)
+            return valid_order_state(row['state'], terms.amount, filled) == OrderState.CANCELED
+        return True
+    except (ArithmeticError, KeyError, ValueError, TypeError):
+        return False
+
+
 def matches_empty_cancellation(row, terms: OrderTerms, *, exchange_id, working_amount, require_mode=True):
     """Check the same immutable terms during cold startup and stopped recovery."""
     try:
