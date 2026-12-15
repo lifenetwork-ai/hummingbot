@@ -963,3 +963,36 @@ async def test_restored_fill_conflict_requires_well_formed_disjoint_ids(pending)
     saved = dict(latest=None, minimum='.1', trades={'trade': trade.to_json()}, conflicts=1, unresolved_ids=pending)
     with pytest.raises(FillProofError, match='recovery_fill_conflict'):
         OrderEvidence.restore(order, saved)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual,changed', [(False, {'side': 'sell'}), (False, {'instId': 'ETH-USDT'}),
+                                               (True, {'posSide': 'short'}), (True, {'instId': 'BTC-USDT'})])
+async def test_sparse_progress_cannot_bind_foreign_market_or_leg(perpetual, changed):
+    from hummingbot.core.okx_fill_proof import FillProofError, observe_native_progress, order_evidence
+
+    connector, order, row, _ = venue(perpetual)
+    order.update_exchange_order_id('venue')
+    row.pop('px')
+    row.update(changed)
+    update = OrderUpdate(order.trading_pair, 1700000001, OrderState.FILLED, 'client', 'venue', {'venue_order': row})
+    with pytest.raises(FillProofError):
+        observe_native_progress(connector, order, update)
+    assert observe_managed_update(connector, order, update) is None
+    assert order_evidence(order).latest is None and order_evidence(order).minimum == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('missing,changed', [('px', {'posSide': 'net'}), ('px', {'sz': '9'}),
+                                             ('sz', {'px': '99'}), ('px', {'tdMode': 'cash'}),
+                                             ('px', {'ordType': 'market'}), ('px', {})])
+async def test_managed_sparse_progress_checks_every_present_order_field(missing, changed):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    connector, order, row, _ = venue(True)
+    order.update_exchange_order_id('venue')
+    row.pop(missing)
+    row.update(changed)
+    update = OrderUpdate(order.trading_pair, 1700000001, OrderState.FILLED, 'client', 'venue', {'venue_order': row})
+    assert observe_managed_update(connector, order, update) is None
+    assert order_evidence(order).minimum == (Decimal(0) if changed else order.amount)

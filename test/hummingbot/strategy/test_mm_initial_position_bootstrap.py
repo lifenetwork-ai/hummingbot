@@ -5,13 +5,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.connector.markets_recorder import MarketsRecorder, StartupPositions
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import PositionMode, PositionSide, TradeType
 from hummingbot.core.order_submission_guard import SubmissionBlocked
 from hummingbot.model.position import Position
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
-from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
+from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator, StartupPerformance
 from hummingbot.strategy_v2.models.position_config import InitialPositionConfig
 
 
@@ -122,3 +122,20 @@ def test_position_read_failure_is_not_treated_as_an_empty_bootstrap(monkeypatch)
     recorder.get_all_positions.side_effect = OSError('Position storage unavailable')
     with pytest.raises(OSError, match='Position storage unavailable'):
         StrategyV2Base._collect_initial_positions(strategy)
+
+
+@pytest.mark.parametrize('amount', [None, '0', '.0084'])
+def test_handoff_seeds_use_the_same_position_snapshot_as_the_orchestrator(monkeypatch, amount):
+    strategy, _, config, recorder = setup(monkeypatch, [])
+    rows = () if amount is None else (held('BUY', amount),)
+    snapshot = StartupPerformance(('maker',), (), StartupPositions(False, rows, ()))
+    initial = StrategyV2Base._collect_initial_positions(strategy, [config], startup_performance=snapshot)
+    assert initial == ({'maker': config.initial_positions} if amount is None else {})
+    recorder.get_all_positions.assert_not_called()
+
+
+def test_handoff_cannot_seed_a_controller_missing_from_the_snapshot_scope(monkeypatch):
+    strategy, _, config, _ = setup(monkeypatch, [])
+    snapshot = StartupPerformance(('other',), (), StartupPositions(False, (), ()))
+    with pytest.raises(ValueError, match='scope'):
+        StrategyV2Base._collect_initial_positions(strategy, [config], startup_performance=snapshot)

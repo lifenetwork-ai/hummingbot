@@ -509,3 +509,80 @@ def test_perpetual_handoff_restores_basis_in_the_position_snapshot(owned, pg_eng
     assert result.positions_held['maker'][0].reduction_basis == expected
     assert len(queries) >= 3 and len(set(queries)) == 1
     assert queries[0][0] != loop_thread and queries[0][1] is not None
+
+
+@pytest.mark.parametrize('failure', [None, 'constructor', 'commit'])
+def test_managed_controller_startup_is_fenced_off_loop_and_all_or_nothing(owned, monkeypatch, failure):
+    from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration
+
+    from hummingbot.data_feed.market_data_provider import MarketDataProvider
+    from scripts.v2_with_controllers import V2WithControllersConfig
+
+    configs = [configuration(id=key, mm_session_id='s', mm_generation=1, runtime_config_managed=True)
+               for key in ('first', 'second')]
+    config = V2WithControllersConfig(
+        mm_drawdown_scope={'first': dict(connector_name='okx', trading_pair='LIFE-USDT'),
+                           'second': dict(connector_name='okx', trading_pair='BTC-USDT')},
+        max_global_drawdown_quote='1000', controller_config_overrides=[c.model_dump(mode='json') for c in configs])
+    main = threading.get_ident()
+    threads, parsed = [], []
+    load = type(config).load_controller_configs
+
+    def counted(self):
+        parsed.append(True)
+        return load(self)
+
+    def watch(connection, cursor, statement, *args):
+        if 'INSERT INTO controllers' in statement:
+            threads.append(threading.get_ident())
+            if failure == 'commit':
+                raise RuntimeError('injected config write failure')
+
+    if failure == 'constructor':
+        original = type(configs[0]).get_controller_class
+
+        def resolve(self):
+            if self.id == 'second':
+                raise ValueError('injected controller constructor failure')
+            return original(self)
+
+        monkeypatch.setattr(type(configs[0]), 'get_controller_class', resolve)
+    monkeypatch.setattr(type(config), 'load_controller_configs', counted)
+    event.listen(owned.engine, 'before_cursor_execute', watch)
+
+    async def run():
+        before = asyncio.all_tasks()
+        if failure:
+            retained = MarketDataProvider({}) if failure == 'constructor' else None
+            if retained is not None:
+                monkeypatch.setattr(retained, 'stop', lambda: pytest.fail('Stopped the retained provider'))
+            with pytest.raises((ValueError, RuntimeError), match='injected'):
+                await V2WithControllers.create_with_async_history({}, config, market_data_provider=retained)
+            if retained is not None:
+                assert retained._staged_rate_sources is None and retained._rates_update_task is None
+            assert not [task for task in asyncio.all_tasks() - before if not task.done()]
+        else:
+            fence = owned.owner.fence_recorder_session
+            attempted = asyncio.Event()
+
+            def observe_fence(*args, **kwargs):
+                owned.loop.call_soon_threadsafe(attempted.set)
+                return fence(*args, **kwargs)
+
+            monkeypatch.setattr(owned.owner, 'fence_recorder_session', observe_fence)
+            with owned.engine.begin() as blocker:
+                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+                task = asyncio.create_task(V2WithControllers.create_with_async_history({}, config))
+                await asyncio.wait_for(attempted.wait(), 3)
+                assert not task.done()
+            strategy = await asyncio.wait_for(task, 4)
+            assert set(strategy.controllers) == {'first', 'second'}
+
+    try:
+        owned.loop.run_until_complete(run())
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', watch)
+    with owned.engine.connect() as db:
+        assert list(db.scalars(text('SELECT id FROM controllers ORDER BY id'))) == ([] if failure else ['first', 'second'])
+    assert main not in threads and len(parsed) == 1
+    assert bool(threads) is (failure != 'constructor')

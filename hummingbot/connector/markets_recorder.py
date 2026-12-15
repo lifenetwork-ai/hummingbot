@@ -971,16 +971,32 @@ class MarketsRecorder:
         # absent). The synchronous caller then checks ownership explicitly.
         return batch or checkpoint is None
 
+    @staticmethod
+    def _controller_snapshot(controller_config):
+        config = controller_config.model_dump(mode='json')
+        return dict(id=config.pop('id'), timestamp=time.time(), type=config['controller_type'],
+                    config={k: v for k, v in config.items() if k not in ('timestamp', 'type')})
+
     def store_controller_config(self, controller_config: ControllerConfigBase):
         with self._sql_manager.get_new_session() as session:
-            config = json.loads(controller_config.json())
-            base_columns = ["id", "timestamp", "type"]
-            controller = Controllers(id=config["id"],
-                                     timestamp=time.time(),
-                                     type=config["controller_type"],
-                                     config={k: v for k, v in config.items() if k not in base_columns})
-            session.add(controller)
+            session.add(Controllers(**self._controller_snapshot(controller_config)))
             session.commit()
+
+    async def store_managed_controller_configs(self, configs):
+        """Commit the complete startup configuration using the fenced recorder worker."""
+        snapshots = tuple(self._controller_snapshot(config) for config in configs)
+        if not snapshots:
+            raise ValueError('Managed strategy requires controllers')
+
+        def stage(session):
+            session.add_all(Controllers(**snapshot) for snapshot in snapshots)
+
+        with self.native_order_activity():
+            if self._shared_instance is not self:
+                raise RuntimeError('Controller recorder changed during startup')
+            _, cancelled = await self._run_native_write(stage)
+            if cancelled is not None:
+                raise cancelled
 
     def get_executors_by_ids(self, executor_ids: List[str]):
         with self._sql_manager.get_new_session() as session:

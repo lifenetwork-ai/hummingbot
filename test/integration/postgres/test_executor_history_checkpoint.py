@@ -297,3 +297,27 @@ def test_rounded_v1_history_is_rebuilt_even_with_valid_legacy_digest(recording, 
         db.exec_driver_sql('DELETE FROM executor_history_changes')
         db.execute(text("INSERT INTO executor_history_checkpoints VALUES ('a', CAST(:data AS jsonb))"), {'data': payload})
     assert totals(startup(recording[0]))['a'][0] == 0
+
+
+@pytest.mark.parametrize('restart', [False, True])
+def test_managed_live_totals_match_restart_after_offsetting_executors(recording, pg_engine, restart):
+    from types import SimpleNamespace
+
+    from hummingbot.strategy_v2.models.executors import CloseType
+
+    recorder = recording[0]
+    strategy = SimpleNamespace(config=SimpleNamespace(mm_drawdown_scope={'a': object()}), controllers={}, markets={})
+    runtime = ExecutorOrchestrator(strategy)
+    for index, value in enumerate(['.1', '-.1']):
+        if index and restart:
+            runtime = ExecutorOrchestrator(strategy, startup_performance=startup(recorder))
+        info = SimpleNamespace(is_done=True, close_type=CloseType.TAKE_PROFIT, net_pnl_quote=Decimal(value),
+                               filled_amount_quote=Decimal('.1'))
+        pending = runtime.generate_performance_report('a', executor_infos=[info])
+        runtime._update_cached_performance('a', info)
+        with pg_engine.begin() as db:
+            insert(db, str(index), pnl=value, volume='.1', close=CloseType.TAKE_PROFIT.value)
+        report = runtime.cached_performance['a']
+        expected = totals(startup(recorder))['a']
+        for snapshot in (pending, report):
+            assert (snapshot.realized_pnl_quote, snapshot.volume_traded, snapshot.close_type_counts) == expected

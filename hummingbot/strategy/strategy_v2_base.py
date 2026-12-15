@@ -271,7 +271,7 @@ class StrategyV2Base(StrategyPyBase):
         )
 
     def __init__(self, connectors: Dict[str, ConnectorBase], config: Optional[BaseModel] = None, *, startup_performance=None,
-                 market_data_provider=None):
+                 market_data_provider=None, controller_config_batch=None):
         """
         Initialize the strategy.
 
@@ -299,17 +299,21 @@ class StrategyV2Base(StrategyPyBase):
 
         self.actions_queue = asyncio.Queue()
 
-        # Initialize controllers from config if available
+        controller_configs = None
         if isinstance(config, StrategyV2ConfigBase):
-            self.initialize_controllers()
-            # Initialize candles after controllers are set up
-            self.initialize_candles()
+            controller_configs = self.initialize_controllers(controller_config_batch)
+            if controller_config_batch is None:
+                self.initialize_candles()
 
         history = {} if startup_performance is None else {'startup_performance': startup_performance}
         self.executor_orchestrator = _get_executor_orchestrator_class()(
             strategy=self,
-            initial_positions_by_controller=self._collect_initial_positions(), **history
+            initial_positions_by_controller=self._collect_initial_positions(controller_configs, **history), **history
         )
+        if controller_config_batch is None:
+            self._start_controller_tasks()
+
+    def _start_controller_tasks(self):
         self.listen_to_executor_actions_task: asyncio.Task = asyncio.create_task(self.listen_to_executor_actions())
         connector = self.connectors.get('okx')
         event = getattr(connector, 'account_balance_update_event', None)
@@ -708,7 +712,7 @@ class StrategyV2Base(StrategyPyBase):
         """
         pass
 
-    def _collect_initial_positions(self) -> Dict[str, List]:
+    def _collect_initial_positions(self, controllers_configs=None, *, startup_performance=None) -> Dict[str, List]:
         """
         Collect initial positions, using managed MM seeds only before durable holds exist.
         Returns a dictionary mapping controller_id -> list of InitialPositionConfig.
@@ -719,7 +723,8 @@ class StrategyV2Base(StrategyPyBase):
         initial_positions_by_controller = {}
         managed_controller_ids = []
         try:
-            controllers_configs = self.config.load_controller_configs()
+            if controllers_configs is None:
+                controllers_configs = self.config.load_controller_configs()
             for controller_config in controllers_configs:
                 if hasattr(controller_config, 'initial_positions') and controller_config.initial_positions:
                     initial_positions_by_controller[controller_config.id] = controller_config.initial_positions
@@ -727,6 +732,8 @@ class StrategyV2Base(StrategyPyBase):
                     if isinstance(session_id, str) and session_id.strip():
                         managed_controller_ids.append(controller_config.id)
         except Exception as e:
+            if startup_performance is not None:
+                raise
             self.logger().error(f"Error collecting initial positions: {e}", exc_info=True)
 
         # Legacy strategies retain explicit override semantics. Admin-managed MM
@@ -734,20 +741,31 @@ class StrategyV2Base(StrategyPyBase):
         # of reviving the deployment's initial exposure on every restart.
         # A failed read must propagate; it is not evidence of an empty database.
         if managed_controller_ids:
-            positions = MarketsRecorder.get_instance().get_all_positions(controller_ids=managed_controller_ids)
+            snapshot = startup_performance.positions if startup_performance is not None else None
+            if snapshot is not None:
+                if not set(managed_controller_ids).issubset(startup_performance.controller_ids):
+                    raise ValueError('Initial position controller outside startup scope')
+                positions = snapshot.rows
+            else:
+                positions = MarketsRecorder.get_instance().get_all_positions(controller_ids=managed_controller_ids)
             for position in positions:
-                initial_positions_by_controller.pop(position.controller_id, None)
+                if position.controller_id in managed_controller_ids:
+                    initial_positions_by_controller.pop(position.controller_id, None)
 
         return initial_positions_by_controller
 
-    def initialize_controllers(self):
-        """
-        Initialize the controllers based on the provided configuration.
-        """
-        controllers_configs = self.config.load_controller_configs()
-        for controller_config in controllers_configs:
-            self.add_controller(controller_config)
-            MarketsRecorder.get_instance().store_controller_config(controller_config)
+    def initialize_controllers(self, controller_config_batch=None):
+        """Use the same validated configs for construction, initial positions and recording."""
+        configs = self.config.load_controller_configs()
+        for config in configs:
+            self.add_controller(config)
+        if controller_config_batch is not None:
+            controller_config_batch.extend(configs)
+        else:
+            for config in configs:
+                if config.id in self.controllers:
+                    MarketsRecorder.get_instance().store_controller_config(config)
+        return configs
 
     def add_controller(self, config: ControllerConfigBase):
         try:
@@ -761,6 +779,9 @@ class StrategyV2Base(StrategyPyBase):
                 bind(controller, lambda identity=config.id: self.executor_orchestrator.reduction_runtime(identity))
             self.controllers[config.id] = controller
         except Exception as e:
+            if (getattr(config, 'runtime_config_managed', False) is True
+                    or isinstance(getattr(self.config, 'controller_config_overrides', None), list)):
+                raise
             self.logger().error(f"Error adding controller: {e}", exc_info=True)
 
     def update_controllers_configs(self):

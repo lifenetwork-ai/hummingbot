@@ -4,13 +4,22 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from hummingbot.connector.okx_account_observations import venue_update_ms
-from hummingbot.connector.okx_order_status import matches_order_market, matches_tracked_order, valid_fill_price
+from hummingbot.connector.okx_order_status import (
+    matches_order_market,
+    matches_position_side,
+    matches_tracked_order,
+    valid_fill_price,
+)
 from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.data_type.in_flight_order import OrderState, TradeUpdate
 
 
 class FillProofError(ValueError):
     """An execution cannot be attributed to this order with valid economics."""
+
+
+class ForeignOrderProgress(FillProofError):
+    """Venue identity or order terms disagree with the tracked order."""
 
 
 class FillLimitViolation(FillProofError):
@@ -268,6 +277,32 @@ def order_evidence(order):
     return evidence
 
 
+def decode_order_progress(connector, order, row, *, expected_state=None):
+    """Normalize native quantities and reject contradictory fields even in a sparse push."""
+    perpetual = connector.name == 'okx_perpetual'
+    instrument = order.trading_pair + ('-SWAP' if perpetual else '')
+    side = order.trade_type.name.lower()
+    if row.get('instId', instrument) != instrument or row.get('side', side) != side:
+        raise ForeignOrderProgress('recovery_order_identity_mismatch')
+    if perpetual and 'posSide' in row and not matches_position_side(row, order, getattr(connector, 'order_position_mode', None)):
+        raise ForeignOrderProgress('recovery_position_side_mismatch')
+    filled = Decimal(str(row['accFillSz']))
+    if perpetual:
+        filled = connector._format_size_to_amount(order.trading_pair, filled)
+    if not filled.is_finite() or not 0 <= filled <= order.amount:
+        raise FillProofError('recovery_order_identity_mismatch')
+    working_amount = order.amount
+    if (connector.name == 'okx' and order.order_type == OrderType.MARKET and expected_state == OrderState.FILLED
+            and row.get('ordType') == 'market' and row.get('tgtCcy') == 'base_ccy' and filled < order.amount):
+        # OKX can reduce a Spot market order to the available balance.
+        working_amount = Decimal(str(row['sz']))
+    fallback = {OrderState.FILLED: 'filled', OrderState.CANCELED: 'canceled'}.get(expected_state)
+    state = valid_order_state(row.get('state', fallback), working_amount, filled)
+    if state is None or expected_state is not None and state != expected_state:
+        raise FillProofError('recovery_order_state_invalid')
+    return state, filled
+
+
 def observe_native_progress(connector, order, update):
     """Keep a correlated native observation even when the fill callback is still pending."""
     row = (update.misc_updates or {}).get('venue_order') or {}
@@ -275,17 +310,7 @@ def observe_native_progress(connector, order, update):
     if (not native_id or order.exchange_order_id not in (None, native_id)
             or row.get('ordId', native_id) != native_id or row.get('clOrdId') not in (None, '', order.client_order_id)):
         raise FillProofError('recovery_order_identity_mismatch')
-    filled = Decimal(str(row['accFillSz']))
-    if connector.name == 'okx_perpetual':
-        filled = connector._format_size_to_amount(order.trading_pair, filled)
-    working_amount = order.amount
-    if (connector.name == 'okx' and order.order_type == OrderType.MARKET and update.new_state == OrderState.FILLED
-            and row.get('ordType') == 'market' and row.get('tgtCcy') == 'base_ccy' and filled < order.amount):
-        # OKX can reduce a Spot market order to the available balance.
-        working_amount = Decimal(str(row['sz']))
-    state = row.get('state', 'filled' if update.new_state == OrderState.FILLED else 'canceled')
-    if valid_order_state(state, working_amount, filled) != update.new_state:
-        raise FillProofError('recovery_order_state_invalid')
+    _, filled = decode_order_progress(connector, order, row, expected_state=update.new_state)
     evidence = order_evidence(order)
     if 'ordId' in row or 'uTime' in row:
         evidence.observe(row, update.new_state, filled)

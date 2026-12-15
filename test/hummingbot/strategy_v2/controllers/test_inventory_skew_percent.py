@@ -375,3 +375,71 @@ def test_managed_buy_fits_free_allocation_before_outflow_preview(reserved, denie
         assert buy.amount >= connector.trading_rules['BTC-USDT'].min_order_size
         armed = item.prepare_entry_order(buy.model_copy(update={'controller_id': item.config.id}))
         assert armed is not None and armed.amount * armed.entry_price <= remaining
+
+
+@pytest.mark.parametrize('pct, can_buy', [('.5191', True), ('.5198', False), ('.52', False)])
+def test_managed_dusty_bids_only_consolidate_within_the_buy_budget(pct, can_buy):
+    item, connector = btc_edge_controller(pct, runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    buy, _, scale = item._inventory_factors
+    budget = sum(p * q * buy * scale for p, q in (item._baseline_price_and_amount(k) for k in ('buy_0', 'buy_1')))
+    proposals = [a.executor_config for a in item.create_actions_proposal()]
+    buys = [c for c in proposals if c.side == TradeType.BUY]
+    assert len(buys) == int(can_buy)
+    assert sum(c.entry_price * c.amount for c in proposals) <= 100
+    assert any(c.side == TradeType.SELL for c in proposals)
+    if can_buy:
+        bid, = buys
+        assert bid.entry_price * bid.amount <= budget
+        assert bid.amount == connector.trading_rules['BTC-USDT'].min_order_size
+        queued = bid.model_copy(update={'controller_id': item.config.id})
+        assert item.prepare_entry_order(queued) == queued
+
+
+def test_consolidated_bid_cannot_reuse_a_retiring_bid_allocation():
+    item, _ = btc_edge_controller('.5191', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    bid, = [a.executor_config for a in item.create_actions_proposal() if a.executor_config.side == TradeType.BUY]
+    item.executors_info = [SimpleNamespace(
+        id='retiring', is_active=False, is_trading=False, status=RunnableStatus.SHUTTING_DOWN,
+        close_type=None, custom_info={'level_id': 'buy_1'},
+        config=bid.model_copy(update={'level_id': 'buy_1', 'entry_price': Decimal('63000')}))]
+    assert {a.executor_config.side for a in item.create_actions_proposal()} == {TradeType.SELL}
+    assert item.prepare_entry_order(bid.model_copy(update={'controller_id': item.config.id})) is None
+
+
+def test_consolidated_bid_still_obeys_outflow_limit_without_blocking_asks(monkeypatch):
+    from hummingbot.core import order_submission_guard
+
+    item, _ = btc_edge_controller('.5191', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    seen = []
+
+    def deny(connector, amount, price, scope, *, planned_quote):
+        seen.append(amount)
+        return None, 'spot_outflow_limit'
+
+    monkeypatch.setattr(order_submission_guard, 'spot_buy_preview', deny)
+    assert {a.executor_config.side for a in item.create_actions_proposal()} == {TradeType.SELL}
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize('reserved', ['40', '48.5'])
+def test_both_sides_retiring_reserve_full_cost_but_share_remaining_budget(reserved):
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    item.executors_info = [
+        SimpleNamespace(
+            id=side.name, is_active=False, is_trading=False, status=RunnableStatus.SHUTTING_DOWN,
+            close_type=None, custom_info={'level_id': side.name.lower() + '_1'},
+            config=SimpleNamespace(level_id=side.name.lower() + '_1', side=side,
+                                   amount=Decimal(reserved) / 64000, entry_price=Decimal(64000)))
+        for side in (TradeType.BUY, TradeType.SELL)
+    ]
+    proposals = [a.executor_config for a in item.create_actions_proposal()]
+    assert {c.side for c in proposals} == {TradeType.BUY, TradeType.SELL}
+    assert sum(c.entry_price * c.amount for c in proposals) + Decimal(reserved) * 2 <= 100
+    for config in proposals:
+        assert config.amount >= connector.trading_rules['BTC-USDT'].min_order_size
+        queued = config.model_copy(update={'controller_id': item.config.id})
+        assert item.prepare_entry_order(queued) == queued

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from contextlib import contextmanager
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
@@ -46,6 +47,7 @@ class MarketDataProvider:
         self._optional_candles = set()
         self.connectors = connectors  # Stores instances of connectors
         self._rates_update_task = None
+        self._staged_rate_sources = None
         self._stopping_tasks = set()
         self._book_recovery = None
         self._rates_update_interval = rates_update_interval
@@ -171,11 +173,25 @@ class MarketDataProvider:
     def time(self):
         return time.time()
 
+    @contextmanager
+    def stage_rate_sources(self):
+        """Collect subscriptions during synchronous construction without starting network tasks."""
+        if self._staged_rate_sources is not None:
+            raise RuntimeError("Rate sources are already being staged")
+        self._staged_rate_sources = []
+        try:
+            yield self._staged_rate_sources
+        finally:
+            self._staged_rate_sources = None
+
     def initialize_rate_sources(self, connector_pairs: List[ConnectorPair]):
         """
         Initializes a rate source based on the given connector pair.
         :param connector_pairs: List[ConnectorPair]
         """
+        if self._staged_rate_sources is not None:
+            self._staged_rate_sources.extend(connector_pairs)
+            return
         for connector_pair in connector_pairs:
             self._rates_required.add_or_update(connector_pair.connector_name, connector_pair)
         if not self._rates_update_task:

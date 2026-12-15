@@ -41,6 +41,16 @@ from hummingbot.strategy_v2.utils.quote_guard import (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _InventoryFloor:
+    side: TradeType
+    level_id: str
+    price: Decimal
+    quantity: Decimal
+    buy_scale: Decimal = Decimal(1)
+    buy_budget: Optional[Decimal] = None
+
+
 class _ExecutorUpdateEvent(asyncio.Event):
     """Keep report readiness distinct from a coalesced request to run sooner."""
 
@@ -251,7 +261,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                            if config.quote_guards.mode == "bootstrap_then_market" else None)
         self._inventory_factors = (Decimal("1"), Decimal("1"), Decimal("1"))
         self._inventory_status = None
-        self._inventory_sell_floor = None
+        self._inventory_floor = None
         self._life_anchor = config.saved_life_anchor
         self._source_anchors = dict(config.saved_source_anchors)
         self._reference_calculation = None
@@ -682,7 +692,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                           valuation_price=price, cash_quote=quote, base_cash=base, buy_multiplier=buy, sell_multiplier=sell,
                                           budget_scale=scale, balance_observed_at=min(stamps))
             if self._inside_sell_band():
-                self._inventory_sell_floor = self._minimum_spot_sell_plan(connector, levels)
+                self._inventory_floor = self._minimum_spot_plan(connector, levels)
         except Exception:
             # This optional enhancement never restarts the controller or weakens
             # the ordinary balance, exposure, price or owner/send checks.
@@ -694,48 +704,62 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return (status.get('state') == 'active' and status.get('range_mode') == 'portfolio_pct'
                 and status['base_pct'] > status['target_base_pct'] - status['inventory_range_pct'])
 
-    def _minimum_spot_sell_plan(self, connector, levels):
-        """Consolidate dusty SELL levels, borrowing only the missing quote from BUY."""
+    @staticmethod
+    def _minimum_quantity(rule, price):
+        lot = rule.min_base_amount_increment
+        with localcontext() as context:
+            context.rounding = ROUND_CEILING
+            return max(Decimal(1), rule.min_order_size / lot,
+                       rule.min_notional_size / (price * lot)).to_integral_value() * lot
+
+    def _minimum_spot_plan(self, connector, levels):
+        """Consolidate the smaller side only if every individual level is below the venue minimum."""
         buy, sell, scale = self._inventory_factors
-        if not 0 < sell < buy:
+        if 0 < sell < buy:
+            side, factor = TradeType.SELL, sell
+        elif (0 < buy < sell and self.config.connector_name == 'okx' and self.config.runtime_config_managed
+              and self.config.mm_session_id and self._spread_policy.defense is None):
+            side, factor = TradeType.BUY, buy
+        else:
             return None
         if self._bootstrap is not None and not self._bootstrap.market_qualified:
             return None
         pair = self.config.trading_pair
         try:
             rule = connector.trading_rules[pair]
-            planned_sells = [(level, price, amount) for level, side, price, amount in levels
-                             if side == TradeType.SELL and amount > 0]
-            if not planned_sells or not rule.min_base_amount_increment.is_finite() or rule.min_base_amount_increment <= 0:
+            planned = [(level, price, amount) for level, direction, price, amount in levels
+                       if direction == side and amount > 0]
+            if not planned or not rule.min_base_amount_increment.is_finite() or rule.min_base_amount_increment <= 0:
                 return None
-            sell_budget = Decimal(0)
-            for _, price, amount in planned_sells:
-                raw_amount = amount * sell * scale
-                rounded_price, _, quantity = self._rounded_open_entry(connector, TradeType.SELL, price, raw_amount)
+            budget = Decimal(0)
+            for _, price, amount in planned:
+                raw_amount = amount * factor * scale
+                rounded_price, _, quantity = self._rounded_open_entry(connector, side, price, raw_amount)
                 if self._meets_order_minimum(rule, rounded_price, quantity):
                     return None
-                sell_budget += price * raw_amount
-            level, price, unskewed_amount = min(planned_sells, key=lambda row: row[1])
+                budget += price * raw_amount
+            choose = min if side == TradeType.SELL else max
+            level, price, unskewed_amount = choose(planned, key=lambda row: row[1])
             unskewed_quote = price * unskewed_amount
-            passive_price = self._passive_entry_price(TradeType.SELL, price)
-            price = self._rounded_entry_price(connector, TradeType.SELL, passive_price, round_sell_up=True)
-            if price < passive_price or not self.quote_price_valid(price):
+            passive_price = self._passive_entry_price(side, price)
+            price = self._rounded_entry_price(connector, side, passive_price, round_sell_up=True)
+            if ((price < passive_price if side == TradeType.SELL else price > passive_price)
+                    or price <= 0 or not self.quote_price_valid(price)):
                 return None
-            lot = rule.min_base_amount_increment
-            with localcontext() as context:
-                context.rounding = ROUND_CEILING
-                quantity = max(Decimal(1), rule.min_order_size / lot,
-                               rule.min_notional_size / (price * lot)).to_integral_value() * lot
+            quantity = self._minimum_quantity(rule, price)
             if (quantity > rule.max_order_size or connector.quantize_order_amount(pair, quantity) != quantity
                     or not self._meets_order_minimum(rule, price, quantity)):
                 return None
             cost = price * quantity
+            if cost > unskewed_quote:
+                return None
+            if side == TradeType.BUY:
+                # Never move SELL allocation into new spot outflow.
+                return _InventoryFloor(side, level, price, quantity, buy_budget=budget) if cost <= budget else None
             planned_buys = [(price, amount * buy * scale) for _, side, price, amount in levels if side == TradeType.BUY]
             buy_budget = sum((price * amount for price, amount in planned_buys), Decimal(0))
-            extra = max(Decimal(0), cost - sell_budget)
-            # This repairs rounding dust. A level that is unfundable even
-            # at its normal allocation still needs an operator budget change.
-            if cost > unskewed_quote or extra >= buy_budget:
+            extra = max(Decimal(0), cost - budget)
+            if extra >= buy_budget:
                 return None
             with localcontext() as context:
                 context.rounding = ROUND_DOWN
@@ -748,7 +772,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         break
                 else:
                     return None
-            return level, price, quantity, buy_scale
+            return _InventoryFloor(side, level, price, quantity, buy_scale)
         except (ArithmeticError, AttributeError, EnvironmentError, KeyError, TypeError, ValueError):
             return None
 
@@ -770,7 +794,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             inputs = (arithmetic, reference, spread_multiplier, cfg.min_price, cfg.max_price,
                       tuple(cfg.buy_spreads), tuple(cfg.sell_spreads), tuple(cfg.buy_amounts_pct),
                       tuple(cfg.sell_amounts_pct), cfg.total_amount_quote, spreads, factor, cfg.inventory_skew.enabled,
-                      self._inventory_factors, self._inventory_sell_floor, inventory.get('state'),
+                      self._inventory_factors, self._inventory_floor, inventory.get('state'),
                       inventory.get('range_mode'), self._inside_sell_band())
             if inputs == self._validated_quote_ladder:
                 return
@@ -791,7 +815,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         guard_status = None
         self._inventory_factors = (Decimal("1"), Decimal("1"), Decimal("1"))
         self._inventory_status = None
-        self._inventory_sell_floor = None
+        self._inventory_floor = None
         spread_multiplier = self.processed_data.get("spread_multiplier", Decimal("1"))
         try:
             if not self._account_ready:
@@ -1270,31 +1294,29 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             planned_buy_quote = Decimal("0")
             limit_allocation = self.config.inventory_skew.enabled or self._spread_policy.defense is not None
             quote_budget = self._quote_budget() if limit_allocation else None
-            pending_allocation = sum((executor.config.amount * executor.config.entry_price for executor in self.executors_info
-                                      if executor.is_active or executor.status == RunnableStatus.SHUTTING_DOWN), Decimal("0")) \
-                if limit_allocation else Decimal("0")
+            pending_allocation = self._reserved_quote() if limit_allocation else Decimal("0")
             if self._spread_policy.defense is not None and any(
                     executor.status == RunnableStatus.SHUTTING_DOWN for executor in self.executors_info):
                 self._quote_reason('allocation_limit', trace_reason='allocation_waiting_retirement')
                 return []
             actions = super().create_actions_proposal()
+            first_limit = None
+            if self._inventory_floor is not None:
+                actions.sort(key=lambda action: action.executor_config.level_id != self._inventory_floor.level_id)
             if (self.config.runtime_config_managed and self.config.mm_session_id and self.config.connector_name == 'okx'
                     and self.config.inventory_skew.enabled and self._spread_policy.defense is None):
-                # Additional levels must not take the last allocation from a missing side.
-                working = {executor.config.side for executor in self.executors_info if executor.is_active}
-                if len(working) == 1:
-                    actions.sort(key=lambda action: action.executor_config.side in working)
-            if self._inventory_sell_floor is not None:
-                floor_level = self._inventory_sell_floor[0]
-                actions.sort(key=lambda action: action.executor_config.level_id != floor_level)
+                first_limit = self._prioritize_missing_sides(connector, actions, quote_budget - pending_allocation)
             for action in actions:
                 config = action.executor_config
                 from hummingbot.core.order_submission_guard import recovery_side_permitted
                 if not recovery_side_permitted(self.config.connector_name, config.side):
                     self._quote_reason('uncertain_order_risk_paused', config.side, level_id=config.level_id)
                     continue
-                if quote_budget is not None and pending_allocation + config.amount * config.entry_price > quote_budget:
-                    fitted = self._fit_managed_spot_order(connector, config, quote_budget - pending_allocation)
+                available = quote_budget - pending_allocation if quote_budget is not None else None
+                if first_limit is not None and action is actions[0]:
+                    available = first_limit
+                if available is not None and config.amount * config.entry_price > available:
+                    fitted = self._fit_managed_spot_order(connector, config, available)
                     if fitted is None:
                         self._quote_reason('allocation_limit', config.side, level_id=config.level_id,
                                            trace_reason='allocation_budget_exhausted')
@@ -1343,6 +1365,40 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._quote_diagnostics['error_type'] = type(error).__name__
             self._quote_reason('proposal_evaluation_unavailable')
             return []
+
+    def _reserved_quote(self, *, side=None, exclude_id=None):
+        return sum((e.config.amount * e.config.entry_price for e in self.executors_info
+                    if (e.is_active or e.status == RunnableStatus.SHUTTING_DOWN)
+                    and (side is None or e.config.side == side)
+                    and (exclude_id is None or e.id != exclude_id)), Decimal(0))
+
+    def _prioritize_missing_sides(self, connector, actions, remaining):
+        """Keep retiring orders reserved and give each missing side a viable first level."""
+        working = {e.config.side for e in self.executors_info if e.is_active and e.status != RunnableStatus.SHUTTING_DOWN}
+        if len(working) == 1:
+            actions.sort(key=lambda action: action.executor_config.side in working)
+        if working or len(actions) < 2 or remaining <= 0 or remaining >= self._quote_budget():
+            return None
+        if self._bootstrap is not None and not self._bootstrap.market_qualified:
+            return None
+        first = actions[0].executor_config
+        other = next((i for i, action in enumerate(actions) if action.executor_config.side != first.side), None)
+        if other is None:
+            return None
+        second = actions[other].executor_config
+        actions.insert(1, actions.pop(other))
+        cost = first.entry_price * first.amount
+        combined = cost + second.entry_price * second.amount
+        if combined <= remaining:
+            return None
+        rule = connector.trading_rules[self.config.trading_pair]
+        if not rule.min_base_amount_increment.is_finite() or rule.min_base_amount_increment <= 0:
+            return None
+        minimum = self._minimum_quantity(rule, first.entry_price) * first.entry_price
+        reserve = self._minimum_quantity(rule, second.entry_price) * second.entry_price
+        if minimum + reserve > remaining:
+            return None
+        return max(minimum, min(remaining - reserve, remaining * cost / combined))
 
     def _fit_managed_spot_order(self, connector, config, remaining_quote):
         """Use free allocation while retaining the full reservation of every working order."""
@@ -1631,10 +1687,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self.config.inventory_skew.enabled:
             buy, sell, scale = self._inventory_factors
             side = self.get_trade_type_from_level_id(level_id)
-            floor = self._inventory_sell_floor
-            if floor is not None and side == TradeType.SELL:
-                sell_level, sell_price, sell_amount, _ = floor
-                return (sell_price, sell_amount) if level_id == sell_level else (price, Decimal(0))
+            floor = self._inventory_floor
+            if floor is not None and side == floor.side:
+                return (floor.price, floor.quantity) if level_id == floor.level_id else (price, Decimal(0))
             status = self._inventory_status or {}
             if side == TradeType.SELL and status.get('range_mode') == 'portfolio_pct' and status.get('state') == 'active' and not self._inside_sell_band():
                 return price, Decimal(0)
@@ -1642,7 +1697,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 context.rounding = ROUND_DOWN
                 amount = amount * (buy if side == TradeType.BUY else sell) * scale
                 if floor is not None:
-                    amount *= floor[3]
+                    amount *= floor.buy_scale
         return price, amount
 
     def _rounded_entry_price(self, connector, side, price, *, round_sell_up=False):
@@ -1673,8 +1728,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
     def _get_open_executor_config(self, level_id, price, amount, *, prepared=False):
         side = self.get_trade_type_from_level_id(level_id)
-        if side == TradeType.SELL and self._inventory_sell_floor is not None and level_id != self._inventory_sell_floor[0]:
-            observe_spot_quote_controller(self.config, 'wait', level_id=level_id, reason='inventory_sell_floor_priority')
+        if self._inventory_floor is not None and self._inventory_floor.side == side and level_id != self._inventory_floor.level_id:
+            observe_spot_quote_controller(self.config, 'wait', level_id=level_id, reason=f'inventory_{side.name.lower()}_floor_priority')
             return None
         if prepared or self.config.inventory_skew.enabled or self.config.spread_policy.enabled:
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
@@ -1704,7 +1759,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return super().get_executor_config(level_id, price, amount).model_copy(update={
             "mm_session_id": self.config.mm_session_id, "mm_generation": self.config.mm_generation,
             "use_configured_entry_price": prepared or self.config.spread_policy.enabled
-            or (side == TradeType.SELL and self._inventory_sell_floor is not None)
+            or (self._inventory_floor is not None and self._inventory_floor.side == side)
             or (self._bootstrap is not None and not self._bootstrap.market_qualified)})
 
     def _passive_entry_price(self, side, price, *, level_id=None, verify_book=True, breakeven=None):
@@ -1718,7 +1773,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         bound = min if side == TradeType.BUY else max
         if breakeven is not None:
             maker = bound(maker, breakeven)
-        if level_id is None or (side == TradeType.SELL and self._inventory_sell_floor is not None):
+        if level_id is None or (self._inventory_floor is not None and self._inventory_floor.side == side):
             return bound(price, maker)
 
         if self.config.spread_policy.enabled:
@@ -1812,6 +1867,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if fresh is None:
             return None
         cost = fresh.amount * fresh.entry_price
+        floor = self._inventory_floor
+        if side == TradeType.BUY and floor is not None and floor.buy_budget is not None:
+            # Recheck at dispatch as the retiring set can change after proposal.
+            reserved = self._reserved_quote(side=side, exclude_id=original.id if original is not None else None)
+            if reserved + cost > floor.buy_budget:
+                self._quote_reason('allocation_limit', side, level_id=level_id)
+                return None
         if (fresh.amount > amount or cost > model_price * model_amount
                 or original is not None and cost > original.entry_price * original.amount):
             self._quote_reason('allocation_limit', side, level_id=level_id)

@@ -71,6 +71,11 @@ class V2WithControllers(StrategyV2Base):
         """Read managed history before constructing any native strategy/tasks."""
         market_data = {} if market_data_provider is None else {'market_data_provider': market_data_provider}
         if not config.mm_drawdown_scope:
+            if isinstance(config, V2WithControllersConfig) and config.controller_config_overrides:
+                from hummingbot.connector.markets_recorder import MarketsRecorder
+                recorder = MarketsRecorder.get_instance()
+                if recorder.durable_position_checkpoints:
+                    return await cls._create_managed(connectors, config, recorder, market_data_provider)
             return cls(connectors, config, **market_data)
         from hummingbot.connector.markets_recorder import MarketsRecorder
         recorder = MarketsRecorder.get_instance()
@@ -97,10 +102,38 @@ class V2WithControllers(StrategyV2Base):
             raise ValueError('Startup performance controller scope changed')
         # Physical owner/control/credential checks still run on the loop in
         # before_strategy_start before the strategy is added to the clock.
+        if isinstance(config, V2WithControllersConfig) and config.controller_config_overrides:
+            return await cls._create_managed(connectors, config, recorder, market_data_provider, snapshot)
         return cls(connectors, config, startup_performance=snapshot, **market_data)
 
+    @classmethod
+    async def _create_managed(cls, connectors, config, recorder, retained, snapshot=None):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.data_feed.market_data_provider import MarketDataProvider
+
+        provider = retained if retained is not None else MarketDataProvider(connectors)
+        configs = []
+        try:
+            with provider.stage_rate_sources() as sources:
+                strategy = cls(connectors, config, startup_performance=snapshot, market_data_provider=provider,
+                               controller_config_batch=configs)
+            await recorder.store_managed_controller_configs(configs)
+            if MarketsRecorder.get_instance() is not recorder:
+                raise RuntimeError('Controller recorder changed during startup')
+            strategy.initialize_candles()
+            if sources:
+                provider.initialize_rate_sources(sources)
+            strategy._start_controller_tasks()
+            strategy._start_mm_valuations()
+            return strategy
+        except BaseException:
+            if retained is None:
+                provider.stop()
+                await provider.wait_closed()
+            raise
+
     def __init__(self, connectors: Dict[str, ConnectorBase], config: V2WithControllersConfig, *, startup_performance=None,
-                 market_data_provider=None):
+                 market_data_provider=None, controller_config_batch=None):
         if config.mm_drawdown_scope or config.mm_spot_outflow_policy or config.mm_bootstrap_policies:
             from hummingbot.client.config.runtime_config import postgres_requested
             if not postgres_requested():
@@ -108,6 +141,8 @@ class V2WithControllers(StrategyV2Base):
         history = {} if startup_performance is None else {'startup_performance': startup_performance}
         if market_data_provider is not None:
             history['market_data_provider'] = market_data_provider
+        if controller_config_batch is not None:
+            history['controller_config_batch'] = controller_config_batch
         super().__init__(connectors, config, **history)
         self.config = config
         self.max_pnl_by_controller = {}
@@ -121,7 +156,11 @@ class V2WithControllers(StrategyV2Base):
         self._mm_drawdown_bound = False
         self._mm_started = False
         self.mm_valuation_task = None
-        if config.mm_drawdown_scope:
+        if controller_config_batch is None:
+            self._start_mm_valuations()
+
+    def _start_mm_valuations(self):
+        if self.config.mm_drawdown_scope:
             self.mm_valuation_task = asyncio.create_task(self.initialize_mm_valuations())
 
     def start(self, clock, timestamp):

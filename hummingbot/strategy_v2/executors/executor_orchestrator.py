@@ -20,6 +20,7 @@ from hummingbot.core.engine_diagnostics import (
     trace_runtime,
 )
 from hummingbot.core.operational_warnings import ExecutorArchiveBusy, PositionCheckpointBusy, PositionCheckpointPending
+from hummingbot.core.startup_history import history_arithmetic
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.executors import Executors
 from hummingbot.model.position import Position
@@ -58,6 +59,8 @@ class StartupPerformance:
     totals: tuple
     # Fresh handoff data is independent of historical performance equality.
     positions: Optional[StartupPositions] = field(default=None, compare=False, repr=False)
+    # Preserve unrounded PostgreSQL sums across restart and incremental archiving.
+    exact_totals: Optional[tuple] = field(default=None, compare=False, repr=False)
 
 
 class PositionHold:
@@ -274,6 +277,8 @@ class ExecutorOrchestrator:
     Orchestrator for various executors.
     """
     _logger = None
+    _exact_history = None
+    _history_arithmetic = None
     _POSITION_CHECKPOINT_RETRY_DELAY_SECONDS = 0.1
     _executor_mapping = {
         "position_executor": PositionExecutor,
@@ -443,8 +448,6 @@ class ExecutorOrchestrator:
     @trace_runtime('startup.history')
     def read_startup_performance(cls, recorder, controller_ids, initial=None, cancelled=None, *, compact=False, deadline=None):
         """Worker-safe streaming reduction; never access strategy/native ownership."""
-        from hummingbot.core.startup_history import history_arithmetic
-
         selected, totals = set(controller_ids), {}
         # Persist exact binary64 contributions across checkpoints and round
         # only for the report. Legacy incremental reports keep their context.
@@ -465,12 +468,8 @@ class ExecutorOrchestrator:
                     report = (initial or {}).get(controller_id)
                     totals[controller_id] = ([report.realized_pnl_quote, report.volume_traded, dict(report.close_type_counts)]
                                              if report is not None else [Decimal(0), Decimal(0), {}])
-                values = totals[controller_id]
-                if close_type != CloseType.POSITION_HOLD:
-                    values[0] = arithmetic.add(values[0], pnl) if exact else values[0] + pnl
-                    values[1] = arithmetic.add(values[1], volume) if exact else values[1] + volume
-                if close_type:
-                    values[2][close_type] = values[2].get(close_type, 0) + getattr(executor, 'history_count', 1)
+                cls._accumulate_performance(totals[controller_id], close_type, pnl, volume, arithmetic,
+                                            count=getattr(executor, 'history_count', 1))
 
         if initial is None and deadline is not None and cancelled is not None and isinstance(recorder, MarketsRecorder):
             from hummingbot.model.executor_history import checkpointed_history
@@ -482,9 +481,10 @@ class ExecutorOrchestrator:
                 options['deadline'] = deadline
             with closing(recorder.iter_executor_performance(list(controller_ids), **options)) as rows:
                 reduce_rows(rows, totals)
+        raw = tuple((identity, (pnl, volume)) for identity, (pnl, volume, _) in totals.items()) if exact else None
         return StartupPerformance(tuple(controller_ids), tuple(
             (identity, +pnl, +volume, tuple(sorted(counts.items(), key=lambda item: item[0].value)))
-            for identity, (pnl, volume, counts) in totals.items()))
+            for identity, (pnl, volume, counts) in totals.items()), exact_totals=raw)
 
     def _initialize_cached_performance(self, startup_performance=None):
         """
@@ -505,6 +505,8 @@ class ExecutorOrchestrator:
                 self.positions_held[controller_id] = []
         snapshot = startup_performance if startup_performance is not None else self.read_startup_performance(
             MarketsRecorder.get_instance(), controller_ids, None if scope else self.cached_performance)
+        self._exact_history = dict(snapshot.exact_totals) if scope and snapshot.exact_totals is not None else None
+        self._history_arithmetic = history_arithmetic() if self._exact_history is not None else None
         # A malformed row cannot publish a valid-looking prefix of the history.
         for controller_id, pnl, volume, counts in snapshot.totals:
             report = self.cached_performance[controller_id]
@@ -562,13 +564,43 @@ class ExecutorOrchestrator:
         if controller_id not in self.cached_performance:
             self.cached_performance[controller_id] = PerformanceReport()
         report = self.cached_performance[controller_id]
-        close_type, pnl, volume = self._executor_performance_values(executor_info)
-        # Only add to realized PnL if not a position hold (consistent with generate_performance_report)
+        totals = self._performance_seed(controller_id, report)
+        values = self._executor_performance_values(executor_info)
+        self._accumulate_performance(totals, *values, self._history_arithmetic, live=True)
+        if self._exact_history is not None:
+            self._exact_history[controller_id] = tuple(totals[:2])
+        self._publish_performance(report, totals)
+
+    def _publish_performance(self, report, totals):
+        pnl, volume, _ = totals
+        if self._history_arithmetic is not None:
+            pnl, volume = +pnl, +volume
+        report.realized_pnl_quote, report.volume_traded = pnl, volume
+
+    def _performance_seed(self, controller_id, report):
+        pnl, volume = report.realized_pnl_quote, report.volume_traded
+        if self._exact_history is not None:
+            pnl, volume = self._exact_history.get(controller_id, (pnl, volume))
+        return [pnl, volume, report.close_type_counts]
+
+    @staticmethod
+    def _accumulate_performance(values, close_type, pnl, volume, arithmetic, *, count=1, live=False):
+        """One contribution rule for history, live archives and completed executors awaiting archive."""
         if close_type != CloseType.POSITION_HOLD:
-            report.realized_pnl_quote += pnl
-            report.volume_traded += volume
+            if arithmetic is not None:
+                if live:
+                    # Archive columns are binary64. History rows may already be exact sums.
+                    pnl, volume = Decimal(float(pnl)), Decimal(float(volume))
+                    if not pnl.is_finite() or not volume.is_finite():
+                        raise ValueError("Executor contribution exceeds the PostgreSQL storage range")
+                values[0] = arithmetic.add(values[0], pnl)
+                values[1] = arithmetic.add(values[1], volume)
+            else:
+                values[0] += pnl
+                values[1] += volume
         if close_type:
-            report.close_type_counts[close_type] = report.close_type_counts.get(close_type, 0) + 1
+            counts = values[2]
+            counts[close_type] = counts.get(close_type, 0) + count
 
     def _load_position_from_db(self, controller_id: str, db_position: Position):
         """
@@ -1520,6 +1552,8 @@ class ExecutorOrchestrator:
             executor_infos = (executor.executor_info for executor in self.active_executors.get(controller_id, []))
         positions = self.positions_held.get(controller_id, []) if position_summaries is None else position_summaries
 
+        totals = self._performance_seed(controller_id, report)
+        arithmetic = self._history_arithmetic
         reductions = {}
         for executor_info in executor_infos:
             if not executor_info.is_done:
@@ -1531,15 +1565,12 @@ class ExecutorOrchestrator:
                         and config.mm_session_id is not None and config.position_action == PositionAction.CLOSE
                         and config.connector_name == 'okx_perpetual'):
                     report.unrealized_pnl_quote += self._active_reduction_adjustment(controller_id, executor_info, reductions)
-                report.volume_traded += executor_info.filled_amount_quote
+                amount = executor_info.filled_amount_quote
+                totals[1] = arithmetic.add(totals[1], amount) if arithmetic else totals[1] + amount
             else:
-                # For done executors, only add to realized PnL if they're not already in position holds
-                # Position holds will be counted separately to avoid double counting
-                if executor_info.close_type != CloseType.POSITION_HOLD:
-                    report.realized_pnl_quote += executor_info.net_pnl_quote
-                    report.volume_traded += executor_info.filled_amount_quote
-                if executor_info.close_type:
-                    report.close_type_counts[executor_info.close_type] = report.close_type_counts.get(executor_info.close_type, 0) + 1
+                self._accumulate_performance(totals, executor_info.close_type, executor_info.net_pnl_quote,
+                                             executor_info.filled_amount_quote, arithmetic, live=True)
+        self._publish_performance(report, totals)
 
         # Add data from positions held and collect position summaries
         positions_summary = []
