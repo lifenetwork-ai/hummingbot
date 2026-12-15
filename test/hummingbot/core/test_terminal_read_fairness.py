@@ -41,7 +41,7 @@ def setup(monkeypatch):
     monkeypatch.setattr(owner, '_execute_owner_read', execute_owner_read)
     recorder = SimpleNamespace(sql_manager=SimpleNamespace(engine=owner.engine, assert_persistence_healthy=Mock()))
     monkeypatch.setattr(MarketsRecorder, '_shared_instance', recorder)
-    connector = SimpleNamespace(name='okx')
+    connector = SimpleNamespace(name='okx', display_name='okx')
     order = InFlightOrder('read-order', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
                           Decimal('.1'), 1700000000, price=Decimal('100'), exchange_order_id='venue-read')
     order.current_state = OrderState.OPEN
@@ -111,6 +111,8 @@ async def test_terminal_read_services_loop_before_database_returns(monkeypatch):
 
     def slow_read(*args, **kwargs):
         in_read.set()
+        assert kwargs['market'] == connector.display_name
+        assert kwargs['trade_type'] == order.trade_type.name
         progressed.append(release.wait(.5))
         return True
 

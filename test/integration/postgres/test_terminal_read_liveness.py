@@ -79,7 +79,8 @@ def test_delayed_terminal_select_keeps_native_probe_and_loop_progress(managed_na
         try:
             if blocking_control:
                 with context.engine.connect() as connection:
-                    assert delayed(connection, order.client_order_id, [], missing_ok=True)
+                    assert delayed(connection, order.client_order_id, [], market=exchange.display_name,
+                                   trade_type=order.trade_type.name, missing_ok=True)
             else:
                 proved = await context.owner.automatic_recovery.terminal_update(exchange, order, update)
                 assert proved == update
