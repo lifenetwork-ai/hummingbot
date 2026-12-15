@@ -1,15 +1,15 @@
 import { useState } from 'react'
-import { Calendar, Clock, Globe } from 'lucide-react'
+import { Clock, Globe } from 'lucide-react'
 import { useReportingController } from '../features/reporting/useReportingController'
-import { REPORTING_PRESETS, reportingRangeForPreset, type ReportingPreset } from '../features/reporting/rangePresets'
+import { reportingRangeForPreset, type ReportingPreset } from '../features/reporting/rangePresets'
 import { ControllerPerformanceView } from '../features/statistics/ControllerPerformanceView'
 import { DailyBalancesChart } from '../features/statistics/DailyBalancesChart'
 import { DailyFundingChart } from '../features/statistics/DailyFundingChart'
+import { DailyRangeFilterBar } from '../features/statistics/DailyRangeFilterBar'
 import { DailySummaryMetrics } from '../features/statistics/DailySummaryMetrics'
 import { DailyVolumeChart } from '../features/statistics/DailyVolumeChart'
 import { Badge } from '../shared/components/Badge'
 import { MotionPage } from '../shared/motion/MotionPage'
-import { cn } from '../shared/utils/cn'
 
 export function DailyStatisticsPage() {
   // Default preset (7 days) sends no range so the server's reporting-timezone default stays authoritative.
@@ -58,74 +58,24 @@ export function DailyStatisticsPage() {
           )}
 
           {/* Date Filter Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-app-border bg-app-surface p-3 text-xs">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="flex items-center gap-1.5 font-semibold text-app-muted">
-                <Calendar size={14} aria-hidden="true" />
-                <span>Time range:</span>
-              </span>
-
-              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick range presets">
-                {REPORTING_PRESETS.map(({ days, label }) => (
-                  <button
-                    key={days}
-                    type="button"
-                    aria-pressed={preset === days}
-                    onClick={() => { setPreset(days); setFromDay(''); setToDay('') }}
-                    className={cn(
-                      'min-h-9 rounded-button border px-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
-                      preset === days
-                        ? 'border-app-action bg-app-action/10 font-semibold text-app-action'
-                        : 'border-app-border bg-app-surface text-app-muted hover:border-app-action/50 hover:text-app-text',
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  aria-pressed={preset === 'custom'}
-                  onClick={() => setPreset('custom')}
-                  className={cn(
-                    'min-h-9 rounded-button border px-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
-                    preset === 'custom'
-                      ? 'border-app-action bg-app-action/10 font-semibold text-app-action'
-                      : 'border-app-border bg-app-surface text-app-muted hover:border-app-action/50 hover:text-app-text',
-                  )}
-                >
-                  Custom
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <label htmlFor="from-day" className="text-app-muted">From day (Inclusive):</label>
-                <input
-                  id="from-day"
-                  type="date"
-                  value={fromDay}
-                  onChange={(e) => { setFromDay(e.target.value); setPreset('custom') }}
-                  className="rounded-button border border-app-border bg-app-surface px-2.5 py-1 text-xs text-app-text focus:border-app-action focus:outline-none"
-                />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <label htmlFor="to-day" className="text-app-muted">To day (Exclusive):</label>
-                <input
-                  id="to-day"
-                  type="date"
-                  value={toDay}
-                  onChange={(e) => { setToDay(e.target.value); setPreset('custom') }}
-                  className="rounded-button border border-app-border bg-app-surface px-2.5 py-1 text-xs text-app-text focus:border-app-action focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="text-xs text-app-muted">
-              {report.daily.refreshing ? 'Updating statistics...' : data && (
-                <span>Report range: {data.start_day} to {data.end_day} (exclusive)</span>
-              )}
-            </div>
-          </div>
+          <DailyRangeFilterBar
+            preset={preset}
+            fromDay={fromDay}
+            toDay={toDay}
+            reportingTimezone={report.reportingTimezone}
+            reportRange={data ? { startDay: data.start_day, endDay: data.end_day } : null}
+            refreshing={report.daily.refreshing}
+            onSelectPreset={(days) => {
+              setPreset(days)
+              setFromDay('')
+              setToDay('')
+            }}
+            onApplyCustomRange={({ from, to }) => {
+              setFromDay(from)
+              setToDay(to)
+              setPreset('custom')
+            }}
+          />
 
           <DailySummaryMetrics summary={report.summary} isLoading={report.daily.phase === 'loading'} />
           <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
