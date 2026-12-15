@@ -199,7 +199,7 @@ def test_cash_queries_remain_bounded_under_concurrent_history_reads(store):
 
 
 @pytest.mark.asyncio
-async def test_held_http_comparison_leaves_order_owner_publication_and_live_balances_available(store):
+async def test_held_http_comparison_leaves_order_owner_publication_and_live_balances_available(store, run_test_worker):
     now = datetime.now(timezone.utc)
     opening = {"BTC": ("0.1", "0.1"), "USDT": ("10000", "10000")}
     closing = {"BTC": ("0.08", "0.08"), "USDT": ("11300", "11300")}
@@ -221,8 +221,8 @@ async def test_held_http_comparison_leaves_order_owner_publication_and_live_bala
         }) as client:
             comparison = asyncio.create_task(client.get(ADMIN_PREFIX + "/balances/changes"))
             try:
-                assert await asyncio.to_thread(entered.wait, 2)
-                assert await asyncio.wait_for(asyncio.to_thread(
+                assert await run_test_worker(entered.wait, 2)
+                assert await asyncio.wait_for(run_test_worker(
                     publish, store, None, datetime.now(timezone.utc), closing), 2)
                 response = await asyncio.wait_for(client.get(ADMIN_PREFIX + "/balances"), 2)
                 assert response.status == 200

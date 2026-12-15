@@ -5,10 +5,12 @@ Never reads local .env or a production DSN. No compose dependency or persistent 
 import argparse
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 SHARD_TIMEOUT_SECONDS = 30 * 60
@@ -28,7 +30,22 @@ def published_port(name):
         time.sleep(.1)
 
 
+def _run_pytest(command, *, cwd, env, timeout):
+    if os.name != 'posix':
+        return subprocess.run(command, cwd=cwd, env=env, timeout=timeout).returncode
+
+    # The watchdog can exit pytest without running any fixture teardown.
+    # Keep services spawned by this run in a group separate from the caller.
+    with subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True) as process:
+        try:
+            return process.wait(timeout=timeout)
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+
+
 def main() -> int:
+    result = 1
     name = "hbot-test-" + uuid.uuid4().hex[:12]
     password = secrets.token_hex(16)
     database = "hbot_test_port"
@@ -76,17 +93,28 @@ def main() -> int:
         try:
             # Also bound collection, reporting and interpreter shutdown, where
             # pytest's per-test timers aren't armed. Keep Docker cleanup outside.
-            return subprocess.run([sys.executable, '-m', 'pytest', *options, *args], cwd=root, env=env,
-                                  timeout=SHARD_TIMEOUT_SECONDS if shard else None).returncode
+            result = _run_pytest([sys.executable, '-m', 'pytest', *options, *args], cwd=root, env=env,
+                                 timeout=SHARD_TIMEOUT_SECONDS if shard else None)
         except subprocess.TimeoutExpired as error:
             print(f'PostgreSQL shard {shard} exceeded {error.timeout}s. Check the last pytest node ID.', file=sys.stderr)
-            return 1
     except (OSError, subprocess.SubprocessError, RuntimeError):
         print("PostgreSQL test infrastructure failed; tests were not skipped.", file=sys.stderr)
-        return 1
     finally:
-        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=30)
+        try:
+            removed = subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=30).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            removed = False
+        if not removed:
+            print(f"Failed to remove disposable PostgreSQL container {name}.", file=sys.stderr)
+            result = result or 1
+    return result
+
+
+def _terminate(signum, frame):
+    # Unwind both the pytest process group and Docker on CI cancellation.
+    raise SystemExit(128 + signum)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _terminate)
     sys.exit(main())

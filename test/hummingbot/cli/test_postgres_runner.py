@@ -1,4 +1,6 @@
+import os
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +20,7 @@ def test_postgres_runner_waits_for_published_loopback_port_before_constructing_d
         calls.append((command, kwargs))
         return SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
     monkeypatch.setattr(runner.subprocess, 'run', run)
+    monkeypatch.setattr(runner, '_run_pytest', lambda cmd, **kw: run(cmd, **kw).returncode)
     assert runner.main() == 0
     invocation = next(kwargs for command, kwargs in calls if '-m' in command and 'pytest' in command)
     assert invocation['env'] == {'HBOT_TEST_POSTGRES_URL': invocation['env']['HBOT_TEST_POSTGRES_URL']}
@@ -56,6 +59,7 @@ def test_postgres_runner_does_not_expand_explicit_targets(monkeypatch, args, def
     monkeypatch.setattr(runner.sys, 'argv', ['scripts/test_postgres.py', *args])
     monkeypatch.setattr(runner, 'published_port', lambda _: '54321')
     monkeypatch.setattr(runner.subprocess, 'run', lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
+    monkeypatch.setattr(runner, '_run_pytest', lambda cmd, **kw: calls.append(cmd) or 0)
     assert runner.main() == 0
     command = next(cmd for cmd in calls if 'pytest' in cmd)
     targets = (['test/integration/postgres'] if default_scope else []) + args
@@ -63,57 +67,85 @@ def test_postgres_runner_does_not_expand_explicit_targets(monkeypatch, args, def
     assert command.count('test/integration/postgres') == int(default_scope)
 
 
-@pytest.mark.parametrize('hang_after_failure', [False, True])
-def test_shard_watchdog_names_blocked_test_dumps_stack_and_removes_database(monkeypatch, tmp_path, hang_after_failure):
-    # Run real pytest on a tiny suite, without Docker or production credentials.
+@pytest.mark.parametrize('pytest_status', [0, 7])
+@pytest.mark.parametrize('failure', ['nonzero', 'timeout', 'oserror'])
+def test_container_cleanup_failure_is_reported_without_masking_pytest(monkeypatch, capsys, failure, pytest_status):
+    monkeypatch.setattr(runner.sys, 'argv', ['test_postgres.py'])
+    monkeypatch.setattr(runner, 'published_port', lambda _: '54321')
+
+    def run(command, **kwargs):
+        if command[:2] == ['docker', 'rm']:
+            if failure == 'timeout':
+                raise subprocess.TimeoutExpired(command, 30)
+            if failure == 'oserror':
+                raise OSError('private detail')
+            return SimpleNamespace(returncode=1, stderr=b'private detail')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner.subprocess, 'run', run)
+    monkeypatch.setattr(runner, '_run_pytest', lambda *a, **kw: pytest_status)
+    assert runner.main() == (pytest_status or 1)
+    err = capsys.readouterr().err
+    assert 'remove' in err and 'hbot-test-' in err
+    assert 'private detail' not in err
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process groups')
+@pytest.mark.parametrize('stall', ['test', 'teardown', 'collection'])
+def test_shard_deadlines_stop_descendants_and_remove_database(monkeypatch, tmp_path, capfd, stall):
+    import fcntl
+
+    # Hold a file lock in a real service child that outlives a hard pytest exit.
     suite = tmp_path / 'test/integration/postgres'
     suite.mkdir(parents=True)
     (suite / 'conftest.py').write_text(
+        "import fcntl, subprocess, sys, time\n"
         "from test.integration.postgres import shard_watchdog\n"
         "shard_watchdog.WATCHDOG_SECONDS = 0.5\n"
-        "def pytest_addoption(parser): parser.addoption('--postgres-shard')\n")
-    if hang_after_failure:
+        "def pytest_addoption(parser): parser.addoption('--postgres-shard')\n"
+        "def pytest_sessionstart(session):\n"
+        "    with open('held', 'w') as lock:\n"
+        "        fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], pass_fds=(lock.fileno(),))\n")
+    if stall == 'teardown':
         body = ("import pytest\n@pytest.fixture\ndef blocked_cleanup():\n    yield\n    time.sleep(2)\n"
                 "def test_stalled_writer(blocked_cleanup): assert False\n")
-    else:
+    elif stall == 'test':
         body = "def test_stalled_writer(): time.sleep(2)\n"
+    else:
+        body = "time.sleep(5)\n"
     (suite / 'test_stall.py').write_text("import time\n" + body + "def test_must_not_run(): pass\n")
-    monkeypatch.setattr(runner.sys, 'argv', ['test_postgres.py', '--postgres-shard', '1/4', '-p', 'pytest_timeout'])
+    monkeypatch.setattr(runner.sys, 'argv', ['test_postgres.py', '--postgres-shard=2/4', '-p', 'pytest_timeout'])
     monkeypatch.setattr(runner, 'published_port', lambda _: '54321')
-    run = subprocess.run
+    monkeypatch.setenv('PYTHONPATH', str(Path(runner.__file__).resolve().parents[1]))
+    monkeypatch.setenv('PYTEST_ADDOPTS', '')
+    monkeypatch.setenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', '1')
+    monkeypatch.setattr(runner, '__file__', str(tmp_path / 'scripts/test_postgres.py'))
+    assert 240 < runner.SHARD_TIMEOUT_SECONDS < 35 * 60
+    monkeypatch.setattr(runner, 'SHARD_TIMEOUT_SECONDS', 2 if stall == 'collection' else 12)
     calls = []
 
     def fake_docker(command, **kwargs):
         calls.append(command)
-        if 'pytest' not in command:
-            return SimpleNamespace(returncode=0)
-        env = dict(kwargs['env'], PYTHONPATH=str(Path(runner.__file__).resolve().parents[1]),
-                   PYTEST_ADDOPTS='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
-        result = run(command, cwd=tmp_path, timeout=12, capture_output=True, text=True, env=env)
-        assert result.returncode != 0
-        assert 'test_stall.py::test_stalled_writer' in result.stdout
-        assert '::test_must_not_run' not in result.stdout
-        assert ('in blocked_cleanup' if hang_after_failure else 'in test_stalled_writer') in result.stderr
-        assert 240 < kwargs['timeout'] < 35 * 60
-        return result
+        return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(runner.subprocess, 'run', fake_docker)
     assert runner.main() != 0
     assert calls[-1][:4] == ['docker', 'rm', '-f', '-v']
-
-
-def test_shard_deadline_fails_and_cleans_up_after_collection_stall(monkeypatch, capsys):
-    monkeypatch.setattr(runner.sys, 'argv', ['test_postgres.py', '--postgres-shard=2/4'])
-    monkeypatch.setattr(runner, 'published_port', lambda _: '54321')
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append(command)
-        if 'pytest' in command:
-            raise subprocess.TimeoutExpired(command, kwargs.get('timeout', 0))
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(runner.subprocess, 'run', run)
-    assert runner.main() != 0
-    assert 'shard 2/4' in capsys.readouterr().err
-    assert calls[-1][:4] == ['docker', 'rm', '-f', '-v']
+    out, err = capfd.readouterr()
+    if stall == 'collection':
+        assert 'shard 2/4' in err
+    else:
+        assert 'test_stall.py::test_stalled_writer' in out
+        assert '::test_must_not_run' not in out
+        assert ('in blocked_cleanup' if stall == 'teardown' else 'in test_stalled_writer') in err
+    with (tmp_path / 'held').open() as lock:
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    pytest.fail('Service child still holds the lock after pytest exited')
+                time.sleep(.01)

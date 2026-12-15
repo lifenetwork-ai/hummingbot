@@ -29,7 +29,7 @@ owned = _owned
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('delay', [1, 2], ids=['held-query', 'real-statement-timeout'])
-async def test_status_stop_and_owner_fence_progress_during_actual_reporting_sql(owned, delay):
+async def test_status_stop_and_owner_fence_progress_during_actual_reporting_sql(owned, delay, run_test_worker):
     catalogue, source = await quote_state()
     now = time.time()
     # Persist a full rolling checkpoint, so cold JSONB read/restore/serialization
@@ -93,7 +93,7 @@ async def test_status_stop_and_owner_fence_progress_during_actual_reporting_sql(
     try:
         async with TestClient(TestServer(app), headers={
                 'Authorization': BasicAuth('operator', 'offline-password').encode()}) as client:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await run_test_worker(entered.wait, 2)
             start = time.monotonic()
             response = await client.get('/api/v1/admin/status')
             assert response.status == 200, await response.text()

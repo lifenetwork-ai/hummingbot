@@ -120,7 +120,7 @@ def test_critical_publication_failure_still_rolls_back_and_propagates(stop_publi
     assert AdminStore(store).command_by_id(receipt["id"])["status"] == "accepted"
 
 
-def test_background_publication_cannot_acknowledge_superseding_stop(stop_publication, monkeypatch):
+def test_background_publication_cannot_acknowledge_superseding_stop(stop_publication, monkeypatch, run_test_worker):
     import threading
     from unittest.mock import MagicMock
 
@@ -146,7 +146,7 @@ def test_background_publication_cannot_acknowledge_superseding_stop(stop_publica
         host.snapshot = lambda: dict(status)
         await host.publish_status(version, wait=False)
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await run_test_worker(entered.wait, 2)
             newer = store.control(expected_version=version, desired_state='stopped')
             release.set()
             await host._drain_publication()
@@ -165,7 +165,7 @@ def test_background_publication_cannot_acknowledge_superseding_stop(stop_publica
 
 
 @pytest.mark.parametrize('advance', [dict(generation=2), dict(step_index=2)], ids=['new-generation', 'repeat-profile'])
-def test_periodic_publication_rejects_snapshot_from_before_same_version_rollover(publication, monkeypatch, advance):
+def test_periodic_publication_rejects_snapshot_from_before_same_version_rollover(publication, monkeypatch, advance, run_test_worker):
     import asyncio
     import threading
     from unittest.mock import MagicMock
@@ -198,8 +198,8 @@ def test_periodic_publication_rejects_snapshot_from_before_same_version_rollover
         host.snapshot = lambda: dict(status, mm_session=original, phase='outdated')
         await host.publish_status(1, wait=False)
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
-            await asyncio.to_thread(set_session, current)
+            assert await run_test_worker(entered.wait, 2)
+            await run_test_worker(set_session, current)
             release.set()
             await host._drain_publication()
             row = store.read()
@@ -283,7 +283,7 @@ def test_delayed_status_query_does_not_timeout_private_health(publication, run_t
         install_guard(None)
 
 
-def test_observer_reads_leave_the_physical_owner_and_event_loop_free(publication, monkeypatch):
+def test_observer_reads_leave_the_physical_owner_and_event_loop_free(publication, monkeypatch, run_test_worker):
     import asyncio
     import threading
     from types import SimpleNamespace
@@ -321,7 +321,7 @@ def test_observer_reads_leave_the_physical_owner_and_event_loop_free(publication
         host.publish_status = AsyncMock()
         observation = asyncio.create_task(host.observe_once())
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await run_test_worker(entered.wait, 2)
             assert not release.is_set() and not observation.done()
             assert queries[0][2] != loop_thread
             assert (await host.health(SimpleNamespace(path='/live'))).status == 200

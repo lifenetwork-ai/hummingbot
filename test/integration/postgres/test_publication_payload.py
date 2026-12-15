@@ -45,7 +45,7 @@ def prepare(engine, status):
     return store
 
 
-def test_service_publication_worker_retains_full_restart_checkpoint(owned, monkeypatch):
+def test_service_publication_worker_retains_full_restart_checkpoint(owned, monkeypatch, run_test_worker):
     from unittest.mock import MagicMock
 
     from hummingbot.cli.service import ServiceHost
@@ -85,7 +85,7 @@ def test_service_publication_worker_retains_full_restart_checkpoint(owned, monke
     async def exercise_restore():
         restore = asyncio.create_task(host.capture_liquidity_observation())
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await run_test_worker(entered.wait, 2)
             assert not restore.done()
             assert len(reads) == 1 and reads[0][0] != threading.get_ident()
             assert 'bot_state.*' not in reads[0][1] and 'bot_state.mm_session' not in reads[0][1]

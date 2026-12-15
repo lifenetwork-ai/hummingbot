@@ -175,7 +175,8 @@ def managed_native(owned, expiry_code=None, *, perpetual=False, side=TradeType.B
 @pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('cause', ['expiry', 'cancel', 'runtime'])
-def test_retires_unsent_intent_with_one_free_connection(owned, monkeypatch, perpetual, side, cause):
+@pytest.mark.usefixtures('concurrent_sql_workers')
+def test_retires_unsent_intent_with_one_free_connection(owned, monkeypatch, perpetual, side, cause, run_test_worker):
     from hummingbot.core.order_submission_guard import SessionSubmissionBlocked, SubmissionBlocked
     from hummingbot.model.order import Order
     from hummingbot.model.runtime_journal import SubmissionAttempt
@@ -201,7 +202,7 @@ def test_retires_unsent_intent_with_one_free_connection(owned, monkeypatch, perp
             monkeypatch.setattr(owner, 'runtime_ready_check', lambda: False)
         monkeypatch.setattr(owner, '_execute_owner_read', hold_owner_read)
         reader = asyncio.create_task(owner._read_owner_async(identity_only=True))
-        assert await asyncio.to_thread(entered.wait, 3)
+        assert await run_test_worker(entered.wait, 3)
         pool = owned.engine.pool
         for _ in range(pool.size() - pool.checkedout() - 1):
             stack.enter_context(owned.engine.connect())

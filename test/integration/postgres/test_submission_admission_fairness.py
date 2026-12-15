@@ -3,7 +3,6 @@ import asyncio
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from decimal import Decimal
 from test.integration.postgres.test_ownership import accept_native_order, assistant, owned as owned_fixture
@@ -129,9 +128,8 @@ def _pause_intent_sql(native, matches, probe=None):
     ('send', 'acknowledged'), ('stop', 'terminal'), ('cancel', 'terminal'),
 ])
 @pytest.mark.parametrize('read', ['authority', 'tracking'])
+@pytest.mark.usefixtures('single_sql_worker')
 def test_slow_intent_read_keeps_engine_live_until_durable_admission(native, after_probe, final_state, read):
-    # A probe waiting in the default executor would starve the SQL it needs to observe.
-    native.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
     order_id = 'slow-intent'
     original_reply = native.transport.call.side_effect
 

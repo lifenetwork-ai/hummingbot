@@ -16,6 +16,7 @@ from hummingbot.client.config.client_config_map import MarketDataCollectionConfi
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.core import order_submission_guard
 from hummingbot.core.bot_ownership import (
     ACCOUNT_PATHS,
     ORDER_PATH,
@@ -86,6 +87,20 @@ def test_owner_teardown_reports_a_task_that_ignores_cancellation():
         loop.close()
 
 
+def _release_test_owner(owner):
+    try:
+        owner.release()
+    finally:
+        # If release refuses an incomplete shutdown, discard this test session.
+        # Returning it to the pool would keep the session-level advisory lock.
+        connection = owner.connection
+        if connection is not None and not connection.closed:
+            try:
+                connection.invalidate()
+            finally:
+                connection.close()
+
+
 @pytest.fixture
 def owned(pg_engine, monkeypatch):
     bootstrap_postgres(pg_engine, auto_migrate=True)
@@ -94,36 +109,50 @@ def owned(pg_engine, monkeypatch):
     store.control(expected_version=0, desired_state="running", config_file_path="test.yml", config_type="v1-strategy")
     owner = BotOwnership(pg_engine, "hummingbot")
     assert owner.try_acquire()
-    asyncio.run(owner.prepare(1, "test.yml"))
-    owner.allow_new_orders = True
-    owner.reconciling = False
-    monkeypatch.setenv("DATABASE_URL", "postgresql://test-unused/db")
-    monkeypatch.setenv("K_SERVICE", "offline-test")
-    with patch.object(SQLConnectionManager, "_postgres_engine", pg_engine):
-        manager = SQLConnectionManager(None, SQLConnectionType.TRADE_FILLS)
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    previous = MarketsRecorder._shared_instance
-    market = MagicMock()
-    market.name = market.display_name = "okx"
-    market.in_flight_orders = {}
-    market.tracking_states = {}
-    recorder = MarketsRecorder(manager, [market], "test.yml", "pure_market_making",
-                               MarketDataCollectionConfigMap(market_data_collection_enabled=False))
-    owner.connectors = {"okx": market}
-    install_guard(owner)
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(_release_test_owner, owner)
+        asyncio.run(owner.prepare(1, "test.yml"))
+        owner.allow_new_orders = True
+        owner.reconciling = False
+        monkeypatch.setenv("DATABASE_URL", "postgresql://test-unused/db")
+        monkeypatch.setenv("K_SERVICE", "offline-test")
+        with patch.object(SQLConnectionManager, "_postgres_engine", pg_engine):
+            manager = SQLConnectionManager(None, SQLConnectionType.TRADE_FILLS)
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        cleanup.callback(asyncio.set_event_loop, None)
+        cleanup.callback(loop.close)
+        cleanup.callback(setattr, MarketsRecorder, "_shared_instance", MarketsRecorder._shared_instance)
+        cleanup.callback(install_guard, order_submission_guard._guard)
+        market = MagicMock()
+        market.name = market.display_name = "okx"
+        market.in_flight_orders = {}
+        market.tracking_states = {}
+        recorder = MarketsRecorder(manager, [market], "test.yml", "pure_market_making",
+                                   MarketDataCollectionConfigMap(market_data_collection_enabled=False))
+        owner.connectors = {"okx": market}
+        install_guard(owner)
+        cleanup.callback(_cancel_owner_tasks, loop)
         yield SimpleNamespace(owner=owner, store=store, engine=pg_engine, market=market,
                               manager=manager, recorder=recorder, loop=loop)
-    finally:
-        try:
-            _cancel_owner_tasks(loop)
-        finally:
-            owner.release()
-            install_guard(None)
-            MarketsRecorder._shared_instance = previous
-            loop.close()
-            asyncio.set_event_loop(None)
+
+
+def test_failed_release_still_cleans_up_owner_fixture(pg_engine, monkeypatch):
+    previous_guard = order_submission_guard._guard
+    previous = MarketsRecorder._shared_instance
+    fixture = owned.__wrapped__(pg_engine, monkeypatch)
+    context = next(fixture)
+    context.owner.account_token = object()
+    with pytest.raises(SubmissionBlocked, match="Stop all order-producing"):
+        fixture.close()
+    assert context.loop.is_closed()
+    assert MarketsRecorder._shared_instance is previous
+    assert order_submission_guard._guard is previous_guard
+    assert context.owner.connection.closed
+    with pg_engine.begin() as db:
+        db.execute(text("SET LOCAL lock_timeout = '2s'"))
+        db.execute(text("SELECT pg_advisory_xact_lock(:namespace, :key)"),
+                   {"namespace": OWNER_NAMESPACE, "key": OWNER_KEY})
 
 
 def intent(context, order_id="order-1", *, side=TradeType.BUY, order_type=OrderType.LIMIT):
@@ -291,7 +320,8 @@ def test_pending_halt_blocks_prepare_and_cannot_be_cleared_by_clean_shutdown(own
 
 @pytest.mark.parametrize('stage', ['initial', 'final'])
 @pytest.mark.parametrize('arrival', ['row_contention', 'write_in_flight', 'commit_in_flight'])
-def test_shutdown_checkpoint_includes_halt_queued_during_write(owned, monkeypatch, stage, arrival):
+@pytest.mark.usefixtures('single_sql_worker')
+def test_shutdown_checkpoint_includes_halt_queued_during_write(owned, monkeypatch, stage, arrival, run_test_worker):
     owner = owned.owner
     core = reconciliation_core(owned)
     with owned.engine.begin() as connection:
@@ -359,7 +389,7 @@ def test_shutdown_checkpoint_includes_halt_queued_during_write(owned, monkeypatc
                     queue_halt()
             else:
                 finish_shutdown.set()
-                assert await asyncio.to_thread(update_ready.wait, 3)
+                assert await run_test_worker(update_ready.wait, 3)
                 queue_halt()
                 allow_update.set()
             assert await asyncio.wait_for(stopping, 3) is (stage == 'final')
@@ -1941,7 +1971,8 @@ def test_observer_dispatches_shutdown_for_pending_halt_during_automatic_recovery
 
 @pytest.mark.parametrize('late', [False, True])
 @pytest.mark.parametrize('cleanup_succeeds', [False, True])
-def test_observer_durable_halt_drains_orders_and_preserves_recovery(owned, monkeypatch, late, cleanup_succeeds):
+@pytest.mark.usefixtures('single_sql_worker')
+def test_observer_durable_halt_drains_orders_and_preserves_recovery(owned, monkeypatch, late, cleanup_succeeds, run_test_worker):
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings
 
@@ -2012,7 +2043,7 @@ def test_observer_durable_halt_drains_orders_and_preserves_recovery(owned, monke
         task = asyncio.create_task(host.observe_once())
         try:
             if late:
-                assert await asyncio.to_thread(entered.wait, 5)
+                assert await run_test_worker(entered.wait, 5)
                 release.set()
             await task
         finally:

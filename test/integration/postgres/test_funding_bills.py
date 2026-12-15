@@ -129,7 +129,7 @@ async def test_funding_owner_query_runs_off_the_event_loop(funding, monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_read", [False, True], ids=["page", "error-status"])
-async def test_funding_credential_change_waits_for_inflight_checkpoint(funding, monkeypatch, fail_read):
+async def test_funding_credential_change_waits_for_inflight_checkpoint(funding, monkeypatch, fail_read, run_test_worker):
     store, owner, engine = funding
     observer, core, stamp = funding_observer(store, monkeypatch)
     commit(store, owner, [], account_id="old-account", covered_from_ms=stamp - 1000, covered_until_ms=stamp)
@@ -152,14 +152,14 @@ async def test_funding_credential_change_waits_for_inflight_checkpoint(funding, 
     old_batch = observer.task = asyncio.create_task(observer.collect(engine, owner, core))
     detach = None
     try:
-        assert await asyncio.to_thread(reached.wait, 3)
+        assert await run_test_worker(reached.wait, 3)
         detach = asyncio.create_task(observer.credentials_changed())
         done, _ = await asyncio.wait({detach}, timeout=0.05)
         assert not done, "Credentials detached while the old checkpoint writer was still active"
     finally:
         release.set()
         if reached.is_set():
-            assert await asyncio.to_thread(finished.wait, 3)
+            assert await run_test_worker(finished.wait, 3)
         if detach is not None:
             await detach
         await asyncio.gather(old_batch, return_exceptions=True)

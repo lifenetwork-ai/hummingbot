@@ -301,7 +301,7 @@ def test_managed_history_never_hides_invalid_rows(recording, pg_engine, invalid)
     assert pg_engine.pool.checkedout() == 0
 
 
-def test_profile_handoff_reads_the_final_archive_during_venue_proof(recording, pg_engine):
+def test_profile_handoff_reads_the_final_archive_during_venue_proof(recording, pg_engine, run_test_worker):
     from unittest.mock import AsyncMock, MagicMock
 
     from hummingbot.cli.profile_switch import ProfileSwitchPreparation
@@ -362,7 +362,7 @@ def test_profile_handoff_reads_the_final_archive_during_venue_proof(recording, p
 
         async def venue_proof():
             if prepared:
-                seen, _ = await asyncio.gather(asyncio.to_thread(entered.wait, 5), asyncio.sleep(proof_seconds))
+                seen, _ = await asyncio.gather(run_test_worker(entered.wait, 5), asyncio.sleep(proof_seconds))
                 assert seen, 'History did not overlap terminal proof'
             else:
                 await asyncio.sleep(proof_seconds)
@@ -421,7 +421,7 @@ def test_profile_handoff_reads_the_final_archive_during_venue_proof(recording, p
 
 
 @pytest.mark.parametrize('failure', ['timeout', 'second_timeout', 'exhausted', 'invalid', 'cancel'])
-def test_managed_position_read_is_off_loop_and_retries_only_transient_errors(recording, pg_engine, failure):
+def test_managed_position_read_is_off_loop_and_retries_only_transient_errors(recording, pg_engine, failure, run_test_worker):
     config = SimpleNamespace(mm_drawdown_scope={'a': object()})
     main = threading.get_ident()
     threads, built = [], []
@@ -466,7 +466,7 @@ def test_managed_position_read_is_off_loop_and_retries_only_transient_errors(rec
                 await task
             assert not built and len(threads) == 1
         else:
-            assert await asyncio.to_thread(started.wait, 3)
+            assert await run_test_worker(started.wait, 3)
             task.cancel()
             release.set()
             with pytest.raises(asyncio.CancelledError):

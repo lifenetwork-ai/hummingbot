@@ -14,7 +14,7 @@ from hummingbot.client.config.admin_config import AdminSettings
 
 
 @pytest.mark.asyncio
-async def test_control_priority_accepts_stop_and_receipt_before_pending_slow_reads(pg_engine):
+async def test_control_priority_accepts_stop_and_receipt_before_pending_slow_reads(pg_engine, run_test_worker):
     arrived = 0
     all_arrived = asyncio.Event()
     entered = threading.Event()
@@ -55,7 +55,7 @@ async def test_control_priority_accepts_stop_and_receipt_before_pending_slow_rea
         reads = [asyncio.create_task(client.get(ADMIN_PREFIX + '/orders?limit=500')) for _ in range(7)]
         try:
             await asyncio.wait_for(all_arrived.wait(), 3)
-            assert await asyncio.to_thread(entered.wait, 3)
+            assert await run_test_worker(entered.wait, 3)
             with pg_engine.connect() as connection:
                 owner_available = connection.exec_driver_sql('SELECT 1').scalar_one() == 1
             started = time.monotonic()

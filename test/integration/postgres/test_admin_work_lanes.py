@@ -12,7 +12,7 @@ from hummingbot.client.config.admin_config import AdminSettings
 
 
 @pytest.mark.asyncio
-async def test_history_queue_leaves_real_pg_balances_and_stop_available(pg_engine):
+async def test_history_queue_leaves_real_pg_balances_and_stop_available(pg_engine, run_test_worker):
     started, release = threading.Event(), threading.Event()
     history_calls = 0
 
@@ -49,7 +49,7 @@ async def test_history_queue_leaves_real_pg_balances_and_stop_available(pg_engin
         pending = []
         try:
             pending.append(asyncio.create_task(client.get(ADMIN_PREFIX + '/orders?limit=500')))
-            assert await asyncio.to_thread(started.wait, 2)
+            assert await run_test_worker(started.wait, 2)
             pending.extend(asyncio.create_task(client.get(ADMIN_PREFIX + '/orders?limit=500')) for _ in range(5))
             await asyncio.sleep(.02)
             balance = await asyncio.wait_for(client.get(ADMIN_PREFIX + '/balances'), 1)

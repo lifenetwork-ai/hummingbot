@@ -337,7 +337,12 @@ or 240 seconds for the million-row plan test. A separate native watchdog dumps
 thread stacks and terminates pytest if a test exceeds 270 seconds, including
 setup and teardown even after a failed assertion.
 The parent runner limits the pytest process to 30 minutes, including collection
-and shutdown, and removes its disposable database on timeout. GitHub Actions
+and shutdown. On POSIX it runs pytest in a separate process group and stops
+remaining services in that group even after a hard watchdog exit. The runner
+always attempts to remove the disposable database. Cleanup failures identify
+the container and fail the run while preserving any existing test failure code.
+Test-side waits and probes use a separate pool so they cannot occupy the SQL
+worker needed to release their barrier. GitHub Actions
 limits the whole job to 35 minutes including installation. These shard limits
 do not apply to a local unsharded `make test-postgres` run.
 

@@ -448,7 +448,8 @@ def test_terminal_proof_backfills_actual_fills_then_releases_only_unfilled_remai
 
 
 @pytest.mark.parametrize('expires', [False, True], ids=['drains', 'deadline'])
-def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeypatch, expires):
+@pytest.mark.usefixtures('concurrent_sql_workers')
+def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeypatch, expires, run_test_worker):
     from test.integration.postgres.test_ownership import reconciliation_core
 
     from hummingbot.cli.service import ServiceHost
@@ -516,7 +517,7 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
         assert outflow is not None
         stop = None
         try:
-            assert await asyncio.to_thread(committing_fill.wait, 3)
+            assert await run_test_worker(committing_fill.wait, 3)
             host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
             stop = asyncio.create_task(host.stop_core())
             await asyncio.wait_for(checkpoint_contended.wait(), 3)

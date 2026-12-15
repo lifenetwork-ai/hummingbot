@@ -3,7 +3,6 @@ import asyncio
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from decimal import Decimal
 from test.integration.postgres.test_ownership import (
@@ -132,8 +131,8 @@ def test_duplicate_native_tracking_does_not_queue_a_recorder_write(native):
     native.loop.run_until_complete(exercise())
 
 
+@pytest.mark.usefixtures('single_sql_worker')
 def test_slow_cancel_owner_proof_leaves_live_probe_responsive(owned, run_test_worker):
-    owned.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
     entered, release = threading.Event(), threading.Event()
     rest, transport = assistant()
 
@@ -174,8 +173,8 @@ def test_slow_cancel_owner_proof_leaves_live_probe_responsive(owned, run_test_wo
     transport.call.assert_awaited_once()
 
 
+@pytest.mark.usefixtures('single_sql_worker')
 def test_cancelled_owner_proof_drains_before_releasing_its_slot_without_transport(owned):
-    owned.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
     entered, release = asyncio.Event(), threading.Event()
     rest, transport = assistant()
 
@@ -400,7 +399,8 @@ def test_last_cancel_waiter_drains_recovery_before_another_request(native, monke
 
 
 @pytest.mark.parametrize('interruption', [None, 'waiter', 'owner'])
-def test_queued_cancels_share_a_proof_but_later_cancels_need_a_fresh_one(owned, interruption):
+@pytest.mark.usefixtures('single_sql_worker')
+def test_queued_cancels_share_a_proof_but_later_cancels_need_a_fresh_one(owned, interruption, run_test_worker):
     proofs = []
     entered = [asyncio.Event(), asyncio.Event()]
     release = [threading.Event(), threading.Event()]
@@ -440,7 +440,7 @@ def test_queued_cancels_share_a_proof_but_later_cancels_need_a_fresh_one(owned, 
             assert not late.done()
             assert transport.call.await_count == 20 - int(interrupted_waiter)
             if lost_owner:
-                await asyncio.to_thread(revoke)
+                await run_test_worker(revoke)
             release[1].set()
             if lost_owner:
                 with pytest.raises(OwnershipLost):
@@ -706,7 +706,8 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, canc
 
 
 @pytest.mark.parametrize('action', ['stop', 'cancel', 'version', 'unlock', 'lost_reply'])
-def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(native, action):
+@pytest.mark.usefixtures('single_sql_worker')
+def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(native, action, run_test_worker):
     entered, release = asyncio.Event(), threading.Event()
     order_id = 'fenced-worker-order'
     marker = []
@@ -739,7 +740,7 @@ def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(nativ
                     await asyncio.sleep(0)
                     assert not task.done() and native.recorder.order_writes.locked()
                 elif action == 'version':
-                    await asyncio.to_thread(advance_version)
+                    await run_test_worker(advance_version)
                 else:
                     native.owner.connection.exec_driver_sql('SELECT pg_advisory_unlock_all()')
                     native.owner.connection.commit()
@@ -1427,8 +1428,8 @@ def test_drawdown_checkpoint_that_overlaps_send_marker_fences_transport(native, 
 
 @pytest.mark.parametrize('cancel_during_commit', [False, True])
 @pytest.mark.parametrize('spread_rejected', [False, True], ids=['readiness', 'spread'])
+@pytest.mark.usefixtures('single_sql_worker')
 def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(native, cancel_during_commit, spread_rejected, run_test_worker):
-    native.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
     identity = 'readiness-rejected'
     commit_entered, release_commit = threading.Event(), threading.Event()
     ready, advance_to_final_gate = asyncio.Event(), asyncio.Event()

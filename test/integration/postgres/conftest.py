@@ -3,6 +3,8 @@ import asyncio
 import os
 from argparse import ArgumentTypeError
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from functools import partial
 
 import pytest
 from sqlalchemy import text
@@ -42,11 +44,23 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture
+def single_sql_worker(owned):
+    """Exercise barriers with no spare SQL worker for test-side coordination."""
+    owned.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+
+
+@pytest.fixture
+def concurrent_sql_workers(owned):
+    """A held transaction and a competing SQL operation must both run."""
+    owned.loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+
+
+@pytest.fixture
 def run_test_worker():
     """Keep a test's lock holder and HTTP probe off the engine's SQL executor."""
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='postgres-test') as pool:
-        def submit(fn, *args):
-            return asyncio.get_running_loop().run_in_executor(pool, fn, *args)
+        def submit(fn, *args, **kwargs):
+            return asyncio.get_running_loop().run_in_executor(pool, copy_context().run, partial(fn, *args, **kwargs))
 
         yield submit
 

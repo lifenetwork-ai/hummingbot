@@ -68,7 +68,7 @@ def publish(owned, status=None):
                                version=1, status=status if status is not None else {'running': True})
 
 
-def test_native_recorder_does_not_retry_while_its_own_publication_commits(owned):
+def test_native_recorder_does_not_retry_while_its_own_publication_commits(owned, run_test_worker):
     order = intent(owned)
     published, release, staged = threading.Event(), threading.Event(), threading.Event()
     fences = []
@@ -88,13 +88,13 @@ def test_native_recorder_does_not_retry_while_its_own_publication_commits(owned)
 
     async def exercise():
         owner = owned.owner
-        status = asyncio.create_task(asyncio.to_thread(
+        status = run_test_worker(
             owner.store.publish, owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
-            version=1, status={'running': True}, save_balances=False))
+            version=1, status={'running': True}, save_balances=False)
         try:
-            assert await asyncio.to_thread(published.wait, 2)
+            assert await run_test_worker(published.wait, 2)
             recorder = asyncio.create_task(owned.recorder._run_native_write(write))
-            assert await asyncio.to_thread(staged.wait, 2)
+            assert await run_test_worker(staged.wait, 2)
             try:
                 # The preceding UPDATE holds its row until COMMIT. The recorder
                 # can stage concurrently but must not issue a doomed NOWAIT.

@@ -14,7 +14,7 @@ from hummingbot.client.config.admin_config import AdminSettings
 
 
 @pytest.mark.asyncio
-async def test_optional_api_queries_leave_room_for_owner_and_background_work(pg_engine):
+async def test_optional_api_queries_leave_room_for_owner_and_background_work(pg_engine, run_test_worker):
     release = threading.Event()
     entered = threading.Event()
     lock = threading.Lock()
@@ -71,11 +71,11 @@ async def test_optional_api_queries_leave_room_for_owner_and_background_work(pg_
                         for path in ('/orders?limit=500', '/orders?limit=500', '/orders?limit=500', '/orders?limit=500', '/balances')]
             try:
                 await asyncio.wait_for(all_arrived.wait(), timeout=3)
-                assert await asyncio.to_thread(entered.wait, 3)
+                assert await run_test_worker(entered.wait, 3)
                 # Yield to all submitted jobs; the assertion is about resource
                 # capacity, not a microsecond performance threshold.
                 await asyncio.sleep(.05)
-                owner_available = await asyncio.to_thread(owner_read)
+                owner_available = await run_test_worker(owner_read)
             finally:
                 release.set()
                 responses = await asyncio.gather(*requests, return_exceptions=True)
