@@ -32,6 +32,8 @@ export function Dialog({
   const titleId = useId()
   const descriptionId = useId()
   const dialogRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   useEffect(() => {
     if (!open) return
@@ -49,7 +51,7 @@ export function Dialog({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
-        onClose()
+        onCloseRef.current()
       }
       if (event.key === 'Tab') {
         const items = focusable()
@@ -73,14 +75,14 @@ export function Dialog({
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     window.addEventListener('keydown', handleKeyDown)
-    ;(focusable()[0] ?? dialogRef.current)?.focus()
+    ;(focusable()[0] ?? dialogRef.current)?.focus({ preventScroll: true })
 
     return () => {
       document.body.style.overflow = previousOverflow
       window.removeEventListener('keydown', handleKeyDown)
       opener?.focus()
     }
-  }, [onClose, open])
+  }, [open])
 
   if (!open) return null
 
@@ -101,44 +103,60 @@ export function Dialog({
         aria-labelledby={titleId}
         aria-describedby={description ? descriptionId : undefined}
         className={cn(
-          'relative z-10 w-full max-w-lg rounded-card border border-app-border bg-app-surface p-6 shadow-card md:p-7',
-          placement === 'center' && 'max-h-[calc(100dvh-2rem)] overflow-y-auto',
-          placement === 'right' && 'min-h-0 h-full max-h-dvh max-w-xl overflow-y-auto rounded-none border-y-0 border-r-0 p-4 shadow-2xl sm:p-6',
+          'relative z-10 flex w-full max-w-lg flex-col overflow-hidden rounded-card border border-app-border bg-app-surface shadow-card',
+          placement === 'center' && 'max-h-[calc(100dvh-2rem)]',
+          placement === 'right' && 'min-h-0 h-full max-h-dvh max-w-xl rounded-none border-y-0 border-r-0 shadow-2xl',
           className,
         )}
       >
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <h2
-              id={titleId}
-              className="font-heavy text-2xl font-extrabold tracking-[-0.035em]"
-            >
-              {title}
-            </h2>
-            {description ? (
-              <p
-                id={descriptionId}
-                className="mt-2 text-sm leading-6 text-app-muted"
-              >
-                {description}
-              </p>
-            ) : null}
-          </div>
+        <div
+          className={cn(
+            'flex shrink-0 items-start justify-between gap-4 border-b border-app-border/60',
+            placement === 'right' ? 'px-4 pb-4 pt-4 sm:px-6 sm:pt-6' : 'px-6 pb-4 pt-6 md:px-7 md:pt-7',
+          )}
+        >
+          <h2
+            id={titleId}
+            className="font-heavy text-2xl font-extrabold tracking-[-0.035em] text-balance"
+          >
+            {title}
+          </h2>
 
           <button
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="grid h-9 w-9 shrink-0 place-items-center rounded-button text-app-muted transition-colors hover:bg-app-surface-muted hover:text-app-text"
+            className="grid h-10 w-10 shrink-0 place-items-center rounded-button text-app-muted transition-[background-color,color,transform] hover:bg-app-surface-muted hover:text-app-text active:scale-[0.96]"
           >
             <X size={17} />
           </button>
         </div>
 
-        <div className="mt-6">{children}</div>
+        <div
+          className={cn(
+            'min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]',
+            placement === 'right' ? 'px-4 py-4 sm:px-6 sm:py-5' : 'px-6 py-5 md:px-7 md:py-6',
+          )}
+        >
+          {description ? (
+            <p
+              id={descriptionId}
+              className="mb-5 text-sm leading-6 text-app-muted"
+            >
+              {description}
+            </p>
+          ) : null}
+
+          {children}
+        </div>
 
         {footer ? (
-          <div className="mt-7 flex flex-wrap justify-end gap-3 border-t border-app-border pt-5">
+          <div
+            className={cn(
+              'flex shrink-0 flex-wrap justify-end gap-3 border-t border-app-border',
+              placement === 'right' ? 'px-4 py-4 sm:px-6' : 'px-6 py-4 md:px-7 md:py-5',
+            )}
+          >
             {footer}
           </div>
         ) : null}

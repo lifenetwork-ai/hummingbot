@@ -34,6 +34,47 @@ function isFreshObservation(observedAt: string | null | undefined, stale: boolea
   return now - timestamp <= maxAge ? 'fresh' : 'stale'
 }
 
+function observationNeedsClock(
+  observedAt: string | null | undefined,
+  stale: boolean,
+  now: number,
+  maxAge = Infinity,
+): boolean {
+  if (stale) return false
+  const timestamp = Date.parse(observedAt ?? '')
+  if (!Number.isFinite(timestamp)) return false
+  if (timestamp > now) return true
+  return Number.isFinite(maxAge) && now - timestamp <= maxAge
+}
+
+/** True only while wall-clock time passing can still change a diagnostic observation state. */
+export function diagnosticsNeedClock(
+  status: Status | undefined,
+  fresh: boolean,
+  now = Date.now(),
+): boolean {
+  const ownerFresh = freshOwnerContext(status, fresh)
+  if (ownerFresh) {
+    const hasLiveReduction = (status?.markets ?? []).some((market) => {
+      const evidence = market.inventory_reduction
+      return evidence ? observationNeedsClock(evidence.observed_at, evidence.stale, now, 5000) : false
+    })
+    if (hasLiveReduction) return true
+
+    const outflow = status?.spot_outflow
+    if (outflow && observationNeedsClock(outflow.observed_at, outflow.stale || !outflow.ready, now)) {
+      return true
+    }
+  }
+
+  const service = status?.service
+  if (service && service.state_source !== 'process' && observationNeedsClock(service.observed_at, service.stale || !fresh, now)) {
+    return true
+  }
+
+  return false
+}
+
 function freshOwnerContext(status: Status | undefined, fresh: boolean): boolean {
   return Boolean(fresh && status?.owner_available === true && status.observation?.stale === false &&
     status.observation.session_matches === true)

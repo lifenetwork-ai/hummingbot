@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react'
 import { ChevronDown, Wallet } from 'lucide-react'
 import type { components } from '../../core/api/schema'
+import { FloatingTooltip } from '../../shared/components/FloatingTooltip'
 import { Surface } from '../../shared/components/Surface'
 import { formatAssetAmount } from '../../shared/utils/formatters'
 import { cn } from '../../shared/utils/cn'
 import { buildBalanceSeries, type BalanceSeries, type BalanceSeriesPoint } from './balanceSeries'
 import { chartSeriesColor, MAX_CHART_SERIES, SERIES_PALETTE_ROOT } from './chartColors'
+import { useChartInspection } from './useChartInspection'
 
 export interface DailyBalancesChartProps {
   balances: components['schemas']['DailyBalanceOutput'][]
@@ -39,8 +41,14 @@ function latestPoint(series: BalanceSeries): BalanceSeriesPoint | null {
 }
 
 export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartProps) {
-  const [hoveredDay, setHoveredDay] = useState<string | null>(null)
-  const [selectedDay, setSelectedDay] = useState<string | null>(null)
+  const {
+    containerRef,
+    tooltipKey,
+    activeKey,
+    pinnedKey,
+    anchor,
+    getItemHandlers,
+  } = useChartInspection()
   const [hiddenKeys, setHiddenKeys] = useState<ReadonlySet<string>>(new Set())
 
   const model = useMemo(() => buildBalanceSeries(balances), [balances])
@@ -78,8 +86,9 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
     ticks.push({ top: yFrac(rounded), label: `${rounded > 0 ? '+' : ''}${step >= 1 ? Math.round(rounded) : rounded.toFixed(1)}%` })
   }
 
-  const activeDayKey = hoveredDay ?? selectedDay ?? days[days.length - 1] ?? null
+  const activeDayKey = activeKey ?? days[days.length - 1] ?? null
   const activeIndex = activeDayKey !== null ? days.indexOf(activeDayKey) : -1
+  const tooltipIndex = tooltipKey !== null ? days.indexOf(tooltipKey) : -1
 
   const labelStep = Math.max(1, Math.ceil(days.length / 14))
 
@@ -114,7 +123,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
             No historical balance data for the selected date range.
           </div>
         ) : (
-          <div>
+          <div ref={containerRef}>
             {/* Legend chips: click to toggle a series; numbers are the latest recorded values vs the range-start base. */}
             <div className="mb-4 flex flex-wrap items-center gap-2">
               {charted.map((series, slot) => {
@@ -136,17 +145,17 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                       })
                     }
                     className={cn(
-                      'flex items-center gap-1.5 whitespace-nowrap rounded-full border border-app-border bg-app-surface px-2.5 py-1 text-[11px] transition-opacity hover:border-app-action/60',
+                      'flex items-center gap-1.5 whitespace-nowrap rounded-full border border-app-border bg-app-surface px-2.5 py-1 text-[11px] transition-[opacity,border-color] hover:border-app-action/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
                       isHidden && 'opacity-45',
                     )}
                   >
                     <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: isHidden ? 'var(--app-border)' : color }} />
                     <span className="font-semibold text-app-text">{seriesLabel(series, singleAccount)}</span>
                     {latest && (
-                      <span className="font-mono text-app-muted">{formatAssetAmount(latest.raw, series.currency)}</span>
+                      <span className="font-mono tabular-nums text-app-muted">{formatAssetAmount(latest.raw, series.currency)}</span>
                     )}
                     {delta !== null && (
-                      <span className={cn('font-mono font-semibold', delta > 0 ? 'text-app-success' : delta < 0 ? 'text-app-danger' : 'text-app-muted')}>
+                      <span className={cn('font-mono tabular-nums font-semibold', delta > 0 ? 'text-app-success' : delta < 0 ? 'text-app-danger' : 'text-app-muted')}>
                         {formatDelta(delta)}
                       </span>
                     )}
@@ -170,7 +179,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                     {ticks.map((tick) => (
                       <span
                         key={tick.top}
-                        className="absolute right-1 -translate-y-1/2 font-mono text-[10px] text-app-muted"
+                        className="absolute right-1 -translate-y-1/2 font-mono tabular-nums text-[10px] text-app-muted"
                         style={{ top: `${tick.top}%` }}
                       >
                         {tick.label}
@@ -257,48 +266,10 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                             <div
                               key={series.key}
                               className="absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-app-surface"
-                              style={{ left: 0, top: `calc(${yFrac(point.changePct)}% )`, transform: 'translate(-50%, -50%)', backgroundColor: chartSeriesColor(slot) }}
+                              style={{ left: 0, top: `${yFrac(point.changePct)}%`, backgroundColor: chartSeriesColor(slot) }}
                             />
                           )
                         })}
-                      </div>
-                    )}
-
-                    {/* Hover tooltip with the concrete per-asset numbers */}
-                    {hoveredDay && activeIndex >= 0 && (
-                      <div
-                        role="tooltip"
-                        className={cn(
-                          'pointer-events-none absolute z-50 w-64 rounded-card border border-app-border/90 bg-app-surface/95 p-2.5 text-xs shadow-xl backdrop-blur-md',
-                          activeIndex < days.length / 2 ? '' : 'right-0',
-                        )}
-                        style={activeIndex < days.length / 2 ? { left: `calc(${xFrac(activeIndex)}% + 14px)` } : undefined}
-                      >
-                        <div className="border-b border-app-border/60 pb-1.5 font-mono font-bold text-app-text">{hoveredDay}</div>
-                        <div className="mt-1.5 space-y-1 font-mono text-[11px]">
-                          {visible.map((series, slot) => {
-                            const point = seriesValueAt(series, activeIndex)
-                            const delta = point?.changePct ?? null
-                            return (
-                              <div key={series.key} className="flex items-center justify-between gap-2">
-                                <span className="flex items-center gap-1.5 whitespace-nowrap text-app-muted">
-                                  <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: chartSeriesColor(slot) }} />
-                                  <span>{seriesLabel(series, singleAccount)}:</span>
-                                </span>
-                                <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
-                                  <span className="font-semibold text-app-text">
-                                    {point?.raw !== null && point?.raw !== undefined ? formatAssetAmount(point.raw, series.currency) : '—'}
-                                  </span>
-                                  {delta !== null && (
-                                    <span className={cn('text-[10px] font-semibold', delta > 0 ? 'text-app-success' : delta < 0 ? 'text-app-danger' : 'text-app-muted')}>
-                                      {formatDelta(delta)}
-                                    </span>
-                                  )}
-                                </span>
-                              </div>
-                            )
-                          })}
-                        </div>
                       </div>
                     )}
 
@@ -311,19 +282,10 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                           key={day}
                           role="button"
                           tabIndex={0}
+                          aria-pressed={pinnedKey === day}
                           aria-label={`Balance detail for ${day}: ${ariaSummary(day)}`}
-                          onMouseEnter={() => setHoveredDay(day)}
-                          onMouseLeave={() => setHoveredDay(null)}
-                          onFocus={() => setHoveredDay(day)}
-                          onBlur={() => setHoveredDay(null)}
-                          onClick={() => setSelectedDay((prev) => (prev === day ? null : day))}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault()
-                              setSelectedDay((prev) => (prev === day ? null : day))
-                            }
-                          }}
-                          className="absolute inset-y-0 cursor-pointer"
+                          {...getItemHandlers(day)}
+                          className="absolute inset-y-0 cursor-pointer focus-visible:bg-app-action/5 focus-visible:outline-none"
                           style={{ left: `${left}%`, width: `${right - left}%` }}
                         />
                       )
@@ -344,9 +306,9 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                         <span
                           key={day}
                           className={cn(
-                            'absolute font-mono text-[10px] whitespace-nowrap',
+                            'absolute font-mono tabular-nums text-[10px] font-medium whitespace-nowrap transition-colors',
                             i === 0 ? '' : i === days.length - 1 ? '-translate-x-full' : '-translate-x-1/2',
-                            day === activeDayKey ? 'font-bold text-app-action' : 'text-app-muted',
+                            day === activeDayKey ? 'text-app-action' : 'text-app-muted',
                           )}
                           style={{ left: `${xFrac(i)}%` }}
                         >
@@ -359,39 +321,41 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
               </div>
             </div>
 
-            {/* Active day inspection banner: concrete absolute numbers per asset */}
-            {activeDayKey && visible.length > 0 && (
-              <div className="mt-4 rounded-card border border-app-border bg-app-surface-muted/30 p-3 text-xs">
-                <div className="flex items-center justify-between gap-2 border-b border-app-border/50 pb-2">
-                  <span className="font-mono font-bold text-app-text">{activeDayKey}</span>
-                  <span className="text-[11px] text-app-muted">Equity · Δ% vs first recorded day (0)</span>
-                </div>
-                <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {visible.map((series, slot) => {
-                    const point = seriesValueAt(series, days.indexOf(activeDayKey))
-                    const delta = point?.changePct ?? null
-                    return (
-                      <div key={series.key} className="flex items-center justify-between gap-2 whitespace-nowrap rounded-card border border-app-border/60 px-2.5 py-1.5 font-mono">
-                        <span className="flex items-center gap-1.5">
-                          <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: chartSeriesColor(slot) }} />
-                          <span className="font-semibold text-app-text">{seriesLabel(series, singleAccount)}</span>
-                        </span>
-                        <span className="flex shrink-0 items-center gap-2">
-                          <span className="font-bold text-app-text">
-                            {point?.raw !== null && point?.raw !== undefined ? formatAssetAmount(point.raw, series.currency) : '—'}
+            {/* Viewport-safe Portal Tooltip with concrete per-asset numbers */}
+            <FloatingTooltip open={tooltipKey !== null && tooltipIndex >= 0 && visible.length > 0} anchor={anchor} className="w-64">
+              {tooltipKey && tooltipIndex >= 0 && (
+                <>
+                  <div className="flex items-center justify-between gap-2 border-b border-app-border/60 pb-1.5">
+                    <span className="font-mono tabular-nums font-bold text-app-text">{tooltipKey}</span>
+                    <span className="text-[10px] text-app-muted">vs first day</span>
+                  </div>
+                  <div className="mt-1.5 space-y-1 font-mono tabular-nums text-[11px]">
+                    {visible.map((series, slot) => {
+                      const point = seriesValueAt(series, tooltipIndex)
+                      const delta = point?.changePct ?? null
+                      return (
+                        <div key={series.key} className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 whitespace-nowrap text-app-muted">
+                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: chartSeriesColor(slot) }} />
+                            <span>{seriesLabel(series, singleAccount)}:</span>
                           </span>
-                          {delta !== null && (
-                            <span className={cn('text-[11px] font-bold', delta > 0 ? 'text-app-success' : delta < 0 ? 'text-app-danger' : 'text-app-muted')}>
-                              {formatDelta(delta)}
+                          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+                            <span className="font-semibold text-app-text">
+                              {point?.raw !== null && point?.raw !== undefined ? formatAssetAmount(point.raw, series.currency) : '—'}
                             </span>
-                          )}
-                        </span>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
+                            {delta !== null && (
+                              <span className={cn('text-[10px] font-semibold', delta > 0 ? 'text-app-success' : delta < 0 ? 'text-app-danger' : 'text-app-muted')}>
+                                {formatDelta(delta)}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </>
+              )}
+            </FloatingTooltip>
 
             {/* Expandable table for exact inspection & copying */}
             {balances.length > 0 && (
@@ -412,7 +376,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                         <th className="p-2.5">Available Equity</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-app-border/60">
+                    <tbody className="divide-y divide-app-border/60 tabular-nums">
                       {balances.map((b, idx) => (
                         <tr key={`${b.day}-${b.currency}-${idx}`} className="hover:bg-app-surface-muted/30">
                           <td className="p-2.5 font-mono text-app-muted">{b.day}</td>

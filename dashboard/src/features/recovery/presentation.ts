@@ -72,6 +72,15 @@ export function deriveRecoveryPresentation(
   }
 }
 
+/** True only while a scheduled automatic retry timestamp is still in the future. */
+export function recoveryNeedsClock(
+  status: ReadResponse<'getRuntimeStatus'> | undefined,
+  fresh: boolean,
+  now = Date.now(),
+): boolean {
+  return deriveRecoveryPresentation(status, fresh, now).retryAt !== null
+}
+
 export function deriveRecoveryVerification(operation: RecoveryOperation | undefined) {
   const verification = record(operation?.verification)
   const scope = typeof verification?.scope === 'string' ? verification.scope : null

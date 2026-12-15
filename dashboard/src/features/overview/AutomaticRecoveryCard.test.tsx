@@ -1,9 +1,9 @@
-import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { act, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReadResponse } from '../../core/api/admin'
 import { contextStatus } from '../../test/mocks/contextFixtures'
-import { deriveRecoveryPresentation } from '../recovery/presentation'
-import { AutomaticRecoveryCard } from './AutomaticRecoveryCard'
+import { deriveRecoveryPresentation, recoveryNeedsClock } from '../recovery/presentation'
+import { AutomaticRecoveryCard, LiveAutomaticRecoveryCard } from './AutomaticRecoveryCard'
 
 type Automatic = NonNullable<ReadResponse<'getRuntimeStatus'>['automatic_recovery']>
 
@@ -100,8 +100,28 @@ describe('AutomaticRecoveryCard', () => {
     expect(container).toBeEmptyDOMElement()
   })
 
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('renders nothing when automatic recovery is not reported', () => {
     const { container } = render(<AutomaticRecoveryCard presentation={deriveRecoveryPresentation(automaticStatus(null), true)} />)
     expect(container).toBeEmptyDOMElement()
+  })
+
+  it('runs a live clock only while a future automatic retry is pending and clears it once elapsed', () => {
+    vi.useFakeTimers()
+    const baseMs = Date.parse('2026-11-16T00:00:00Z')
+    vi.setSystemTime(baseMs)
+    const status = automaticStatus({ ...baseAutomatic, phase: 'reconciling', next_retry_at: baseMs / 1000 + 2 })
+    expect(recoveryNeedsClock(status, true, baseMs)).toBe(true)
+    expect(recoveryNeedsClock(automaticStatus({ ...baseAutomatic }), true, baseMs)).toBe(false)
+
+    render(<LiveAutomaticRecoveryCard status={status} fresh />)
+    expect(screen.getByText(/Next automatic retry:/)).toBeInTheDocument()
+
+    act(() => { vi.advanceTimersByTime(2000) })
+    expect(screen.queryByText(/Next automatic retry:/)).not.toBeInTheDocument()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

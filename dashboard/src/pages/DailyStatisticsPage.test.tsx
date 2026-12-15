@@ -34,9 +34,13 @@ describe('DailyStatisticsPage integrated reporting', () => {
     server.use(http.get(`${pageApiUrl}/statistics/daily`, () => { calls++; return HttpResponse.json(daily) }))
     render(<DailyStatisticsPage />, { wrapper: pageWrapper() })
     await screen.findByText('Reporting timezone: UTC')
-    fireEvent.change(screen.getByLabelText('From day (Inclusive):'), { target: { value: '2026-11-12' } })
-    fireEvent.change(screen.getByLabelText('To day (Exclusive):'), { target: { value: '2026-11-10' } })
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('reversed_range'))
+    expect(screen.queryByLabelText('From day (Inclusive)')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Custom' }))
+    const dialog = screen.getByRole('dialog', { name: 'Custom date range' })
+    fireEvent.change(within(dialog).getByLabelText('From day (Inclusive)'), { target: { value: '2026-11-12' } })
+    fireEvent.change(within(dialog).getByLabelText('To day (Exclusive)'), { target: { value: '2026-11-10' } })
+    await waitFor(() => expect(within(dialog).getByRole('alert')).toHaveTextContent('reversed_range'))
+    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
     expect(calls).toBe(1)
   })
   it('defaults to the 7-day preset without sending range parameters', async () => {
@@ -71,17 +75,35 @@ describe('DailyStatisticsPage integrated reporting', () => {
     expect(spanDays).toBe(30)
     expect(validateReportingRange({ from, to })).toEqual({ valid: true })
   })
-  it('clears custom dates and returns to a preset when a preset chip is clicked', async () => {
-    server.use(http.get(`${pageApiUrl}/statistics/daily`, () => HttpResponse.json(daily)))
+  it('shows selected custom range after applying and clears it when a preset is clicked', async () => {
+    const urls: string[] = []
+    server.use(http.get(`${pageApiUrl}/statistics/daily`, ({ request }) => { urls.push(request.url); return HttpResponse.json(daily) }))
     render(<DailyStatisticsPage />, { wrapper: pageWrapper() })
     await screen.findByText('Reporting timezone: UTC')
-    const fromInput = screen.getByLabelText('From day (Inclusive):') as HTMLInputElement
-    fireEvent.change(fromInput, { target: { value: '2026-11-01' } })
-    expect(fromInput.value).toBe('2026-11-01')
-    expect(screen.getByRole('button', { name: 'Custom' })).toHaveAttribute('aria-pressed', 'true')
+
+    // Custom calendar is hidden initially.
+    expect(screen.queryByRole('dialog', { name: 'Custom date range' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Custom' }))
+    const dialog = screen.getByRole('dialog', { name: 'Custom date range' })
+    fireEvent.change(within(dialog).getByLabelText('From day (Inclusive)'), { target: { value: '2026-11-01' } })
+    fireEvent.change(within(dialog).getByLabelText('To day (Exclusive)'), { target: { value: '2026-11-10' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Apply' }))
+
+    // Popover closes and the Custom button displays the active selected range.
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Custom date range' })).not.toBeInTheDocument())
+    const customButton = screen.getByRole('button', { name: /Custom/ })
+    expect(customButton).toHaveAttribute('aria-pressed', 'true')
+    expect(customButton).toHaveTextContent('2026-11-01 → 2026-11-10')
+    await waitFor(() => {
+      const last = new URL(urls.at(-1)!)
+      expect(last.searchParams.get('from')).toBe('2026-11-01')
+      expect(last.searchParams.get('to')).toBe('2026-11-10')
+    })
+
+    // Switching back to a preset clears the custom label and dates.
     fireEvent.click(screen.getByRole('button', { name: 'Last 7 days' }))
     expect(screen.getByRole('button', { name: 'Last 7 days' })).toHaveAttribute('aria-pressed', 'true')
-    expect(fromInput.value).toBe('')
+    expect(screen.getByRole('button', { name: 'Custom' })).not.toHaveTextContent('2026-11-01')
   })
   it('keeps daily statistics available when the newly mounted controller performance source fails', async () => {
     server.use(http.get(`${pageApiUrl}/statistics/daily`, () => HttpResponse.json({ ...daily, freshness: 'fresh' })),

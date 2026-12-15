@@ -65,7 +65,7 @@ describe('DailyFundingChart', () => {
     expect(screen.getByText('No funding rate data within the observed range.')).toBeInTheDocument()
   })
 
-  it('renders vertical bipolar chart with dates and funding values', () => {
+  it('renders vertical bipolar chart with dates and expandable detail table without a redundant bottom banner', () => {
     render(<DailyFundingChart series={toSeries(mockMarkets)} />)
 
     expect(screen.getByText('Daily Funding Payments')).toBeInTheDocument()
@@ -76,31 +76,25 @@ describe('DailyFundingChart', () => {
     expect(screen.getByText('08/11')).toBeInTheDocument()
     expect(screen.getByText('09/11')).toBeInTheDocument()
 
-    // Inspection banner shows latest day (2026-11-09) with negative net: -20.00 USDT
+    // No redundant bottom inspection banner; full data stays in expandable detail table
+    expect(screen.queryByText('(Perpetual Contract)')).not.toBeInTheDocument()
     expect(screen.getAllByText('2026-11-09').length).toBeGreaterThan(0)
     expect(screen.getAllByText('-20.00 USDT').length).toBeGreaterThan(0)
   })
 
-  it('updates inspection banner on hover', () => {
-    render(<DailyFundingChart series={toSeries(mockMarkets)} />)
-
-    const day8Btn = screen.getByRole('button', { name: /Funding for 2026-11-08/i })
-    fireEvent.mouseEnter(day8Btn)
-
-    // Positive net: 18.40 - 5.20 = +13.20 USDT
-    expect(screen.getAllByText('+13.20 USDT').length).toBeGreaterThan(0)
-  })
-
-  it('renders a floating tooltip directly next to the hovered column', () => {
-    render(<DailyFundingChart series={toSeries(mockMarkets)} />)
+  it('renders a portal tooltip outside the chart container on hover and dismisses on leave', () => {
+    const { container } = render(<DailyFundingChart series={toSeries(mockMarkets)} />)
 
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
 
     const day8Btn = screen.getByRole('button', { name: /Funding for 2026-11-08/i })
-    fireEvent.mouseEnter(day8Btn)
+    fireEvent.mouseEnter(day8Btn, { clientX: 240, clientY: 180 })
 
     const tooltip = screen.getByRole('tooltip')
     expect(tooltip).toBeInTheDocument()
+    // Portaled into document.body so it escapes overflow-x-auto
+    expect(container.contains(tooltip)).toBe(false)
+    expect(tooltip).toHaveClass('fixed')
     expect(tooltip).toHaveTextContent('2026-11-08')
     expect(tooltip).toHaveTextContent('+13.20 USDT')
     expect(tooltip).toHaveTextContent('18.40 USDT')
@@ -108,5 +102,19 @@ describe('DailyFundingChart', () => {
 
     fireEvent.mouseLeave(day8Btn)
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+  })
+
+  it('supports click-to-pin inspection and Escape dismissal', () => {
+    render(<DailyFundingChart series={toSeries(mockMarkets)} />)
+
+    const day8Btn = screen.getByRole('button', { name: /Funding for 2026-11-08/i })
+    fireEvent.click(day8Btn)
+
+    expect(day8Btn).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('tooltip')).toHaveTextContent('+13.20 USDT')
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+    expect(day8Btn).toHaveAttribute('aria-pressed', 'false')
   })
 })

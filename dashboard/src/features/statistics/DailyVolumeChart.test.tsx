@@ -65,7 +65,7 @@ describe('DailyVolumeChart', () => {
     expect(screen.getByText('No volume data for the selected date range.')).toBeInTheDocument()
   })
 
-  it('renders vertical stacked bar chart with compact totals and dates', () => {
+  it('renders vertical stacked bar chart with compact totals and dates without a redundant bottom banner', () => {
     render(<DailyVolumeChart series={toSeries(mockMarkets)} />)
 
     // Header and title
@@ -87,34 +87,29 @@ describe('DailyVolumeChart', () => {
     expect(screen.getByText('25K')).toBeInTheDocument()
     expect(screen.getByText('15K')).toBeInTheDocument()
 
-    // Inspection banner displays detailed numbers for active day (defaults to latest 2026-11-09)
+    // Redundant bottom inspection banner is removed; exact rows stay in expandable table
+    expect(screen.queryByText(/total fills/i)).not.toBeInTheDocument()
     expect(screen.getAllByText('2026-11-09').length).toBeGreaterThan(0)
     expect(screen.getAllByText('40,000.00 USDT').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('25,000.00 USDT').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('15,000.00 USDT').length).toBeGreaterThan(0)
-    expect(screen.getByText('(50 total fills)')).toBeInTheDocument()
   })
 
-  it('updates inspection banner on hover or click of a bar', () => {
+  it('pins and unpins the portal tooltip on click or keyboard activation', () => {
     render(<DailyVolumeChart series={toSeries(mockMarkets)} />)
 
-    // Find the button for 2026-11-08
     const barDay8 = screen.getByRole('button', { name: /Volume for 2026-11-08/i })
     expect(barDay8).toBeInTheDocument()
 
-    // Hover on Day 8
-    fireEvent.mouseEnter(barDay8)
-    expect(screen.getAllByText('20,001.00 USDT').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('12,000.50 USDT').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('8,000.50 USDT').length).toBeGreaterThan(0)
-    expect(screen.getByText('(24 total fills)')).toBeInTheDocument()
-
-    // Mouse leave
-    fireEvent.mouseLeave(barDay8)
-
-    // Click to select Day 8
     fireEvent.click(barDay8)
-    expect(screen.getAllByText('20,001.00 USDT').length).toBeGreaterThan(0)
+    const tooltip = screen.getByRole('tooltip')
+    expect(within(tooltip).getByText('2026-11-08')).toBeInTheDocument()
+    expect(within(tooltip).getByText(/12,000.50 USDT/)).toBeInTheDocument()
+    expect(within(tooltip).getByText(/8,000.50 USDT/)).toBeInTheDocument()
+    expect(within(tooltip).getByText('20,001.00 USDT')).toBeInTheDocument()
+    expect(within(tooltip).getByText('(24 fills)')).toBeInTheDocument()
+
+    // Clicking the same bar toggles pin off
+    fireEvent.click(barDay8)
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
   })
 
   it('renders expandable data table with complete day rows', () => {
@@ -124,15 +119,17 @@ describe('DailyVolumeChart', () => {
     expect(screen.getByText('Buy / Sell Ratio')).toBeInTheDocument()
   })
 
-  it('renders a floating tooltip directly next to the hovered column', () => {
-    render(<DailyVolumeChart series={toSeries(mockMarkets)} />)
+  it('renders a viewport-safe portal tooltip outside the chart container on hover', () => {
+    const { container } = render(<DailyVolumeChart series={toSeries(mockMarkets)} />)
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
 
     const barDay8 = screen.getByRole('button', { name: /Volume for 2026-11-08/i })
-    fireEvent.mouseEnter(barDay8)
+    fireEvent.mouseEnter(barDay8, { clientX: 200, clientY: 160 })
 
     const tooltip = screen.getByRole('tooltip')
     expect(tooltip).toBeInTheDocument()
+    expect(container.contains(tooltip)).toBe(false)
+    expect(tooltip).toHaveClass('fixed')
     expect(within(tooltip).getByText('2026-11-08')).toBeInTheDocument()
     expect(within(tooltip).getByText(/12,000.50 USDT/)).toBeInTheDocument()
     expect(within(tooltip).getByText(/8,000.50 USDT/)).toBeInTheDocument()

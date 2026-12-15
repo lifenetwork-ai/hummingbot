@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { DailyBalancesChart } from './DailyBalancesChart'
 import type { components } from '../../core/api/schema'
@@ -61,16 +61,26 @@ describe('DailyBalancesChart', () => {
     expect(screen.getAllByText('+10.0%').length).toBeGreaterThan(0)
   })
 
-  it('inspects a pinned day with absolute numbers and base-relative deltas via the day columns', () => {
-    renderChart({ balances: mockBalances })
+  it('inspects a pinned day via the portal tooltip with absolute numbers and base-relative deltas', () => {
+    const { container } = renderChart({ balances: mockBalances })
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+
     const dayColumn = screen.getByRole('button', { name: /Balance detail for 2026-11-09/ })
     fireEvent.click(dayColumn)
-    // Banner shows the pinned day plus that day's concrete equity per asset vs base: 10000 -> 11000 and 0.5 -> 0.4.
-    expect(screen.getAllByText('2026-11-09').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('11,000.00 USDT').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('+10.0%').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('0.40000000 BTC').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('-20.0%').length).toBeGreaterThan(0)
+
+    const tooltip = screen.getByRole('tooltip')
+    expect(tooltip).toBeInTheDocument()
+    // Portaled into document.body so it escapes overflow-x-auto
+    expect(container.contains(tooltip)).toBe(false)
+    expect(tooltip).toHaveClass('fixed')
+    expect(within(tooltip).getByText('2026-11-09')).toBeInTheDocument()
+    expect(within(tooltip).getByText('11,000.00 USDT')).toBeInTheDocument()
+    expect(within(tooltip).getByText('+10.0%')).toBeInTheDocument()
+    expect(within(tooltip).getByText('0.40000000 BTC')).toBeInTheDocument()
+    expect(within(tooltip).getByText('-20.0%')).toBeInTheDocument()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
   })
 
   it('toggles a series off from the legend', () => {

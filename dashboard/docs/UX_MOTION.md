@@ -65,6 +65,19 @@ reason is hidden behind the disabled state is a defect, not a styling choice.
 
 Reference implementation: `ManagedCredentialsView` (Set credentials form).
 
+## Zero layout shift on hover and chart inspection
+
+Hovering or scrubbing over charts, tables, timelines or badges must **never** change element dimensions, wrap text to a different line count, spawn scrollbars, or shift neighboring layout (CLS = 0).
+
+- **Overlays must escape scroll and clipping containers.** Never mount a `position: absolute` tooltip or popover inside an `overflow-x-auto`, `overflow-y-auto`, or `overflow-hidden` ancestor. Setting `overflow-x: auto` forces `overflow-y: auto` per CSS spec, so overhanging tooltips spawn scrollbars, compress chart heights, and clip their own content. Render interactive tooltips through the shared `FloatingTooltip` portal (`src/shared/components/FloatingTooltip.tsx`), which mounts into `document.body` with `position: fixed`, GPU `translate3d`, and automatic viewport clamping/flipping.
+- **One detail channel per interactive chart.** Do not duplicate the same inspection metrics simultaneously in a floating tooltip, a dynamic bottom inspection banner, and native `title` attributes. Charts use the pointer-following `FloatingTooltip` portal for instant hover/focus/pinned inspection, backed by an optional collapsed `<details>` table for auditing and copying exact server decimals.
+- **No geometry-changing hover states.** Never toggle `scale-*` (`scale-[1.03]`, `hover:scale-y-125`), padding, border width, or `font-bold` on hover inside dense tracks or scrollable containers; use non-geometric emphasis (background highlight, brightness, color, or an inset outline/ring that does not expand the scroll box).
+- **Use `tabular-nums` on dynamic metrics.** Every numeric readout that updates on hover, scrub, or live polling must set `tabular-nums` so digit width changes never jitter columns.
+- **No `transition-all`.** Always specify explicit transition properties (`transition-colors`, `transition-opacity`, `transition-transform`); pointer-following tooltips update `transform` immediately without easing so cursor tracking never lags.
+- **No redundant hover definitions.** When a section already provides an explicit clickable help/glossary toggle (such as the SLA definitions panel in `LiquidityVerdictCard`), do not duplicate those same definitions in CSS `group-hover` floating popups that clip on narrow viewports and exclude keyboard/touch users.
+
+Reference implementations: `FloatingTooltip` (`src/shared/components/FloatingTooltip.tsx`), `DailyFundingChart`, `DailyVolumeChart`, `DailyBalancesChart`.
+
 ## Motion
 
 - Page entrance: fade from opacity 0 to 1 with translateY 8px; approximately 300ms.
