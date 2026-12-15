@@ -20,7 +20,7 @@ owned = owned_fixture
 
 
 @pytest.mark.parametrize('stage', ['select', 'commit'])
-def test_slow_executor_archive_keeps_probe_live_and_publishes_only_after_commit(owned, stage):
+def test_slow_executor_archive_keeps_probe_live_and_publishes_only_after_commit(owned, stage, run_test_worker):
     runtime = orchestrator()
     infos = [executor_info(f'slow-archive-{number}') for number in range(2)]
     for info in infos:
@@ -67,7 +67,7 @@ def test_slow_executor_archive_keeps_probe_live_and_publishes_only_after_commit(
             return probe_health(port, '/live')
 
         try:
-            checking = asyncio.get_running_loop().run_in_executor(None, probe)
+            checking = run_test_worker(probe)
             runtime.execute_actions(actions)
             healthy, detail = await checking
             assert healthy and detail['elapsed_ms'] < 300, detail
@@ -106,7 +106,7 @@ def test_slow_executor_archive_keeps_probe_live_and_publishes_only_after_commit(
 
 
 @pytest.mark.parametrize('locked_seconds', [.45, 1.25])
-def test_executor_archive_defers_contended_fence_without_publishing(owned, locked_seconds):
+def test_executor_archive_defers_contended_fence_without_publishing(owned, locked_seconds, run_test_worker):
     runtime = orchestrator()
     info = executor_info('probe-executor')
     info.close_type = CloseType.EARLY_STOP
@@ -140,7 +140,6 @@ def test_executor_archive_defers_contended_fence_without_publishing(owned, locke
         await server.setup()
         await web.TCPSite(server, '127.0.0.1', 0).start()
         port = server.addresses[0][1]
-        loop = asyncio.get_running_loop()
         diagnostics = EngineDiagnostics(emit=traces.append)
         await diagnostics.start()
         diagnostics.attach_engine(owned.engine)
@@ -149,10 +148,10 @@ def test_executor_archive_defers_contended_fence_without_publishing(owned, locke
             assert fence.wait(2)
             return probe_health(port, '/live')
 
-        blocker = loop.run_in_executor(None, lock_row)
+        blocker = run_test_worker(lock_row)
         try:
-            assert await asyncio.to_thread(locked.wait, 2)
-            checking = loop.run_in_executor(None, probe)
+            assert await run_test_worker(locked.wait, 2)
+            checking = run_test_worker(probe)
             with diagnostics.span('strategy.tick'):
                 runtime.execute_action(action)
             attempt = runtime._executor_archive_task
@@ -170,7 +169,7 @@ def test_executor_archive_defers_contended_fence_without_publishing(owned, locke
             with diagnostics.span('strategy.tick'):
                 runtime.execute_action(action)
             await runtime._executor_archive_task
-            assert (await asyncio.to_thread(probe_health, port, '/live'))[0]
+            assert (await run_test_worker(probe_health, port, '/live'))[0]
             assert diagnostics.snapshot()['operations']['executor.archive']['completed'] == 2
         finally:
             await blocker

@@ -2,6 +2,7 @@
 
 Never reads local .env or a production DSN. No compose dependency or persistent volume.
 """
+import argparse
 import os
 import secrets
 import subprocess
@@ -9,6 +10,8 @@ import sys
 import time
 import uuid
 from pathlib import Path
+
+SHARD_TIMEOUT_SECONDS = 30 * 60
 
 
 def published_port(name):
@@ -60,8 +63,24 @@ def main() -> int:
         )
         if not selected:
             args = [str(suite), *args]
-        return subprocess.run([sys.executable, "-m", "pytest", "-q", *args],
-                              cwd=root, env=env).returncode
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        parser.add_argument('--postgres-shard')
+        shard = parser.parse_known_args(args)[0].postgres_shard
+        options = ['-q']
+        if shard:
+            # pytest's fault handler cancels the process-wide timer on a
+            # failed assertion, even when teardown has not started yet.
+            options = ['-v', '-p', 'no:faulthandler', '-p', 'test.integration.postgres.shard_watchdog']
+            env['PYTHONFAULTHANDLER'] = '1'
+            env['PYTHONUNBUFFERED'] = '1'
+        try:
+            # Also bound collection, reporting and interpreter shutdown, where
+            # pytest's per-test timers aren't armed. Keep Docker cleanup outside.
+            return subprocess.run([sys.executable, '-m', 'pytest', *options, *args], cwd=root, env=env,
+                                  timeout=SHARD_TIMEOUT_SECONDS if shard else None).returncode
+        except subprocess.TimeoutExpired as error:
+            print(f'PostgreSQL shard {shard} exceeded {error.timeout}s. Check the last pytest node ID.', file=sys.stderr)
+            return 1
     except (OSError, subprocess.SubprocessError, RuntimeError):
         print("PostgreSQL test infrastructure failed; tests were not skipped.", file=sys.stderr)
         return 1

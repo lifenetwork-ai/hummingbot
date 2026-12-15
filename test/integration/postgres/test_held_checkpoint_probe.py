@@ -44,7 +44,7 @@ def pending_checkpoint(owned, side=TradeType.BUY):
 
 
 @pytest.mark.parametrize('apply_during_prefetch', [False, True])
-def test_held_checkpoint_prefetch_leaves_recorder_slot_free(owned, monkeypatch, apply_during_prefetch):
+def test_held_checkpoint_prefetch_leaves_recorder_slot_free(owned, monkeypatch, apply_during_prefetch, run_test_worker):
     runtime = pending_checkpoint(owned)
     prefetch_entered, release_prefetch = threading.Event(), threading.Event()
     lookup = owned.recorder.applied_position_executors
@@ -62,7 +62,7 @@ def test_held_checkpoint_prefetch_leaves_recorder_slot_free(owned, monkeypatch, 
             runtime.get_all_reports()
         task = runtime._position_checkpoint_task
         try:
-            assert await asyncio.to_thread(prefetch_entered.wait, 2)
+            assert await run_test_worker(prefetch_entered.wait, 2)
             assert not owned.recorder.order_writes.locked()
             async with owned.recorder.order_writes:
                 assert not runtime.executors_ids_position_held
@@ -87,7 +87,7 @@ def test_held_checkpoint_prefetch_leaves_recorder_slot_free(owned, monkeypatch, 
 
 
 @pytest.mark.parametrize('stage', ['read', 'commit'])
-def test_slow_held_checkpoint_preserves_live_and_only_publishes_durable_hold(owned, stage, monkeypatch):
+def test_slow_held_checkpoint_preserves_live_and_only_publishes_durable_hold(owned, stage, monkeypatch, run_test_worker):
     runtime = pending_checkpoint(owned, TradeType.SELL)
     info = runtime.active_executors['maker'][0].executor_info
     info.config.level_id = 'sell_0'
@@ -136,7 +136,7 @@ def test_slow_held_checkpoint_preserves_live_and_only_publishes_durable_hold(own
             assert entered.wait(2)
             return probe_health(port, '/live')
 
-        checking = asyncio.create_task(asyncio.to_thread(probe))
+        checking = run_test_worker(probe)
         await asyncio.sleep(0)
         try:
             strategy.update_executors_info()
@@ -177,7 +177,7 @@ def test_slow_held_checkpoint_preserves_live_and_only_publishes_durable_hold(own
 
 
 @pytest.mark.parametrize('locked_seconds', [.45, 1.25])
-def test_live_during_held_position_checkpoint(owned, locked_seconds):
+def test_live_during_held_position_checkpoint(owned, locked_seconds, run_test_worker):
     runtime = pending_checkpoint(owned)
     controller = SimpleNamespace(executors_update_event=asyncio.Event())
     controller.executors_update_event.set()
@@ -212,16 +212,15 @@ def test_live_during_held_position_checkpoint(owned, locked_seconds):
         await runner.setup()
         await web.TCPSite(runner, '127.0.0.1', 0).start()
         port = runner.addresses[0][1]
-        loop = asyncio.get_running_loop()
 
         def first_probe():
             assert fence_started.wait(2)
             return probe_health(port, '/live')
 
-        blocker = loop.run_in_executor(None, lock_row)
+        blocker = run_test_worker(lock_row)
         try:
-            assert await asyncio.to_thread(row_locked.wait, 2)
-            probing = loop.run_in_executor(None, first_probe)
+            assert await run_test_worker(row_locked.wait, 2)
+            probing = run_test_worker(first_probe)
             StrategyV2Base.update_executors_info(strategy)
             before = await probing
             if before[0]:
@@ -243,7 +242,7 @@ def test_live_during_held_position_checkpoint(owned, locked_seconds):
                 if runtime._position_checkpoint_task is not None:
                     await runtime._position_checkpoint_task
                     StrategyV2Base.update_executors_info(strategy)
-            after = await asyncio.to_thread(probe_health, port, '/live')
+            after = await run_test_worker(probe_health, port, '/live')
         finally:
             await blocker
             await runner.cleanup()

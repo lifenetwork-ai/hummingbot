@@ -257,7 +257,7 @@ def test_service_close_drains_halt_raised_immediately_before_cleanup_fails(owned
 
 
 @pytest.mark.parametrize('outcome', ['drained', 'deadline', 'superseded'])
-def test_stop_stays_responsive_while_recorder_holds_owner_row(owned, tracked_fill, outcome):
+def test_stop_stays_responsive_while_recorder_holds_owner_row(owned, tracked_fill, outcome, run_test_worker):
     tracker, order, trade = tracked_fill
     core = reconciliation_core(owned)
 
@@ -318,7 +318,7 @@ def test_stop_stays_responsive_while_recorder_holds_owner_row(owned, tracked_fil
                     await send(rest)
                 transport.call.assert_not_awaited()
 
-                probe = loop.run_in_executor(None, probe_during_fill)
+                probe = run_test_worker(probe_during_fill)
                 fill_task = asyncio.create_task(tracker.apply_trade_update(trade))
                 tasks.extend((probe, fill_task))
                 healthy, detail = await probe

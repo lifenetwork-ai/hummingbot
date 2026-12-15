@@ -1,6 +1,8 @@
 """Explicit integration job: absence of a test DB is a failure, never a skip."""
+import asyncio
 import os
 from argparse import ArgumentTypeError
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlalchemy import text
@@ -37,6 +39,16 @@ def pytest_collection_modifyitems(config, items):
     removed = [item for item in items if item not in selected]
     items[:] = [item for item in items if item in selected]
     config.hook.pytest_deselected(items=removed)
+
+
+@pytest.fixture
+def run_test_worker():
+    """Keep a test's lock holder and HTTP probe off the engine's SQL executor."""
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='postgres-test') as pool:
+        def submit(fn, *args):
+            return asyncio.get_running_loop().run_in_executor(pool, fn, *args)
+
+        yield submit
 
 
 @pytest.fixture

@@ -332,6 +332,15 @@ disposable database. All four must pass before the main backend job runs.
 Reproduce the third shard locally with
 `python scripts/test_postgres.py --postgres-shard 3/4 --durations=20`.
 
+Each shard prints test names as they run. The normal timeout is 120 seconds,
+or 240 seconds for the million-row plan test. A separate native watchdog dumps
+thread stacks and terminates pytest if a test exceeds 270 seconds, including
+setup and teardown even after a failed assertion.
+The parent runner limits the pytest process to 30 minutes, including collection
+and shutdown, and removes its disposable database on timeout. GitHub Actions
+limits the whole job to 35 minutes including installation. These shard limits
+do not apply to a local unsharded `make test-postgres` run.
+
 `test_commit_outcome_unknown.py` uses a separate recorder process and a TCP proxy
 to cut traffic exactly when the real transaction is about to COMMIT. Each row is
 tested twice: COMMIT never reaches PostgreSQL, or COMMIT reaches it but its reply

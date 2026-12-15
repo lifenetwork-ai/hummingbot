@@ -44,6 +44,48 @@ from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLCon
 from hummingbot.model.trade_fill import TradeFill
 
 
+def _cancel_owner_tasks(loop, timeout=10):
+    pending = asyncio.all_tasks(loop)
+    if not pending:
+        return
+    for task in pending:
+        task.cancel()
+    # wait_for(gather(...)) can itself wait forever for cancellation.
+    done, stuck = loop.run_until_complete(asyncio.wait(pending, timeout=timeout))
+    for task in done:
+        if not task.cancelled():
+            task.exception()
+    if stuck:
+        for task in stuck:
+            task.print_stack()
+        names = sorted(task.get_coro().__qualname__ for task in stuck)
+        pytest.fail(f'Owner teardown exceeded {timeout}s waiting for {names}')
+
+
+def test_owner_teardown_reports_a_task_that_ignores_cancellation():
+    release = asyncio.Event()
+
+    async def blocked_writer():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    loop = asyncio.new_event_loop()
+    task = loop.create_task(blocked_writer())
+    try:
+        loop.run_until_complete(asyncio.sleep(0))
+        with pytest.raises(pytest.fail.Exception, match='blocked_writer'):
+            _cancel_owner_tasks(loop, timeout=0)
+        assert task.cancelling() and not task.done()
+    finally:
+        release.set()
+        if not task.cancelling():
+            task.cancel()
+        loop.run_until_complete(asyncio.wait({task}, timeout=1))
+        loop.close()
+
+
 @pytest.fixture
 def owned(pg_engine, monkeypatch):
     bootstrap_postgres(pg_engine, auto_migrate=True)
@@ -74,16 +116,14 @@ def owned(pg_engine, monkeypatch):
         yield SimpleNamespace(owner=owner, store=store, engine=pg_engine, market=market,
                               manager=manager, recorder=recorder, loop=loop)
     finally:
-        pending = asyncio.all_tasks(loop)
-        for task in pending:
-            task.cancel()
-        if pending:
-            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        owner.release()
-        install_guard(None)
-        MarketsRecorder._shared_instance = previous
-        loop.close()
-        asyncio.set_event_loop(None)
+        try:
+            _cancel_owner_tasks(loop)
+        finally:
+            owner.release()
+            install_guard(None)
+            MarketsRecorder._shared_instance = previous
+            loop.close()
+            asyncio.set_event_loop(None)
 
 
 def intent(context, order_id="order-1", *, side=TradeType.BUY, order_type=OrderType.LIMIT):

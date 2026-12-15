@@ -221,7 +221,7 @@ def test_periodic_publication_rejects_snapshot_from_before_same_version_rollover
     asyncio.run(exercise())
 
 
-def test_delayed_status_query_does_not_timeout_private_health(publication):
+def test_delayed_status_query_does_not_timeout_private_health(publication, run_test_worker):
     import asyncio
     import threading
     import time
@@ -268,8 +268,8 @@ def test_delayed_status_query_does_not_timeout_private_health(publication):
                         return response.status
                 except OSError as error:
                     return type(error).__name__
-            request = asyncio.create_task(asyncio.to_thread(probe))
-            assert await asyncio.to_thread(probe_ready.wait, 2)
+            request = run_test_worker(probe)
+            assert await run_test_worker(probe_ready.wait, 2)
             await host.observe_once()
             assert await request == 200
             assert entered.is_set()
@@ -345,7 +345,7 @@ def test_observer_reads_leave_the_physical_owner_and_event_loop_free(publication
         install_guard(None)
 
 
-def test_observer_ownership_round_trips_fit_private_probe_deadline(publication, monkeypatch):
+def test_observer_ownership_round_trips_fit_private_probe_deadline(publication, monkeypatch, run_test_worker):
     import asyncio
     import threading
     import time
@@ -394,8 +394,8 @@ def test_observer_ownership_round_trips_fit_private_probe_deadline(publication, 
                         return response.status
                 except OSError as error:
                     return type(error).__name__
-            request = asyncio.create_task(asyncio.to_thread(probe))
-            assert await asyncio.to_thread(client_ready.wait, 2)
+            request = run_test_worker(probe)
+            assert await run_test_worker(client_ready.wait, 2)
             await host.observe_once()
             assert await request == 200
 

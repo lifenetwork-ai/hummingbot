@@ -3,6 +3,7 @@ import asyncio
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from decimal import Decimal
 from test.integration.postgres.test_ownership import (
@@ -131,7 +132,8 @@ def test_duplicate_native_tracking_does_not_queue_a_recorder_write(native):
     native.loop.run_until_complete(exercise())
 
 
-def test_slow_cancel_owner_proof_leaves_live_probe_responsive(owned):
+def test_slow_cancel_owner_proof_leaves_live_probe_responsive(owned, run_test_worker):
+    owned.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
     entered, release = threading.Event(), threading.Event()
     rest, transport = assistant()
 
@@ -156,7 +158,7 @@ def test_slow_cancel_owner_proof_leaves_live_probe_responsive(owned):
         await web.TCPSite(runner, '127.0.0.1', 0).start()
         port = runner.addresses[0][1]
         try:
-            check = asyncio.create_task(asyncio.to_thread(probe, port))
+            check = run_test_worker(probe, port)
             cancel = asyncio.create_task(cancel_order(rest))
             healthy, detail = await check
             await cancel
@@ -173,18 +175,19 @@ def test_slow_cancel_owner_proof_leaves_live_probe_responsive(owned):
 
 
 def test_cancelled_owner_proof_drains_before_releasing_its_slot_without_transport(owned):
-    entered, release = threading.Event(), threading.Event()
+    owned.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    entered, release = asyncio.Event(), threading.Event()
     rest, transport = assistant()
 
     def pause(connection, cursor, statement, parameters, context, executemany):
         if 'owner_present' in statement:
-            entered.set()
+            owned.loop.call_soon_threadsafe(entered.set)
             assert release.wait(3)
 
     async def exercise():
         task = asyncio.create_task(cancel_order(rest))
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            await asyncio.wait_for(entered.wait(), 2)
             task.cancel()
             await asyncio.sleep(0)
             assert not task.done() and task in owned.owner.submission_tasks
@@ -1424,7 +1427,8 @@ def test_drawdown_checkpoint_that_overlaps_send_marker_fences_transport(native, 
 
 @pytest.mark.parametrize('cancel_during_commit', [False, True])
 @pytest.mark.parametrize('spread_rejected', [False, True], ids=['readiness', 'spread'])
-def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(native, cancel_during_commit, spread_rejected):
+def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(native, cancel_during_commit, spread_rejected, run_test_worker):
+    native.loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
     identity = 'readiness-rejected'
     commit_entered, release_commit = threading.Event(), threading.Event()
     ready, advance_to_final_gate = asyncio.Event(), asyncio.Event()
@@ -1442,7 +1446,7 @@ def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(na
     def hold_commit(connection):
         if connection.info.pop('test_hold_rejection', False):
             commit_entered.set()
-            release_commit.wait(2)
+            assert release_commit.wait(4), 'Engine did not release the rejection commit'
 
     async def exercise():
         host = SimpleNamespace(stop=asyncio.Event(), phase='running', observer_progress_at=None)
@@ -1456,7 +1460,7 @@ def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(na
             assert commit_entered.wait(3)
             return probe_health(server.addresses[0][1], '/live')
 
-        health = asyncio.create_task(asyncio.to_thread(read_health))
+        health = run_test_worker(read_health)
         with session_order_scope(native.session.id, native.session.generation):
             task = asyncio.create_task(native.market._create_order(
                 TradeType.BUY, identity, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))

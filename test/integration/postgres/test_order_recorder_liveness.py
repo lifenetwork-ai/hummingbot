@@ -46,7 +46,7 @@ owned = owned_fixture
     (OrderState.OPEN, MarketEvent.OrderFilled, False),
     (OrderState.OPEN, MarketEvent.OrderFilled, True),
 ])
-def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, new_state, tag, cancel_waiter):
+def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, new_state, tag, cancel_waiter, run_test_worker):
     tracker = ClientOrderTracker(owned.market)
     order = intent(owned)
     if tag is not MarketEvent.BuyOrderCreated:
@@ -124,10 +124,10 @@ def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, 
             async def apply():
                 await tracker._process_order_update(update)
 
-        blocker = loop.run_in_executor(None, hold_row)
+        blocker = run_test_worker(hold_row)
         try:
-            assert await asyncio.to_thread(row_locked.wait, 2)
-            probing = loop.run_in_executor(None, probe)
+            assert await run_test_worker(row_locked.wait, 2)
+            probing = run_test_worker(probe)
             applying = loop.create_task(apply())
             healthy, detail = await probing
             assert healthy and detail['elapsed_ms'] < 300, detail
@@ -263,7 +263,7 @@ def test_unrecorded_failure_does_not_wait_for_ownership_row(owned):
 
 
 @pytest.mark.parametrize('after_flush', [False, True])
-def test_managed_ack_rolls_back_when_physical_owner_lock_is_lost(owned, after_flush):
+def test_managed_ack_rolls_back_when_physical_owner_lock_is_lost(owned, after_flush, run_test_worker):
     order = intent(owned)
     tracker = ClientOrderTracker(owned.market)
     tracker.start_tracking_order(order)
@@ -289,7 +289,7 @@ def test_managed_ack_rolls_back_when_physical_owner_lock_is_lost(owned, after_fl
         update = OrderUpdate(order.trading_pair, 1700000001, OrderState.OPEN, order.client_order_id, 'exchange-1')
         task = asyncio.create_task(tracker._process_order_update(update))
         try:
-            assert await asyncio.to_thread(reached.wait, 2)
+            assert await run_test_worker(reached.wait, 2)
             owned.owner.connection.execute(text('SELECT pg_advisory_unlock_all()'))
             owned.owner.connection.commit()
         finally:
@@ -319,7 +319,7 @@ def test_managed_ack_rolls_back_when_physical_owner_lock_is_lost(owned, after_fl
 
 
 @pytest.mark.parametrize('concurrent', ['intent', 'stop', 'cancelled-waiter'])
-def test_managed_cancel_waits_for_postgres_commit_without_blocking_live(owned, concurrent):
+def test_managed_cancel_waits_for_postgres_commit_without_blocking_live(owned, concurrent, run_test_worker):
     stop_requested = concurrent == 'stop'
     tracker = ClientOrderTracker(owned.market)
 
@@ -397,7 +397,7 @@ def test_managed_cancel_waits_for_postgres_commit_without_blocking_live(owned, c
             update = OrderUpdate('BTC-USDT', 1700000001, OrderState.CANCELED, 'order-1', 'exchange-1')
             cancel = tracker.process_order_update(update)
             tasks.append(cancel)
-            assert await asyncio.to_thread(committing.wait, 2), 'Cancellation did not reach commit'
+            assert await run_test_worker(committing.wait, 2), 'Cancellation did not reach commit'
             if concurrent == 'cancelled-waiter':
                 cancel.cancel()
             fill_task = asyncio.create_task(apply_fill())
@@ -416,7 +416,7 @@ def test_managed_cancel_waits_for_postgres_commit_without_blocking_live(owned, c
             admit = asyncio.create_task(owned.owner.admit_order(owned.market, next_order))
             tasks.append(admit)
             await asyncio.wait_for(fill_started.wait(), 2)
-            healthy, detail = await asyncio.to_thread(probe_health, port, '/live')
+            healthy, detail = await run_test_worker(probe_health, port, '/live')
             assert healthy and detail['elapsed_ms'] < 300, detail
             report(f'managed_recorder_probe_{concurrent}', {'elapsed_ms': detail['elapsed_ms'], 'status': detail['status']})
             assert order.current_state is OrderState.OPEN

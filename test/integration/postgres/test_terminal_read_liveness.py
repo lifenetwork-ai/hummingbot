@@ -22,7 +22,7 @@ managed_native, owned = _managed_native, _owned
 
 
 @pytest.mark.parametrize('blocking_control', [False, True])
-def test_delayed_terminal_select_keeps_native_probe_and_loop_progress(managed_native, monkeypatch, blocking_control):
+def test_delayed_terminal_select_keeps_native_probe_and_loop_progress(managed_native, monkeypatch, blocking_control, run_test_worker):
     context, exchange, recorder, _ = managed_native
     order = exchange.in_flight_orders['auto-order']
     raw = dict(clOrdId=order.client_order_id, ordId='venue-auto', instId='BTC-USDT', side='buy',
@@ -74,7 +74,7 @@ def test_delayed_terminal_select_keeps_native_probe_and_loop_progress(managed_na
                     progress.append(True)
 
         heartbeat_task = asyncio.create_task(heartbeat())
-        probe_task = asyncio.create_task(asyncio.to_thread(probe))
+        probe_task = run_test_worker(probe)
         await asyncio.sleep(.01)
         try:
             if blocking_control:
