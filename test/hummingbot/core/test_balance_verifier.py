@@ -140,7 +140,7 @@ WALLET_FIELDS = {
     'get_balance', 'get_available_balance', 'get_all_balances', 'account_balance_observations',
     'balance_observation_times', '_account_balances', '_account_available_balances',
     'balance_snapshot', 'balance_faults', 'frozen_quote_observation',
-    'account_equity_observation', 'account_equity_conflict', 'confirmed_currency_ms', 'balance_trusted',
+    'account_equity_observation', 'account_equity_conflict', 'account_equity_gap', 'confirmed_currency_ms', 'balance_trusted',
     'cashBal', 'availBal', 'availEq', 'totalEq', 'frozenBal', 'ordFrozen',
 }
 
@@ -239,7 +239,7 @@ def test_managed_admission_uses_shared_wallet_reads_in_synchronous_scopes():
         'hummingbot/core/order_submission_guard.py': {'BalanceVerifier.for_account'},
         'hummingbot/connector/okx_account_poll.py': {
             'balance_faults', 'account_balance_observations', 'balance_observation_times',
-            'balance_snapshot', 'frozen_quote_observation', 'account_equity_conflict',
+            'balance_snapshot', 'frozen_quote_observation', 'account_equity_conflict', 'account_equity_gap',
         },
         'hummingbot/core/connector_manager.py': {'get_balance', 'get_all_balances'},
         'hummingbot/core/trading_core.py': {'get_balance', 'get_all_balances'},

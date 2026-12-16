@@ -516,10 +516,14 @@ a signed change, the signed snapshot must also cover that change. The same
 rule applies before, during and after the REST request. An ambiguous overlap
 suspends use of that currency and requests a fresh read. Missing account
 time does not excuse conflicting amounts at the same currency timestamp.
+Ordering is per currency. A BTC-only tick cannot suppress a delayed USDT
+change or prevent a signed USDT recheck from resolving a conflict.
 
-An update without `totalEq` at the same or an unknown account time cannot
-erase a dated equity observation or extend its freshness. A later account
-timestamp without a total invalidates the previous equity observation.
+Once an account has dated equity evidence, a clockless `totalEq` cannot
+overwrite it or renew its freshness. A later account tick without a usable
+total invalidates older totals across Spot and Perpetual for that UID,
+environment and site. The dashboard waits for a valid total at that tick
+or later. Conflicting totals at the same tick still require verification.
 
 Runtime and reporting require the active OKX connectors to agree on UID,
 environment and site to verify a shared account. For an opening order using

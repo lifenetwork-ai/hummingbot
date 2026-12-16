@@ -14,7 +14,7 @@ from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.balance_verifier import BalanceVerifier, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot
-from hummingbot.strategy_v2.utils.mm_admission import available_quote
+from hummingbot.strategy_v2.utils.mm_admission import available_quote, entry_funds
 
 
 @pytest_asyncio.fixture(params=["spot", "perpetual"])
@@ -1074,27 +1074,17 @@ async def test_peer_fault_wins_over_last_good_timestamp_in_all_views(asset, reve
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reverse', [True, False])
 async def test_equity_conflict_cannot_expose_an_older_peer(reverse):
-    from hummingbot.cli.admin_overview import _account_equity
-
     spot, swap = linked_wallets()
-    markets = {a.name: a for a in ((swap, spot) if reverse else (spot, swap))}
-    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors=markets), strategy=None)
-    scope = SimpleNamespace(account_ids=['A'], environment='demo', site=spot.okx_environment.site)
-
-    def equity():
-        now = time.time()
-        view = reporting_view(dict(database_now=now, owner_uuid='owner', heartbeat_age_s=1,
-                                   status=dict(running=True, reporting=capture_reporting(core, None))))
-        return _account_equity(view, scope, now=time.time(), reason=None)
+    adapters = (swap, spot) if reverse else (spot, swap)
 
     await private_account_update(swap, dict(uTime='1100', totalEq='1000'))
     for amount in ('500', '400', '500'):
         await private_account_update(spot, dict(uTime='1200', totalEq=amount))
-    assert equity()['unavailable_reason'] == 'account_equity_source_conflict'
+    assert dashboard_equity(*adapters)['unavailable_reason'] == 'account_equity_source_conflict'
     await private_account_update(spot, dict(uTime='1250', details=[]))
-    assert equity()['unavailable_reason'] == 'account_equity_source_conflict'
+    assert dashboard_equity(*adapters)['unavailable_reason'] == 'account_equity_source_conflict'
     await private_account_update(swap, dict(uTime='1300', totalEq='300'))
-    assert equity()['value']['total_usd'] == 300
+    assert dashboard_equity(*adapters)['value']['total_usd'] == 300
 
 
 @pytest.mark.asyncio
@@ -1259,3 +1249,114 @@ async def test_bounded_private_frame_cannot_downgrade_an_earlier_fault(connector
     assert_quote_blocked(connector)
     await read_wallet(connector, 1300, cash('USDT', 20, 1200))
     assert available_quote(connector) == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('other_first', [True, False])
+@pytest.mark.parametrize('asset,other', [('USDT', 'BTC'), ('BTC', 'USDT')])
+async def test_other_currency_tick_cannot_hide_undated_wallet_change(source, other_first, asset, other):
+    markets = {adapter.name: adapter for adapter in linked_wallets()}
+    for adapter in markets.values():
+        await read_wallet(adapter, 1000, cash(asset, 90, 1000), cash(other, 2, 1000))
+    changed = markets[source]
+    frames = [dict(uTime='1200', details=[cash(asset, 0, '')]), dict(uTime='1300', details=[cash(other, 1, 1300)])]
+    for frame in reversed(frames) if other_first else frames:
+        await private_account_update(changed, frame)
+    assert changed._poll_notifier.full_poll
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors=markets), strategy=None)
+    assert capture_reporting(core, None)['balance_conflict']
+    for adapter in markets.values():
+        spot = adapter.name == 'okx'
+        if spot or asset == 'USDT':
+            with pytest.raises(ValueError, match='account_balance_unavailable'):
+                entry_funds(adapter, 'BTC-USDT', spot=spot, connectors=markets)
+        assert admission_balance(adapter, other, connectors=markets).spendable(spot=spot) == 1
+    await read_wallet(changed, 1400, cash(asset, 0, 1400), cash(other, 1, 1300))
+    assert not capture_reporting(core, None)['balance_conflict']
+    for adapter in markets.values():
+        assert admission_balance(adapter, asset, connectors=markets).spendable(spot=adapter.name == 'okx') == 0
+
+
+def dashboard_equity(*adapters):
+    from hummingbot.cli.admin_overview import _account_equity
+
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors={a.name: a for a in adapters}), strategy=None)
+    now = time.time()
+    view = reporting_view(dict(database_now=now, owner_uuid='owner', heartbeat_age_s=1,
+                               status=dict(running=True, reporting=capture_reporting(core, None))))
+    scope = SimpleNamespace(account_ids=['A'], environment='demo', site=adapters[0].okx_environment.site)
+    return _account_equity(view, scope, now=now, reason=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('undated', ['90', '900'])
+async def test_dated_equity_wins_without_refresh_from_clockless_total(connector, arrival, undated, monkeypatch):
+    connector.account_uid = 'A'
+    connector.trading_environment = 'demo'
+    clock = Mock(return_value=1000)
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
+    frame = dict(totalEq=undated, details=[])
+    await interleave_wallet(connector, arrival, dict(uTime='1200', totalEq='90', details=[]), frame)
+    clock.return_value = 1020
+    await private_account_update(connector, frame)
+    row = connector.account_equity_observation
+    assert (row['venue_ms'], row['total_equity_usd'], row['observed_at']) == (1200, 90, 1000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('partial', [{}, {'totalEq': ''}, {'totalEq': 'NaN'}])
+async def test_equity_gap_suppresses_older_peer_until_verified(reverse, partial):
+    current, peer = linked_wallets()
+    if reverse:
+        current, peer = peer, current
+    await private_account_update(peer, dict(uTime='1100', totalEq='1000'))
+    await private_account_update(current, dict(uTime='1200', totalEq='90'))
+    assert dashboard_equity(current, peer)['value']['total_usd'] == 90
+    await private_account_update(current, dict(uTime='1300', **partial))
+    for late in (dict(uTime='1250', totalEq='1000'), dict(totalEq='900')):
+        await private_account_update(peer, late)
+        assert dashboard_equity(current, peer)['unavailable_reason'] == 'account_equity_unavailable'
+    await private_account_update(peer, dict(uTime='1400', totalEq='60'))
+    assert dashboard_equity(current, peer)['value']['total_usd'] == 60
+
+
+@pytest.mark.asyncio
+async def test_equity_gap_is_scoped_and_accepts_a_same_tick_total():
+    current, peer = linked_wallets()
+    await private_account_update(current, dict(uTime='1200', details=[]))
+    await private_account_update(peer, dict(totalEq='900'))
+    assert dashboard_equity(current, peer)['value'] is None
+    await private_account_update(peer, dict(uTime='1200', totalEq='90'))
+    assert dashboard_equity(current, peer)['value']['total_usd'] == 90
+    current.account_uid = 'other'
+    await private_account_update(current, dict(uTime='1300', details=[]))
+    assert dashboard_equity(current, peer)['value']['total_usd'] == 90
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('clockless', ['90', '900'])
+async def test_clockless_peer_cannot_override_or_refresh_dated_equity(clockless, monkeypatch):
+    current, peer = linked_wallets()
+    now = time.time()
+    clock = Mock(return_value=now - 10)
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
+    await private_account_update(current, dict(uTime='1200', totalEq='90'))
+    clock.return_value = now
+    await private_account_update(peer, dict(totalEq=clockless))
+    observed = dashboard_equity(current, peer)
+    assert observed['observed_at'] == now - 10
+    assert observed['value']['total_usd'] == 90
+
+
+@pytest.mark.asyncio
+async def test_unrelated_currency_tick_does_not_prevent_signed_recheck(connector):
+    await private_account_update(connector, dict(uTime='1100', details=[cash('USDT', 90, 1100)]))
+    await read_wallet(connector, 1200, cash('USDT', 0, 1100))
+    assert_quote_blocked(connector)
+    await private_account_update(connector, dict(uTime='1400', details=[cash('BTC', 1, 1400)]))
+    await read_wallet(connector, 1300, cash('USDT', 0, 1100))
+    assert available_quote(connector) == 0
+    assert admission_balance(connector, 'BTC').spendable(spot=True) == 1

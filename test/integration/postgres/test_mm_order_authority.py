@@ -438,6 +438,45 @@ def use_wallet(connector, wallet):
     connector.get_available_balance.side_effect = wallet.get_available_balance
 
 
+@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('arrival', ['other-first', 'other-last', 'confirmed'])
+def test_dispatch_rechecks_currency_independently_of_account_tick(owned, monkeypatch, venue, side, arrival):
+    _, _, connector, entry, order, data = prepare_opening(owned, venue, side)
+    rest, transport = assistant()
+    commit = owned.owner._record_send_attempt
+
+    async def change_wallet(*args, **kwargs):
+        await commit(*args, **kwargs)
+        wallet = (OkxExchange('', '', '', trading_pairs=[], trading_required=False) if venue == 'okx'
+                  else OkxPerpetualDerivative(trading_pairs=[], trading_required=False))
+        base, quote = order.trading_pair.split('-')
+        asset, other = (base, quote) if venue == 'okx' and side == TradeType.SELL else (quote, base)
+        amounts = {quote: 10000, base: 500}
+        stamp = int(time.time() * 1000) - 1500
+        await read_wallet(wallet, stamp, *(cash(token, amount, stamp) for token, amount in amounts.items()))
+        frames = [dict(uTime=str(stamp + 200), details=[cash(other, amounts[other], stamp + 200)]),
+                  dict(uTime=str(stamp + 100), details=[cash(asset, 0, '')])]
+        for frame in reversed(frames) if arrival == 'other-last' else frames:
+            await private_account_update(wallet, frame)
+        if arrival == 'confirmed':
+            tick = stamp + 300
+            await read_wallet(wallet, tick, *(cash(token, amount, tick) for token, amount in amounts.items()))
+        use_wallet(connector, wallet)
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', change_wallet)
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode='json')):
+        owned.owner.before_order(connector, order)
+        if arrival == 'confirmed':
+            owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_awaited_once()
+        else:
+            with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
+                owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_not_awaited()
+
+
 @pytest.mark.parametrize('evidence', ['zero', 'omitted', 'tie', 'older', 'other_account', 'fault'])
 def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidence):
     host, _, connector, entry, order, data = prepare_opening(owned, 'okx', TradeType.SELL)

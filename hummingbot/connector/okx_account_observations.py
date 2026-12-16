@@ -237,17 +237,13 @@ async def refresh_account_balances(connector, request):
             connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
     if connector._trading_required:
         await observe_account_identity(connector)
-    _, latest_ms = connector._account_equity_version
-    if (connector._account_equity_version == equity_version
-            or snapshot_ms is not None and latest_ms is not None and snapshot_ms >= latest_ms):
-        record_account_equity(connector, account, signed=True, concurrent=connector._account_equity_version != equity_version)
+    record_account_equity(connector, account, signed=True, concurrent=connector._account_equity_version != equity_version)
 
 
 @dataclass(slots=True)
 class _WalletUpdate:
     """Stage a full response against the latest WS state, without publishing individual rows."""
     name: str
-    _account_update_ms: int
     balance_snapshot: BalanceSnapshot
     frozen_quote_observation: tuple | None
     _account_balances: dict
@@ -260,17 +256,16 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     # Each accepted currency replaces its whole observation. Shallow copies
     # preserve the identity checks for private updates during the REST read.
     connector = _WalletUpdate(
-        live.name, live._account_update_ms, live.balance_snapshot, live.frozen_quote_observation,
+        live.name, live.balance_snapshot, live.frozen_quote_observation,
         live._account_balances.copy(), live._account_available_balances.copy(),
         live.account_balance_observations.copy(), live.balance_observation_times.copy())
     observations = connector.account_balance_observations
-    newer_account = snapshot_ms is not None and connector._account_update_ms > snapshot_ms
 
     def private_may_be_newer(asset):
+        # Account ticks can belong to a different currency. Only the
+        # affected row can establish overlap with this signed read.
         fault = live.balance_faults.get(asset)
-        return (bool(fault and fault.bounded_private)
-                or observations.get(asset) is not before.get(asset)
-                or newer_account and (asset in before or asset in observations))
+        return bool(fault and fault.bounded_private) or observations.get(asset) is not before.get(asset)
 
     present = frozenset(_currency(row) for row in details)
     if len(present) != len(details) or None in present:
@@ -450,8 +445,6 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
             # A new private row without a currency time cannot safely replace
             # a signed omission. Invalidate that omission before any stale-frame return.
             raise ValueError('Unverified OKX wallet currency')
-        if event_ms is not None and event_ms < connector._account_update_ms:
-            return False
         private_tie = private and event_ms is not None and event_ms == undated_through
         undated_through = max(undated_through, previous_ms or 0, snapshot.venue_ms)
     if undated_through:
@@ -553,20 +546,30 @@ def record_account_equity(connector, payload, *, signed=False, concurrent=False)
     raw_total = payload.get('totalEq')
     version, previous_ms = getattr(connector, '_account_equity_version', (0, None))
     conflict = getattr(connector, 'account_equity_conflict', None)
+    # Once the venue has dated an equity value or its invalidation, an
+    # undated total cannot replace it, renew its age or undo a gap.
+    if native_ms is None and (previous_ms is not None or concurrent):
+        return
+    value = optional_decimal(raw_total)
+    if concurrent and previous_ms is None and value is None:
+        return  # An in-flight read without a total cannot order an undated private total.
     if raw_total in (None, ''):
         # Only a newer account tick can invalidate a dated total. A
         # clockless partial frame with no prior equity carries no evidence
         # and must not suppress an in-flight signed equity observation.
-        if previous_ms is not None and native_ms in (None, previous_ms):
+        if native_ms is not None and native_ms == previous_ms:
             return
         if native_ms is None and getattr(connector, 'account_equity_observation', None) is None:
             return
-    value = optional_decimal(raw_total)
     metadata = dict(observed_at=time.time(), venue_ms=native_ms,
                     account_id=getattr(connector, 'account_uid', None),
                     environment=getattr(connector, 'trading_environment', None),
                     site=getattr(getattr(connector, 'okx_environment', None), 'site', None),
                     source='okx_account_balance_total_eq')
+    if native_ms is not None and value is None:
+        # Keep the account identity with the invalidation. A different
+        # adapter may still hold a locally fresh but older total.
+        connector.account_equity_gap = metadata
     if conflict:
         # Missing totalEq carries no evidence, even on a later wallet frame.
         if value is None or native_ms is None or (native_ms <= conflict['venue_ms'] and (not signed or concurrent)):
@@ -584,5 +587,7 @@ def record_account_equity(connector, payload, *, signed=False, concurrent=False)
                 connector.account_equity_observation = None
             return
     connector.account_equity_conflict = None
+    if value is not None:
+        connector.account_equity_gap = None
     connector._account_equity_version = version + 1, native_ms
     connector.account_equity_observation = None if value is None else dict(metadata, total_equity_usd=value)

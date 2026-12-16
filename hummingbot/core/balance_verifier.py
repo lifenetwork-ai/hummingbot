@@ -375,10 +375,28 @@ def reporting_wallets(connectors, bindings):
 
 
 def reporting_equities(connectors, bindings):
+    """Publish the newest account tick, retaining both sources on a tie."""
+    def identity(row):
+        return row.get('account_id'), row.get('environment'), row.get('site')
+
+    latest = {}
+    rows = []
     for name in sorted(bindings):
         connector = connectors[name]
+        gap = getattr(connector, 'account_equity_gap', None)
         row = getattr(connector, 'account_equity_conflict', None)
         if not isinstance(row, dict):
             row = getattr(connector, 'account_equity_observation', None)
+        # A dated gap supersedes older and clockless totals but still
+        # allows a peer to provide a valid total for that exact tick.
+        for sample in (row, gap):
+            if isinstance(sample, dict) and type(sample.get('venue_ms')) is int:
+                key = identity(sample)
+                latest[key] = max(latest.get(key, 0), sample['venue_ms'])
         if isinstance(row, dict):
+            rows.append((name, row))
+    for name, row in rows:
+        # Preserve explicit conflicts so the dashboard can explain the block.
+        tick = latest.get(identity(row))
+        if row.get('conflict') or not tick or row.get('venue_ms') == tick:
             yield dict(row, connector=name)
