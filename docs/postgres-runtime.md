@@ -505,17 +505,21 @@ Wallet evidence has three states. A fresh trusted row is `VERIFIED` and its
 amounts still have to satisfy the operation's checks. `VERIFIED_ZERO` requires
 a fresh, dated, signed full wallet read that omitted the currency. A missing
 row without that proof is `UNKNOWN` and blocks new quotes requiring it.
-An undated private row arriving after a confirmed omission triggers verification
-if its account timestamp is newer or missing. When both the currency and the
-account timestamp are missing, REST and private WebSocket updates retain the
-last ordered amount for display only. A first sample can also be displayed
-as stale. Verification requires a signed read started after the fault.
+An undated private row cannot establish spending power. A conflict with a
+signed omission is reported even if there is no balance row to display.
+When both timestamps are missing, the last ordered amount or first sample
+is for display only. Verification requires a signed read begun after the fault.
 
-If a private currency update arrives during a signed read without its own
-currency timestamp, the private account timestamp bounds that change. A
-signed currency timestamp strictly beyond that bound and covered by the
-signed snapshot can supersede it. An ambiguous overlap or omission suspends
-use of the affected currency and requests a fresh read.
+When one currency timestamp is missing, the account timestamp bounds that
+change. A dated change strictly after the other message's bound wins. For
+a signed change, the signed snapshot must also cover that change. The same
+rule applies before, during and after the REST request. An ambiguous overlap
+suspends use of that currency and requests a fresh read. Missing account
+time does not excuse conflicting amounts at the same currency timestamp.
+
+An update without `totalEq` at the same or an unknown account time cannot
+erase a dated equity observation or extend its freshness. A later account
+timestamp without a total invalidates the previous equity observation.
 
 Runtime and reporting require the active OKX connectors to agree on UID,
 environment and site to verify a shared account. For an opening order using

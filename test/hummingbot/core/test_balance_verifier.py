@@ -149,29 +149,65 @@ WALLET_FIELDS = {
 EVIDENCE_FIELDS = {'cash', 'available_cash', 'engine_limit', 'engine_total', 'confirmed_times', 'frozen_quote', 'trusted'}
 
 
-def wallet_reads(tree):
-    verifier_names = {'BalanceVerifier'}
+def symbol_names(tree):
+    """Follow direct imports and assignment chains, including a bound snapshot context."""
+    aliases = {}
+    assignments = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                if alias.name == 'BalanceVerifier':
-                    verifier_names.add(alias.asname or alias.name)
+                if alias.asname:
+                    aliases.setdefault(alias.asname, set()).add(alias.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            assignments.extend((t.id, node.value) for t in targets if isinstance(t, ast.Name))
+
+    def names(expr):
+        if isinstance(expr, ast.Name):
+            return {expr.id, *aliases.get(expr.id, ())}
+        if isinstance(expr, ast.Attribute):
+            return {expr.attr}
+        if isinstance(expr, ast.Call) and 'admission_snapshot' in names(expr.func):
+            return {'admission_snapshot()'}
+        return set()
+
+    # Conservatively include every possible binding, even across branches.
+    tracked = {'BalanceVerifier', 'admission_snapshot', 'admission_snapshot()', 'getattr', 'hasattr', 'setattr'}
+    changed = True
+    while changed:
+        changed = False
+        for target, value in assignments:
+            values = names(value) & tracked
+            if values and not values.issubset(aliases.get(target, ())):
+                aliases.setdefault(target, set()).update(values)
+                changed = True
+    return names
+
+
+def wallet_reads(tree):
+    names = symbol_names(tree)
+    methods = {'capture', '_read', 'for_account'}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
                 if alias.name in WALLET_FIELDS:
                     yield node.lineno, alias.name
-    for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             if node.attr in WALLET_FIELDS or node.attr in EVIDENCE_FIELDS:
                 yield node.lineno, node.attr
-            if (node.attr in ('capture', '_read', 'for_account') and (
-                    isinstance(node.value, ast.Name) and node.value.id in verifier_names
-                    or isinstance(node.value, ast.Attribute) and node.value.attr == 'BalanceVerifier')):
+            if node.attr in methods and 'BalanceVerifier' in names(node.value):
                 yield node.lineno, 'BalanceVerifier.' + node.attr
         key = None
         if isinstance(node, ast.Subscript):
             key = node.slice
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in ('getattr', 'hasattr', 'setattr') and len(node.args) > 1:
+            if len(node.args) > 1 and names(node.func) & {'getattr', 'hasattr', 'setattr'}:
                 key = node.args[1]
+                if isinstance(key, ast.Constant):
+                    if key.value in EVIDENCE_FIELDS:
+                        yield node.lineno, key.value
+                    if key.value in methods and 'BalanceVerifier' in names(node.args[0]):
+                        yield node.lineno, 'BalanceVerifier.' + key.value
             elif isinstance(node.func, ast.Attribute) and node.func.attr in ('get', 'pop', 'setdefault', '__getitem__') and node.args:
                 key = node.args[0]
         if isinstance(key, ast.Constant) and key.value in WALLET_FIELDS:
@@ -179,10 +215,10 @@ def wallet_reads(tree):
 
 
 def suspended_snapshots(tree):
+    names = symbol_names(tree)
+
     def snapshot(expr):
-        return isinstance(expr, ast.Call) and (
-            isinstance(expr.func, ast.Name) and expr.func.id == 'admission_snapshot'
-            or isinstance(expr.func, ast.Attribute) and expr.func.attr == 'admission_snapshot')
+        return 'admission_snapshot()' in names(expr)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.AsyncFunctionDef) and any(map(snapshot, node.decorator_list)):
@@ -242,6 +278,9 @@ def test_wallet_read_guard_detects_direct_and_indirect_access(source):
 @pytest.mark.parametrize('source', [
     'async def check():\n    with admission_snapshot():\n        await persist()',
     '@guard.admission_snapshot()\nasync def check(): pass',
+    'from x import admission_snapshot as snap\nasync def check():\n    with snap():\n        await persist()',
+    'scope = guard.admission_snapshot\nrun = scope\n@run()\nasync def check(): pass',
+    'scope = admission_snapshot()\nasync def check():\n    with scope:\n        await persist()',
 ])
 def test_snapshot_guard_detects_async_decisions(source):
     assert len(list(suspended_snapshots(ast.parse(source)))) == 1
@@ -283,6 +322,10 @@ def test_spot_budget_and_inventory_apply_peer_limits_once_per_gate():
 @pytest.mark.parametrize('source', [
     'row.get("cashBal")', 'data["availEq"]', 'getattr(c, "account_equity_observation")',
     'vars(c).get("balance_faults")', 'from x import BalanceVerifier as B\nB.capture(c, asset)',
+    'from x import BalanceVerifier as B\nC = B\nC.capture(c, asset)',
+    'read = getattr\nread(c, "get_available_balance")(asset)',
+    'cls: type = x.BalanceVerifier\ngetattr(cls, "for_account")(c, asset, None)',
+    'read = getattr\nread(sample, "engine_limit")',
     'from x import confirmed_currency_ms as check\ncheck(c, asset)',
     'getattr(c, "get_balance")(asset)', 'payload.pop("totalEq")',
 ])

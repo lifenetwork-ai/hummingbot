@@ -39,6 +39,7 @@ class _BalanceFault(NamedTuple):
     account_ms: int
     received_ns: int
     needs_signed_read: bool
+    bounded_private: bool
 
 
 class _BalanceConflict(ValueError):
@@ -63,12 +64,18 @@ def balance_trusted(connector, asset):
     return not isinstance(faults, dict) or (None not in faults and asset not in faults)
 
 
+def wallet_has_fault(connector):
+    """A disputed omission has no observation row for reporting to mark stale."""
+    faults = getattr(connector, 'balance_faults', None)
+    return isinstance(faults, dict) and bool(faults)
+
+
 def _currency(detail):
     asset = detail.get('ccy') if isinstance(detail, dict) else None
     return asset if isinstance(asset, str) and asset and asset.strip() == asset else None
 
 
-def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None):
+def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bounded_private=False):
     faults = connector.balance_faults
     previous = faults.get(asset)
     if asset in (None, 'USDT'):
@@ -77,11 +84,12 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None):
     needs_signed_read = not (currency_ms or account_ms) or bool(previous and previous.needs_signed_read)
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
-                                  monotonic_ns(), needs_signed_read)
+                                  monotonic_ns(), needs_signed_read,
+                                  bounded_private and (previous is None or previous.bounded_private))
 
 
-def _request_balance_verification(connector, asset, currency_ms, account_ms):
-    _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms)
+def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False):
+    _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms, bounded_private=bounded_private)
     connector._poll_notifier.set()
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.")
 
@@ -92,8 +100,12 @@ def _confirm_wallet(connector):
     if snapshot.observed_at is None:
         return
     for asset, fault in tuple(connector.balance_faults.items()):
-        if (snapshot.read_started_ns <= fault.received_ns
-                or snapshot.venue_ms < max(fault.account_ms, fault.currency_ms)):
+        if snapshot.venue_ms < max(fault.account_ms, fault.currency_ms):
+            continue
+        # A valid private amount missing only its currency clock is bounded
+        # by its frame. Even an in-flight read may prove a later native change.
+        superseded = fault.bounded_private and snapshot.confirmed_times.get(asset, 0) > fault.account_ms
+        if snapshot.read_started_ns <= fault.received_ns and not superseded:
             continue
         if asset is not None:
             if asset in snapshot.currencies:
@@ -255,7 +267,9 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     newer_account = snapshot_ms is not None and connector._account_update_ms > snapshot_ms
 
     def private_may_be_newer(asset):
-        return (observations.get(asset) is not before.get(asset)
+        fault = live.balance_faults.get(asset)
+        return (bool(fault and fault.bounded_private)
+                or observations.get(asset) is not before.get(asset)
                 or newer_account and (asset in before or asset in observations))
 
     present = frozenset(_currency(row) for row in details)
@@ -293,10 +307,9 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         asset_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
         if private_may_be_newer(asset):
             undated = observations.get(asset, {}).get('undated_frame_ms')
-            if undated and (snapshot_ms is None or snapshot_ms >= undated):
-                # A concurrent omission cannot confirm or fund a private row
-                # with no currency timestamp. Require another full read.
-                conflicts[asset] = (None, snapshot_ms)
+            if undated:
+                # An older omission cannot date a later private reappearance either.
+                conflicts[asset] = (None, max(undated, snapshot_ms or 0))
                 continue
             if snapshot_ms is None or confirmed_ms is None or confirmed_ms > snapshot_ms:
                 continue
@@ -366,6 +379,19 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
     return accepted
 
 
+def _undated_overlap(signed_ms, signed_row_ms, frame_ms, private_row_ms):
+    """Order a REST/WS pair by the dated change versus the other row's upper bound.
+
+    A missing currency clock never breaks a tie. Return True for a proven
+    signed winner, False for a proven private winner, or None for a conflict.
+    """
+    if signed_row_ms and frame_ms and frame_ms < signed_row_ms <= (signed_ms or 0):
+        return True
+    if private_row_ms and signed_ms and private_row_ms > signed_ms:
+        return False
+    return None
+
+
 def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, event_ms=None, concurrent=False, rechecking=False):
     """Publish engine balances and cash evidence from the same accepted currency row."""
     asset = details['ccy']
@@ -395,22 +421,32 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     # An envelope can order undated cash, but cannot attest to the time of a
     # currency change. Keep the last native currency time independent of it.
     undated_through = previous.get('undated_frame_ms', 0)
-    if concurrent and (native_ms is None or confirmed_ms is None):
-        # A signed change strictly after the private frame is ordered even
-        # when that frame lacks a currency timestamp. Never grant spending
-        # authority on ambiguous overlap just because the WS callback ran last.
-        boundary = confirmed_ms or undated_through
-        if snapshot_ms and snapshot_ms < boundary:
-            return False
-        if not (boundary and native_ms and snapshot_ms and boundary < native_ms <= snapshot_ms):
-            raise _BalanceConflict('Ambiguous concurrent OKX wallet update')
+    if previous and (native_ms is None or confirmed_ms is None):
+        signed_previous = (asset in snapshot.currencies and (
+            confirmed_ms is not None and snapshot.confirmed_times.get(asset) == confirmed_ms
+            or undated_through and undated_through == snapshot.venue_ms))
+        if private and signed_previous:
+            winner = _undated_overlap(snapshot.venue_ms, confirmed_ms, event_ms, native_ms)
+            if winner is True:
+                return False
+            if winner is None:
+                # Preserve the ordered display for older frames. A later
+                # envelope may update it, but cannot authorize spending.
+                if native_ms or (event_ms or 0) <= snapshot.venue_ms:
+                    raise _BalanceConflict('Ambiguous OKX wallet update')
+        elif not private and (concurrent or not signed_previous and not rechecking):
+            winner = _undated_overlap(snapshot_ms, native_ms, undated_through, confirmed_ms)
+            if winner is False:
+                return False
+            if winner is None:
+                raise _BalanceConflict('Ambiguous OKX wallet update')
     # REST reads are serialized, so a subsequent read may confirm a fill
     # within the same millisecond. A WS/REST tie has no such ordering.
     require_match = (not private and native_ms is not None and native_ms == confirmed_ms
                      and (concurrent or not rechecking and snapshot.confirmed_times.get(asset) != native_ms))
     private_tie = private and native_ms is not None and native_ms == previous_ms
     if native_ms is None:
-        if private and not previous and event_ms is not None and 0 < snapshot.venue_ms < event_ms:
+        if private and not previous and snapshot.venue_ms:
             # A new private row without a currency time cannot safely replace
             # a signed omission. Invalidate that omission before any stale-frame return.
             raise ValueError('Unverified OKX wallet currency')
@@ -448,9 +484,9 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     frozen_observation = (frozen, native_ms) if frozen is not None and native_ms else None
     signed_tie = native_ms is not None and native_ms == snapshot.confirmed_times.get(asset) == previous_ms
     if (private and signed_tie and (event_ms or 0) <= snapshot.venue_ms
-            and (event_ms is None or asset != 'USDT' and all(previous.get(k) == v for k, v in observation.items()))):
-        # A replay without an envelope or derived base freeze metadata cannot
-        # supersede signed confirmation. USDT frozen collateral must agree.
+            and asset != 'USDT' and all(previous.get(k) == v for k, v in observation.items())):
+        # Derived base freeze metadata cannot supersede signed confirmation.
+        # Even without an envelope, the native amounts must agree.
         _notify_balance_update(connector)
         return False
     # A full read at T may contain an older change time per currency. A private
@@ -493,6 +529,11 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     if unordered:
         # The initial display sample has no predecessor, but still grants no authority.
         raise _BalanceConflict('Unordered OKX wallet update')
+    if private and native_ms is None:
+        # The envelope bounds this change but cannot establish its order
+        # against a signed response. Preserve it for display until verified.
+        _request_balance_verification(connector, asset, None, event_ms, bounded_private=True)
+        return False
     return True
 
 
@@ -509,9 +550,18 @@ def record_account_equity(connector, payload, *, signed=False, concurrent=False)
         if native_ms < getattr(connector, '_account_update_ms', 0):
             return
         connector._account_update_ms = native_ms
-    value = optional_decimal(payload.get('totalEq'))
+    raw_total = payload.get('totalEq')
     version, previous_ms = getattr(connector, '_account_equity_version', (0, None))
     conflict = getattr(connector, 'account_equity_conflict', None)
+    if raw_total in (None, ''):
+        # Only a newer account tick can invalidate a dated total. A
+        # clockless partial frame with no prior equity carries no evidence
+        # and must not suppress an in-flight signed equity observation.
+        if previous_ms is not None and native_ms in (None, previous_ms):
+            return
+        if native_ms is None and getattr(connector, 'account_equity_observation', None) is None:
+            return
+    value = optional_decimal(raw_total)
     metadata = dict(observed_at=time.time(), venue_ms=native_ms,
                     account_id=getattr(connector, 'account_uid', None),
                     environment=getattr(connector, 'trading_environment', None),

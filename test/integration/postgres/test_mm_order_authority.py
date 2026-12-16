@@ -375,7 +375,7 @@ def test_shared_identity_at_dispatch_without_optional_risk_guards(owned, monkeyp
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('arrival', ['before', 'during', 'after', 'newer'])
-@pytest.mark.parametrize('proof', ['overlap', 'omission', 'regression'])
+@pytest.mark.parametrize('proof', ['overlap', 'omission', 'regression', 'missing-envelope', 'undated-rest'])
 def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, side, arrival, proof):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
     rest, transport = assistant()
@@ -390,13 +390,20 @@ def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, s
         amounts = {'USDT': 10000, base: 500}
         tick = stamp + 50 if arrival == 'newer' else stamp if proof == 'omission' else stamp - 100
         frame = dict(uTime=str(tick), details=[cash(asset, amounts[asset], tick)])
+        if proof == 'missing-envelope':
+            del frame['uTime']
 
         async def request(**kwargs):
             if arrival == 'during':
                 await private_account_update(wallet, frame)
             rows = [cash(other, amounts[other], stamp)]
             if proof != 'omission':
-                rows.append(cash(asset, 0, stamp - 200))
+                # With a missing clock, even a funded signed row must not
+                # reach the transport until the two sources can be ordered.
+                if proof in ('missing-envelope', 'undated-rest'):
+                    rows.append(cash(asset, amounts[asset] * 2, '' if proof == 'undated-rest' else stamp - 100))
+                else:
+                    rows.append(cash(asset, 0, stamp - 200))
             return dict(code='0', data=[dict(uTime=str(stamp), details=rows)])
 
         if proof == 'regression':

@@ -1152,3 +1152,110 @@ async def test_tied_cash_and_collateral_conflicts_require_signed_confirmation(co
     assert admission_balance(connector, 'USDT').frozen_collateral() is None
     await read_wallet(connector, 1300, signed)
     assert available_quote(connector) == 50
+
+
+async def interleave_wallet(connector, arrival, signed, frame):
+    async def read(**kwargs):
+        if arrival == 'during':
+            await private_account_update(connector, frame)
+        return dict(code='0', data=[signed])
+
+    if arrival == 'before':
+        await private_account_update(connector, frame)
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    if arrival == 'after':
+        await private_account_update(connector, frame)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('asset', ['USDT', 'BTC'])
+@pytest.mark.parametrize('warm', [False, True])
+@pytest.mark.parametrize('rest_tick,ws_tick,envelope', [
+    pytest.param(1000, 1000, None, id='missing-private-envelope'),
+    pytest.param(None, '', 1300, id='omitted-undated-return'),
+    pytest.param(None, '', 1200, id='omitted-undated-tie'),
+    pytest.param(None, '', 1100, id='omitted-undated-overlap'),
+    pytest.param('', 1200, 1200, id='missing-signed-time'),
+    pytest.param('', 1100, 1100, id='private-inside-undated-snapshot'),
+    pytest.param(1200, '', 1200, id='missing-private-time'),
+    pytest.param(1000, '', 1100, id='undated-private-inside-snapshot'),
+])
+async def test_incomplete_wallet_ordering_blocks_only_uncertain_currency(
+        connector, arrival, asset, warm, rest_tick, ws_tick, envelope):
+    if warm:
+        await read_wallet(connector, 800, cash(asset, 30, 800))
+    other = 'BTC' if asset == 'USDT' else 'USDT'
+    rows = [cash(other, 2, 1200)]
+    if rest_tick is not None:
+        rows.append(cash(asset, 90, rest_tick))
+    frame = dict(details=[cash(asset, 0 if rest_tick is not None else 90, ws_tick)])
+    if envelope is not None:
+        frame['uTime'] = str(envelope)
+    await interleave_wallet(connector, arrival, dict(uTime='1200', details=rows), frame)
+    assert connector._poll_notifier.full_poll
+    sample = admission_balance(connector, asset)
+    assert not sample.trusted
+    assert not sample.covers(.9)
+    assert sample.frozen_collateral() is None
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        sample.spendable(spot=connector.name == 'okx')
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        inventory_cash(connector, (other, asset), time.time())
+    assert admission_balance(connector, other).spendable(spot=True) == 2
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors={connector.name: connector}), strategy=None)
+    report = capture_reporting(core, None)
+    assert report['balance_conflict']
+    await read_wallet(connector, 1400, cash(asset, 7, 1400), cash(other, 2, 1200))
+    assert admission_balance(connector, asset).spendable(spot=connector.name == 'okx') == 7
+    assert not capture_reporting(core, report)['balance_conflict']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('signed_is_newer', [True, False])
+async def test_dated_currency_strictly_after_other_envelope_wins(connector, arrival, signed_is_newer):
+    signed = dict(uTime='1200', details=[cash('USDT', 40, 1200 if signed_is_newer else '')])
+    frame = dict(uTime='1100' if signed_is_newer else '1300',
+                 details=[cash('USDT', 30, '' if signed_is_newer else 1300)])
+    await interleave_wallet(connector, arrival, signed, frame)
+    assert available_quote(connector) == (40 if signed_is_newer else 30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('stamp', ['1200', None])
+@pytest.mark.parametrize('partial', [{}, {'totalEq': None}, {'totalEq': ''}])
+async def test_missing_equity_cannot_erase_or_refresh_dated_total(connector, arrival, stamp, partial, monkeypatch):
+    clock = Mock(return_value=1000)
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
+    signed = dict(uTime='1200', totalEq='90', details=[cash('USDT', 90, 1200)])
+    frame = dict(details=signed['details'], **partial)
+    if stamp:
+        frame['uTime'] = stamp
+    await interleave_wallet(connector, arrival, signed, frame)
+    clock.return_value = 1020
+    await private_account_update(connector, frame)
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors={connector.name: connector}), strategy=None)
+    row, = capture_reporting(core, None)['account_equities']
+    assert row['total_equity_usd'] == '90'
+    assert row['observed_at'] == 1000
+    await private_account_update(connector, dict(uTime='1300', details=[]))
+    assert not capture_reporting(core, None)['account_equities']
+
+
+@pytest.mark.asyncio
+async def test_bounded_private_frame_cannot_downgrade_an_earlier_fault(connector):
+    await read_wallet(connector, 900, cash('USDT', 30, 900))
+
+    async def read(**kwargs):
+        await private_account_update(connector, dict(uTime='1000', details=[cash('USDT', 'NaN', 1000)]))
+        await private_account_update(connector, dict(uTime='1100', details=[cash('USDT', 10, '')]))
+        return dict(code='0', data=[dict(uTime='1200', details=[cash('USDT', 20, 1200)])])
+
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1300, cash('USDT', 20, 1200))
+    assert available_quote(connector) == 20
