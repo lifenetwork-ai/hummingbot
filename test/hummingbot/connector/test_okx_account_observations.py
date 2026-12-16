@@ -1,6 +1,7 @@
 import asyncio
 import time
 from decimal import Decimal
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -1738,6 +1739,117 @@ async def test_wallet_decision_matrix(managed_wallets, rest_name, ws_name, arriv
                 assert available_quote(adapter, connectors=markets) <= expected
                 if adapter is signed and not ws_tick and rest_tick == 1200:
                     assert available_quote(adapter, connectors=markets) == rest_amount
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['private', 'rest'])
+@pytest.mark.parametrize('tick', [1000, 1001, 1199, 1200])
+@pytest.mark.parametrize('agree', [False, True])
+async def test_clockless_retry_preserves_interval_without_renewing_proof(connector, monkeypatch, source, tick, agree):
+    now = time.time()
+    clock = Mock(return_value=now - 10)
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
+    await read_wallet(connector, 1200, cash('USDT', 1, 1000))
+    clock.return_value = now
+    for _ in range(2):
+        await read_wallet(connector, '', cash('USDT', 1, 1000))
+    row = cash('USDT', 1 if agree else 90, tick)
+    if source == 'private':
+        await private_account_update(connector, dict(uTime='1300', details=[row]))
+    else:
+        await read_wallet(connector, '', row)
+    sample = admission_balance(connector, 'USDT')
+    assert connector.get_available_balance('USDT') == 1
+    assert sample.observed_at == now - 10
+    assert not sample.covers(1, 1)
+    assert sample.trusted is agree
+    if not agree:
+        assert connector._poll_notifier.full_poll
+        assert_quote_blocked(connector)
+        await private_account_update(connector, dict(uTime='1300', details=[cash('USDT', 90, 1300)]))
+        assert_quote_blocked(connector)
+    await read_wallet(connector, 1400, cash('USDT', 90, 1300))
+    assert available_quote(connector) == 90
+
+
+@pytest.mark.asyncio
+async def test_clockless_retry_cannot_refresh_newer_private_row(connector, monkeypatch):
+    now = time.time()
+    clock = Mock(return_value=now - 1000)
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
+    await read_wallet(connector, 1200, cash('USDT', 0, 1000))
+    row = cash('USDT', 90, 1300)
+    await private_account_update(connector, dict(uTime='1300', details=[row]))
+    clock.return_value = now
+    await read_wallet(connector, '', row)
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1400, row)
+    assert available_quote(connector) == 90
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('tick', [1000, 1100, 1200])
+async def test_clockless_retry_keeps_peer_replay_blocked(managed_wallets, reverse, tick):
+    markets = managed_wallets.connectors
+    signed, private = markets.values()
+    if reverse:
+        signed, private = private, signed
+    await read_wallet(signed, 1200, cash('USDT', 0, 1000))
+    await read_wallet(signed, '', cash('USDT', 0, 1000))
+    row = cash('USDT', 90, tick)
+    await private_account_update(private, dict(uTime='1300', details=[row]))
+    for adapter in markets.values():
+        assert not admission_balance(adapter, 'USDT', connectors=markets).trusted
+        assert adapter._poll_notifier.full_poll
+    assert capture_reporting(SimpleNamespace(connector_manager=managed_wallets, strategy=None), None)['balance_conflict']
+    await read_wallet(signed, 1300, row)
+    await read_wallet(private, 1199, row)
+    assert not admission_balance(signed, 'USDT', connectors=markets).trusted
+    await read_wallet(private, 1300, row)
+    assert available_quote(signed, connectors=markets) == 90
+
+
+@pytest.mark.asyncio
+async def test_generated_wallet_histories_cannot_fund_entry_from_old_evidence(connector):
+    """Exhaust every three-step history following a signed zero, including repeated and reordered frames."""
+    async def read(stamp, *rows):
+        async def response():
+            return dict(code='0', data=[dict(uTime=stamp, details=list(rows))])
+        await okx_account_observations.refresh_account_balances(connector, response())
+
+    events = ('retry', 'missing', 'older', 'equal', 'inside', 'boundary', 'agree',
+              'rest-agree', 'rest-conflict', 'undated', 'missing-currency-time', 'read')
+    for index, history in enumerate(product(events, repeat=3)):
+        # Disjoint time ranges allow reusing the adapter without clearing its internal state.
+        start = 1000 + index * 1000
+        end = start + 200
+
+        await read(end, cash('USDT', 0, start))
+        assert available_quote(connector) == 0, history
+        for event in history:
+            if event == 'missing':
+                await read('')
+            elif event == 'missing-currency-time':
+                await read(end, cash('USDT', 0, ''))
+            elif event in ('rest-agree', 'rest-conflict'):
+                await read('', cash('USDT', 0 if event == 'rest-agree' else 90, start + 100))
+            elif event in ('retry', 'read'):
+                await read(end if event == 'read' else '', cash('USDT', 0, start))
+            else:
+                tick = {'older': start - 1, 'equal': start, 'inside': start + 100,
+                        'boundary': end, 'agree': end, 'undated': ''}[event]
+                row = cash('USDT', 0 if event == 'agree' else 90, tick)
+                okx_account_observations.apply_private_account_update(connector, dict(uTime=end, details=[row]))
+            sample = admission_balance(connector, 'USDT')
+            assert not sample.covers((start + 50) / 1000), (history, event)
+            if sample.trusted:
+                assert available_quote(connector) == 0, (history, event)
+            else:
+                assert_quote_blocked(connector)
+        # The block must not outlive a new, unambiguous signed confirmation.
+        await read(end + 2, cash('USDT', 90, end + 1))
+        assert available_quote(connector) == 90, history
 
 
 @pytest.mark.asyncio

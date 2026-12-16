@@ -546,7 +546,7 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
 @pytest.mark.parametrize('both', [False, True], ids=['one-controller', 'both'])
-@pytest.mark.parametrize('evidence', ['empty', 'funded', 'regressed'])
+@pytest.mark.parametrize('evidence', ['empty', 'funded', 'regressed', 'covered-replay', 'new-change'])
 def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch, side, venue, both, evidence):
     host, controller, connector, entry, order, data = prepare_opening(owned, venue, side)
     rest, transport = assistant()
@@ -572,6 +572,18 @@ def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch,
         local, peer = (spot, swap) if venue == 'okx' else (swap, spot)
         asset = base if venue == 'okx' and side == TradeType.SELL else quote
         amounts = {base: 500, quote: 10000}
+        if evidence in ('covered-replay', 'new-change'):
+            # The account clock disappears between the signed zero and a
+            # funded frame. Only a change after the signed read may fund entry.
+            await read_wallet(peer, stamp - 350, *(cash(k, v, stamp - 350) for k, v in amounts.items()))
+            rows = [cash(k, 0 if k == asset else v, stamp - 200) for k, v in amounts.items()]
+            await read_wallet(local, stamp, *rows)
+            await read_wallet(local, '', *rows)
+            tick = stamp - 100 if evidence == 'covered-replay' else stamp + 1
+            await private_account_update(local, dict(uTime=str(tick), details=[cash(asset, amounts[asset], tick)]))
+            use_wallet(connector, local)
+            use_wallet(markets[peer.name], peer)
+            return
         for wallet in (local, peer):
             await read_wallet(wallet, stamp - 200, cash(base, 500, stamp - 200), cash(quote, 10000, stamp - 200))
         await read_wallet(local, stamp, *(cash(token, amount, '' if token == asset else stamp)
@@ -591,7 +603,7 @@ def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch,
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
         owned.owner.before_order(connector, order)
-        if evidence == 'funded':
+        if evidence in ('funded', 'new-change'):
             owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_awaited_once()
         else:

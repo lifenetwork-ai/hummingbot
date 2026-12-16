@@ -28,6 +28,12 @@ def signed_interval_covers(currency_ms, snapshot_ms, change_ms):
             and currency_ms < change_ms <= (snapshot_ms or 0))
 
 
+class _CurrencyGuard(NamedTuple):
+    """The last signed currency time and the account time that bounded it."""
+    floor_ms: int
+    through_ms: int
+
+
 @dataclass(frozen=True)
 class BalanceSnapshot:
     venue_ms: int = 0
@@ -35,20 +41,41 @@ class BalanceSnapshot:
     currencies: frozenset[str] = frozenset()
     read_started_ns: int = 0
     confirmed_times: Mapping[str, int] = field(default_factory=dict)
-    # Retain a rollback guard separately. It never dates the current row or confirms a fill.
-    retained_floors: Mapping[str, int] = field(default_factory=dict)
+    # Negative evidence only. A retained guard cannot refresh cash or confirm a fill.
+    retained_guards: Mapping[str, _CurrencyGuard] = field(default_factory=dict)
 
     def __post_init__(self):
         object.__setattr__(self, 'currencies', frozenset(self.currencies))
         object.__setattr__(self, 'confirmed_times', MappingProxyType(dict(self.confirmed_times)))
-        object.__setattr__(self, 'retained_floors', MappingProxyType(dict(self.retained_floors)))
+        object.__setattr__(self, 'retained_guards', MappingProxyType(dict(self.retained_guards)))
 
-    def currency_floor(self, asset):
-        return self.confirmed_times.get(asset) or self.retained_floors.get(asset, 0)
+    def currency_guard(self, asset):
+        if asset in self.confirmed_times:
+            return _CurrencyGuard(self.confirmed_times[asset], self.venue_ms)
+        return self.retained_guards.get(asset)
 
-    def covers_change(self, asset, currency_ms, change_ms):
-        return (self.confirmed_times.get(asset) == currency_ms
-                and signed_interval_covers(currency_ms, self.venue_ms, change_ms))
+    def replay_bound(self, asset, currency_ms, change_ms):
+        """A replay requires rechecking at least through the original account time."""
+        guard = self.currency_guard(asset)
+        if guard is not None and guard.floor_ms == currency_ms and (
+                change_ms == currency_ms or signed_interval_covers(currency_ms, guard.through_ms, change_ms)):
+            return guard.through_ms
+        return None
+
+    def after_read(self, snapshot_ms, present, started_ns, confirmed):
+        """A new full read confirms, retains or removes each currency's evidence.
+
+        Never extend a retained interval to a later account time. Only its
+        floor applies if the current row no longer has the same native time.
+        Omitted currencies use the absence/fault rules instead.
+        """
+        retained = {}
+        for asset in present - confirmed.keys():
+            guard = self.currency_guard(asset)
+            if guard is not None:
+                retained[asset] = guard
+        return BalanceSnapshot(snapshot_ms or self.venue_ms, time.time() if snapshot_ms is not None else None,
+                               present, started_ns, confirmed, retained)
 
 
 class _BalanceFault(NamedTuple):
@@ -334,7 +361,6 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     if len(present) != len(details) or None in present:
         raise ValueError('Invalid currencies in OKX account balance snapshot')
     confirmed = {}
-    retained = {}
     conflicts = {}
     disputed_omissions = set()
     for detail in details:
@@ -342,11 +368,9 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         # Never rewind a currency already confirmed by a signed read. Retain
         # its native floor through retries even when the next full read omits
         # it from confirmed_times. A newer account envelope is not a new row.
-        previous_ms = connector.balance_snapshot.currency_floor(asset)
-        if previous_ms:
-            retained[asset] = previous_ms
+        guard = connector.balance_snapshot.currency_guard(asset)
         fault = live.balance_faults.get(asset)
-        floor = max(previous_ms, fault.currency_ms if fault else 0)
+        floor = max(guard.floor_ms if guard else 0, fault.currency_ms if fault else 0)
         native_ms = venue_update_ms(detail)
         if native_ms and native_ms < floor <= (snapshot_ms or 0):
             conflicts[asset] = (floor, snapshot_ms)
@@ -365,7 +389,6 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             _, native_ms = connector.balance_observation_times[asset]
             if native_ms is not None and snapshot_ms is not None and native_ms <= snapshot_ms:
                 confirmed[asset] = native_ms
-                retained.pop(asset, None)
     for asset in (before.keys() | observations.keys()) - present:
         asset_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
         if private_may_be_newer(asset):
@@ -393,9 +416,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             connector.balance_observation_times.pop(asset, None)
         if asset == 'USDT':
             connector.frozen_quote_observation = None
-    connector.balance_snapshot = BalanceSnapshot(snapshot_ms or connector.balance_snapshot.venue_ms,
-                                                 time.time() if snapshot_ms is not None else None, present,
-                                                 started_ns, confirmed, retained)
+    connector.balance_snapshot = connector.balance_snapshot.after_read(snapshot_ms, present, started_ns, confirmed)
     # No await or notification until every balance and confirmation is ready.
     # Controllers can hold references to these maps across refreshes.
     for current, updated in ((live._account_balances, connector._account_balances),
@@ -531,7 +552,8 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     # REST reads are serialized, so a subsequent read may confirm a fill
     # within the same millisecond. A WS/REST tie has no such ordering.
     require_match = (not private and native_ms is not None and native_ms == confirmed_ms
-                     and (concurrent or not rechecking and snapshot.confirmed_times.get(asset) != native_ms))
+                     and (snapshot_ms is None or concurrent
+                          or not rechecking and snapshot.confirmed_times.get(asset) != native_ms))
     private_tie = private and native_ms is not None and native_ms == previous_ms
     if native_ms is None:
         if private and not previous and snapshot.venue_ms:
@@ -567,8 +589,8 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     if asset == 'USDT':
         frozen = _wallet_amount(details.get('ordFrozen')) if connector.name == 'okx_perpetual' else frozen_balance
     frozen_observation = (frozen, native_ms) if frozen is not None and native_ms else None
-    signed_tie = native_ms is not None and native_ms == snapshot.confirmed_times.get(asset) == previous_ms
-    if (private and signed_tie and (event_ms or 0) <= snapshot.venue_ms
+    replay_bound = snapshot.replay_bound(asset, confirmed_ms, native_ms) if snapshot_ms is None else None
+    if (private and replay_bound and native_ms == previous_ms and (event_ms or 0) <= replay_bound
             and asset != 'USDT' and all(previous.get(k) == v for k, v in observation.items())):
         # Derived base freeze metadata cannot supersede signed confirmation.
         # Even without an envelope, the native amounts must agree.
@@ -576,9 +598,11 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
         return False
     # A full read at T may contain an older change time per currency. A private
     # row inside that interval cannot attest to a change *after* the read.
-    covered = private and snapshot.covers_change(asset, previous_ms, native_ms)
+    # Without an account clock, REST has no more authority than a private
+    # replay inside the interval, including a repeat of the original row.
+    covered = replay_bound is not None
     conflict = False
-    if covers_private or covered or require_match or private_tie or (snapshot_ms is None and signed_tie):
+    if covers_private or covered or require_match or private_tie:
         # Compare amounts, not the timestamp paired with the frozen amount.
         prior_frozen = connector.frozen_quote_observation
         frozen_changed = (frozen_observation != prior_frozen if not (covered or covers_private) else
@@ -592,10 +616,12 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
                 # confirm a fill until a subsequent signed read resolves it.
                 conflict = True
             elif covered:
-                _request_balance_verification(connector, asset, None, None)
+                if not private:
+                    raise _CoveredBalanceConflict('Undated account read conflicts with signed wallet')
+                request_wallet_recheck(connector, asset, replay_bound)
             else:
                 raise _BalanceConflict('Conflicting same-ms OKX wallet values')
-        if private:
+        if snapshot_ms is None:
             _notify_balance_update(connector)
             return False  # A replay cannot renew freshness or confirm a fill.
     # Receipt time measures freshness. Only the currency's venue update can cover a fill or an order.

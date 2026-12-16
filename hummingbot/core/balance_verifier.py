@@ -229,6 +229,11 @@ class BalanceVerifier:
             return self.snapshot.venue_ms
         return None
 
+    def _recheck_bound(self, change_ms):
+        # Retained intervals can constrain a peer recheck, but cannot serve
+        # as fresh signed proof for fills or superseding an undated update.
+        return self.snapshot.replay_bound(self.asset, self.venue_ms, change_ms) if self.snapshot else None
+
     @property
     def amounts(self):
         if not self.present and self.evidence_ms:
@@ -256,10 +261,11 @@ class BalanceVerifier:
                 return None
             return WalletResolution(signed, True, bound)
         earlier, later = (self, peer) if self.venue_ms < peer.venue_ms else (peer, self)
-        if not earlier.snapshot or not earlier.snapshot.covers_change(self.asset, earlier.venue_ms, later.venue_ms):
+        bound = earlier._recheck_bound(later.venue_ms)
+        if bound is None:
             return None
         if earlier.amounts != later.amounts:
-            return WalletResolution(earlier, True, earlier.snapshot.venue_ms)
+            return WalletResolution(earlier, True, bound)
         # A matching private replay cannot advance freshness or confirm a fill.
         # A second signed read retains its own currency confirmation.
         if later.signed_through_ms:
@@ -295,8 +301,8 @@ class BalanceVerifier:
         if not fault and selected is None:
             # An undated signed row cannot order conflicting balances. Its
             # account clock still bounds how far both new reads must reach.
-            through = max(self.signed_through_ms or self.evidence_ms or self.undated_frame_ms or 0,
-                          peer.signed_through_ms or peer.evidence_ms or peer.undated_frame_ms or 0)
+            through = max(self._recheck_bound(self.venue_ms) or self.evidence_ms or self.undated_frame_ms or 0,
+                          peer._recheck_bound(peer.venue_ms) or peer.evidence_ms or peer.undated_frame_ms or 0)
             # A dated read ending before the undated read may simply lag.
             # Block use, but let a newer private change settle it before
             # admission. Overlapping evidence requires immediate verification.
