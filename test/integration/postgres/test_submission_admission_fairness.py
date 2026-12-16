@@ -449,6 +449,7 @@ def test_batch_updates_each_connector_snapshot_with_its_own_intents(native):
     swap = MagicMock()
     swap.name, swap.display_name = 'okx_perpetual', 'okx_perpetual'
     swap.account_uid, swap.trading_environment = native.market.account_uid, native.market.trading_environment
+    swap.okx_environment = native.market.okx_environment
     swap.authenticator = SimpleNamespace(api_key='offline-perpetual')
     native.recorder._markets.append(swap)
     native.owner.connectors[swap.name] = swap
