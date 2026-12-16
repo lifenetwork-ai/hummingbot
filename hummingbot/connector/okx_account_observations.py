@@ -153,14 +153,15 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.")
 
 
-def request_wallet_recheck(connector, asset, through_ms):
+def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None):
     """Latch a dispute once. A replay must not keep moving the read-start fence."""
     faults = getattr(connector, 'balance_faults', None)
     if not isinstance(faults, dict):
         return
     previous = faults.get(asset)
-    if not previous or not previous.needs_signed_read or previous.account_ms < through_ms:
-        _request_balance_verification(connector, asset, None, through_ms, require_signed=True)
+    if (not previous or not previous.needs_signed_read or previous.account_ms < through_ms
+            or previous.currency_ms < (currency_ms or 0)):
+        _request_balance_verification(connector, asset, currency_ms, through_ms, require_signed=True)
 
 
 def _confirm_wallet(connector):
@@ -362,7 +363,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         raise ValueError('Invalid currencies in OKX account balance snapshot')
     confirmed = {}
     conflicts = {}
-    disputed_omissions = set()
+    signed_rechecks = {}
     for detail in details:
         asset = detail['ccy']
         # Never rewind a currency already confirmed by a signed read. Retain
@@ -379,7 +380,9 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             accepted = _merge_balance_detail(connector, detail, private=False, snapshot_ms=snapshot_ms,
                                              concurrent=private_may_be_newer(asset), rechecking=fault is not None)
         except _CoveredBalanceConflict:
-            conflicts[asset] = (None, None)  # Require a fresh signed read in both receipt orders.
+            # Keep the staged currency time. A rejected replay cannot advance
+            # it, and a missing account clock cannot erase a same-ms tie.
+            signed_rechecks[asset] = confirmed_currency_ms(connector, asset)
             continue
         except _BalanceConflict:
             # Keep sibling rows atomic and publish the fault with the staged wallet.
@@ -403,7 +406,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             continue
         if snapshot_ms and confirmed_ms == snapshot_ms and _contradicts_omission(observations[asset]):
             # Remove the engine balance, but the omission cannot establish zero yet.
-            disputed_omissions.add(asset)
+            signed_rechecks[asset] = None
         connector._account_balances.pop(asset, None)
         connector._account_available_balances.pop(asset, None)
         observations.pop(asset, None)
@@ -429,8 +432,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     live.balance_snapshot = connector.balance_snapshot
     for asset, (stamp, account_ms) in conflicts.items():
         _request_balance_verification(live, asset, stamp, account_ms)
-    for asset in disputed_omissions:
-        request_wallet_recheck(live, asset, snapshot_ms)
+    for asset, currency_ms in signed_rechecks.items():
+        request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms)
     _confirm_wallet(live)
     _observe_wallet(live)
     _notify_balance_update(live)
@@ -615,10 +618,11 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
                 # Stage the signed row, but do not let it fund an order or
                 # confirm a fill until a subsequent signed read resolves it.
                 conflict = True
+            elif not private:
+                # Stage the same signed recheck as a WS replay arriving after REST.
+                raise _CoveredBalanceConflict('Conflicting REST and wallet evidence')
             elif covered:
-                if not private:
-                    raise _CoveredBalanceConflict('Undated account read conflicts with signed wallet')
-                request_wallet_recheck(connector, asset, replay_bound)
+                request_wallet_recheck(connector, asset, replay_bound, currency_ms=confirmed_ms)
             else:
                 raise _BalanceConflict('Conflicting same-ms OKX wallet values')
         if snapshot_ms is None:

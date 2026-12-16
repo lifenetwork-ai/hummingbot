@@ -2,7 +2,12 @@
 import time
 from dataclasses import replace
 from decimal import Decimal
-from test.hummingbot.connector.test_okx_account_observations import cash, private_account_update, read_wallet
+from test.hummingbot.connector.test_okx_account_observations import (
+    cash,
+    interleave_wallet,
+    private_account_update,
+    read_wallet,
+)
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import observe_account
 from test.integration.postgres.test_mm_joint_send_readiness import jointly_ready
 from test.integration.postgres.test_ownership import assistant, owned as _owned
@@ -546,7 +551,8 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
 @pytest.mark.parametrize('both', [False, True], ids=['one-controller', 'both'])
-@pytest.mark.parametrize('evidence', ['empty', 'funded', 'regressed', 'covered-replay', 'new-change'])
+@pytest.mark.parametrize('evidence', ['empty', 'funded', 'regressed', 'covered-replay', 'new-change',
+                                      'tie-before', 'tie-during', 'tie-after'])
 def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch, side, venue, both, evidence):
     host, controller, connector, entry, order, data = prepare_opening(owned, venue, side)
     rest, transport = assistant()
@@ -572,13 +578,20 @@ def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch,
         local, peer = (spot, swap) if venue == 'okx' else (swap, spot)
         asset = base if venue == 'okx' and side == TradeType.SELL else quote
         amounts = {base: 500, quote: 10000}
-        if evidence in ('covered-replay', 'new-change'):
-            # The account clock disappears between the signed zero and a
-            # funded frame. Only a change after the signed read may fund entry.
-            await read_wallet(peer, stamp - 350, *(cash(k, v, stamp - 350) for k, v in amounts.items()))
+        if evidence.startswith('tie-') or evidence in ('covered-replay', 'new-change'):
+            initial = [cash(k, v, stamp - 350) for k, v in amounts.items()]
+            await read_wallet(peer, stamp - 350, *initial)
             rows = [cash(k, 0 if k == asset else v, stamp - 200) for k, v in amounts.items()]
-            await read_wallet(local, stamp, *rows)
-            await read_wallet(local, '', *rows)
+            if evidence.startswith('tie-'):
+                # A later funded WS tick cannot settle a same-ms REST/WS dispute.
+                await read_wallet(local, stamp - 350, *initial)
+                frame = dict(uTime=str(stamp - 200), details=[cash(asset, amounts[asset], stamp - 200)])
+                await interleave_wallet(local, evidence.removeprefix('tie-'), dict(uTime=str(stamp), details=rows), frame)
+                assert asset in local.balance_faults
+            else:
+                # After a clockless retry, only a genuinely newer change can fund entry.
+                await read_wallet(local, stamp, *rows)
+                await read_wallet(local, '', *rows)
             tick = stamp - 100 if evidence == 'covered-replay' else stamp + 1
             await private_account_update(local, dict(uTime=str(tick), details=[cash(asset, amounts[asset], tick)]))
             use_wallet(connector, local)

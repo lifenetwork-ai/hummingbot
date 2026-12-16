@@ -1135,27 +1135,42 @@ async def test_equity_order_matrix_including_signed_recheck(connector, arrival, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
 @pytest.mark.parametrize('field', ['cashBal', 'availBal', 'eq', 'availEq', 'frozen'])
-async def test_tied_cash_and_collateral_conflicts_require_signed_confirmation(connector, arrival, field):
+@pytest.mark.parametrize('newer_ws', [False, True])
+async def test_tied_cash_and_collateral_conflicts_require_signed_confirmation(connector, arrival, field, newer_ws):
     if field == 'frozen':
         field = 'ordFrozen' if connector.name == 'okx_perpetual' else 'frozenBal'
     signed = cash('USDT', 50, 1200)
     frame = dict(uTime='1200', details=[{**signed, field: '1'}])
 
-    async def read(**kwargs):
-        if arrival == 'during':
-            await private_account_update(connector, frame)
-        return dict(code='0', data=[dict(uTime='1200', details=[signed])])
-
-    if arrival == 'before':
-        await private_account_update(connector, frame)
-    connector._api_get = connector._api_request = read
-    await connector._update_balances()
-    if arrival == 'after':
-        await private_account_update(connector, frame)
+    await interleave_wallet(connector, arrival, dict(uTime='1200', details=[signed]), frame)
     assert not admission_balance(connector, 'USDT').trusted
     assert admission_balance(connector, 'USDT').frozen_collateral() is None
-    await read_wallet(connector, 1300, signed)
-    assert available_quote(connector) == 50
+    assert connector._poll_notifier.full_poll
+    if newer_ws:
+        signed = cash('USDT', 80, 1300)
+        await private_account_update(connector, dict(uTime='1300', details=[signed, cash('BTC', 2, 1300)]))
+        assert admission_balance(connector, 'BTC').trusted
+        assert not admission_balance(connector, 'USDT').covers(1.25)
+        assert_quote_blocked(connector)
+        await read_wallet(connector, '', signed)
+        assert_quote_blocked(connector)
+    await read_wallet(connector, 1400, signed)
+    assert available_quote(connector) == (80 if newer_ws else 50)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('account_ms', ['', 1200])
+@pytest.mark.parametrize('arrival', ['before', 'during'])
+async def test_tied_rest_dispute_cannot_be_settled_by_regressed_currency_time(connector, account_ms, arrival):
+    await interleave_wallet(connector, arrival, dict(uTime=account_ms, details=[cash('BTC', 0, 1100)]),
+                            dict(uTime='1100', details=[cash('BTC', 90, 1100)]))
+    assert not admission_balance(connector, 'BTC').trusted
+    # A newer account envelope carrying an older currency row still cannot
+    # resolve the tie, even when the amount agrees with the private frame.
+    await read_wallet(connector, 1300, cash('BTC', 90, 1000))
+    assert not admission_balance(connector, 'BTC').trusted
+    await read_wallet(connector, 1400, cash('BTC', 90, 1100))
+    assert admission_balance(connector, 'BTC').spendable(spot=True) == 90
 
 
 async def interleave_wallet(connector, arrival, signed, frame):
