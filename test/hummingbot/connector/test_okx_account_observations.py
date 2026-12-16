@@ -682,6 +682,97 @@ async def test_conflicting_private_wallet_rows_block_in_either_order(connector, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('baseline', ['private', 'signed', 'omitted'])
+@pytest.mark.parametrize('change', ['replay', 'cashBal', 'availBal', 'eq', 'availEq', 'frozen', 'envelope'])
+async def test_private_conflict_during_signed_recheck(connector, baseline, change):
+    initial = cash('USDT', 10, 1100)
+    if baseline == 'private':
+        await private_account_update(connector, dict(uTime='1100', details=[initial]))
+    elif baseline == 'signed':
+        await read_wallet(connector, 1100, initial)
+    else:
+        await read_wallet(connector, 1100)
+
+    row = cash('USDT', 11, 1100)
+    await private_account_update(connector, dict(uTime='1100', details=[row]))
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+    connector._poll_notifier.clear()  # The poller has started servicing this fault.
+
+    repeated = row.copy()
+    if change == 'frozen':
+        repeated['frozenBal' if connector.name == 'okx' else 'ordFrozen'] = '1'
+    elif change not in ('replay', 'envelope'):
+        repeated[change] = '9'
+    frame = dict(uTime='1200' if change == 'envelope' else '1100', details=[repeated])
+    signed = cash('USDT', 12, 1300)
+    await interleave_wallet(connector, 'during', dict(uTime='1300', details=[signed]), frame)
+    if change == 'replay':
+        assert available_quote(connector) == 12
+        assert not connector._poll_notifier.full_poll
+    else:
+        assert_quote_blocked(connector)
+        assert connector._poll_notifier.full_poll
+        await read_wallet(connector, 1300, signed)
+        assert available_quote(connector) == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('row,stamp', [
+    (cash('USDT', 'NaN', 1100), '1100'),
+    (cash('USDT', 11, 1100), ''),
+    (cash('USDT', 11, ''), '1100'),
+])
+async def test_unidentifiable_private_conflict_still_requires_new_read(connector, row, stamp):
+    await private_account_update(connector, dict(uTime='1100', details=[cash('USDT', 10, 1100)]))
+    frame = dict(uTime=stamp, details=[row])
+    await private_account_update(connector, frame)
+    assert_quote_blocked(connector)
+    signed = cash('USDT', 12, 1100)
+    await interleave_wallet(connector, 'during', dict(uTime='1300', details=[signed]), frame)
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1300, signed)
+    assert available_quote(connector) == 12
+
+
+@pytest.mark.asyncio
+async def test_private_conflict_survives_failed_read_without_replaying_poll(connector, caplog):
+    await private_account_update(connector, dict(uTime='1100', details=[cash('BTC', 10, 1100)]))
+    frame = dict(uTime='1100', details=[cash('BTC', 11, 1100)])
+    await private_account_update(connector, frame)
+    connector._poll_notifier.clear()
+
+    async def failed_read():
+        await private_account_update(connector, frame)
+        raise IOError('offline')
+
+    with pytest.raises(IOError, match='offline'):
+        await okx_account_observations.refresh_account_balances(connector, failed_read())
+    assert not admission_balance(connector, 'BTC').trusted
+    assert connector._get_poll_interval(0) == connector.SHORT_POLL_INTERVAL
+    await interleave_wallet(connector, 'during', dict(uTime='1300', details=[cash('BTC', 12, 1300)]), frame)
+    assert admission_balance(connector, 'BTC').spendable(spot=True) == 12
+    assert not connector._poll_notifier.full_poll
+    assert [record.reason_code for record in caplog.records
+            if getattr(record, 'event', None) == 'okx_wallet_recheck'] == ['wallet_private_tie']
+
+
+@pytest.mark.asyncio
+async def test_repeated_malformed_frozen_amount_cannot_resolve_signed_omission(connector):
+    await read_wallet(connector, 1100)
+    row = dict(cash('USDT', 11, 1100), frozenBal='NaN', ordFrozen='NaN')
+    frame = dict(uTime='1100', details=[row])
+    await private_account_update(connector, frame)
+    assert_quote_blocked(connector)
+    await interleave_wallet(connector, 'during', dict(uTime='1300', details=[]), frame)
+    assert_quote_blocked(connector)
+    await private_account_update(connector, dict(uTime='1400', details=[cash('USDT', 20, 1400)]))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1500)
+    assert available_quote(connector) == 0
+
+
+@pytest.mark.asyncio
 async def test_identical_private_replay_does_not_renew_cash(connector):
     await private_account_update(connector, dict(details=[cash('USDT', 10, 1100)]))
     first = connector.account_balance_observations['USDT']

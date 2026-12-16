@@ -54,6 +54,9 @@ class BalanceSnapshot:
             return _CurrencyGuard(self.confirmed_times[asset], self.venue_ms)
         return self.retained_guards.get(asset)
 
+    def ties_omission(self, asset, currency_ms):
+        return currency_ms is not None and currency_ms == self.venue_ms and asset not in self.currencies
+
     def replay_bound(self, asset, currency_ms, change_ms):
         """A replay requires rechecking at least through the original account time."""
         guard = self.currency_guard(asset)
@@ -85,6 +88,7 @@ class _BalanceFault(NamedTuple):
     received_ns: int
     needs_signed_read: bool
     bounded_private: bool
+    private_conflict: tuple | None = None
 
 
 class _BalanceConflict(ValueError):
@@ -133,7 +137,8 @@ def _currency(detail):
     return asset if isinstance(asset, str) and asset and asset.strip() == asset else None
 
 
-def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bounded_private=False, require_signed=False):
+def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bounded_private=False, require_signed=False,
+                private_conflict=None):
     faults = connector.balance_faults
     previous = faults.get(asset)
     if asset in (None, 'USDT'):
@@ -143,14 +148,32 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
                                   monotonic_ns(), needs_signed_read,
-                                  bounded_private and (previous is None or previous.bounded_private))
+                                  bounded_private and (previous is None or previous.bounded_private), private_conflict)
 
 
-def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False):
+def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
+                                  reason='wallet_invalid_row', private_conflict=None):
     _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms,
-                bounded_private=bounded_private, require_signed=require_signed)
+                bounded_private=bounded_private, require_signed=require_signed, private_conflict=private_conflict)
     connector._poll_notifier.set()
-    connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.")
+    connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
+                               extra=dict(event='okx_wallet_recheck', reason_code=reason))
+
+
+def _request_private_recheck(connector, details, event_ms, native_ms, *, reason, signed_through=None, floor_ms=None):
+    """Only an identical dated conflict may reuse the pending read, never just a timestamp."""
+    key = None
+    if (native_ms and event_ms and native_ms <= event_ms
+            and all(isinstance(v, (str, int, bool, type(None))) for v in details.values())):
+        # Keep one immutable row per disputed currency. A different fault replaces it.
+        key = (reason, signed_through, floor_ms, event_ms, frozenset((k, type(v), v) for k, v in details.items()))
+        previous = connector.balance_faults.get(details['ccy'])
+        if previous and previous.private_conflict == key:
+            return
+    signed = signed_through is not None
+    _request_balance_verification(connector, details['ccy'], floor_ms if signed else native_ms,
+                                  signed_through if signed else event_ms, require_signed=signed,
+                                  reason=reason, private_conflict=key)
 
 
 def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None):
@@ -161,7 +184,8 @@ def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None):
     previous = faults.get(asset)
     if (not previous or not previous.needs_signed_read or previous.account_ms < through_ms
             or previous.currency_ms < (currency_ms or 0)):
-        _request_balance_verification(connector, asset, currency_ms, through_ms, require_signed=True)
+        _request_balance_verification(connector, asset, currency_ms, through_ms, require_signed=True,
+                                      reason='wallet_signed_dispute')
 
 
 def _confirm_wallet(connector):
@@ -431,7 +455,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     live.frozen_quote_observation = connector.frozen_quote_observation
     live.balance_snapshot = connector.balance_snapshot
     for asset, (stamp, account_ms) in conflicts.items():
-        _request_balance_verification(live, asset, stamp, account_ms)
+        _request_balance_verification(live, asset, stamp, account_ms, reason='wallet_snapshot_conflict')
     for asset, currency_ms in signed_rechecks.items():
         request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms)
     _confirm_wallet(live)
@@ -469,8 +493,11 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
         if asset is None:
             raise ValueError("Missing currency")
         accepted = _merge_balance_detail(connector, detail, private=True, event_ms=event_ms)
-    except (KeyError, TypeError, ValueError, ArithmeticError):
-        _request_balance_verification(connector, asset, venue_update_ms(detail) if asset else None, event_ms)
+    except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+        reason = 'wallet_ambiguous_time' if isinstance(exc, _BalanceConflict) else 'wallet_invalid_row'
+        native_ms = venue_update_ms(detail) if asset else None
+        _request_balance_verification(connector, asset, native_ms, event_ms, reason=reason,
+                                      require_signed=connector.balance_snapshot.ties_omission(asset, native_ms))
         return False
     fault = connector.balance_faults.get(asset)
     if (accepted and fault and not fault.needs_signed_read
@@ -564,21 +591,22 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
             # a signed omission. Invalidate that omission before any stale-frame return.
             raise ValueError('Unverified OKX wallet currency')
         private_tie = private and event_ms is not None and event_ms == undated_through
+        if private and event_ms is not None and event_ms == confirmed_ms:
+            raise _BalanceConflict('Undated OKX wallet row tied with a dated change')
         undated_through = max(undated_through, previous_ms or 0, snapshot.venue_ms)
     if undated_through:
         observed_ms = snapshot_ms or native_ms or event_ms or 0
         if (observed_ms < undated_through or
                 observed_ms == undated_through and not private_tie and (native_ms is None or snapshot_ms is None)):
             return False
+    omission_tie = False
     if asset not in connector.account_balance_observations:
         absent_through = max(previous_ms or 0, snapshot.venue_ms)
         present_at = native_ms if native_ms is not None else snapshot_ms
-        if (private and native_ms and native_ms == snapshot.venue_ms and asset not in snapshot.currencies
-                and _contradicts_omission(_wallet_fields(details))):
-            request_wallet_recheck(connector, asset, native_ms)
-            return False
-        if absent_through and (present_at is None or present_at < absent_through or
-                               present_at == absent_through and (snapshot_ms or 0) <= absent_through):
+        omission_tie = private and snapshot.ties_omission(asset, native_ms)
+        if not omission_tie and absent_through and (
+                present_at is None or present_at < absent_through or
+                present_at == absent_through and (snapshot_ms or 0) <= absent_through):
             return False
     observation = _wallet_fields(details)
     total, available = observation['equity'], observation['available_equity']
@@ -591,6 +619,11 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     frozen = None
     if asset == 'USDT':
         frozen = _wallet_amount(details.get('ordFrozen')) if connector.name == 'okx_perpetual' else frozen_balance
+    if omission_tie:
+        if _contradicts_omission(observation):
+            _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_omission_conflict',
+                                     signed_through=native_ms)
+        return False
     frozen_observation = (frozen, native_ms) if frozen is not None and native_ms else None
     replay_bound = snapshot.replay_bound(asset, confirmed_ms, native_ms) if snapshot_ms is None else None
     if (private and replay_bound and native_ms == previous_ms and (event_ms or 0) <= replay_bound
@@ -622,9 +655,10 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
                 # Stage the same signed recheck as a WS replay arriving after REST.
                 raise _CoveredBalanceConflict('Conflicting REST and wallet evidence')
             elif covered:
-                request_wallet_recheck(connector, asset, replay_bound, currency_ms=confirmed_ms)
+                _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_signed_conflict',
+                                         signed_through=replay_bound, floor_ms=confirmed_ms)
             else:
-                raise _BalanceConflict('Conflicting same-ms OKX wallet values')
+                _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_private_tie')
         if snapshot_ms is None:
             _notify_balance_update(connector)
             return False  # A replay cannot renew freshness or confirm a fill.
@@ -646,7 +680,8 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     if private and native_ms is None:
         # The envelope bounds this change but cannot establish its order
         # against a signed response. Preserve it for display until verified.
-        _request_balance_verification(connector, asset, None, event_ms, bounded_private=True)
+        _request_balance_verification(connector, asset, None, event_ms, bounded_private=True,
+                                      reason='wallet_missing_currency_time')
         return False
     return True
 
