@@ -449,7 +449,7 @@ def test_terminal_proof_backfills_actual_fills_then_releases_only_unfilled_remai
 
 @pytest.mark.parametrize('expires', [False, True], ids=['drains', 'deadline'])
 @pytest.mark.usefixtures('concurrent_sql_workers')
-def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeypatch, expires, run_test_worker):
+def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeypatch, expires):
     from test.integration.postgres.test_ownership import reconciliation_core
 
     from hummingbot.cli.service import ServiceHost
@@ -476,7 +476,8 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
     host.owner, host.hb, host.running = owner, SimpleNamespace(trading_core=core), True
     owner._on_halt_pending = host._observer_wakeup.set
     checkpoint_contended = asyncio.Event()
-    committing_fill, release_fill = threading.Event(), threading.Event()
+    committing_fill = owned.loop.create_future()
+    release_fill = threading.Event()
     fill_connection = None
     original_write = owner._drain_recovery_write
     clock = owned.loop.time
@@ -489,15 +490,17 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
             checkpoint_contended.set()
         return result
 
-    def identify_fill(connection, cursor, statement, *args):
+    def identify_fill(connection, cursor, statement, parameters, context, executemany):
         nonlocal fill_connection
-        if statement.startswith('INSERT INTO trade_fills'):
+        if context.isinsert and context.compiled.statement.table.name == TradeFill.__tablename__:
             fill_connection = connection
 
     def hold_fill_commit(connection):
+        nonlocal fill_connection
         if connection is fill_connection:
-            committing_fill.set()
-            assert release_fill.wait(5)
+            fill_connection = None
+            owned.loop.call_soon_threadsafe(committing_fill.set_result, None)
+            assert release_fill.wait(5), 'Test did not release the fill transaction'
 
     async def shutdown(**kwargs):
         with owned.manager.get_new_session() as db:
@@ -517,7 +520,14 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
         assert outflow is not None
         stop = None
         try:
-            assert await run_test_worker(committing_fill.wait, 3)
+            # Reconciliation has its own bounded proof timeout. Stop's deadline
+            # starts only once the recorder actually holds the transaction.
+            done, _ = await asyncio.wait({committing_fill, outflow}, return_when=asyncio.FIRST_COMPLETED)
+            if outflow in done:
+                await outflow  # Surface an unexpected exception before inspecting handled failures.
+                guard = owner.spot_outflow
+                pytest.fail(f'Outflow ended before fill commit: reason={guard.reason_code}, '
+                            f'stage={guard.terminal_stages}, failures={guard.terminal_failures}')
             host.strategy_stop(mm_drawdown_reason='drawdown_global_limit')
             stop = asyncio.create_task(host.stop_core())
             await asyncio.wait_for(checkpoint_contended.wait(), 3)
@@ -541,13 +551,13 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
             release_fill.set()
             await asyncio.gather(outflow, *([stop] if stop is not None else []), return_exceptions=True)
 
-    event.listen(owned.engine, 'before_cursor_execute', identify_fill)
+    event.listen(owned.engine, 'after_cursor_execute', identify_fill)
     event.listen(owned.engine, 'commit', hold_fill_commit)
     try:
         owned.loop.run_until_complete(exercise())
     finally:
         event.remove(owned.engine, 'commit', hold_fill_commit)
-        event.remove(owned.engine, 'before_cursor_execute', identify_fill)
+        event.remove(owned.engine, 'after_cursor_execute', identify_fill)
 
     assert core.shutdown.await_count == int(not expires)
     with owned.manager.get_new_session() as db:
