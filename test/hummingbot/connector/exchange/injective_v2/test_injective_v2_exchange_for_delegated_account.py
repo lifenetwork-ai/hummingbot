@@ -4,7 +4,11 @@ import json
 from collections import OrderedDict
 from decimal import Decimal
 from functools import partial
-from test.hummingbot.connector.exchange.injective_v2.programmable_query_executor import ProgrammableQueryExecutor
+from test.hummingbot.connector.exchange.injective_v2.programmable_query_executor import (
+    ProgrammableQueryExecutor,
+    wait_for_order_creation,
+    wait_for_order_failures,
+)
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from unittest.mock import AsyncMock, patch
 
@@ -917,7 +921,11 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
             creation_transaction_hash=response["txhash"]
         )
 
-        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
+        await wait_for_order_creation(
+            self.exchange, request_sent_event, buy_order_to_create_in_flight.client_order_id,
+            sell_order_to_create_in_flight.client_order_id,
+        )
+        mock_queue.get.assert_awaited_once()
 
         self.assertEqual(2, len(orders))
         self.assertEqual(2, len(self.exchange.in_flight_orders))
@@ -926,11 +934,6 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         real_buy_order = self.exchange.in_flight_orders[buy_order_to_create_in_flight.client_order_id]
         self.assertIn(sell_order_to_create_in_flight.client_order_id, self.exchange.in_flight_orders)
         real_sell_order = self.exchange.in_flight_orders[sell_order_to_create_in_flight.client_order_id]
-
-        for i in range(3):
-            if (not real_buy_order.exchange_order_id_update_event.is_set()
-                    or not real_sell_order.exchange_order_id_update_event.is_set()):
-                await asyncio.sleep(0.5)
 
         self.assertEqual(
             buy_order_to_create_in_flight.creation_transaction_hash,
@@ -1021,7 +1024,11 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
             creation_transaction_hash=response["txhash"]
         )
 
-        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
+        await wait_for_order_creation(
+            self.exchange, request_sent_event, buy_order_to_create_in_flight.client_order_id,
+            sell_order_to_create_in_flight.client_order_id,
+        )
+        mock_queue.get.assert_awaited_once()
 
         self.assertEqual(2, len(orders))
         self.assertEqual(2, len(self.exchange.in_flight_orders))
@@ -1030,11 +1037,6 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         real_buy_order = self.exchange.in_flight_orders[buy_order_to_create_in_flight.client_order_id]
         self.assertIn(sell_order_to_create_in_flight.client_order_id, self.exchange.in_flight_orders)
         real_sell_order = self.exchange.in_flight_orders[sell_order_to_create_in_flight.client_order_id]
-
-        for i in range(3):
-            if (not real_buy_order.exchange_order_id_update_event.is_set()
-                    or not real_sell_order.exchange_order_id_update_event.is_set()):
-                await asyncio.sleep(0.5)
 
         self.assertEqual(
             buy_order_to_create_in_flight.creation_transaction_hash,
@@ -1065,16 +1067,13 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         self.exchange._data_source._query_executor._send_transaction_responses = mock_queue
 
         order_id = self.place_buy_order()
-        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
+        await wait_for_order_creation(self.exchange, request_sent_event, order_id)
+        mock_queue.get.assert_awaited_once()
 
         self.assertEqual(1, len(self.exchange.in_flight_orders))
         self.assertIn(order_id, self.exchange.in_flight_orders)
 
         order = self.exchange.in_flight_orders[order_id]
-
-        for i in range(3):
-            if not order.exchange_order_id_update_event.is_set():
-                await asyncio.sleep(0.5)
 
         self.assertEqual(response["txhash"], order.creation_transaction_hash)
 
@@ -1098,16 +1097,13 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         self.exchange._data_source._query_executor._send_transaction_responses = mock_queue
 
         order_id = self.place_sell_order()
-        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
+        await wait_for_order_creation(self.exchange, request_sent_event, order_id)
+        mock_queue.get.assert_awaited_once()
 
         self.assertEqual(1, len(self.exchange.in_flight_orders))
         self.assertIn(order_id, self.exchange.in_flight_orders)
 
         order = self.exchange.in_flight_orders[order_id]
-
-        for i in range(3):
-            if order.current_state == OrderState.PENDING_CREATE:
-                await asyncio.sleep(0.5)
 
         self.assertEqual(response["txhash"], order.creation_transaction_hash)
 
@@ -1146,16 +1142,13 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         ).result_price
 
         order_id = self.place_buy_order(amount=order_amount, price=None, order_type=OrderType.MARKET)
-        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
+        await wait_for_order_creation(self.exchange, request_sent_event, order_id)
+        mock_queue.get.assert_awaited_once()
 
         self.assertEqual(1, len(self.exchange.in_flight_orders))
         self.assertIn(order_id, self.exchange.in_flight_orders)
 
         order = self.exchange.in_flight_orders[order_id]
-
-        for i in range(3):
-            if not order.exchange_order_id_update_event.is_set():
-                await asyncio.sleep(0.5)
 
         self.assertEqual(response["txhash"], order.creation_transaction_hash)
         self.assertEqual(expected_price_for_volume, order.price)
@@ -1195,16 +1188,13 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         ).result_price
 
         order_id = self.place_sell_order(amount=order_amount, price=None, order_type=OrderType.MARKET)
-        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
+        await wait_for_order_creation(self.exchange, request_sent_event, order_id)
+        mock_queue.get.assert_awaited_once()
 
         self.assertEqual(1, len(self.exchange.in_flight_orders))
         self.assertIn(order_id, self.exchange.in_flight_orders)
 
         order = self.exchange.in_flight_orders[order_id]
-
-        for i in range(3):
-            if order.current_state == OrderState.PENDING_CREATE:
-                await asyncio.sleep(0.5)
 
         self.assertEqual(response["txhash"], order.creation_transaction_hash)
         self.assertEqual(expected_price_for_volume, order.price)
@@ -1229,11 +1219,8 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         self.exchange._data_source._query_executor._send_transaction_responses = mock_queue
 
         order_id = self.place_buy_order()
-        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
-
-        for i in range(3):
-            if order_id in self.exchange.in_flight_orders:
-                await asyncio.sleep(0.5)
+        await wait_for_order_failures(self.order_failure_logger, request_sent_event, order_id)
+        mock_queue.get.assert_awaited_once()
 
         self.assertNotIn(order_id, self.exchange.in_flight_orders)
 
@@ -1276,11 +1263,8 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         self.exchange._data_source._query_executor._send_transaction_responses = mock_queue
 
         order_id = self.place_buy_order()
-        await asyncio.wait_for(request_sent_event.wait(), timeout=1)
-
-        for i in range(3):
-            if order_id in self.exchange.in_flight_orders:
-                await asyncio.sleep(0.5)
+        await wait_for_order_failures(self.order_failure_logger, request_sent_event, order_id_for_invalid_order, order_id)
+        mock_queue.get.assert_awaited_once()
 
         self.assertNotIn(order_id_for_invalid_order, self.exchange.in_flight_orders)
         self.assertNotIn(order_id, self.exchange.in_flight_orders)

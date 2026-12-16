@@ -6,6 +6,23 @@ from pyinjective.core.token import Token
 from pyinjective.proto.injective.stream.v2 import query_pb2 as chain_stream_query
 
 from hummingbot.connector.exchange.injective_v2.injective_query_executor import BaseInjectiveQueryExecutor
+from hummingbot.core.event.events import MarketOrderFailureEvent
+
+
+async def wait_for_order_creation(exchange, request_sent, *order_ids):
+    """The batch TX hash is recorded before the exchange assigns order IDs or opens orders."""
+    async with asyncio.timeout(5):
+        await request_sent.wait()
+        for order_id in order_ids:
+            await exchange.in_flight_orders[order_id].get_creation_transaction_hash()
+
+
+async def wait_for_order_failures(logger, request_sent, *order_ids):
+    """A local rule rejection can precede the submitted order's failure."""
+    async with asyncio.timeout(5):
+        await request_sent.wait()
+        while not set(order_ids).issubset(event.order_id for event in logger.event_log):
+            await logger.wait_for(MarketOrderFailureEvent)
 
 
 class ProgrammableQueryExecutor(BaseInjectiveQueryExecutor):
