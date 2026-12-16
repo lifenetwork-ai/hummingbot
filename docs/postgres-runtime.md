@@ -485,13 +485,25 @@ without making its potential quote proceeds available.
 All new BUY and Perpetual mutations remain paused. Unknown client IDs survive
 Stop and owner handoff. Neither 50013 nor 51603 releases their reservations.
 
-Each admission check captures one immutable balance per connector and currency.
-Dispatch captures balances again after the send marker commits. For OKX Spot,
-the spending ceiling is the lowest of the engine limit, cash balance and
-available cash. Perpetual orders use the margin limit. Admission and frozen
+Each synchronous proposal or admission check captures one immutable balance
+per connector and currency. Inventory, fill handoff and spending checks in
+the same decision share that evidence. Each native order gate starts fresh,
+including dispatch after the send marker commits. For OKX Spot, the spending
+ceiling is the lowest of the engine limit, cash balance and available cash.
+The inventory cap uses the greater of the base asset's engine total and cash
+balance, plus outstanding BUY reservations. Perpetual orders use the margin
+limit. Admission and frozen
 collateral require a balance observed within two normal long poll intervals
 (currently 240 seconds). Scoped SELL admission retains its stricter five-second
 limit against the owner clock.
+
+Wallet evidence has three states. A fresh trusted row is `VERIFIED` and its
+amounts still have to satisfy the operation's checks. `VERIFIED_ZERO` requires
+a fresh, dated, signed full wallet read that omitted the currency. A missing
+row without that proof is `UNKNOWN` and blocks new quotes requiring it.
+An undated private row arriving after a confirmed omission triggers verification
+if its account timestamp is newer or missing. An undated initial private balance
+can be displayed as stale while the connector requests a signed read.
 
 Invalid private rows and conflicting amounts at the same venue timestamp
 trigger a signed balance read. The affected currency remains visible as
@@ -509,8 +521,7 @@ short poll interval while verification is pending, even when position
 confirmation is already active.
 
 A late local receipt cannot release a cached SELL reservation on its own.
-The currency update
-must cover the execution on OKX. For an equal millisecond, the signed read
+The currency update must cover the execution on OKX. For an equal millisecond, the signed read
 must confirm that currency timestamp and have started after the fill arrived.
 
 The 64-order resident limit still counts active, lost and cached orders

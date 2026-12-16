@@ -22,7 +22,7 @@ from hummingbot.core.engine_diagnostics import (
     trace_runtime,
 )
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
-from hummingbot.core.order_submission_guard import admission_balance
+from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot
 from hummingbot.core.position_scope import validate_initial_positions
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
@@ -977,6 +977,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return actions
 
     @trace_runtime('controller.proposals')
+    @admission_snapshot()
     def determine_executor_actions(self):
         if self.reduction_enabled:
             if self._control_error or not self._session_admitted or not self.processed_data.get('ready') or not self.market_data_provider.ready:
@@ -1157,11 +1158,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return self._reduction_exposure()
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         if self.config.connector_name == "okx":
-            long = Decimal(str(connector.get_balance(self.config.trading_pair.split("-")[0])))
-            # Validate the account observation before positive entry reservations
-            # can mask an invalid negative cash balance.
-            if not long.is_finite() or long < 0:
-                raise ValueError("Invalid account exposure")
+            long = admission_balance(connector, self.config.trading_pair.split("-")[0]).spot_inventory()
             short = Decimal("0")
         else:
             positions = [position for position in connector.account_positions.values()
@@ -1195,6 +1192,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         except (ValueError, ArithmeticError, TypeError):
             return False
 
+    @admission_snapshot()
     def create_actions_proposal(self):
         if self.reduction_enabled:
             return self._create_reduction_actions()
@@ -1860,6 +1858,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         return fresh
 
+    @admission_snapshot()
     def prepare_entry_order(self, original):
         """Refresh a queued first entry before any order identity/intent exists.
 

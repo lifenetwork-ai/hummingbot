@@ -51,7 +51,10 @@ def test_native_close_lost_ack_cold_recovery_reduces_held_leg_and_applies_origin
     direction = 1 if leg == TradeType.BUY else -1
     exchange._perpetual_trading.set_position(exchange._perpetual_trading.position_key('BTC-USDT', venue_side),
                                              VenuePosition('BTC-USDT', venue_side, Decimal(0), Decimal(100), Decimal(2 * direction), Decimal(1)))
-    exchange._account_available_balances['USDT'] = Decimal('1000')
+    # A close still needs verified collateral for its fee at both send gates.
+    exchange._update_balance_from_details(dict(
+        ccy='USDT', cashBal='1000', eq='1000', availBal='1000', availEq='1000',
+        frozenBal='0', ordFrozen='0', uTime=str(int(exchange.current_timestamp * 1000))))
     exchange.position_snapshot_times['BTC-USDT'] = 1000
     # This fixture is a complete hedge snapshot, including the absent other leg.
     opposite_side = PositionSide.SHORT if leg == TradeType.BUY else PositionSide.LONG

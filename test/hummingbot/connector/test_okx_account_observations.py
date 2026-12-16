@@ -414,6 +414,77 @@ async def test_full_balance_snapshot_removes_absent_assets_and_perpetual_fetches
 
 
 @pytest.mark.asyncio
+async def test_failed_identity_lookup_is_rate_limited_and_cannot_bind_different_accounts(connector):
+    peer = SimpleNamespace(account_uid='peer', trading_environment=connector.trading_environment)
+    connector._api_get = AsyncMock(side_effect=[IOError('offline'), dict(code='0', data=[])])
+    await okx_account_observations.observe_account_identity(connector)
+    await okx_account_observations.observe_account_identity(connector)
+    connector._api_get.assert_awaited_once()
+    connector._account_identity_retry_at = 0
+    await okx_account_observations.observe_account_identity(connector)
+    assert getattr(connector, 'account_uid', None) is None
+    connector.account_uid = 'other'
+    with pytest.raises(ValueError, match='binding_mismatch'):
+        okx_account_observations.account_identity({'okx': connector, 'okx_perpetual': peer})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('frame', [None, dict(details={})])
+async def test_malformed_private_frame_requires_signed_wallet(connector, frame):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    okx_account_observations.apply_private_account_update(connector, frame)
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+    await read_wallet(connector, 1200, cash('USDT', 5, 1200))
+    assert available_quote(connector) == 5
+
+
+@pytest.mark.asyncio
+async def test_rejected_or_incomplete_rest_reads_cannot_clear_a_wallet_fault(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    with pytest.raises(ValueError, match='Invalid currencies'):
+        await read_wallet(connector, 1100, cash('USDT', 5, 1100), {})
+    connector._api_get = connector._api_request = AsyncMock(return_value=dict(code='1', msg='offline'))
+    with pytest.raises(IOError, match='offline'):
+        await connector._update_balances()
+    assert_quote_blocked(connector)
+    with pytest.raises(ValueError, match='Incomplete OKX wallet amounts'):
+        await read_wallet(connector, 1200, dict(ccy='USDT', eq='', availEq=''))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1300, cash('USDT', 4, 1300))
+    assert available_quote(connector) == 4
+
+
+@pytest.mark.asyncio
+async def test_omission_cannot_clear_fault_while_newer_private_row_survives(connector):
+    await private_account_update(connector, dict(details=[cash('USDT', 100, 1400)]))
+    await private_account_update(connector, dict(details=[cash('USDT', 'NaN', 1400)]))
+    await read_wallet(connector, 1300)
+    assert connector.get_balance('USDT') == 100
+    assert_quote_blocked(connector)
+
+    async def read(**kwargs):
+        await private_account_update(connector, dict(uTime='1600', details=[cash('USDT', 1, '')]))
+        return dict(code='0', data=[dict(uTime='1500', details=[])])
+
+    connector._api_get = connector._api_request = AsyncMock(side_effect=read)
+    await connector._update_balances()
+    assert connector.get_balance('USDT') == 1
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1700)
+    assert available_quote(connector) == 0
+
+
+@pytest.mark.asyncio
+async def test_undated_omission_cannot_clear_initial_undated_fault(connector):
+    await private_account_update(connector, dict(details=[cash('USDT', 10, '')]))
+    await read_wallet(connector, '')
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1200)
+    assert available_quote(connector) == 0
+
+
+@pytest.mark.asyncio
 async def test_private_account_identity_is_cached_without_exposing_credentials(connector):
     from hummingbot.connector.okx_account_observations import observe_account_identity
     connector._api_get = AsyncMock(return_value={"code": "0", "data": [{"uid": "account-17", "mainUid": "parent-1", "label": "private"}]})
@@ -485,6 +556,36 @@ async def test_signed_confirmation_map_is_immutable(connector):
 def assert_quote_blocked(connector):
     with pytest.raises(ValueError, match='account_balance_unavailable'):
         available_quote(connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('amounts', [(1, 100), (100, 1)])
+async def test_first_unordered_private_rows_never_establish_spendable_cash(connector, amounts):
+    for amount in amounts:
+        await private_account_update(connector, dict(details=[cash('USDT', amount, '')]))
+        assert_quote_blocked(connector)
+        assert connector._poll_notifier.full_poll
+    await read_wallet(connector, 1200, cash('USDT', 4, 1200))
+    assert available_quote(connector) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('amount', ['.5', 'NaN'])
+async def test_reappearance_without_currency_time_revokes_zero_even_during_read(connector, amount):
+    await read_wallet(connector, 1100, cash('BTC', 1, 1100))
+
+    async def read(**kwargs):
+        await private_account_update(connector, dict(uTime='1200', details=[cash('USDT', amount, '')]))
+        return dict(code='0', data=[dict(uTime='1300', details=[cash('BTC', 1, 1300)])])
+
+    connector._api_get = connector._api_request = AsyncMock(side_effect=read)
+    await connector._update_balances()
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+    assert not BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, time.time(), 5)
+    await read_wallet(connector, 1400, cash('BTC', 1, 1400))
+    assert available_quote(connector) == 0
+    assert BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, time.time(), 5)
 
 
 @pytest.mark.asyncio

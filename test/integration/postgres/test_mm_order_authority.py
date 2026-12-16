@@ -1,6 +1,8 @@
 """Exercise controller withdrawal and OKX order terms through the durable send gate."""
 import time
+from dataclasses import replace
 from decimal import Decimal
+from test.hummingbot.connector.test_okx_account_observations import cash, private_account_update, read_wallet
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import observe_account
 from test.integration.postgres.test_mm_joint_send_readiness import jointly_ready
 from test.integration.postgres.test_ownership import assistant, owned as _owned
@@ -9,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_account_observations import BalanceSnapshot, apply_private_account_update
 from hummingbot.connector.okx_order_status import remember_rejected_price
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
@@ -208,8 +211,9 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
     connector.balance_observation_times = {}
     connector._account_equity_version = (0, None)
     connector.account_balance_observations = {
-        token: dict(cash_balance=Decimal('10000'), available_cash=Decimal('10000'), observed_at=time.time())
-        for token in order.trading_pair.split('-')}
+        token: dict(cash_balance=connector.get_balance(token), available_cash=connector.get_available_balance(token),
+                    observed_at=time.time()) for token in order.trading_pair.split('-')}
+    initial = connector.account_balance_observations[asset]['available_cash']
     commit = owned.owner._record_send_attempt
 
     async def change_wallet(*args, **kwargs):
@@ -228,4 +232,62 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
         with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
             owned.loop.run_until_complete(send(rest, data))
     transport.call.assert_not_awaited()
-    assert connector.account_balance_observations[asset]['available_cash'] == (0 if change == 'frozen' else 10000)
+    assert connector.account_balance_observations[asset]['available_cash'] == (0 if change == 'frozen' else initial)
+
+
+@pytest.mark.parametrize('case', [
+    'at_cap', 'cash_at_cap', 'signed_zero', 'stale_zero', 'undated_omission', 'reappears',
+    'invalid_reappearance', 'undated_high_last', 'undated_low_last', 'reconfirmed_zero',
+])
+def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypatch, case):
+    _, controller, connector, entry, order, data = prepare_opening(owned, 'okx', TradeType.BUY)
+    rest, transport = assistant()
+    commit = owned.owner._record_send_attempt
+
+    async def change_wallet(*args, **kwargs):
+        await commit(*args, **kwargs)
+        wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        stamp = int(time.time() * 1000) - 1500
+        asset = order.trading_pair.split('-')[0]
+        base = cash(asset, controller.config.max_base_inventory, stamp)
+        quote = cash('USDT', 10000, stamp)
+        if case in ('undated_high_last', 'undated_low_last'):
+            await private_account_update(wallet, dict(details=[cash(asset, 500, stamp)]))
+            for amount in ([1, 10000] if case == 'undated_high_last' else [10000, 1]):
+                await private_account_update(wallet, dict(details=[cash('USDT', amount, '')]))
+        elif case == 'cash_at_cap':
+            await read_wallet(wallet, stamp, quote, dict(base, eq='500', availEq='500'))
+        elif case in ('at_cap', 'undated_omission'):
+            await read_wallet(wallet, stamp, quote, base)
+            if case == 'undated_omission':
+                await read_wallet(wallet, '', quote)
+        else:
+            await read_wallet(wallet, stamp, quote)
+            if case == 'stale_zero':
+                wallet.balance_snapshot = replace(wallet.balance_snapshot, observed_at=time.time() - 600)
+                await private_account_update(wallet, dict(details=[cash('USDT', 10000, stamp + 500)]))
+            if case in ('reappears', 'invalid_reappearance', 'reconfirmed_zero'):
+                row = dict(base, uTime='')
+                if case == 'invalid_reappearance':
+                    row['availBal'] = 'NaN'
+                await private_account_update(wallet, dict(uTime=str(stamp + 500), details=[row]))
+                if case == 'reconfirmed_zero':
+                    await read_wallet(wallet, stamp + 1000, quote)
+        # Keep the authenticated fixture's order tracker and use the real OKX wallet evidence.
+        for key in ('balance_snapshot', 'balance_faults', 'balance_observation_times',
+                    'account_balance_observations', 'frozen_quote_observation'):
+            setattr(connector, key, getattr(wallet, key))
+        connector.get_balance.side_effect = wallet.get_balance
+        connector.get_available_balance.side_effect = wallet.get_available_balance
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', change_wallet)
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode='json')):
+        owned.owner.before_order(connector, order)
+        if case in ('signed_zero', 'reconfirmed_zero'):
+            owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_awaited_once()
+        else:
+            with pytest.raises(SessionSubmissionBlocked):
+                owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_not_awaited()

@@ -30,12 +30,6 @@ class BalanceSnapshot:
         object.__setattr__(self, 'currencies', frozenset(self.currencies))
         object.__setattr__(self, 'confirmed_times', MappingProxyType(dict(self.confirmed_times)))
 
-    def confirms_zero(self, asset, fill_ms, now, max_age, received_ns):
-        return (asset not in self.currencies and self.observed_at is not None
-                and (fill_ms < self.venue_ms or fill_ms == self.venue_ms and 0 < received_ns < self.read_started_ns)
-                and fill_ms / 1000 <= self.observed_at <= now
-                and now - self.observed_at <= max_age)
-
 
 class _BalanceFault(NamedTuple):
     """A bad currency update, or an unreadable whole wallet (key None)."""
@@ -250,9 +244,11 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         connector._account_balances.pop(asset, None)
         connector._account_available_balances.pop(asset, None)
         observations.pop(asset, None)
-        if snapshot_ms is None and asset_ms is not None:
-            # An undated response can remove the row but cannot disprove a later private update.
-            connector.balance_observation_times[asset] = (asset_ms, None)
+        if snapshot_ms is None:
+            # Removing a row from the engine does not prove the asset was spent.
+            conflicts[asset] = None
+            if asset_ms is not None:
+                connector.balance_observation_times[asset] = (asset_ms, None)
         else:
             connector.balance_observation_times.pop(asset, None)
         if asset == 'USDT':
@@ -302,6 +298,10 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
     except (KeyError, TypeError, ValueError, ArithmeticError):
         _request_balance_verification(connector, asset, venue_update_ms(detail) if asset else None, event_ms)
         return False
+    if accepted and event_ms is None and venue_update_ms(detail) is None:
+        # At startup the first undated value is display-only until a signed read.
+        _request_balance_verification(connector, asset, None, None)
+        return False
     fault = connector.balance_faults.get(asset)
     if (accepted and fault and not fault.needs_signed_read
             and (venue_update_ms(detail) or 0) > max(fault.currency_ms, fault.account_ms)):
@@ -323,11 +323,15 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     undated_through = previous.get('undated_frame_ms', 0)
     private_tie = private and native_ms is not None and native_ms == previous_ms
     if native_ms is None:
+        if private and not previous and event_ms is not None and 0 < snapshot.venue_ms < event_ms:
+            # A new private row without a currency time cannot safely replace
+            # a signed omission. Invalidate that omission before any stale-frame return.
+            raise ValueError('Unverified OKX wallet currency')
         if event_ms is not None and event_ms < connector._account_update_ms:
             return False
         private_tie = private and event_ms is not None and event_ms == undated_through
         undated_through = max(undated_through, previous_ms or 0, snapshot.venue_ms)
-    if undated_through:
+    if undated_through or (private and previous and native_ms is None and event_ms is None):
         observed_ms = snapshot_ms or native_ms or event_ms or 0
         if not observed_ms:
             # Retain the last ordered amounts, but this unorderable receipt can

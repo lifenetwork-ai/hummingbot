@@ -1,0 +1,65 @@
+"""Decision-local observations shared across synchronous quote and order checks."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+
+_admission = ContextVar("order_admission", default=None)
+
+
+@dataclass(slots=True)
+class AdmissionSnapshot:
+    """Observations only. A decision is never cached or shared across gates."""
+    order: object = None
+    controllers: tuple | None = None
+    reductions: dict = field(default_factory=dict)
+    dispatch: bool = False
+    balances: dict | None = field(default_factory=dict)
+
+    def resolve(self, load, connector, pair):
+        if self.controllers is None:
+            self.controllers = tuple(load())
+        return next((value for value in self.controllers
+                     if (value.config.connector_name, value.config.trading_pair) == (connector.name, pair)), None)
+
+    def reduction_for(self, controller):
+        key = controller.config.id
+        if key not in self.reductions:
+            self.reductions[key] = controller._reduction_runtime()
+        return self.reductions[key]
+
+
+@contextmanager
+def admission_snapshot(order=None, *, dispatch=False):
+    """Share a synchronous proposal's reads. Each native order gate always starts fresh."""
+    current = _admission.get()
+    if order is None and not dispatch and current is not None and current.balances is not None:
+        yield current
+        return
+    scope = AdmissionSnapshot(order, dispatch=dispatch)
+    token = _admission.set(scope)
+    try:
+        yield
+    finally:
+        # A task created during a callback may have inherited the context.
+        # Never let it retain a previous decision's observations.
+        scope.order = None
+        scope.controllers = None
+        scope.reductions.clear()
+        scope.balances = None
+        _admission.reset(token)
+
+
+def current_dispatch_order():
+    """Only this exact order is still local inside the synchronous post-marker gate."""
+    scope = _admission.get()
+    return scope.order if scope is not None and scope.dispatch else None
+
+
+def admission_observations(order):
+    scope = _admission.get()
+    return scope if scope is not None and order is not None and scope.order is order else AdmissionSnapshot(order)
+
+
+def current_balance_samples():
+    scope = _admission.get()
+    return scope.balances if scope is not None else None
