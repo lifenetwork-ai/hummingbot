@@ -139,7 +139,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self.position_snapshot_times = {}
         self.position_absence_times = {}
         self._position_event_versions = {}
-        self._position_clock_fault_versions = {}
+        # Pair-wide invalidation requires a complete signed read. Remember only
+        # the latest private change per key while that read is outstanding.
+        self._position_rechecks = {}
         self._position_mode_versions = {}
         self._position_key_versions = {}
         self.position_update_ms = {}
@@ -827,8 +829,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 raise TimeoutError("OKX perpetual position mode changed during reconciliation.")
 
         for (trading_pair, symbol), resp in zip(symbols.items(), responses):
+            raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
             if (trading_pair not in active_pairs
-                    or self._position_clock_fault_versions.get(trading_pair, 0) > versions[trading_pair]
+                    or (trading_pair in self._position_rechecks and raced)
                     or self._position_mode_versions.get(trading_pair) is not mode_versions.get(trading_pair)):
                 if require_snapshot:
                     raise TimeoutError("OKX perpetual position snapshot was superseded.")
@@ -837,7 +840,6 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 self.logger().error(f"Error fetching positions for {trading_pair}")
                 continue
             mode_observation = mode_versions.get(trading_pair)
-            raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
             try:
                 positions = []
                 for row in swap_position_rows(resp):
@@ -862,7 +864,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                             self._recheck_unordered_hedge_quantity(trading_pair, side, key, row, from_read=True)
                 if require_snapshot and (raced or rejected):
                     raise TimeoutError("OKX perpetual position snapshot was superseded.")
-                if mode_observation and mode_observation.awaiting_snapshot and rejected:
+                if trading_pair in self._position_rechecks and rejected:
                     continue
                 if self.position_mode == PositionMode.HEDGE:
                     self._observe_position_absence(trading_pair, positions, key_versions, rejected)
@@ -881,14 +883,15 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             # A pair-wide snapshot requires an uninterrupted full read.
             if raced or rejected:
                 continue
-            for key, position in list(self.account_positions.items()):
-                if position.trading_pair == trading_pair and key not in observed_keys:
-                    self._perpetual_trading.remove_position(key)
-                    self.position_observations.pop(key, None)
-                    self.position_fill_confirmations.pop(key, None)
-                    self._position_key_versions[key] = object()
+            # A pending private open might never have reached account_positions.
+            # Its omission must still fence a replay of that same native trade.
+            known = {key for key, position in self.account_positions.items() if position.trading_pair == trading_pair}
+            known.update(self._position_rechecks.get(trading_pair, ()))
+            for key in known - observed_keys:
+                self._confirm_position_omission(key)
             if mode_observation and mode_observation.awaiting_snapshot:
                 self._position_mode_versions[trading_pair] = mode_observation._replace(awaiting_snapshot=False)
+            self._position_rechecks.pop(trading_pair, None)
             self.position_snapshot_times[trading_pair] = time.time()
 
     def _invalidate_position_mode(self, pair, row, *, from_stream=False):
@@ -907,7 +910,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             self.request_position_refresh()
 
     def _invalidate_position_evidence(self, pair, versions=None):
+        if versions is None:
+            # A local or stream fault supersedes requests already in flight.
+            self._position_event_versions[pair] = self._position_event_versions.get(pair, 0) + 1
         self.position_snapshot_times.pop(pair, None)
+        self._position_rechecks.setdefault(pair, {})
         keys = {key for key, position in self.account_positions.items() if position.trading_pair == pair}
         for side in (PositionSide.LONG, PositionSide.SHORT):
             key = self._perpetual_trading.position_key(pair, side)
@@ -922,6 +929,23 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 # Invalidate freshness and in-flight reads while retaining the
                 # ordering of the last close or unresolved quantity change.
                 self._position_key_versions[key] = previous._replace() if isinstance(previous, HedgeQuantityConflict) else object()
+
+    def _retain_pending_position(self, pair, keys, row):
+        """Order private changes during revalidation without publishing them as proof."""
+        pending = self._position_rechecks[pair]
+        identity = (venue_update_ms(row), self._position_trade_id(row), row.get('pos'))
+        if all(pending.get(key) == identity for key in keys):
+            return
+        if not all(self._accept_position_time(key, row, complete=True) for key in keys):
+            return
+        for key in keys:
+            pending[key] = identity
+            if identity[0] is not None and identity[0] > self.position_update_ms.get(key, 0):
+                # A close/conflict on a previous tick cannot order this tick.
+                self._position_key_versions[key] = object()
+            self._record_position_time(key, row)
+        self._position_event_versions[pair] = self._position_event_versions.get(pair, 0) + 1
+        self.request_position_refresh()
 
     def _position_key(self, pair, side, row):
         key = self._perpetual_trading.position_key(pair, side)
@@ -1061,6 +1085,24 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 return
         self._position_key_versions[key] = object()
 
+    def _confirm_position_omission(self, key):
+        """A signed omission supersedes replays of the last cross or isolated leg."""
+        previous = self._position_key_versions.get(key)
+        prior = self.account_positions.get(key)
+        last_id = self._position_trade_ids.get(key)
+        if isinstance(previous, HedgeQuantityConflict):
+            latest_id = max(previous.trade_id or 0, last_id or 0) or None
+            previous = previous._replace(trade_id=latest_id, confirmed_absent=True)
+        elif self.position_mode == PositionMode.HEDGE and (prior is not None or key in self.position_update_ms):
+            previous = HedgeQuantityConflict(abs(prior.amount) if prior is not None else s_decimal_0, last_id, True)
+        else:
+            previous = object()
+        self._position_key_versions[key] = previous
+        if prior is not None:
+            self._perpetual_trading.remove_position(key)
+        self.position_observations.pop(key, None)
+        self.position_fill_confirmations.pop(key, None)
+
     def _observe_position_absence(self, pair, positions, versions, rejected):
         """Full REST proof for an unchanged absent hedge leg only.
 
@@ -1089,20 +1131,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             else:
                 self.position_absence_times[key] = now
                 if side not in seen:
-                    prior = self.account_positions.get(position_key)
-                    previous = versions.get(position_key)
-                    last_id = self._position_trade_ids.get(position_key)
-                    if isinstance(previous, HedgeQuantityConflict):
-                        previous = previous._replace(trade_id=previous.trade_id or last_id, confirmed_absent=True)
-                    elif prior is not None:
-                        previous = HedgeQuantityConflict(abs(prior.amount), last_id, True)
-                    else:
-                        previous = object()
-                    self._position_key_versions[position_key] = previous
-                if position_key in self.account_positions:
-                    self._perpetual_trading.remove_position(position_key)
-                    self.position_observations.pop(position_key, None)
-                    self.position_fill_confirmations.pop(position_key, None)
+                    self._confirm_position_omission(position_key)
 
     @staticmethod
     def get_position_side(position_msg: Dict[str, Any]) -> PositionSide:
@@ -1141,9 +1170,6 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             if not valid_account_time(position_msg, stamp):
                 # An unorderable push cannot advance a leg or mode clock. Only a read
                 # started after the fault may restore the pair's signed evidence.
-                version = self._position_event_versions.get(trading_pair, 0) + 1
-                self._position_event_versions[trading_pair] = version
-                self._position_clock_fault_versions[trading_pair] = version
                 self._invalidate_position_evidence(trading_pair)
                 self.request_position_refresh()
                 raise ValueError("Invalid OKX position timestamp")
@@ -1155,20 +1181,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 if mode_observation:
                     if mode_observation.venue_ms and (stamp is None or stamp <= mode_observation.venue_ms):
                         return  # A pre-conflict push cannot reopen an absent leg after revalidation.
-                    if mode_observation.awaiting_snapshot:
-                        # A hedge push can fence an older REST result, but cannot itself re-establish hedge mode.
-                        leg = PositionSide.LONG if side == 'long' else PositionSide.SHORT
-                        key = self._position_key(trading_pair, leg, position_msg)
-                        if self._accept_position_time(key, position_msg, complete=True):
-                            self._record_position_time(key, position_msg)
-                            self._position_mode_versions[trading_pair] = mode_observation._replace()
-                            self.request_position_refresh()
-                        return
             changed = ((PositionSide.LONG if side == 'long' else PositionSide.SHORT,)
                        if self.position_mode == PositionMode.HEDGE
                        else (PositionSide.LONG, PositionSide.SHORT))
             keys = {leg: self._position_key(trading_pair, leg, position_msg) for leg in changed}
             try:
+                if trading_pair in self._position_rechecks:
+                    self._retain_pending_position(trading_pair, keys.values(), position_msg)
+                    return
                 for leg, key in keys.items():
                     if not self._accept_position_time(key, position_msg):
                         if self.position_mode == PositionMode.HEDGE:
@@ -1192,15 +1212,17 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             # OKX's symbol shortcut does not initialize instrument metadata.
             # Retain this event on the existing await/lock until cold metadata
             # is available. Record its version first to fence older REST reads.
-            if trading_pair not in self._contract_sizes and Decimal(position_msg["pos"]) != 0:
-                mode_version = self._position_mode_versions.get(trading_pair)
-                await self.trading_pair_symbol_map()
-                if (self._position_mode_versions.get(trading_pair) is not mode_version
-                        or any(self._position_key_versions[key] is not version for key in keys.values())):
-                    return
             try:
+                if trading_pair not in self._contract_sizes and Decimal(position_msg["pos"]) != 0:
+                    self.position_snapshot_times.pop(trading_pair, None)
+                    mode_version = self._position_mode_versions.get(trading_pair)
+                    await self.trading_pair_symbol_map()
+                    if (self._position_mode_versions.get(trading_pair) is not mode_version
+                            or any(self._position_key_versions[key] is not version for key in keys.values())):
+                        return
                 position_side, position = self._parse_position(trading_pair, position_msg)
             except (KeyError, TypeError, ValueError, ArithmeticError):
+                self.position_snapshot_times.pop(trading_pair, None)
                 for key in keys.values():
                     self.position_fill_confirmations.pop(key, None)
                 self.request_position_refresh()

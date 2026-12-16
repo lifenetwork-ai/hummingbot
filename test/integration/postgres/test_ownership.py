@@ -1683,7 +1683,7 @@ def test_perpetual_revalidates_mode_conflict_before_order_admission(owned, signe
 
 
 @pytest.mark.parametrize('arrival', ['owner_read', 'reference_books', 'publish_checkpoint'])
-@pytest.mark.parametrize('amount', ['0', '2'])
+@pytest.mark.parametrize('amount', ['0', '2', 'NaN'])
 def test_okx_perpetual_position_change_is_checked_at_order_admission(owned, monkeypatch, arrival, amount):
     class ReadyOKX(OkxPerpetualDerivative):
         @property
@@ -1709,7 +1709,14 @@ def test_okx_perpetual_position_change_is_checked_at_order_admission(owned, monk
         nonlocal injected
         assert not injected and not owner.allow_new_orders and 'BTC-USDT' in connector.position_snapshot_times
         injected = True
-        await connector._process_account_position_event(late)
+        if amount == 'NaN':
+            # The listener catches the parse failure. A fresh signed read must
+            # discover the unrecorded position before the owner opens admission.
+            with pytest.raises(ValueError):
+                await connector._process_account_position_event(late)
+            connector._api_get.return_value = dict(code='0', data=[dict(late, pos='2')])
+        else:
+            await connector._process_account_position_event(late)
 
     async def owner_read(**kwargs):
         if kwargs.get('include_pending'):
@@ -1729,7 +1736,7 @@ def test_okx_perpetual_position_change_is_checked_at_order_admission(owned, monk
         monkeypatch.setattr(owner, '_publish_startup_checkpoint', publish)
 
     startup = owner.reconcile(core, before_admission=push if arrival == 'reference_books' else None)
-    if amount == '2':
+    if amount in ('2', 'NaN'):
         with pytest.raises(SubmissionBlocked, match='positions do not match'):
             owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
         assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
@@ -1737,7 +1744,7 @@ def test_okx_perpetual_position_change_is_checked_at_order_admission(owned, monk
         owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
         assert owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
     assert injected
-    assert connector._api_get.await_count == 2  # Open orders and one full position proof.
+    assert connector._api_get.await_count == (3 if amount == 'NaN' else 2)
 
 
 @pytest.mark.parametrize('mixed_failures', [False, True])

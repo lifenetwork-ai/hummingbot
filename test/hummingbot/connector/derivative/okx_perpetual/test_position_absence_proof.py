@@ -351,6 +351,144 @@ async def test_position_clock_skew_boundary_during_mode_revalidation(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['long', 'short'])
+@pytest.mark.parametrize('source', ['stream', 'rest'])
+async def test_bad_clock_requires_signed_positions_before_private_replay_can_restore_risk(side, source):
+    controller, connector = configured()
+    stamp = int(time.time() * 1000) - 1000
+    row = dict(position(side), uTime=str(stamp), tradeId='20')
+    other = dict(position('short' if side == 'long' else 'long'), uTime=str(stamp), tradeId='19')
+    await read_positions(connector, row, other)
+    bad = dict(row, pos='0', uTime='bad', tradeId='21')
+    if source == 'stream':
+        with pytest.raises(ValueError, match='timestamp'):
+            await connector._process_account_position_event(bad)
+    else:
+        await read_positions(connector, bad, other)
+
+    for event in (row, other):
+        await connector._process_account_position_event(event)
+    assert not BalanceVerifier.position_covers_fill(
+        connector, 'BTC-USDT', PositionSide[side.upper()], stamp / 1000, 1, 20, time.time(), 5)
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+
+    closed = dict(bad, uTime=str(stamp + 1))
+    await read_positions(connector, closed, other)
+    assert controller._reduction_venue() == ((0, Decimal('.2')) if side == 'long' else (Decimal('.2'), 0))
+    await connector._process_account_position_event(dict(row, uTime=str(stamp + 2), tradeId='22'))
+    assert controller._reduction_venue() == (Decimal('.2'), Decimal('.2'))
+
+
+@pytest.mark.asyncio
+async def test_new_private_change_during_clock_recheck_fences_old_read_without_starving_on_replays():
+    controller, connector = configured()
+    leg = dict(position(), uTime='1100', tradeId='20')
+    await read_positions(connector, leg)
+    with pytest.raises(ValueError, match='timestamp'):
+        await connector._process_account_position_event(dict(leg, uTime='bad'))
+    newer = dict(leg, uTime='1200', tradeId='21', pos='5')
+
+    async def read(**kwargs):
+        await connector._process_account_position_event(newer)
+        return dict(code='0', data=[leg])
+
+    connector._api_get = read
+    await connector._update_positions()
+    await read_positions(connector, leg)
+    assert 'BTC-USDT' not in connector.position_snapshot_times
+    assert not connector.position_fill_confirmations
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+
+    async def confirm(**kwargs):
+        await connector._process_account_position_event(newer)
+        return dict(code='0', data=[newer])
+
+    connector._api_get = confirm
+    await connector._update_positions()
+    assert controller._reduction_venue() == (Decimal('.5'), 0)
+    assert 'BTC-USDT' in connector.position_snapshot_times
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['long', 'short'])
+@pytest.mark.parametrize('malformed', [dict(pos='NaN'), dict(avgPx='bad')])
+async def test_failed_private_parse_revokes_startup_proof(side, malformed):
+    _, connector = configured()
+    connector._confirmed_position_mode = PositionMode.HEDGE
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=[]))
+    proof = await connector.reconcile_position_snapshot()
+    assert connector.position_snapshot_is_current(proof)
+    with pytest.raises((ValueError, ArithmeticError)):
+        await connector._process_account_position_event(dict(position(side), uTime='1200', **malformed))
+    assert not connector.position_snapshot_is_current(proof)
+    assert connector._poll_notifier.refresh.is_set()
+    assert connector.position_snapshot_is_current(await connector.reconcile_position_snapshot())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['long', 'short'])
+@pytest.mark.parametrize('transport', ['rest', 'stream'])
+@pytest.mark.parametrize('numbered', [True, False])
+async def test_isolated_omission_rejects_replay_but_allows_a_new_open(side, transport, numbered):
+    controller, connector = configured()
+    original = dict(position(side), uTime='1200', mgnMode='isolated', posId='101')
+    if numbered:
+        original['tradeId'] = '20'
+    await read_positions(connector, original)
+    await read_positions(connector)
+    assert controller._exposure() == (0, 0)
+    apply = connector._process_account_position_event if transport == 'stream' else lambda row: read_positions(connector, row)
+    await apply(original)
+    assert controller._exposure() == (0, 0)
+    assert not connector._poll_notifier.refresh.is_set()
+    await apply(dict(original, tradeId='21') if numbered else dict(original, uTime='1201'))
+    assert controller._exposure() == ((Decimal('.2'), 0) if side == 'long' else (0, Decimal('.2')))
+    assert controller._reduction_venue() == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('margin', ['cross', 'isolated'])
+@pytest.mark.parametrize('reopened', [False, True])
+async def test_signed_recheck_orders_omitted_and_reopened_legs_by_their_own_clock(margin, reopened):
+    controller, connector = configured()
+    leg = dict(position(), uTime='1100', mgnMode=margin, posId='101', tradeId='20')
+    await read_positions(connector, leg)
+    await read_positions(connector)
+    with pytest.raises(ValueError, match='timestamp'):
+        await connector._process_account_position_event(dict(leg, uTime='bad'))
+    newer = dict(leg, uTime='1200', pos='5', tradeId='21')
+    await connector._process_account_position_event(newer)
+    await read_positions(connector, *([newer] if reopened else []))
+    assert 'BTC-USDT' in connector.position_snapshot_times
+    await read_positions(connector, newer)
+    assert controller._exposure() == (Decimal('.5') if reopened else 0, 0)
+    await read_positions(connector, dict(newer, tradeId='22', pos='3'))
+    assert controller._exposure() == (Decimal('.3'), 0)
+
+
+@pytest.mark.asyncio
+async def test_invalid_private_quantity_at_same_tick_invalidates_the_inflight_read():
+    controller, connector = configured()
+    leg = dict(position(), uTime='1100')
+    await read_positions(connector, leg)
+
+    async def read(**kwargs):
+        with pytest.raises(ValueError):
+            await connector._process_account_position_event(dict(leg, pos='NaN'))
+        return dict(code='0', data=[dict(leg, uTime='1200')])
+
+    connector._api_get = read
+    await connector._update_positions()
+    assert 'BTC-USDT' not in connector.position_snapshot_times
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, leg)
+    assert controller._reduction_venue() == (Decimal('.2'), 0)
+
+
+@pytest.mark.asyncio
 async def test_invalid_private_clock_fences_a_read_started_before_the_fault():
     controller, connector = configured()
     initial = dict(position(), uTime='1000')
