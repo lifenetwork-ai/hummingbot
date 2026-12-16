@@ -20,6 +20,12 @@ class PositionConfirmation(NamedTuple):
     read_started_ns: int
 
 
+def signed_interval_covers(currency_ms, snapshot_ms, change_ms):
+    """A signed row last changed at currency_ms covers later changes through the read."""
+    return (currency_ms is not None and change_ms is not None
+            and currency_ms < change_ms <= (snapshot_ms or 0))
+
+
 @dataclass(frozen=True)
 class BalanceSnapshot:
     venue_ms: int = 0
@@ -31,6 +37,10 @@ class BalanceSnapshot:
     def __post_init__(self):
         object.__setattr__(self, 'currencies', frozenset(self.currencies))
         object.__setattr__(self, 'confirmed_times', MappingProxyType(dict(self.confirmed_times)))
+
+    def covers_change(self, asset, currency_ms, change_ms):
+        return (self.confirmed_times.get(asset) == currency_ms
+                and signed_interval_covers(currency_ms, self.venue_ms, change_ms))
 
 
 class _BalanceFault(NamedTuple):
@@ -75,23 +85,31 @@ def _currency(detail):
     return asset if isinstance(asset, str) and asset and asset.strip() == asset else None
 
 
-def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bounded_private=False):
+def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bounded_private=False, require_signed=False):
     faults = connector.balance_faults
     previous = faults.get(asset)
     if asset in (None, 'USDT'):
         connector.frozen_quote_observation = None
     # A later dated fault cannot establish the order of an earlier undated one.
-    needs_signed_read = not (currency_ms or account_ms) or bool(previous and previous.needs_signed_read)
+    needs_signed_read = require_signed or not (currency_ms or account_ms) or bool(previous and previous.needs_signed_read)
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
                                   monotonic_ns(), needs_signed_read,
                                   bounded_private and (previous is None or previous.bounded_private))
 
 
-def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False):
-    _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms, bounded_private=bounded_private)
+def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False):
+    _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms,
+                bounded_private=bounded_private, require_signed=require_signed)
     connector._poll_notifier.set()
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.")
+
+
+def request_shared_wallet_recheck(connector, asset, through_ms):
+    """Latch a split-source conflict once, even across repeated checks of the same decision."""
+    faults = getattr(connector, 'balance_faults', None)
+    if isinstance(faults, dict) and asset not in faults:
+        _request_balance_verification(connector, asset, None, through_ms, require_signed=True)
 
 
 def _confirm_wallet(connector):
@@ -396,8 +414,8 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     # A private change may have arrived before (or during) the signed read.
     # Compare the same interval as for a delayed private frame below. A
     # genuinely newer change must survive an older account response.
-    covers_private = (not private and native_ms is not None and previous_ms is not None
-                      and native_ms < previous_ms <= (snapshot_ms or 0) and confirmed_ms == previous_ms
+    covers_private = (not private and signed_interval_covers(native_ms, snapshot_ms, previous_ms)
+                      and confirmed_ms == previous_ms
                       and snapshot.confirmed_times.get(asset) != previous_ms)
     if previous_ms is not None and native_ms is not None and native_ms < previous_ms and not covers_private:
         return False
@@ -484,8 +502,7 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
         return False
     # A full read at T may contain an older change time per currency. A private
     # row inside that interval cannot attest to a change *after* the read.
-    covered = (private and previous_ms is not None and snapshot.confirmed_times.get(asset) == previous_ms
-               and native_ms is not None and previous_ms < native_ms <= snapshot.venue_ms)
+    covered = private and snapshot.covers_change(asset, previous_ms, native_ms)
     conflict = False
     if covers_private or covered or require_match or private_tie or (snapshot_ms is None and signed_tie):
         # Compare amounts, not the timestamp paired with the frozen amount.
@@ -551,8 +568,6 @@ def record_account_equity(connector, payload, *, signed=False, concurrent=False)
     if native_ms is None and (previous_ms is not None or concurrent):
         return
     value = optional_decimal(raw_total)
-    if concurrent and previous_ms is None and value is None:
-        return  # An in-flight read without a total cannot order an undated private total.
     if raw_total in (None, ''):
         # Only a newer account tick can invalidate a dated total. A
         # clockless partial frame with no prior equity carries no evidence

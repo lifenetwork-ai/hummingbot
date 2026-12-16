@@ -12,6 +12,7 @@ from hummingbot.connector.okx_account_observations import (
     balance_trusted,
     confirmed_currency_ms,
     live_account_identity,
+    request_shared_wallet_recheck,
     shared_account_identity,
 )
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
@@ -115,7 +116,14 @@ class BalanceVerifier:
         if peer is None:
             return local
         live_account_identity(connectors)
-        return replace(local, peer=cls.capture(peer, asset, admission=admission))
+        other = cls.capture(peer, asset, admission=admission)
+        if local.trusted and other.trusted:
+            overlap = local._signed_overlap(other)
+            if overlap is not None and overlap.conflict:
+                for adapter in (connector, peer):
+                    request_shared_wallet_recheck(adapter, asset, overlap.sample.snapshot.venue_ms)
+                return replace(local, peer=other, trusted=False)
+        return replace(local, peer=other)
 
     @classmethod
     def capture(cls, connector, asset, *, admission=False):
@@ -185,6 +193,22 @@ class BalanceVerifier:
     def observation_time(self):
         return self.observed_at if self.present or not self.snapshot else self.snapshot.observed_at
 
+    def _signed_overlap(self, peer):
+        """Handle a currency tick inside the other adapter's signed interval."""
+        if (not self.present or not peer.present or self.venue_ms is None
+                or peer.venue_ms is None or self.venue_ms == peer.venue_ms):
+            return None
+        earlier, later = (self, peer) if self.venue_ms < peer.venue_ms else (peer, self)
+        if not earlier.snapshot or not earlier.snapshot.covers_change(self.asset, earlier.venue_ms, later.venue_ms):
+            return None
+        if earlier.amounts != later.amounts:
+            return WalletResolution(earlier, True)
+        # A matching private replay cannot advance freshness or confirm a fill.
+        # A second signed read retains its own currency confirmation.
+        if later.snapshot and later.snapshot.confirmed_times.get(self.asset) == later.venue_ms:
+            return None
+        return WalletResolution(earlier, False)
+
     def resolve(self, peer):
         """Return (selected sample, conflict). Faults precede ordering by last good row."""
         if peer is None:
@@ -196,6 +220,9 @@ class BalanceVerifier:
             return WalletResolution(self, fault or peer.snapshot is not None)
         if not self.present and not self.evidence_ms:
             return WalletResolution(peer, fault or self.snapshot is not None)
+        overlap = self._signed_overlap(peer)
+        if overlap is not None:
+            return WalletResolution(overlap.sample, fault or overlap.conflict)
         selected = select_account_observation(self, peer)
         return WalletResolution(selected or self, fault or selected is None)
 
@@ -251,7 +278,7 @@ class BalanceVerifier:
             return None
         if self.peer is not None:
             sample, conflict = self.resolve(self.peer)
-            if conflict or sample.compare(self) > 0 or sample.amounts != self.amounts:
+            if conflict or sample.compare(self) != 0 or sample.amounts != self.amounts:
                 return None
         frozen, updated = self.frozen_quote
         if (not isinstance(frozen, Decimal) or not frozen.is_finite() or frozen <= 0
@@ -261,9 +288,12 @@ class BalanceVerifier:
 
     def covers(self, timestamp, received_ns=0):
         """Receipt time fences freshness. Only venue evidence can cover an execution."""
-        if self.resolve(self.peer).conflict or not _timestamp(timestamp) or timestamp <= 0:
+        sample, conflict = self.resolve(self.peer)
+        if conflict or not _timestamp(timestamp) or timestamp <= 0:
             return False
         ms = _venue_ms(timestamp)
+        if sample is not self and sample.compare(self) < 0 and sample.venue_ms <= ms:
+            return False  # Local private replay. Never borrow the peer's read-start fence.
         snapshot = self.snapshot
         if (not _timestamp(self.observed_at) or self.observed_at < timestamp
                 or self.venue_ms is None or self.venue_ms < ms):

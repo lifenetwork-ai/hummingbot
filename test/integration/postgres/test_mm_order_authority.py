@@ -477,7 +477,7 @@ def test_dispatch_rechecks_currency_independently_of_account_tick(owned, monkeyp
             transport.call.assert_not_awaited()
 
 
-@pytest.mark.parametrize('evidence', ['zero', 'omitted', 'tie', 'older', 'other_account', 'fault'])
+@pytest.mark.parametrize('evidence', ['zero', 'omitted', 'tie', 'older', 'other_account', 'fault', 'covered'])
 def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidence):
     host, _, connector, entry, order, data = prepare_opening(owned, 'okx', TradeType.SELL)
     rest, transport = assistant()
@@ -499,11 +499,14 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
         swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
         stamp = int(time.time() * 1000) - 1500
         base = order.trading_pair.split('-')[0]
-        await read_wallet(spot, stamp, cash(base, 500, stamp), cash('USDT', 10000, stamp))
+        start = stamp - 200 if evidence == 'covered' else stamp
+        await read_wallet(spot, start, cash(base, 500, start), cash('USDT', 10000, start))
+        if evidence == 'covered':
+            await private_account_update(spot, dict(uTime=str(stamp), details=[cash(base, 500, stamp)]))
         tick = stamp + {'older': -50, 'tie': 0, 'fault': -50}.get(evidence, 50)
         rows = [cash('USDT', 10000, tick)]
         if evidence != 'omitted':
-            rows.append(cash(base, 0, tick))
+            rows.append(cash(base, 0, stamp - 100 if evidence == 'covered' else tick))
         await read_wallet(swap, tick, *rows)
         if evidence == 'fault':
             await private_account_update(swap, dict(uTime=str(stamp + 1), details=[dict(cash(base, 0, stamp + 1), eq='bad')]))

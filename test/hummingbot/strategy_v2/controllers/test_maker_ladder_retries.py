@@ -336,7 +336,8 @@ async def test_spot_handoff_retries_stale_signed_wallet_on_healthy_stream(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('partial', [True, False], ids=['partial-cancel', 'full'])
-async def test_same_ms_spot_fill_waits_for_a_read_started_after_the_fill(monkeypatch, partial):
+@pytest.mark.parametrize('delayed_conflict', [False, True])
+async def test_same_ms_spot_fill_waits_for_a_read_started_after_the_fill(monkeypatch, partial, delayed_conflict):
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 
     state = await setup_lifecycle(monkeypatch, 'okx', TradeType.BUY, runtime_config_managed=True,
@@ -384,11 +385,17 @@ async def test_same_ms_spot_fill_waits_for_a_read_started_after_the_fill(monkeyp
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)
-    await read_wallet(wallet, stamp, cash('LIFE', 1000 + amount, stamp), cash('USDT', 10000 - amount * order.price, stamp))
-    # A delayed private row cannot overwrite this full read at the same venue time.
-    for row in original:
-        wallet._update_balance_from_details(row)
-    assert wallet.get_balance('LIFE') == 1000 + amount
+    updated = [cash('LIFE', 1000 + amount, stamp), cash('USDT', 10000 - amount * order.price, stamp)]
+    await read_wallet(wallet, stamp, *updated)
+    if delayed_conflict:
+        # The previous amounts cannot overwrite the signed read, but a tie
+        # with conflicting amounts requires another read before replacement.
+        for row in original:
+            wallet._update_balance_from_details(row)
+        assert wallet.get_balance('LIFE') == 1000 + amount
+        assert wallet._poll_notifier.full_poll
+        assert not await ready()
+        await read_wallet(wallet, stamp, *updated)
     assert await ready()
 
 
