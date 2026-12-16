@@ -199,3 +199,61 @@ def test_verified_identity_replacement_does_not_edit_retained_unverified_balance
     assert accounts['verified']['balances'][0]['cash_balance'] == '30'
     assert [row['connector'] for row in accounts[None]['balances']] == ['okx_perpetual']
     assert accounts[None]['identity_verified'] is False
+
+
+@pytest.mark.parametrize('new_uid', ['other', 'account', None])
+def test_missing_current_position_and_report_never_reactivate_history(new_uid):
+    market = 'okx_perpetual'
+    old = SimpleNamespace(account_uid='account', trading_environment='demo', position_snapshot_times={'BTC-USDT': 1001},
+                          position_observations={'p': dict(observed_at=1001)}, account_positions={'p': SimpleNamespace(
+                              trading_pair='BTC-USDT', position_side=SimpleNamespace(name='LONG'),
+                              amount=2, entry_price=1, unrealized_pnl=0, leverage=1)})
+    host = core({market: old})
+    config = SimpleNamespace(connector_name=market, trading_pair='BTC-USDT')
+    controller = SimpleNamespace(config=config, processed_data={'ready': True})
+    report = SimpleNamespace(model_dump=lambda **kwargs: {'realized_pnl_quote': '1'})
+    host.strategy = SimpleNamespace(controller_reports_timestamp=1001, controllers={'life': controller},
+                                    controller_reports={'life': {'performance': report}})
+
+    def stale_flags(snapshot):
+        view = reporting_view(dict(database_now=1002, owner_uuid='owner', heartbeat_age_s=1,
+                                   status=dict(running=True, reporting=snapshot)))
+        position = view['positions'][0]
+        return position['stale'], position['items'][0]['stale'], view['performance'][0]['stale']
+
+    original = capture_reporting(host, None)
+    host.connector_manager.connectors[market] = SimpleNamespace(account_uid=new_uid, trading_environment='demo')
+    host.strategy.controller_reports = {}
+    retained = capture_reporting(host, original)
+    assert stale_flags(original) == (False, False, False)
+    assert stale_flags(retained) == (True, True, True)
+    assert stale_flags(capture_reporting(host, retained)) == (True, True, True)
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+def test_shared_cash_tie_marks_only_conflicting_currency_stale(reverse):
+    def connector(amount):
+        return SimpleNamespace(account_uid='account', trading_environment='demo',
+                               account_balance_observations={'USDT': balance(amount), 'BTC': balance('2')})
+
+    pairs = [('okx', connector('100')), ('okx_perpetual', connector('1'))]
+    snapshot = capture_reporting(core(dict(reversed(pairs) if reverse else pairs)), None)
+    view = reporting_view(dict(database_now=1002, owner_uuid='owner', heartbeat_age_s=1,
+                               status=dict(running=True, reporting=snapshot)))
+    rows = {row['currency']: row for row in view['accounts'][0]['balances']}
+    assert rows['USDT']['stale'] and not rows['USDT']['present_in_latest_snapshot']
+    assert not rows['BTC']['stale']
+
+
+def test_sparse_wallet_observations_still_detect_ties_without_exposing_internal_timestamps():
+    def connector(amount):
+        fields = dict(cash_balance=amount, observed_at=1001, undated_frame_ms=1000000)
+        return SimpleNamespace(account_uid='account', trading_environment='demo',
+                               account_balance_observations={'USDT': fields})
+
+    host = core({'okx': connector('10'), 'okx_perpetual': connector('1')})
+    snapshot = capture_reporting(host, None)
+    row = account_view(snapshot)['account', 'demo']
+    assert row['stale'] and 'undated_frame_ms' not in row
+    host.connector_manager.connectors['okx'] = connector('1')
+    assert not account_view(capture_reporting(host, snapshot))['account', 'demo']['stale']

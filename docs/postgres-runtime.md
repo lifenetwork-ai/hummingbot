@@ -511,11 +511,21 @@ account timestamp are missing, REST and private WebSocket updates retain the
 last ordered amount for display only. A first sample can also be displayed
 as stale. Verification requires a signed read started after the fault.
 
+If a private currency update arrives during a signed read without its own
+currency timestamp, the private account timestamp bounds that change. A
+signed currency timestamp strictly beyond that bound and covered by the
+signed snapshot can supersede it. An ambiguous overlap or omission suspends
+use of the affected currency and requests a fresh read.
+
 Runtime and reporting require the active OKX connectors to agree on UID,
 environment and site to verify a shared account. Reports compare wallet
 timestamps only among current samples. Historical balances remain visible
 as stale after a credential or market change. Daily and session opening
 snapshots exclude retained balances from inactive or replaced accounts.
+If equally recent adapters disagree, the affected currency is stale and
+the immutable session opening snapshot waits for agreement. Positions and
+controller performance retained without a current sample remain stale even
+if the connector name or controller ID is reused.
 
 Tests for managed OKX order admission cover four separate guarantees.
 
@@ -724,6 +734,10 @@ preparation, after REST throttling and authentication, and immediately
 after the send marker commits. Each gate gets its own `AdmissionSnapshot`
 for controller membership and reduction state. The snapshot expires on
 exit, including when a callback raises.
+
+For opening orders sharing Spot and Perpetual collateral, each gate checks
+the active account identities independently of optional outflow and
+volatility policies. A session trading both markets requires both adapters.
 
 After the marker commits, the same synchronous checks cover joint market
 readiness, checkpoints, exposure, collateral, rejected prices and quote

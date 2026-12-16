@@ -20,13 +20,14 @@ from sqlalchemy import Text, case, column, func, select, text, update, values
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 
+from hummingbot.connector.okx_account_observations import account_identity
 from hummingbot.connector.okx_order_status import (
     OKXPriceLimitOrderRejection,
     price_recently_rejected,
     remember_rejected_price,
 )
 from hummingbot.core.control_errors import ControlConflict
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
     active_shutdown_stages,
@@ -1743,7 +1744,6 @@ class BotOwnership:
     def _validate_mm_transport(context, connector, order, data):
         """Match the native maker request to the tracked order and its original durable intent."""
         from hummingbot.connector.okx_order_terms import OrderTerms
-        from hummingbot.core.data_type.common import PositionAction
 
         try:
             original = context['order']
@@ -2121,6 +2121,17 @@ class BotOwnership:
             raise SessionSubmissionBlocked("MM session/step authority expired or changed.")
         if self.mm_ready_check is None:
             raise SubmissionBlocked("MM market readiness check is unavailable.")
+        # Shared collateral requires one account even without an outflow or
+        # volatility policy. Re-read the live adapters at each admission gate.
+        if submission and getattr(order, "position", None) != PositionAction.CLOSE:
+            joint = (row["mm_session"].get("request") or {}).get("market_mode") == "both"
+            if all(name in self.connectors for name in SUPPORTED_CONNECTORS):
+                try:
+                    account_identity(self.connectors)
+                except ValueError as exc:
+                    raise MarketReadinessBlocked(str(exc)) from exc
+            elif joint:
+                raise MarketReadinessBlocked("identity_unavailable")
         markets = ((row['mm_session'] or {}).get('catalogue') or {}).get('markets') or {}
         reduction = any((market.get('inventory_reduction') or {}).get('mode') == 'close_first'
                         for market in markets.values() if isinstance(market, dict))

@@ -46,9 +46,10 @@ def reporting_view(row):
             balance["stale"] = not current_balance(reporting, account, balance) or stale(balance.get("observed_at"), balance["connector"])
     positions = []
     for name, observation in reporting.get("positions", {}).items():
-        observation.update(market="perpetual", connector=name, stale=stale(observation["observed_at"], name))
+        retained = name not in reporting.get("current_position_connectors", ())
+        observation.update(market="perpetual", connector=name, stale=retained or stale(observation["observed_at"], name))
         for item in observation["items"]:
-            item["stale"] = stale(item.get("observed_at"), name)
+            item["stale"] = retained or stale(item.get("observed_at"), name)
         positions.append(observation)
     performance = list(reporting.get("performance", {}).values())
     for item in performance:

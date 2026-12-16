@@ -324,3 +324,45 @@ def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypat
             with pytest.raises(SessionSubmissionBlocked):
                 owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_not_awaited()
+
+
+@pytest.mark.parametrize("venue", ["okx", "okx_perpetual"])
+@pytest.mark.parametrize("side", [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize("change", ["uid", "unknown", "environment", "site", "same"])
+def test_shared_identity_at_dispatch_without_optional_risk_guards(owned, monkeypatch, venue, side, change):
+    host, _, connector, entry, order, data = prepare_opening(owned, venue, side)
+    markets = {c.config.connector_name: c.market_data_provider.get_connector_with_fallback(c.config.connector_name)
+               for c in host._mm_controllers()}
+    for market in markets.values():
+        market.account_uid = "A"
+        market.trading_environment = "demo"
+        market.okx_environment = SimpleNamespace(site="www")
+    owned.owner.connectors = markets
+    assert owned.owner.spot_outflow is None and owned.owner.volatility_checkpoints is None
+    commit = owned.owner._record_send_attempt
+    peer = markets["okx_perpetual" if venue == "okx" else "okx"]
+
+    async def change_peer(*args, **kwargs):
+        result = await commit(*args, **kwargs)
+        if change == "uid":
+            peer.account_uid = "B"
+        elif change == "unknown":
+            peer.account_uid = None
+        elif change == "environment":
+            peer.trading_environment = "live"
+        elif change == "site":
+            peer.okx_environment.site = "my"
+        return result
+
+    monkeypatch.setattr(owned.owner, "_record_send_attempt", change_peer)
+    rest, transport = assistant()
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode="json")):
+        owned.owner.before_order(connector, order)
+        if change == "same":
+            owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_awaited_once()
+        else:
+            with pytest.raises(SubmissionBlocked, match="identity_unavailable|binding_mismatch"):
+                owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_not_awaited()

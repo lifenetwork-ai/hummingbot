@@ -820,3 +820,57 @@ async def test_wallet_resync_does_not_use_a_pre_fault_zero_confirmation(connecto
     await read_wallet(connector, 1300, cash('BTC', 1, 1000))
     now = connector.balance_snapshot.observed_at
     assert BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', TradeType.BUY, .9, 1, now, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('overlap', [False, True])
+async def test_signed_currency_newer_than_undated_private_frame_wins(connector, overlap):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+    frame = dict(uTime='2000', totalEq='90', details=[cash('USDT', 90, '')])
+    if not overlap:
+        await private_account_update(connector, frame)
+
+    async def read(**kwargs):
+        if overlap:
+            await private_account_update(connector, frame)
+        return dict(code='0', data=[dict(uTime='3000', totalEq='1', details=[cash('USDT', 1, 3000)])])
+
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    assert connector.account_equity_observation['total_equity_usd'] == 1
+    assert available_quote(connector) == 1
+    assert connector.balance_snapshot.confirmed_times['USDT'] == 3000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('private_ms,rest_ms', [(2000, ''), ('', ''), ('', 2000)])
+async def test_ambiguous_concurrent_wallet_needs_fresh_signed_read(connector, private_ms, rest_ms):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+
+    async def read(**kwargs):
+        await private_account_update(connector, dict(uTime='2000', details=[cash('USDT', 90, private_ms)]))
+        return dict(code='0', data=[dict(uTime='3000', details=[cash('USDT', 1, rest_ms), cash('BTC', 2, 3000)])])
+
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+    assert admission_balance(connector, 'BTC').spendable(spot=True) == 2
+    await read_wallet(connector, 3100, cash('USDT', 1, 3100))
+    assert available_quote(connector) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('snapshot_ms', ['', '2000', '3000'])
+async def test_concurrent_omission_cannot_fund_an_undated_private_row(connector, snapshot_ms):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+
+    async def read(**kwargs):
+        await private_account_update(connector, dict(uTime='2000', details=[cash('USDT', 90, '')]))
+        return dict(code='0', data=[dict(uTime=snapshot_ms, details=[])])
+
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 3100)
+    assert available_quote(connector) == 0

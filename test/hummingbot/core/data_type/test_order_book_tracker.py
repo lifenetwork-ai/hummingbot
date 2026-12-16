@@ -332,7 +332,7 @@ class OrderBookTrackerMetricsIntegrationTests(IsolatedAsyncioWrapperTestCase):
 
         self.assertIsInstance(tracker.metrics, OrderBookTrackerMetrics)
 
-    def test_start_sets_tracker_start_time(self):
+    async def test_start_sets_tracker_start_time(self):
         """Test that start() sets the tracker start time."""
         tracker = self._create_tracker()
 
@@ -346,10 +346,14 @@ class OrderBookTrackerMetricsIntegrationTests(IsolatedAsyncioWrapperTestCase):
         self.data_source.get_new_order_book = AsyncMock(return_value=OrderBook())
 
         tracker.start()
-
-        self.assertGreater(tracker.metrics.tracker_start_time, 0)
-
-        tracker.stop()
+        try:
+            # Wait for the mocked listener to finish so the scheduled tasks
+            # (including per-book tracking) have entered their coroutines.
+            await asyncio.wait_for(tracker._order_book_stream_listener_task, timeout=2)
+            self.assertGreater(tracker.metrics.tracker_start_time, 0)
+            self.data_source.listen_for_subscriptions.assert_awaited_once()
+        finally:
+            tracker.stop()
 
     async def test_diff_router_updates_metrics(self):
         """Test that diff router updates metrics correctly."""

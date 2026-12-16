@@ -6,6 +6,8 @@ from hummingbot.connector.okx_account_observations import account_bindings, bala
 # Preserve the existing import while storage uses the neutral projection directly.
 from hummingbot.core.reporting import reporting_view  # noqa: F401
 
+_BALANCE_FIELDS = ("cash_balance", "available_cash", "equity", "available_equity")
+
 
 def capture_reporting(core, previous):
     # Only these containers are mutated below. Retained history is read-only;
@@ -23,6 +25,8 @@ def capture_reporting(core, previous):
     result['account_equities'] = [dict(observation, connector=name) for name in bindings
                                   if isinstance(observation := getattr(connectors[name], 'account_equity_observation', None), dict)]
     result["ready_controller_ids"] = []
+    result["current_position_connectors"] = []
+    result["balance_conflict"] = False
     accounts = {(row["account_id"], row["environment"]):
                 {**row, "balances": [dict(balance) for balance in row["balances"]]}
                 for row in result["accounts"]}
@@ -33,7 +37,9 @@ def capture_reporting(core, previous):
             if balance["connector"] in bindings:
                 balance["present_in_latest_snapshot"] = False
     sampled = set()
-    for name, binding in bindings.items():
+    # A tied sample has a stable display source regardless of adapter startup order.
+    for name in sorted(bindings):
+        binding = bindings[name]
         connector = connectors[name]
         uid, environment = binding['account_id'], binding['environment'] or 'unknown'
         observations = getattr(connector, "account_balance_observations", {})
@@ -49,13 +55,24 @@ def capture_reporting(core, previous):
             balances = {row["currency"]: row for row in account["balances"]}
             for currency, fields in observations.items():
                 observed_at = fields["observed_at"]
-                if (key, currency) not in sampled or observed_at >= balances[currency]["observed_at"]:
+                if (key, currency) not in sampled or observed_at > balances[currency]["observed_at"]:
                     sampled.add((key, currency))
-                    balances[currency] = dict(currency=currency, connector=name, **fields,
-                                              present_in_latest_snapshot=balance_trusted(connector, currency))
+                    balances[currency] = dict(
+                        currency=currency, connector=name, observed_at=observed_at,
+                        source=fields.get("source", "okx_account_balance"),
+                        present_in_latest_snapshot=balance_trusted(connector, currency),
+                        **{field: fields.get(field) for field in _BALANCE_FIELDS},
+                    )
+                elif observed_at == balances[currency]["observed_at"]:
+                    peer = balances[currency]
+                    if (not peer["present_in_latest_snapshot"] or not balance_trusted(connector, currency)
+                            or any(peer[k] != fields.get(k) for k in _BALANCE_FIELDS)):
+                        peer["present_in_latest_snapshot"] = False
+                        result["balance_conflict"] = True
             account["balances"] = [balances[key] for key in sorted(balances)]
         times = getattr(connector, "position_snapshot_times", {})
         if name == "okx_perpetual" and isinstance(times, dict) and times:
+            result["current_position_connectors"].append(name)
             raw = getattr(connector, "position_observations", {})
             items = []
             for key, position in connector.account_positions.items():
@@ -73,9 +90,9 @@ def capture_reporting(core, previous):
             for controller_id, controller in strategy.controllers.items():
                 if not controller.processed_data.get("ready"):
                     continue
-                result["ready_controller_ids"].append(controller_id)
                 report = strategy.controller_reports.get(controller_id, {}).get("performance")
                 if report is not None:
+                    result["ready_controller_ids"].append(controller_id)
                     config = controller.config
                     result["performance"][controller_id] = dict(
                         controller_id=controller_id, connector=config.connector_name, pair=config.trading_pair,

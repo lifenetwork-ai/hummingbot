@@ -31,6 +31,10 @@ def save_session_cash_baseline(connection, bot_id, session, status):
             or not status.get("running")):
         return
     reporting = status.get("reporting") or {}
+    # A partially populated immutable baseline would lose the conflicting
+    # currency for the entire session, even after both adapters agree.
+    if reporting.get("balance_conflict"):
+        return
     account = verified_cash_account(reporting, verified_account_identity(reporting))
     if account is None:
         return

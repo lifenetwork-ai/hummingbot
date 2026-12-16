@@ -10,12 +10,13 @@ from hummingbot.connector.derivative.gate_io_perpetual import (
     gate_io_perpetual_constants as CONSTANTS,
     gate_io_perpetual_web_utils as web_utils,
 )
+from hummingbot.connector.gate_io_public_subscriptions import GateIoPublicSubscriptions
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.funding_info import FundingInfo, FundingInfoUpdate
 from hummingbot.core.data_type.order_book import OrderBookMessage
 from hummingbot.core.data_type.order_book_message import OrderBookMessageType
 from hummingbot.core.data_type.perpetual_api_order_book_data_source import PerpetualAPIOrderBookDataSource
-from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSJSONRequest
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 
@@ -23,7 +24,9 @@ if TYPE_CHECKING:
     from hummingbot.connector.derivative.gate_io_perpetual.gate_io_perpetual_derivative import GateIoPerpetualDerivative
 
 
-class GateIoPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
+class GateIoPerpetualAPIOrderBookDataSource(GateIoPublicSubscriptions, PerpetualAPIOrderBookDataSource):
+    _trades_channel = CONSTANTS.TRADES_ENDPOINT_NAME
+    _book_channel = CONSTANTS.ORDERS_UPDATE_ENDPOINT_NAME
     _DYNAMIC_SUBSCRIBE_ID_START = 100
     _next_subscribe_id: int = _DYNAMIC_SUBSCRIBE_ID_START
 
@@ -139,42 +142,6 @@ class GateIoPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
 
         message_queue.put_nowait(diff_message)
 
-    async def _subscribe_channels(self, ws: WSAssistant):
-        """
-        Subscribes to the trade events and diff orders events through the provided websocket connection.
-
-        :param ws: the websocket assistant used to connect to the exchange
-        """
-        try:
-            for trading_pair in self._trading_pairs:
-                symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-
-                trades_payload = {
-                    "time": int(self._time()),
-                    "channel": CONSTANTS.TRADES_ENDPOINT_NAME,
-                    "event": "subscribe",
-                    "payload": [symbol]
-                }
-                subscribe_trade_request: WSJSONRequest = WSJSONRequest(payload=trades_payload)
-
-                order_book_payload = {
-                    "time": int(self._time()),
-                    "channel": CONSTANTS.ORDERS_UPDATE_ENDPOINT_NAME,
-                    "event": "subscribe",
-                    "payload": [symbol, "100ms"]
-                }
-                subscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=order_book_payload)
-
-                await ws.send(subscribe_trade_request)
-                await ws.send(subscribe_orderbook_request)
-
-                self.logger().info("Subscribed to public order book and trade channels...")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self.logger().error("Unexpected error occurred subscribing to order book data streams.")
-            raise
-
     def _channel_originating_message(self, event_message: Dict[str, Any]) -> str:
         channel = ""
         if event_message.get("error") is not None:
@@ -225,98 +192,6 @@ class GateIoPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             throttler_limit_id=CONSTANTS.MARK_PRICE_URL,
         )
         return data
-
-    async def subscribe_to_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Subscribes to order book and trade channels for a single trading pair
-        on the existing WebSocket connection.
-
-        :param trading_pair: the trading pair to subscribe to
-        :return: True if subscription was successful, False otherwise
-        """
-        if self._ws_assistant is None:
-            self.logger().warning(
-                f"Cannot subscribe to {trading_pair}: WebSocket not connected"
-            )
-            return False
-
-        try:
-            symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-
-            trades_payload = {
-                "time": int(self._time()),
-                "channel": CONSTANTS.TRADES_ENDPOINT_NAME,
-                "event": "subscribe",
-                "payload": [symbol]
-            }
-            subscribe_trade_request: WSJSONRequest = WSJSONRequest(payload=trades_payload)
-
-            order_book_payload = {
-                "time": int(self._time()),
-                "channel": CONSTANTS.ORDERS_UPDATE_ENDPOINT_NAME,
-                "event": "subscribe",
-                "payload": [symbol, "100ms"]
-            }
-            subscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=order_book_payload)
-
-            await self._ws_assistant.send(subscribe_trade_request)
-            await self._ws_assistant.send(subscribe_orderbook_request)
-
-            self.add_trading_pair(trading_pair)
-            self.logger().info(f"Subscribed to {trading_pair} order book and trade channels")
-            return True
-
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self.logger().exception(f"Error subscribing to {trading_pair}")
-            return False
-
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribes from order book and trade channels for a single trading pair
-        on the existing WebSocket connection.
-
-        :param trading_pair: the trading pair to unsubscribe from
-        :return: True if unsubscription was successful, False otherwise
-        """
-        if self._ws_assistant is None:
-            self.logger().warning(
-                f"Cannot unsubscribe from {trading_pair}: WebSocket not connected"
-            )
-            return False
-
-        try:
-            symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-
-            trades_payload = {
-                "time": int(self._time()),
-                "channel": CONSTANTS.TRADES_ENDPOINT_NAME,
-                "event": "unsubscribe",
-                "payload": [symbol]
-            }
-            unsubscribe_trade_request: WSJSONRequest = WSJSONRequest(payload=trades_payload)
-
-            order_book_payload = {
-                "time": int(self._time()),
-                "channel": CONSTANTS.ORDERS_UPDATE_ENDPOINT_NAME,
-                "event": "unsubscribe",
-                "payload": [symbol, "100ms"]
-            }
-            unsubscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=order_book_payload)
-
-            await self._ws_assistant.send(unsubscribe_trade_request)
-            await self._ws_assistant.send(unsubscribe_orderbook_request)
-
-            self.remove_trading_pair(trading_pair)
-            self.logger().info(f"Unsubscribed from {trading_pair} order book and trade channels")
-            return True
-
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self.logger().exception(f"Error unsubscribing from {trading_pair}")
-            return False
 
     @classmethod
     def _get_next_subscribe_id(cls) -> int:

@@ -263,6 +263,12 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     for asset in (before.keys() | observations.keys()) - present:
         asset_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
         if private_may_be_newer(asset):
+            undated = observations.get(asset, {}).get('undated_frame_ms')
+            if undated and (snapshot_ms is None or snapshot_ms >= undated):
+                # A concurrent omission cannot confirm or fund a private row
+                # with no currency timestamp. Require another full read.
+                conflicts[asset] = None
+                continue
             if snapshot_ms is None or confirmed_ms is None or confirmed_ms >= snapshot_ms:
                 continue
         if snapshot_ms is not None and asset_ms is not None and asset_ms > snapshot_ms:
@@ -351,12 +357,19 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
                 connector.frozen_quote_observation = None
             _notify_balance_update(connector)
         raise _BalanceConflict('Unordered OKX wallet update')
-    if concurrent and (native_ms is None or confirmed_ms is None or native_ms < confirmed_ms):
-        return False
-    require_match = concurrent and native_ms == confirmed_ms
     # An envelope can order undated cash, but cannot attest to the time of a
     # currency change. Keep the last native currency time independent of it.
     undated_through = previous.get('undated_frame_ms', 0)
+    if concurrent and (native_ms is None or confirmed_ms is None):
+        # A signed change strictly after the private frame is ordered even
+        # when that frame lacks a currency timestamp. Never grant spending
+        # authority on ambiguous overlap just because the WS callback ran last.
+        boundary = confirmed_ms or undated_through
+        if snapshot_ms and snapshot_ms < boundary:
+            return False
+        if not (boundary and native_ms and snapshot_ms and boundary < native_ms <= snapshot_ms):
+            raise _BalanceConflict('Ambiguous concurrent OKX wallet update')
+    require_match = concurrent and native_ms == confirmed_ms
     private_tie = private and native_ms is not None and native_ms == previous_ms
     if native_ms is None:
         if private and not previous and event_ms is not None and 0 < snapshot.venue_ms < event_ms:

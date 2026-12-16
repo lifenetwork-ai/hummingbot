@@ -255,3 +255,35 @@ async def test_held_http_comparison_leaves_order_owner_publication_and_live_bala
             assert body["rows"][0]["delta_cash"] is None
     finally:
         event.remove(store.engine, "before_cursor_execute", hold)
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+def test_conflicting_wallet_tie_defers_entire_opening_until_agreement(store, reverse):
+    from hummingbot.cli.admin_observations import capture_reporting
+
+    with store.engine.connect() as connection:
+        observed = connection.scalar(text("SELECT clock_timestamp()"))
+    session = set_session(store, observed)
+
+    def wallet(amount):
+        def balance(value):
+            return dict(cash_balance=value, observed_at=observed.timestamp(), source='okx_account_balance',
+                        equity=value, available_cash=value, available_equity=value)
+
+        return SimpleNamespace(account_uid='A', trading_environment='demo',
+                               account_balance_observations={'BTC': balance('2'), 'USDT': balance(amount)})
+
+    def record(value):
+        pairs = [('okx', wallet('1')), ('okx_perpetual', wallet(value))]
+        connectors = dict(reversed(pairs) if reverse else pairs)
+        core = SimpleNamespace(connector_manager=SimpleNamespace(connectors=connectors), strategy=None)
+        reporting = capture_reporting(core, None)
+        assert store.store.publish(owner_uuid='owner', owner_generation=1, version=0,
+                                   status=dict(running=True, mm_session=session, reporting=reporting, reporting_timezone='UTC'))
+        with store.engine.connect() as connection:
+            return connection.scalar(text('SELECT balances FROM session_cash_baselines'))
+
+    assert record('100') is None
+    baseline = record('1')
+    assert baseline['USDT']['cash_balance'] == '1'
+    assert baseline['BTC']['cash_balance'] == '2'
