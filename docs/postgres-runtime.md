@@ -518,6 +518,10 @@ suspends use of that currency and requests a fresh read. Missing account
 time does not excuse conflicting amounts at the same currency timestamp.
 Ordering is per currency. A BTC-only tick cannot suppress a delayed USDT
 change or prevent a signed USDT recheck from resolving a conflict.
+While a currency remains in the wallet, an undated row preserves the last
+signed currency timestamp as a lower bound for subsequent reads. An older
+currency timestamp in a newer account snapshot blocks spending and requests
+verification. The retained timestamp cannot confirm a fill.
 
 When a signed wallet read at time T reports a currency last changed at C,
 it covers private updates to that currency in (C, T], including updates
@@ -541,6 +545,14 @@ adapter, including a nonzero change at the exact time of a signed omission.
 Both reads must begin after detection and cover the disputed tick and any
 signed interval attesting to it. A later private update cannot clear the
 dispute between order decisions. Dashboard reads never trigger these polls.
+
+On a single adapter a nonzero update at the exact time of a signed omission
+also requires a fresh signed read. Until then the omission cannot establish
+zero inventory or confirm a fill. An explicit zero agrees with the omission.
+Conflicting signed reads with missing currency times trigger verification
+on both adapters. If a dated read ends before an undated read, the peer may
+still be catching up. Admission blocks and requests both reads if the
+disagreement persists when the balance is needed.
 
 Once an account has dated equity evidence, a clockless `totalEq` cannot
 overwrite it or renew its freshness. A later account tick without a usable

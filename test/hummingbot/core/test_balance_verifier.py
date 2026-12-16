@@ -148,7 +148,7 @@ WALLET_FIELDS = {
 # Attribute-only: reporting can still read serialized fields from a published view.
 EVIDENCE_FIELDS = {
     'cash', 'available_cash', 'engine_limit', 'engine_total', 'confirmed_times', 'frozen_quote', 'trusted',
-    'selected_peer', 'private_bound_ms', 'signed_through_ms',
+    'selected_peer', 'private_bound_ms', 'signed_through_ms', 'retained_floors', 'currency_floor',
 }
 
 
@@ -238,7 +238,8 @@ def test_managed_admission_uses_shared_wallet_reads_in_synchronous_scopes():
     # projections can read only the specific fields required by their APIs.
     allowed = {
         'hummingbot/core/balance_verifier.py': WALLET_FIELDS | EVIDENCE_FIELDS | {'BalanceVerifier.capture', 'BalanceVerifier.for_account'},
-        'hummingbot/connector/okx_account_observations.py': WALLET_FIELDS | {'confirmed_times'},
+        'hummingbot/connector/okx_account_observations.py': WALLET_FIELDS | {
+            'confirmed_times', 'retained_floors', 'currency_floor'},
         'hummingbot/core/order_submission_guard.py': {'BalanceVerifier.for_account'},
         'hummingbot/connector/okx_account_poll.py': {
             'balance_faults', 'account_balance_observations', 'balance_observation_times',
@@ -402,6 +403,7 @@ def test_missing_unverified_native_peer_is_never_spendable_or_a_reported_zero(sn
 
 @pytest.mark.parametrize('source', [
     'sample.engine_limit', 'sample.available_cash', 'sample.cash', 'snapshot.confirmed_times',
+    'snapshot.retained_floors', 'snapshot.currency_floor("BTC")',
     'from x import BalanceVerifier as B\nB.for_account(c, token, None)',
 ])
 def test_business_rules_cannot_reconstruct_a_local_spending_limit(source):

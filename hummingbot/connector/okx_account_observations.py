@@ -13,6 +13,8 @@ from typing import Mapping, NamedTuple
 
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 
+OMITTED_BALANCE = (Decimal(0),) * 4
+
 
 class PositionConfirmation(NamedTuple):
     venue_ms: int | None
@@ -33,10 +35,16 @@ class BalanceSnapshot:
     currencies: frozenset[str] = frozenset()
     read_started_ns: int = 0
     confirmed_times: Mapping[str, int] = field(default_factory=dict)
+    # Retain a rollback guard separately. It never dates the current row or confirms a fill.
+    retained_floors: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self):
         object.__setattr__(self, 'currencies', frozenset(self.currencies))
         object.__setattr__(self, 'confirmed_times', MappingProxyType(dict(self.confirmed_times)))
+        object.__setattr__(self, 'retained_floors', MappingProxyType(dict(self.retained_floors)))
+
+    def currency_floor(self, asset):
+        return self.confirmed_times.get(asset) or self.retained_floors.get(asset, 0)
 
     def covers_change(self, asset, currency_ms, change_ms):
         return (self.confirmed_times.get(asset) == currency_ms
@@ -118,10 +126,13 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.")
 
 
-def request_shared_wallet_recheck(connector, asset, through_ms):
-    """Latch a split-source conflict once, even across repeated checks of the same decision."""
+def request_wallet_recheck(connector, asset, through_ms):
+    """Latch a dispute once. A replay must not keep moving the read-start fence."""
     faults = getattr(connector, 'balance_faults', None)
-    if isinstance(faults, dict) and asset not in faults:
+    if not isinstance(faults, dict):
+        return
+    previous = faults.get(asset)
+    if not previous or not previous.needs_signed_read or previous.account_ms < through_ms:
         _request_balance_verification(connector, asset, None, through_ms, require_signed=True)
 
 
@@ -237,6 +248,19 @@ def _wallet_amount(value):
     return amount
 
 
+def _wallet_fields(details):
+    return {
+        "cash_balance": _wallet_amount(details.get("cashBal")),
+        "available_cash": _wallet_amount(details.get("availBal")),
+        "equity": _wallet_amount(details['eq']),
+        "available_equity": _wallet_amount(details['availEq']),
+    }
+
+
+def _contradicts_omission(row):
+    return (row['cash_balance'], row['available_cash'], row['equity'], row['available_equity']) != OMITTED_BALANCE
+
+
 def venue_update_ms(details, field='uTime'):
     value = str(details.get(field, ''))
     if len(value) <= 19 and value.isascii() and value.isdigit():
@@ -310,15 +334,19 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     if len(present) != len(details) or None in present:
         raise ValueError('Invalid currencies in OKX account balance snapshot')
     confirmed = {}
+    retained = {}
     conflicts = {}
+    disputed_omissions = set()
     for detail in details:
         asset = detail['ccy']
         # Never rewind a currency already confirmed by a signed read. Retain
         # its native floor through retries even when the next full read omits
         # it from confirmed_times. A newer account envelope is not a new row.
-        previous_ms = connector.balance_snapshot.confirmed_times.get(asset)
+        previous_ms = connector.balance_snapshot.currency_floor(asset)
+        if previous_ms:
+            retained[asset] = previous_ms
         fault = live.balance_faults.get(asset)
-        floor = max(previous_ms or 0, fault.currency_ms if fault else 0)
+        floor = max(previous_ms, fault.currency_ms if fault else 0)
         native_ms = venue_update_ms(detail)
         if native_ms and native_ms < floor <= (snapshot_ms or 0):
             conflicts[asset] = (floor, snapshot_ms)
@@ -337,6 +365,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             _, native_ms = connector.balance_observation_times[asset]
             if native_ms is not None and snapshot_ms is not None and native_ms <= snapshot_ms:
                 confirmed[asset] = native_ms
+                retained.pop(asset, None)
     for asset in (before.keys() | observations.keys()) - present:
         asset_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
         if private_may_be_newer(asset):
@@ -349,6 +378,9 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
                 continue
         if snapshot_ms is not None and asset_ms is not None and asset_ms > snapshot_ms:
             continue
+        if snapshot_ms and confirmed_ms == snapshot_ms and _contradicts_omission(observations[asset]):
+            # Remove the engine balance, but the omission cannot establish zero yet.
+            disputed_omissions.add(asset)
         connector._account_balances.pop(asset, None)
         connector._account_available_balances.pop(asset, None)
         observations.pop(asset, None)
@@ -363,7 +395,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             connector.frozen_quote_observation = None
     connector.balance_snapshot = BalanceSnapshot(snapshot_ms or connector.balance_snapshot.venue_ms,
                                                  time.time() if snapshot_ms is not None else None, present,
-                                                 started_ns, confirmed)
+                                                 started_ns, confirmed, retained)
     # No await or notification until every balance and confirmation is ready.
     # Controllers can hold references to these maps across refreshes.
     for current, updated in ((live._account_balances, connector._account_balances),
@@ -376,6 +408,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     live.balance_snapshot = connector.balance_snapshot
     for asset, (stamp, account_ms) in conflicts.items():
         _request_balance_verification(live, asset, stamp, account_ms)
+    for asset in disputed_omissions:
+        request_wallet_recheck(live, asset, snapshot_ms)
     _confirm_wallet(live)
     _observe_wallet(live)
     _notify_balance_update(live)
@@ -514,15 +548,14 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     if asset not in connector.account_balance_observations:
         absent_through = max(previous_ms or 0, snapshot.venue_ms)
         present_at = native_ms if native_ms is not None else snapshot_ms
+        if (private and native_ms and native_ms == snapshot.venue_ms and asset not in snapshot.currencies
+                and _contradicts_omission(_wallet_fields(details))):
+            request_wallet_recheck(connector, asset, native_ms)
+            return False
         if absent_through and (present_at is None or present_at < absent_through or
                                present_at == absent_through and (snapshot_ms or 0) <= absent_through):
             return False
-    observation = {
-        "cash_balance": _wallet_amount(details.get("cashBal")),
-        "available_cash": _wallet_amount(details.get("availBal")),
-        "equity": _wallet_amount(details['eq']),
-        "available_equity": _wallet_amount(details['availEq']),
-    }
+    observation = _wallet_fields(details)
     total, available = observation['equity'], observation['available_equity']
     frozen_balance = _wallet_amount(details.get('frozenBal'))
     if total is None or available is None:

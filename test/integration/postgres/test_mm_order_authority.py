@@ -269,6 +269,7 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
 @pytest.mark.parametrize('case', [
     'at_cap', 'cash_at_cap', 'signed_zero', 'stale_zero', 'undated_omission', 'reappears',
     'invalid_reappearance', 'undated_high_last', 'undated_low_last', 'reconfirmed_zero', 'undated_rest',
+    'omission_before_ws', 'omission_after_ws',
 ])
 def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypatch, case):
     _, controller, connector, entry, order, data = prepare_opening(owned, 'okx', TradeType.BUY)
@@ -291,6 +292,12 @@ def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypat
             await read_wallet(wallet, '', cash('USDT', 0, ''), cash(asset, 500, stamp))
         elif case == 'cash_at_cap':
             await read_wallet(wallet, stamp, quote, dict(base, eq='500', availEq='500'))
+        elif case in ('omission_before_ws', 'omission_after_ws'):
+            if case == 'omission_before_ws':
+                await read_wallet(wallet, stamp, quote)
+            await private_account_update(wallet, dict(uTime=str(stamp), details=[base]))
+            if case == 'omission_after_ws':
+                await read_wallet(wallet, stamp, quote)
         elif case in ('at_cap', 'undated_omission'):
             await read_wallet(wallet, stamp, quote, base)
             if case == 'undated_omission':
@@ -539,8 +546,8 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
 @pytest.mark.parametrize('both', [False, True], ids=['one-controller', 'both'])
-@pytest.mark.parametrize('funded', [False, True])
-def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch, side, venue, both, funded):
+@pytest.mark.parametrize('evidence', ['empty', 'funded', 'regressed'])
+def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch, side, venue, both, evidence):
     host, controller, connector, entry, order, data = prepare_opening(owned, venue, side)
     rest, transport = assistant()
     commit = owned.owner._record_send_attempt
@@ -569,8 +576,14 @@ def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch,
             await read_wallet(wallet, stamp - 200, cash(base, 500, stamp - 200), cash(quote, 10000, stamp - 200))
         await read_wallet(local, stamp, *(cash(token, amount, '' if token == asset else stamp)
                                           for token, amount in amounts.items()))
-        remaining = amounts[asset] if funded else 0
-        await private_account_update(peer, dict(uTime=str(stamp + 50), details=[cash(asset, remaining, stamp + 50)]))
+        if evidence == 'regressed':
+            # A newer account read contradicts the last dated currency row.
+            await read_wallet(local, stamp + 100, *(cash(token, 0, stamp - 300) if token == asset
+                                                    else cash(token, amount, stamp + 100)
+                                                    for token, amount in amounts.items()))
+        else:
+            remaining = amounts[asset] if evidence == 'funded' else 0
+            await private_account_update(peer, dict(uTime=str(stamp + 50), details=[cash(asset, remaining, stamp + 50)]))
         use_wallet(connector, local)
         use_wallet(markets[peer.name], peer)
 
@@ -578,7 +591,7 @@ def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch,
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
         owned.owner.before_order(connector, order)
-        if funded:
+        if evidence == 'funded':
             owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_awaited_once()
         else:

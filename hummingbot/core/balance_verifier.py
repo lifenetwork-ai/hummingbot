@@ -7,6 +7,7 @@ from enum import Enum, auto
 from typing import NamedTuple
 
 from hummingbot.connector.okx_account_observations import (
+    OMITTED_BALANCE,
     BalanceSnapshot,
     PositionConfirmation,
     balance_trusted,
@@ -14,7 +15,7 @@ from hummingbot.connector.okx_account_observations import (
     confirmed_currency_ms,
     currency_after_snapshot,
     live_account_identity,
-    request_shared_wallet_recheck,
+    request_wallet_recheck,
     shared_account_identity,
     signed_after_frame,
 )
@@ -86,6 +87,7 @@ class WalletResolution:
     sample: "BalanceVerifier"
     conflict: bool
     recheck_through_ms: int | None = None
+    recheck_on_use: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +134,7 @@ class BalanceVerifier:
             # Bypass any in-progress proposal cache and never read engine limits here.
             local = cls._read(connector, asset, admission=False)
             other = cls._read(peer, asset, admission=False)
-            local._check_conflict(other, connector, peer)
+            local._check_conflict(other, connector, peer, observing=True)
 
     @classmethod
     def for_account(cls, connector, asset, connectors, *, admission=True):
@@ -154,11 +156,11 @@ class BalanceVerifier:
             return local
         return replace(local, selected_peer=other if not decision.conflict else None, trusted=not decision.conflict)
 
-    def _check_conflict(self, other, connector, peer):
+    def _check_conflict(self, other, connector, peer, *, observing=False):
         decision = self.resolve(other)
-        if decision.recheck_through_ms is not None:
+        if decision.recheck_through_ms is not None and not (observing and decision.recheck_on_use):
             for adapter in (connector, peer):
-                request_shared_wallet_recheck(adapter, self.asset, decision.recheck_through_ms)
+                request_wallet_recheck(adapter, self.asset, decision.recheck_through_ms)
         return decision
 
     @classmethod
@@ -230,7 +232,7 @@ class BalanceVerifier:
     @property
     def amounts(self):
         if not self.present and self.evidence_ms:
-            return (Decimal(0),) * 4
+            return OMITTED_BALANCE
         return self.cash, self.available_cash, self.equity, self.available_equity
 
     @property
@@ -290,9 +292,17 @@ class BalanceVerifier:
         if overlap is not None:
             return WalletResolution(overlap.sample, True) if fault else overlap
         selected = select_account_observation(self, peer)
-        if not fault and selected is None and self.evidence_ms and self.evidence_ms == peer.evidence_ms:
-            through = max(self.evidence_ms, self.signed_through_ms or 0, peer.signed_through_ms or 0)
-            return WalletResolution(self, True, through)
+        if not fault and selected is None:
+            # An undated signed row cannot order conflicting balances. Its
+            # account clock still bounds how far both new reads must reach.
+            through = max(self.signed_through_ms or self.evidence_ms or self.undated_frame_ms or 0,
+                          peer.signed_through_ms or peer.evidence_ms or peer.undated_frame_ms or 0)
+            # A dated read ending before the undated read may simply lag.
+            # Block use, but let a newer private change settle it before
+            # admission. Overlapping evidence requires immediate verification.
+            lagging = (0 < (self.signed_through_ms or 0) < (peer.undated_frame_ms or 0)
+                       or 0 < (peer.signed_through_ms or 0) < (self.undated_frame_ms or 0))
+            return WalletResolution(self, True, through or None, recheck_on_use=lagging)
         return WalletResolution(selected or self, fault or selected is None)
 
     def shared(self, now=None, max_age=None, *, tolerance=0):

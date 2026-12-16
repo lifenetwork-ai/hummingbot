@@ -1021,7 +1021,13 @@ async def test_wallet_receipt_order_matrix(connector, arrival, stamp, signed, pr
     if arrival == 'after':
         await private_account_update(connector, frame)
     sample = admission_balance(connector, 'USDT')
-    if signed is not None and 1000 <= stamp <= 1200 and private != signed:
+    if signed is None and stamp == 1200 and private:
+        assert not sample.trusted
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            sample.spendable(spot=connector.name == 'okx')
+        await read_wallet(connector, 1300)
+        assert available_quote(connector) == 0
+    elif signed is not None and 1000 <= stamp <= 1200 and private != signed:
         assert not sample.trusted
         with pytest.raises(ValueError):
             sample.spendable(spot=connector.name == 'okx')
@@ -1693,7 +1699,7 @@ async def test_wallet_decision_matrix(managed_wallets, rest_name, ws_name, arriv
     if ws_tick == 1300:
         expected = ws_amount
     elif rest_tick is None:
-        expected = None if (not ws_tick or (signed is not private and ws_tick == 1200 and ws_amount)) else 0
+        expected = None if (not ws_tick or (ws_tick == 1200 and ws_amount)) else 0
     elif not ws_tick:
         expected = rest_amount if rest_tick == 1200 else None
     elif not rest_tick or (rest_tick <= ws_tick and rest_amount != ws_amount):
@@ -1732,6 +1738,84 @@ async def test_wallet_decision_matrix(managed_wallets, rest_name, ws_name, arriv
                 assert available_quote(adapter, connectors=markets) <= expected
                 if adapter is signed and not ws_tick and rest_tick == 1200:
                     assert available_quote(adapter, connectors=markets) == rest_amount
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('middle', ['rest', 'private'])
+async def test_signed_floor_survives_undated_rows_and_retries(connector, middle):
+    await read_wallet(connector, 1100, cash('USDT', 100, 1100))
+    for stamp in (1200, 1250):
+        if middle == 'rest':
+            await read_wallet(connector, stamp, cash('USDT', 100, ''))
+        else:
+            await private_account_update(connector, dict(uTime=str(stamp), details=[cash('USDT', 100, '')]))
+    assert not admission_balance(connector, 'USDT').covers(1)
+    for stamp in (1300, 1350):
+        await read_wallet(connector, stamp, cash('USDT', 0, 1000), cash('BTC', 3, stamp))
+        assert connector._poll_notifier.full_poll
+        assert admission_balance(connector, 'BTC').trusted
+        assert not admission_balance(connector, 'USDT').trusted
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            available_quote(connector)
+    await read_wallet(connector, 1400, cash('USDT', 30, 1400))
+    assert available_quote(connector) == 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('amount', [0, 5])
+async def test_omission_tie_cannot_release_spot_inventory_or_confirm_sell(arrival, amount):
+    spot, _ = linked_wallets()
+    await read_wallet(spot, 900, cash('BTC', 1, 900), cash('USDT', 100, 900))
+    await interleave_wallet(spot, arrival, dict(uTime='1200', details=[cash('USDT', 100, 1200)]),
+                            dict(uTime='1200', details=[cash('BTC', amount, 1200)]))
+    assert spot._poll_notifier.full_poll is bool(amount)
+    assert BalanceVerifier.spot_covers_fill(spot, 'BTC-USDT', TradeType.SELL, 1.1, 1, time.time(), 60) is (not amount)
+    assert available_quote(spot) == 100
+    if amount:
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            admission_balance(spot, 'BTC').spot_inventory()
+        await private_account_update(spot, dict(uTime='1250', details=[cash('BTC', 2, 1250)]))
+        assert not admission_balance(spot, 'BTC').trusted
+    await read_wallet(spot, 1300, cash('BTC', 2, 1250), cash('USDT', 100, 1200))
+    assert admission_balance(spot, 'BTC').spot_inventory() == 2
+
+
+@pytest.mark.asyncio
+async def test_lagging_signed_peer_rechecks_only_if_still_ambiguous_at_admission(managed_wallets):
+    markets = managed_wallets.connectors
+    spot, swap = markets.values()
+    await read_wallet(spot, 900, cash('USDT', 10, 900))
+    await read_wallet(swap, 1200, cash('USDT', 40, ''))
+    report = capture_reporting(SimpleNamespace(connector_manager=managed_wallets, strategy=None), None)
+    assert report['balance_conflict']
+    assert not any(c._poll_notifier.full_poll for c in markets.values())
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        available_quote(swap, connectors=markets)
+    assert all(c._poll_notifier.full_poll for c in markets.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tick', ['', 1100])
+@pytest.mark.parametrize('reverse', [False, True])
+async def test_unordered_signed_peers_request_both_reads_and_require_fresh_proof(managed_wallets, tick, reverse):
+    markets = managed_wallets.connectors
+    a, b = markets.values()
+    if reverse:
+        a, b = b, a
+    await read_wallet(a, 1200, cash('USDT', 100, tick))
+    await read_wallet(b, 1200, cash('USDT', 0, ''))
+    assert all(adapter._poll_notifier.full_poll for adapter in markets.values())
+    for adapter in markets.values():
+        adapter._poll_notifier.clear()
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            available_quote(adapter, connectors=markets)
+        assert not adapter._poll_notifier.full_poll
+    await read_wallet(a, 1300, cash('USDT', 50, 1300))
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        available_quote(a, connectors=markets)
+    await read_wallet(b, 1300, cash('USDT', 50, 1300))
+    assert available_quote(a, connectors=markets) == 50
 
 
 @pytest.mark.asyncio
