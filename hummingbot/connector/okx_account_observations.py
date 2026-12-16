@@ -321,8 +321,8 @@ def venue_update_ms(details, field='uTime'):
     return None
 
 
-def _valid_wallet_time(row, stamp, account_ms=None):
-    """A currency change must fit its account frame. Allow clock skew only against local time."""
+def valid_account_time(row, stamp, account_ms=None):
+    """Bound wallet and position clocks by their enclosing frame or local time plus clock skew."""
     if stamp is None:
         return row.get('uTime') in (None, '')
     upper = account_ms if account_ms is not None else int(time.time() * 1000) + WALLET_CLOCK_TOLERANCE_MS
@@ -346,7 +346,7 @@ async def refresh_account_balances(connector, request):
         raise ValueError('Incomplete OKX account balance snapshot')
     account = accounts[0]
     snapshot_ms = venue_update_ms(account)
-    if not _valid_wallet_time(account, snapshot_ms):
+    if not valid_account_time(account, snapshot_ms):
         _invalidate(connector)
         raise ValueError('Invalid OKX wallet timestamp')
     if snapshot_ms is None or snapshot_ms >= connector.balance_snapshot.venue_ms:
@@ -358,7 +358,7 @@ async def refresh_account_balances(connector, request):
             for row in account['details']:
                 asset = _currency(row)
                 # Never pin the next valid read behind an impossible currency time.
-                if asset and (stamp := venue_update_ms(row)) and _valid_wallet_time(row, stamp, snapshot_ms):
+                if asset and (stamp := venue_update_ms(row)) and valid_account_time(row, stamp, snapshot_ms):
                     _invalidate(connector, asset, currency_ms=stamp, account_ms=snapshot_ms)
             raise
         if snapshot_ms is not None:
@@ -410,7 +410,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         fault = live.balance_faults.get(asset)
         floor = max(guard.floor_ms if guard else 0, fault.currency_ms if fault else 0)
         native_ms = venue_update_ms(detail)
-        if not _valid_wallet_time(detail, native_ms, snapshot_ms):
+        if not valid_account_time(detail, native_ms, snapshot_ms):
             raise ValueError('Invalid OKX wallet timestamp')
         if native_ms and native_ms < floor <= (snapshot_ms or 0):
             conflicts[asset] = (floor, snapshot_ms)
@@ -488,7 +488,7 @@ def _observe_wallet(connector, assets=None):
 def apply_private_account_update(connector, account):
     if isinstance(account, dict):
         event_ms = venue_update_ms(account)
-        if not _valid_wallet_time(account, event_ms):
+        if not valid_account_time(account, event_ms):
             _request_balance_verification(connector, None, None, None, reason='wallet_invalid_timestamp')
             return
         record_account_equity(connector, account)
@@ -509,7 +509,7 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
     """Apply one private row, isolating faults so valid siblings can still advance."""
     asset = _currency(detail)
     native_ms = venue_update_ms(detail) if asset else None
-    if asset and not _valid_wallet_time(detail, native_ms, event_ms):
+    if asset and not valid_account_time(detail, native_ms, event_ms):
         _request_balance_verification(connector, asset, None, event_ms, require_signed=True,
                                       reason='wallet_invalid_timestamp')
         return False

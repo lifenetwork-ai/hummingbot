@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from bidict import bidict
 
+from hummingbot.connector import okx_account_observations
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.core.balance_verifier import BalanceVerifier
 from hummingbot.core.data_type.common import PositionMode, PositionSide, TradeType
@@ -240,6 +241,132 @@ async def test_same_millisecond_close_and_reopen_order_by_native_trade_id(update
     assert controller._reduction_venue() == (Decimal('.8'), 0)
     await apply(flat)
     assert controller._reduction_venue() == (Decimal('.8'), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['long', 'short'])
+@pytest.mark.parametrize('arrival', ['during', 'after', 'reconciliation'])
+@pytest.mark.parametrize('amount', ['0', '2'])
+async def test_same_tick_position_disagreement_needs_a_new_signed_read(side, arrival, amount):
+    controller, connector = configured()
+    stamp = int(time.time() * 1000) - 1000
+    await read_positions(connector, dict(position(side), uTime=str(stamp - 1)))
+    private = dict(position(side, '70'), uTime=str(stamp))
+    signed = dict(private, pos=amount)
+
+    async def read(**kwargs):
+        if arrival != 'after':
+            await connector._process_account_position_event(private)
+        return dict(code='0', data=[signed])
+
+    connector._api_get = read
+    if arrival == 'reconciliation':
+        connector._confirmed_position_mode = PositionMode.HEDGE
+        with pytest.raises(TimeoutError, match='superseded'):
+            await connector.reconcile_position_snapshot()
+    else:
+        await connector._update_positions()
+        if arrival == 'after':
+            await connector._process_account_position_event(private)
+
+    assert connector._poll_notifier.refresh.is_set()
+    assert 'BTC-USDT' not in connector.position_snapshot_times
+    assert not BalanceVerifier.position_covers_fill(
+        connector, 'BTC-USDT', PositionSide[side.upper()], (stamp - 1) / 1000, 1, None, time.time(), 5)
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, signed)
+    size = Decimal(amount) / 10
+    assert controller._reduction_venue() == ((size, 0) if side == 'long' else (0, size))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('trade_id,amount,expected', [('20', '8', '.8'), ('19', '2', '.8'), ('21', '2', '.2')])
+async def test_inflight_rest_matching_or_ordered_quantity_does_not_force_recheck(trade_id, amount, expected):
+    controller, connector = configured()
+    private = dict(position(amount='8'), uTime='1200', tradeId='20')
+
+    async def read(**kwargs):
+        await connector._process_account_position_event(private)
+        return dict(code='0', data=[dict(private, pos=amount, tradeId=trade_id)])
+
+    connector._api_get = read
+    await connector._update_positions()
+    assert not connector._poll_notifier.refresh.is_set()
+    assert controller._reduction_venue() == (Decimal(expected), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['long', 'short'])
+@pytest.mark.parametrize('source', ['rest', 'stream', 'reconciliation'])
+@pytest.mark.parametrize('invalid', ['microseconds', 'future', 'bad', '0'])
+async def test_invalid_position_time_cannot_authorize_fills_or_fence_a_valid_close(side, source, invalid):
+    controller, connector = configured()
+    stamp = int(time.time() * 1000) - 3000
+    initial = dict(position(side), uTime=str(stamp), tradeId='10')
+    await read_positions(connector, initial)
+    invalid_time = {'microseconds': str(stamp * 1000), 'future': str(stamp + 60000)}.get(invalid, invalid)
+    bad = dict(initial, pos='70', uTime=invalid_time, tradeId='99')
+    if source == 'stream':
+        async def feed():
+            yield {'arg': {'channel': 'positions'}, 'data': [bad]}
+
+        connector._iter_user_event_queue = feed
+        await connector._user_stream_event_listener()
+        assert connector._poll_notifier.refresh.is_set()
+    elif source == 'reconciliation':
+        connector._confirmed_position_mode = PositionMode.HEDGE
+        connector._api_get = AsyncMock(return_value=dict(code='0', data=[bad]))
+        with pytest.raises(ValueError, match='position snapshot is invalid'):
+            await connector.reconcile_position_snapshot()
+    else:
+        await read_positions(connector, bad)
+
+    assert list(connector.position_update_ms.values()) == [stamp]
+    assert [abs(p.amount) for p in connector.account_positions.values()] == [Decimal('.2')]
+    assert not BalanceVerifier.position_covers_fill(
+        connector, 'BTC-USDT', PositionSide[side.upper()], (stamp + 1000) / 1000, 1, None, time.time(), 5)
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, dict(initial, pos='0', uTime=str(stamp + 2000), tradeId='11'))
+    assert controller._reduction_venue() == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_position_clock_skew_boundary_during_mode_revalidation(monkeypatch):
+    controller, connector = configured()
+    now = int(time.time())
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=lambda: now))
+    limit = now * 1000 + okx_account_observations.WALLET_CLOCK_TOLERANCE_MS
+    leg = dict(position(), uTime=str(limit))
+    await read_positions(connector, leg)
+    assert controller._reduction_venue() == (Decimal('.2'), 0)
+    await connector._process_account_position_event(dict(position('net'), uTime=str(limit - 1)))
+    with pytest.raises(ValueError, match='timestamp'):
+        await connector._process_account_position_event(dict(leg, pos='70', uTime=str(limit + 1)))
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, leg)
+    assert controller._reduction_venue() == (Decimal('.2'), 0)
+
+
+@pytest.mark.asyncio
+async def test_invalid_private_clock_fences_a_read_started_before_the_fault():
+    controller, connector = configured()
+    initial = dict(position(), uTime='1000')
+    await read_positions(connector, initial)
+
+    async def read(**kwargs):
+        with pytest.raises(ValueError, match='timestamp'):
+            await connector._process_account_position_event(dict(initial, uTime='bad'))
+        return dict(code='0', data=[dict(initial, uTime='1200', pos='7')])
+
+    connector._api_get = read
+    await connector._update_positions()
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, dict(initial, uTime='1100', pos='0'))
+    assert controller._reduction_venue() == (0, 0)
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,5 @@
 from collections import deque
+from subprocess import TimeoutExpired
 
 import pytest
 
@@ -21,7 +22,10 @@ class CommandHarness:
     def admin(self, port, path, data=None, key=None):
         if data is not None:
             self.posts.append((path, data, key))
-            return (202, dict(id='accepted-command')) if self.writes is None else self.writes.popleft()
+            result = (202, dict(id='accepted-command')) if self.writes is None else self.writes.popleft()
+            if isinstance(result, TimeoutExpired):
+                raise result
+            return result
         if path == '/status':
             return 200, dict(phase='running', error=None)
         self.gets += 1
@@ -60,6 +64,36 @@ def test_receipt_definitive_http_failure_is_not_hidden_by_polling(monkeypatch):
     with pytest.raises(AssertionError, match='receipt unavailable HTTP 503'):
         harness.mm_command(8080, 'start', market_mode='spot')
     assert harness.gets == 1 and len(harness.posts) == 2
+
+
+@pytest.mark.parametrize('unavailable_at', [0, 1])
+@pytest.mark.parametrize('lost', [(None, None), TimeoutExpired('docker exec', 10)])
+def test_switch_lost_reply_replays_original_request(monkeypatch, unavailable_at, lost):
+    monkeypatch.setattr(test_e2e_offline, 'poll', bounded_poll)
+    monkeypatch.setattr(test_e2e_offline.time, 'sleep', lambda _: None)
+    writes = [(202, dict(id='switch-receipt'))] * 2
+    writes.insert(unavailable_at, lost)
+    harness = CommandHarness([(200, dict(status='succeeded'))], writes)
+
+    receipt = harness.mm_command(8080, 'switch', market_mode='spot', profile_id='sideways')
+
+    assert receipt['id'] == 'switch-receipt' and harness.gets == 1
+    assert len(harness.posts) == 3 and harness.posts[0] == harness.posts[1] == harness.posts[2]
+    path, payload, key = harness.posts[0]
+    assert path == '/commands' and key
+    assert payload == dict(action='switch', expected_version=0, session_id='original-session',
+                           market_mode='spot', profile_id='sideways')
+    assert harness.metrics['command_submission_retries'] == 1
+
+
+def test_transport_loss_and_same_request_share_one_bounded_retry_budget(monkeypatch):
+    delays = []
+    monkeypatch.setattr(test_e2e_offline.time, 'sleep', delays.append)
+    harness = CommandHarness([], [(None, None), (503, dict(retry='same_request')), (None, None)])
+    with pytest.raises(AssertionError, match='MM switch.*3 attempts'):
+        harness.mm_command(8080, 'switch', market_mode='spot')
+    assert delays == [0.1, 0.2] and harness.gets == 0
+    assert len(harness.posts) == 3 and harness.posts[0] == harness.posts[1] == harness.posts[2]
 
 
 @pytest.mark.parametrize('unavailable_at', [0, 1])

@@ -174,7 +174,7 @@ except (URLError, TimeoutError):
         result = docker("exec", container, "python", "-c", program, path, json.dumps(data), json.dumps(headers or {}), timeout=10, check=False)
     except subprocess.TimeoutExpired:
         # Cold emulated imports may delay the probe process itself. Keep the
-        # enclosing health deadline; never retry an uncertain POST or data read.
+        # enclosing health deadline. Only the caller knows if a POST is replayable.
         if data is None and path in ("/startup", "/ready", "/live"):
             return None, None
         raise
@@ -772,15 +772,23 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         key = str(uuid.uuid4())
 
         def submit():
-            for delay in (0.1, 0.2, None):
-                status, receipt = self.admin(port, "/commands", payload, key)
-                if (delay is None or status != 503 or not isinstance(receipt, dict)
-                        or receipt.get('retry') != 'same_request'):
+            # A lost reply may follow a committed command. Keep the original
+            # session, version and idempotency key even if the switch took effect.
+            for attempt, delay in enumerate((0.1, 0.2, None), start=1):
+                try:
+                    status, receipt = self.admin(port, "/commands", payload, key)
+                except subprocess.TimeoutExpired:
+                    status, receipt = None, "docker exec timed out"
+                if status == 202:
+                    return receipt
+                retryable = status is None or (
+                    status == 503 and isinstance(receipt, dict) and receipt.get('retry') == 'same_request')
+                if not retryable or delay is None:
                     break
                 self.metrics['command_submission_retries'] = self.metrics.get('command_submission_retries', 0) + 1
                 time.sleep(delay)
-            assert status == 202, f"MM {action} submit HTTP {status}: {receipt}"
-            return receipt
+            reason = f"HTTP {status}: {receipt}" if status is not None else receipt or "no transport reply"
+            raise AssertionError(f"MM {action} submit failed after {attempt} attempts: {reason}")
 
         receipt = submit()
         retried = submit()
