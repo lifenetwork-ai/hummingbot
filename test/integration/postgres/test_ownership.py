@@ -2716,7 +2716,7 @@ def test_shutdown_51603_can_wait_for_exact_local_create_to_finish(owned, proof):
     order = InFlightOrder('queued-create', 'BTC-USDT', OrderType.LIMIT, TradeType.BUY,
                           Decimal('.1'), 1700000000, Decimal('100'))
     owned.market.in_flight_orders[order.client_order_id] = order
-    read_returned, finish_create = asyncio.Event(), asyncio.Event()
+    read_returned, finish_create = owned.loop.create_future(), asyncio.Event()
     tracked_order = InFlightOrder.from_json(order.to_json()) if proof == 'different_object' else order
     owned.market._all_trade_updates_for_order = AsyncMock(return_value=[])
 
@@ -2729,7 +2729,7 @@ def test_shutdown_51603_can_wait_for_exact_local_create_to_finish(owned, proof):
 
     async def request_status(requested):
         assert requested is tracked_order and not order.is_done
-        read_returned.set()
+        read_returned.set_result(None)
         if proof == 'sent':
             owned.owner.sent_intents.add(order.client_order_id)
         raise OKXOrderNotFoundError('51603')
@@ -2749,11 +2749,13 @@ def test_shutdown_51603_can_wait_for_exact_local_create_to_finish(owned, proof):
             creating = asyncio.create_task(create())
             await asyncio.sleep(0)
             owned.market.in_flight_orders[order.client_order_id] = tracked_order
-            stopping = asyncio.create_task(owned.owner.shutdown_core(core, timeout=.15 if proof == 'deadline' else 2))
+            # Use shutdown's own bounded deadline. A separate one-second
+            # timer includes the initial PostgreSQL checkpoint and can hide
+            # both a slow checkpoint and an early shutdown failure.
+            stopping = asyncio.create_task(owned.owner.shutdown_core(core))
             try:
-                await asyncio.wait_for(read_returned.wait(), 1)
                 if proof == 'unsent':
-                    await asyncio.sleep(.025)
+                    await asyncio.wait({read_returned, stopping}, return_when=asyncio.FIRST_COMPLETED)
                     assert not stopping.done()
                     finish_create.set()
                 elif proof == 'deadline':
@@ -2761,6 +2763,7 @@ def test_shutdown_51603_can_wait_for_exact_local_create_to_finish(owned, proof):
                 else:
                     with pytest.raises(OKXOrderNotFoundError):
                         await stopping
+                assert read_returned.done()
                 assert not creating.done()
             finally:
                 if not stopping.done() and proof != 'unsent':

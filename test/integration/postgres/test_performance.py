@@ -49,9 +49,13 @@ def queries(engine):
 
 def measure(operation, samples=7):
     operation()  # Warm pool, database buffers and Python imports.
+    # A full scan per sample repeatedly walks the entire shard's retained
+    # objects, even for a single indexed SELECT. Collect old generations
+    # once per series and again before the separate allocation measurement.
+    gc.collect()
     durations = []
     for _ in range(samples):
-        gc.collect()
+        gc.collect(0)
         start = time.perf_counter()
         operation()
         durations.append((time.perf_counter() - start) * 1000)

@@ -48,6 +48,36 @@ def test_unqualified_scripts_use_runner_search_path_and_replay(pg_engine):
             connection.execute(text("DROP SCHEMA hbot_test_shadow"))
 
 
+def test_bootstrap_statement_budget_covers_catalog_reads_and_stays_local(pg_engine, monkeypatch):
+    from hummingbot.model.db_migration.postgres import runner
+
+    observed = []
+
+    def timeouts(connection):
+        return tuple(connection.exec_driver_sql(
+            "SELECT current_setting('statement_timeout'), current_setting('idle_in_transaction_session_timeout')"
+        ).one())
+
+    def check_budget(probe):
+        def checked(connection, *args):
+            observed.append(timeouts(connection))
+            return probe(connection, *args)
+        return checked
+
+    monkeypatch.setattr(runner, "reject_legacy_schema", check_budget(runner.reject_legacy_schema))
+    monkeypatch.setattr(runner, "_pending_scripts", check_budget(runner._pending_scripts))
+    with pg_engine.connect() as connection:
+        runtime_timeouts = timeouts(connection)
+        pid = connection.exec_driver_sql("SELECT pg_backend_pid()").scalar()
+    for enabled in (True, True, False):
+        observed.clear()
+        assert bootstrap_postgres(pg_engine, auto_migrate=enabled, statement_timeout=7)
+        assert set(observed) == {("7s", "7s")}
+        with pg_engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT pg_backend_pid()").scalar() == pid
+            assert timeouts(connection) == runtime_timeouts
+
+
 def test_empty_and_populated_replay_100_times(pg_engine):
     bootstrap_postgres(pg_engine, auto_migrate=True)
     with Session(pg_engine) as session, session.begin():

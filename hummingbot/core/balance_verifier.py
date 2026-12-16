@@ -246,7 +246,24 @@ class BalanceVerifier:
 
     def _signed_overlap(self, peer):
         """Handle a currency tick inside the other adapter's signed interval."""
-        if not self.present or not peer.present or self.venue_ms == peer.venue_ms:
+        if not self.present or not peer.present:
+            return None
+        if self.venue_ms == peer.venue_ms:
+            # The original currency tick is itself replayable. A matching
+            # private copy must keep the signed row's original receipt time,
+            # including after an incomplete retry. Disputes still need both
+            # read bounds, and two independent signed reads can renew cash.
+            if self.venue_ms is None or self.amounts != peer.amounts:
+                return None
+            local_signed = self._recheck_bound(self.venue_ms) is not None
+            peer_signed = peer._recheck_bound(peer.venue_ms) is not None
+            if local_signed != peer_signed:
+                return WalletResolution(self if local_signed else peer, False)
+            if not local_signed and self.snapshot and peer.snapshot:
+                # Two private copies describe one change. Only the first
+                # receipt starts its freshness window.
+                first = self if (self.observed_at or 0) <= (peer.observed_at or 0) else peer
+                return WalletResolution(first, False)
             return None
         if self.venue_ms is None or peer.venue_ms is None:
             signed, dated = (self, peer) if self.venue_ms is None else (peer, self)
@@ -363,8 +380,12 @@ class BalanceVerifier:
                 or not self._engine_only() and self.state() is not BalanceState.VERIFIED):
             return None
         sample = self.selected_peer
-        if sample is not None and (sample.compare(self) != 0 or sample.amounts != self.amounts):
-            return None
+        if sample is not None:
+            if sample.compare(self) != 0 or sample.amounts != self.amounts:
+                return None
+            # Matching cash does not authenticate a replay's local frozen amount.
+            if self.venue_ms is not None and self.snapshot and not self.signed_through_ms:
+                return None
         frozen, updated = self.frozen_quote
         if (not isinstance(frozen, Decimal) or not frozen.is_finite() or frozen <= 0
                 or type(updated) is not int or updated <= 0):

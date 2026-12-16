@@ -1491,30 +1491,64 @@ async def test_shared_signed_interval_allows_agreement_and_ordered_changes(tick,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reverse', [False, True])
-async def test_covered_private_replay_on_peer_cannot_renew_or_confirm_cash(reverse, monkeypatch):
+@pytest.mark.parametrize('tick', [1000, 1001, 1100, 1200])
+@pytest.mark.parametrize('retry', [False, True])
+async def test_covered_private_replay_on_peer_cannot_renew_or_confirm_cash(reverse, tick, retry, monkeypatch):
     spot, swap = linked_wallets()
     signed, private = (spot, swap) if reverse else (swap, spot)
     markets = {a.name: a for a in (spot, swap)}
     now = time.time()
     clock = Mock(return_value=now - 10)
     monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
-    await read_wallet(signed, 1200, dict(cash('USDT', 10, 1000), frozenBal='2', ordFrozen='2'))
+    row = dict(cash('USDT', 10, 1000), frozenBal='2', ordFrozen='2')
+    await read_wallet(signed, 1200, row)
     clock.return_value = now
-    replay = dict(cash('USDT', 10, 1100), frozenBal='2', ordFrozen='2')
-    await private_account_update(private, dict(uTime='1100', details=[replay]))
+    if retry:
+        await read_wallet(signed, '', row)
+    replay = dict(row, uTime=str(tick))
+    await private_account_update(private, dict(uTime='1250', details=[replay]))
     sample = admission_balance(private, 'USDT', connectors=markets)
+    assert not sample.covers(1, 1)
     assert not sample.covers(1.05)
     assert sample.covers(.95)
-    assert sample.frozen_collateral() is None
     for adapter in markets.values():
         balance = admission_balance(adapter, 'USDT', connectors=markets)
         assert balance.shared(now, 60).observed_at == now - 10
         with pytest.raises(ValueError, match='account_balance_unavailable'):
             balance.shared(now, 5)
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            inventory_cash(adapter, ['USDT'], now, 5, connectors=markets)
+    assert sample.frozen_collateral() is None
     core = SimpleNamespace(connector_manager=SimpleNamespace(connectors=markets), strategy=None)
     assert capture_reporting(core, None)['accounts'][0]['balances'][0]['observed_at'] == now - 10
     await read_wallet(private, 1300, replay)
-    assert admission_balance(private, 'USDT', connectors=markets).covers(1.05)
+    confirmed = admission_balance(private, 'USDT', connectors=markets)
+    assert confirmed.covers(1, 1)
+    assert confirmed.covers(1.05) is (tick > 1050)
+    assert confirmed.shared(now, 5).observed_at == now
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reverse', [False, True])
+async def test_shared_private_duplicate_uses_first_receipt_until_signed_read(reverse, monkeypatch):
+    first, second = linked_wallets()
+    if reverse:
+        first, second = second, first
+    markets = {a.name: a for a in (first, second)}
+    now = time.time()
+    clock = Mock(return_value=now - 1000)
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
+    row = dict(cash('USDT', 10, 1000), frozenBal='2', ordFrozen='2')
+    await private_account_update(first, dict(uTime='1000', details=[row]))
+    clock.return_value = now
+    await private_account_update(second, dict(uTime='1300', details=[row]))
+    for adapter in markets.values():
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            available_quote(adapter, connectors=markets)
+        assert admission_balance(adapter, 'USDT', connectors=markets).frozen_collateral() is None
+    await read_wallet(second, 1400, row)
+    assert available_quote(second, connectors=markets) == 10
+    assert admission_balance(second, 'USDT', connectors=markets).frozen_collateral() == (2, 1000)
 
 
 @pytest.mark.asyncio

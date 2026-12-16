@@ -10,6 +10,7 @@ from sqlalchemy import Float, Numeric, Sequence, inspect, text
 from sqlalchemy.engine import Connection, Engine
 
 from hummingbot.model import get_declarative_base
+from hummingbot.model.db_migration.postgres.connection import IDLE_SESSION_TIMEOUT_SECONDS
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESPACE
 
@@ -270,15 +271,41 @@ def bootstrap_postgres(
     try:
         with engine.connect() as connection, bootstrap_io_budget(connection, deadline):
             raw = connection.connection
+
+            def set_statement_budget(*, catalog=False):
+                # The pooled session has a short runtime timeout. SET LOCAL
+                # expires on every commit/rollback, including between catalog
+                # inspection, history creation, individual scripts and validation.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PostgreSQLBootstrapError("PostgreSQL bootstrap deadline exceeded.", retryable=True)
+                budget_ms = max(1, int(min(statement_timeout, remaining) * 1000))
+                with raw.cursor() as cursor:
+                    if catalog:
+                        # Reflection alternates SQL with Python work. Bound
+                        # pauses between catalog reads without changing the
+                        # idle guard for writers or the next pool checkout.
+                        idle_ms = min(budget_ms, IDLE_SESSION_TIMEOUT_SECONDS * 1000)
+                        cursor.execute("SELECT set_config('statement_timeout', %s, true), "
+                                       "set_config('idle_in_transaction_session_timeout', %s, true)",
+                                       (str(budget_ms), str(idle_ms)))
+                    else:
+                        cursor.execute("SELECT set_config('statement_timeout', %s, true)", (str(budget_ms),))
+
+            def inspect_manifest(manifest):
+                set_statement_budget(catalog=True)
+                if not legacy_cutover:
+                    reject_legacy_schema(connection)
+                pending = _pending_scripts(connection, manifest)
+                # End the inspector's read transaction before driver-owned transactions.
+                connection.rollback() if hasattr(connection, "rollback") else raw.rollback()
+                return pending
+
             timer = threading.Timer(max(0, deadline - time.monotonic()), raw.cancel)
             timer.daemon = True
             locked = owner_locked = False
             timer.start()
             try:
-                if not legacy_cutover:
-                    reject_legacy_schema(connection)
-                # End inspector's read transaction before the driver-owned script transactions.
-                connection.rollback() if hasattr(connection, "rollback") else raw.rollback()
                 if auto_migrate:
                     paths = sorted((scripts or SCRIPTS).glob("*.sql"))
                     if not paths:
@@ -289,10 +316,10 @@ def bootstrap_postgres(
                     for path in paths:
                         content = path.read_text(encoding="utf-8")
                         manifest.append((path.name, content, hashlib.sha256(content.encode()).hexdigest()))
-                    pending = _pending_scripts(connection, manifest)
-                    connection.rollback() if hasattr(connection, "rollback") else raw.rollback()
+                    pending = inspect_manifest(manifest)
                     # An applied manifest never enters the DDL path.
                     if not pending:
+                        set_statement_budget(catalog=True)
                         validate_schema(connection)
                         if time.monotonic() >= deadline:
                             raise PostgreSQLBootstrapError("PostgreSQL bootstrap deadline exceeded.", retryable=True)
@@ -306,22 +333,19 @@ def bootstrap_postgres(
                             if locked:
                                 break
                             if allow_standby:
+                                set_statement_budget(catalog=True)
                                 return _migration_standby(connection, allow_standby, pending)
                             if time.monotonic() >= lock_deadline:
                                 raise PostgreSQLBootstrapError("PostgreSQL migration lock deadline exceeded.", retryable=True)
                             time.sleep(min(0.1, max(0, lock_deadline - time.monotonic())))
                     # Another process may have completed a cutover while this one waited.
-                    if not legacy_cutover:
-                        reject_legacy_schema(connection)
-                    connection.rollback() if hasattr(connection, "rollback") else raw.rollback()
-                    # The preceding runner may have committed while we waited.
-                    pending = _pending_scripts(connection, manifest)
-                    connection.rollback() if hasattr(connection, "rollback") else raw.rollback()
+                    pending = inspect_manifest(manifest)
                     if pending:
                         with raw.cursor() as cursor:
                             cursor.execute("SELECT pg_try_advisory_lock(%s, %s)", (OWNER_NAMESPACE, OWNER_KEY))
                             owner_locked = cursor.fetchone()[0]
                         raw.commit()
+                        set_statement_budget(catalog=not owner_locked)
                         if not owner_locked:
                             return _migration_standby(connection, allow_standby, pending)
                         # Exclude existing/future trading owners before ANY DDL.
@@ -331,13 +355,9 @@ def bootstrap_postgres(
                                 applied_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp())""")
                     for name, content, checksum in pending:
                         current_script = name
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise PostgreSQLBootstrapError("PostgreSQL bootstrap deadline exceeded.", retryable=True)
+                        set_statement_budget()
                         with raw.cursor() as cursor:
                             cursor.execute("SET LOCAL search_path = public")
-                            cursor.execute("SELECT set_config('statement_timeout', %s, true)",
-                                           (str(max(1, int(min(statement_timeout, remaining) * 1000))),))
                             cursor.execute("SET LOCAL lock_timeout = '5s'")
                             adopted = _adopt_existing_migration(connection, name, checksum)
                             if not adopted:
@@ -348,6 +368,8 @@ def bootstrap_postgres(
                             raw.commit()
                         action = "Validated existing schema for" if adopted else "Staged" if legacy_cutover else "Applied"
                         LOGGER.info("%s PostgreSQL script %s sha256=%s", action, name, checksum)
+                current_script = "schema validation"
+                set_statement_budget(catalog=not legacy_cutover)
                 schema_complete = validate_schema(
                     connection, allow_missing_liquidity_checkpoint=allow_missing_liquidity_checkpoint and not auto_migrate)
                 if time.monotonic() >= deadline:

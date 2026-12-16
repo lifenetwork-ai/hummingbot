@@ -13,6 +13,7 @@ from aiohttp import ClientPayloadError
 from sqlalchemy import event, text
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
+from hummingbot.connector.okx_account_observations import confirmed_currency_ms
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
@@ -54,13 +55,18 @@ def assert_wallet_gate(owner, exchange):
     # The same wallet and reservation must yield the same decision after handoff.
     candidate = InFlightOrder('wallet-check', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.SELL,
                               Decimal('.1'), time.time(), Decimal('100'))
+    # These are two distinct venue changes, even when the database reads
+    # share a millisecond. Keep the receipt clock on real database time.
+    native_ms = confirmed_currency_ms(exchange, 'BTC')
+    assert native_ms is not None
     for available in ('.01', '.5'):
         now = float(owner.check_owner()['database_now'])
+        native_ms = max(native_ms + 1, int(now * 1000))
         with patch('hummingbot.connector.okx_account_observations.time') as clock:
             clock.time.return_value = now
             exchange._update_balance_from_details(dict(
                 ccy='BTC', cashBal='.5', eq='.5', availEq='.5', availBal=available,
-                frozenBal=str(Decimal('.5') - Decimal(available)), uTime=str(int(now * 1000))))
+                frozenBal=str(Decimal('.5') - Decimal(available)), uTime=str(native_ms)))
         if available == '.01':
             with pytest.raises(MarketReadinessBlocked, match='uncertain_base_reserved'):
                 owner.automatic_recovery.authorize_isolated_order(exchange, candidate)

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hummingbot.connector import okx_account_observations
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_account_observations import BalanceSnapshot, apply_private_account_update
@@ -550,9 +551,15 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
-@pytest.mark.parametrize('both', [False, True], ids=['one-controller', 'both'])
-@pytest.mark.parametrize('evidence', ['empty', 'funded', 'regressed', 'covered-replay', 'new-change',
-                                      'tie-before', 'tie-during', 'tie-after'])
+@pytest.mark.parametrize('both,evidence', [
+    pytest.param(both, evidence, id=f"{evidence}-{'both' if both else 'one-controller'}")
+    for evidence in ('empty', 'funded', 'regressed', 'covered-replay', 'new-change',
+                     'tie-before', 'tie-during', 'tie-after')
+    for both in (False, True)
+] + [
+    # A second controller would independently block on its own stale engine balance.
+    (False, 'peer-replay'), (False, 'peer-private-replay'), (False, 'peer-reconfirmed'),
+])
 def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch, side, venue, both, evidence):
     host, controller, connector, entry, order, data = prepare_opening(owned, venue, side)
     rest, transport = assistant()
@@ -578,6 +585,25 @@ def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch,
         local, peer = (spot, swap) if venue == 'okx' else (swap, spot)
         asset = base if venue == 'okx' and side == TradeType.SELL else quote
         amounts = {base: 500, quote: 10000}
+        if evidence.startswith('peer-'):
+            old = stamp - 1_000_000
+            with monkeypatch.context() as clock:
+                clock.setattr(okx_account_observations, 'time', SimpleNamespace(time=lambda: old / 1000))
+                await read_wallet(local, old - 350, *(cash(k, v, old - 350) for k, v in amounts.items()))
+                prior = [cash(k, v, old - 200) for k, v in amounts.items()]
+                if evidence == 'peer-private-replay':
+                    await private_account_update(peer, dict(uTime=str(old), details=prior))
+                else:
+                    await read_wallet(peer, old, *prior)
+            # Only the other currency changed. A late copy of the
+            # peer's row must not refresh the asset needed by this order.
+            rows = [cash(k, v, old - 200 if k == asset else stamp) for k, v in amounts.items()]
+            await private_account_update(local, dict(uTime=str(stamp), details=rows))
+            if evidence == 'peer-reconfirmed':
+                await read_wallet(local, stamp + 1, *rows)
+            use_wallet(connector, local)
+            use_wallet(markets[peer.name], peer)
+            return
         if evidence.startswith('tie-') or evidence in ('covered-replay', 'new-change'):
             initial = [cash(k, v, stamp - 350) for k, v in amounts.items()]
             await read_wallet(peer, stamp - 350, *initial)
@@ -616,7 +642,7 @@ def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch,
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
         owned.owner.before_order(connector, order)
-        if evidence in ('funded', 'new-change'):
+        if evidence in ('funded', 'new-change', 'peer-reconfirmed'):
             owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_awaited_once()
         else:

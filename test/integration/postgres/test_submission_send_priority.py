@@ -113,7 +113,7 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
     ids = tuple(f'private-open-{index}' for index in range(size))
     receipt_id = 'http-response'
     submitted_ids = (*ids, receipt_id) if interleave == 'receipt' else ids
-    dispatched, all_dispatched = set(), asyncio.Event()
+    dispatched, all_dispatched = set(), native.loop.create_future()
     release_rest, release_receipt, interleaved_queued = (asyncio.Event() for _ in range(3))
     ack_queued = asyncio.Queue()
     ordinary_observations, authority_observations, writes = [], [], []
@@ -124,9 +124,10 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
 
     async def venue(request):
         identity = json.loads(request.data)['clOrdId']
+        assert identity not in dispatched
         dispatched.add(identity)
         if dispatched == set(submitted_ids):
-            all_dispatched.set()
+            all_dispatched.set_result(None)
         await (release_receipt if identity == receipt_id else release_rest).wait()
         return await reply(request)
 
@@ -158,7 +159,11 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
                 TradeType.BUY, identity, 'LIFE-USDT', Decimal('5'),
                 OrderType.LIMIT_MAKER, Decimal('10'))) for identity in submitted_ids]
         try:
-            await asyncio.wait_for(all_dispatched.wait(), 3)
+            # REST replies are held until the private events are queued.
+            # Race the barrier against early exits, using the real transport
+            # deadline and the outer exercise timeout to bound this wait.
+            done, _ = await asyncio.wait([all_dispatched, *submissions], return_when=asyncio.FIRST_COMPLETED)
+            assert done == {all_dispatched}, f"Submission ended before ACK barrier, dispatched={dispatched}"
             queued_writes = []
             async with slot:
                 if interleave != 'authority':
