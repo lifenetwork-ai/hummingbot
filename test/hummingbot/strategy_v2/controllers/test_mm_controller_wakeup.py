@@ -11,6 +11,7 @@ def controlled_loop(controller):
     controller.update_interval = 60  # A publication must wake it, not shorten the timer.
     controller.on_start = AsyncMock()
     controller.on_stop = AsyncMock()
+    controller._refresh_cycle = MagicMock()
     controller.processed_data = {'ready': True}
     controller._session_admitted = True
     controller.exposure_within_caps = MagicMock(return_value=True)
@@ -28,7 +29,7 @@ async def test_report_wakes_managed_loop_and_bursts_do_not_spin():
         calls.append(len(calls))
         (first if len(calls) == 1 else second).set()
 
-    controller.update_processed_data = update
+    controller._prepare_cycle = update
     controller.start()
     try:
         await asyncio.wait_for(first.wait(), .5)
@@ -50,7 +51,7 @@ async def test_readmission_wakes_managed_loop_with_existing_report(report_ready)
     controller = controlled_loop(maker('1', '1')[0])
     controller.revoke_session()
     cycled, proposed = asyncio.Event(), asyncio.Event()
-    controller.update_processed_data = AsyncMock(side_effect=cycled.set)
+    controller._prepare_cycle = AsyncMock(side_effect=cycled.set)
     controller.determine_executor_actions.side_effect = lambda: proposed.set() or []
     controller.start()
     try:
@@ -93,7 +94,7 @@ async def test_publication_during_control_work_is_retained_without_concurrent_cy
         finally:
             active.pop()
 
-    controller.update_processed_data = update
+    controller._prepare_cycle = update
     controller.start()
     try:
         await asyncio.wait_for(started.wait(), .5)
@@ -112,13 +113,13 @@ async def test_publication_during_control_work_is_retained_without_concurrent_cy
 async def test_unmanaged_controller_retains_periodic_wait():
     controller = controlled_loop(make_controller(configuration())[0])
     seen = asyncio.Event()
-    controller.update_processed_data = AsyncMock(side_effect=lambda: seen.set())
+    controller._prepare_cycle = AsyncMock(side_effect=lambda: seen.set())
     controller.start()
     try:
         await asyncio.wait_for(seen.wait(), .5)
         controller.executors_update_event.set()
         await asyncio.sleep(.03)
-        controller.update_processed_data.assert_awaited_once()
+        controller._prepare_cycle.assert_awaited_once()
     finally:
         controller.stop()
         await controller.wait_closed()

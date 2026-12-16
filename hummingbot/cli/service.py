@@ -245,7 +245,8 @@ class ServiceHost:
     def _mm_available_quote(self, controllers):
         from hummingbot.strategy_v2.utils.mm_admission import available_quote
         available = [available_quote(controller.market_data_provider.get_connector_with_fallback(
-            controller.config.connector_name)) for controller in controllers]
+            controller.config.connector_name), connectors=getattr(controller.market_data_provider, 'connectors', None))
+            for controller in controllers]
         # Both adapters may expose the same collateral. Never add them together.
         return min(available)
 

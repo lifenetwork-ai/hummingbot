@@ -991,3 +991,164 @@ async def test_omission_and_explicit_zero_at_same_time_agree():
     report = capture_reporting(SimpleNamespace(connector_manager=manager, strategy=None), None)
     assert not report['balance_conflict']
     assert report['accounts'][0]['balances'][0]['cash_balance'] == '0'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('stamp', [990, 1000, 1100, 1200, 1210])
+@pytest.mark.parametrize('signed', [None, 0, 90])
+@pytest.mark.parametrize('private', [0, 90])
+async def test_wallet_receipt_order_matrix(connector, arrival, stamp, signed, private):
+    frame = dict(uTime=str(stamp), details=[cash('USDT', private, stamp)])
+
+    async def read(**kwargs):
+        if arrival == 'during':
+            await private_account_update(connector, frame)
+        rows = [] if signed is None else [cash('USDT', signed, 1000)]
+        return dict(code='0', data=[dict(uTime='1200', details=rows)])
+
+    if arrival == 'before':
+        await private_account_update(connector, frame)
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    if arrival == 'after':
+        await private_account_update(connector, frame)
+    sample = admission_balance(connector, 'USDT')
+    if signed is not None and 1000 <= stamp <= 1200 and private != signed:
+        assert not sample.trusted
+        with pytest.raises(ValueError):
+            sample.spendable(spot=connector.name == 'okx')
+        await read_wallet(connector, 1300, cash('USDT', signed, 1000))
+        assert available_quote(connector) == signed
+    else:
+        assert sample.trusted
+        assert available_quote(connector) == (private if stamp > 1200 else signed or 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first,second', [(100, 0), (0, 100)])
+async def test_regressed_signed_currency_cannot_rewind_confirmation(connector, first, second):
+    await read_wallet(connector, 1100, cash('USDT', first, 1100))
+    for tick in (1200, 1200, 1300):
+        await read_wallet(connector, tick, cash('USDT', second, 1000), cash('BTC', 1, tick))
+        assert not admission_balance(connector, 'USDT').trusted
+        assert admission_balance(connector, 'BTC').trusted
+        with pytest.raises(ValueError):
+            available_quote(connector)
+    await read_wallet(connector, 1400, cash('USDT', second, 1350))
+    assert available_quote(connector) == second
+
+
+def linked_wallets():
+    spot = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+    for adapter in (spot, swap):
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+    return spot, swap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('reverse', [True, False])
+async def test_peer_fault_wins_over_last_good_timestamp_in_all_views(asset, reverse):
+    spot, swap = linked_wallets()
+    for adapter, tick in ((spot, 1200), (swap, 1100)):
+        await read_wallet(adapter, tick, cash('BTC', 100, tick), cash('USDT', 100, tick))
+    await private_account_update(swap, dict(uTime='1300', details=[dict(cash(asset, 0, 1300), eq='bad')]))
+    markets = {a.name: a for a in ((swap, spot) if reverse else (spot, swap))}
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors=markets), strategy=None)
+    report = capture_reporting(core, None)
+    balances = {b['currency']: b['present_in_latest_snapshot'] for b in report['accounts'][0]['balances']}
+    assert report['balance_conflict'] and not balances[asset] and sum(balances.values()) == 1
+    for adapter in markets.values():
+        with pytest.raises(ValueError):
+            admission_balance(adapter, asset, connectors=markets).spendable(spot=adapter is spot)
+    assert not BalanceVerifier.spot_covers_fill(spot, 'BTC-USDT', TradeType.BUY, 1, 1, time.time(), 60, connectors=markets)
+    with pytest.raises(ValueError):
+        inventory_cash(spot, ('BTC', 'USDT'), time.time(), connectors=markets)
+    await read_wallet(swap, 1400, cash(asset, 0, 1400))
+    assert not capture_reporting(core, None)['balance_conflict']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reverse', [True, False])
+async def test_equity_conflict_cannot_expose_an_older_peer(reverse):
+    from hummingbot.cli.admin_overview import _account_equity
+
+    spot, swap = linked_wallets()
+    markets = {a.name: a for a in ((swap, spot) if reverse else (spot, swap))}
+    core = SimpleNamespace(connector_manager=SimpleNamespace(connectors=markets), strategy=None)
+    scope = SimpleNamespace(account_ids=['A'], environment='demo', site=spot.okx_environment.site)
+
+    def equity():
+        now = time.time()
+        view = reporting_view(dict(database_now=now, owner_uuid='owner', heartbeat_age_s=1,
+                                   status=dict(running=True, reporting=capture_reporting(core, None))))
+        return _account_equity(view, scope, now=time.time(), reason=None)
+
+    await private_account_update(swap, dict(uTime='1100', totalEq='1000'))
+    for amount in ('500', '400', '500'):
+        await private_account_update(spot, dict(uTime='1200', totalEq=amount))
+    assert equity()['unavailable_reason'] == 'account_equity_source_conflict'
+    await private_account_update(spot, dict(uTime='1250', details=[]))
+    assert equity()['unavailable_reason'] == 'account_equity_source_conflict'
+    await private_account_update(swap, dict(uTime='1300', totalEq='300'))
+    assert equity()['value']['total_usd'] == 300
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('tick', [1100, 1200, 1300])
+@pytest.mark.parametrize('ws_total', ['100', '500'])
+async def test_equity_order_matrix_including_signed_recheck(connector, arrival, tick, ws_total):
+    frame = dict(uTime=str(tick), totalEq=ws_total, details=[])
+    full = dict(code='0', data=[dict(uTime='1200', totalEq='100', details=[])])
+
+    async def read(**kwargs):
+        if arrival == 'during':
+            await private_account_update(connector, frame)
+        return full
+
+    connector.account_uid = 'A'
+    connector.trading_environment = 'demo'
+    if arrival == 'before':
+        await private_account_update(connector, frame)
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    if arrival == 'after':
+        await private_account_update(connector, frame)
+    host = SimpleNamespace(connector_manager=SimpleNamespace(connectors={connector.name: connector}), strategy=None)
+    row, = capture_reporting(host, None)['account_equities']
+    if tick == 1200 and ws_total != '100':
+        assert row['conflict'] and 'total_equity_usd' not in row
+        connector._api_get = connector._api_request = AsyncMock(return_value=full)
+        await connector._update_balances()
+        row, = capture_reporting(host, None)['account_equities']
+    assert row['total_equity_usd'] == (ws_total if tick > 1200 else '100')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('field', ['cashBal', 'availBal', 'eq', 'availEq', 'frozen'])
+async def test_tied_cash_and_collateral_conflicts_require_signed_confirmation(connector, arrival, field):
+    if field == 'frozen':
+        field = 'ordFrozen' if connector.name == 'okx_perpetual' else 'frozenBal'
+    signed = cash('USDT', 50, 1200)
+    frame = dict(uTime='1200', details=[{**signed, field: '1'}])
+
+    async def read(**kwargs):
+        if arrival == 'during':
+            await private_account_update(connector, frame)
+        return dict(code='0', data=[dict(uTime='1200', details=[signed])])
+
+    if arrival == 'before':
+        await private_account_update(connector, frame)
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    if arrival == 'after':
+        await private_account_update(connector, frame)
+    assert not admission_balance(connector, 'USDT').trusted
+    assert admission_balance(connector, 'USDT').frozen_collateral() is None
+    await read_wallet(connector, 1300, signed)
+    assert available_quote(connector) == 50

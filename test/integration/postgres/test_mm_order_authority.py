@@ -375,7 +375,8 @@ def test_shared_identity_at_dispatch_without_optional_risk_guards(owned, monkeyp
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('arrival', ['before', 'during', 'after', 'newer'])
-def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, side, arrival):
+@pytest.mark.parametrize('proof', ['overlap', 'omission', 'regression'])
+def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, side, arrival, proof):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
     rest, transport = assistant()
     commit = owned.owner._record_send_attempt
@@ -387,15 +388,19 @@ def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, s
         base = order.trading_pair.split('-')[0]
         asset, other = ('USDT', base) if side == TradeType.BUY else (base, 'USDT')
         amounts = {'USDT': 10000, base: 500}
-        tick = stamp + 50 if arrival == 'newer' else stamp - 100
+        tick = stamp + 50 if arrival == 'newer' else stamp if proof == 'omission' else stamp - 100
         frame = dict(uTime=str(tick), details=[cash(asset, amounts[asset], tick)])
 
         async def request(**kwargs):
             if arrival == 'during':
                 await private_account_update(wallet, frame)
-            rows = [cash(asset, 0, stamp - 200), cash(other, amounts[other], stamp)]
+            rows = [cash(other, amounts[other], stamp)]
+            if proof != 'omission':
+                rows.append(cash(asset, 0, stamp - 200))
             return dict(code='0', data=[dict(uTime=str(stamp), details=rows)])
 
+        if proof == 'regression':
+            await read_wallet(wallet, stamp - 100, cash(asset, amounts[asset], stamp - 100))
         if arrival == 'before':
             await private_account_update(wallet, frame)
         wallet._api_get = wallet._api_request = request
@@ -426,7 +431,7 @@ def use_wallet(connector, wallet):
     connector.get_available_balance.side_effect = wallet.get_available_balance
 
 
-@pytest.mark.parametrize('evidence', ['zero', 'omitted', 'tie', 'older', 'other_account'])
+@pytest.mark.parametrize('evidence', ['zero', 'omitted', 'tie', 'older', 'other_account', 'fault'])
 def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidence):
     host, _, connector, entry, order, data = prepare_opening(owned, 'okx', TradeType.SELL)
     rest, transport = assistant()
@@ -449,11 +454,13 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
         stamp = int(time.time() * 1000) - 1500
         base = order.trading_pair.split('-')[0]
         await read_wallet(spot, stamp, cash(base, 500, stamp), cash('USDT', 10000, stamp))
-        tick = stamp + {'older': -50, 'tie': 0}.get(evidence, 50)
+        tick = stamp + {'older': -50, 'tie': 0, 'fault': -50}.get(evidence, 50)
         rows = [cash('USDT', 10000, tick)]
         if evidence != 'omitted':
             rows.append(cash(base, 0, tick))
         await read_wallet(swap, tick, *rows)
+        if evidence == 'fault':
+            await private_account_update(swap, dict(uTime=str(stamp + 1), details=[dict(cash(base, 0, stamp + 1), eq='bad')]))
         use_wallet(connector, spot)
         use_wallet(peer, swap)
 

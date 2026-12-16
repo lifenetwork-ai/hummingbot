@@ -1,48 +1,11 @@
 """Read-only projections of connector observations and existing V2 report caches."""
 import json
-import time
-from decimal import Decimal
 
 from hummingbot.connector.okx_account_observations import account_bindings
-from hummingbot.core.balance_verifier import BalanceState, BalanceVerifier
+from hummingbot.core.balance_verifier import reporting_equities, reporting_wallets
 
 # Preserve the existing import while storage uses the neutral projection directly.
 from hummingbot.core.reporting import reporting_view  # noqa: F401
-
-_BALANCE_FIELDS = ("cash_balance", "available_cash", "equity", "available_equity")
-
-
-def _merge_wallet_sample(balances, sampled, key, currency, connector, name, fields):
-    """Return False when two current adapters disagree without ordered evidence."""
-    sample = BalanceVerifier.capture(connector, currency)
-    if fields is None:
-        if sample.state(time.time()) is not BalanceState.VERIFIED_ZERO:
-            return True
-        fields = dict.fromkeys(_BALANCE_FIELDS, Decimal(0))
-        fields['observed_at'] = sample.snapshot.observed_at
-    trusted = sample.trusted
-    observed_at = fields["observed_at"]
-    if (key, currency) in sampled:
-        prior = sampled[key, currency]
-        peer = balances[currency]
-        order = sample.compare(prior)
-        if order < 0:
-            return True
-        if order == 0:
-            if (not peer["present_in_latest_snapshot"] or not trusted
-                    or any(peer[k] != fields.get(k) for k in _BALANCE_FIELDS)):
-                peer["present_in_latest_snapshot"] = False
-                return False
-            # Local receipt time measures freshness only after amounts agree.
-            if observed_at <= peer["observed_at"]:
-                return True
-    sampled[key, currency] = sample
-    balances[currency] = dict(
-        currency=currency, connector=name, observed_at=observed_at,
-        source=fields.get("source", "okx_account_balance"), present_in_latest_snapshot=trusted,
-        **{field: fields.get(field) for field in _BALANCE_FIELDS},
-    )
-    return True
 
 
 def capture_reporting(core, previous):
@@ -58,8 +21,7 @@ def capture_reporting(core, previous):
     connectors = core.connector_manager.connectors
     result["active_connectors"] = sorted(connectors)
     bindings = result["active_account_bindings"] = account_bindings(connectors)
-    result['account_equities'] = [dict(observation, connector=name) for name in bindings
-                                  if isinstance(observation := getattr(connectors[name], 'account_equity_observation', None), dict)]
+    result['account_equities'] = list(reporting_equities(connectors, bindings))
     result["ready_controller_ids"] = []
     result["current_position_connectors"] = []
     result["balance_conflict"] = False
@@ -72,38 +34,22 @@ def capture_reporting(core, previous):
         for balance in account["balances"]:
             if balance["connector"] in bindings:
                 balance["present_in_latest_snapshot"] = False
-    sampled = {}
-    # Include currencies known only to the other active adapter. Absence
-    # from a partial update or retained history is not evidence of zero.
-    observations_by_name = {}
-    currencies = {}
-    for name, binding in bindings.items():
-        rows = getattr(connectors[name], "account_balance_observations", None)
-        if isinstance(rows, dict):
-            observations_by_name[name] = rows
-            identity = binding['account_id'], binding['environment'], binding.get('site')
-            currencies.setdefault(identity, set()).update(rows)
-    # A tied sample has a stable display source regardless of adapter startup order.
+    for uid, environment, names, current in reporting_wallets(connectors, bindings):
+        if uid is not None and (None, environment) in accounts:
+            unverified = accounts[(None, environment)]
+            unverified["balances"] = [row for row in unverified["balances"] if row["connector"] not in names]
+            if not unverified["balances"]:
+                del accounts[(None, environment)]
+        key = (uid, environment)
+        account = accounts.setdefault(key, dict(account_id=uid, environment=environment,
+                                                identity_verified=bool(uid) and environment in ('live', 'demo'), balances=[]))
+        balances = {row["currency"]: row for row in account["balances"]}
+        balances.update((row["currency"], row) for row in current)
+        if any(not row["present_in_latest_snapshot"] for row in current):
+            result["balance_conflict"] = True
+        account["balances"] = [balances[key] for key in sorted(balances)]
     for name in sorted(bindings):
-        binding = bindings[name]
         connector = connectors[name]
-        uid, environment = binding['account_id'], binding['environment'] or 'unknown'
-        observations = observations_by_name.get(name)
-        identity = uid, binding['environment'], binding.get('site')
-        if observations is not None and currencies[identity]:
-            if uid is not None and (None, environment) in accounts:
-                unverified = accounts[(None, environment)]
-                unverified["balances"] = [row for row in unverified["balances"] if row["connector"] != name]
-                if not unverified["balances"]:
-                    del accounts[(None, environment)]
-            key = (uid, environment)
-            account = accounts.setdefault(key, dict(account_id=uid, environment=environment,
-                                                    identity_verified=bool(uid) and environment in ('live', 'demo'), balances=[]))
-            balances = {row["currency"]: row for row in account["balances"]}
-            for currency in currencies[identity]:
-                if not _merge_wallet_sample(balances, sampled, key, currency, connector, name, observations.get(currency)):
-                    result["balance_conflict"] = True
-            account["balances"] = [balances[key] for key in sorted(balances)]
         times = getattr(connector, "position_snapshot_times", {})
         if name == "okx_perpetual" and isinstance(times, dict) and times:
             result["current_position_connectors"].append(name)

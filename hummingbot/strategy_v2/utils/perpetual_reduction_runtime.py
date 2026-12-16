@@ -442,7 +442,7 @@ class PerpetualReductionMixin:
     def _reduction_budget(self, connector, state, *, exclude_id=None):
         peers = [c for c in self._reduction_configs(state) if c.id != exclude_id]
         allocation = self._quote_budget() - sum((c.amount * quote_price(c) for c in peers), ZERO)
-        available = available_quote(connector)
+        available = available_quote(connector, connectors=getattr(self.market_data_provider, 'connectors', None))
         # Existing closes still owe fees at every gate. The service checks
         # opening collateral across adapters, including frozen collateral.
         available -= reduction_collateral(peers, self._closing_fee, include_openings=False)

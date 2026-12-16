@@ -273,3 +273,13 @@ def test_reporting_and_admission_share_currency_evidence(swap_stamp):
         assert not row['stale'] and row['cash_balance'] == '1'
     else:
         assert row['stale'] and report['balance_conflict']
+
+
+def test_same_uid_on_different_okx_sites_cannot_overwrite_a_current_wallet():
+    connectors = {name: SimpleNamespace(account_uid='uid', trading_environment='demo',
+                                        okx_environment=SimpleNamespace(site=site),
+                                        account_balance_observations={'USDT': balance(amount, 1000)})
+                  for name, site, amount in [('okx', 'www', '10'), ('okx_perpetual', 'my', '100')]}
+    report = capture_reporting(core(connectors), None)
+    assert report['balance_conflict']
+    assert account_view(report)['uid', 'demo']['stale']

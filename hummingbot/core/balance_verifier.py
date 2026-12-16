@@ -1,16 +1,20 @@
 """Synchronous OKX wallet evidence for managed quotes, fill handoff and recovery."""
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from enum import Enum, auto
+from typing import NamedTuple
 
 from hummingbot.connector.okx_account_observations import (
     BalanceSnapshot,
     PositionConfirmation,
     balance_trusted,
     confirmed_currency_ms,
+    live_account_identity,
+    shared_account_identity,
 )
+from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import current_balance_samples
 
 
@@ -46,6 +50,38 @@ class BalanceState(Enum):
     VERIFIED_ZERO = auto()  # A complete signed wallet omitted this currency.
 
 
+def _venue_order(left, right):
+    if left is None or right is None:
+        return 0
+    return (left > right) - (left < right)
+
+
+class EquityObservation(NamedTuple):
+    evidence_ms: int | None
+    observation_time: float
+    total: Decimal | None
+    stale: bool
+
+    @property
+    def amounts(self):
+        return (self.total,)
+
+
+def select_account_observation(local, peer):
+    """Only native time orders conflicting amounts. Receipt time breaks ties after agreement."""
+    order = _venue_order(peer.evidence_ms, local.evidence_ms)
+    if not order and local.amounts != peer.amounts:
+        return None
+    if order > 0 or (not order and (peer.observation_time or 0) > (local.observation_time or 0)):
+        return peer
+    return local
+
+
+class WalletResolution(NamedTuple):
+    sample: "BalanceVerifier"
+    conflict: bool
+
+
 @dataclass(frozen=True, slots=True)
 class BalanceVerifier:
     """Capture one currency without retaining the connector's mutable dictionaries."""
@@ -62,7 +98,24 @@ class BalanceVerifier:
     reports_cash: bool
     trusted: bool
     captured_at: float | None
+    equity: Decimal | None = None
+    available_equity: Decimal | None = None
+    source: str = 'okx_account_balance'
     peer: "BalanceVerifier | None" = None
+
+    @classmethod
+    def for_account(cls, connector, asset, connectors, *, admission=True):
+        """Bind the local execution limits to evidence from the same OKX wallet."""
+        local = cls.capture(connector, asset, admission=admission)
+        name = getattr(connector, 'name', None)
+        if (not isinstance(connectors, dict) or name not in OKX_CONNECTORS
+                or connectors.get(name) is not connector or local._engine_only()):
+            return local
+        peer = connectors.get('okx_perpetual' if name == 'okx' else 'okx')
+        if peer is None:
+            return local
+        live_account_identity(connectors)
+        return replace(local, peer=cls.capture(peer, asset, admission=admission))
 
     @classmethod
     def capture(cls, connector, asset, *, admission=False):
@@ -80,7 +133,8 @@ class BalanceVerifier:
         row = observations.get(asset) if isinstance(observations, dict) else None
         snapshot = getattr(connector, 'balance_snapshot', None)
         fields = row if isinstance(row, dict) else {}
-        limit = connector.get_available_balance(asset) if admission else None
+        get_available = getattr(connector, 'get_available_balance', None) if admission else None
+        limit = get_available(asset) if callable(get_available) else None
         # Legacy simulations without a wallet only need the base total for their inventory cap.
         need_total = admission and (asset != 'USDT' or isinstance(snapshot, BalanceSnapshot))
         get_total = getattr(connector, 'get_balance', None) if need_total else None
@@ -90,7 +144,8 @@ class BalanceVerifier:
                    confirmed_currency_ms(connector, asset),
                    snapshot if isinstance(snapshot, BalanceSnapshot) else None, row is not None, limit, total,
                    frozen if isinstance(frozen, tuple) else None, 'available_cash' in fields,
-                   balance_trusted(connector, asset), time.time() if admission else None)
+                   balance_trusted(connector, asset), time.time() if admission else None,
+                   fields.get('equity'), fields.get('available_equity'), fields.get('source', 'okx_account_balance'))
 
     def state(self, now=None, max_age=None, *, tolerance=0):
         """An absent row is evidence of zero only for a fresh, dated full read."""
@@ -98,13 +153,9 @@ class BalanceVerifier:
             return BalanceState.UNKNOWN
         now = self.captured_at if now is None else now
         max_age = _wallet_max_age() if max_age is None else max_age
-        observed_at = self.observed_at
-        if not self.present:
-            snapshot = self.snapshot
-            if (snapshot is None or snapshot.venue_ms <= 0 or snapshot.read_started_ns <= 0
-                    or self.asset in snapshot.currencies):
-                return BalanceState.UNKNOWN
-            observed_at = snapshot.observed_at
+        if not self.present and not self.evidence_ms:
+            return BalanceState.UNKNOWN
+        observed_at = self.observation_time
         if not (_timestamp(observed_at) and _timestamp(now) and -tolerance <= now - observed_at <= max_age):
             return BalanceState.UNKNOWN
         return BalanceState.VERIFIED if self.present else BalanceState.VERIFIED_ZERO
@@ -114,27 +165,45 @@ class BalanceVerifier:
         """A signed omission has no currency row. Only a complete read can date it."""
         if self.present:
             return self.venue_ms
-        if self.snapshot is not None and self.snapshot.read_started_ns > 0:
-            return self.snapshot.venue_ms or None
+        snapshot = self.snapshot
+        if (snapshot is not None and snapshot.venue_ms > 0 and snapshot.read_started_ns > 0
+                and _timestamp(snapshot.observed_at) and self.asset not in snapshot.currencies):
+            return snapshot.venue_ms
         return None
 
     def compare(self, other):
         """Missing venue times cannot break a tie between two wallet samples."""
-        left, right = self.evidence_ms, other.evidence_ms
-        if left is None or right is None:
-            return 0
-        return (left > right) - (left < right)
+        return _venue_order(self.evidence_ms, other.evidence_ms)
 
-    def _peer_cash(self, now=None, max_age=None):
-        peer = self.peer
-        if peer is None or peer.compare(self) < 0:
-            return None
-        state = peer.state(now, max_age)
-        if state is BalanceState.VERIFIED_ZERO:
-            return Decimal(0), Decimal(0)
-        if state is not BalanceState.VERIFIED:
+    @property
+    def amounts(self):
+        if not self.present and self.evidence_ms:
+            return (Decimal(0),) * 4
+        return self.cash, self.available_cash, self.equity, self.available_equity
+
+    @property
+    def observation_time(self):
+        return self.observed_at if self.present or not self.snapshot else self.snapshot.observed_at
+
+    def resolve(self, peer):
+        """Return (selected sample, conflict). Faults precede ordering by last good row."""
+        if peer is None:
+            return WalletResolution(self, not self.trusted)
+        fault = not self.trusted or not peer.trusted
+        # Legacy read-only projections can be sparse. A native adapter
+        # without either a row or a valid signed omission is unverified.
+        if not peer.present and not peer.evidence_ms:
+            return WalletResolution(self, fault or peer.snapshot is not None)
+        if not self.present and not self.evidence_ms:
+            return WalletResolution(peer, fault or self.snapshot is not None)
+        selected = select_account_observation(self, peer)
+        return WalletResolution(selected or self, fault or selected is None)
+
+    def shared(self, now=None, max_age=None, *, tolerance=0):
+        sample, conflict = self.resolve(self.peer)
+        if conflict or sample.state(now, max_age, tolerance=tolerance) is BalanceState.UNKNOWN:
             raise ValueError('account_balance_unavailable')
-        return _amount(peer.cash), _amount(peer.available_cash)
+        return sample
 
     def _engine_only(self):
         return self.trusted and self.snapshot is None and not self.reports_cash
@@ -151,8 +220,7 @@ class BalanceVerifier:
             inventory = max(total, _amount(self.cash))
         else:
             raise ValueError('account_balance_unavailable')
-        peer = self._peer_cash()
-        return max(inventory, peer[0]) if peer is not None else inventory
+        return max(inventory, _amount(self.shared().amounts[0]))
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin
@@ -161,25 +229,30 @@ class BalanceVerifier:
         if self._engine_only() and max_age is None and not require_cash:
             return limit  # Simulation adapters without native wallet evidence.
         state = self.state(now, max_age)
+        selected = self.shared(now, max_age)
         if state is BalanceState.VERIFIED_ZERO and not require_cash:
             return Decimal(0)
-        if state is not BalanceState.VERIFIED:
+        if state is not BalanceState.VERIFIED or require_cash and not selected.present:
             raise ValueError('account_balance_unavailable')
+        if not selected.present:
+            return Decimal(0)
         if not spot:
+            # Never use Spot cash or its engine limit as Perpetual margin.
+            if selected is not self and selected.compare(self) > 0:
+                limit = min(limit, _amount(selected.available_equity))
             return limit
-        cash, available = _amount(self.cash), _amount(self.available_cash)
-        peer = self._peer_cash(now, max_age)
-        if peer is not None:
-            # A shared wallet may reduce the Spot budget, never fund it.
-            if self.compare(self.peer) == 0 and peer != (cash, available):
-                raise ValueError('account_balance_unavailable')
-            limit = min(limit, *peer)
-        return min(limit, cash, available)
+        # Shared evidence can restrict the local engine, never extend credit.
+        return min(limit, _amount(self.cash), _amount(self.available_cash),
+                   _amount(selected.cash), _amount(selected.available_cash))
 
     def frozen_collateral(self):
         if (self.frozen_quote is None or len(self.frozen_quote) != 2
                 or not self._engine_only() and self.state() is not BalanceState.VERIFIED):
             return None
+        if self.peer is not None:
+            sample, conflict = self.resolve(self.peer)
+            if conflict or sample.compare(self) > 0 or sample.amounts != self.amounts:
+                return None
         frozen, updated = self.frozen_quote
         if (not isinstance(frozen, Decimal) or not frozen.is_finite() or frozen <= 0
                 or type(updated) is not int or updated <= 0):
@@ -188,7 +261,7 @@ class BalanceVerifier:
 
     def covers(self, timestamp, received_ns=0):
         """Receipt time fences freshness. Only venue evidence can cover an execution."""
-        if not self.trusted or not _timestamp(timestamp) or timestamp <= 0:
+        if self.resolve(self.peer).conflict or not _timestamp(timestamp) or timestamp <= 0:
             return False
         ms = _venue_ms(timestamp)
         snapshot = self.snapshot
@@ -200,12 +273,17 @@ class BalanceVerifier:
             and snapshot.confirmed_times.get(self.asset) == ms)
 
     @classmethod
-    def spot_covers_fill(cls, connector, pair, side, fill_at, received_ns, now, max_age):
+    def spot_covers_fill(cls, connector, pair, side, fill_at, received_ns, now, max_age, *, connectors=None):
         from hummingbot.core.data_type.common import TradeType
 
         base, quote = pair.split('-')
         for asset, spending_side in ((base, TradeType.SELL), (quote, TradeType.BUY)):
-            balance = cls.capture(connector, asset)
+            try:
+                balance = cls.for_account(connector, asset, connectors, admission=False)
+                balance.shared(now, max_age)
+            except ValueError:
+                return False
+            # Never substitute another adapter's read-start fence for our own.
             state = balance.state(now, max_age)
             if state is BalanceState.VERIFIED_ZERO and side == spending_side:
                 snapshot = balance.snapshot
@@ -240,21 +318,67 @@ class BalanceVerifier:
             isinstance(confirmation, PositionConfirmation) and 0 < received_ns < confirmation.read_started_ns)
 
 
-def inventory_cash(connector, assets, now, max_age=None):
+def inventory_cash(connector, assets, now, max_age=None, *, connectors=None):
     """Optional PMM skew may fall back to neutral, never mask a stale or invalid engine balance."""
     balances = []
     if max_age is None:
         max_age = _wallet_max_age()
     for asset in assets:
-        balance = BalanceVerifier.capture(connector, asset, admission=True)
+        balance = BalanceVerifier.for_account(connector, asset, connectors)
         _amount(balance.engine_total if balance.engine_total is not None else connector.get_balance(asset))
-        if (balance.state(now, max_age, tolerance=1) is BalanceState.UNKNOWN
-                and not (balance._engine_only() and balance.observed_at is None)):
-            raise ValueError('account_balance_unavailable')
-        balances.append(balance)
-    if any(b.observed_at is None for b in balances):
+        if balance._engine_only() and balance.observed_at is None:
+            balances.append(None)
+        else:
+            balances.append(balance.shared(now, max_age, tolerance=1))
+    if any(b is None for b in balances):
         return None
     try:
-        return tuple(_amount(b.cash) for b in balances), min(b.observed_at for b in balances)
+        return tuple(_amount(b.amounts[0]) for b in balances), min(b.observation_time for b in balances)
     except ValueError:
         return None
+
+
+def reporting_wallets(connectors, bindings):
+    """Project the same currency decisions without querying engine balances or granting authority."""
+    groups = {}
+    for name in sorted(bindings):
+        binding = bindings[name]
+        identity = binding['account_id'], binding['environment']
+        rows = getattr(connectors[name], 'account_balance_observations', None)
+        if isinstance(rows, dict):
+            groups.setdefault(identity, {})[name] = rows.keys()
+    for (uid, environment), adapters in groups.items():
+        # Stored accounts are keyed by UID and environment. Different sites
+        # sharing that key must never overwrite one another as fresh cash.
+        mismatch = False
+        if len(adapters) > 1:
+            try:
+                shared_account_identity(bindings, active=adapters)
+            except ValueError:
+                mismatch = True
+        balances = []
+        for asset in sorted(set().union(*adapters.values())):
+            evidence = [(name, BalanceVerifier.capture(connectors[name], asset)) for name in adapters]
+            name, sample = evidence[0]
+            peer = evidence[1][1] if len(evidence) > 1 else None
+            selected, conflict = sample.resolve(peer)
+            if selected is peer:
+                name = evidence[1][0]
+            if selected.observation_time is None:
+                raise KeyError('observed_at')
+            cash, free, equity, margin = selected.amounts
+            balances.append(dict(currency=asset, connector=name, observed_at=selected.observation_time,
+                                 source=selected.source, present_in_latest_snapshot=not (conflict or mismatch),
+                                 cash_balance=cash, available_cash=free, equity=equity, available_equity=margin))
+        if balances:
+            yield uid, environment or 'unknown', adapters.keys(), balances
+
+
+def reporting_equities(connectors, bindings):
+    for name in sorted(bindings):
+        connector = connectors[name]
+        row = getattr(connector, 'account_equity_conflict', None)
+        if not isinstance(row, dict):
+            row = getattr(connector, 'account_equity_observation', None)
+        if isinstance(row, dict):
+            yield dict(row, connector=name)

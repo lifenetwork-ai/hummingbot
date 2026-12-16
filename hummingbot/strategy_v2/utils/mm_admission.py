@@ -9,14 +9,14 @@ from hummingbot.core.order_submission_guard import admission_balance
 ZERO = Decimal(0)
 
 
-def available_quote(connector, *, spot=None):
+def available_quote(connector, *, spot=None, connectors=None):
     if spot is None:
         spot = getattr(connector, 'name', None) == 'okx'
-    return admission_balance(connector, 'USDT').spendable(spot=spot)
+    return admission_balance(connector, 'USDT', connectors=connectors).spendable(spot=spot)
 
 
 def entry_funds(connector, pair, *, spot, connectors=None):
-    quote = available_quote(connector, spot=spot)
+    quote = available_quote(connector, spot=spot, connectors=connectors)
     base = admission_balance(connector, pair.split('-')[0], connectors=connectors).spendable(spot=True) if spot else ZERO
     return quote, base
 

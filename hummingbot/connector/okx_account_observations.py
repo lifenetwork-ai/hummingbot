@@ -227,8 +227,8 @@ async def refresh_account_balances(connector, request):
         await observe_account_identity(connector)
     _, latest_ms = connector._account_equity_version
     if (connector._account_equity_version == equity_version
-            or snapshot_ms is not None and latest_ms is not None and snapshot_ms > latest_ms):
-        record_account_equity(connector, account, signed=True)
+            or snapshot_ms is not None and latest_ms is not None and snapshot_ms >= latest_ms):
+        record_account_equity(connector, account, signed=True, concurrent=connector._account_equity_version != equity_version)
 
 
 @dataclass(slots=True)
@@ -265,9 +265,19 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     conflicts = {}
     for detail in details:
         asset = detail['ccy']
+        # Never rewind a currency already confirmed by a signed read. Retain
+        # its native floor through retries even when the next full read omits
+        # it from confirmed_times. A newer account envelope is not a new row.
+        previous_ms = connector.balance_snapshot.confirmed_times.get(asset)
+        fault = live.balance_faults.get(asset)
+        floor = max(previous_ms or 0, fault.currency_ms if fault else 0)
+        native_ms = venue_update_ms(detail)
+        if native_ms and native_ms < floor <= (snapshot_ms or 0):
+            conflicts[asset] = (floor, snapshot_ms)
+            continue
         try:
             accepted = _merge_balance_detail(connector, detail, private=False, snapshot_ms=snapshot_ms,
-                                             concurrent=private_may_be_newer(asset))
+                                             concurrent=private_may_be_newer(asset), rechecking=fault is not None)
         except _CoveredBalanceConflict:
             conflicts[asset] = (None, None)  # Require a fresh signed read in both receipt orders.
             continue
@@ -288,7 +298,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
                 # with no currency timestamp. Require another full read.
                 conflicts[asset] = (None, snapshot_ms)
                 continue
-            if snapshot_ms is None or confirmed_ms is None or confirmed_ms >= snapshot_ms:
+            if snapshot_ms is None or confirmed_ms is None or confirmed_ms > snapshot_ms:
                 continue
         if snapshot_ms is not None and asset_ms is not None and asset_ms > snapshot_ms:
             continue
@@ -356,7 +366,7 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
     return accepted
 
 
-def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, event_ms=None, concurrent=False):
+def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, event_ms=None, concurrent=False, rechecking=False):
     """Publish engine balances and cash evidence from the same accepted currency row."""
     asset = details['ccy']
     native_ms = venue_update_ms(details)
@@ -394,7 +404,10 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
             return False
         if not (boundary and native_ms and snapshot_ms and boundary < native_ms <= snapshot_ms):
             raise _BalanceConflict('Ambiguous concurrent OKX wallet update')
-    require_match = concurrent and native_ms == confirmed_ms
+    # REST reads are serialized, so a subsequent read may confirm a fill
+    # within the same millisecond. A WS/REST tie has no such ordering.
+    require_match = (not private and native_ms is not None and native_ms == confirmed_ms
+                     and (concurrent or not rechecking and snapshot.confirmed_times.get(asset) != native_ms))
     private_tie = private and native_ms is not None and native_ms == previous_ms
     if native_ms is None:
         if private and not previous and event_ms is not None and 0 < snapshot.venue_ms < event_ms:
@@ -434,8 +447,10 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
         frozen = _wallet_amount(details.get('ordFrozen')) if connector.name == 'okx_perpetual' else frozen_balance
     frozen_observation = (frozen, native_ms) if frozen is not None and native_ms else None
     signed_tie = native_ms is not None and native_ms == snapshot.confirmed_times.get(asset) == previous_ms
-    if private and signed_tie and (event_ms or 0) <= snapshot.venue_ms:
-        # A delayed private frame cannot supersede a completed signed confirmation.
+    if (private and signed_tie and (event_ms or 0) <= snapshot.venue_ms
+            and (event_ms is None or asset != 'USDT' and all(previous.get(k) == v for k, v in observation.items()))):
+        # A replay without an envelope or derived base freeze metadata cannot
+        # supersede signed confirmation. USDT frozen collateral must agree.
         _notify_balance_update(connector)
         return False
     # A full read at T may contain an older change time per currency. A private
@@ -487,7 +502,7 @@ def _notify_balance_update(connector):
         event.set()  # Progress only; consumers must independently validate cash/freshness.
 
 
-def record_account_equity(connector, payload, *, signed=False):
+def record_account_equity(connector, payload, *, signed=False, concurrent=False):
     """Read totalEq from the existing REST/WS payload; no requests or balance changes."""
     native_ms = venue_update_ms(payload)
     if native_ms is not None:
@@ -496,16 +511,28 @@ def record_account_equity(connector, payload, *, signed=False):
         connector._account_update_ms = native_ms
     value = optional_decimal(payload.get('totalEq'))
     version, previous_ms = getattr(connector, '_account_equity_version', (0, None))
-    if not signed and version and native_ms == previous_ms:
+    conflict = getattr(connector, 'account_equity_conflict', None)
+    metadata = dict(observed_at=time.time(), venue_ms=native_ms,
+                    account_id=getattr(connector, 'account_uid', None),
+                    environment=getattr(connector, 'trading_environment', None),
+                    site=getattr(getattr(connector, 'okx_environment', None), 'site', None),
+                    source='okx_account_balance_total_eq')
+    if conflict:
+        # Missing totalEq carries no evidence, even on a later wallet frame.
+        if value is None or native_ms is None or (native_ms <= conflict['venue_ms'] and (not signed or concurrent)):
+            return
+    elif version and native_ms == previous_ms:
         previous = connector.account_equity_observation
         if previous is not None and previous['total_equity_usd'] == value:
+            if not signed:
+                return
+        elif native_ms and previous is not None and value is not None:
+            # Publish a dated conflict, not a gap an older adapter could fill.
+            connector.account_equity_conflict = dict(metadata, conflict=True)
+            connector._account_equity_version = version + 1, native_ms
+            if not concurrent:
+                connector.account_equity_observation = None
             return
-        if native_ms is not None:
-            # Conflicting totals at the same instant cannot be ordered by receipt.
-            value = None
+    connector.account_equity_conflict = None
     connector._account_equity_version = version + 1, native_ms
-    connector.account_equity_observation = None if value is None else dict(
-        total_equity_usd=value, observed_at=time.time(), venue_ms=native_ms,
-        account_id=getattr(connector, 'account_uid', None),
-        environment=getattr(connector, 'trading_environment', None),
-        site=getattr(getattr(connector, 'okx_environment', None), 'site', None), source='okx_account_balance_total_eq')
+    connector.account_equity_observation = None if value is None else dict(metadata, total_equity_usd=value)

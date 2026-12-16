@@ -140,20 +140,42 @@ WALLET_FIELDS = {
     'get_balance', 'get_available_balance', 'get_all_balances', 'account_balance_observations',
     'balance_observation_times', '_account_balances', '_account_available_balances',
     'balance_snapshot', 'balance_faults', 'frozen_quote_observation',
+    'account_equity_observation', 'account_equity_conflict', 'confirmed_currency_ms', 'balance_trusted',
+    'cashBal', 'availBal', 'availEq', 'totalEq', 'frozenBal', 'ordFrozen',
 }
 
 
+# Attribute-only: reporting can still read serialized fields from a published view.
+EVIDENCE_FIELDS = {'cash', 'available_cash', 'engine_limit', 'engine_total', 'confirmed_times', 'frozen_quote', 'trusted'}
+
+
 def wallet_reads(tree):
+    verifier_names = {'BalanceVerifier'}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in WALLET_FIELDS:
-            yield node.lineno, node.attr
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id in ('getattr', 'hasattr') and len(node.args) > 1
-                and isinstance(node.args[1], ast.Constant) and node.args[1].value in WALLET_FIELDS):
-            yield node.lineno, node.args[1].value
-        if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
-                and node.slice.value in WALLET_FIELDS):
-            yield node.lineno, node.slice.value
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == 'BalanceVerifier':
+                    verifier_names.add(alias.asname or alias.name)
+                if alias.name in WALLET_FIELDS:
+                    yield node.lineno, alias.name
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr in WALLET_FIELDS or node.attr in EVIDENCE_FIELDS:
+                yield node.lineno, node.attr
+            if (node.attr in ('capture', '_read', 'for_account') and (
+                    isinstance(node.value, ast.Name) and node.value.id in verifier_names
+                    or isinstance(node.value, ast.Attribute) and node.value.attr == 'BalanceVerifier')):
+                yield node.lineno, 'BalanceVerifier.' + node.attr
+        key = None
+        if isinstance(node, ast.Subscript):
+            key = node.slice
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in ('getattr', 'hasattr', 'setattr') and len(node.args) > 1:
+                key = node.args[1]
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in ('get', 'pop', 'setdefault', '__getitem__') and node.args:
+                key = node.args[0]
+        if isinstance(key, ast.Constant) and key.value in WALLET_FIELDS:
+            yield node.lineno, key.value
 
 
 def suspended_snapshots(tree):
@@ -176,15 +198,15 @@ def test_managed_admission_uses_shared_wallet_reads_in_synchronous_scopes():
     # Discover new modules too. The generic connector facades and raw UI
     # projections can read only the specific fields required by their APIs.
     allowed = {
-        'hummingbot/core/balance_verifier.py': WALLET_FIELDS,
-        'hummingbot/connector/okx_account_observations.py': WALLET_FIELDS,
+        'hummingbot/core/balance_verifier.py': WALLET_FIELDS | EVIDENCE_FIELDS | {'BalanceVerifier.capture', 'BalanceVerifier.for_account'},
+        'hummingbot/connector/okx_account_observations.py': WALLET_FIELDS | {'confirmed_times'},
+        'hummingbot/core/order_submission_guard.py': {'BalanceVerifier.for_account'},
         'hummingbot/connector/okx_account_poll.py': {
             'balance_faults', 'account_balance_observations', 'balance_observation_times',
-            'balance_snapshot', 'frozen_quote_observation',
+            'balance_snapshot', 'frozen_quote_observation', 'account_equity_conflict',
         },
         'hummingbot/core/connector_manager.py': {'get_balance', 'get_all_balances'},
         'hummingbot/core/trading_core.py': {'get_balance', 'get_all_balances'},
-        'hummingbot/cli/admin_observations.py': {'account_balance_observations'},
         'hummingbot/cli/service_observations.py': {'get_all_balances'},
     }
     layers = ('controllers/market_making', 'hummingbot/core', 'hummingbot/cli', 'hummingbot/model',
@@ -198,7 +220,7 @@ def test_managed_admission_uses_shared_wallet_reads_in_synchronous_scopes():
         pattern = 'okx_*.py' if layer == 'hummingbot/connector' else '**/*.py'
         for path in (root / layer).glob(pattern):
             source = path.read_text(encoding='utf-8')
-            if 'admission_snapshot' not in source and not any(field in source for field in WALLET_FIELDS):
+            if not any(field in source for field in WALLET_FIELDS | EVIDENCE_FIELDS | {'admission_snapshot', 'BalanceVerifier'}):
                 continue
             module = path.relative_to(root).as_posix()
             tree = ast.parse(source, filename=module)
@@ -256,3 +278,84 @@ def test_spot_budget_and_inventory_apply_peer_limits_once_per_gate():
         swap.get_available_balance.assert_called_once_with('BTC')
     with admission_snapshot(dispatch=True):
         assert admission_balance(spot, 'BTC', connectors=markets).spendable(spot=True) == 60
+
+
+@pytest.mark.parametrize('source', [
+    'row.get("cashBal")', 'data["availEq"]', 'getattr(c, "account_equity_observation")',
+    'vars(c).get("balance_faults")', 'from x import BalanceVerifier as B\nB.capture(c, asset)',
+    'from x import confirmed_currency_ms as check\ncheck(c, asset)',
+    'getattr(c, "get_balance")(asset)', 'payload.pop("totalEq")',
+])
+def test_managed_wallet_boundary_includes_aliases_and_native_fields(source):
+    assert list(wallet_reads(ast.parse(source)))
+
+
+@pytest.mark.parametrize('field', ['cash_balance', 'available_cash', 'equity', 'available_equity'])
+@pytest.mark.parametrize('stamp', [None, 999, 1000, 1001])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_shared_resolution_is_symmetric_for_each_wallet_field(field, stamp, reverse):
+    from hummingbot.cli.admin_observations import capture_reporting
+    from hummingbot.core.balance_verifier import inventory_cash
+
+    spot, swap = wallet(), wallet()
+    swap.name = 'okx_perpetual'
+    markets = {c.name: c for c in ((swap, spot) if reverse else (spot, swap))}
+    for source, tick in ((spot, 1000), (swap, stamp)):
+        source.account_uid = 'A'
+        source.trading_environment = 'demo'
+        source.get_balance = Mock(return_value=Decimal(100))
+        source.balance_observation_times = {'USDT': (tick, tick)}
+        source.account_balance_observations['USDT'].update(equity=Decimal(100), available_equity=Decimal(80))
+    swap.account_balance_observations['USDT'][field] = Decimal(5)
+    host = SimpleNamespace(connector_manager=SimpleNamespace(connectors=markets), strategy=None)
+    with admission_snapshot():
+        balances = {name: admission_balance(c, 'USDT', connectors=markets) for name, c in markets.items()}
+        report = capture_reporting(host, None)
+        row = report['accounts'][0]['balances'][0]
+        conflict = stamp is None or stamp == 1000
+        assert report['balance_conflict'] is conflict
+        assert row['present_in_latest_snapshot'] is not conflict
+        if conflict:
+            for name, sample in balances.items():
+                with pytest.raises(ValueError):
+                    sample.spendable(spot=name == 'okx')
+            with pytest.raises(ValueError):
+                inventory_cash(spot, ['USDT'], time.time(), connectors=markets)
+        else:
+            assert row['connector'] == ('okx' if stamp < 1000 else 'okx_perpetual')
+            cash = inventory_cash(spot, ['USDT'], time.time(), connectors=markets)
+            assert cash[0][0] == Decimal(row['cash_balance'])
+            for sample in balances.values():
+                assert sample.shared().cash == cash[0][0]
+            assert balances['okx'].spendable(spot=True) == min(60, cash[0][0], Decimal(row['available_cash']))
+
+
+@pytest.mark.parametrize('snapshot', [
+    BalanceSnapshot(), BalanceSnapshot(1200, None, (), 1), BalanceSnapshot(1200, 100, {'USDT'}, 1),
+])
+def test_missing_unverified_native_peer_is_never_spendable_or_a_reported_zero(snapshot):
+    from hummingbot.cli.admin_observations import capture_reporting
+
+    spot, swap = wallet(), wallet()
+    swap.name = 'okx_perpetual'
+    markets = {'okx': spot, 'okx_perpetual': swap}
+    for c in markets.values():
+        c.account_uid = 'A'
+        c.trading_environment = 'demo'
+    spot.balance_observation_times = {'USDT': (1000, 1000)}
+    swap.account_balance_observations = {}
+    swap.balance_snapshot = snapshot
+    host = SimpleNamespace(connector_manager=SimpleNamespace(connectors=markets), strategy=None)
+    report = capture_reporting(host, None)
+    row, = report['accounts'][0]['balances']
+    assert not row['present_in_latest_snapshot'] and row['cash_balance'] == '100'
+    with pytest.raises(ValueError):
+        admission_balance(spot, 'USDT', connectors=markets).spendable(spot=True)
+
+
+@pytest.mark.parametrize('source', [
+    'sample.engine_limit', 'sample.available_cash', 'sample.cash', 'snapshot.confirmed_times',
+    'from x import BalanceVerifier as B\nB.for_account(c, token, None)',
+])
+def test_business_rules_cannot_reconstruct_a_local_spending_limit(source):
+    assert list(wallet_reads(ast.parse(source)))

@@ -321,3 +321,16 @@ def test_scoped_sell_uses_the_shared_base_limit_during_recovery():
     with pytest.raises(MarketReadinessBlocked, match='uncertain_base_reserved'):
         authorize_cash_sell(spot, native('.2'), {}, now=101, max_age=5, owner=owner)
     authorize_cash_sell(spot, native('.1'), {}, now=101, max_age=5, owner=owner)
+
+
+def test_scoped_sell_rejects_a_fault_even_when_last_good_peer_cash_is_older():
+    spot, swap = connector(), connector()
+    swap.name = 'okx_perpetual'
+    for adapter in (spot, swap):
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+    swap.balance_observation_times['BTC'] = (99000, 99000)
+    swap.balance_faults = {'BTC': object()}
+    owner = proof_owner(connectors={'okx': spot, 'okx_perpetual': swap})
+    with pytest.raises(MarketReadinessBlocked, match='uncertain_balance_unavailable'):
+        authorize_cash_sell(spot, native('.1'), {}, now=101, max_age=5, owner=owner)

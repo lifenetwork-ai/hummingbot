@@ -28,6 +28,7 @@ from hummingbot.cli.admin_overview_models import (
     OverviewSpreadTarget,
     OverviewSupplement,
 )
+from hummingbot.core.balance_verifier import EquityObservation, select_account_observation
 from hummingbot.core.reporting import reporting_view, verified_account_identity, verified_cash_account
 
 
@@ -137,26 +138,24 @@ def _account_equity(reporting, scope, *, now, reason):
         try:
             if (item.get('account_id') not in scope.account_ids or item.get('environment') != scope.environment
                     or item.get('site') != scope.site or item.get('connector') not in ('okx', 'okx_perpetual')
-                    or item.get('source') != 'okx_account_balance_total_eq' or item.get('stale')
-                    or not _fresh(item.get('observed_at'), now, maximum=60)):
+                    or item.get('source') != 'okx_account_balance_total_eq'):
                 continue
             venue_ms = item.get('venue_ms')
-            candidates.append((venue_ms if type(venue_ms) is int and venue_ms > 0 else None,
-                               _epoch(item['observed_at']), _number(item['total_equity_usd'])))
+            candidates.append(EquityObservation(
+                venue_ms if type(venue_ms) is int and venue_ms > 0 else None,
+                _epoch(item['observed_at']), None if item.get('conflict') else _number(item['total_equity_usd']),
+                bool(item.get('stale'))))
         except (KeyError, TypeError, ValueError, ArithmeticError):
             continue
     if not candidates:
         return unavailable('account_equity_unavailable')
-    # Local receipt time determines freshness, never which account value won.
-    if all(ms is not None for ms, _, _ in candidates):
-        latest = max(ms for ms, _, _ in candidates)
-        candidates = [item for item in candidates if item[0] == latest]
-    stamp = max(at for _, at, _ in candidates)
-    totals = {value for _, _, value in candidates}
-    if len(totals) != 1:
+    selected = candidates[0] if len(candidates) == 1 else select_account_observation(*candidates)
+    if selected is None or selected.total is None:
         return unavailable('account_equity_source_conflict')
-    return dict(value=dict(total_usd=totals.pop(), currency='USD', source='okx_account_balance_total_eq'),
-                observed_at=stamp, stale=False, unavailable_reason=None)
+    if selected.stale or not _fresh(selected.observation_time, now, maximum=60):
+        return unavailable('account_equity_unavailable')
+    return dict(value=dict(total_usd=selected.total, currency='USD', source='okx_account_balance_total_eq'),
+                observed_at=selected.observation_time, stale=False, unavailable_reason=None)
 
 
 def _quote_budget(session):

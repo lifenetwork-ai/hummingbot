@@ -410,7 +410,8 @@ async def test_delayed_executor_report_does_not_cancel_a_valid_close_above_openi
     state[0] = ReductionRuntime(state[0].long, state[0].short, (
         ExecutorQuoteState(close, RunnableStatus.RUNNING, False),), True)
     controller.executors_update_event.clear()
-    controller.update_processed_data = AsyncMock()
+    controller._prepare_cycle = AsyncMock()
+    controller._refresh_cycle = lambda: None
     controller.send_actions = AsyncMock()
     await controller.control_task()
     assert all(not call.args[0] for call in controller.send_actions.await_args_list)

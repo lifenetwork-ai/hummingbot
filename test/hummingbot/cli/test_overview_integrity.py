@@ -195,3 +195,17 @@ def test_projected_budget_is_independent_of_runtime_health_and_never_mutates_ses
     assert result.session.quote_budget.value.total_usdt == 100
     assert result.inventory_limits.value is None
     assert source == before and 'catalogue' not in source['mm_session']
+
+
+@pytest.mark.parametrize('conflict', [True, False])
+def test_stale_latest_venue_evidence_cannot_revive_older_equity(conflict):
+    source = row()
+    report = source['status']['reporting']
+    report['active_connectors'] = ['okx', 'okx_perpetual']
+    report['active_account_bindings']['okx_perpetual'] = report['active_account_bindings']['okx'].copy()
+    fields = dict(account_id='17', environment='demo', site='www', source='okx_account_balance_total_eq')
+    report['account_equities'] = [
+        dict(fields, connector='okx', observed_at=900, venue_ms=1200, conflict=conflict, total_equity_usd='5'),
+        dict(fields, connector='okx_perpetual', observed_at=1001, venue_ms=1100, total_equity_usd='500'),
+    ]
+    assert build_overview(source).account_equity.value is None

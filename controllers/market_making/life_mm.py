@@ -641,7 +641,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         base_asset = self.config.trading_pair.split("-")[0]
         now = self.market_data_provider.time()
-        cash = inventory_cash(connector, (base_asset, "USDT"), now)
+        cash = inventory_cash(connector, (base_asset, "USDT"), now, connectors=self.market_data_provider.connectors)
         self._inventory_status = dict(state="neutral", reason_code="inventory_skew_unavailable",
                                       scope="account_cash", base_pct=None, valuation_price=None, cash_quote=None, base_cash=None,
                                       range_mode="portfolio_pct" if self.config.inventory_skew.inventory_range_pct is not None else "order_size",
@@ -900,10 +900,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             # failed dependency synchronously on the event loop.
             self._spread_policy.refresh(None, self.market_data_provider.time())
 
-    async def update_processed_data(self):
+    async def _prepare_cycle(self):
         if self.config.spread_policy.volatility.enabled and not self._natr_prepared:
             await self._prepare_volatility_indicator(wait=self._natr_prepared is None)
+
+    def _refresh_cycle(self):
         self.update_reference(sample_guard=True, refresh_volatility=self._natr_prepared is True)
+
+    async def update_processed_data(self):
+        await self._prepare_cycle()
+        self._refresh_cycle()
 
     @trace_runtime('controller.cycle')
     async def control_task(self):
@@ -911,7 +917,21 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._executor_progress.clear()
             observe_spot_quote_controller(self.config, 'cycle')
         # Run freshness/cancellation even when the generic provider becomes unready.
-        await self.update_processed_data()
+        await self._prepare_cycle()
+        actions = self._cycle_actions()
+        if actions is not None:
+            await self.send_actions(actions)
+        # Let the executor consume cancellations while the transition is
+        # persisted. A failed or pending write keeps admission closed.
+        if self._spread_policy.defense is not None:
+            previous = self._volatility_saved_pause
+            if await self.sync_volatility_checkpoint() and previous != self._volatility_saved_pause:
+                self.update_reference()
+
+    @admission_snapshot()
+    def _cycle_actions(self):
+        """Value inventory and size proposals together, after preparation and before queue I/O."""
+        self._refresh_cycle()
         report_ready = self.executors_update_event.is_set()
         if (self._control_error or not self._session_admitted or not self.market_data_provider.ready or not self.processed_data["ready"]
                 or (not report_ready and not self.exposure_within_caps()
@@ -921,17 +941,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             trace_reason = ('own_depth_recovering' if self._quote_guard.recovering_own_depth
                             and reason in ('market_price_unavailable', 'guard_recovering') else None)
             self._quote_reason(reason, trace_reason=trace_reason)
-            await self.send_actions(self.stop_quote_actions())
+            return self.stop_quote_actions()
         elif report_ready:
-            await self.send_actions(self.determine_executor_actions())
+            return self.determine_executor_actions()
         else:
             observe_spot_quote_controller(self.config, 'wait', reason='executor_report_pending')
-        # Let the executor consume cancellations while the transition is
-        # persisted. A failed or pending write keeps admission closed.
-        if self._spread_policy.defense is not None:
-            previous = self._volatility_saved_pause
-            if await self.sync_volatility_checkpoint() and previous != self._volatility_saved_pause:
-                self.update_reference()
+            return None
 
     async def _wait_for_control_tick(self):
         if self._executor_progress is None:
@@ -1068,7 +1083,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         pair, max_age = self.config.trading_pair, self.config.max_data_age_seconds
         if self.config.connector_name == 'okx':
             side = getattr(getattr(executor, 'config', None), 'side', None)
-            covered = BalanceVerifier.spot_covers_fill(connector, pair, side, fill_at, received_ns, now, max_age)
+            covered = BalanceVerifier.spot_covers_fill(connector, pair, side, fill_at, received_ns, now, max_age,
+                                                       connectors=getattr(self.market_data_provider, 'connectors', None))
         else:
             side = PositionSide.LONG if executor.config.side == TradeType.BUY else PositionSide.SHORT
             covered = BalanceVerifier.position_covers_fill(connector, pair, side, fill_at, received_ns, trade_id, now, max_age)
@@ -1464,7 +1480,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def frozen_opening_collateral(self, reduction_state=None):
         """Return proven working-order collateral and its account-wide USDT ceiling."""
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-        observation = admission_balance(connector, 'USDT').frozen_collateral()
+        observation = admission_balance(connector, 'USDT', connectors=self.market_data_provider.connectors).frozen_collateral()
         if observation is None:
             return Decimal(0), Decimal(0)
         frozen, updated = observation

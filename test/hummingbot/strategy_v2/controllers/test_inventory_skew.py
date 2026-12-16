@@ -268,3 +268,54 @@ def test_spot_budget_caps_both_sides_by_spendable_cash_without_changing_inventor
     budget = item._entry_budget(exchange, exposure=(Decimal(0), Decimal(0)))
     assert (budget.base, budget.quote) == (Decimal('7'), Decimal('2'))
     assert item.processed_data['inventory_skew']['base_cash'] == Decimal('1000')
+
+
+@pytest.mark.parametrize('omitted', [False, True])
+def test_skew_uses_the_same_newer_shared_cash_as_spending_and_reporting(monkeypatch, omitted):
+    from hummingbot.cli.admin_observations import capture_reporting
+    from hummingbot.core import balance_verifier
+    from hummingbot.core.order_submission_guard import admission_balance
+
+    monkeypatch.setattr(balance_verifier, 'time', SimpleNamespace(time=lambda: 1000))
+    item, spot, _ = controller(base='4000')
+    _, swap, _ = controller(base='0')
+    swap.name = 'okx_perpetual'
+    markets = item.market_data_provider.connectors = {'okx': spot, 'okx_perpetual': swap}
+    if omitted:
+        del swap.account_balance_observations['LIFE']
+    for adapter, tick in ((spot, 1100), (swap, 1200)):
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+        adapter.balance_snapshot = balance_verifier.BalanceSnapshot(tick, 1000, adapter.account_balance_observations, 1)
+        adapter.balance_observation_times = {}
+        for asset, row in adapter.account_balance_observations.items():
+            adapter.balance_observation_times[asset] = (tick, tick)
+            row.update(available_cash=row['cash_balance'], equity=row['cash_balance'], available_equity=row['cash_balance'])
+    item.update_reference()
+    report = capture_reporting(SimpleNamespace(connector_manager=SimpleNamespace(connectors=markets), strategy=None), None)
+    assert item.processed_data['inventory_skew']['base_cash'] == 0
+    assert report['accounts'][0]['balances'][0]['cash_balance'] == '0'
+    assert admission_balance(spot, 'LIFE', connectors=markets).spendable(spot=True) == 0
+    assert sizes(item)[TradeType.BUY] > 0
+
+
+@pytest.mark.asyncio
+async def test_cycle_samples_each_wallet_once_and_releases_before_sending(monkeypatch):
+    from hummingbot.core.admission_snapshot import current_balance_samples
+
+    item, spot, _ = controller()
+    monkeypatch.setattr('hummingbot.core.balance_verifier.time', SimpleNamespace(time=item.market_data_provider.time))
+    for row in spot.account_balance_observations.values():
+        row['available_cash'] = row['cash_balance']
+    spot.get_available_balance.reset_mock()
+    item.executors_update_event.set()
+    sent = []
+
+    async def send(actions):
+        assert current_balance_samples() is None
+        sent.extend(actions)
+
+    item.send_actions = send
+    await item.control_task()
+    assert sent
+    assert sorted(call.args[0] for call in spot.get_available_balance.call_args_list) == ['LIFE', 'USDT']

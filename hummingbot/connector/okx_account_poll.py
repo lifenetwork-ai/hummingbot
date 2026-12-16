@@ -106,6 +106,7 @@ class OKXAccountPolling:
         self.balance_snapshot = BalanceSnapshot()
         self._account_update_ms = 0
         self._account_equity_version = (0, None)
+        self.account_equity_conflict = None
         self.frozen_quote_observation = None
         self._last_confirmation_requested_ns = 0
         self._fill_confirmation_pending = False
