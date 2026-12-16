@@ -477,7 +477,9 @@ def test_dispatch_rechecks_currency_independently_of_account_tick(owned, monkeyp
             transport.call.assert_not_awaited()
 
 
-@pytest.mark.parametrize('evidence', ['zero', 'omitted', 'tie', 'older', 'other_account', 'fault', 'covered'])
+@pytest.mark.parametrize('evidence', [
+    'zero', 'omitted', 'tie', 'older', 'other_account', 'fault', 'covered', 'missing-tick', 'after-bound',
+])
 def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidence):
     host, _, connector, entry, order, data = prepare_opening(owned, 'okx', TradeType.SELL)
     rest, transport = assistant()
@@ -499,13 +501,16 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
         swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
         stamp = int(time.time() * 1000) - 1500
         base = order.trading_pair.split('-')[0]
-        start = stamp - 200 if evidence == 'covered' else stamp
+        private = evidence in ('covered', 'missing-tick', 'after-bound')
+        start = stamp - 200 if private else stamp
         await read_wallet(spot, start, cash(base, 500, start), cash('USDT', 10000, start))
-        if evidence == 'covered':
+        if private:
             await private_account_update(spot, dict(uTime=str(stamp), details=[cash(base, 500, stamp)]))
-        tick = stamp + {'older': -50, 'tie': 0, 'fault': -50}.get(evidence, 50)
+        tick = stamp + {'older': -50, 'tie': 0, 'fault': -50, 'after-bound': -50}.get(evidence, 50)
         rows = [cash('USDT', 10000, tick)]
-        if evidence != 'omitted':
+        if evidence in ('missing-tick', 'after-bound'):
+            rows.append(cash(base, 500 if evidence == 'missing-tick' else 0, ''))
+        elif evidence != 'omitted':
             rows.append(cash(base, 0, stamp - 100 if evidence == 'covered' else tick))
         await read_wallet(swap, tick, *rows)
         if evidence == 'fault':
@@ -522,7 +527,7 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
             transport.call.assert_not_awaited()
             return
         owned.owner.before_order(connector, order)
-        if evidence == 'older':
+        if evidence in ('older', 'after-bound'):
             owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_awaited_once()
         else:

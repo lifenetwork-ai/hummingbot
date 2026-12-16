@@ -1507,3 +1507,135 @@ async def test_dated_equity_gap_always_suppresses_clockless_total(connector, arr
     assert dashboard_equity(connector)['value'] is None
     await private_account_update(connector, dict(uTime='1200', totalEq='90'))
     assert dashboard_equity(connector)['value']['total_usd'] == 90
+
+
+@pytest_asyncio.fixture
+async def managed_wallets(monkeypatch):
+    from hummingbot.core import connector_manager
+
+    settings = Mock()
+    settings.conn_init_parameters.return_value = {}
+    manager = connector_manager.ConnectorManager(Mock())
+    monkeypatch.setattr(connector_manager, 'RateOracle', Mock())
+    monkeypatch.setattr(connector_manager.AllConnectorSettings, 'get_connector_settings',
+                        lambda: {'okx': settings, 'okx_perpetual': settings})
+    for adapter in linked_wallets():
+        monkeypatch.setattr(connector_manager, 'get_connector_class', Mock(return_value=Mock(return_value=adapter)))
+        manager.create_connector(adapter.name, [], api_keys={'api_key': 'test'})
+    return manager
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('private_name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('observe', ['none', 'dashboard', 'admission'])
+async def test_shared_dispute_survives_next_frame_without_intermediate_gate(managed_wallets, private_name, arrival, observe):
+    markets = managed_wallets.connectors
+    private = markets[private_name]
+    signed = next(c for c in markets.values() if c is not private)
+    for adapter in markets.values():
+        await read_wallet(adapter, 900, cash('USDT', 10, 900), cash('BTC', 1, 900))
+    frame = dict(uTime='1100', details=[cash('USDT', 90, 1100)])
+
+    async def read(**kwargs):
+        if arrival == 'during':
+            await private_account_update(private, frame)
+        return dict(code='0', data=[dict(uTime='1200', details=[cash('USDT', 0, 1000), cash('BTC', 1, 900)])])
+
+    if arrival == 'before':
+        await private_account_update(private, frame)
+    signed._api_get = signed._api_request = read
+    await signed._update_balances()
+    if arrival == 'after':
+        await private_account_update(private, frame)
+    core = SimpleNamespace(connector_manager=managed_wallets, strategy=None)
+    if observe == 'dashboard':
+        assert capture_reporting(core, None)['balance_conflict']
+    if observe == 'admission':
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            available_quote(private, connectors=markets)
+    await private_account_update(private, dict(uTime='1300', details=[cash('USDT', 80, 1300)]))
+    assert all(c._poll_notifier.full_poll for c in markets.values())
+    with admission_snapshot(dispatch=True):
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            available_quote(private, connectors=markets)
+        assert admission_balance(private, 'BTC', connectors=markets).shared().cash == 1
+    assert capture_reporting(core, None)['balance_conflict']
+    for adapter in markets.values():
+        await read_wallet(adapter, 1400, cash('USDT', 80, 1300), cash('BTC', 1, 900))
+    assert available_quote(private, connectors=markets) == 80
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('private_first', [True, False])
+@pytest.mark.parametrize('tick,amount', [(1100, 40), (1100, 30), (1200, 40), (1300, 30)])
+async def test_shared_currency_without_signed_tick_uses_account_bound(managed_wallets, private_first, tick, amount):
+    markets = managed_wallets.connectors
+    spot, swap = markets['okx'], markets['okx_perpetual']
+    for adapter in markets.values():
+        await read_wallet(adapter, 900, cash('USDT', 10, 900), cash('BTC', 2, 900))
+    frame = dict(uTime=str(tick), details=[cash('USDT', amount, tick), cash('BTC', 1, 1100)])
+    if private_first:
+        await private_account_update(spot, frame)
+    await read_wallet(swap, 1200, cash('USDT', 40, ''), cash('BTC', 1, 1100))
+    if not private_first:
+        await private_account_update(spot, frame)
+    allowed = tick > 1200
+    assert BalanceVerifier.spot_covers_fill(
+        spot, 'BTC-USDT', TradeType.BUY, 1.05, 1, time.time(), 60, connectors=markets) is allowed
+    report = capture_reporting(SimpleNamespace(connector_manager=managed_wallets, strategy=None), None)
+    assert report['balance_conflict'] is not allowed
+    if allowed:
+        assert available_quote(spot, connectors=markets) == amount
+        assert not any(c._poll_notifier.full_poll for c in markets.values())
+    else:
+        assert all(c._poll_notifier.full_poll for c in markets.values())
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            available_quote(spot, connectors=markets)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('invalid', ['NaN', 'Infinity', 'bad'])
+async def test_invalid_equity_does_not_erase_valid_total_at_same_tick(connector, arrival, invalid):
+    connector.account_uid = 'A'
+    connector.trading_environment = 'demo'
+    await interleave_wallet(connector, arrival, dict(uTime='1200', totalEq='90', details=[]),
+                            dict(uTime='1200', totalEq=invalid))
+    assert dashboard_equity(connector)['value']['total_usd'] == 90
+    await private_account_update(connector, dict(uTime='1201', totalEq=invalid))
+    assert dashboard_equity(connector)['value'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['identity', 'position_mode'])
+async def test_shared_dispute_checked_when_identity_arrives(managed_wallets, source):
+    spot, swap = managed_wallets.connectors.values()
+    swap.account_uid = None
+    await read_wallet(swap, 1200, cash('USDT', 0, 1000))
+    await private_account_update(spot, dict(uTime='1100', details=[cash('USDT', 90, 1100)]))
+    assert not spot._poll_notifier.full_poll and not swap._poll_notifier.full_poll
+    swap._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uid='A', posMode='net_mode')]))
+    if source == 'identity':
+        await okx_account_observations.observe_account_identity(swap)
+    else:
+        await swap._fetch_account_position_mode()
+    assert swap.account_uid == 'A'
+    assert spot._poll_notifier.full_poll and swap._poll_notifier.full_poll
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unrelated', ['uid', 'environment', 'site', 'removed'])
+async def test_shared_wallet_observer_ignores_unrelated_adapters(managed_wallets, unrelated):
+    spot, swap = managed_wallets.connectors.values()
+    if unrelated == 'uid':
+        spot.account_uid = 'B'
+    elif unrelated == 'environment':
+        spot.trading_environment = 'live'
+    elif unrelated == 'site':
+        spot.okx_environment = SimpleNamespace(site='my' if swap.okx_environment.site != 'my' else 'www')
+    else:
+        managed_wallets.remove_connector(spot.name)
+    await read_wallet(swap, 1200, cash('USDT', 0, 1000))
+    await private_account_update(spot, dict(uTime='1100', details=[cash('USDT', 90, 1100)]))
+    assert not spot._poll_notifier.full_poll and not swap._poll_notifier.full_poll

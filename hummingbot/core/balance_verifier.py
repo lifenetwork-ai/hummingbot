@@ -11,6 +11,7 @@ from hummingbot.connector.okx_account_observations import (
     PositionConfirmation,
     balance_trusted,
     confirmed_currency_ms,
+    currency_after_snapshot,
     live_account_identity,
     request_shared_wallet_recheck,
     shared_account_identity,
@@ -103,6 +104,28 @@ class BalanceVerifier:
     available_equity: Decimal | None = None
     source: str = 'okx_account_balance'
     peer: "BalanceVerifier | None" = None
+    undated_frame_ms: int | None = None
+
+    @classmethod
+    def observe_shared_wallet(cls, manager_ref, connector, assets):
+        """Check only the active pair owned by this manager, independently of proposal timing."""
+        manager = manager_ref()
+        if manager is None or manager.connectors.get(connector.name) is not connector:
+            return
+        markets = manager.connectors
+        peer = markets.get('okx_perpetual' if connector.name == 'okx' else 'okx')
+        if peer is None:
+            return
+        try:
+            live_account_identity(markets)
+        except ValueError:
+            return  # No shared identity yet. Admission separately requires a matching binding.
+        for asset in assets:
+            if asset in peer.account_balance_observations:
+                # Bypass any in-progress proposal cache and never read engine limits here.
+                local = cls._read(connector, asset, admission=False)
+                other = cls._read(peer, asset, admission=False)
+                local._check_conflict(other, connector, peer)
 
     @classmethod
     def for_account(cls, connector, asset, connectors, *, admission=True):
@@ -117,13 +140,17 @@ class BalanceVerifier:
             return local
         live_account_identity(connectors)
         other = cls.capture(peer, asset, admission=admission)
-        if local.trusted and other.trusted:
-            overlap = local._signed_overlap(other)
+        conflict = local._check_conflict(other, connector, peer)
+        return replace(local, peer=other, trusted=local.trusted and not conflict)
+
+    def _check_conflict(self, other, connector, peer):
+        if self.trusted and other.trusted:
+            overlap = self._signed_overlap(other)
             if overlap is not None and overlap.conflict:
                 for adapter in (connector, peer):
-                    request_shared_wallet_recheck(adapter, asset, overlap.sample.snapshot.venue_ms)
-                return replace(local, peer=other, trusted=False)
-        return replace(local, peer=other)
+                    request_shared_wallet_recheck(adapter, self.asset, overlap.sample.snapshot.venue_ms)
+                return True
+        return False
 
     @classmethod
     def capture(cls, connector, asset, *, admission=False):
@@ -153,7 +180,8 @@ class BalanceVerifier:
                    snapshot if isinstance(snapshot, BalanceSnapshot) else None, row is not None, limit, total,
                    frozen if isinstance(frozen, tuple) else None, 'available_cash' in fields,
                    balance_trusted(connector, asset), time.time() if admission else None,
-                   fields.get('equity'), fields.get('available_equity'), fields.get('source', 'okx_account_balance'))
+                   fields.get('equity'), fields.get('available_equity'), fields.get('source', 'okx_account_balance'),
+                   undated_frame_ms=fields.get('undated_frame_ms'))
 
     def state(self, now=None, max_age=None, *, tolerance=0):
         """An absent row is evidence of zero only for a fresh, dated full read."""
@@ -195,9 +223,20 @@ class BalanceVerifier:
 
     def _signed_overlap(self, peer):
         """Handle a currency tick inside the other adapter's signed interval."""
-        if (not self.present or not peer.present or self.venue_ms is None
-                or peer.venue_ms is None or self.venue_ms == peer.venue_ms):
+        if not self.present or not peer.present or self.venue_ms == peer.venue_ms:
             return None
+        if self.venue_ms is None or peer.venue_ms is None:
+            signed, dated = (self, peer) if self.venue_ms is None else (peer, self)
+            bound = signed.undated_frame_ms
+            if not (bound and signed.snapshot and signed.snapshot.venue_ms == bound
+                    and signed.asset in signed.snapshot.currencies and signed.snapshot.observed_at is not None):
+                return None
+            if currency_after_snapshot(dated.venue_ms, bound):
+                return WalletResolution(dated, False)
+            # A separate signed confirmation keeps its own read fence.
+            if dated.snapshot and dated.snapshot.confirmed_times.get(self.asset) == dated.venue_ms:
+                return None
+            return WalletResolution(signed, True)
         earlier, later = (self, peer) if self.venue_ms < peer.venue_ms else (peer, self)
         if not earlier.snapshot or not earlier.snapshot.covers_change(self.asset, earlier.venue_ms, later.venue_ms):
             return None

@@ -101,6 +101,7 @@ class OKXAccountPolling:
         # Both adapters use the same wallet protocol, with independent reads
         # and confirmations on each connector instance.
         self.account_balance_observations = {}
+        self._wallet_observer = None
         self.balance_observation_times = {}
         self._balance_read_lock = asyncio.Lock()
         self.balance_snapshot = BalanceSnapshot()

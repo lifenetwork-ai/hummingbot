@@ -182,6 +182,13 @@ def account_identity(connectors):
     return dict(account_id=uid, environment=environment)
 
 
+def record_account_uid(connector, uid):
+    """Check rows received before we could identify the shared wallet."""
+    if uid and getattr(connector, 'account_uid', None) != str(uid):
+        connector.account_uid = str(uid)
+        _observe_wallet(connector, connector.account_balance_observations)
+
+
 async def observe_account_identity(connector):
     """One authenticated read per connector, retried conservatively on failure."""
     if getattr(connector, "account_uid", None) or time.time() < getattr(connector, "_account_identity_retry_at", 0):
@@ -189,12 +196,12 @@ async def observe_account_identity(connector):
     connector._account_identity_retry_at = time.time() + 60
     try:
         response = await connector._api_get(path_url="/api/v5/account/config", is_auth_required=True)
-        if str(response.get("code")) == "0" and response.get("data") and response["data"][0].get("uid"):
-            connector.account_uid = str(response["data"][0]["uid"])
+        uid = response["data"][0].get("uid") if str(response.get("code")) == "0" and response.get("data") else None
     except Exception:
         # Identity is reporting metadata, never a reason to invent an account
         # or discard a successfully fetched balance snapshot.
-        pass
+        return
+    record_account_uid(connector, uid)
 
 
 def optional_decimal(value):
@@ -356,7 +363,15 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     for asset, (stamp, account_ms) in conflicts.items():
         _request_balance_verification(live, asset, stamp, account_ms)
     _confirm_wallet(live)
+    _observe_wallet(live, observations)
     _notify_balance_update(live)
+
+
+def _observe_wallet(connector, assets):
+    """Compare committed rows synchronously, before a later frame can replace them."""
+    observer = getattr(connector, '_wallet_observer', None)
+    if observer is not None:
+        observer(connector, assets)
 
 
 def apply_private_account_update(connector, account):
@@ -389,7 +404,14 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
     if (accepted and fault and not fault.needs_signed_read
             and (venue_update_ms(detail) or 0) > max(fault.currency_ms, fault.account_ms)):
         del connector.balance_faults[asset]
+    if accepted:
+        _observe_wallet(connector, (asset,))
     return accepted
+
+
+def currency_after_snapshot(currency_ms, snapshot_ms):
+    """An undated signed row is bounded by its account clock, including the boundary."""
+    return bool(currency_ms and snapshot_ms and currency_ms > snapshot_ms)
 
 
 def _undated_overlap(signed_ms, signed_row_ms, frame_ms, private_row_ms):
@@ -400,7 +422,7 @@ def _undated_overlap(signed_ms, signed_row_ms, frame_ms, private_row_ms):
     """
     if signed_row_ms and frame_ms and frame_ms < signed_row_ms <= (signed_ms or 0):
         return True
-    if private_row_ms and signed_ms and private_row_ms > signed_ms:
+    if currency_after_snapshot(private_row_ms, signed_ms):
         return False
     return None
 
@@ -568,7 +590,7 @@ def record_account_equity(connector, payload, *, signed=False, concurrent=False)
     if native_ms is None and (previous_ms is not None or concurrent):
         return
     value = optional_decimal(raw_total)
-    if raw_total in (None, ''):
+    if value is None:
         # Only a newer account tick can invalidate a dated total. A
         # clockless partial frame with no prior equity carries no evidence
         # and must not suppress an in-flight signed equity observation.

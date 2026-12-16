@@ -1,5 +1,7 @@
 import logging
+from functools import partial
 from typing import Any, Dict, List, Optional
+from weakref import ref
 
 from hummingbot.client.config.config_helpers import ClientConfigAdapter, get_connector_class
 from hummingbot.client.config.security import Security
@@ -107,6 +109,10 @@ class ConnectorManager:
 
             # Add to active connectors
             self.connectors[connector_name] = connector
+            if connector_name in SUPPORTED_CONNECTORS:
+                from hummingbot.core.balance_verifier import BalanceVerifier
+
+                connector._wallet_observer = partial(BalanceVerifier.observe_shared_wallet, ref(self))
             RateOracle.get_instance().register_connector(connector)
 
             self._logger.info(f"Created connector: {connector_name}")

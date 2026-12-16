@@ -523,16 +523,24 @@ When a signed wallet read at time T reports a currency last changed at C,
 it covers private updates to that currency in (C, T], including updates
 received by the other adapter for the same account. A matching replay
 cannot refresh the signed sample or confirm a later fill. Different amounts
-mark the currency stale. On detecting a cross-adapter conflict, trading
-requests a new signed read from each adapter. Both reads must begin after
-detection and cover at least T. Dashboard reads never trigger these polls.
+mark the currency stale. If the signed row lacks C, only a private currency
+tick strictly after T can supersede it. An earlier or equal private tick is
+ambiguous even when the amounts agree.
+
+The active Spot and Perpetual adapters check for these conflicts when a
+wallet update arrives and when the shared identity becomes known. The
+check requests a signed read from each adapter. Both reads must begin after
+detection and cover at least T. A later private update cannot clear the
+dispute between order decisions. Dashboard reads never trigger these polls.
 
 Once an account has dated equity evidence, a clockless `totalEq` cannot
 overwrite it or renew its freshness. A later account tick without a usable
 total invalidates older totals across Spot and Perpetual for that UID,
 environment and site, even if a clockless total arrived during the read.
-The dashboard waits for a valid total at that tick
-or later. Conflicting totals at the same tick still require verification.
+The dashboard waits for a valid total at that tick or later. A missing,
+malformed or non-finite total at the same tick cannot erase a valid total
+or refresh its age. Conflicting valid totals at the same tick still require
+verification.
 
 Runtime and reporting require the active OKX connectors to agree on UID,
 environment and site to verify a shared account. For an opening order using

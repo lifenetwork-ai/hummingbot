@@ -28,6 +28,7 @@ from hummingbot.connector.okx_account_observations import (
     apply_private_account_update,
     observe_account_identity,
     optional_decimal,
+    record_account_uid,
     refresh_account_balances,
     venue_update_ms,
 )
@@ -1251,8 +1252,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if isinstance(response, dict) and str(response.get('code')) == OKX_RATE_LIMIT_CODE:
             raise OKXRateLimitError('OKX rate limited the account position mode read.')
         if response.get("code") == CONSTANTS.RET_CODE_OK and response.get("data"):
-            if response["data"][0].get("uid"):
-                self.account_uid = str(response["data"][0]["uid"])
+            record_account_uid(self, response["data"][0].get("uid"))
             pos_mode = response["data"][0].get("posMode")
             reverse_map = {v: k for k, v in CONSTANTS.POSITION_MODE_MAP.items()}
             self._confirmed_position_mode = reverse_map.get(pos_mode)
