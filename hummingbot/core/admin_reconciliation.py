@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, OKXFillPageInvalid, OKXFillScopeLimit, fill_pages
 from hummingbot.connector.okx_order_terms import OrderTerms, base_quantity
+from hummingbot.connector.okx_position_evidence import swap_position_rows
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
@@ -292,9 +293,7 @@ async def check_market(connector, market, snapshot, request, expected, started_a
                     symbol = await connector.exchange_symbol_associated_to_pair(pair)
                     response = await connector._api_get(path_url="/api/v5/account/positions", params={"instId": symbol},
                                                         is_auth_required=True, trading_pair=pair)
-                    if str(response.get("code")) != "0" or not isinstance(response.get("data"), list):
-                        raise ValueError("Invalid position response")
-                    for row in response["data"]:
+                    for row in swap_position_rows(response):
                         if row.get("instId") != symbol:
                             raise ValueError("Position scope mismatch")
                         amount = connector.get_position_amount(row, pair)

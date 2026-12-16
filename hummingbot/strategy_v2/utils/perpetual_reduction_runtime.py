@@ -218,8 +218,17 @@ class PerpetualReductionMixin:
     def _reduction_configs(self, state):
         return [row.config for row in state.executors if not row.applied] + list(self._reduction_queued.values())
 
+    def _require_position_evidence(self, connector):
+        # An isolated push awaiting metadata is not yet in account_positions.
+        # Cross-only closes can still use independently verified cross legs.
+        verify = getattr(connector, 'position_evidence_is_current', None)
+        if verify is not None and not verify(self.config.trading_pair):
+            raise ValueError('reduction_position_unavailable')
+
     def _reduction_venue(self, *, include_isolated=False):
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+        if include_isolated:
+            self._require_position_evidence(connector)
         if connector.position_mode != PositionMode.HEDGE:
             raise ValueError('reduction_position_unavailable')
         now = self.market_data_provider.time()

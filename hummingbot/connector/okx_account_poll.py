@@ -5,24 +5,15 @@ from decimal import Decimal
 from functools import partial
 from time import monotonic, time
 
-from hummingbot.connector.okx_account_observations import BalanceSnapshot, valid_account_time, venue_update_ms
+from hummingbot.connector.okx_account_observations import BalanceSnapshot
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
     OKX_RATE_LIMIT_CODE,
     OKXRateLimitError,
     fill_pages,
 )
+from hummingbot.connector.okx_position_evidence import swap_position_rows
 from hummingbot.core.data_type.in_flight_order import OrderState
-
-
-def swap_position_rows(response):
-    """Both account reconciliation and pair polling need a successful list response."""
-    if not isinstance(response, dict) or response.get('code') != '0' or not isinstance(response.get('data'), list):
-        raise ValueError('OKX SWAP position snapshot is invalid.')
-    for row in response['data']:
-        if not isinstance(row, dict) or not valid_account_time(row, venue_update_ms(row)):
-            raise ValueError('OKX SWAP position snapshot is invalid.')
-    return response['data']
 
 
 def swap_contract_size(instrument):

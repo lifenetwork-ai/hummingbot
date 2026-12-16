@@ -35,6 +35,15 @@ async def test_unsupported_or_malformed_exposure_cannot_be_treated_as_flat(row):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('size', ['0', '1'])
+@pytest.mark.parametrize('stamp', ['bad', '9999999999999999'])
+async def test_invalid_clock_is_not_signed_position_evidence(size, stamp):
+    connector = reader([dict(instId='BTC-USDT-SWAP', posSide='long', pos=size, mgnMode='cross', uTime=stamp)])
+    with pytest.raises(CredentialAdapterError, match='cleanup_position_invalid'):
+        await OKXCredentialAdapter(environ={'OKX_TRADING_ENV': 'demo'}).cleanup_positions(connector)
+
+
+@pytest.mark.asyncio
 async def test_error_response_does_not_reuse_cached_positions():
     connector = reader([])
     connector._api_get.return_value = {"code": "50011", "data": []}

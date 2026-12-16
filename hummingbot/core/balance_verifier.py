@@ -455,6 +455,8 @@ class BalanceVerifier:
         if type(native_ms) is not int or native_ms < fill_ms:
             return False
         confirmation = connector.position_fill_confirmations.get(key)
+        if isinstance(confirmation, PositionConfirmation) and confirmation.venue_ms != native_ms:
+            return False
         if isinstance(confirmation, PositionConfirmation) and type(trade_id) is int and confirmation.trade_id is not None:
             return confirmation.trade_id >= trade_id
         return native_ms > fill_ms or (

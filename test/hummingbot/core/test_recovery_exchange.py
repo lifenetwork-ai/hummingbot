@@ -202,6 +202,15 @@ async def test_partial_or_inconsistent_evidence_blocks_recovery(mutation, code):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('stamp', ['bad', '9999999999999999'])
+async def test_spot_recovery_cannot_prove_flat_from_an_invalid_position_clock(stamp):
+    reader = Reader()
+    reader.positions = [dict(instId='BTC-USDT-SWAP', pos='0', posSide='long', mgnMode='cross', uTime=stamp)]
+    with pytest.raises(RecoveryBlocked, match='recovery_position_mismatch'):
+        await verify_exchange(snapshot(), [], {'okx': reader})
+
+
+@pytest.mark.asyncio
 async def test_perpetual_contract_conversion_and_final_exposure_are_verified():
     reader, data = Reader('okx_perpetual'), snapshot()
     data['orders'][0]['market'] = data['fills'][0]['market'] = 'okx_perpetual'

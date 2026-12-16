@@ -5,6 +5,7 @@ from hummingbot.connector.credential_adapters import OKXCredentialAdapter
 from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.connector.okx_order_status import valid_execution_price
 from hummingbot.connector.okx_order_terms import hedge_leg, instrument_id
+from hummingbot.connector.okx_position_evidence import validate_position_rows
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.recovery import RecoveryBlocked, decimal, gather_venue_proof_reads
 
@@ -100,6 +101,10 @@ class VenueProof:
                 raise RecoveryBlocked('recovery_position_mismatch')
         else:
             rows = await self.get('okx', '/api/v5/account/positions', {'instType': 'SWAP'})
+            try:
+                validate_position_rows(rows)
+            except ValueError:
+                raise RecoveryBlocked('recovery_position_mismatch') from None
             if any(decimal(row['pos']) for row in rows):
                 raise RecoveryBlocked('recovery_position_mismatch')
 

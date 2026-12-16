@@ -1178,6 +1178,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                      connectors=self.market_data_provider.connectors).spot_inventory()
             short = Decimal("0")
         else:
+            self._require_position_evidence(connector)
             positions = [position for position in connector.account_positions.values()
                          if position.trading_pair == self.config.trading_pair]
             long = sum((abs(position.amount) for position in positions if position.position_side == PositionSide.LONG), Decimal("0"))

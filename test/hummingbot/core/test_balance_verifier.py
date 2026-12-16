@@ -89,6 +89,9 @@ def test_perpetual_fill_requires_unique_cross_leg_and_matching_trade_progress():
     exchange.position_observations['two']['margin_mode'] = 'isolated'
     assert covers(50)
     assert not covers(51)
+    exchange.position_update_ms['one'] = 2001
+    assert not covers(50)
+    assert not covers(None)
 
 
 def test_spot_inventory_and_spending_share_one_sample_per_gate():

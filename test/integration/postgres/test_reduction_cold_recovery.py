@@ -11,7 +11,6 @@ import pytest
 from bidict import bidict
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
-from hummingbot.connector.derivative.position import Position as VenuePosition
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.bot_ownership import BotOwnership
@@ -49,18 +48,15 @@ def test_native_close_lost_ack_cold_recovery_reduces_held_leg_and_applies_origin
     exchange._perpetual_trading.set_position_mode(PositionMode.HEDGE)
     venue_side = PositionSide.LONG if leg == TradeType.BUY else PositionSide.SHORT
     direction = 1 if leg == TradeType.BUY else -1
-    exchange._perpetual_trading.set_position(exchange._perpetual_trading.position_key('BTC-USDT', venue_side),
-                                             VenuePosition('BTC-USDT', venue_side, Decimal(0), Decimal(100), Decimal(2 * direction), Decimal(1)))
+    # Seed both the open leg and the opposite absence through the native signed reader.
+    row = dict(instId='BTC-USDT-SWAP', posSide=venue_side.name.lower(), mgnMode='cross',
+               pos='200', avgPx='100', upl='0', lever='1')
+    with patch.object(exchange, '_api_get', AsyncMock(return_value=dict(code='0', data=[row]))), patch('time.time', return_value=1000):
+        owned.loop.run_until_complete(exchange._update_positions())
     # A close still needs verified collateral for its fee at both send gates.
     exchange._update_balance_from_details(dict(
         ccy='USDT', cashBal='1000', eq='1000', availBal='1000', availEq='1000',
         frozenBal='0', ordFrozen='0', uTime=str(int(exchange.current_timestamp * 1000))))
-    exchange.position_snapshot_times['BTC-USDT'] = 1000
-    # This fixture is a complete hedge snapshot, including the absent other leg.
-    opposite_side = PositionSide.SHORT if leg == TradeType.BUY else PositionSide.LONG
-    exchange.position_absence_times[('BTC-USDT', opposite_side)] = 1000
-    key = exchange._perpetual_trading.position_key('BTC-USDT', venue_side)
-    exchange.position_observations[key] = dict(observed_at=1000, margin_mode='cross')
     controller.market_data_provider.get_connector_with_fallback.return_value = exchange
     current.strategy.controllers = {'maker': controller}
     current.strategy.connectors = {'okx_perpetual': exchange}

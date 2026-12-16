@@ -12,6 +12,7 @@ from hummingbot.client.config.config_helpers import (
 )
 from hummingbot.client.config.environment_credentials import connector_environment_fields
 from hummingbot.connector.okx_environment import OKXEnvironment
+from hummingbot.connector.okx_position_evidence import validate_position_rows
 from hummingbot.core.utils.read_retry import http_status, retry_after
 
 OKX_CREDENTIAL_REJECTION_CODES = frozenset({
@@ -132,10 +133,14 @@ class OKXCredentialAdapter:
                 raise CredentialAdapterError("exchange_unavailable", status=503)
             if len(response["data"]) > 1000:
                 raise CredentialAdapterError("cleanup_scope_limit", status=409)
+            try:
+                rows = validate_position_rows(response["data"])
+            except ValueError:
+                raise CredentialAdapterError("cleanup_position_invalid", status=409) from None
             positions = {}
-            for row in response["data"]:
+            for row in rows:
                 size = Decimal(str(row["pos"]))
-                if not size.is_finite() or size < 0:
+                if size < 0:
                     raise CredentialAdapterError("cleanup_position_invalid", status=409)
                 if not size:
                     continue
