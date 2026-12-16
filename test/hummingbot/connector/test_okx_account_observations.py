@@ -914,3 +914,80 @@ async def test_private_replay_cannot_renew_equity_but_signed_read_can(connector,
     connector._api_get = connector._api_request = AsyncMock(return_value=dict(code='0', data=[frame]))
     await connector._update_balances()
     assert connector.account_equity_observation['observed_at'] == 1065
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('agree', [False, True])
+async def test_signed_read_covering_private_cash_requires_consistent_amounts(connector, agree):
+    await private_account_update(connector, dict(uTime='1100', details=[cash('USDT', 90, 1100)]))
+    amount = 90 if agree else 1
+    await read_wallet(connector, 1200, cash('USDT', amount, 1000), cash('BTC', 2, 1200))
+    assert admission_balance(connector, 'USDT').trusted is agree
+    assert admission_balance(connector, 'BTC').trusted
+    if not agree:
+        assert connector._poll_notifier.full_poll
+        with pytest.raises(ValueError):
+            available_quote(connector)
+    await read_wallet(connector, 1300, cash('USDT', amount, 1000))
+    assert available_quote(connector) == amount
+    assert connector.balance_snapshot.confirmed_times['USDT'] == 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('older_last', [True, False])
+@pytest.mark.parametrize('tie', [True, False])
+async def test_overview_orders_total_equity_by_venue_time(monkeypatch, older_last, tie):
+    from hummingbot.cli.admin_overview import _account_equity
+
+    spot = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+    rows = [(spot, 1, 999000), (swap, 100, 999000 if tie else 998500)]
+    for i, (adapter, value, tick) in enumerate(rows if older_last else reversed(rows)):
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+        frame = dict(uTime=str(tick), totalEq=str(value), details=[cash('USDT', 1, tick)])
+        monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=Mock(return_value=1000 + i)))
+        adapter._api_get = adapter._api_request = AsyncMock(return_value=dict(code='0', data=[frame]))
+        await adapter._update_balances()
+    manager = SimpleNamespace(connectors={'okx': spot, 'okx_perpetual': swap})
+    report = capture_reporting(SimpleNamespace(connector_manager=manager, strategy=None), None)
+    view = reporting_view(dict(database_now=1002, owner_uuid='owner', heartbeat_age_s=1,
+                               status=dict(running=True, reporting=report)))
+    scope = SimpleNamespace(account_ids=['A'], environment='demo', site=spot.okx_environment.site)
+    result = _account_equity(view, scope, now=1002, reason=None)
+    if tie:
+        assert result['unavailable_reason'] == 'account_equity_source_conflict'
+    else:
+        assert result['value']['total_usd'] == 1
+        assert result['observed_at'] == (1000 if older_last else 1001)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('private_first', [False, True])
+async def test_overlapping_conflict_needs_signed_confirmation_in_both_orders(connector, private_first):
+    frame = dict(uTime='1100', details=[cash('USDT', 90, 1100)])
+    if private_first:
+        await private_account_update(connector, frame)
+    await read_wallet(connector, 1200, cash('USDT', 1, 1000))
+    if not private_first:
+        await private_account_update(connector, frame)
+    await private_account_update(connector, dict(uTime='1300', details=[cash('USDT', 80, 1300)]))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1400, cash('USDT', 80, 1300))
+    assert available_quote(connector) == 80
+
+
+@pytest.mark.asyncio
+async def test_omission_and_explicit_zero_at_same_time_agree():
+    spot = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+    for adapter in (spot, swap):
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+    await read_wallet(spot, 1200, cash('BTC', 0, 1200))
+    await read_wallet(swap, 1200, cash('USDT', 50, 1200))
+    await private_account_update(spot, dict(uTime='1300', details=[cash('USDT', 50, 1300)]))
+    manager = SimpleNamespace(connectors={'okx': spot, 'okx_perpetual': swap})
+    report = capture_reporting(SimpleNamespace(connector_manager=manager, strategy=None), None)
+    assert not report['balance_conflict']
+    assert report['accounts'][0]['balances'][0]['cash_balance'] == '0'

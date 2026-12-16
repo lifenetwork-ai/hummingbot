@@ -140,13 +140,19 @@ def _account_equity(reporting, scope, *, now, reason):
                     or item.get('source') != 'okx_account_balance_total_eq' or item.get('stale')
                     or not _fresh(item.get('observed_at'), now, maximum=60)):
                 continue
-            candidates.append((_epoch(item['observed_at']), _number(item['total_equity_usd'])))
+            venue_ms = item.get('venue_ms')
+            candidates.append((venue_ms if type(venue_ms) is int and venue_ms > 0 else None,
+                               _epoch(item['observed_at']), _number(item['total_equity_usd'])))
         except (KeyError, TypeError, ValueError, ArithmeticError):
             continue
     if not candidates:
         return unavailable('account_equity_unavailable')
-    stamp = max(at for at, _ in candidates)
-    totals = {value for at, value in candidates if at == stamp}
+    # Local receipt time determines freshness, never which account value won.
+    if all(ms is not None for ms, _, _ in candidates):
+        latest = max(ms for ms, _, _ in candidates)
+        candidates = [item for item in candidates if item[0] == latest]
+    stamp = max(at for _, at, _ in candidates)
+    totals = {value for _, _, value in candidates}
     if len(totals) != 1:
         return unavailable('account_equity_source_conflict')
     return dict(value=dict(total_usd=totals.pop(), currency='USD', source='okx_account_balance_total_eq'),

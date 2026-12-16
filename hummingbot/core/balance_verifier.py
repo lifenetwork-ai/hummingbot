@@ -62,6 +62,7 @@ class BalanceVerifier:
     reports_cash: bool
     trusted: bool
     captured_at: float | None
+    peer: "BalanceVerifier | None" = None
 
     @classmethod
     def capture(cls, connector, asset, *, admission=False):
@@ -108,6 +109,33 @@ class BalanceVerifier:
             return BalanceState.UNKNOWN
         return BalanceState.VERIFIED if self.present else BalanceState.VERIFIED_ZERO
 
+    @property
+    def evidence_ms(self):
+        """A signed omission has no currency row. Only a complete read can date it."""
+        if self.present:
+            return self.venue_ms
+        if self.snapshot is not None and self.snapshot.read_started_ns > 0:
+            return self.snapshot.venue_ms or None
+        return None
+
+    def compare(self, other):
+        """Missing venue times cannot break a tie between two wallet samples."""
+        left, right = self.evidence_ms, other.evidence_ms
+        if left is None or right is None:
+            return 0
+        return (left > right) - (left < right)
+
+    def _peer_cash(self, now=None, max_age=None):
+        peer = self.peer
+        if peer is None or peer.compare(self) < 0:
+            return None
+        state = peer.state(now, max_age)
+        if state is BalanceState.VERIFIED_ZERO:
+            return Decimal(0), Decimal(0)
+        if state is not BalanceState.VERIFIED:
+            raise ValueError('account_balance_unavailable')
+        return _amount(peer.cash), _amount(peer.available_cash)
+
     def _engine_only(self):
         return self.trusted and self.snapshot is None and not self.reports_cash
 
@@ -118,10 +146,13 @@ class BalanceVerifier:
             return total
         state = self.state()
         if state is BalanceState.VERIFIED_ZERO and total == 0:
-            return total
-        if state is not BalanceState.VERIFIED:
+            inventory = total
+        elif state is BalanceState.VERIFIED:
+            inventory = max(total, _amount(self.cash))
+        else:
             raise ValueError('account_balance_unavailable')
-        return max(total, _amount(self.cash))
+        peer = self._peer_cash()
+        return max(inventory, peer[0]) if peer is not None else inventory
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin
@@ -136,7 +167,14 @@ class BalanceVerifier:
             raise ValueError('account_balance_unavailable')
         if not spot:
             return limit
-        return min(limit, _amount(self.cash), _amount(self.available_cash))
+        cash, available = _amount(self.cash), _amount(self.available_cash)
+        peer = self._peer_cash(now, max_age)
+        if peer is not None:
+            # A shared wallet may reduce the Spot budget, never fund it.
+            if self.compare(self.peer) == 0 and peer != (cash, available):
+                raise ValueError('account_balance_unavailable')
+            limit = min(limit, *peer)
+        return min(limit, cash, available)
 
     def frozen_collateral(self):
         if (self.frozen_quote is None or len(self.frozen_quote) != 2

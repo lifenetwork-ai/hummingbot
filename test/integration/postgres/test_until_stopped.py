@@ -11,9 +11,10 @@ from sqlalchemy import update
 from hummingbot.cli.admin_api import ADMIN_PREFIX, AdminAPI, admin_middleware
 from hummingbot.client.config.admin_config import AdminSettings
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
+from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.mm_session import MMSession
-from hummingbot.core.order_submission_guard import SubmissionBlocked
+from hummingbot.core.order_submission_guard import MarketReadinessBlocked, SubmissionBlocked
 from hummingbot.model.admin_store import AdminStore
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import BotStateStore, ControlConflict
@@ -25,6 +26,15 @@ def client(store, cfg):
     app = web.Application(middlewares=[admin_middleware(settings)])
     AdminAPI(SimpleNamespace(store=store, revision='test'), settings, catalogue=cfg).register(app)
     return TestClient(TestServer(app), headers={'Authorization': BasicAuth('operator', 'test-password').encode()})
+
+
+@pytest.fixture
+def joint_connectors():
+    return {
+        name: SimpleNamespace(account_uid='offline-account', trading_environment='demo',
+                              okx_environment=SimpleNamespace(site='www'))
+        for name in OKX_CONNECTORS
+    }
 
 
 @pytest.mark.asyncio
@@ -90,7 +100,7 @@ async def test_yaml_duration_default_pins_new_commands_without_rewriting_retry_o
 
 
 @pytest.mark.asyncio
-async def test_http_until_stopped_permission_pinned_restart_retry_and_switch_to_timed(pg_engine):
+async def test_http_until_stopped_permission_pinned_restart_retry_and_switch_to_timed(pg_engine, joint_connectors):
     bootstrap_postgres(pg_engine, auto_migrate=True)
     store = BotStateStore(pg_engine, 'hummingbot')
     store.ensure()
@@ -116,7 +126,8 @@ async def test_http_until_stopped_permission_pinned_restart_retry_and_switch_to_
                                               change=lambda current, now: current.ready(now=now, anchors=anchors(current)))
             assert session.expires_at is None and session.step_expires_at is not None
             owner.mm_ready_check = lambda: True
-            owner._check_mm_authority(store.read(), (session.id, 0))
+            owner.connectors = joint_connectors
+            assert owner._check_mm_authority(store.read(), (session.id, 0)) == ('offline-account', 'demo', 'www')
             restored = MMSession.model_validate(BotStateStore(pg_engine, 'hummingbot').read()['mm_session'])
             assert restored == session
             status = await (await revised.get(ADMIN_PREFIX + '/status')).json()
@@ -149,7 +160,7 @@ async def test_http_until_stopped_permission_pinned_restart_retry_and_switch_to_
 
 
 @pytest.mark.asyncio
-async def test_pg_cold_owner_restore_skips_elapsed_random_windows_and_halt_still_blocks(pg_engine):
+async def test_pg_cold_owner_restore_skips_elapsed_random_windows_and_halt_still_blocks(pg_engine, joint_connectors):
     bootstrap_postgres(pg_engine, auto_migrate=True)
     store = BotStateStore(pg_engine, 'hummingbot')
     store.ensure()
@@ -183,7 +194,11 @@ async def test_pg_cold_owner_restore_skips_elapsed_random_windows_and_halt_still
                                         session_id=session.id, generation=1,
                                         change=lambda current, now: current.ready(now=now, anchors=anchors(current)))
         successor.mm_ready_check = lambda: True
-        successor._check_mm_authority(store.read(), (session.id, 1))
+        # A restored session alone cannot prove that both live adapters share a wallet.
+        with pytest.raises(MarketReadinessBlocked, match='identity_unavailable'):
+            successor._check_mm_authority(store.read(), (session.id, 1))
+        successor.connectors = joint_connectors
+        assert successor._check_mm_authority(store.read(), (session.id, 1)) == ('offline-account', 'demo', 'www')
         with pytest.raises(SubmissionBlocked):
             successor._check_mm_authority(store.read(), (session.id, 0))
         successor.require_recovery('test confirmed uncertainty')

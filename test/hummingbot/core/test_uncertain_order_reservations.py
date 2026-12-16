@@ -308,3 +308,16 @@ def test_scoped_sell_cannot_spend_frozen_or_unverified_cash(available):
     exchange.account_balance_observations['BTC']['available_cash'] = available
     with pytest.raises(MarketReadinessBlocked):
         authorize_cash_sell(exchange, native(), {'BTC': D('.1')}, now=101, max_age=5)
+
+
+def test_scoped_sell_uses_the_shared_base_limit_during_recovery():
+    spot, swap = connector(), connector('.1')
+    swap.name = 'okx_perpetual'
+    for adapter in (spot, swap):
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+    swap.balance_observation_times['BTC'] = (100500, 100500)
+    owner = proof_owner(connectors={'okx': spot, 'okx_perpetual': swap})
+    with pytest.raises(MarketReadinessBlocked, match='uncertain_base_reserved'):
+        authorize_cash_sell(spot, native('.2'), {}, now=101, max_age=5, owner=owner)
+    authorize_cash_sell(spot, native('.1'), {}, now=101, max_age=5, owner=owner)

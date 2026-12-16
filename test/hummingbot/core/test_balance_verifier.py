@@ -235,3 +235,24 @@ def test_equal_ms_requires_a_matching_signed_read_started_after_fill(read_start,
     evidence = BalanceVerifier.capture(exchange, 'USDT')
     assert evidence.covers(101, received_ns=100) is covered
     assert not evidence.covers(101, received_ns=0)
+
+
+def test_spot_budget_and_inventory_apply_peer_limits_once_per_gate():
+    spot, swap = wallet(), wallet()
+    swap.name = 'okx_perpetual'
+    markets = {'okx': spot, 'okx_perpetual': swap}
+    for index, adapter in enumerate(markets.values()):
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+        adapter.get_balance = Mock(return_value=Decimal(100))
+        adapter.account_balance_observations['BTC'] = adapter.account_balance_observations.pop('USDT')
+        adapter.balance_observation_times = {'BTC': (1000 + index, 1000 + index)}
+    row = swap.account_balance_observations['BTC']
+    row.update(cash_balance=Decimal(120), available_cash=Decimal(20))
+    with admission_snapshot():
+        assert admission_balance(spot, 'BTC', connectors=markets).spot_inventory() == 120
+        row['available_cash'] = Decimal(200)
+        assert admission_balance(spot, 'BTC', connectors=markets).spendable(spot=True) == 20
+        swap.get_available_balance.assert_called_once_with('BTC')
+    with admission_snapshot(dispatch=True):
+        assert admission_balance(spot, 'BTC', connectors=markets).spendable(spot=True) == 60

@@ -330,3 +330,42 @@ def test_session_opening_uses_venue_time_across_wallets(store, monkeypatch, olde
         assert result is None
     else:
         assert result['USDT']['cash_balance'] == '1'
+
+
+@pytest.mark.parametrize('spot_missing', [True, False])
+@pytest.mark.parametrize('newer', [True, False])
+def test_session_opening_honors_signed_wallet_omission(store, spot_missing, newer):
+    from test.hummingbot.connector.test_okx_account_observations import (
+        OkxExchange,
+        OkxPerpetualDerivative,
+        cash,
+        read_wallet,
+    )
+
+    from hummingbot.cli.admin_observations import capture_reporting
+
+    with store.engine.connect() as connection:
+        observed = connection.scalar(text('SELECT clock_timestamp()'))
+    session = set_session(store, observed)
+
+    async def capture():
+        spot = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+        for adapter in (spot, swap):
+            adapter.account_uid = 'A'
+            adapter.trading_environment = 'demo'
+        missing, present = (spot, swap) if spot_missing else (swap, spot)
+        stamp = int(observed.timestamp() * 1000) - 1000
+        tick = stamp + (50 if newer else -50)
+        await read_wallet(present, stamp, cash('LIFE', 500, stamp), cash('USDT', 50, stamp))
+        await read_wallet(missing, tick, cash('USDT', 50, tick))
+        manager = SimpleNamespace(connectors={'okx': spot, 'okx_perpetual': swap})
+        return capture_reporting(SimpleNamespace(connector_manager=manager, strategy=None), None)
+
+    reporting = asyncio.run(capture())
+    assert store.store.publish(owner_uuid='owner', owner_generation=1, version=0,
+                               status=dict(running=True, mm_session=session, reporting=reporting, reporting_timezone='UTC'))
+    with store.engine.connect() as connection:
+        result = connection.scalar(text('SELECT balances FROM session_cash_baselines'))
+    assert result['USDT']['cash_balance'] == '50'
+    assert result['LIFE']['cash_balance'] == ('0' if newer else '500')

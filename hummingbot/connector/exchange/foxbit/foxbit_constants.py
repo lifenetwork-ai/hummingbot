@@ -86,6 +86,8 @@ WS_SUBSCRIBE_ACCOUNT = "SubscribeAccountEvents"
 WS_SUBSCRIBE_ORDER_BOOK = "SubscribeLevel2"
 WS_SUBSCRIBE_TOB = "SubscribeLevel1"
 WS_SUBSCRIBE_TRADES = "SubscribeTrades"
+WS_UNSUBSCRIBE_ORDER_BOOK = "UnsubscribeLevel2"
+WS_UNSUBSCRIBE_TRADES = "UnsubscribeTrades"
 
 # Websocket response event types from Foxbit
 # Market data events

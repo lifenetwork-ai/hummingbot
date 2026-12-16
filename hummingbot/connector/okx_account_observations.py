@@ -45,6 +45,10 @@ class _BalanceConflict(ValueError):
     """A currency needs a new signed read before it can fund an order."""
 
 
+class _CoveredBalanceConflict(_BalanceConflict):
+    """Neither receipt order may let another private frame settle this conflict."""
+
+
 def confirmed_currency_ms(connector, asset):
     """Only the current row's native time orders currency evidence across adapters."""
     times = getattr(connector, 'balance_observation_times', None)
@@ -264,9 +268,12 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         try:
             accepted = _merge_balance_detail(connector, detail, private=False, snapshot_ms=snapshot_ms,
                                              concurrent=private_may_be_newer(asset))
+        except _CoveredBalanceConflict:
+            conflicts[asset] = (None, None)  # Require a fresh signed read in both receipt orders.
+            continue
         except _BalanceConflict:
             # Keep sibling rows atomic and publish the fault with the staged wallet.
-            conflicts[asset] = venue_update_ms(detail)
+            conflicts[asset] = (venue_update_ms(detail), snapshot_ms)
             continue
         if accepted:
             _, native_ms = connector.balance_observation_times[asset]
@@ -279,7 +286,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             if undated and (snapshot_ms is None or snapshot_ms >= undated):
                 # A concurrent omission cannot confirm or fund a private row
                 # with no currency timestamp. Require another full read.
-                conflicts[asset] = None
+                conflicts[asset] = (None, snapshot_ms)
                 continue
             if snapshot_ms is None or confirmed_ms is None or confirmed_ms >= snapshot_ms:
                 continue
@@ -290,7 +297,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         observations.pop(asset, None)
         if snapshot_ms is None:
             # Removing a row from the engine does not prove the asset was spent.
-            conflicts[asset] = None
+            conflicts[asset] = (None, snapshot_ms)
             if asset_ms is not None:
                 connector.balance_observation_times[asset] = (asset_ms, None)
         else:
@@ -310,8 +317,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         current.update(updated)
     live.frozen_quote_observation = connector.frozen_quote_observation
     live.balance_snapshot = connector.balance_snapshot
-    for asset, stamp in conflicts.items():
-        _request_balance_verification(live, asset, stamp, snapshot_ms)
+    for asset, (stamp, account_ms) in conflicts.items():
+        _request_balance_verification(live, asset, stamp, account_ms)
     _confirm_wallet(live)
     _notify_balance_update(live)
 
@@ -354,9 +361,15 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     asset = details['ccy']
     native_ms = venue_update_ms(details)
     previous_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
-    if previous_ms is not None and native_ms is not None and native_ms < previous_ms:
-        return False
     snapshot = connector.balance_snapshot
+    # A private change may have arrived before (or during) the signed read.
+    # Compare the same interval as for a delayed private frame below. A
+    # genuinely newer change must survive an older account response.
+    covers_private = (not private and native_ms is not None and previous_ms is not None
+                      and native_ms < previous_ms <= (snapshot_ms or 0) and confirmed_ms == previous_ms
+                      and snapshot.confirmed_times.get(asset) != previous_ms)
+    if previous_ms is not None and native_ms is not None and native_ms < previous_ms and not covers_private:
+        return False
     previous = connector.account_balance_observations.get(asset, {})
     unordered = native_ms is None and snapshot_ms is None and event_ms is None
     if unordered and (previous or snapshot.venue_ms or previous_ms):
@@ -429,20 +442,24 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
     # row inside that interval cannot attest to a change *after* the read.
     covered = (private and previous_ms is not None and snapshot.confirmed_times.get(asset) == previous_ms
                and native_ms is not None and previous_ms < native_ms <= snapshot.venue_ms)
-    if covered or require_match or private_tie or (snapshot_ms is None and signed_tie):
+    conflict = False
+    if covers_private or covered or require_match or private_tie or (snapshot_ms is None and signed_tie):
         # Compare amounts, not the timestamp paired with the frozen amount.
         prior_frozen = connector.frozen_quote_observation
-        frozen_changed = (frozen_observation != prior_frozen if not covered else
+        frozen_changed = (frozen_observation != prior_frozen if not (covered or covers_private) else
                           frozen != (prior_frozen[0] if prior_frozen else None))
         if (any(previous.get(key) != value for key, value in observation.items())
                 or connector._account_balances.get(asset) != total
                 or connector._account_available_balances.get(asset) != available
                 or (asset == 'USDT' and frozen_changed)):
-            if not covered:
+            if covers_private:
+                # Stage the signed row, but do not let it fund an order or
+                # confirm a fill until a subsequent signed read resolves it.
+                conflict = True
+            elif covered:
+                _request_balance_verification(connector, asset, None, None)
+            else:
                 raise _BalanceConflict('Conflicting same-ms OKX wallet values')
-            # This frame is not a new currency watermark. A fresh signed
-            # response can reaffirm the original, unchanged currency time.
-            _request_balance_verification(connector, asset, None, None)
         if private:
             _notify_balance_update(connector)
             return False  # A replay cannot renew freshness or confirm a fill.
@@ -456,6 +473,8 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
         observation['undated_frame_ms'] = snapshot_ms or event_ms
     connector.account_balance_observations[asset] = dict(observation, observed_at=time.time(), source='okx_account_balance')
     _notify_balance_update(connector)
+    if conflict:
+        raise _CoveredBalanceConflict('Private cash conflicts with covering OKX wallet read')
     if unordered:
         # The initial display sample has no predecessor, but still grants no authority.
         raise _BalanceConflict('Unordered OKX wallet update')
@@ -486,6 +505,7 @@ def record_account_equity(connector, payload, *, signed=False):
             value = None
     connector._account_equity_version = version + 1, native_ms
     connector.account_equity_observation = None if value is None else dict(
-        total_equity_usd=value, observed_at=time.time(), account_id=getattr(connector, 'account_uid', None),
+        total_equity_usd=value, observed_at=time.time(), venue_ms=native_ms,
+        account_id=getattr(connector, 'account_uid', None),
         environment=getattr(connector, 'trading_environment', None),
         site=getattr(getattr(connector, 'okx_environment', None), 'site', None), source='okx_account_balance_total_eq')

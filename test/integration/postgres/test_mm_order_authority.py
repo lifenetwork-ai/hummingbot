@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_account_observations import BalanceSnapshot, apply_private_account_update
 from hummingbot.connector.okx_order_status import remember_rejected_price
@@ -373,8 +374,8 @@ def test_shared_identity_at_dispatch_without_optional_risk_guards(owned, monkeyp
 
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-@pytest.mark.parametrize('delayed', [True, False])
-def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, side, delayed):
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after', 'newer'])
+def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, side, arrival):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
     rest, transport = assistant()
     commit = owned.owner._record_send_attempt
@@ -386,16 +387,28 @@ def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, s
         base = order.trading_pair.split('-')[0]
         asset, other = ('USDT', base) if side == TradeType.BUY else (base, 'USDT')
         amounts = {'USDT': 10000, base: 500}
-        await read_wallet(wallet, stamp, cash(asset, 0, stamp - 200), cash(other, amounts[other], stamp))
-        tick = stamp - 100 if delayed else stamp + 50
-        await private_account_update(wallet, dict(uTime=str(tick), details=[cash(asset, amounts[asset], tick)]))
+        tick = stamp + 50 if arrival == 'newer' else stamp - 100
+        frame = dict(uTime=str(tick), details=[cash(asset, amounts[asset], tick)])
+
+        async def request(**kwargs):
+            if arrival == 'during':
+                await private_account_update(wallet, frame)
+            rows = [cash(asset, 0, stamp - 200), cash(other, amounts[other], stamp)]
+            return dict(code='0', data=[dict(uTime=str(stamp), details=rows)])
+
+        if arrival == 'before':
+            await private_account_update(wallet, frame)
+        wallet._api_get = wallet._api_request = request
+        await wallet._update_balances()
+        if arrival in ('after', 'newer'):
+            await private_account_update(wallet, frame)
         use_wallet(connector, wallet)
 
     monkeypatch.setattr(owned.owner, '_record_send_attempt', change_wallet)
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
         owned.owner.before_order(connector, order)
-        if delayed:
+        if arrival != 'newer':
             with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
                 owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_not_awaited()
@@ -411,3 +424,52 @@ def use_wallet(connector, wallet):
         setattr(connector, key, getattr(wallet, key))
     connector.get_balance.side_effect = wallet.get_balance
     connector.get_available_balance.side_effect = wallet.get_available_balance
+
+
+@pytest.mark.parametrize('evidence', ['zero', 'omitted', 'tie', 'older', 'other_account'])
+def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidence):
+    host, _, connector, entry, order, data = prepare_opening(owned, 'okx', TradeType.SELL)
+    rest, transport = assistant()
+    commit = owned.owner._record_send_attempt
+    markets = {c.config.connector_name: c.market_data_provider.get_connector_with_fallback(c.config.connector_name)
+               for c in host._mm_controllers()}
+    owned.owner.connectors = markets
+    peer = markets['okx_perpetual']
+    for adapter in markets.values():
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+        adapter.okx_environment = SimpleNamespace(site='www')
+    if evidence == 'other_account':
+        peer.account_uid = 'B'
+
+    async def change_wallet(*args, **kwargs):
+        await commit(*args, **kwargs)
+        spot = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+        stamp = int(time.time() * 1000) - 1500
+        base = order.trading_pair.split('-')[0]
+        await read_wallet(spot, stamp, cash(base, 500, stamp), cash('USDT', 10000, stamp))
+        tick = stamp + {'older': -50, 'tie': 0}.get(evidence, 50)
+        rows = [cash('USDT', 10000, tick)]
+        if evidence != 'omitted':
+            rows.append(cash(base, 0, tick))
+        await read_wallet(swap, tick, *rows)
+        use_wallet(connector, spot)
+        use_wallet(peer, swap)
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', change_wallet)
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode='json')):
+        if evidence == 'other_account':
+            with pytest.raises(SubmissionBlocked, match='binding_mismatch'):
+                owned.owner.before_order(connector, order)
+            transport.call.assert_not_awaited()
+            return
+        owned.owner.before_order(connector, order)
+        if evidence == 'older':
+            owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_awaited_once()
+        else:
+            with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
+                owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_not_awaited()

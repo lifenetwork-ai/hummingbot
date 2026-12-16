@@ -8,9 +8,11 @@ import asyncio
 import logging
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from decimal import Decimal
 
 from hummingbot.client.config.runtime_config import postgres_requested
+from hummingbot.connector.okx_account_observations import live_account_identity
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import (  # noqa: F401
     AdmissionSnapshot,
@@ -29,9 +31,24 @@ _quote_level_scope = ContextVar("mm_order_quote_level", default=None)
 _executor_scope = ContextVar("mm_order_executor", default=None)
 
 
-def admission_balance(connector, asset):
+def admission_balance(connector, asset, *, connectors=None):
     """Never reuse a pre-commit wallet sample for the final dispatch check."""
-    return BalanceVerifier.capture(connector, asset, admission=True)
+    balance = BalanceVerifier.capture(connector, asset, admission=True)
+    if (asset == 'USDT' or getattr(connector, 'name', None) != 'okx'
+            or balance.snapshot is None and not balance.reports_cash):
+        return balance
+    # The owner is authoritative at dispatch. Standalone controllers can also
+    # supply their active adapters without constructing a public fallback.
+    owned = getattr(_guard, 'connectors', None)
+    if isinstance(owned, dict) and owned.get('okx') is connector:
+        connectors = owned
+    if not isinstance(connectors, dict) or connectors.get('okx') is not connector:
+        return balance
+    peer = connectors.get('okx_perpetual')
+    if peer is None:
+        return balance
+    live_account_identity(connectors)
+    return replace(balance, peer=BalanceVerifier.capture(peer, asset, admission=True))
 
 
 @contextmanager

@@ -15,9 +15,9 @@ def available_quote(connector, *, spot=None):
     return admission_balance(connector, 'USDT').spendable(spot=spot)
 
 
-def entry_funds(connector, pair, *, spot):
+def entry_funds(connector, pair, *, spot, connectors=None):
     quote = available_quote(connector, spot=spot)
-    base = admission_balance(connector, pair.split('-')[0]).spendable(spot=True) if spot else ZERO
+    base = admission_balance(connector, pair.split('-')[0], connectors=connectors).spendable(spot=True) if spot else ZERO
     return quote, base
 
 

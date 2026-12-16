@@ -265,18 +265,11 @@ class FoxbitAPIOrderBookDataSource(OrderBookTrackerDataSource):
         try:
             instrument_id = await self._get_instrument_id_from_trading_pair(trading_pair)
 
-            # Unsubscribe OrderBook
-            header = utils.get_ws_message_frame(endpoint=CONSTANTS.WS_UNSUBSCRIBE_ORDER_BOOK,
-                                                msg_type=CONSTANTS.WS_MESSAGE_FRAME_TYPE["Unsubscribe"],
-                                                payload={"OMSId": 1, "InstrumentId": instrument_id})
-            unsubscribe_request: WSJSONRequest = WSJSONRequest(payload=web_utils.format_ws_header(header))
-            await ws.send(unsubscribe_request)
-
-            header = utils.get_ws_message_frame(endpoint=CONSTANTS.WS_UNSUBSCRIBE_TRADES,
-                                                msg_type=CONSTANTS.WS_MESSAGE_FRAME_TYPE["Unsubscribe"],
-                                                payload={"InstrumentId": instrument_id})
-            unsubscribe_request: WSJSONRequest = WSJSONRequest(payload=web_utils.format_ws_header(header))
-            await ws.send(unsubscribe_request)
+            for endpoint in (CONSTANTS.WS_UNSUBSCRIBE_ORDER_BOOK, CONSTANTS.WS_UNSUBSCRIBE_TRADES):
+                header = utils.get_ws_message_frame(endpoint=endpoint,
+                                                    msg_type=CONSTANTS.WS_MESSAGE_FRAME_TYPE["Unsubscribe"],
+                                                    payload={"OMSId": 1, "InstrumentId": instrument_id})
+                await ws.send(WSJSONRequest(payload=web_utils.format_ws_header(header)))
 
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from public order book and trade channels of {trading_pair}...")

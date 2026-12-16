@@ -549,18 +549,36 @@ class FoxbitAPIOrderBookDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
             self._is_logged("ERROR", f"Unexpected error occurred subscribing to {new_pair}...")
         )
 
-    async def test_unsubscribe_from_trading_pair_fails_due_to_missing_constants(self):
-        """Test unsubscription fails due to missing WS_UNSUBSCRIBE constants in source."""
-        mock_ws = AsyncMock()
-        self.data_source._ws_assistant = mock_ws
+    async def test_unsubscribe_from_trading_pair_releases_both_channels(self):
+        ws = AsyncMock()
+        self.data_source._ws_assistant = ws
+        self.data_source._trading_pair_exc_id[self.trading_pair] = 1
 
-        # This operation will fail because CONSTANTS.WS_UNSUBSCRIBE_ORDER_BOOK doesn't exist
-        result = await self.data_source.unsubscribe_from_trading_pair(self.trading_pair)
+        self.assertTrue(await self.data_source.unsubscribe_from_trading_pair(self.trading_pair))
+        frames = [call.args[0].payload for call in ws.send.await_args_list]
+        self.assertEqual(['UnsubscribeLevel2', 'UnsubscribeTrades'], [frame['n'] for frame in frames])
+        for frame in frames:
+            self.assertEqual(CONSTANTS.WS_MESSAGE_FRAME_TYPE['Unsubscribe'], frame['m'])
+            self.assertEqual({'OMSId': 1, 'InstrumentId': 1}, json.loads(frame['o']))
+        ws.disconnect.assert_not_awaited()
 
-        self.assertFalse(result)  # Will fail due to AttributeError
-        self.assertTrue(
-            self._is_logged("ERROR", f"Unexpected error occurred unsubscribing from {self.trading_pair}...")
-        )
+    async def test_cancel_second_subscription_unwinds_channels_without_disconnecting(self):
+        pair = 'ETH-USDT'
+        ws = AsyncMock()
+        self.data_source._ws_assistant = ws
+        self.data_source._trading_pair_exc_id[pair] = 42
+
+        async def send(request):
+            if request.payload['n'] == 'SubscribeTrades':
+                raise asyncio.CancelledError()
+
+        ws.send.side_effect = send
+        with self.assertRaises(asyncio.CancelledError):
+            await self.data_source.subscribe_to_trading_pair(pair)
+        self.assertEqual(['SubscribeLevel2', 'SubscribeTrades', 'UnsubscribeLevel2', 'UnsubscribeTrades'],
+                         [call.args[0].payload['n'] for call in ws.send.await_args_list])
+        self.assertEqual([self.trading_pair], self.data_source._trading_pairs)
+        ws.disconnect.assert_not_awaited()
 
     async def test_unsubscribe_from_trading_pair_websocket_not_connected(self):
         """Test unsubscription when websocket is not connected."""
@@ -574,14 +592,15 @@ class FoxbitAPIOrderBookDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
         )
 
     async def test_unsubscribe_from_trading_pair_websocket_error_caught(self):
-        """Test that exceptions from unsubscribe are caught and logged.
-        Note: Due to missing WS_UNSUBSCRIBE constants in source, this always fails with AttributeError."""
+        """A transport failure on the second channel must not report success."""
         mock_ws = AsyncMock()
+        mock_ws.send.side_effect = [None, IOError("connection lost")]
         self.data_source._ws_assistant = mock_ws
 
         result = await self.data_source.unsubscribe_from_trading_pair(self.trading_pair)
 
-        self.assertFalse(result)  # Will fail due to AttributeError
+        self.assertFalse(result)
+        self.assertEqual(2, mock_ws.send.await_count)
         self.assertTrue(
             self._is_logged("ERROR", f"Unexpected error occurred unsubscribing from {self.trading_pair}...")
         )

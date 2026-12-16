@@ -1158,7 +1158,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return self._reduction_exposure()
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         if self.config.connector_name == "okx":
-            long = admission_balance(connector, self.config.trading_pair.split("-")[0]).spot_inventory()
+            long = admission_balance(connector, self.config.trading_pair.split("-")[0],
+                                     connectors=self.market_data_provider.connectors).spot_inventory()
             short = Decimal("0")
         else:
             positions = [position for position in connector.account_positions.values()
@@ -1218,7 +1219,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         spot = self.config.connector_name == 'okx'
         try:
-            quote, base = entry_funds(connector, self.config.trading_pair, spot=spot)
+            quote, base = entry_funds(connector, self.config.trading_pair, spot=spot,
+                                      connectors=self.market_data_provider.connectors)
         except ValueError:
             self._quote_reason('account_balance_unavailable')
             return None
