@@ -12,6 +12,7 @@ from async_timeout import timeout
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.constants import MINUTE, TWELVE_HOURS, s_decimal_0, s_decimal_NaN
 from hummingbot.connector.exchange_base import ExchangeBase
+from hummingbot.connector.okx_scope import OKX_CONNECTORS, service_recorder_for
 from hummingbot.connector.time_synchronizer import TimeSynchronizer
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import get_new_client_order_id
@@ -488,7 +489,7 @@ class ExchangePyBase(ExchangeBase, ABC):
                 order._local_submission_in_progress = True
                 if self.name == 'okx' and order_type == OrderType.LIMIT_MAKER:
                     order._managed_before_transport = True
-            if self.name in ("okx", "okx_perpetual") and order_type.is_limit_type() and quantized_amount > trading_rule.max_order_size:
+            if self.name in OKX_CONNECTORS and order_type.is_limit_type() and quantized_amount > trading_rule.max_order_size:
                 from hummingbot.core.order_submission_guard import QuoteRefreshRequired, current_session_scope
                 if current_session_scope() is not None:
                     raise QuoteRefreshRequired('order_size_rejected')
@@ -500,7 +501,6 @@ class ExchangePyBase(ExchangeBase, ABC):
             await self._place_order_and_process_update(order=order, **kwargs,)
 
         except (Exception, asyncio.CancelledError) as ex:
-            from hummingbot.connector.markets_recorder import MarketsRecorder
             from hummingbot.connector.okx_order_status import OKXOrderRejection, OKXPriceLimitOrderRejection
             from hummingbot.core.order_submission_guard import (
                 QuoteRefreshRequired,
@@ -528,7 +528,7 @@ class ExchangePyBase(ExchangeBase, ABC):
                            "error_type": type(ex).__name__},
                 )
                 return
-            recorder = MarketsRecorder.service_recorder_for(self)
+            recorder = service_recorder_for(self)
             if (recorder is not None and order.order_type == OrderType.LIMIT_MAKER
                     and isinstance(ex, OKXPriceLimitOrderRejection)):
                 ex = QuoteRefreshRequired(ex.reason_code)
@@ -580,8 +580,7 @@ class ExchangePyBase(ExchangeBase, ABC):
             new_state=OrderState.OPEN,
             misc_updates=evidence,
         )
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-        if MarketsRecorder.service_recorder_for(self) is not None:
+        if service_recorder_for(self) is not None:
             # Keep the managed submission in the shutdown drain until its venue ACK is durable.
             with submission_timing('tracker_ack_ms'):
                 await self._order_tracker._process_order_update(order_update)
@@ -734,7 +733,7 @@ class ExchangePyBase(ExchangeBase, ABC):
             return cancelled
         confirmed_cancel = self.is_cancel_request_in_exchange_synchronous and not managed_terminal_order(order)
         # Locally FAILED lost orders still need their confirmed cancel recorded by the tracker.
-        terminal = not order.is_open if self.name in ('okx', 'okx_perpetual') else order.is_done
+        terminal = not order.is_open if self.name in OKX_CONNECTORS else order.is_done
         if terminal and (not confirmed_cancel or
                          self._order_tracker.fetch_lost_order(client_order_id=order.client_order_id) is not order):
             return cancelled

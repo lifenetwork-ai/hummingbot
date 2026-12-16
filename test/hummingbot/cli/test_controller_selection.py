@@ -94,7 +94,7 @@ def test_readiness_keeps_generation_exposure_and_fresh_collateral_checks(host):
     host._mm_available_quote = MagicMock(return_value=Decimal('200'))
     controllers = host._mm_controllers()
     assert host.mm_runtime_ready()
-    host._mm_available_quote.assert_called_once_with(controllers)
+    host._mm_available_quote.assert_called_once_with(tuple(controllers))
     controllers[0].config.mm_generation += 1
     assert not host.mm_runtime_ready() and host.mm_readiness_reason == 'session_identity_mismatch'
     controllers[0].config.mm_generation -= 1

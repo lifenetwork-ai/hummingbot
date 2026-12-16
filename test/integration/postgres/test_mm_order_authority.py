@@ -14,6 +14,7 @@ import pytest
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_account_observations import BalanceSnapshot, apply_private_account_update
 from hummingbot.connector.okx_order_status import remember_rejected_price
+from hummingbot.core.admission_snapshot import admission_observations
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.order_submission_guard import SessionSubmissionBlocked, SubmissionBlocked, session_order_scope
@@ -54,6 +55,35 @@ def prepare_opening(owned, venue, side):
     if venue == 'okx_perpetual':
         data.update(instId=order.trading_pair + '-SWAP', tdMode='cross', posSide='long' if side == TradeType.BUY else 'short')
     return host, controller, connector, entry, order, data
+
+
+@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_readiness_and_quote_share_only_the_current_gate(owned, venue, side):
+    host, _, connector, entry, order, data = prepare_opening(owned, venue, side)
+    gates, quotes = [], []
+
+    def ready(market, candidate):
+        snapshot = admission_observations(candidate)
+        assert snapshot.order is candidate
+        gates.append(snapshot)
+        return host.mm_runtime_order_ready(market, candidate)
+
+    def quote(market, candidate):
+        quotes.append(admission_observations(candidate))
+        return host.mm_quote_valid(market, candidate)
+
+    owned.owner.mm_order_ready_check = ready
+    owned.owner.mm_quote_check = quote
+    rest, transport = assistant()
+    with session_order_scope('joint-session', 0, level_id=entry.level_id, executor=entry.model_dump(mode='json')):
+        owned.owner.before_order(connector, order)
+        owned.loop.run_until_complete(send(rest, data))
+    transport.call.assert_awaited_once()
+    assert [gate.dispatch for gate in gates] == [False, False, True]
+    assert len(quotes) == len(gates) and all(a is b for a, b in zip(quotes, gates))
+    assert len({id(gate) for gate in gates}) == 3
+    assert all(gate.order is None and gate.balances is None and gate.controllers is None for gate in gates)
 
 
 @pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
@@ -237,7 +267,7 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
 
 @pytest.mark.parametrize('case', [
     'at_cap', 'cash_at_cap', 'signed_zero', 'stale_zero', 'undated_omission', 'reappears',
-    'invalid_reappearance', 'undated_high_last', 'undated_low_last', 'reconfirmed_zero',
+    'invalid_reappearance', 'undated_high_last', 'undated_low_last', 'reconfirmed_zero', 'undated_rest',
 ])
 def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypatch, case):
     _, controller, connector, entry, order, data = prepare_opening(owned, 'okx', TradeType.BUY)
@@ -255,6 +285,9 @@ def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypat
             await private_account_update(wallet, dict(details=[cash(asset, 500, stamp)]))
             for amount in ([1, 10000] if case == 'undated_high_last' else [10000, 1]):
                 await private_account_update(wallet, dict(details=[cash('USDT', amount, '')]))
+        elif case == 'undated_rest':
+            await read_wallet(wallet, stamp, quote, cash(asset, 500, stamp))
+            await read_wallet(wallet, '', cash('USDT', 0, ''), cash(asset, 500, stamp))
         elif case == 'cash_at_cap':
             await read_wallet(wallet, stamp, quote, dict(base, eq='500', availEq='500'))
         elif case in ('at_cap', 'undated_omission'):

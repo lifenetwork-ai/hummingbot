@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 
 from cachetools import TTLCache
 
+from hummingbot.connector.okx_scope import OKX_CONNECTORS, service_recorder_for
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
@@ -85,7 +86,7 @@ class ClientOrderTracker:
         return self._in_flight_orders
 
     def needs_short_status_poll(self) -> bool:
-        okx = getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+        okx = getattr(self._connector, 'name', None) in OKX_CONNECTORS
         return any(order.is_open and (getattr(order, '_terminal_proof_pending', False) is True
                    or (okx or getattr(order, '_managed_recovery_order', False) is True)
                    and (order.is_pending_cancel_confirmation or order.client_order_id in self._order_not_found_records))
@@ -163,7 +164,7 @@ class ClientOrderTracker:
         self._lost_order_count_limit = value
 
     def start_tracking_order(self, order: InFlightOrder):
-        if getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual'):
+        if getattr(self._connector, 'name', None) in OKX_CONNECTORS:
             # OKX allows reuse after settlement. A cached terminal order would
             # otherwise shadow the new ACK in both exact and snapshot lookups.
             self._cached_orders.pop(order.client_order_id, None)
@@ -238,7 +239,7 @@ class ClientOrderTracker:
         # The OKX response was correlated before scheduling. A replacement
         # may reuse its client ID before the coroutine gets an event-loop turn.
         expected_order = (self.fetch_fillable_order(identity)
-                          if getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual') else None)
+                          if getattr(self._connector, 'name', None) in OKX_CONNECTORS else None)
         if (identity in self._order_not_found_records
                 and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
             order = self._in_flight_orders.get(identity)
@@ -256,7 +257,7 @@ class ClientOrderTracker:
 
         if tracked_order is None:
             return False
-        if getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual'):
+        if getattr(self._connector, 'name', None) in OKX_CONNECTORS:
             if not matches_fill_order(tracked_order, trade_update):
                 return False
             checked = self._checked_fills(None, tracked_order, (trade_update,))
@@ -317,12 +318,11 @@ class ClientOrderTracker:
         if not updates:
             return True
 
-        from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, valid_fill_price
 
         if self.fetch_fillable_order(order.client_order_id) is not order:
             return False
-        recorder = MarketsRecorder.service_recorder_for(self._connector)
+        recorder = service_recorder_for(self._connector)
         # Validate the entire read before splitting it into bounded writer turns.
         correlated = [u for u in updates if matches_fill_order(order, u)]
         checked = self._checked_fills(recorder, order, correlated)
@@ -354,13 +354,12 @@ class ClientOrderTracker:
         return complete and all(u.trade_id in order.order_fills for u in verified)
 
     async def apply_trade_update(self, update: TradeUpdate, *, restore_cleanup_receipt=False):
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-        if getattr(self._connector, 'name', None) not in ('okx', 'okx_perpetual'):
+        if getattr(self._connector, 'name', None) not in OKX_CONNECTORS:
             return self.process_trade_update(update)
         order = self.fetch_fillable_order(update.client_order_id)
         if order is None or not matches_fill_order(order, update):
             return False
-        recorder = MarketsRecorder.service_recorder_for(self._connector)
+        recorder = service_recorder_for(self._connector)
         if recorder is None:
             return self.process_trade_update(update)
         return await self._apply_recorded_page(recorder, order, (update,), restore_cleanup_receipt=restore_cleanup_receipt)
@@ -495,8 +494,7 @@ class ClientOrderTracker:
         from hummingbot.core.order_submission_guard import unresolved_submission
         if unresolved_submission(client_order_id):
             return
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-        recorder = MarketsRecorder.service_recorder_for(self._connector)
+        recorder = service_recorder_for(self._connector)
         if recorder is not None and recorder.cleanup_operation_id is not None:
             # A replacement cleanup owner has no in-memory send intent for a
             # restored order. Negative reads must still leave it in Retry scope.
@@ -506,7 +504,7 @@ class ClientOrderTracker:
 
         if tracked_order is not None:
             requires_positive_status = (getattr(tracked_order, '_managed_recovery_order', False) is True
-                                        or recorder is not None and self._connector.name in ('okx', 'okx_perpetual'))
+                                        or recorder is not None and self._connector.name in OKX_CONNECTORS)
             if tracked_order.exchange_order_id and requires_positive_status:
                 # OKX can return 51603 for an acknowledged order while its fills
                 # remain visible. Keep its reservation until a positive status arrives.
@@ -559,8 +557,7 @@ class ClientOrderTracker:
             return
 
         if tracked_order:
-            from hummingbot.connector.markets_recorder import MarketsRecorder
-            recorder = MarketsRecorder.service_recorder_for(self._connector)
+            recorder = service_recorder_for(self._connector)
             if (recorder is not None and recorder.cleanup_operation_id is not None and not cleanup_history_checked
                     and order_update.new_state in (OrderState.CANCELED, OrderState.FILLED)):
                 # Private pushes and background polls cannot prove that the
@@ -590,7 +587,7 @@ class ClientOrderTracker:
                 if terminal:
                     return
             elif (not managed and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
-                  and getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+                  and getattr(self._connector, 'name', None) in OKX_CONNECTORS
                   and 'accFillSz' in ((order_update.misc_updates or {}).get('venue_order') or {})):
                 from hummingbot.core.okx_fill_proof import observe_native_progress
                 try:
@@ -617,12 +614,13 @@ class ClientOrderTracker:
                     self.logger().info(f"Terminal order evidence verified: order_id={tracked_order.client_order_id}")
                     tracked_order._terminal_proof_pending = False
                 terminal_proof = self._terminal_proof_snapshot(tracked_order)
-            okx_terminal = (getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+            okx_terminal = (getattr(self._connector, 'name', None) in OKX_CONNECTORS
                             and order_update.new_state in (OrderState.CANCELED, OrderState.FILLED))
             if recorder is None and okx_terminal:
                 if not self._terminal_fills_complete(tracked_order, order_update):
                     self._wait_for_terminal_fills(tracked_order)
                     return
+                from hummingbot.connector.markets_recorder import MarketsRecorder
                 sqlite = MarketsRecorder.sqlite_recorder_for(self._connector)
                 if sqlite is not None and not sqlite.order_fills_are_durable(
                         self._connector, tracked_order.client_order_id, tracked_order.trade_type.name,
@@ -757,7 +755,7 @@ class ClientOrderTracker:
     def _late_order_update(self, order, update):
         # A local cancel ACK can carry the initial exchange ID, but a late
         # REST or cancel ACK cannot reopen a proved terminal identity.
-        okx = getattr(self._connector, 'name', None) in ('okx', 'okx_perpetual')
+        okx = getattr(self._connector, 'name', None) in OKX_CONNECTORS
         if (okx and order.is_pending_cancel_confirmation and order.exchange_order_id
                 and update.exchange_order_id == order.exchange_order_id
                 and update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):

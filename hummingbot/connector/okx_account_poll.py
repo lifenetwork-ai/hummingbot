@@ -5,6 +5,7 @@ from decimal import Decimal
 from functools import partial
 from time import monotonic, time
 
+from hummingbot.connector.okx_account_observations import BalanceSnapshot
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
     OKX_RATE_LIMIT_CODE,
@@ -97,8 +98,19 @@ class OKXAccountPolling:
     poll_notifier_class = OKXAccountPoll
 
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+        # Both adapters use the same wallet protocol, with independent reads
+        # and confirmations on each connector instance.
+        self.account_balance_observations = {}
+        self.balance_observation_times = {}
+        self._balance_read_lock = asyncio.Lock()
+        self.balance_snapshot = BalanceSnapshot()
+        self._account_update_ms = 0
+        self._account_equity_version = (0, None)
+        self.frozen_quote_observation = None
+        self._last_confirmation_requested_ns = 0
+        self._fill_confirmation_pending = False
         self.balance_faults = {}
+        super().__init__(*args, **kwargs)
         self._clock_refresh_lock = asyncio.Lock()
         self._clock_generation = 0
         self._cancel_read_slots = asyncio.Semaphore(self._urgent_status_workers)

@@ -28,7 +28,7 @@ from hummingbot.cli.admin_overview_models import (
     OverviewSpreadTarget,
     OverviewSupplement,
 )
-from hummingbot.core.reporting import reporting_view, verified_account_identity
+from hummingbot.core.reporting import reporting_view, verified_account_identity, verified_cash_account
 
 
 def unavailable(reason):
@@ -81,11 +81,9 @@ def _account_scope(reporting):
     if identity is None:
         return OverviewAccountScope(account_ids=[], environment=None, identity_verified=False), []
     uid, environment, site = identity
-    accounts = [item for item in reporting.get('accounts', [])
-                if item.get('account_id') == uid and item.get('environment') == environment]
-    verified = len(accounts) == 1 and accounts[0].get('identity_verified') is True
-    return OverviewAccountScope(account_ids=[uid], environment=environment, identity_verified=verified,
-                                site=site), accounts
+    account = verified_cash_account(reporting, identity)
+    return OverviewAccountScope(account_ids=[uid], environment=environment, identity_verified=account is not None,
+                                site=site), [account] if account is not None else []
 
 
 def _portfolio(accounts, prices, *, now, reason):

@@ -147,6 +147,8 @@ def test_missing_exposure_leg_keeps_the_limit_visible(long, short):
 def test_account_equity_unknown_on_conflicting_marks_or_inactive_connector():
     source = row()
     source['status']['reporting']['active_connectors'] = ['okx', 'okx_perpetual']
+    bindings = source['status']['reporting']['active_account_bindings']
+    bindings['okx_perpetual'] = bindings['okx'].copy()
     marks = [dict(account_id='17', environment='demo', site='www', connector=name,
                   total_equity_usd=value, observed_at=1001, source='okx_account_balance_total_eq')
              for name, value in [('okx', '10'), ('okx_perpetual', '11')]]

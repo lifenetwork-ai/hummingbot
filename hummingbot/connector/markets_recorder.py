@@ -24,6 +24,7 @@ from sqlalchemy.pool import SingletonThreadPool
 from hummingbot import data_path
 from hummingbot.client.config.client_config_map import MarketDataCollectionConfigMap
 from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.connector.utils import TradeFillOrderDetails
 from hummingbot.core.data_type.common import OrderType, PriceType
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
@@ -181,7 +182,7 @@ class MarketsRecorder:
         from hummingbot.client.config.runtime_config import postgres_requested
 
         recorder = cls._shared_instance
-        if (recorder is not None and market in recorder._markets and market.name in ('okx', 'okx_perpetual')
+        if (recorder is not None and market in recorder._markets and market.name in OKX_CONNECTORS
                 and recorder.durable_position_checkpoints and postgres_requested()):
             return recorder
         return None
@@ -567,7 +568,7 @@ class MarketsRecorder:
         # durable replay/deduplication; these legacy reconstruction sets are
         # unused on this path and otherwise grow once per order/fill forever.
         return not (self._sql_manager.engine.dialect.name == "postgresql"
-                    and market.name in ("okx", "okx_perpetual"))
+                    and market.name in OKX_CONNECTORS)
 
     def _restore_reconstruction_history(self, market):
         if not self._uses_reconstruction_history(market):
@@ -1125,7 +1126,7 @@ class MarketsRecorder:
     def _validate_position_scopes(positions):
         seen = set()
         for position in positions:
-            if position.connector_name not in ('okx', 'okx_perpetual'):
+            if position.connector_name not in OKX_CONNECTORS:
                 continue
             key = checked_position_key(position.connector_name, position.trading_pair, position.side, position.amount)
             scope = position.controller_id, key
@@ -1884,7 +1885,7 @@ class MarketsRecorder:
         recorded_amount = None
         if batch is not None:
             order_record, recorded_amount = batch.order, batch.recorded_amount
-        elif native or (getattr(market, 'name', None) in ('okx', 'okx_perpetual')
+        elif native or (getattr(market, 'name', None) in OKX_CONNECTORS
                         and self._sql_manager.engine.dialect.name == 'sqlite'):
             order_record, recorded_amount = self._native_fill_order(session, order_id)
         else:

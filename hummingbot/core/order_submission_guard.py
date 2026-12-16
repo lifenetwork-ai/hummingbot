@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from decimal import Decimal
 
 from hummingbot.client.config.runtime_config import postgres_requested
+from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import (  # noqa: F401
     AdmissionSnapshot,
     admission_observations,
@@ -21,7 +22,7 @@ from hummingbot.core.balance_verifier import BalanceVerifier
 from hummingbot.core.engine_diagnostics import trace_runtime
 
 _guard = None
-SUPPORTED_CONNECTORS = ("okx", "okx_perpetual")
+SUPPORTED_CONNECTORS = OKX_CONNECTORS
 MAKER_REPRICE_REASONS = ("exchange_price_limit", "level_price_occupied", "order_size_rejected")
 _session_scope = ContextVar("mm_order_session_scope", default=None)
 _quote_level_scope = ContextVar("mm_order_quote_level", default=None)

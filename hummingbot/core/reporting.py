@@ -1,6 +1,32 @@
 """Read-only views of persisted observations, independent of HTTP adapters."""
 import copy
 
+from hummingbot.connector.okx_account_observations import shared_account_identity
+
+
+def current_balance(reporting, account, balance):
+    """A connector name can survive both a credential rotation and a demo/live switch."""
+    if not balance.get('present_in_latest_snapshot', True):
+        return False
+    # Older standalone daily samples predate both connector fields.
+    if 'active_account_bindings' not in reporting and 'active_connectors' not in reporting:
+        return True
+    name = balance.get('connector')
+    bindings = reporting.get('active_account_bindings')
+    binding = bindings.get(name) if isinstance(bindings, dict) else None
+    return (isinstance(binding, dict) and name in reporting.get('active_connectors', ())
+            and 'account_id' in binding and binding['account_id'] == account.get('account_id')
+            and binding.get('environment') in ('live', 'demo')
+            and binding['environment'] == account.get('environment'))
+
+
+def current_accounts(reporting):
+    """Filter retained history before computing the daily write set."""
+    for account in reporting.get('accounts', []):
+        if account.get('identity_verified') and account.get('account_id'):
+            yield dict(account, balances=[item for item in account.get('balances', [])
+                                          if current_balance(reporting, account, item)])
+
 
 def reporting_view(row):
     now = float(row["database_now"])
@@ -17,7 +43,7 @@ def reporting_view(row):
     accounts = reporting.get("accounts", [])
     for account in accounts:
         for balance in account["balances"]:
-            balance["stale"] = not balance.get("present_in_latest_snapshot", True) or stale(balance.get("observed_at"), balance["connector"])
+            balance["stale"] = not current_balance(reporting, account, balance) or stale(balance.get("observed_at"), balance["connector"])
     positions = []
     for name, observation in reporting.get("positions", {}).items():
         observation.update(market="perpetual", connector=name, stale=stale(observation["observed_at"], name))
@@ -39,25 +65,17 @@ def reporting_view(row):
 
 
 def verified_account_identity(reporting):
-    bindings = reporting.get('active_account_bindings')
-    if not isinstance(bindings, dict) or not bindings:
+    try:
+        return shared_account_identity(reporting.get('active_account_bindings'), active=reporting.get('active_connectors', ()))
+    except (ValueError, TypeError):
         return None
-    identities = set()
-    sites = set()
-    for connector, binding in bindings.items():
-        if connector not in ('okx', 'okx_perpetual') or not isinstance(binding, dict):
-            continue
-        uid, environment = binding.get('account_id'), binding.get('environment')
-        if not isinstance(uid, str) or not uid or environment not in ('live', 'demo'):
-            return None
-        identities.add((uid, environment))
-        site = binding.get('site')
-        if site not in (None, 'www', 'app', 'my'):
-            return None
-        sites.add(site)
-    # Both connectors share one account in managed MM. Never sum across a
-    # credential rotation or silently mix a live and demo account.
-    if len(identities) != 1 or len(sites) > 1:
+
+
+def verified_cash_account(reporting, identity):
+    """Resolve exactly one verified account for the overview and session cash."""
+    if identity is None:
         return None
-    uid, environment = identities.pop()
-    return uid, environment, next(iter(sites), None)
+    uid, environment, _ = identity
+    matches = [account for account in reporting.get('accounts', [])
+               if account.get('account_id') == uid and account.get('environment') == environment]
+    return matches[0] if len(matches) == 1 and matches[0].get('identity_verified') is True else None

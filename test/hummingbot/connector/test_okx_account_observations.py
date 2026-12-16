@@ -559,6 +559,46 @@ def assert_quote_blocked(connector):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['rest', 'ws'])
+@pytest.mark.parametrize('previous', [False, True])
+async def test_unordered_wallet_evidence_never_funds_orders(connector, source, previous):
+    if previous:
+        await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+        assert available_quote(connector) == 100
+    rows = [cash('USDT', 1, ''), cash('BTC', 2, 1100)]
+    if source == 'rest':
+        await read_wallet(connector, '', *rows)
+    else:
+        await private_account_update(connector, dict(details=rows))
+    assert_quote_blocked(connector)
+    assert connector._poll_notifier.full_poll
+    assert connector.get_available_balance('USDT') == (100 if previous else 1)
+    assert admission_balance(connector, 'BTC').spendable(spot=True) == 2
+    # A subsequent private event alone cannot settle an unordered receipt.
+    await private_account_update(connector, dict(details=[cash('USDT', 5, 1200)]))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1300, cash('USDT', 5, 1200), cash('BTC', 2, 1100))
+    assert available_quote(connector) == 5
+
+
+@pytest.mark.asyncio
+async def test_undated_signed_read_cannot_settle_a_concurrent_private_change(connector):
+    await read_wallet(connector, 1000, cash('USDT', 100, 1000))
+
+    async def read(**kwargs):
+        await private_account_update(connector, dict(uTime='1100', details=[cash('USDT', 50, 1100)]))
+        return dict(code='0', data=[dict(details=[cash('USDT', 1, '')])])
+
+    connector._api_get = connector._api_request = read
+    await connector._update_balances()
+    assert_quote_blocked(connector)
+    assert connector.get_available_balance('USDT') == 50
+    assert connector.balance_observation_times['USDT'] == (1100, None)
+    await read_wallet(connector, 1200, cash('USDT', 1, 1200))
+    assert available_quote(connector) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('amounts', [(1, 100), (100, 1)])
 async def test_first_unordered_private_rows_never_establish_spendable_cash(connector, amounts):
     for amount in amounts:

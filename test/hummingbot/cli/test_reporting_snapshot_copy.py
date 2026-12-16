@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from hummingbot.cli.admin_observations import capture_reporting
+from hummingbot.connector.okx_account_observations import account_identity
+from hummingbot.core.reporting import reporting_view, verified_account_identity
 
 
 def core(connectors=None):
@@ -25,6 +27,82 @@ def prior():
                                             pair_observations={'LIFE-USDT': 1000}, observed_at=1000)},
         'performance': {'old-controller': {'report': {'close_type_counts': {'6': 2}}}},
     }
+
+
+def account_view(snapshot):
+    view = reporting_view(dict(database_now=1002, owner_uuid='owner', heartbeat_age_s=1,
+                               status=dict(running=True, reporting=snapshot)))
+    return {(row['account_id'], row['environment']): row['balances'][0] for row in view['accounts']}
+
+
+@pytest.mark.parametrize('difference', ['account_id', 'environment', 'site', 'missing_environment', None])
+def test_shared_wallet_identity_agrees_between_runtime_and_reporting(difference):
+    connectors = {name: SimpleNamespace(account_uid='uid', trading_environment='demo',
+                                        okx_environment=SimpleNamespace(site='www'))
+                  for name in ('okx', 'okx_perpetual')}
+    peer = connectors['okx_perpetual']
+    if difference == 'account_id':
+        peer.account_uid = 'other'
+    elif difference == 'environment':
+        peer.trading_environment = 'live'
+    elif difference == 'site':
+        peer.okx_environment.site = 'my'
+    elif difference == 'missing_environment':
+        for connector in connectors.values():
+            del connector.trading_environment
+    report = capture_reporting(core(connectors), None)
+    if difference is None:
+        assert account_identity(connectors) == dict(account_id='uid', environment='demo')
+        assert verified_account_identity(report) == ('uid', 'demo', 'www')
+    else:
+        assert verified_account_identity(report) is None
+        with pytest.raises(ValueError, match='binding_mismatch|identity_unavailable'):
+            account_identity(connectors)
+
+
+@pytest.mark.parametrize('name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('uid,environment', [('replacement', 'demo'), ('account', 'live'), (None, 'demo')])
+def test_wallet_rotation_cannot_reactivate_retained_balances(name, uid, environment):
+    old = SimpleNamespace(account_uid='account', trading_environment='demo',
+                          account_balance_observations={'USDT': balance('100', 1000)})
+    new = SimpleNamespace(account_uid=uid, trading_environment=environment,
+                          account_balance_observations={'USDT': balance('1', 1001)})
+    original = capture_reporting(core({name: old}), None)
+    rotated = capture_reporting(core({name: new}), original)
+    old_key = ('account', 'demo')
+    assert not account_view(original)[old_key]['stale']
+    assert rotated['accounts'][0]['balances'][0]['present_in_latest_snapshot'] is False
+    assert account_view(rotated)[old_key]['stale']
+    assert account_view(rotated)[uid, environment]['cash_balance'] == '1'
+    # Old status documents may still claim the prior currency is current.
+    rotated['accounts'][0]['balances'][0]['present_in_latest_snapshot'] = True
+    assert account_view(rotated)[old_key]['stale']
+    assert not account_view(rotated)[uid, environment]['stale']
+
+
+@pytest.mark.parametrize('active', [['okx', 'okx_perpetual'], ['okx_perpetual'], []])
+def test_partial_or_inactive_account_bindings_cannot_verify_shared_cash(active):
+    snapshot = capture_reporting(core({'okx': SimpleNamespace(account_uid='17', trading_environment='demo')}), None)
+    snapshot['active_connectors'] = active
+    assert verified_account_identity(snapshot) is None
+
+
+@pytest.mark.parametrize('peer', ['inactive', 'omitted', 'rotated'])
+def test_current_wallet_wins_over_retained_peer_with_later_timestamp(peer):
+    old = SimpleNamespace(account_uid='account', trading_environment='demo',
+                          account_balance_observations={'USDT': balance('100', 1001)})
+    previous = capture_reporting(core({'okx_perpetual': old}), None)
+    spot = SimpleNamespace(account_uid='account', trading_environment='demo',
+                           account_balance_observations={'USDT': balance('1', 1000)})
+    connectors = {'okx': spot}
+    if peer != 'inactive':
+        connectors['okx_perpetual'] = SimpleNamespace(
+            account_uid='other' if peer == 'rotated' else 'account', trading_environment='demo',
+            account_balance_observations={} if peer == 'omitted' else {'USDT': balance('2', 1001)})
+    snapshot = capture_reporting(core(connectors), previous)
+    current = account_view(snapshot)['account', 'demo']
+    assert current['cash_balance'] == '1' and not current['stale']
+    assert account_view(previous)['account', 'demo']['cash_balance'] == '100'
 
 
 def test_retained_position_history_is_traversed_once_for_json_detachment():

@@ -136,28 +136,93 @@ def test_native_spot_never_falls_back_to_equity_for_invalid_free_cash(invalid):
         available_quote(exchange)
 
 
-@pytest.mark.parametrize('module', [
-    'controllers/market_making/life_mm.py',
-    'hummingbot/strategy_v2/utils/mm_admission.py',
-    'hummingbot/strategy_v2/utils/perpetual_reduction_runtime.py',
-    'hummingbot/cli/service.py',
-    'hummingbot/core/automatic_recovery.py',
-    'hummingbot/core/bot_ownership.py',
-    'hummingbot/core/uncertain_order_reservations.py',
-])
-def test_managed_admission_does_not_reimplement_wallet_reads(module):
-    path = Path(__file__).resolve().parents[3] / module
-    tree = ast.parse(path.read_text())
-    raw = {'get_balance', 'get_available_balance', 'account_balance_observations', 'balance_observation_times',
-           '_account_available_balances', 'balance_snapshot', 'balance_faults', 'frozen_quote_observation'}
-    violations = []
+WALLET_FIELDS = {
+    'get_balance', 'get_available_balance', 'get_all_balances', 'account_balance_observations',
+    'balance_observation_times', '_account_balances', '_account_available_balances',
+    'balance_snapshot', 'balance_faults', 'frozen_quote_observation',
+}
+
+
+def wallet_reads(tree):
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in raw:
-            violations.append((node.lineno, node.attr))
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'getattr'
-                and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value in raw):
-            violations.append((node.lineno, node.args[1].value))
-    assert not violations, f'Use shared wallet verification in {module}: {violations}'
+        if isinstance(node, ast.Attribute) and node.attr in WALLET_FIELDS:
+            yield node.lineno, node.attr
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('getattr', 'hasattr') and len(node.args) > 1
+                and isinstance(node.args[1], ast.Constant) and node.args[1].value in WALLET_FIELDS):
+            yield node.lineno, node.args[1].value
+        if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                and node.slice.value in WALLET_FIELDS):
+            yield node.lineno, node.slice.value
+
+
+def suspended_snapshots(tree):
+    def snapshot(expr):
+        return isinstance(expr, ast.Call) and (
+            isinstance(expr.func, ast.Name) and expr.func.id == 'admission_snapshot'
+            or isinstance(expr.func, ast.Attribute) and expr.func.attr == 'admission_snapshot')
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef) and any(map(snapshot, node.decorator_list)):
+            yield node.lineno
+        if isinstance(node, ast.With) and any(snapshot(item.context_expr) for item in node.items):
+            if any(isinstance(child, (ast.Await, ast.AsyncFor, ast.AsyncWith, ast.Yield, ast.YieldFrom))
+                   for child in ast.walk(node)):
+                yield node.lineno
+
+
+def test_managed_admission_uses_shared_wallet_reads_in_synchronous_scopes():
+    root = Path(__file__).resolve().parents[3]
+    # Discover new modules too. The generic connector facades and raw UI
+    # projections can read only the specific fields required by their APIs.
+    allowed = {
+        'hummingbot/core/balance_verifier.py': WALLET_FIELDS,
+        'hummingbot/connector/okx_account_observations.py': WALLET_FIELDS,
+        'hummingbot/connector/okx_account_poll.py': {
+            'balance_faults', 'account_balance_observations', 'balance_observation_times',
+            'balance_snapshot', 'frozen_quote_observation',
+        },
+        'hummingbot/core/connector_manager.py': {'get_balance', 'get_all_balances'},
+        'hummingbot/core/trading_core.py': {'get_balance', 'get_all_balances'},
+        'hummingbot/cli/admin_observations.py': {'account_balance_observations'},
+        'hummingbot/cli/service_observations.py': {'get_all_balances'},
+    }
+    layers = ('controllers/market_making', 'hummingbot/core', 'hummingbot/cli', 'hummingbot/model',
+              'hummingbot/connector/exchange/okx', 'hummingbot/connector/derivative/okx_perpetual',
+              'hummingbot/strategy_v2/controllers', 'hummingbot/strategy_v2/utils',
+              'hummingbot/strategy_v2/executors/order_executor')
+    violations = []
+    suspended = []
+    for layer in (*layers, 'hummingbot/connector'):
+        assert (root / layer).is_dir()
+        pattern = 'okx_*.py' if layer == 'hummingbot/connector' else '**/*.py'
+        for path in (root / layer).glob(pattern):
+            source = path.read_text(encoding='utf-8')
+            if 'admission_snapshot' not in source and not any(field in source for field in WALLET_FIELDS):
+                continue
+            module = path.relative_to(root).as_posix()
+            tree = ast.parse(source, filename=module)
+            violations.extend((module, line, field) for line, field in wallet_reads(tree)
+                              if field not in allowed.get(module, ()))
+            suspended.extend((module, line) for line in suspended_snapshots(tree))
+    assert not violations, f'Use shared wallet verification: {violations}'
+    assert not suspended, f'Read fresh evidence after suspension: {suspended}'
+
+
+@pytest.mark.parametrize('source', [
+    'connector.get_available_balance("USDT")', 'getattr(connector, "balance_faults")',
+    'connector.__dict__["_account_balances"]',
+])
+def test_wallet_read_guard_detects_direct_and_indirect_access(source):
+    assert len(list(wallet_reads(ast.parse(source)))) == 1
+
+
+@pytest.mark.parametrize('source', [
+    'async def check():\n    with admission_snapshot():\n        await persist()',
+    '@guard.admission_snapshot()\nasync def check(): pass',
+])
+def test_snapshot_guard_detects_async_decisions(source):
+    assert len(list(suspended_snapshots(ast.parse(source)))) == 1
 
 
 @pytest.mark.parametrize('read_start,confirmed,covered', [

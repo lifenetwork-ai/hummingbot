@@ -15,10 +15,13 @@ class AdmissionSnapshot:
     dispatch: bool = False
     balances: dict | None = field(default_factory=dict)
 
-    def resolve(self, load, connector, pair):
+    def controllers_for(self, load):
         if self.controllers is None:
             self.controllers = tuple(load())
-        return next((value for value in self.controllers
+        return self.controllers
+
+    def resolve(self, load, connector, pair):
+        return next((value for value in self.controllers_for(load)
                      if (value.config.connector_name, value.config.trading_pair) == (connector.name, pair)), None)
 
     def reduction_for(self, controller):
@@ -38,7 +41,7 @@ def admission_snapshot(order=None, *, dispatch=False):
     scope = AdmissionSnapshot(order, dispatch=dispatch)
     token = _admission.set(scope)
     try:
-        yield
+        yield scope
     finally:
         # A task created during a callback may have inherited the context.
         # Never let it retain a previous decision's observations.
@@ -57,7 +60,7 @@ def current_dispatch_order():
 
 def admission_observations(order):
     scope = _admission.get()
-    return scope if scope is not None and order is not None and scope.order is order else AdmissionSnapshot(order)
+    return scope if scope is not None and scope.balances is not None and scope.order is order else AdmissionSnapshot(order)
 
 
 def current_balance_samples():

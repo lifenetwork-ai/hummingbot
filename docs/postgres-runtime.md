@@ -487,9 +487,13 @@ Stop and owner handoff. Neither 50013 nor 51603 releases their reservations.
 
 Each synchronous proposal or admission check captures one immutable balance
 per connector and currency. Inventory, fill handoff and spending checks in
-the same decision share that evidence. Each native order gate starts fresh,
-including dispatch after the send marker commits. For OKX Spot, the spending
-ceiling is the lowest of the engine limit, cash balance and available cash.
+the same decision share that evidence and the same controller instances.
+Session preparation discards its snapshot before persisting anchors. After
+the write, readiness is checked again. If a controller was replaced, even
+under the same ID, admission waits for another pass. Each native order gate
+starts fresh, including dispatch after the send marker commits.
+For OKX Spot, the spending ceiling is the lowest of the engine limit, cash
+balance and available cash.
 The inventory cap uses the greater of the base asset's engine total and cash
 balance, plus outstanding BUY reservations. Perpetual orders use the margin
 limit. Admission and frozen
@@ -502,8 +506,25 @@ amounts still have to satisfy the operation's checks. `VERIFIED_ZERO` requires
 a fresh, dated, signed full wallet read that omitted the currency. A missing
 row without that proof is `UNKNOWN` and blocks new quotes requiring it.
 An undated private row arriving after a confirmed omission triggers verification
-if its account timestamp is newer or missing. An undated initial private balance
-can be displayed as stale while the connector requests a signed read.
+if its account timestamp is newer or missing. When both the currency and the
+account timestamp are missing, REST and private WebSocket updates retain the
+last ordered amount for display only. A first sample can also be displayed
+as stale. Verification requires a signed read started after the fault.
+
+Runtime and reporting require the active OKX connectors to agree on UID,
+environment and site to verify a shared account. Reports compare wallet
+timestamps only among current samples. Historical balances remain visible
+as stale after a credential or market change. Daily and session opening
+snapshots exclude retained balances from inactive or replaced accounts.
+
+Tests for managed OKX order admission cover four separate guarantees.
+
+| Guarantee | Implementation | Regression tests |
+| --- | --- | --- |
+| A spending decision uses a single wallet policy. | `BalanceVerifier` checks spendable amounts and fill evidence. | [Direct wallet reads and freshness](../test/hummingbot/core/test_balance_verifier.py) |
+| Opening BUYs and SELLs pass the same three gates on Spot and Perpetual. | `_admit_order` checks intent, send preparation and dispatch. | [Order authority and changes during commit](../test/integration/postgres/test_mm_order_authority.py) |
+| Both transports apply the same ordering rules. | `_merge_balance_detail` checks REST and private WebSocket updates. | [Missing timestamps, conflicts and signed reads](../test/hummingbot/connector/test_okx_account_observations.py) |
+| A decision shares observations only within a synchronous scope. | `admission_snapshot` expires before the next gate. | [Controller replacement and session readiness](../test/hummingbot/cli/test_mm_steady_admission.py) |
 
 Invalid private rows and conflicting amounts at the same venue timestamp
 trigger a signed balance read. The affected currency remains visible as

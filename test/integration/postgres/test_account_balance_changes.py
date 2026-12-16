@@ -51,6 +51,24 @@ def set_session(store, started, session_id="session"):
     return session
 
 
+def test_rotation_excludes_retained_cash_from_daily_and_opening_snapshots(store):
+    with store.engine.connect() as connection:
+        observed = connection.scalar(text("SELECT clock_timestamp()"))
+    session = set_session(store, observed)
+    bindings = {'okx': dict(account_id='current', environment='demo')}
+    accounts = [dict(account_id=uid, environment='demo', identity_verified=True, balances=[
+        dict(currency=asset, connector=connector, cash_balance='100', observed_at=observed.timestamp(),
+             source='okx_account_balance', present_in_latest_snapshot=True) for asset, connector in rows])
+        for uid, rows in [('old', [('USDT', 'okx')]),
+                          ('current', [('BTC', 'okx_perpetual'), ('USDT', 'okx')])]]
+    reporting = dict(active_connectors=['okx'], active_account_bindings=bindings, accounts=accounts)
+    assert store.store.publish(owner_uuid='owner', owner_generation=1, version=0,
+                               status=dict(running=True, mm_session=session, reporting=reporting, reporting_timezone='UTC'))
+    with store.engine.connect() as connection:
+        assert connection.execute(text('SELECT account_id, currency FROM daily_balance_snapshots')).all() == [('current', 'USDT')]
+        assert set(connection.scalar(text('SELECT balances FROM session_cash_baselines'))) == {'USDT'}
+
+
 def test_session_baseline_is_immutable_and_preserves_cash_units(store):
     with store.engine.connect() as connection:
         started = connection.scalar(text("SELECT clock_timestamp()"))

@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Column, Text, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 
-from hummingbot.core.reporting import reporting_view, verified_account_identity
+from hummingbot.core.reporting import current_balance, reporting_view, verified_account_identity, verified_cash_account
 from hummingbot.model import HummingbotBase
 from hummingbot.model.admin_reporting import day_range
 from hummingbot.model.daily_balance_snapshot import DailyBalanceSnapshot
@@ -24,30 +24,21 @@ class SessionCashBaseline(HummingbotBase):
     balances = Column(JSONB, nullable=False)
 
 
-def _cash_account(reporting):
-    identity = verified_account_identity(reporting)
-    if identity is None:
-        return None
-    account_id, environment, _ = identity
-    matches = [account for account in reporting.get("accounts", [])
-               if account.get("account_id") == account_id and account.get("environment") == environment]
-    return matches[0] if len(matches) == 1 and matches[0].get("identity_verified") is True else None
-
-
 def save_session_cash_baseline(connection, bot_id, session, status):
     published = status.get("mm_session") or {}
     if (not session or session.get("status") != "running" or session.get("started_at") is None
             or published.get("id") != session["id"] or published.get("started_at") != session["started_at"]
             or not status.get("running")):
         return
-    account = _cash_account(status.get("reporting") or {})
+    reporting = status.get("reporting") or {}
+    account = verified_cash_account(reporting, verified_account_identity(reporting))
     if account is None:
         return
     now = float(connection.scalar(text("SELECT EXTRACT(EPOCH FROM clock_timestamp())")))
     # Accept the verified startup balance fetched while the session was preparing.
     # Waiting for a post-start refresh can move the baseline past the first fill.
     balances = {item["currency"]: dict(cash_balance=item.get("cash_balance"), observed_at=item["observed_at"])
-                for item in account["balances"] if item.get("present_in_latest_snapshot", True)
+                for item in account["balances"] if current_balance(reporting, account, item)
                 and 0 <= now - item["observed_at"] <= 60}
     if not any(item["cash_balance"] is not None for item in balances.values()):
         return
@@ -126,7 +117,7 @@ def balance_changes(engine, bot_id, *, period, reporting_timezone, start_day, en
                       session_id=session.get("id"), session_started_at=session.get("started_at"), account_id=None,
                       environment=None, server_time=now, flow_history="unverified", reason_code=None, rows=[])
         reporting = ((state["status"] or {}).get("reporting") or {}) if state else {}
-        scope = _cash_account(reporting)
+        scope = verified_cash_account(reporting, verified_account_identity(reporting))
         if scope is None:
             return dict(result, reason_code="account_identity_unavailable")
         result.update(account_id=scope["account_id"], environment=scope["environment"])

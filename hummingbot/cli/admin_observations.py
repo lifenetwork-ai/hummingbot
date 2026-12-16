@@ -1,7 +1,7 @@
 """Read-only projections of connector observations and existing V2 report caches."""
 import json
 
-from hummingbot.connector.okx_account_observations import balance_trusted
+from hummingbot.connector.okx_account_observations import account_bindings, balance_trusted
 
 # Preserve the existing import while storage uses the neutral projection directly.
 from hummingbot.core.reporting import reporting_view  # noqa: F401
@@ -19,33 +19,24 @@ def capture_reporting(core, previous):
             result[key] = result[key].copy()
     connectors = core.connector_manager.connectors
     result["active_connectors"] = sorted(connectors)
-    result['account_equities'] = [dict(observation, connector=name) for name, connector in connectors.items()
-                                  if name in ('okx', 'okx_perpetual')
-                                  and isinstance(observation := getattr(connector, 'account_equity_observation', None), dict)]
-    result["active_account_bindings"] = {
-        name: dict(account_id=getattr(connector, "account_uid", None),
-                   environment=getattr(connector, "trading_environment", None))
-        for name, connector in connectors.items() if name in ("okx", "okx_perpetual")
-    }
-    for name, binding in result['active_account_bindings'].items():
-        site = getattr(getattr(connectors[name], 'okx_environment', None), 'site', None)
-        if site in ('www', 'app', 'my'):
-            binding['site'] = site
+    bindings = result["active_account_bindings"] = account_bindings(connectors)
+    result['account_equities'] = [dict(observation, connector=name) for name in bindings
+                                  if isinstance(observation := getattr(connectors[name], 'account_equity_observation', None), dict)]
     result["ready_controller_ids"] = []
     accounts = {(row["account_id"], row["environment"]):
                 {**row, "balances": [dict(balance) for balance in row["balances"]]}
                 for row in result["accounts"]}
-    for name, connector in connectors.items():
-        if name not in ("okx", "okx_perpetual"):
-            continue
-        uid = getattr(connector, "account_uid", None)
-        environment = getattr(connector, "trading_environment", "live")
+    # History can fill gaps but must never win a timestamp comparison with a
+    # current observation. Only compare peers sampled in this publication.
+    for account in accounts.values():
+        for balance in account["balances"]:
+            if balance["connector"] in bindings:
+                balance["present_in_latest_snapshot"] = False
+    sampled = set()
+    for name, binding in bindings.items():
+        connector = connectors[name]
+        uid, environment = binding['account_id'], binding['environment'] or 'unknown'
         observations = getattr(connector, "account_balance_observations", {})
-        if isinstance(observations, dict):
-            for account in accounts.values():
-                for balance in account["balances"]:
-                    if balance["connector"] == name and balance["currency"] not in observations:
-                        balance["present_in_latest_snapshot"] = False
         if isinstance(observations, dict) and observations:
             if uid is not None and (None, environment) in accounts:
                 unverified = accounts[(None, environment)]
@@ -54,10 +45,12 @@ def capture_reporting(core, previous):
                     del accounts[(None, environment)]
             key = (uid, environment)
             account = accounts.setdefault(key, dict(account_id=uid, environment=environment,
-                                                    identity_verified=uid is not None, balances=[]))
+                                                    identity_verified=bool(uid) and environment in ('live', 'demo'), balances=[]))
             balances = {row["currency"]: row for row in account["balances"]}
             for currency, fields in observations.items():
-                if currency not in balances or fields["observed_at"] >= balances[currency]["observed_at"]:
+                observed_at = fields["observed_at"]
+                if (key, currency) not in sampled or observed_at >= balances[currency]["observed_at"]:
+                    sampled.add((key, currency))
                     balances[currency] = dict(currency=currency, connector=name, **fields,
                                               present_in_latest_snapshot=balance_trusted(connector, currency))
             account["balances"] = [balances[key] for key in sorted(balances)]

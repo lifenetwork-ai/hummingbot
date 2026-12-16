@@ -480,6 +480,21 @@ class ClientOrderTrackerUnitTest(unittest.TestCase):
         # Check that Buy/SellOrderCreatedEvent has not been triggered.
         self.assertEqual(0, len(self.buy_order_created_logger.event_log))
 
+    def test_unmanaged_order_updates_do_not_load_the_recorder(self):
+        order = InFlightOrder("unmanaged", self.trading_pair, OrderType.LIMIT, TradeType.BUY,
+                              Decimal("1"), 1, Decimal("1"), initial_state=OrderState.OPEN)
+        self.tracker.start_tracking_order(order)
+        update = OrderUpdate(self.trading_pair, 2, OrderState.CANCELED, client_order_id=order.client_order_id)
+        original_import = __import__
+
+        def check_import(name, *args, **kwargs):
+            self.assertNotEqual(name, "hummingbot.connector.markets_recorder")
+            return original_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", check_import):
+            self.async_run_with_timeout(self.tracker._process_order_update(update))
+        self.assertTrue(order.is_cancelled)
+
     def test_process_order_update_trigger_order_cancelled_event(self):
         order: InFlightOrder = InFlightOrder(
             client_order_id="someClientOrderId",

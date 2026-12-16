@@ -11,7 +11,6 @@ from hummingbot.connector.exchange.okx.okx_auth import OkxAuth
 from hummingbot.connector.exchange_base import s_decimal_NaN
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.okx_account_observations import (
-    BalanceSnapshot,
     apply_balance_detail,
     apply_private_account_update,
     refresh_account_balances,
@@ -72,16 +71,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         self.trading_environment = self.okx_environment.mode
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
-        self.account_balance_observations = {}
-        self.balance_observation_times = {}
-        self._balance_read_lock = asyncio.Lock()
-        self.balance_snapshot = BalanceSnapshot()
-        self._account_update_ms = 0
-        self._account_equity_version = (0, None)
-        self.frozen_quote_observation = None
         self.account_balance_update_event = asyncio.Event()
-        self._last_confirmation_requested_ns = 0
-        self._fill_confirmation_pending = False
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     async def reconcile_swap_exposure(self, expected):

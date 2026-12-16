@@ -21,6 +21,45 @@ async def ready_host():
 
 
 @pytest.mark.asyncio
+async def test_preparation_and_final_admission_each_sample_the_wallet_once():
+    item, _, _ = await setup_host()
+    wallets = [connector.get_available_balance for connector in item.hb.trading_core.connector_manager.connectors.values()]
+    for wallet in wallets:
+        wallet.reset_mock()
+    samples = []
+
+    def persist(**fields):
+        samples.extend(wallet.call_args_list.count(call('USDT')) for wallet in wallets)
+        fields['change'](item.mm_session, 1000)
+        return item.mm_session
+
+    item.store.update_mm_session.side_effect = persist
+    assert await item.admit_mm_session()
+    assert samples == [1, 1]
+    assert [wallet.call_args_list.count(call('USDT')) for wallet in wallets] == [2, 2]
+
+
+@pytest.mark.asyncio
+async def test_controller_replacement_during_session_commit_cannot_admit_retired_instances():
+    item, controllers, _ = await setup_host()
+    _, replacements, _ = await setup_host()
+    for key, controller in replacements.items():
+        controller.config.mm_session_id = controllers[key].config.mm_session_id
+
+    async def persist(**fields):
+        fields['change'](item.mm_session, 1000)
+        item.hb.trading_core.strategy.controllers = replacements
+        return item.mm_session
+
+    item._update_mm_session = persist
+    assert not await item.admit_mm_session()
+    assert all(not controller.session_admitted for controller in controllers.values())
+    assert all(not controller.session_admitted for controller in replacements.values())
+    assert await item.admit_mm_session()
+    assert all(controller.session_admitted for controller in replacements.values())
+
+
+@pytest.mark.asyncio
 async def test_steady_running_admission_does_one_reference_and_exposure_pass():
     item, controllers, _ = await ready_host()
     for controller in controllers.values():

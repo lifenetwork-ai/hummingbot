@@ -25,9 +25,10 @@ from aiohttp import web
 
 from hummingbot.cli.funding_observer import FundingDrainTimeout, FundingObserver
 from hummingbot.cli.service_availability import ENGINE_HEALTH_REASONS
+from hummingbot.core.admission_snapshot import admission_observations, admission_snapshot
 from hummingbot.core.engine_diagnostics import EngineDiagnostics, trace_runtime
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
-from hummingbot.core.reporting import verified_account_identity
+from hummingbot.core.reporting import current_accounts, verified_account_identity
 
 # Leave time to drain already-dispatched I/O before declaring the observer stalled.
 STOP_OBSERVER_WAIT_SECONDS = 20
@@ -259,11 +260,7 @@ class ServiceHost:
         return controller.reduction_order_valid(order, current_executor_scope(), state=state)
 
     def mm_quote_valid(self, connector, order):
-        from hummingbot.core.order_submission_guard import (
-            QuoteRefreshRequired,
-            SubmissionBlocked,
-            admission_observations,
-        )
+        from hummingbot.core.order_submission_guard import QuoteRefreshRequired, SubmissionBlocked
         snapshot = admission_observations(order)
         controller = snapshot.resolve(self._mm_controllers, connector, order.trading_pair)
         if controller is None:
@@ -293,7 +290,6 @@ class ServiceHost:
         from hummingbot.core.data_type.common import OrderType, PositionAction
         from hummingbot.core.order_submission_guard import (
             QuoteRefreshRequired,
-            admission_observations,
             current_executor_scope,
             current_quote_level,
         )
@@ -329,6 +325,7 @@ class ServiceHost:
         return self.mm_runtime_ready(opening=order.position != PositionAction.CLOSE, controllers=snapshot.controllers,
                                      snapshot=snapshot)
 
+    @admission_snapshot()
     def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False, controllers=None, retaining_quotes=False,
                          snapshot=None):
         self.mm_readiness_reason = None
@@ -363,13 +360,12 @@ class ServiceHost:
                 elif strategy is None or not strategy.mm_drawdown_ready():
                     status = strategy.mm_drawdown_status() if strategy is not None else {}
                     return waiting(status.get("reason_code") or "drawdown_report_unavailable")
+            if snapshot is None:
+                snapshot = admission_observations(None)
             if controllers is None:
-                controllers = self._mm_controllers()
+                controllers = snapshot.controllers_for(self._mm_controllers)
             if not controllers:
                 return waiting("controllers_unavailable")
-            if snapshot is None:
-                from hummingbot.core.order_submission_guard import AdmissionSnapshot
-                snapshot = AdmissionSnapshot()
             for controller in controllers:
                 if ((controller.config.mm_session_id, controller.config.mm_generation)
                         != (self.mm_session.id, self.mm_session.generation)):
@@ -543,6 +539,28 @@ class ServiceHost:
                           extra={"event": "controller_stall_recovered", "scope": "runtime"})
         return problem
 
+    def _prepare_session_anchors(self, controllers):
+        supported = {}
+        for controller in controllers:
+            for name in (controller.config.connector_name, controller.config.reference_connector):
+                connector = controller.market_data_provider.get_connector_with_fallback(name)
+                supported[name] = set(connector.trading_rules)
+        try:
+            self.mm_session.catalogue.controller_configs(
+                self.mm_session.profile_id, self.mm_session.request.market_mode, supported,
+                references=self.mm_session.request.references, available_quote=self._mm_available_quote(controllers))
+        except ValueError as error:
+            self.mm_readiness_reason = "insufficient_collateral" if "collateral" in str(error) else "invalid_market_configuration"
+            raise
+        # All markets are ready: capture this step together, with one benchmark
+        # basket, before committing its start/deadline and allowing any quote.
+        sources = None
+        for controller in controllers:
+            sources = controller.prepare_session_anchors(sources)
+            if sources is None:
+                return None
+        return {controller.config.id: controller.reference_state() for controller in controllers}
+
     @trace_runtime('service.mm_admission')
     async def admit_mm_session(self):
         self.mm_readiness_reason = None
@@ -578,32 +596,16 @@ class ServiceHost:
                 raise
             except SubmissionBlocked:
                 return False
-        if (self.mm_session.status == "preparing" or bootstrap is not None) and not self.mm_runtime_ready(
-                allow_bootstrap_start=True):
-            return False
-        controllers = self._mm_controllers()
-        anchors = None
-        if self.mm_session.status == "preparing":
-            supported = {}
-            for controller in controllers:
-                for name in (controller.config.connector_name, controller.config.reference_connector):
-                    connector = controller.market_data_provider.get_connector_with_fallback(name)
-                    supported[name] = set(connector.trading_rules)
-            try:
-                self.mm_session.catalogue.controller_configs(
-                    self.mm_session.profile_id, self.mm_session.request.market_mode, supported,
-                    references=self.mm_session.request.references, available_quote=self._mm_available_quote(controllers))
-            except ValueError as error:
-                self.mm_readiness_reason = "insufficient_collateral" if "collateral" in str(error) else "invalid_market_configuration"
-                raise
-            # All markets are ready: capture this step together, with one benchmark
-            # basket, before committing its start/deadline and allowing any quote.
-            sources = None
-            for controller in controllers:
-                sources = controller.prepare_session_anchors(sources)
-                if sources is None:
+        prepared = anchors = None
+        if self.mm_session.status == "preparing" or bootstrap is not None:
+            with admission_snapshot() as snapshot:
+                if not self.mm_runtime_ready(allow_bootstrap_start=True):
                     return False
-            anchors = {controller.config.id: controller.reference_state() for controller in controllers}
+                prepared = snapshot.controllers_for(self._mm_controllers)
+                if self.mm_session.status == "preparing":
+                    anchors = self._prepare_session_anchors(prepared)
+                    if anchors is None:
+                        return False
         if anchors is not None or (bootstrap is not None and bootstrap.needs_start()):
             self.mm_session = await self._update_mm_session(
                 owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation, version=self.applied_version,
@@ -612,11 +614,19 @@ class ServiceHost:
                 bootstrap=bootstrap)
             if bootstrap is not None:
                 bootstrap.refresh((await self.owner.observe_state())["recovery_state"] or {})
-        if not self.mm_runtime_ready():
-            return False
-        for controller in controllers:
-            controller.admit_session(self.mm_session.id, self.mm_session.generation)
-        return True
+        # The commit may have yielded to a controller replacement, even with
+        # the same IDs. Never admit instances from before that await.
+        with admission_snapshot() as snapshot:
+            if not self.mm_runtime_ready():
+                return False
+            controllers = snapshot.controllers_for(self._mm_controllers)
+            if prepared is not None and (len(controllers) != len(prepared)
+                                         or any(old is not new for old, new in zip(prepared, controllers))):
+                self.mm_readiness_reason = "controllers_unavailable"
+                return False
+            for controller in controllers:
+                controller.admit_session(self.mm_session.id, self.mm_session.generation)
+            return True
 
     @trace_runtime('service.mm_session_write')
     async def _update_mm_session(self, *, bootstrap=None, **fields):
@@ -1774,10 +1784,8 @@ class ServiceHost:
             balance_days = frozenset((account["account_id"], account["environment"], balance["currency"], zone_name,
                                       datetime.fromtimestamp(float(balance["observed_at"]), timezone.utc)
                                       .astimezone(zone).date(), balance.get("cash_balance") is not None)
-                                     for account in reporting.get("accounts", [])
-                                     if account.get("identity_verified")
-                                     for balance in account.get("balances", [])
-                                     if balance.get("present_in_latest_snapshot", True))
+                                     for account in current_accounts(reporting)
+                                     for balance in account["balances"])
             # The other connector can verify the same account after the last
             # daily write without adding a currency. Retry opening cash on
             # that transition as well as on the first running publication.

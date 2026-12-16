@@ -275,6 +275,7 @@ class BotStateStore:
         """
         from sqlalchemy.exc import DataError, IntegrityError
 
+        from hummingbot.core.reporting import current_accounts
         from hummingbot.model.account_balance_changes import save_session_cash_baseline
         from hummingbot.model.admin_reporting import save_daily_balances
         from hummingbot.model.admin_store import AdminStore
@@ -354,7 +355,7 @@ class BotStateStore:
             try:
                 if save_balances and not status.get("reporting_unavailable"):
                     with connection.begin_nested():
-                        save_daily_balances(connection, (status.get("reporting") or {}).get("accounts", []),
+                        save_daily_balances(connection, current_accounts(status.get("reporting") or {}),
                                             status.get("reporting_timezone", "Asia/Ho_Chi_Minh"))
                         save_session_cash_baseline(connection, self.bot_id, previous["mm_session"], status)
             except (ValueError, TypeError, KeyError, OverflowError, DataError, IntegrityError, OperationalError) as error:

@@ -23,7 +23,6 @@ from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_user_stream_dat
 from hummingbot.connector.derivative.position import Position
 from hummingbot.connector.exchange.okx.okx_web_utils import request_recovery_order_history
 from hummingbot.connector.okx_account_observations import (
-    BalanceSnapshot,
     PositionConfirmation,
     apply_balance_detail,
     apply_private_account_update,
@@ -133,13 +132,6 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self._file_funding_recorder = None
         self._file_funding_started_ms: Dict[str, int] = {}
         self._contract_sizes = {}
-        self.account_balance_observations = {}
-        self.balance_observation_times = {}
-        self._balance_read_lock = asyncio.Lock()
-        self.balance_snapshot = BalanceSnapshot()
-        self._account_update_ms = 0
-        self._account_equity_version = (0, None)
-        self.frozen_quote_observation = None
         self.position_observations = {}
         self._confirmed_position_mode = None
         self.position_snapshot_times = {}
@@ -150,8 +142,6 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self.position_update_ms = {}
         self._position_trade_ids = {}
         self.position_fill_confirmations = {}
-        self._last_confirmation_requested_ns = 0
-        self._fill_confirmation_pending = False
         self._post_only_close_cancel_ms = {}
         self._position_read_lock = asyncio.Lock()
 
