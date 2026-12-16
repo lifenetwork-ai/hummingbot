@@ -196,7 +196,9 @@ async def test_bad_cash_cannot_release_handoff_from_an_observation_signal(entry_
     with monkeypatch.context() as clock:
         if invalid == 'old':
             clock.setattr('hummingbot.connector.okx_account_observations.time.time', lambda: 1)
-        state.observe('LIFE', '100' if invalid == 'old' else invalid)
+            state.observe('LIFE', updated_ms='1000')
+        else:
+            state.observe('LIFE', invalid)
     if invalid == 'NaN':
         assert state.exchange.account_balance_observations['LIFE'] == previous
         assert state.exchange._poll_notifier.full_poll

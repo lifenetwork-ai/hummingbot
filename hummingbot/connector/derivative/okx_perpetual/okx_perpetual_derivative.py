@@ -32,7 +32,7 @@ from hummingbot.connector.okx_account_observations import (
     refresh_account_balances,
     venue_update_ms,
 )
-from hummingbot.connector.okx_account_poll import OKXAccountPolling, swap_contract_size
+from hummingbot.connector.okx_account_poll import OKXAccountPolling, swap_contract_size, swap_position_rows
 from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
     OKX_RATE_LIMIT_CODE,
@@ -825,19 +825,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 if require_snapshot:
                     raise TimeoutError("OKX perpetual position mode changed during reconciliation.")
                 continue
-            if not isinstance(resp, dict) or resp.get("code") not in (None, CONSTANTS.RET_CODE_OK):
+            if isinstance(resp, BaseException):
                 self.logger().error(f"Error fetching positions for {trading_pair}")
                 continue
             mode_observation = mode_versions.get(trading_pair)
-            result = resp.get("data")
-            if not isinstance(result, (dict, list)):
-                continue
-            rows = result if isinstance(result, list) else [result] if result else []
-            complete = resp.get("code") == CONSTANTS.RET_CODE_OK and isinstance(result, list)
             raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
             try:
                 positions = []
-                for row in rows:
+                for row in swap_position_rows(resp):
                     if not isinstance(row, dict) or row.get('instId') != symbol:
                         raise ValueError("Unexpected instrument in position snapshot")
                     if self.position_mode == PositionMode.HEDGE and row.get('posSide') == 'net':
@@ -851,11 +846,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                     if raced or any(not self._accept_position_time(key, row, complete=True)
                                     for row, _, key, _ in positions):
                         raise TimeoutError("OKX perpetual position snapshot was superseded.")
-                if mode_observation and mode_observation.awaiting_snapshot and (
-                        not complete or any(not self._accept_position_time(key, row, complete=True)
-                                            for row, _, key, _ in positions)):
+                if mode_observation and mode_observation.awaiting_snapshot and any(
+                        not self._accept_position_time(key, row, complete=True) for row, _, key, _ in positions):
                     continue
-                if complete and self.position_mode == PositionMode.HEDGE:
+                if self.position_mode == PositionMode.HEDGE:
                     self._observe_position_absence(trading_pair, positions, key_versions)
             except (KeyError, ValueError, TypeError, ArithmeticError) as error:
                 # Quantities and absence must come from the same complete pair response.
@@ -868,12 +862,12 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             for row, side, key, position in positions:
                 observed_keys.add(key)
                 row_raced = self._position_key_versions.get(key) is not key_versions.get(key)
-                if self._accept_position_time(key, row, raced=row_raced, complete=complete):
+                if self._accept_position_time(key, row, raced=row_raced, complete=True):
                     self._apply_position(trading_pair, side, key, row, position,
-                                         started_ns if complete and not row_raced else 0)
+                                         0 if row_raced else started_ns)
 
             # A pair-wide snapshot requires an uninterrupted full read.
-            if raced or not complete:
+            if raced:
                 continue
             for key, position in list(self.account_positions.items()):
                 if position.trading_pair == trading_pair and key not in observed_keys:

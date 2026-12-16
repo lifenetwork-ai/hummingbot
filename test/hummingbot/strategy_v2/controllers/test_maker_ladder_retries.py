@@ -420,7 +420,7 @@ async def test_full_fill_releases_level_when_complete_wallet_proves_spent_asset_
     venue._update_balance_from_details(cash(credited, 600, 1002000))
     assert controller._completed_entry_actions() == []
     for stamp in ('', 1000000):
-        await read_wallet(venue, stamp, cash(credited, 600, 1002000))
+        await read_wallet(venue, stamp, cash(credited, 600, stamp or 1002000))
         assert controller._completed_entry_actions() == []
     await read_wallet(venue, 1002000, cash(credited, 600, 1002000))
     assert spent not in venue.account_balance_observations

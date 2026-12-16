@@ -394,7 +394,7 @@ class OkxExchangeTests(OKXOrderCreationMock, AbstractExchangeConnectorTests.Exch
             },
             "data": [
                 {
-                    "uTime": "1597026383085",
+                    "uTime": "1617279471503",
                     "totalEq": "41624.32",
                     "isoEq": "3624.32",
                     "adjEq": "41624.32",

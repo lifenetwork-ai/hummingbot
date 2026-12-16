@@ -15,6 +15,13 @@ from hummingbot.connector.okx_order_status import (
 from hummingbot.core.data_type.in_flight_order import OrderState
 
 
+def swap_position_rows(response):
+    """Both account reconciliation and pair polling need a successful list response."""
+    if not isinstance(response, dict) or response.get('code') != '0' or not isinstance(response.get('data'), list):
+        raise ValueError('OKX SWAP position snapshot is invalid.')
+    return response['data']
+
+
 def swap_contract_size(instrument):
     size = Decimal(instrument['ctVal'])
     if not size.is_finite() or size <= 0:
@@ -150,10 +157,8 @@ class OKXAccountPolling:
         code = str(response.get('code')) if isinstance(response, dict) else None
         if code == OKX_RATE_LIMIT_CODE:
             raise OKXRateLimitError('OKX rate limited the position snapshot.')
-        if code != '0' or not isinstance(response.get('data'), list):
-            raise ValueError('OKX SWAP position snapshot is invalid.')
         rows = []
-        for row in response['data']:
+        for row in swap_position_rows(response):
             try:
                 instrument = row['instId']
                 amount = Decimal(str(row['pos']))

@@ -66,10 +66,20 @@ class EquityObservation(NamedTuple):
     observation_time: float
     total: Decimal | None
     stale: bool
+    signed: bool = False
 
     @property
     def amounts(self):
         return (self.total,)
+
+
+def _matching_tick(local, peer, local_signed, peer_signed):
+    """Signed reads renew evidence. Two private copies share the first receipt time."""
+    if local_signed != peer_signed:
+        return local if local_signed else peer
+    first, second = local.observation_time or 0, peer.observation_time or 0
+    prefer_peer = second > first if local_signed else second < first
+    return peer if prefer_peer else local
 
 
 def select_account_observation(local, peer):
@@ -77,6 +87,8 @@ def select_account_observation(local, peer):
     order = _venue_order(peer.evidence_ms, local.evidence_ms)
     if not order and local.amounts != peer.amounts:
         return None
+    if isinstance(local, EquityObservation) and local.evidence_ms == peer.evidence_ms and local.evidence_ms is not None:
+        return _matching_tick(local, peer, local.signed, peer.signed)
     if order > 0 or (not order and (peer.observation_time or 0) > (local.observation_time or 0)):
         return peer
     return local
@@ -257,13 +269,8 @@ class BalanceVerifier:
                 return None
             local_signed = self._recheck_bound(self.venue_ms) is not None
             peer_signed = peer._recheck_bound(peer.venue_ms) is not None
-            if local_signed != peer_signed:
-                return WalletResolution(self if local_signed else peer, False)
-            if not local_signed and self.snapshot and peer.snapshot:
-                # Two private copies describe one change. Only the first
-                # receipt starts its freshness window.
-                first = self if (self.observed_at or 0) <= (peer.observed_at or 0) else peer
-                return WalletResolution(first, False)
+            if local_signed or peer_signed or self.snapshot and peer.snapshot:
+                return WalletResolution(_matching_tick(self, peer, local_signed, peer_signed), False)
             return None
         if self.venue_ms is None or peer.venue_ms is None:
             signed, dated = (self, peer) if self.venue_ms is None else (peer, self)

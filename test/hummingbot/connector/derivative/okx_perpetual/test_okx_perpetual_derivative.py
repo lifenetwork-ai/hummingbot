@@ -970,7 +970,7 @@ class OkxPerpetualDerivativeTests(
             },
             "data": [
                 {
-                    "uTime": "1597026383085",
+                    "uTime": "1617279471503",
                     "totalEq": "41624.32",
                     "isoEq": "3624.32",
                     "adjEq": "41624.32",
@@ -1817,7 +1817,8 @@ class OkxPerpetualDerivativeTests(
             amount=amount,
             order_type=OrderType.LIMIT,
         )
-        response = self.position_event_for_full_fill_websocket_update(self.exchange.in_flight_orders["11"], 0.1)
+        event = self.position_event_for_full_fill_websocket_update(self.exchange.in_flight_orders["11"], 0.1)
+        response = {"code": "0", "data": event["data"]}
         url = web_utils.get_rest_url_for_endpoint(CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT])
         url = f"{url}?instId={self.exchange_trading_pair}"
         regex_url = re.compile(f"^{url}")

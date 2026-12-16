@@ -10,6 +10,7 @@ import pytest
 from bidict import bidict
 
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+from hummingbot.core.balance_verifier import BalanceVerifier
 from hummingbot.core.data_type.common import PositionMode, PositionSide, TradeType
 
 
@@ -700,6 +701,29 @@ async def test_net_replay_does_not_strand_hedge_revalidation(repeat_ms, repeat_s
     with pytest.raises(ValueError, match='reduction_position_unavailable'):
         ctl._reduction_venue()
     assert connector._poll_notifier.refresh.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('invalid', ['missing-code', 'object', 'null-code', 'rejected'])
+@pytest.mark.parametrize('amount', ['70', '0'])
+async def test_incomplete_position_read_cannot_replace_exposure_or_confirm_a_fill(invalid, amount):
+    controller, connector = configured()
+    await read_positions(connector, dict(position(), uTime='1000', tradeId='9'))
+    assert controller._reduction_venue() == (Decimal('.2'), 0)
+    row = dict(position(amount=amount), uTime='1200', tradeId='10')
+    response = {'missing-code': dict(data=[row]), 'object': dict(code='0', data=row),
+                'null-code': dict(code=None, data=[row]), 'rejected': dict(code='1', data=[row])}[invalid]
+    connector._api_get = AsyncMock(return_value=response)
+    with pytest.raises(ValueError, match='position snapshot is invalid'):
+        await connector._read_account_swap_positions()
+    await connector._update_positions()
+    assert [p.amount for p in connector.account_positions.values()] == [Decimal('.2')]
+    assert not BalanceVerifier.position_covers_fill(
+        connector, 'BTC-USDT', PositionSide.LONG, 1.2, 1, 10, time.time(), 5)
+    with pytest.raises(ValueError, match='reduction_position_unavailable'):
+        controller._reduction_venue()
+    await read_positions(connector, dict(position(amount='3'), uTime='1100', tradeId='10'))
+    assert controller._reduction_venue() == (Decimal('.3'), 0)
 
 
 @pytest.mark.asyncio

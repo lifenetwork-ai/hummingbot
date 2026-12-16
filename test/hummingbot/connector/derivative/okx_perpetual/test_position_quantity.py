@@ -32,7 +32,7 @@ async def test_contract_quantity_is_independent_of_entry_price_and_notional(exch
     message = position()
     message.update(avgPx=entry_price, notionalUsd=notional)
     if transport == "rest":
-        exchange._api_get = AsyncMock(return_value={"data": [message]})
+        exchange._api_get = AsyncMock(return_value={"code": "0", "data": [message]})
         await exchange._update_positions()
     else:
         await exchange._process_account_position_event(message)

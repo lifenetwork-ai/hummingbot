@@ -144,7 +144,7 @@ def _account_equity(reporting, scope, *, now, reason):
             candidates.append(EquityObservation(
                 venue_ms if type(venue_ms) is int and venue_ms > 0 else None,
                 _epoch(item['observed_at']), None if item.get('conflict') else _number(item['total_equity_usd']),
-                bool(item.get('stale'))))
+                bool(item.get('stale')), signed=item.get('signed') is True))
         except (KeyError, TypeError, ValueError, ArithmeticError):
             continue
     if not candidates:

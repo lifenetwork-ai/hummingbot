@@ -866,6 +866,52 @@ async def test_untrusted_wallet_missing_signed_data_cannot_reuse_previous_cash(c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['rest', 'ws'])
+@pytest.mark.parametrize('clock', ['past-envelope', 'future-row', 'future-account', 'missing-envelope'])
+async def test_invalid_wallet_clock_cannot_fund_dispatch_or_poison_recovery(connector, source, clock):
+    tick = int(time.time() * 1000) - 3000
+    await read_wallet(connector, tick, cash('USDT', 0, tick), cash('BTC', 1, tick))
+    stamp = {'past-envelope': tick + 1001, 'future-account': tick + 1000}.get(clock, tick * 1000)
+    envelope = {'future-account': tick * 1000, 'missing-envelope': ''}.get(clock, tick + 1000)
+    frame = dict(uTime=str(envelope), totalEq='100', details=[
+        cash('BTC', 2, tick + 1000), cash('USDT', 100, stamp)])
+    if source == 'rest':
+        connector._api_get = connector._api_request = AsyncMock(return_value=dict(code='0', data=[frame]))
+        with pytest.raises(ValueError, match='wallet timestamp'):
+            await connector._update_balances()
+    else:
+        await private_account_update(connector, frame)
+    with admission_snapshot(object(), dispatch=True):
+        assert_quote_blocked(connector)
+        assert not admission_balance(connector, 'USDT').covers((tick + 500) / 1000, 1)
+    assert connector.get_available_balance('USDT') == 0
+    assert connector.get_balance('BTC') == (2 if source == 'ws' and clock != 'future-account' else 1)
+    assert connector.balance_observation_times['USDT'] == (tick, tick)
+    await read_wallet(connector, tick + 2000, cash('USDT', 0, tick + 2000), cash('BTC', 2, tick + 2000))
+    with admission_snapshot(object(), dispatch=True):
+        assert available_quote(connector) == 0
+    assert connector._account_update_ms == tick + 2000
+    await read_wallet(connector, tick + 2500, cash('USDT', 7, tick + 2500))
+    assert available_quote(connector) == 7
+
+
+@pytest.mark.asyncio
+async def test_wallet_local_clock_tolerance_does_not_relax_account_ordering(connector, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=lambda: now))
+    limit = now * 1000 + okx_account_observations.WALLET_CLOCK_TOLERANCE_MS
+    await read_wallet(connector, limit, cash('USDT', 1, limit))
+    assert available_quote(connector) == 1
+    await private_account_update(connector, dict(uTime=str(limit + 1), details=[cash('USDT', 100, limit + 1)]))
+    assert_quote_blocked(connector)
+    await read_wallet(connector, limit, cash('USDT', 1, limit))
+    assert admission_balance(connector, 'USDT').trusted
+    await private_account_update(connector, dict(uTime=str(limit - 1), details=[cash('USDT', 2, limit)]))
+    assert_quote_blocked(connector)
+    assert connector.get_available_balance('USDT') == 1
+
+
+@pytest.mark.asyncio
 async def test_untrusted_wallet_signed_row_cannot_be_repaired_with_older_currency_evidence(connector):
     await read_wallet(connector, 1000, cash('USDT', 100, 1000))
     with pytest.raises(ValueError, match='Invalid OKX wallet amount'):
@@ -1457,6 +1503,29 @@ async def test_equity_gap_is_scoped_and_accepts_a_same_tick_total():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('first_signed', [False, True])
+async def test_peer_equity_replay_cannot_refresh_a_stale_tick(reverse, first_signed, monkeypatch):
+    first, peer = linked_wallets()[::(-1 if reverse else 1)]
+    now = time.time()
+    clock = Mock(return_value=now - 300)
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
+    frame = dict(uTime='1100', totalEq='90', details=[cash('USDT', 90, 1100)])
+    if first_signed:
+        first._api_get = first._api_request = AsyncMock(return_value=dict(code='0', data=[frame]))
+        await first._update_balances()
+    else:
+        await private_account_update(first, frame)
+    clock.return_value = now
+    await private_account_update(peer, frame)
+    assert dashboard_equity(first, peer)['unavailable_reason'] == 'account_equity_unavailable'
+    peer._api_get = peer._api_request = AsyncMock(return_value=dict(code='0', data=[frame]))
+    await peer._update_balances()
+    assert dashboard_equity(first, peer)['observed_at'] == now
+    assert dashboard_equity(first, peer)['value']['total_usd'] == 90
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('clockless', ['90', '900'])
 async def test_clockless_peer_cannot_override_or_refresh_dated_equity(clockless, monkeypatch):
     current, peer = linked_wallets()
@@ -1822,7 +1891,7 @@ async def test_wallet_decision_matrix(managed_wallets, rest_name, ws_name, arriv
     rows = [cash('BTC', 1, 1150)]
     if rest_tick is not None:
         rows.append(cash('USDT', rest_amount, rest_tick))
-    frame = dict(uTime=str(ws_tick or 1100), details=[cash('USDT', ws_amount, ws_tick), cash('BTC', 1, 1150)])
+    frame = dict(uTime=str(ws_tick or 1100), details=[cash('USDT', ws_amount, ws_tick), cash('BTC', 1, 900)])
 
     async def read(**kwargs):
         if arrival == 'during':
@@ -1944,7 +2013,11 @@ async def test_clockless_retry_keeps_peer_replay_blocked(managed_wallets, revers
         assert adapter._poll_notifier.full_poll
     assert capture_reporting(SimpleNamespace(connector_manager=managed_wallets, strategy=None), None)['balance_conflict']
     await read_wallet(signed, 1300, row)
-    await read_wallet(private, 1199, row)
+    if tick == 1200:
+        with pytest.raises(ValueError, match='wallet timestamp'):
+            await read_wallet(private, 1199, row)
+    else:
+        await read_wallet(private, 1199, row)
     assert not admission_balance(signed, 'USDT', connectors=markets).trusted
     await read_wallet(private, 1300, row)
     assert available_quote(signed, connectors=markets) == 90

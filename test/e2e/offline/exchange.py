@@ -326,7 +326,7 @@ class Exchange:
                 for account in balances:
                     account['uTime'] = millis()
                     for balance in account.get('details', []):
-                        balance['uTime'] = millis()
+                        balance['uTime'] = account['uTime']
                 self.private_keepalive_messages += sum(not socket.closed and 'account' in channels
                                                        for socket, channels in self.sockets.items())
                 await self.broadcast({'arg': {'channel': 'account'}, 'data': balances})
