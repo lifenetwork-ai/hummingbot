@@ -374,7 +374,7 @@ class BybitPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         :return: True if subscription was successful, False otherwise
         """
         is_linear = bybit_perpetual_utils.is_linear_perpetual(trading_pair)
-        ws_assistant = self._linear_ws_assistant if is_linear else self._non_linear_ws_assistant
+        ws_assistant, = self._pair_sockets(trading_pair)
 
         if ws_assistant is None:
             ws_type = "linear (USDT-margined)" if is_linear else "non-linear (coin-margined)"
@@ -408,9 +408,10 @@ class BybitPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             }
             instruments_request = WSJSONRequest(payload=instruments_payload)
 
-            await ws_assistant.send(trade_request)
-            await ws_assistant.send(orderbook_request)
-            await ws_assistant.send(instruments_request)
+            async with self._pair_subscription(trading_pair) as (ws,):
+                await ws.send(trade_request)
+                await ws.send(orderbook_request)
+                await ws.send(instruments_request)
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Subscribed to {trading_pair} order book, trade and funding info channels")
@@ -422,18 +423,13 @@ class BybitPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribes from order book and trade channels for a single trading pair
-        on the appropriate WebSocket connection (linear or non-linear).
+    def _pair_sockets(self, trading_pair):
+        linear = bybit_perpetual_utils.is_linear_perpetual(trading_pair)
+        return (self._linear_ws_assistant if linear else self._non_linear_ws_assistant,)
 
-        :param trading_pair: the trading pair to unsubscribe from
-        :return: True if unsubscription was successful, False otherwise
-        """
-        is_linear = bybit_perpetual_utils.is_linear_perpetual(trading_pair)
-        ws_assistant = self._linear_ws_assistant if is_linear else self._non_linear_ws_assistant
-
-        if ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
+            is_linear = bybit_perpetual_utils.is_linear_perpetual(trading_pair)
             ws_type = "linear (USDT-margined)" if is_linear else "non-linear (coin-margined)"
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: {ws_type} WebSocket not connected"
@@ -453,7 +449,7 @@ class BybitPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 ],
             }
             unsubscribe_request = WSJSONRequest(payload=unsubscribe_payload)
-            await ws_assistant.send(unsubscribe_request)
+            await ws.send(unsubscribe_request)
 
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from {trading_pair} order book, trade and funding info channels")

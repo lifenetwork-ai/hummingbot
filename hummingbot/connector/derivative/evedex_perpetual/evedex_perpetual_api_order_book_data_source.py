@@ -312,17 +312,18 @@ class EvedexPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 },
                 "id": self._next_message_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=orderbook_payload))
+            async with self._pair_subscription(trading_pair) as (ws,):
+                await ws.send(WSJSONRequest(payload=orderbook_payload))
 
-            trade_channel = f"futures-perp:recent-trade-{ws_symbol}"
-            trades_payload = {
-                "subscribe": {
-                    "channel": trade_channel,
-                    "flag": 1
-                },
-                "id": self._next_message_id()
-            }
-            await self._ws_assistant.send(WSJSONRequest(payload=trades_payload))
+                trade_channel = f"futures-perp:recent-trade-{ws_symbol}"
+                trades_payload = {
+                    "subscribe": {
+                        "channel": trade_channel,
+                        "flag": 1
+                    },
+                    "id": self._next_message_id()
+                }
+                await ws.send(WSJSONRequest(payload=trades_payload))
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Subscribed to {trading_pair} order book and trade channels")
@@ -333,12 +334,8 @@ class EvedexPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             self.logger().exception(f"Unexpected error subscribing to {trading_pair} channels")
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribes from order book and trade channels for a single trading pair on an
-        existing WebSocket connection.
-        """
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             self.logger().warning(f"Cannot unsubscribe from {trading_pair}: WebSocket not connected")
             return False
 
@@ -355,7 +352,7 @@ class EvedexPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 },
                 "id": self._next_message_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=unsubscribe_payload))
+            await ws.send(WSJSONRequest(payload=unsubscribe_payload))
 
             unsubscribe_payload = {
                 "unsubscribe": {
@@ -363,7 +360,7 @@ class EvedexPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 },
                 "id": self._next_message_id()
             }
-            await self._ws_assistant.send(WSJSONRequest(payload=unsubscribe_payload))
+            await ws.send(WSJSONRequest(payload=unsubscribe_payload))
 
             self._ws_symbol_to_trading_pair.pop(ws_symbol, None)
             self.remove_trading_pair(trading_pair)

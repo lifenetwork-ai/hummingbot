@@ -257,3 +257,19 @@ def test_sparse_wallet_observations_still_detect_ties_without_exposing_internal_
     assert row['stale'] and 'undated_frame_ms' not in row
     host.connector_manager.connectors['okx'] = connector('1')
     assert not account_view(capture_reporting(host, snapshot))['account', 'demo']['stale']
+
+
+@pytest.mark.parametrize('swap_stamp', [1000, 1100, None])
+def test_reporting_and_admission_share_currency_evidence(swap_stamp):
+    def wallet(amount, stamp, arrival):
+        return SimpleNamespace(account_uid='account', trading_environment='demo',
+                               balance_observation_times={'USDT': (stamp, stamp)},
+                               account_balance_observations={'USDT': balance(amount, arrival)})
+
+    host = core({'okx': wallet('1', 1100, 1000), 'okx_perpetual': wallet('100', swap_stamp, 1001)})
+    report = capture_reporting(host, None)
+    row = account_view(report)['account', 'demo']
+    if swap_stamp == 1000:
+        assert not row['stale'] and row['cash_balance'] == '1'
+    else:
+        assert row['stale'] and report['balance_conflict']

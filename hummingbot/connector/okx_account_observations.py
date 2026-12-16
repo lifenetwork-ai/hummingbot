@@ -45,6 +45,14 @@ class _BalanceConflict(ValueError):
     """A currency needs a new signed read before it can fund an order."""
 
 
+def confirmed_currency_ms(connector, asset):
+    """Only the current row's native time orders currency evidence across adapters."""
+    times = getattr(connector, 'balance_observation_times', None)
+    native = times.get(asset) if isinstance(times, dict) else None
+    stamp = native[1] if isinstance(native, tuple) and len(native) == 2 else None
+    return stamp if type(stamp) is int and stamp > 0 else None
+
+
 def balance_trusted(connector, asset):
     """Faults apply to a single currency or, for unidentified failures, the whole wallet."""
     faults = getattr(connector, 'balance_faults', None)
@@ -130,9 +138,13 @@ def shared_account_identity(bindings, *, active):
     return identity
 
 
+def live_account_identity(connectors):
+    return shared_account_identity(account_bindings(connectors), active=connectors)
+
+
 def account_identity(connectors):
     """Keep the durable risk binding format unchanged."""
-    uid, environment, _ = shared_account_identity(account_bindings(connectors), active=connectors)
+    uid, environment, _ = live_account_identity(connectors)
     return dict(account_id=uid, environment=environment)
 
 
@@ -212,7 +224,7 @@ async def refresh_account_balances(connector, request):
     _, latest_ms = connector._account_equity_version
     if (connector._account_equity_version == equity_version
             or snapshot_ms is not None and latest_ms is not None and snapshot_ms > latest_ms):
-        record_account_equity(connector, account)
+        record_account_equity(connector, account, signed=True)
 
 
 @dataclass(slots=True)
@@ -413,15 +425,27 @@ def _merge_balance_detail(connector, details, *, private, snapshot_ms=None, even
         # A delayed private frame cannot supersede a completed signed confirmation.
         _notify_balance_update(connector)
         return False
-    if require_match or private_tie or (snapshot_ms is None and signed_tie):
+    # A full read at T may contain an older change time per currency. A private
+    # row inside that interval cannot attest to a change *after* the read.
+    covered = (private and previous_ms is not None and snapshot.confirmed_times.get(asset) == previous_ms
+               and native_ms is not None and previous_ms < native_ms <= snapshot.venue_ms)
+    if covered or require_match or private_tie or (snapshot_ms is None and signed_tie):
+        # Compare amounts, not the timestamp paired with the frozen amount.
+        prior_frozen = connector.frozen_quote_observation
+        frozen_changed = (frozen_observation != prior_frozen if not covered else
+                          frozen != (prior_frozen[0] if prior_frozen else None))
         if (any(previous.get(key) != value for key, value in observation.items())
                 or connector._account_balances.get(asset) != total
                 or connector._account_available_balances.get(asset) != available
-                or (asset == 'USDT' and frozen_observation != connector.frozen_quote_observation)):
-            raise _BalanceConflict('Conflicting same-ms OKX wallet values')
-        if private_tie:
+                or (asset == 'USDT' and frozen_changed)):
+            if not covered:
+                raise _BalanceConflict('Conflicting same-ms OKX wallet values')
+            # This frame is not a new currency watermark. A fresh signed
+            # response can reaffirm the original, unchanged currency time.
+            _request_balance_verification(connector, asset, None, None)
+        if private:
             _notify_balance_update(connector)
-            return False  # Replaying the same receipt cannot renew its freshness.
+            return False  # A replay cannot renew freshness or confirm a fill.
     # Receipt time measures freshness. Only the currency's venue update can cover a fill or an order.
     connector.balance_observation_times[asset] = (native_ms or previous_ms, native_ms)
     if asset == 'USDT':
@@ -444,7 +468,7 @@ def _notify_balance_update(connector):
         event.set()  # Progress only; consumers must independently validate cash/freshness.
 
 
-def record_account_equity(connector, payload):
+def record_account_equity(connector, payload, *, signed=False):
     """Read totalEq from the existing REST/WS payload; no requests or balance changes."""
     native_ms = venue_update_ms(payload)
     if native_ms is not None:
@@ -452,7 +476,14 @@ def record_account_equity(connector, payload):
             return
         connector._account_update_ms = native_ms
     value = optional_decimal(payload.get('totalEq'))
-    version, _ = getattr(connector, '_account_equity_version', (0, None))
+    version, previous_ms = getattr(connector, '_account_equity_version', (0, None))
+    if not signed and version and native_ms == previous_ms:
+        previous = connector.account_equity_observation
+        if previous is not None and previous['total_equity_usd'] == value:
+            return
+        if native_ms is not None:
+            # Conflicting totals at the same instant cannot be ordered by receipt.
+            value = None
     connector._account_equity_version = version + 1, native_ms
     connector.account_equity_observation = None if value is None else dict(
         total_equity_usd=value, observed_at=time.time(), account_id=getattr(connector, 'account_uid', None),

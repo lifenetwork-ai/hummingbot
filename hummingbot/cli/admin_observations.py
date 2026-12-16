@@ -1,12 +1,40 @@
 """Read-only projections of connector observations and existing V2 report caches."""
 import json
 
-from hummingbot.connector.okx_account_observations import account_bindings, balance_trusted
+from hummingbot.connector.okx_account_observations import account_bindings, balance_trusted, confirmed_currency_ms
 
 # Preserve the existing import while storage uses the neutral projection directly.
 from hummingbot.core.reporting import reporting_view  # noqa: F401
 
 _BALANCE_FIELDS = ("cash_balance", "available_cash", "equity", "available_equity")
+
+
+def _merge_wallet_sample(balances, sampled, key, currency, connector, name, fields):
+    """Return False when two current adapters disagree without ordered evidence."""
+    stamp = confirmed_currency_ms(connector, currency)
+    trusted = balance_trusted(connector, currency)
+    observed_at = fields["observed_at"]
+    if (key, currency) in sampled:
+        prior = sampled[key, currency]
+        peer = balances[currency]
+        if stamp is not None and prior is not None and stamp != prior:
+            if stamp < prior:
+                return True
+        else:
+            if (not peer["present_in_latest_snapshot"] or not trusted
+                    or any(peer[k] != fields.get(k) for k in _BALANCE_FIELDS)):
+                peer["present_in_latest_snapshot"] = False
+                return False
+            # Local receipt time measures freshness only after amounts agree.
+            if observed_at <= peer["observed_at"]:
+                return True
+    sampled[key, currency] = stamp
+    balances[currency] = dict(
+        currency=currency, connector=name, observed_at=observed_at,
+        source=fields.get("source", "okx_account_balance"), present_in_latest_snapshot=trusted,
+        **{field: fields.get(field) for field in _BALANCE_FIELDS},
+    )
+    return True
 
 
 def capture_reporting(core, previous):
@@ -36,7 +64,7 @@ def capture_reporting(core, previous):
         for balance in account["balances"]:
             if balance["connector"] in bindings:
                 balance["present_in_latest_snapshot"] = False
-    sampled = set()
+    sampled = {}
     # A tied sample has a stable display source regardless of adapter startup order.
     for name in sorted(bindings):
         binding = bindings[name]
@@ -54,21 +82,8 @@ def capture_reporting(core, previous):
                                                     identity_verified=bool(uid) and environment in ('live', 'demo'), balances=[]))
             balances = {row["currency"]: row for row in account["balances"]}
             for currency, fields in observations.items():
-                observed_at = fields["observed_at"]
-                if (key, currency) not in sampled or observed_at > balances[currency]["observed_at"]:
-                    sampled.add((key, currency))
-                    balances[currency] = dict(
-                        currency=currency, connector=name, observed_at=observed_at,
-                        source=fields.get("source", "okx_account_balance"),
-                        present_in_latest_snapshot=balance_trusted(connector, currency),
-                        **{field: fields.get(field) for field in _BALANCE_FIELDS},
-                    )
-                elif observed_at == balances[currency]["observed_at"]:
-                    peer = balances[currency]
-                    if (not peer["present_in_latest_snapshot"] or not balance_trusted(connector, currency)
-                            or any(peer[k] != fields.get(k) for k in _BALANCE_FIELDS)):
-                        peer["present_in_latest_snapshot"] = False
-                        result["balance_conflict"] = True
+                if not _merge_wallet_sample(balances, sampled, key, currency, connector, name, fields):
+                    result["balance_conflict"] = True
             account["balances"] = [balances[key] for key in sorted(balances)]
         times = getattr(connector, "position_snapshot_times", {})
         if name == "okx_perpetual" and isinstance(times, dict) and times:

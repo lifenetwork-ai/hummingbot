@@ -214,8 +214,9 @@ class AevoPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 "data": [f"{CONSTANTS.WS_ORDERBOOK_CHANNEL}:{symbol}"],
             }
 
-            await self._ws_assistant.send(WSJSONRequest(payload=trades_payload))
-            await self._ws_assistant.send(WSJSONRequest(payload=order_book_payload))
+            async with self._pair_subscription(trading_pair) as (ws,):
+                await ws.send(WSJSONRequest(payload=trades_payload))
+                await ws.send(WSJSONRequest(payload=order_book_payload))
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Successfully subscribed to {trading_pair}")
@@ -226,8 +227,8 @@ class AevoPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             self.logger().error(f"Error subscribing to {trading_pair}: {e}")
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: WebSocket connection not established."
             )
@@ -245,8 +246,8 @@ class AevoPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 "data": [f"{CONSTANTS.WS_ORDERBOOK_CHANNEL}:{symbol}"],
             }
 
-            await self._ws_assistant.send(WSJSONRequest(payload=trades_payload))
-            await self._ws_assistant.send(WSJSONRequest(payload=order_book_payload))
+            await ws.send(WSJSONRequest(payload=trades_payload))
+            await ws.send(WSJSONRequest(payload=order_book_payload))
 
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Successfully unsubscribed from {trading_pair}")

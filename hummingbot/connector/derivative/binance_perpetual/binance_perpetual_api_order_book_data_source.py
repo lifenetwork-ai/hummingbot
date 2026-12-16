@@ -335,16 +335,17 @@ class BinancePerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 "params": [f"{symbol.lower()}@depth"],
                 "id": self._get_next_subscribe_id(),
             }
-            await self._ws_assistant.send(WSJSONRequest(depth_payload))
+            async with self._pair_subscription(trading_pair) as (ws, market_ws):
+                await ws.send(WSJSONRequest(depth_payload))
 
-            # Subscribe to @aggTrade and @markPrice on market WS
-            for channel in ["@aggTrade", "@markPrice"]:
-                market_payload = {
-                    "method": "SUBSCRIBE",
-                    "params": [f"{symbol.lower()}{channel}"],
-                    "id": self._get_next_subscribe_id(),
-                }
-                await self._market_ws_assistant.send(WSJSONRequest(market_payload))
+                # Subscribe to @aggTrade and @markPrice on market WS
+                for channel in ["@aggTrade", "@markPrice"]:
+                    market_payload = {
+                        "method": "SUBSCRIBE",
+                        "params": [f"{symbol.lower()}{channel}"],
+                        "id": self._get_next_subscribe_id(),
+                    }
+                    await market_ws.send(WSJSONRequest(market_payload))
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Subscribed to {trading_pair} order book, trade and funding info channels")
@@ -356,15 +357,11 @@ class BinancePerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribes from order book, trade, and funding info channels for a single trading pair
-        on the existing WebSocket connections.
+    def _pair_sockets(self, trading_pair):
+        return self._ws_assistant, self._market_ws_assistant
 
-        :param trading_pair: the trading pair to unsubscribe from
-        :return: True if unsubscription was successful, False otherwise
-        """
-        if self._ws_assistant is None or self._market_ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws, market_ws):
+        if ws is None or market_ws is None:
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: WebSocket not connected"
             )
@@ -379,7 +376,7 @@ class BinancePerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 "params": [f"{symbol.lower()}@depth"],
                 "id": self._get_next_subscribe_id(),
             }
-            await self._ws_assistant.send(WSJSONRequest(depth_payload))
+            await ws.send(WSJSONRequest(depth_payload))
 
             # Unsubscribe @aggTrade and @markPrice from market WS
             market_payload = {
@@ -390,7 +387,7 @@ class BinancePerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 ],
                 "id": self._get_next_subscribe_id(),
             }
-            await self._market_ws_assistant.send(WSJSONRequest(market_payload))
+            await market_ws.send(WSJSONRequest(market_payload))
 
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from {trading_pair} order book, trade and funding info channels")

@@ -306,12 +306,7 @@ def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypat
                 await private_account_update(wallet, dict(uTime=str(stamp + 500), details=[row]))
                 if case == 'reconfirmed_zero':
                     await read_wallet(wallet, stamp + 1000, quote)
-        # Keep the authenticated fixture's order tracker and use the real OKX wallet evidence.
-        for key in ('balance_snapshot', 'balance_faults', 'balance_observation_times',
-                    'account_balance_observations', 'frozen_quote_observation'):
-            setattr(connector, key, getattr(wallet, key))
-        connector.get_balance.side_effect = wallet.get_balance
-        connector.get_available_balance.side_effect = wallet.get_available_balance
+        use_wallet(connector, wallet)
 
     monkeypatch.setattr(owned.owner, '_record_send_attempt', change_wallet)
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
@@ -328,7 +323,8 @@ def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypat
 
 @pytest.mark.parametrize("venue", ["okx", "okx_perpetual"])
 @pytest.mark.parametrize("side", [TradeType.BUY, TradeType.SELL])
-@pytest.mark.parametrize("change", ["uid", "unknown", "environment", "site", "same"])
+@pytest.mark.parametrize("change", ["uid", "unknown", "environment", "site", "same",
+                                    "both_uid", "both_environment", "both_site"])
 def test_shared_identity_at_dispatch_without_optional_risk_guards(owned, monkeypatch, venue, side, change):
     host, _, connector, entry, order, data = prepare_opening(owned, venue, side)
     markets = {c.config.connector_name: c.market_data_provider.get_connector_with_fallback(c.config.connector_name)
@@ -352,6 +348,14 @@ def test_shared_identity_at_dispatch_without_optional_risk_guards(owned, monkeyp
             peer.trading_environment = "live"
         elif change == "site":
             peer.okx_environment.site = "my"
+        elif change.startswith("both_"):
+            for market in markets.values():
+                if change == "both_uid":
+                    market.account_uid = "B"
+                elif change == "both_environment":
+                    market.trading_environment = "live"
+                else:
+                    market.okx_environment.site = "my"
         return result
 
     monkeypatch.setattr(owned.owner, "_record_send_attempt", change_peer)
@@ -366,3 +370,44 @@ def test_shared_identity_at_dispatch_without_optional_risk_guards(owned, monkeyp
             with pytest.raises(SubmissionBlocked, match="identity_unavailable|binding_mismatch"):
                 owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_not_awaited()
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('delayed', [True, False])
+def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, side, delayed):
+    _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
+    rest, transport = assistant()
+    commit = owned.owner._record_send_attempt
+
+    async def change_wallet(*args, **kwargs):
+        await commit(*args, **kwargs)
+        wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        stamp = int(time.time() * 1000) - 1500
+        base = order.trading_pair.split('-')[0]
+        asset, other = ('USDT', base) if side == TradeType.BUY else (base, 'USDT')
+        amounts = {'USDT': 10000, base: 500}
+        await read_wallet(wallet, stamp, cash(asset, 0, stamp - 200), cash(other, amounts[other], stamp))
+        tick = stamp - 100 if delayed else stamp + 50
+        await private_account_update(wallet, dict(uTime=str(tick), details=[cash(asset, amounts[asset], tick)]))
+        use_wallet(connector, wallet)
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', change_wallet)
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode='json')):
+        owned.owner.before_order(connector, order)
+        if delayed:
+            with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
+                owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_not_awaited()
+        else:
+            owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_awaited_once()
+
+
+def use_wallet(connector, wallet):
+    # Keep the authenticated fixture's order tracker and use the real OKX wallet evidence.
+    for key in ('balance_snapshot', 'balance_faults', 'balance_observation_times',
+                'account_balance_observations', 'frozen_quote_observation'):
+        setattr(connector, key, getattr(wallet, key))
+    connector.get_balance.side_effect = wallet.get_balance
+    connector.get_available_balance.side_effect = wallet.get_available_balance

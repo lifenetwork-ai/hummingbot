@@ -364,7 +364,7 @@ class DecibelPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         Called when dynamically adding trading pairs.
         """
         if self._ws_assistant is None:
-            return
+            return False
 
         market_addr = await self._connector.get_market_addr_for_pair(trading_pair)
 
@@ -376,29 +376,27 @@ class DecibelPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             "method": "subscribe",
             "topic": f"{CONSTANTS.WS_MARKET_DEPTH_CHANNEL}:{market_addr}:1"
         })
-        await self._ws_assistant.send(subscribe_orderbook_request)
+        async with self._pair_subscription(trading_pair) as (ws,):
+            await ws.send(subscribe_orderbook_request)
 
-        # Subscribe to trades
-        subscribe_trades_request = WSJSONRequest({
-            "method": "subscribe",
-            "topic": f"{CONSTANTS.WS_MARKET_TRADES_CHANNEL}:{market_addr}"
-        })
-        await self._ws_assistant.send(subscribe_trades_request)
+            # Subscribe to trades
+            subscribe_trades_request = WSJSONRequest({
+                "method": "subscribe",
+                "topic": f"{CONSTANTS.WS_MARKET_TRADES_CHANNEL}:{market_addr}"
+            })
+            await ws.send(subscribe_trades_request)
 
-        # Subscribe to prices (funding)
-        subscribe_prices_request = WSJSONRequest({
-            "method": "subscribe",
-            "topic": f"{CONSTANTS.WS_MARKET_PRICE_CHANNEL}:{market_addr}"
-        })
-        await self._ws_assistant.send(subscribe_prices_request)
+            # Subscribe to prices (funding)
+            subscribe_prices_request = WSJSONRequest({
+                "method": "subscribe",
+                "topic": f"{CONSTANTS.WS_MARKET_PRICE_CHANNEL}:{market_addr}"
+            })
+            await ws.send(subscribe_prices_request)
+        return True
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str):
-        """
-        Unsubscribe from a single trading pair's channels.
-        Called when dynamically removing trading pairs.
-        """
-        if self._ws_assistant is None:
-            return
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
+            return False
 
         market_addr = await self._connector.get_market_addr_for_pair(trading_pair)
 
@@ -407,18 +405,20 @@ class DecibelPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             "method": "unsubscribe",
             "topic": f"{CONSTANTS.WS_MARKET_DEPTH_CHANNEL}:{market_addr}:1"
         })
-        await self._ws_assistant.send(unsubscribe_orderbook_request)
+        await ws.send(unsubscribe_orderbook_request)
 
         # Unsubscribe from trades
         unsubscribe_trades_request = WSJSONRequest({
             "method": "unsubscribe",
             "topic": f"{CONSTANTS.WS_MARKET_TRADES_CHANNEL}:{market_addr}"
         })
-        await self._ws_assistant.send(unsubscribe_trades_request)
+        await ws.send(unsubscribe_trades_request)
 
         # Unsubscribe from prices (funding)
         unsubscribe_prices_request = WSJSONRequest({
             "method": "unsubscribe",
             "topic": f"{CONSTANTS.WS_MARKET_PRICE_CHANNEL}:{market_addr}"
         })
-        await self._ws_assistant.send(unsubscribe_prices_request)
+        await ws.send(unsubscribe_prices_request)
+        self._market_addr_to_trading_pair.pop(market_addr, None)
+        return True

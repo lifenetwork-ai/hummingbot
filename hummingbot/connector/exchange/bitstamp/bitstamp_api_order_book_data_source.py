@@ -187,8 +187,9 @@ class BitstampAPIOrderBookDataSource(OrderBookTrackerDataSource):
             subscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=payload)
             self._channel_associated_to_tradingpair[channel] = trading_pair
 
-            await self._ws_assistant.send(subscribe_trade_request)
-            await self._ws_assistant.send(subscribe_orderbook_request)
+            async with self._pair_subscription(trading_pair) as (ws,):
+                await ws.send(subscribe_trade_request)
+                await ws.send(subscribe_orderbook_request)
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Subscribed to public order book and trade channels of {trading_pair}...")
@@ -202,14 +203,8 @@ class BitstampAPIOrderBookDataSource(OrderBookTrackerDataSource):
             )
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribe from order book and trade channels for a single trading pair.
-
-        :param trading_pair: the trading pair to unsubscribe from
-        :return: True if successful, False otherwise
-        """
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             self.logger().warning("Cannot unsubscribe: WebSocket connection not established")
             return False
 
@@ -234,8 +229,8 @@ class BitstampAPIOrderBookDataSource(OrderBookTrackerDataSource):
             }
             unsubscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=payload)
 
-            await self._ws_assistant.send(unsubscribe_trade_request)
-            await self._ws_assistant.send(unsubscribe_orderbook_request)
+            await ws.send(unsubscribe_trade_request)
+            await ws.send(unsubscribe_orderbook_request)
 
             # Remove channel mappings
             self._channel_associated_to_tradingpair.pop(trade_channel, None)

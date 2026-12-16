@@ -1,5 +1,7 @@
 [run]
-source_pkgs = hummingbot
+source_pkgs =
+        hummingbot
+        controllers
 omit =
         hummingbot/core/gateway/*
         hummingbot/core/management/*

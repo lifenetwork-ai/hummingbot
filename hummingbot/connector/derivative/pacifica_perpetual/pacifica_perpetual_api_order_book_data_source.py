@@ -455,8 +455,9 @@ class PacificaPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             }
             subscribe_trades_request = WSJSONRequest(payload=trades_payload)
 
-            await self._ws_assistant.send(subscribe_book_request)
-            await self._ws_assistant.send(subscribe_trades_request)
+            async with self._pair_subscription(trading_pair) as (ws,):
+                await ws.send(subscribe_book_request)
+                await ws.send(subscribe_trades_request)
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Subscribed to {trading_pair} order book and trade channels")
@@ -468,15 +469,8 @@ class PacificaPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribes from order book and trade channels for a single trading pair
-        on the existing WebSocket connection.
-
-        :param trading_pair: the trading pair to unsubscribe from
-        :return: True if unsubscription was successful, False otherwise
-        """
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: WebSocket not connected"
             )
@@ -506,8 +500,8 @@ class PacificaPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             }
             unsubscribe_trades_request = WSJSONRequest(payload=trades_payload)
 
-            await self._ws_assistant.send(unsubscribe_book_request)
-            await self._ws_assistant.send(unsubscribe_trades_request)
+            await ws.send(unsubscribe_book_request)
+            await ws.send(unsubscribe_trades_request)
 
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from {trading_pair} order book and trade channels")

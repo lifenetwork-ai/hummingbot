@@ -5,7 +5,12 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import Enum, auto
 
-from hummingbot.connector.okx_account_observations import BalanceSnapshot, PositionConfirmation, balance_trusted
+from hummingbot.connector.okx_account_observations import (
+    BalanceSnapshot,
+    PositionConfirmation,
+    balance_trusted,
+    confirmed_currency_ms,
+)
 from hummingbot.core.admission_snapshot import current_balance_samples
 
 
@@ -72,9 +77,6 @@ class BalanceVerifier:
     def _read(cls, connector, asset, *, admission):
         observations = getattr(connector, 'account_balance_observations', None)
         row = observations.get(asset) if isinstance(observations, dict) else None
-        times = getattr(connector, 'balance_observation_times', None)
-        native = times.get(asset) if isinstance(times, dict) else None
-        confirmed = native[1] if isinstance(native, tuple) and len(native) == 2 else None
         snapshot = getattr(connector, 'balance_snapshot', None)
         fields = row if isinstance(row, dict) else {}
         limit = connector.get_available_balance(asset) if admission else None
@@ -84,7 +86,7 @@ class BalanceVerifier:
         total = get_total(asset) if callable(get_total) else None
         frozen = getattr(connector, 'frozen_quote_observation', None) if admission and asset == 'USDT' else None
         return cls(asset, fields.get('observed_at'), fields.get('cash_balance'), fields.get('available_cash'),
-                   confirmed if type(confirmed) is int and confirmed > 0 else None,
+                   confirmed_currency_ms(connector, asset),
                    snapshot if isinstance(snapshot, BalanceSnapshot) else None, row is not None, limit, total,
                    frozen if isinstance(frozen, tuple) else None, 'available_cash' in fields,
                    balance_trusted(connector, asset), time.time() if admission else None)

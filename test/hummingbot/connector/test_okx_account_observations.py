@@ -874,3 +874,43 @@ async def test_concurrent_omission_cannot_fund_an_undated_private_row(connector,
     assert_quote_blocked(connector)
     await read_wallet(connector, 3100)
     assert available_quote(connector) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('frame_ms', [1100, 1200, None])
+async def test_private_cash_inside_signed_snapshot_cannot_raise_spending_power(connector, frame_ms):
+    await read_wallet(connector, 1200, cash('USDT', 1, 1000), cash('BTC', 2, 1200))
+    signed = connector.account_balance_observations['USDT']
+    await private_account_update(connector, dict(uTime=frame_ms, details=[cash('USDT', 90, 1100)]))
+    assert connector.account_balance_observations['USDT'] is signed
+    assert connector.get_available_balance('USDT') == 1
+    assert not admission_balance(connector, 'USDT').trusted
+    assert admission_balance(connector, 'BTC').trusted
+    assert connector._poll_notifier.full_poll
+    await read_wallet(connector, 1300, cash('USDT', 1, 1000), cash('BTC', 2, 1200))
+    assert available_quote(connector) == 1
+
+
+@pytest.mark.asyncio
+async def test_delayed_private_cash_agreement_does_not_renew_signed_evidence(connector):
+    await read_wallet(connector, 1200, cash('USDT', 1, 1000))
+    signed = connector.account_balance_observations['USDT']
+    await private_account_update(connector, dict(uTime=1100, details=[cash('USDT', 1, 1100)]))
+    assert connector.account_balance_observations['USDT'] is signed
+    assert available_quote(connector) == 1
+    await private_account_update(connector, dict(uTime=1300, details=[cash('USDT', 90, 1300)]))
+    assert available_quote(connector) == 90
+
+
+@pytest.mark.asyncio
+async def test_private_replay_cannot_renew_equity_but_signed_read_can(connector, monkeypatch):
+    clock = Mock(return_value=1000)
+    monkeypatch.setattr(okx_account_observations, 'time', SimpleNamespace(time=clock))
+    frame = dict(uTime='1100', totalEq='90', details=[cash('USDT', 90, 1100)])
+    await private_account_update(connector, frame)
+    clock.return_value = 1065
+    await private_account_update(connector, frame)
+    assert connector.account_equity_observation['observed_at'] == 1000
+    connector._api_get = connector._api_request = AsyncMock(return_value=dict(code='0', data=[frame]))
+    await connector._update_balances()
+    assert connector.account_equity_observation['observed_at'] == 1065

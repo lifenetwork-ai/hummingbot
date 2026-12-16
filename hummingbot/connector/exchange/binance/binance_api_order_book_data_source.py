@@ -166,16 +166,17 @@ class BinanceAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 "id": self._get_next_subscribe_id()
             }
             trade_request: WSJSONRequest = WSJSONRequest(payload=trade_payload)
-            await self._ws_assistant.send(trade_request)
+            async with self._pair_subscription(trading_pair) as (ws,):
+                await ws.send(trade_request)
 
-            # Subscribe to depth stream
-            depth_payload = {
-                "method": "SUBSCRIBE",
-                "params": [f"{symbol.lower()}@depth@100ms"],
-                "id": self._get_next_subscribe_id()
-            }
-            depth_request: WSJSONRequest = WSJSONRequest(payload=depth_payload)
-            await self._ws_assistant.send(depth_request)
+                # Subscribe to depth stream
+                depth_payload = {
+                    "method": "SUBSCRIBE",
+                    "params": [f"{symbol.lower()}@depth@100ms"],
+                    "id": self._get_next_subscribe_id()
+                }
+                depth_request: WSJSONRequest = WSJSONRequest(payload=depth_payload)
+                await ws.send(depth_request)
 
             # Add to trading pairs list
             self.add_trading_pair(trading_pair)
@@ -191,15 +192,8 @@ class BinanceAPIOrderBookDataSource(OrderBookTrackerDataSource):
             )
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribes from order book and trade channels for a single trading pair on the
-        existing WebSocket connection.
-
-        :param trading_pair: the trading pair to unsubscribe from
-        :return: True if unsubscription was successful, False otherwise
-        """
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: WebSocket not connected"
             )
@@ -218,7 +212,7 @@ class BinanceAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 "id": self._get_next_subscribe_id()
             }
             unsubscribe_request: WSJSONRequest = WSJSONRequest(payload=unsubscribe_payload)
-            await self._ws_assistant.send(unsubscribe_request)
+            await ws.send(unsubscribe_request)
 
             # Remove from trading pairs list
             self.remove_trading_pair(trading_pair)

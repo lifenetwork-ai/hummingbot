@@ -518,11 +518,15 @@ signed snapshot can supersede it. An ambiguous overlap or omission suspends
 use of the affected currency and requests a fresh read.
 
 Runtime and reporting require the active OKX connectors to agree on UID,
-environment and site to verify a shared account. Reports compare wallet
-timestamps only among current samples. Historical balances remain visible
+environment and site to verify a shared account. For an opening order using
+shared collateral, this identity must also stay unchanged while the send
+marker commits. Reporting and order admission use the same native currency
+timestamp. A later local receipt can refresh an agreeing sample but cannot
+resolve contradictory amounts. Historical balances remain visible
 as stale after a credential or market change. Daily and session opening
 snapshots exclude retained balances from inactive or replaced accounts.
-If equally recent adapters disagree, the affected currency is stale and
+If the adapters disagree and the currency updates are tied or cannot be
+ordered, the affected currency is stale and
 the immutable session opening snapshot waits for agreement. Positions and
 controller performance retained without a current sample remain stale even
 if the connector name or controller ID is reused.
@@ -539,8 +543,11 @@ Tests for managed OKX order admission cover four separate guarantees.
 Invalid private rows and conflicting amounts at the same venue timestamp
 trigger a signed balance read. The affected currency remains visible as
 stale in reporting and cannot fund orders, prove collateral or confirm a
-fill. Identical replays do not refresh the balance's age. A delayed frame
-covered by an already confirmed signed snapshot cannot override that snapshot.
+fill. Repeating a private update cannot refresh the age of an identical
+balance or account equity. A signed wallet read may cover a later instant
+than the last change of an individual currency. A delayed private update
+inside that interval cannot override the signed balance. If the amounts
+disagree, only a new signed read can restore that currency's authority.
 
 A strictly newer valid currency update can resolve a dated fault. Resolving
 a tie at the same timestamp, proving a currency absent or resolving a fault

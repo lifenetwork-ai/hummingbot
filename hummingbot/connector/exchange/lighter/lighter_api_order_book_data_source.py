@@ -91,22 +91,23 @@ class LighterAPIOrderBookDataSource(OrderBookTrackerDataSource):
 
         try:
             market = self._connector.market_info_for_trading_pair(trading_pair)
-            await self._ws_assistant.send(
-                WSJSONRequest(
-                    payload={
-                        "type": "subscribe",
-                        "channel": f"{CONSTANTS.ORDER_BOOK_CHANNEL}/{market.market_id}",
-                    }
+            async with self._pair_subscription(trading_pair) as (ws,):
+                await ws.send(
+                    WSJSONRequest(
+                        payload={
+                            "type": "subscribe",
+                            "channel": f"{CONSTANTS.ORDER_BOOK_CHANNEL}/{market.market_id}",
+                        }
+                    )
                 )
-            )
-            await self._ws_assistant.send(
-                WSJSONRequest(
-                    payload={
-                        "type": "subscribe",
-                        "channel": f"{CONSTANTS.TRADE_CHANNEL}/{market.market_id}",
-                    }
+                await ws.send(
+                    WSJSONRequest(
+                        payload={
+                            "type": "subscribe",
+                            "channel": f"{CONSTANTS.TRADE_CHANNEL}/{market.market_id}",
+                        }
+                    )
                 )
-            )
             self.add_trading_pair(trading_pair)
             return True
         except asyncio.CancelledError:
@@ -115,14 +116,14 @@ class LighterAPIOrderBookDataSource(OrderBookTrackerDataSource):
             self.logger().exception(f"Error subscribing to {trading_pair}")
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             self.logger().warning(f"Cannot unsubscribe from {trading_pair}: WebSocket not connected")
             return False
 
         try:
             market = self._connector.market_info_for_trading_pair(trading_pair)
-            await self._ws_assistant.send(
+            await ws.send(
                 WSJSONRequest(
                     payload={
                         "type": "unsubscribe",
@@ -130,7 +131,7 @@ class LighterAPIOrderBookDataSource(OrderBookTrackerDataSource):
                     }
                 )
             )
-            await self._ws_assistant.send(
+            await ws.send(
                 WSJSONRequest(
                     payload={
                         "type": "unsubscribe",

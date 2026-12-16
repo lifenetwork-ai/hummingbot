@@ -20,7 +20,7 @@ from sqlalchemy import Text, case, column, func, select, text, update, values
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 
-from hummingbot.connector.okx_account_observations import account_identity
+from hummingbot.connector.okx_account_observations import live_account_identity
 from hummingbot.connector.okx_order_status import (
     OKXPriceLimitOrderRejection,
     price_recently_rejected,
@@ -1238,14 +1238,14 @@ class BotOwnership:
         self._intent_admission_retry_index = min(index + 1, len(INTENT_ADMISSION_RETRY_DELAYS) - 1)
 
     def _admit_order(self, row, connector, order, scope, cleanup, *, staged=(), data=None, headers=None,
-                     dispatch_context=None):
+                     dispatch_context=None, expected_identity=None):
         """One synchronous decision per boundary. Never reuse permission across an await."""
         from hummingbot.core.cleanup_authority import validate_close, validate_close_scope, validate_payload
         from hummingbot.core.order_submission_guard import admission_snapshot
 
         sending = data is not None
         client_id = data['clOrdId'] if sending else order.client_order_id
-        context = deadline = None
+        context = deadline = identity = None
         dispatch = dispatch_context is not None
         with admission_snapshot(order, dispatch=dispatch):
             if dispatch and (order is None or order.client_order_id != client_id
@@ -1267,7 +1267,9 @@ class BotOwnership:
             else:
                 if self.runtime_ready_check is not None and not self.runtime_ready_check():
                     raise SubmissionBlocked("A required runtime task is not healthy.")
-                self._check_mm_authority(row, scope, connector=connector, order=order)
+                identity = self._check_mm_authority(row, scope, connector=connector, order=order)
+                if dispatch and identity != expected_identity:
+                    raise SessionSubmissionBlocked('binding_mismatch')
             recorder = self._order_recorder()
             if recorder is None:
                 raise SubmissionBlocked("Order submission has no active recorder.")
@@ -1307,7 +1309,7 @@ class BotOwnership:
                         and not order.exchange_order_id):
                     self._release_unsent_admission(client_id)
                 raise
-        return recorder, context, deadline
+        return recorder, context, deadline, identity
 
     def _check_mm_quote(self, connector, order, data, context):
         if data is not None and (self.mm_quote_check is not None
@@ -1331,7 +1333,7 @@ class BotOwnership:
                 or not order.is_pending_create):
             raise SessionSubmissionBlocked("The native order was retired before submission admission.")
         scope = current_session_scope()
-        recorder, _, _ = self._admit_order(row, connector, order, scope, cleanup, staged=staged)
+        recorder, _, _, _ = self._admit_order(row, connector, order, scope, cleanup, staged=staged)
         # Track the write attempt too: a lost commit acknowledgment still needs
         # a fenced durable rejection before releasing its local reservations.
         self.active_intents.add(order.client_order_id)
@@ -2040,7 +2042,7 @@ class BotOwnership:
             raise SessionSubmissionBlocked("Order payload changed while reading send authority.")
         headers = dict(request.headers or {})
         scope = self.intent_scopes.get(client_id)
-        recorder, context, bootstrap_deadline = self._admit_order(
+        recorder, context, bootstrap_deadline, identity = self._admit_order(
             row, connector, order, scope, cleanup, data=data, headers=headers)
         # OKX's documented expTime deadline also constrains a process paused
         # after this gate but before transport. It does not replace recovery.
@@ -2087,7 +2089,7 @@ class BotOwnership:
                 if int(now * 1000) >= expiry:
                     raise SessionSubmissionBlocked("Order expired while committing the send marker.")
                 self._admit_order(dict(row, database_now=now), connector, order, scope, cleanup,
-                                  data=data, dispatch_context=context)
+                                  data=data, dispatch_context=context, expected_identity=identity)
             except SubmissionBlocked as exc:
                 # Wait/refresh signals are only safe before the marker. Never retry a marked identity.
                 raise SessionSubmissionBlocked(str(exc)) from exc
@@ -2123,11 +2125,12 @@ class BotOwnership:
             raise SubmissionBlocked("MM market readiness check is unavailable.")
         # Shared collateral requires one account even without an outflow or
         # volatility policy. Re-read the live adapters at each admission gate.
+        identity = None
         if submission and getattr(order, "position", None) != PositionAction.CLOSE:
             joint = (row["mm_session"].get("request") or {}).get("market_mode") == "both"
             if all(name in self.connectors for name in SUPPORTED_CONNECTORS):
                 try:
-                    account_identity(self.connectors)
+                    identity = live_account_identity(self.connectors)
                 except ValueError as exc:
                     raise MarketReadinessBlocked(str(exc)) from exc
             elif joint:
@@ -2161,6 +2164,7 @@ class BotOwnership:
             # A sibling may have received a rejection while this quote waited
             # between preparation and the post-throttle native send gate.
             raise QuoteRefreshRequired('exchange_price_limit')
+        return identity
 
     async def finish_account_mutation(self, token, response):
         payload = await asyncio.wait_for(response.json(), timeout=5)

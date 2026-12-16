@@ -255,10 +255,11 @@ class BitmartAPIOrderBookDataSource(OrderBookTrackerDataSource):
             }
             subscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=payload)
 
-            async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIBE):
-                await self._ws_assistant.send(subscribe_trade_request)
-            async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIBE):
-                await self._ws_assistant.send(subscribe_orderbook_request)
+            async with self._pair_subscription(trading_pair) as (ws,):
+                async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIBE):
+                    await ws.send(subscribe_trade_request)
+                async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIBE):
+                    await ws.send(subscribe_orderbook_request)
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Subscribed to public order book and trade channels of {trading_pair}...")
@@ -272,14 +273,8 @@ class BitmartAPIOrderBookDataSource(OrderBookTrackerDataSource):
             )
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribe from order book and trade channels for a single trading pair.
-
-        :param trading_pair: the trading pair to unsubscribe from
-        :return: True if successful, False otherwise
-        """
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             self.logger().warning("Cannot unsubscribe: WebSocket connection not established")
             return False
 
@@ -299,9 +294,9 @@ class BitmartAPIOrderBookDataSource(OrderBookTrackerDataSource):
             unsubscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=payload)
 
             async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIBE):
-                await self._ws_assistant.send(unsubscribe_trade_request)
+                await ws.send(unsubscribe_trade_request)
             async with self._api_factory.throttler.execute_task(limit_id=CONSTANTS.WS_SUBSCRIBE):
-                await self._ws_assistant.send(unsubscribe_orderbook_request)
+                await ws.send(unsubscribe_orderbook_request)
 
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Unsubscribed from public order book and trade channels of {trading_pair}...")

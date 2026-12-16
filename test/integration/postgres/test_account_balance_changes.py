@@ -287,3 +287,46 @@ def test_conflicting_wallet_tie_defers_entire_opening_until_agreement(store, rev
     baseline = record('1')
     assert baseline['USDT']['cash_balance'] == '1'
     assert baseline['BTC']['cash_balance'] == '2'
+
+
+@pytest.mark.parametrize('older_last', [True, False])
+@pytest.mark.parametrize('tie', [True, False])
+def test_session_opening_uses_venue_time_across_wallets(store, monkeypatch, older_last, tie):
+    from test.hummingbot.connector.test_okx_account_observations import (
+        OkxExchange,
+        OkxPerpetualDerivative,
+        cash,
+        read_wallet,
+    )
+
+    from hummingbot.cli.admin_observations import capture_reporting
+    from hummingbot.connector import okx_account_observations
+
+    with store.engine.connect() as connection:
+        observed = connection.scalar(text('SELECT clock_timestamp()'))
+    session = set_session(store, observed)
+
+    async def capture():
+        spot = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+        now = observed.timestamp()
+        stamp = int(now * 1000) - 2000
+        rows = [(spot, 1, stamp), (swap, 100, stamp if tie else stamp - 500)]
+        for i, (connector, amount, tick) in enumerate(rows if older_last else reversed(rows)):
+            connector.account_uid = 'A'
+            connector.trading_environment = 'demo'
+            clock = SimpleNamespace(time=lambda at=now - 1 + i * .1: at)
+            monkeypatch.setattr(okx_account_observations, 'time', clock)
+            await read_wallet(connector, tick, cash('USDT', amount, tick))
+        manager = SimpleNamespace(connectors={'okx': spot, 'okx_perpetual': swap})
+        return capture_reporting(SimpleNamespace(connector_manager=manager, strategy=None), None)
+
+    reporting = asyncio.run(capture())
+    assert store.store.publish(owner_uuid='owner', owner_generation=1, version=0,
+                               status=dict(running=True, mm_session=session, reporting=reporting, reporting_timezone='UTC'))
+    with store.engine.connect() as connection:
+        result = connection.scalar(text('SELECT balances FROM session_cash_baselines'))
+    if tie:
+        assert result is None
+    else:
+        assert result['USDT']['cash_balance'] == '1'

@@ -349,8 +349,9 @@ class HyperliquidPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource
             }
             subscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=order_book_payload)
 
-            await self._ws_assistant.send(subscribe_trade_request)
-            await self._ws_assistant.send(subscribe_orderbook_request)
+            async with self._pair_subscription(trading_pair) as (ws,):
+                await ws.send(subscribe_trade_request)
+                await ws.send(subscribe_orderbook_request)
 
             self.add_trading_pair(trading_pair)
             self.logger().info(f"Successfully subscribed to {trading_pair}")
@@ -362,14 +363,8 @@ class HyperliquidPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource
             self.logger().error(f"Error subscribing to {trading_pair}: {e}")
             return False
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        """
-        Unsubscribe from order book channels for a single trading pair dynamically.
-
-        :param trading_pair: The trading pair to unsubscribe from.
-        :return: True if unsubscription was successful, False otherwise.
-        """
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             self.logger().warning(
                 f"Cannot unsubscribe from {trading_pair}: WebSocket connection not established."
             )
@@ -397,8 +392,8 @@ class HyperliquidPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource
             }
             unsubscribe_orderbook_request: WSJSONRequest = WSJSONRequest(payload=order_book_payload)
 
-            await self._ws_assistant.send(unsubscribe_trade_request)
-            await self._ws_assistant.send(unsubscribe_orderbook_request)
+            await ws.send(unsubscribe_trade_request)
+            await ws.send(unsubscribe_orderbook_request)
 
             self.remove_trading_pair(trading_pair)
             self.logger().info(f"Successfully unsubscribed from {trading_pair}")

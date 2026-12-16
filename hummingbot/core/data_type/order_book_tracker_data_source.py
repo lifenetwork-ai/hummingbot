@@ -3,6 +3,7 @@ import logging
 import time
 from abc import ABCMeta, abstractmethod
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional
 
 from hummingbot.core.data_type.order_book import OrderBook
@@ -360,6 +361,47 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         if trading_pair in self._trading_pairs:
             self._trading_pairs.remove(trading_pair)
 
+    def _pair_sockets(self, trading_pair: str):
+        return (self._ws_assistant,)
+
+    @asynccontextmanager
+    async def _pair_subscription(self, trading_pair: str):
+        """Keep a dynamic multi-write subscription on its original sockets."""
+        sockets = self._pair_sockets(trading_pair)
+        if any(ws is None for ws in sockets):
+            raise ConnectionError("Public socket disconnected before subscription")
+        configured = trading_pair in self._trading_pairs
+        try:
+            yield sockets
+            if any(original is not current for original, current in
+                   zip(sockets, self._pair_sockets(trading_pair), strict=True)):
+                raise ConnectionError("Public socket changed during subscription")
+        except (Exception, asyncio.CancelledError):
+            # Startup pairs belong to the listener, which already owns reconnect.
+            # Dynamic pairs are not tracked yet. Even a cancelled write may have
+            # reached the venue, so unwind the complete set before returning.
+            if not configured:
+                await self._rollback_pair_subscription(trading_pair, sockets)
+            raise
+
+    async def _rollback_pair_subscription(self, trading_pair, sockets):
+        removed = False
+        try:
+            async with asyncio.timeout(5):
+                removed = await self._unsubscribe_pair_channels(trading_pair, *sockets)
+        except Exception:
+            self.logger().warning("Failed to unwind %s channels", trading_pair, exc_info=True)
+        finally:
+            # A second cancellation during unsubscribe must still retire the
+            # affected connections. Let cancellation propagate to the caller.
+            if not removed:
+                for ws in sockets:
+                    try:
+                        async with asyncio.timeout(5):
+                            await ws.disconnect()
+                    except Exception:
+                        self.logger().warning("Could not close the affected public socket", exc_info=True)
+
     @abstractmethod
     async def subscribe_to_trading_pair(self, trading_pair: str) -> bool:
         """
@@ -371,7 +413,6 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         """
         raise NotImplementedError
 
-    @abstractmethod
     async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
         """
         Unsubscribes from order book and trade channels for a single trading pair on an
@@ -380,4 +421,8 @@ class OrderBookTrackerDataSource(metaclass=ABCMeta):
         :param trading_pair: the trading pair to unsubscribe from
         :return: True if unsubscription was successful, False otherwise
         """
+        return await self._unsubscribe_pair_channels(trading_pair, *self._pair_sockets(trading_pair))
+
+    async def _unsubscribe_pair_channels(self, trading_pair: str, *sockets: WSAssistant) -> bool:
+        """Multi-channel adapters implement this for normal removal and failed additions."""
         raise NotImplementedError

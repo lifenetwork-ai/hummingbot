@@ -152,17 +152,18 @@ class GrvtPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         if self._ws_assistant is None:
             return False
         exchange_symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair)
-        await self._ws_assistant.send(
-            self._subscription_request(stream=CONSTANTS.PUBLIC_WS_CHANNEL_BOOK_DIFF, selector=f"{exchange_symbol}@100")
-        )
-        await self._ws_assistant.send(
-            self._subscription_request(stream=CONSTANTS.PUBLIC_WS_CHANNEL_TRADE, selector=f"{exchange_symbol}@50")
-        )
+        async with self._pair_subscription(trading_pair) as (ws,):
+            await ws.send(
+                self._subscription_request(stream=CONSTANTS.PUBLIC_WS_CHANNEL_BOOK_DIFF, selector=f"{exchange_symbol}@100")
+            )
+            await ws.send(
+                self._subscription_request(stream=CONSTANTS.PUBLIC_WS_CHANNEL_TRADE, selector=f"{exchange_symbol}@50")
+            )
         self.add_trading_pair(trading_pair)
         return True
 
-    async def unsubscribe_from_trading_pair(self, trading_pair: str) -> bool:
-        if self._ws_assistant is None:
+    async def _unsubscribe_pair_channels(self, trading_pair, ws):
+        if ws is None:
             return False
         exchange_symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair)
         for stream, selector in [
@@ -170,7 +171,7 @@ class GrvtPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             (CONSTANTS.PUBLIC_WS_CHANNEL_TRADE, f"{exchange_symbol}@50"),
         ]:
             self._ws_request_id += 1
-            await self._ws_assistant.send(
+            await ws.send(
                 WSJSONRequest(
                     payload={
                         "jsonrpc": "2.0",
