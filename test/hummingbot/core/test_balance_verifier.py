@@ -141,12 +141,15 @@ WALLET_FIELDS = {
     'balance_observation_times', '_account_balances', '_account_available_balances',
     'balance_snapshot', 'balance_faults', 'frozen_quote_observation',
     'account_equity_observation', 'account_equity_conflict', 'account_equity_gap', 'confirmed_currency_ms', 'balance_trusted',
-    'cashBal', 'availBal', 'availEq', 'totalEq', 'frozenBal', 'ordFrozen',
+    'bounded_private_ms', 'cashBal', 'availBal', 'availEq', 'totalEq', 'frozenBal', 'ordFrozen',
 }
 
 
 # Attribute-only: reporting can still read serialized fields from a published view.
-EVIDENCE_FIELDS = {'cash', 'available_cash', 'engine_limit', 'engine_total', 'confirmed_times', 'frozen_quote', 'trusted'}
+EVIDENCE_FIELDS = {
+    'cash', 'available_cash', 'engine_limit', 'engine_total', 'confirmed_times', 'frozen_quote', 'trusted',
+    'selected_peer', 'private_bound_ms', 'signed_through_ms',
+}
 
 
 def symbol_names(tree):
@@ -327,6 +330,7 @@ def test_spot_budget_and_inventory_apply_peer_limits_once_per_gate():
     'cls: type = x.BalanceVerifier\ngetattr(cls, "for_account")(c, asset, None)',
     'read = getattr\nread(sample, "engine_limit")',
     'from x import confirmed_currency_ms as check\ncheck(c, asset)',
+    'from x import bounded_private_ms as bound\nbound(c, asset)', 'sample.selected_peer', 'sample.private_bound_ms',
     'getattr(c, "get_balance")(asset)', 'payload.pop("totalEq")',
 ])
 def test_managed_wallet_boundary_includes_aliases_and_native_fields(source):

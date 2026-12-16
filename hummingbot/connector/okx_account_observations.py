@@ -74,10 +74,23 @@ def balance_trusted(connector, asset):
     return not isinstance(faults, dict) or (None not in faults and asset not in faults)
 
 
-def wallet_has_fault(connector):
-    """A disputed omission has no observation row for reporting to mark stale."""
+def bounded_private_ms(connector, asset):
+    """Only an otherwise valid private row with a missing clock can use a peer's signed proof."""
     faults = getattr(connector, 'balance_faults', None)
-    return isinstance(faults, dict) and bool(faults)
+    if isinstance(faults, dict) and None not in faults:
+        fault = faults.get(asset)
+        if isinstance(fault, _BalanceFault) and fault.bounded_private and not fault.needs_signed_read:
+            return fault.account_ms
+    return None
+
+
+def wallet_has_unreported_fault(connector):
+    """Rows are resolved with their peer. Whole-wallet faults and absent rows still block reporting."""
+    faults = getattr(connector, 'balance_faults', None)
+    if not isinstance(faults, dict) or not faults:
+        return False
+    rows = getattr(connector, 'account_balance_observations', None)
+    return None in faults or not isinstance(rows, dict) or any(asset not in rows for asset in faults)
 
 
 def _currency(detail):
@@ -122,7 +135,8 @@ def _confirm_wallet(connector):
             continue
         # A valid private amount missing only its currency clock is bounded
         # by its frame. Even an in-flight read may prove a later native change.
-        superseded = fault.bounded_private and snapshot.confirmed_times.get(asset, 0) > fault.account_ms
+        superseded = fault.bounded_private and signed_after_frame(
+            snapshot.venue_ms, snapshot.confirmed_times.get(asset), fault.account_ms)
         if snapshot.read_started_ns <= fault.received_ns and not superseded:
             continue
         if asset is not None:
@@ -186,7 +200,7 @@ def record_account_uid(connector, uid):
     """Check rows received before we could identify the shared wallet."""
     if uid and getattr(connector, 'account_uid', None) != str(uid):
         connector.account_uid = str(uid)
-        _observe_wallet(connector, connector.account_balance_observations)
+        _observe_wallet(connector)
 
 
 async def observe_account_identity(connector):
@@ -363,11 +377,11 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     for asset, (stamp, account_ms) in conflicts.items():
         _request_balance_verification(live, asset, stamp, account_ms)
     _confirm_wallet(live)
-    _observe_wallet(live, observations)
+    _observe_wallet(live)
     _notify_balance_update(live)
 
 
-def _observe_wallet(connector, assets):
+def _observe_wallet(connector, assets=None):
     """Compare committed rows synchronously, before a later frame can replace them."""
     observer = getattr(connector, '_wallet_observer', None)
     if observer is not None:
@@ -414,13 +428,18 @@ def currency_after_snapshot(currency_ms, snapshot_ms):
     return bool(currency_ms and snapshot_ms and currency_ms > snapshot_ms)
 
 
+def signed_after_frame(signed_ms, signed_row_ms, frame_ms):
+    """A signed currency change must strictly postdate the private frame, not just its receipt."""
+    return bool(frame_ms and signed_interval_covers(frame_ms, signed_ms, signed_row_ms))
+
+
 def _undated_overlap(signed_ms, signed_row_ms, frame_ms, private_row_ms):
     """Order a REST/WS pair by the dated change versus the other row's upper bound.
 
     A missing currency clock never breaks a tie. Return True for a proven
     signed winner, False for a proven private winner, or None for a conflict.
     """
-    if signed_row_ms and frame_ms and frame_ms < signed_row_ms <= (signed_ms or 0):
+    if signed_after_frame(signed_ms, signed_row_ms, frame_ms):
         return True
     if currency_after_snapshot(private_row_ms, signed_ms):
         return False

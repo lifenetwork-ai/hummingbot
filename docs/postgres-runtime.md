@@ -527,10 +527,19 @@ mark the currency stale. If the signed row lacks C, only a private currency
 tick strictly after T can supersede it. An earlier or equal private tick is
 ambiguous even when the amounts agree.
 
+If a private row lacks its currency tick, a signed change for that currency
+strictly after the private frame can settle the shared view on either adapter.
+The private adapter remains unverified in isolation. The peer cannot confirm
+its fills or increase its engine spending limit. Perpetual orders use the
+selected peer's available equity as a cap even when the local signed row
+lacks a currency tick. Spot orders remain constrained by available cash.
+
 The active Spot and Perpetual adapters check for these conflicts when a
-wallet update arrives and when the shared identity becomes known. The
-check requests a signed read from each adapter. Both reads must begin after
-detection and cover at least T. A later private update cannot clear the
+wallet update arrives and when the shared identity becomes known. Conflicting
+amounts at the same currency tick also require a signed read from each
+adapter, including a nonzero change at the exact time of a signed omission.
+Both reads must begin after detection and cover the disputed tick and any
+signed interval attesting to it. A later private update cannot clear the
 dispute between order decisions. Dashboard reads never trigger these polls.
 
 Once an account has dated equity evidence, a clockless `totalEq` cannot

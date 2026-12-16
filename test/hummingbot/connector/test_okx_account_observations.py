@@ -1587,11 +1587,26 @@ async def test_shared_currency_without_signed_tick_uses_account_bound(managed_wa
     assert report['balance_conflict'] is not allowed
     if allowed:
         assert available_quote(spot, connectors=markets) == amount
+        assert available_quote(swap, connectors=markets) == min(40, amount)
         assert not any(c._poll_notifier.full_poll for c in markets.values())
     else:
         assert all(c._poll_notifier.full_poll for c in markets.values())
         with pytest.raises(ValueError, match='account_balance_unavailable'):
             available_quote(spot, connectors=markets)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cash_free,margin_free', [(90, 0), (0, 30), (10, 90)])
+async def test_undated_signed_margin_uses_peer_equity_and_never_extends_engine_limit(
+        managed_wallets, cash_free, margin_free):
+    markets = managed_wallets.connectors
+    spot, swap = markets['okx'], markets['okx_perpetual']
+    for adapter in markets.values():
+        await read_wallet(adapter, 900, cash('USDT', 10, 900))
+    await read_wallet(swap, 1200, cash('USDT', 40, ''))
+    row = dict(cash('USDT', cash_free, 1300), eq='100', availEq=str(margin_free))
+    await private_account_update(spot, dict(uTime='1300', details=[row]))
+    assert available_quote(swap, connectors=markets) == min(40, margin_free)
 
 
 @pytest.mark.asyncio
@@ -1639,3 +1654,144 @@ async def test_shared_wallet_observer_ignores_unrelated_adapters(managed_wallets
     await read_wallet(swap, 1200, cash('USDT', 0, 1000))
     await private_account_update(spot, dict(uTime='1100', details=[cash('USDT', 90, 1100)]))
     assert not spot._poll_notifier.full_poll and not swap._poll_notifier.full_poll
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rest_name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('ws_name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('rest_tick,rest_amount', [(None, 0)] + [
+    (tick, amount) for tick in ('', 1000, 1100, 1200) for amount in (0, 100)])
+@pytest.mark.parametrize('ws_tick', ['', 950, 1000, 1100, 1200, 1300])
+@pytest.mark.parametrize('ws_amount', [0, 100])
+async def test_wallet_decision_matrix(managed_wallets, rest_name, ws_name, arrival, rest_tick, rest_amount, ws_tick, ws_amount):
+    """A missing currency, an undated row and an explicit zero are distinct wallet evidence."""
+    markets = managed_wallets.connectors
+    if rest_name == ws_name:
+        managed_wallets.remove_connector('okx' if rest_name == 'okx_perpetual' else 'okx_perpetual')
+    signed, private = markets[rest_name], markets[ws_name]
+    for adapter in markets.values():
+        await read_wallet(adapter, 900, cash('USDT', 10, 900), cash('BTC', 1, 900))
+    rows = [cash('BTC', 1, 1150)]
+    if rest_tick is not None:
+        rows.append(cash('USDT', rest_amount, rest_tick))
+    frame = dict(uTime=str(ws_tick or 1100), details=[cash('USDT', ws_amount, ws_tick), cash('BTC', 1, 1150)])
+
+    async def read(**kwargs):
+        if arrival == 'during':
+            await private_account_update(private, frame)
+        return dict(code='0', data=[dict(uTime='1200', details=rows)])
+
+    if arrival == 'before':
+        await private_account_update(private, frame)
+    signed._api_get = signed._api_request = read
+    await signed._update_balances()
+    if arrival == 'after':
+        await private_account_update(private, frame)
+
+    # Decide from the payloads, independently of the verifier or the order of arrival.
+    if ws_tick == 1300:
+        expected = ws_amount
+    elif rest_tick is None:
+        expected = None if (not ws_tick or (signed is not private and ws_tick == 1200 and ws_amount)) else 0
+    elif not ws_tick:
+        expected = rest_amount if rest_tick == 1200 else None
+    elif not rest_tick or (rest_tick <= ws_tick and rest_amount != ws_amount):
+        expected = None
+    else:
+        expected = rest_amount
+
+    polls = [a._poll_notifier.full_poll for a in markets.values()]
+    report = capture_reporting(SimpleNamespace(connector_manager=managed_wallets, strategy=None), None)
+    assert report['balance_conflict'] is (expected is None)
+    assert polls == [a._poll_notifier.full_poll for a in markets.values()]
+    if expected is None:
+        assert any(polls)
+        if ws_tick and ws_tick == (1200 if rest_tick is None else rest_tick):
+            assert all(polls)
+    else:
+        balances = {row['currency']: row for row in report['accounts'][0]['balances']}
+        if 'USDT' in balances:
+            assert balances['USDT']['present_in_latest_snapshot']
+            assert Decimal(balances['USDT']['cash_balance']) == expected
+        else:
+            assert rest_tick is None and expected == 0
+    with admission_snapshot(dispatch=True):
+        for adapter in markets.values():
+            sample = admission_balance(adapter, 'USDT', connectors=markets)
+            if expected is None:
+                with pytest.raises(ValueError, match='account_balance_unavailable'):
+                    available_quote(adapter, connectors=markets)
+                with pytest.raises(ValueError, match='account_balance_unavailable'):
+                    inventory_cash(adapter, ['USDT'], time.time(), connectors=markets)
+                assert not sample.covers(.8)
+                assert sample.frozen_collateral() is None
+            else:
+                assert sample.shared().amounts[0] == expected
+                assert inventory_cash(adapter, ['USDT'], time.time(), connectors=markets)[0] == (expected,)
+                assert available_quote(adapter, connectors=markets) <= expected
+                if adapter is signed and not ws_tick and rest_tick == 1200:
+                    assert available_quote(adapter, connectors=markets) == rest_amount
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('omission', [False, True])
+async def test_shared_tie_requires_both_rechecks_through_disputed_read(managed_wallets, omission):
+    markets = managed_wallets.connectors
+    signed, private = markets.values()
+    row = cash('USDT', 90, 1200 if omission else 1100)
+    await private_account_update(private, dict(uTime='1200', details=[row]))
+    rows = [cash('BTC', 1, 900)] if omission else [cash('USDT', 0, 1100)]
+    await read_wallet(signed, 1200, *rows)
+    assert all(adapter._poll_notifier.full_poll for adapter in markets.values())
+    # A read from the other adapter covering only the currency tick cannot
+    # settle a dispute that extended through the signed account timestamp.
+    if not omission:
+        await read_wallet(private, 1150, row)
+    await read_wallet(signed, 1300, row)
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        available_quote(signed, connectors=markets)
+    await read_wallet(private, 1300, row)
+    assert available_quote(signed, connectors=markets) == 90
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('private_name', ['okx', 'okx_perpetual'])
+async def test_shared_signed_proof_only_restricts_local_budget_while_peer_is_active(managed_wallets, private_name):
+    markets = managed_wallets.connectors
+    private = markets[private_name]
+    signed = next(c for c in markets.values() if c is not private)
+    core = SimpleNamespace(connector_manager=managed_wallets, strategy=None)
+    for adapter in markets.values():
+        await read_wallet(adapter, 900, cash('USDT', 10, 900))
+    await private_account_update(private, dict(uTime='1100', details=[cash('USDT', 40, '')]))
+    await private_account_update(signed, dict(uTime='1200', details=[cash('USDT', 90, 1200)]))
+    assert capture_reporting(core, None)['balance_conflict']
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        available_quote(private, connectors=markets)
+    await read_wallet(signed, 1300, cash('USDT', 90, 1200))
+    assert not capture_reporting(core, None)['balance_conflict']
+    assert available_quote(private, connectors=markets) == 40
+    assert inventory_cash(private, ['USDT'], time.time(), connectors=markets)[0] == (90,)
+    assert not admission_balance(private, 'USDT', connectors=markets).covers(1.1)
+    managed_wallets.remove_connector(signed.name)
+    assert capture_reporting(core, None)['balance_conflict']
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        available_quote(private, connectors=markets)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['currency', 'wallet'])
+async def test_newer_peer_proof_cannot_override_an_independent_fault(managed_wallets, fault):
+    markets = managed_wallets.connectors
+    signed, private = markets.values()
+    for adapter in markets.values():
+        await read_wallet(adapter, 900, cash('USDT', 10, 900))
+    bad_row = cash('USDT', 'NaN', 1000) if fault == 'currency' else {'ccy': ''}
+    await private_account_update(private, dict(uTime='1000', details=[bad_row]))
+    await private_account_update(private, dict(uTime='1100', details=[cash('USDT', 40, '')]))
+    await read_wallet(signed, 1300, cash('USDT', 90, 1200))
+    assert capture_reporting(SimpleNamespace(connector_manager=managed_wallets, strategy=None), None)['balance_conflict']
+    for adapter in markets.values():
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            available_quote(adapter, connectors=markets)

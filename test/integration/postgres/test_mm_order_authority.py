@@ -534,3 +534,54 @@ def test_spot_sell_rechecks_shared_base_after_marker(owned, monkeypatch, evidenc
             with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
                 owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_not_awaited()
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('both', [False, True], ids=['one-controller', 'both'])
+@pytest.mark.parametrize('funded', [False, True])
+def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch, side, venue, both, funded):
+    host, controller, connector, entry, order, data = prepare_opening(owned, venue, side)
+    rest, transport = assistant()
+    commit = owned.owner._record_send_attempt
+    markets = {c.config.connector_name: c.market_data_provider.get_connector_with_fallback(c.config.connector_name)
+               for c in host._mm_controllers()}
+    owned.owner.connectors = markets
+    for adapter in markets.values():
+        adapter.account_uid = 'A'
+        adapter.trading_environment = 'demo'
+        adapter.okx_environment = SimpleNamespace(site='www')
+    if not both:
+        # The peer connector still observes the wallet, but does not contribute
+        # a second controller-level collateral check.
+        monkeypatch.setattr(host, '_mm_controllers', lambda: [controller])
+
+    async def change_wallet(*args, **kwargs):
+        await commit(*args, **kwargs)
+        spot = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+        swap = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+        stamp = int(time.time() * 1000) - 1500
+        base, quote = order.trading_pair.split('-')
+        local, peer = (spot, swap) if venue == 'okx' else (swap, spot)
+        asset = base if venue == 'okx' and side == TradeType.SELL else quote
+        amounts = {base: 500, quote: 10000}
+        for wallet in (local, peer):
+            await read_wallet(wallet, stamp - 200, cash(base, 500, stamp - 200), cash(quote, 10000, stamp - 200))
+        await read_wallet(local, stamp, *(cash(token, amount, '' if token == asset else stamp)
+                                          for token, amount in amounts.items()))
+        remaining = amounts[asset] if funded else 0
+        await private_account_update(peer, dict(uTime=str(stamp + 50), details=[cash(asset, remaining, stamp + 50)]))
+        use_wallet(connector, local)
+        use_wallet(markets[peer.name], peer)
+
+    monkeypatch.setattr(owned.owner, '_record_send_attempt', change_wallet)
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode='json')):
+        owned.owner.before_order(connector, order)
+        if funded:
+            owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_awaited_once()
+        else:
+            with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
+                owned.loop.run_until_complete(send(rest, data))
+            transport.call.assert_not_awaited()

@@ -1,7 +1,7 @@
 """Read-only projections of connector observations and existing V2 report caches."""
 import json
 
-from hummingbot.connector.okx_account_observations import account_bindings, wallet_has_fault
+from hummingbot.connector.okx_account_observations import account_bindings, wallet_has_unreported_fault
 from hummingbot.core.balance_verifier import reporting_equities, reporting_wallets
 
 # Preserve the existing import while storage uses the neutral projection directly.
@@ -24,7 +24,7 @@ def capture_reporting(core, previous):
     result['account_equities'] = list(reporting_equities(connectors, bindings))
     result["ready_controller_ids"] = []
     result["current_position_connectors"] = []
-    result["balance_conflict"] = any(wallet_has_fault(connectors[name]) for name in bindings)
+    result["balance_conflict"] = any(wallet_has_unreported_fault(connectors[name]) for name in bindings)
     accounts = {(row["account_id"], row["environment"]):
                 {**row, "balances": [dict(balance) for balance in row["balances"]]}
                 for row in result["accounts"]}

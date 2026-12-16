@@ -10,11 +10,13 @@ from hummingbot.connector.okx_account_observations import (
     BalanceSnapshot,
     PositionConfirmation,
     balance_trusted,
+    bounded_private_ms,
     confirmed_currency_ms,
     currency_after_snapshot,
     live_account_identity,
     request_shared_wallet_recheck,
     shared_account_identity,
+    signed_after_frame,
 )
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import current_balance_samples
@@ -79,9 +81,11 @@ def select_account_observation(local, peer):
     return local
 
 
-class WalletResolution(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class WalletResolution:
     sample: "BalanceVerifier"
     conflict: bool
+    recheck_through_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,8 +107,9 @@ class BalanceVerifier:
     equity: Decimal | None = None
     available_equity: Decimal | None = None
     source: str = 'okx_account_balance'
-    peer: "BalanceVerifier | None" = None
+    selected_peer: "BalanceVerifier | None" = None
     undated_frame_ms: int | None = None
+    private_bound_ms: int | None = None
 
     @classmethod
     def observe_shared_wallet(cls, manager_ref, connector, assets):
@@ -120,12 +125,14 @@ class BalanceVerifier:
             live_account_identity(markets)
         except ValueError:
             return  # No shared identity yet. Admission separately requires a matching binding.
+        if assets is None:
+            # A full read can also dispute a peer row by omitting the currency.
+            assets = connector.account_balance_observations.keys() | peer.account_balance_observations.keys()
         for asset in assets:
-            if asset in peer.account_balance_observations:
-                # Bypass any in-progress proposal cache and never read engine limits here.
-                local = cls._read(connector, asset, admission=False)
-                other = cls._read(peer, asset, admission=False)
-                local._check_conflict(other, connector, peer)
+            # Bypass any in-progress proposal cache and never read engine limits here.
+            local = cls._read(connector, asset, admission=False)
+            other = cls._read(peer, asset, admission=False)
+            local._check_conflict(other, connector, peer)
 
     @classmethod
     def for_account(cls, connector, asset, connectors, *, admission=True):
@@ -140,17 +147,19 @@ class BalanceVerifier:
             return local
         live_account_identity(connectors)
         other = cls.capture(peer, asset, admission=admission)
-        conflict = local._check_conflict(other, connector, peer)
-        return replace(local, peer=other, trusted=local.trusted and not conflict)
+        decision = local._check_conflict(other, connector, peer)
+        # Freeze the decision once. Keep local engine limits and fill fences
+        # even when the selected wallet amounts come from the other adapter.
+        if not decision.conflict and decision.sample is local:
+            return local
+        return replace(local, selected_peer=other if not decision.conflict else None, trusted=not decision.conflict)
 
     def _check_conflict(self, other, connector, peer):
-        if self.trusted and other.trusted:
-            overlap = self._signed_overlap(other)
-            if overlap is not None and overlap.conflict:
-                for adapter in (connector, peer):
-                    request_shared_wallet_recheck(adapter, self.asset, overlap.sample.snapshot.venue_ms)
-                return True
-        return False
+        decision = self.resolve(other)
+        if decision.recheck_through_ms is not None:
+            for adapter in (connector, peer):
+                request_shared_wallet_recheck(adapter, self.asset, decision.recheck_through_ms)
+        return decision
 
     @classmethod
     def capture(cls, connector, asset, *, admission=False):
@@ -181,7 +190,7 @@ class BalanceVerifier:
                    frozen if isinstance(frozen, tuple) else None, 'available_cash' in fields,
                    balance_trusted(connector, asset), time.time() if admission else None,
                    fields.get('equity'), fields.get('available_equity'), fields.get('source', 'okx_account_balance'),
-                   undated_frame_ms=fields.get('undated_frame_ms'))
+                   undated_frame_ms=fields.get('undated_frame_ms'), private_bound_ms=bounded_private_ms(connector, asset))
 
     def state(self, now=None, max_age=None, *, tolerance=0):
         """An absent row is evidence of zero only for a fresh, dated full read."""
@@ -212,6 +221,13 @@ class BalanceVerifier:
         return _venue_order(self.evidence_ms, other.evidence_ms)
 
     @property
+    def signed_through_ms(self):
+        """Only the current, signed currency row can attest through the account read."""
+        if self.venue_ms and self.snapshot and self.snapshot.confirmed_times.get(self.asset) == self.venue_ms:
+            return self.snapshot.venue_ms
+        return None
+
+    @property
     def amounts(self):
         if not self.present and self.evidence_ms:
             return (Decimal(0),) * 4
@@ -234,24 +250,35 @@ class BalanceVerifier:
             if currency_after_snapshot(dated.venue_ms, bound):
                 return WalletResolution(dated, False)
             # A separate signed confirmation keeps its own read fence.
-            if dated.snapshot and dated.snapshot.confirmed_times.get(self.asset) == dated.venue_ms:
+            if dated.signed_through_ms:
                 return None
-            return WalletResolution(signed, True)
+            return WalletResolution(signed, True, bound)
         earlier, later = (self, peer) if self.venue_ms < peer.venue_ms else (peer, self)
         if not earlier.snapshot or not earlier.snapshot.covers_change(self.asset, earlier.venue_ms, later.venue_ms):
             return None
         if earlier.amounts != later.amounts:
-            return WalletResolution(earlier, True)
+            return WalletResolution(earlier, True, earlier.snapshot.venue_ms)
         # A matching private replay cannot advance freshness or confirm a fill.
         # A second signed read retains its own currency confirmation.
-        if later.snapshot and later.snapshot.confirmed_times.get(self.asset) == later.venue_ms:
+        if later.signed_through_ms:
             return None
         return WalletResolution(earlier, False)
 
+    def _supersedes_private(self, private):
+        # A peer may bound spending in this snapshot only. It cannot clear a
+        # connector's own fault or supply a native clock for fill confirmation.
+        return (private.private_bound_ms and private.private_bound_ms == private.undated_frame_ms
+                and private.present and private.venue_ms is None and self.trusted and self.present
+                and signed_after_frame(self.signed_through_ms, self.venue_ms, private.private_bound_ms))
+
     def resolve(self, peer):
-        """Return (selected sample, conflict). Faults precede ordering by last good row."""
+        """Select evidence and the signed recheck required by the same decision."""
         if peer is None:
             return WalletResolution(self, not self.trusted)
+        if self._supersedes_private(peer):
+            return WalletResolution(self, False)
+        if peer._supersedes_private(self):
+            return WalletResolution(peer, False)
         fault = not self.trusted or not peer.trusted
         # Legacy read-only projections can be sparse. A native adapter
         # without either a row or a valid signed omission is unverified.
@@ -261,13 +288,16 @@ class BalanceVerifier:
             return WalletResolution(peer, fault or self.snapshot is not None)
         overlap = self._signed_overlap(peer)
         if overlap is not None:
-            return WalletResolution(overlap.sample, fault or overlap.conflict)
+            return WalletResolution(overlap.sample, True) if fault else overlap
         selected = select_account_observation(self, peer)
+        if not fault and selected is None and self.evidence_ms and self.evidence_ms == peer.evidence_ms:
+            through = max(self.evidence_ms, self.signed_through_ms or 0, peer.signed_through_ms or 0)
+            return WalletResolution(self, True, through)
         return WalletResolution(selected or self, fault or selected is None)
 
     def shared(self, now=None, max_age=None, *, tolerance=0):
-        sample, conflict = self.resolve(self.peer)
-        if conflict or sample.state(now, max_age, tolerance=tolerance) is BalanceState.UNKNOWN:
+        sample = self.selected_peer or self
+        if not self.trusted or sample.state(now, max_age, tolerance=tolerance) is BalanceState.UNKNOWN:
             raise ValueError('account_balance_unavailable')
         return sample
 
@@ -303,8 +333,9 @@ class BalanceVerifier:
         if not selected.present:
             return Decimal(0)
         if not spot:
-            # Never use Spot cash or its engine limit as Perpetual margin.
-            if selected is not self and selected.compare(self) > 0:
+            # The resolver can prove a newer peer even if our row lacks a
+            # currency clock. Only peer margin can further restrict the engine.
+            if selected is not self:
                 limit = min(limit, _amount(selected.available_equity))
             return limit
         # Shared evidence can restrict the local engine, never extend credit.
@@ -315,10 +346,9 @@ class BalanceVerifier:
         if (self.frozen_quote is None or len(self.frozen_quote) != 2
                 or not self._engine_only() and self.state() is not BalanceState.VERIFIED):
             return None
-        if self.peer is not None:
-            sample, conflict = self.resolve(self.peer)
-            if conflict or sample.compare(self) != 0 or sample.amounts != self.amounts:
-                return None
+        sample = self.selected_peer
+        if sample is not None and (sample.compare(self) != 0 or sample.amounts != self.amounts):
+            return None
         frozen, updated = self.frozen_quote
         if (not isinstance(frozen, Decimal) or not frozen.is_finite() or frozen <= 0
                 or type(updated) is not int or updated <= 0):
@@ -327,11 +357,11 @@ class BalanceVerifier:
 
     def covers(self, timestamp, received_ns=0):
         """Receipt time fences freshness. Only venue evidence can cover an execution."""
-        sample, conflict = self.resolve(self.peer)
-        if conflict or not _timestamp(timestamp) or timestamp <= 0:
+        if not self.trusted or not _timestamp(timestamp) or timestamp <= 0:
             return False
         ms = _venue_ms(timestamp)
-        if sample is not self and sample.compare(self) < 0 and sample.venue_ms <= ms:
+        sample = self.selected_peer
+        if sample is not None and sample.compare(self) < 0 and sample.venue_ms <= ms:
             return False  # Local private replay. Never borrow the peer's read-start fence.
         snapshot = self.snapshot
         if (not _timestamp(self.observed_at) or self.observed_at < timestamp
@@ -430,14 +460,15 @@ def reporting_wallets(connectors, bindings):
             evidence = [(name, BalanceVerifier.capture(connectors[name], asset)) for name in adapters]
             name, sample = evidence[0]
             peer = evidence[1][1] if len(evidence) > 1 else None
-            selected, conflict = sample.resolve(peer)
+            decision = sample.resolve(peer)
+            selected = decision.sample
             if selected is peer:
                 name = evidence[1][0]
             if selected.observation_time is None:
                 raise KeyError('observed_at')
             cash, free, equity, margin = selected.amounts
             balances.append(dict(currency=asset, connector=name, observed_at=selected.observation_time,
-                                 source=selected.source, present_in_latest_snapshot=not (conflict or mismatch),
+                                 source=selected.source, present_in_latest_snapshot=not (decision.conflict or mismatch),
                                  cash_balance=cash, available_cash=free, equity=equity, available_equity=margin))
         if balances:
             yield uid, environment or 'unknown', adapters.keys(), balances
