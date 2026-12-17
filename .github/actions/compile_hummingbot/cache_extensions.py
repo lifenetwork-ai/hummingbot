@@ -13,6 +13,12 @@ import sysconfig
 from pathlib import Path
 
 
+def package_markers():
+    # Cython derives dotted module names from marker paths, independent of their contents.
+    return sorted(path.as_posix() for path in Path("hummingbot").rglob("__init__.*")
+                  if path.suffix in {".py", ".pyx", ".pxd"} and path.is_file())
+
+
 def fingerprint():
     environment = {name: os.environ.get(name) for name in (
         "ImageOS", "ImageVersion", "CC", "CXX", "CFLAGS", "CPPFLAGS", "CXXFLAGS", "LDFLAGS",
@@ -32,7 +38,7 @@ def fingerprint():
     ).splitlines()
     packages = sorted((dist.metadata["Name"], dist.version) for dist in importlib.metadata.distributions())
     inputs = (
-        sys.version, sysconfig.get_platform(), environment, config, compilers, sorted(packages),
+        sys.version, sysconfig.get_platform(), environment, config, compilers, packages, package_markers(),
         sorted(line for line in conda if line and not line.startswith("#")),
     )
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -50,8 +56,12 @@ def digest(path):
         return hashlib.file_digest(contents, "sha256").hexdigest()
 
 
+def manifest(root, extensions):
+    return {"packages": package_markers(), "extensions": {path.as_posix(): digest(root / path) for path in extensions}}
+
+
 def write_bundle(bundle, extensions):
-    contents = {path.as_posix(): digest(path) for path in extensions}
+    contents = manifest(Path.cwd(), extensions)
     if bundle.exists():
         shutil.rmtree(bundle)
     for path in extensions:
@@ -63,7 +73,7 @@ def write_bundle(bundle, extensions):
 
 def restore_bundle(bundle, extensions):
     contents = json.loads((bundle / "extensions.json").read_text())
-    expected = {path.as_posix(): digest(bundle / path) for path in extensions}
+    expected = manifest(bundle, extensions)
     if contents != expected:
         raise ValueError("Extension manifest does not match restored files")
     # Check the complete archive before applying any files. Remove any partial

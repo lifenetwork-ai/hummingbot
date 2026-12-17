@@ -194,23 +194,15 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v6
-      - name: Restore image for a rerun
-        id: cloudrun_image_cache
-        uses: actions/cache/restore@v5
-        with:
-          key: ci-cloudrun-image-${{ github.run_id }}-${{ github.sha }}
-          path: ${{ runner.temp }}/cloudrun-image
-          lookup-only: true
       - name: Set up Buildx for layer caching
         id: cloudrun_buildx
-        if: steps.cloudrun_image_cache.outputs.cache-hit != 'true'
         uses: docker/setup-buildx-action@v3.12.0
         continue-on-error: true
         with:
           use: false
       - name: Build with reusable Cloud Run layers
         id: cloudrun_layer_build
-        if: steps.cloudrun_image_cache.outputs.cache-hit != 'true' && steps.cloudrun_buildx.outcome == 'success'
+        if: steps.cloudrun_buildx.outcome == 'success'
         uses: docker/build-push-action@v6
         continue-on-error: true
         env:
@@ -230,10 +222,9 @@ jobs:
           cache-from: type=gha,scope=cloudrun-ci-amd64,timeout=2m
           cache-to: type=gha,scope=cloudrun-ci-amd64,mode=max,timeout=2m,ignore-error=true
       - name: Build without the layer cache if necessary
-        if: steps.cloudrun_image_cache.outputs.cache-hit != 'true' && steps.cloudrun_layer_build.outcome != 'success'
+        if: steps.cloudrun_layer_build.outcome != 'success'
         run: make build-cloudrun
       - name: Archive the shared image
-        if: steps.cloudrun_image_cache.outputs.cache-hit != 'true'
         env:
           LAYER_BUILD_METADATA: ${{ steps.cloudrun_layer_build.outputs.metadata }}
           LAYER_BUILD_OUTCOME: ${{ steps.cloudrun_layer_build.outcome }}
@@ -246,20 +237,21 @@ jobs:
           docker image inspect --format '{{.Id}}' hummingbot-cloudrun:local > "$RUNNER_TEMP/cloudrun-image/image-id"
           docker save hummingbot-cloudrun:local | gzip -1 > "$RUNNER_TEMP/cloudrun-image/image.tar.gz"
           cp build/cloudrun-image.json "$RUNNER_TEMP/cloudrun-image/"
+      # The artifact belongs to this run. A shard retry reuses it and a full rerun replaces it.
       - name: Transfer the image bundle to the E2E runners
-        if: steps.cloudrun_image_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
+        uses: actions/upload-artifact@v7
         with:
-          key: ci-cloudrun-image-${{ github.run_id }}-${{ github.sha }}
+          name: cloudrun-image
           path: ${{ runner.temp }}/cloudrun-image
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
       - name: Report Docker build path
         env:
-          BUNDLE_HIT: ${{ steps.cloudrun_image_cache.outputs.cache-hit }}
           BUILD_RESULT: ${{ steps.cloudrun_layer_build.outcome }}
         run: |
-          if [[ "$BUNDLE_HIT" == true ]]; then
-            echo 'Docker image reused from this workflow run.'
-          elif [[ "$BUILD_RESULT" == success ]]; then
+          if [[ "$BUILD_RESULT" == success ]]; then
             echo 'BuildKit completed. Check the build log for CACHED steps to confirm layer reuse.'
           else
             echo 'Docker image rebuilt with the fallback Make target.'
@@ -279,11 +271,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Restore the image from this workflow run
-        uses: actions/cache/restore@v5
+        uses: actions/download-artifact@v8
         with:
-          key: ci-cloudrun-image-${{ github.run_id }}-${{ github.sha }}
+          name: cloudrun-image
           path: ${{ runner.temp }}/cloudrun-image
-          fail-on-cache-miss: true
       - name: Load the built image and prefetch offline infrastructure
         env:
           CLOUDRUN_PREVIOUS_IMAGE: ${{ vars.HBOT_PREVIOUS_COMPATIBLE_IMAGE }}

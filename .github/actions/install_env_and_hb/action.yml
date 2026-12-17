@@ -37,7 +37,7 @@ runs:
       continue-on-error: true
       with:
         path: ${{ runner.temp }}/hbot-python
-        key: hbot-python-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.key }}-${{ hashFiles('setup/environment.yml', 'setup/pip_packages.txt', '.github/actions/install_env_and_hb/action.yml') }}
+        key: hbot-python-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.key }}-${{ hashFiles('setup/environment.yml', 'setup/pip_packages.txt', '.github/actions/install_env_and_hb/action.yml', '.github/actions/install_env_and_hb/environment_digest.py') }}
 
     - name: Validate cached files before activating the environment
       id: validate
@@ -46,12 +46,19 @@ runs:
       env:
         PREFIX: ${{ steps.python.outputs.prefix }}
       run: |
-        [[ -d "$RUNNER_TEMP/hbot-python/env" ]] || exit 0
+        [[ -d "$RUNNER_TEMP/hbot-python/env" && ! -L "$RUNNER_TEMP/hbot-python/env" ]] || exit 0
         cd "$RUNNER_TEMP/hbot-python"
-        if sha256sum --check --quiet manifest.sha256; then
+        if python3 -IB "$GITHUB_ACTION_PATH/environment_digest.py" env > restored.sha256 &&
+            cmp -s manifest.sha256 restored.sha256; then
           mv "$PREFIX" "$RUNNER_TEMP/empty-hummingbot"
           mv env "$PREFIX"
-          if "$PREFIX/bin/python" -I -c 'import sys, pytest, Cython, numpy, psycopg2, eip712_structs; assert sys.version_info[:2] == (3, 13)'; then
+          check_tools() {
+            local tool
+            for tool in python pytest coverage diff-cover pre-commit; do
+              [[ -f "$PREFIX/bin/$tool" && -x "$PREFIX/bin/$tool" ]] || return 1
+            done
+          }
+          if check_tools && "$PREFIX/bin/python" -I -c 'import sys, pytest, Cython, numpy, psycopg2, eip712_structs; assert sys.version_info[:2] == (3, 13)'; then
             echo 'hit=true' >> "$GITHUB_OUTPUT"
           else
             mv "$PREFIX" env
@@ -95,7 +102,7 @@ runs:
         mkdir "$RUNNER_TEMP/hbot-python"
         cd "$RUNNER_TEMP/hbot-python"
         cp -al "$CONDA_PREFIX" env
-        find env -type f -print0 | xargs -0 sha256sum > manifest.sha256
+        python3 -IB "$GITHUB_ACTION_PATH/environment_digest.py" env > manifest.sha256
         echo 'ready=true' >> "$GITHUB_OUTPUT"
 
     - name: Save the Python environment

@@ -1,0 +1,94 @@
+import os
+import runpy
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+GITHUB = Path(__file__).resolve().parents[1] / ".github"
+
+
+def test_native_cache_tracks_package_layout_and_rejects_stale_bundle(tmp_path, monkeypatch):
+    native = runpy.run_path(str(GITHUB / "actions/compile_hummingbot/cache_extensions.py"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "same toolchain")
+    monkeypatch.setattr("importlib.metadata.distributions", lambda: [])
+    package = Path("hummingbot/connector")
+    package.mkdir(parents=True)
+    marker = package / "__init__.py"
+    marker.touch()
+    (package / "dummy.pyx").touch()
+    paths = native["extension_paths"]()
+    paths[0].write_bytes(b"original")
+    bundle = tmp_path / "bundle"
+    native["write_bundle"](bundle, paths)
+    key = native["fingerprint"]()
+    marker.write_text("# Python-only change")
+    assert native["fingerprint"]() == key
+    paths[0].unlink()
+    native["restore_bundle"](bundle, paths)
+    assert paths[0].read_bytes() == b"original"
+
+    marker.rename(package.parent / marker.name)
+    assert native["fingerprint"]() != key
+    paths[0].unlink()
+    with pytest.raises(ValueError):
+        native["restore_bundle"](bundle, paths)
+    assert not paths[0].exists()
+
+
+@pytest.mark.parametrize("damage", [None, "mode", "symlink", "contents", "missing", "startup", "broken-source"])
+def test_python_snapshot_only_activates_an_intact_environment(tmp_path, damage):
+    action = GITHUB / "actions/install_env_and_hb"
+    steps = yaml.safe_load((action / "action.yml").read_text())["runs"]["steps"]
+    prefix = tmp_path / "prefix"
+    output = tmp_path / "output"
+    env = dict(os.environ, RUNNER_TEMP=str(tmp_path), GITHUB_ACTION_PATH=str(action),
+               PREFIX=str(prefix), CONDA_PREFIX=str(prefix), GITHUB_OUTPUT=str(output))
+
+    def run(step_id):
+        script = next(step["run"] for step in steps if step.get("id") == step_id)
+        subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, cwd=tmp_path, check=True)
+
+    commands = prefix / "bin"
+    commands.mkdir(parents=True)
+    for name in ("python3.13", "coverage", "pytest", "pre-commit", "diff-cover"):
+        command = commands / name
+        command.write_text("#!/bin/sh\nexit 1\n" if damage == "startup" else "#!/bin/sh\nexit 0\n")
+        command.chmod(0o755)
+    (commands / "python").symlink_to("python3.13")
+    if damage == "broken-source":
+        # Even a matching digest cannot make a non-executable tool usable.
+        (commands / "pytest").chmod(0o644)
+    run("snapshot")
+    prefix.rename(tmp_path / "source")
+    prefix.mkdir()
+    (prefix / "empty").touch()
+    cached = tmp_path / "hbot-python/env/bin"
+    if damage == "mode":
+        (cached / "coverage").chmod(0o644)
+    elif damage == "symlink":
+        (cached / "python").unlink()
+        (cached / "python").symlink_to("pytest")
+    elif damage == "contents":
+        (cached / "pytest").write_bytes(b"bad")
+    elif damage == "missing":
+        (cached / "diff-cover").unlink()
+    run("validate")
+    assert ("hit=true" in output.read_text()) == (damage is None)
+    assert (prefix / "empty").exists() == (damage is not None)
+
+
+def test_e2e_shards_download_the_same_run_artifact_across_attempts():
+    jobs = yaml.safe_load((GITHUB / "workflows/workflow.yml").read_text())["jobs"]
+    build = jobs["cloudrun_image"]["steps"]
+    shards = jobs["offline_e2e"]["steps"]
+    assert not any(step.get("uses", "").startswith("actions/cache/") and
+                   "cloudrun-image" in step["with"]["path"] for step in build + shards)
+    upload, = [step["with"] for step in build if step.get("uses", "").startswith("actions/upload-artifact@")]
+    download, = [step["with"] for step in shards if step.get("uses", "").startswith("actions/download-artifact@")]
+    assert upload["name"] == download["name"] and "run_attempt" not in upload["name"]
+    assert upload["path"] == download["path"]
+    assert upload["overwrite"] and upload["if-no-files-found"] == "error"
+    assert "run-id" not in download
