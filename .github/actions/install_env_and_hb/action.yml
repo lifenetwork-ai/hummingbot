@@ -11,6 +11,11 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Start setup timer
+      id: timer
+      shell: bash
+      run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
     - name: Set up Miniforge
       uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
       with:
@@ -110,4 +115,20 @@ runs:
         printf '%s\n' "$PWD" > "$site_packages/hummingbot-checkout.pth"
         ln -sf "$PWD/bin/hbot" "$CONDA_PREFIX/bin/hbot"
 
-    - uses: ./.github/actions/compile_hummingbot
+    - id: native
+      uses: ./.github/actions/compile_hummingbot
+
+    - name: Report verified cache reuse
+      shell: bash
+      env:
+        START: ${{ steps.timer.outputs.start }}
+        PYTHON_RESULT: ${{ steps.validate.outputs.hit == 'true' && 'Verified reuse' || 'Installed' }}
+        NATIVE_RESULT: ${{ steps.native.outputs.reused == 'true' && 'Verified reuse' || 'Compiled' }}
+      run: |
+        {
+          echo "### Backend setup ($(( $(date +%s) - START )) s)"
+          echo '| Component | Result |'
+          echo '| --- | --- |'
+          echo "| Python environment | $PYTHON_RESULT |"
+          echo "| Cython extensions | $NATIVE_RESULT |"
+        } >> "$GITHUB_STEP_SUMMARY"

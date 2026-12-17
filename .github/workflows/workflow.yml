@@ -252,6 +252,18 @@ jobs:
         with:
           key: ci-cloudrun-image-${{ github.run_id }}-${{ github.sha }}
           path: ${{ runner.temp }}/cloudrun-image
+      - name: Report Docker build path
+        env:
+          BUNDLE_HIT: ${{ steps.cloudrun_image_cache.outputs.cache-hit }}
+          BUILD_RESULT: ${{ steps.cloudrun_layer_build.outcome }}
+        run: |
+          if [[ "$BUNDLE_HIT" == true ]]; then
+            echo 'Docker image reused from this workflow run.'
+          elif [[ "$BUILD_RESULT" == success ]]; then
+            echo 'BuildKit completed. Check the build log for CACHED steps to confirm layer reuse.'
+          else
+            echo 'Docker image rebuilt with the fallback Make target.'
+          fi >> "$GITHUB_STEP_SUMMARY"
 
   offline_e2e:
     name: Cloud Run offline E2E (${{ matrix.shard }}/3)

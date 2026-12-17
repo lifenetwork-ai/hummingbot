@@ -1,5 +1,9 @@
 name: Compile Hummingbot
 description: Build Cython extensions or restore a matching build
+outputs:
+  reused:
+    description: True only after every extension was verified and restored
+    value: ${{ steps.build.outputs.reused }}
 runs:
   using: composite
   steps:
@@ -32,6 +36,7 @@ runs:
       run: |
         if [[ "$CACHE_HIT" == true ]] && python .github/actions/compile_hummingbot/cache_extensions.py restore "$BUNDLE"; then
           echo "Reused verified Cython extensions"
+          echo 'reused=true' >> "$GITHUB_OUTPUT"
         else
           ./compile
           echo 'compiled=true' >> "$GITHUB_OUTPUT"
