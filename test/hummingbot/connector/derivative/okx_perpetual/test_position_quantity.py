@@ -21,7 +21,7 @@ async def exchange():
 
 
 def position():
-    return dict(instId="LIFE-USDT-SWAP", posSide="long", pos="6", avgPx="100",
+    return dict(instId="LIFE-USDT-SWAP", posSide="long", mgnMode="cross", pos="6", avgPx="100",
                 notionalUsd="60", lever="2", upl="0")
 
 

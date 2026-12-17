@@ -129,3 +129,21 @@ async def test_preparation_exception_cannot_skip_fresh_preparation_on_next_attem
     state.prices['BTC-USDT'] = Decimal('99')
     state.executor.place_open_order()
     assert state.strategy.buy.call_args.args[4] != previous.entry_price
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('missing', [True, False])
+async def test_position_proof_must_still_be_fresh_after_queuing(monkeypatch, side, missing):
+    state = await queued(monkeypatch, 'okx_perpetual', side)
+    assert state.controller.exposure_within_caps()
+    if missing:
+        state.connector.position_observations.clear()
+    else:
+        for observation in state.connector.position_observations.values():
+            observation['observed_at'] = 980
+    state.executor.place_open_order()
+    state.strategy.buy.assert_not_called()
+    state.strategy.sell.assert_not_called()
+    assert state.executor._open_order is None
+    assert state.executor.status == RunnableStatus.SHUTTING_DOWN

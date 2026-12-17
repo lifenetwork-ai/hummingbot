@@ -41,6 +41,11 @@ def make_controller(config):
     connector._set_position_mode_lock = asyncio.Lock()
     connector._fetch_account_position_mode = AsyncMock(return_value=PositionMode.ONEWAY)
     connector.account_positions = {}
+    if config.connector_name == 'okx_perpetual':
+        connector.position_mode = PositionMode.HEDGE
+        connector.position_snapshot_times = {config.trading_pair: 1000}
+        connector.position_absence_times = {(config.trading_pair, side): 1000 for side in (PositionSide.LONG, PositionSide.SHORT)}
+        connector.position_observations = {}
     connector.in_flight_orders = {}
     balances = {"LIFE": Decimal("1000"), "USDT": Decimal("1000")}
     connector.get_balance.side_effect = lambda asset: balances[asset]
@@ -414,6 +419,7 @@ async def test_perpetual_gross_cap_cannot_be_bypassed_by_offsetting_long_and_sho
         "long": SimpleNamespace(trading_pair="LIFE-USDT", position_side=PositionSide.LONG, amount=Decimal("1000")),
         "short": SimpleNamespace(trading_pair="LIFE-USDT", position_side=PositionSide.SHORT, amount=Decimal("-1000")),
     }
+    connector.position_observations = {key: dict(margin_mode='cross', observed_at=1000) for key in connector.account_positions}
     controller.market_data_provider.get_order_book.return_value = SimpleNamespace(snapshot_uid=1000000, last_diff_uid=1000000)
     controller.market_data_provider.get_order_book.side_effect = None
     await controller.update_processed_data()
@@ -507,6 +513,11 @@ async def test_confirmed_hedge_and_leverage_allow_perpetual_quotes():
     assert len(actions) == 2
     assert all(action.executor_config.leverage == 2 for action in actions)
     assert all(action.executor_config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER for action in actions)
+    worker = controller._reduction_position_task
+    assert worker is not None and not worker.done()
+    assert controller._reduction_fee_task is None
+    await controller.on_stop()
+    assert worker.cancelled() and controller._reduction_position_task is None
 
 
 @pytest.mark.asyncio
@@ -614,8 +625,9 @@ async def test_partial_perpetual_fill_reserves_full_entry_against_gross_cap(side
         "long": SimpleNamespace(trading_pair="LIFE-USDT", position_side=PositionSide.LONG,
                                 amount=account_fill if side == TradeType.BUY else Decimal("700")),
         "short": SimpleNamespace(trading_pair="LIFE-USDT", position_side=PositionSide.SHORT,
-                                 amount=account_fill if side == TradeType.SELL else Decimal("700")),
+                                 amount=-account_fill if side == TradeType.SELL else Decimal("-700")),
     }
+    connector.position_observations = {key: dict(margin_mode='cross', observed_at=1000) for key in connector.account_positions}
     await controller.update_processed_data()
     level = "buy_0" if side == TradeType.BUY else "sell_0"
     entry = controller.get_executor_config(level, Decimal("0.1"), Decimal("600"))
@@ -633,7 +645,7 @@ async def test_partial_perpetual_fill_reserves_full_entry_against_gross_cap(side
     assert controller.create_actions_proposal() == []
     assert sum(controller._exposure()) == Decimal("1300") + account_fill
     partial.status = RunnableStatus.TERMINATED
-    connector.account_positions["long" if side == TradeType.BUY else "short"].amount = Decimal("100")
+    connector.account_positions["long" if side == TradeType.BUY else "short"].amount = Decimal("100" if side == TradeType.BUY else "-100")
     assert sum(controller._exposure()) == Decimal("800")
     assert controller.create_actions_proposal()
 

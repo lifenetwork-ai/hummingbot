@@ -219,3 +219,18 @@ async def test_both_spot_sell_levels_filled_resume_before_refresh_and_merge_each
     assert len([a for a in actions if isinstance(a, CreateExecutorAction)
                 and a.executor_config.side == TradeType.SELL]) == 2
     assert state.strategy.current_timestamp == 1003  # Three seconds since creation, not sixty.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('report_ready', [True, False])
+async def test_stale_perpetual_evidence_keeps_completed_entry_reserved_until_account_catches_up(monkeypatch, report_ready):
+    state = await setup_lifecycle(monkeypatch, 'okx_perpetual', TradeType.BUY, executor_refresh_time=60)
+    assert fill(state.order, 'fill', str(state.order.amount))
+    state.order.current_state = OrderState.FILLED
+    state.controller.market_data_provider.time.return_value = 1003
+    account_observed(state, TradeType.BUY, at=980)
+    assert not await controller_actions(state.controller, state.executor, report_ready=report_ready)
+    assert state.executor.config.id not in state.controller._stops_requested
+    account_observed(state, TradeType.BUY, at=1002)
+    action, = await controller_actions(state.controller, state.executor)
+    assert isinstance(action, StopExecutorAction) and action.keep_position

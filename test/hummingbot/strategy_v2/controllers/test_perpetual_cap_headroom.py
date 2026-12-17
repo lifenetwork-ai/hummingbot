@@ -24,6 +24,7 @@ def test_perpetual_quote_requires_headroom_for_whole_entry_and_flattening_restor
         'long': SimpleNamespace(trading_pair='BTC-USDT', position_side=PositionSide.LONG, amount=Decimal(long)),
         'short': SimpleNamespace(trading_pair='BTC-USDT', position_side=PositionSide.SHORT, amount=-Decimal(short)),
     }
+    connector.position_observations = {key: dict(margin_mode='cross', observed_at=1000) for key in connector.account_positions}
     controller.processed_data = {'ready': True, 'reference_price': Decimal('73000'), 'spread_multiplier': Decimal('1')}
     actions = controller.create_actions_proposal()
     assert [action.executor_config.side for action in actions] == expected

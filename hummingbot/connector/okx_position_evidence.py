@@ -3,6 +3,7 @@
 An ordering watermark can advance without authorizing trading. Only publication
 of a parsed position supplies both an observation and a fill confirmation.
 """
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -18,26 +19,94 @@ from hummingbot.connector.okx_account_observations import (
 from hummingbot.core.data_type.common import PositionMode, PositionSide
 
 
-def validate_position_rows(rows):
+def position_identity(row):
+    """A malformed close must never be routed to a cross leg by default."""
+    symbol, side, margin = row.get('instId'), row.get('posSide'), row.get('mgnMode')
+    if (not isinstance(symbol, str) or not symbol.strip() or side not in ('long', 'short', 'net')
+            or margin not in ('cross', 'isolated')):
+        raise ValueError('OKX SWAP position snapshot is invalid.')
+    isolated_id = row.get('posId') if margin == 'isolated' else None
+    if margin == 'isolated' and (not isinstance(isolated_id, str) or not isolated_id.strip()):
+        raise ValueError('OKX SWAP position snapshot is invalid.')
+    return symbol, side, isolated_id
+
+
+def position_contracts(row):
+    """Only net positions encode direction in the sign of the contract count."""
+    try:
+        size = Decimal(str(row['pos']))
+    except (KeyError, ArithmeticError, ValueError, TypeError):
+        raise ValueError('OKX SWAP position snapshot is invalid.') from None
+    if not size.is_finite() or (row.get('posSide') != 'net' and size < 0):
+        raise ValueError('OKX SWAP position snapshot is invalid.')
+    return size
+
+
+def validate_position_rows(rows, *, position_mode=None):
     """Check the entire signed response before using even a single zero leg."""
     if not isinstance(rows, list):
         raise ValueError('OKX SWAP position snapshot is invalid.')
+    seen = set()
     for row in rows:
         if not isinstance(row, dict) or not valid_account_time(row, venue_update_ms(row)):
             raise ValueError('OKX SWAP position snapshot is invalid.')
-        try:
-            size = Decimal(str(row['pos']))
-        except (KeyError, ArithmeticError, ValueError, TypeError):
-            raise ValueError('OKX SWAP position snapshot is invalid.') from None
-        if not size.is_finite():
+        identity = position_identity(row)
+        if identity in seen or (position_mode == PositionMode.HEDGE and identity[1] == 'net'):
             raise ValueError('OKX SWAP position snapshot is invalid.')
+        seen.add(identity)
+        position_contracts(row)
     return rows
 
 
-def swap_position_rows(response):
+def swap_position_rows(response, *, position_mode=None):
     if not isinstance(response, dict) or response.get('code') != '0':
         raise ValueError('OKX SWAP position snapshot is invalid.')
-    return validate_position_rows(response.get('data'))
+    return validate_position_rows(response.get('data'), position_mode=position_mode)
+
+
+def position_is_fresh(stamp, now, max_age):
+    return (type(stamp) in (int, float) and math.isfinite(stamp)
+            and type(now) in (int, float) and math.isfinite(now) and 0 <= now - stamp <= max_age)
+
+
+class PositionEvidenceUnavailable(ValueError):
+    def __init__(self):
+        super().__init__('reduction_position_unavailable')
+
+
+def verified_hedge_amounts(connector, pair, now, max_age, *, include_isolated):
+    """Require proof of each cross leg or its absence. Only cross can fund a cross close."""
+    if connector.position_mode != PositionMode.HEDGE:
+        raise PositionEvidenceUnavailable()
+    # An isolated push awaiting metadata is not yet visible in account_positions.
+    if include_isolated and not connector.position_evidence_is_current(pair):
+        raise PositionEvidenceUnavailable()
+    amounts = {PositionSide.LONG: Decimal(0), PositionSide.SHORT: Decimal(0)}
+    cross = set()
+    for key, position in connector.account_positions.items():
+        if position.trading_pair != pair:
+            continue
+        observation = connector.position_observations.get(key)
+        if not isinstance(observation, dict):
+            raise PositionEvidenceUnavailable()
+        mode = observation.get('margin_mode')
+        if mode == 'isolated' and not include_isolated:
+            continue
+        leg, amount = position.position_side, position.amount
+        if (leg not in amounts or mode not in ('cross', 'isolated')
+                or not position_is_fresh(observation.get('observed_at'), now, max_age)
+                or not amount.is_finite() or (leg == PositionSide.LONG and amount < 0)
+                or (leg == PositionSide.SHORT and amount > 0)):
+            raise PositionEvidenceUnavailable()
+        if mode == 'cross':
+            if leg in cross:
+                raise PositionEvidenceUnavailable()
+            cross.add(leg)
+        amounts[leg] += abs(amount)
+    for leg in amounts:
+        if leg not in cross and not position_is_fresh(connector.position_absence_times.get((pair, leg)), now, max_age):
+            raise PositionEvidenceUnavailable()
+    return amounts[PositionSide.LONG], amounts[PositionSide.SHORT]
 
 
 def position_trade_id(row):

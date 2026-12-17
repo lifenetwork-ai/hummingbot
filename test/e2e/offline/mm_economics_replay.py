@@ -30,6 +30,8 @@ QUANTUM, CONTRACT = D('.000001'), D('.01')
 
 
 class LocalConnector:
+    position_mode = PositionMode.HEDGE
+
     def __init__(self, name, provider):
         self.name, self.provider = name, provider
         self.is_trading_required = True
@@ -41,7 +43,25 @@ class LocalConnector:
                               for pair in ('LIFE-USDT', 'BTC-USDT', 'ETH-USDT', 'AVAX-USDT')}
 
     async def _fetch_account_position_mode(self):
-        return PositionMode.HEDGE
+        return self.position_mode
+
+    def position_evidence_is_current(self, pair):
+        # Both legs are read synchronously from this tick's simulated ledger.
+        return pair == 'LIFE-USDT'
+
+    @property
+    def position_snapshot_times(self):
+        return {'LIFE-USDT': self.provider.time()}
+
+    @property
+    def position_absence_times(self):
+        return {('LIFE-USDT', leg): self.provider.time()
+                for side, leg in (('BUY', PositionSide.LONG), ('SELL', PositionSide.SHORT))
+                if not self.provider.wallet.holds[side].net_amount_base}
+
+    @property
+    def position_observations(self):
+        return {key: dict(observed_at=self.provider.time(), margin_mode='cross') for key in self.account_positions}
 
     async def _set_trading_pair_leverage(self, *_):
         return True, ''

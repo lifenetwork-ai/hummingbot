@@ -23,7 +23,7 @@ def instruments(size='.1'):
 
 
 def position(amount='6'):
-    return dict(instId='LIFE-USDT-SWAP', posSide='long', pos=amount, avgPx='100', lever='2', upl='0')
+    return dict(instId='LIFE-USDT-SWAP', posSide='long', mgnMode='cross', pos=amount, avgPx='100', lever='2', upl='0')
 
 
 @pytest.mark.asyncio

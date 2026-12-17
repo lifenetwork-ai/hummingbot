@@ -276,7 +276,8 @@ async def test_perpetual_send_gate_reserves_partial_until_cross_position_catches
     host.hb.trading_core.strategy.controllers = {cid: controller}
     controller.market_data_provider.time.return_value = 1002
     leg = 'long' if side == TradeType.BUY else 'short'
-    connector.position_observations = {leg: dict(observed_at=1002, margin_mode='cross')}
+    connector.position_observations = {
+        key: dict(observed_at=1002, margin_mode='cross') for key in connector.account_positions}
     connector.position_update_ms = {leg: 1000000}
     assert fill(state.order, '20', '200')
     state.order.current_state = OrderState.CANCELED
@@ -291,7 +292,7 @@ async def test_perpetual_send_gate_reserves_partial_until_cross_position_catches
         assert not host.mm_runtime_order_ready(connector, replacement.order)
         assert host.mm_readiness_reason == 'exposure_limit'
         assert old.status == RunnableStatus.SHUTTING_DOWN
-        observe_account(connector, connector.name, (1200, 0) if side == TradeType.BUY else (0, 1200))
+        observe_account(connector, connector.name, (1200, 0) if side == TradeType.BUY else (0, 1200), at=1002)
         connector.position_update_ms[leg] = 1002000
         await old.control_task()
         assert old.status == RunnableStatus.TERMINATED

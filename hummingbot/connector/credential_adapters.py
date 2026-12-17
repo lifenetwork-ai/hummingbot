@@ -134,7 +134,7 @@ class OKXCredentialAdapter:
             if len(response["data"]) > 1000:
                 raise CredentialAdapterError("cleanup_scope_limit", status=409)
             try:
-                rows = validate_position_rows(response["data"])
+                rows = validate_position_rows(response["data"], position_mode=getattr(connector, "position_mode", None))
             except ValueError:
                 raise CredentialAdapterError("cleanup_position_invalid", status=409) from None
             positions = {}

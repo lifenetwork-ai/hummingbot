@@ -35,7 +35,7 @@ CASES = [
 ]
 
 
-def observe_account(connector, connector_name, amounts):
+def observe_account(connector, connector_name, amounts, *, at=1000):
     """Supply authoritative external balances/hedge legs; never net long/short."""
     long, short = map(Decimal, amounts)
     connector.get_balance.side_effect = lambda asset: long if asset == 'LIFE' else Decimal('10000')
@@ -45,6 +45,7 @@ def observe_account(connector, connector_name, amounts):
             'long': SimpleNamespace(trading_pair='LIFE-USDT', position_side=PositionSide.LONG, amount=long),
             'short': SimpleNamespace(trading_pair='LIFE-USDT', position_side=PositionSide.SHORT, amount=-short),
         }
+        connector.position_observations = {key: dict(margin_mode='cross', observed_at=at) for key in connector.account_positions}
 
 
 def fill(order, trade_id, amount):

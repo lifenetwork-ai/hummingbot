@@ -41,6 +41,39 @@ an empty bootstrap. Unmanaged upstream strategies retain explicit YAML position
 override behavior. Changing the YAML seed does not repair existing MM exposure;
 use the reviewed recovery procedure in [PostgreSQL operations](postgres-runtime.md).
 
+### Managed hedge position checks
+
+Every managed OKX perpetual entry requires fresh evidence for both LONG and
+SHORT. A missing cross leg needs a recent signed account read proving its
+absence. This applies even with inventory reduction disabled. The position
+worker requests a refresh through the native account reader halfway through
+the freshness window. Quote and send checks use local evidence only.
+
+The lifecycle tests enforce the following acceptance criteria.
+
+- A malformed update cannot erase known exposure or confirm a fill. A read
+  already in flight when a margin identity becomes invalid cannot prove the
+  account flat. A subsequent valid signed read can restore admission.
+- Duplicate legs in a snapshot and net rows on a hedge account cannot verify
+  the position. Trading, startup, admin reconciliation and Recovery must
+  agree on the quantity of a valid cross leg.
+- Stale evidence blocks queued BUY and SELL entries before submission. A
+  completed entry waiting for account confirmation keeps its reservation
+  while working quotes can be withdrawn. Isolated exposure counts toward
+  opening limits and cannot fund a cross close.
+
+The connector and strategy V2 test suites run these checks in CI. For a
+focused local run use
+
+```sh
+python -m pytest -q \
+  test/hummingbot/connector/derivative/okx_perpetual/test_position_lifecycle.py \
+  test/hummingbot/connector/derivative/okx_perpetual/test_position_boundaries.py \
+  test/hummingbot/strategy_v2/controllers/test_entry_quote_preparation.py \
+  test/hummingbot/strategy_v2/controllers/test_filled_entry_handoff.py \
+  test/hummingbot/strategy_v2/controllers/test_reduction_controller.py
+```
+
 ## Opt-in perpetual inventory reduction
 
 Managed OKX HEDGE/CROSS sessions can select this YAML policy:
@@ -82,11 +115,9 @@ with effect, target leg, owned/venue/reserved/available quantity and freshness.
 Reasons such as `reduction_price_not_profitable`, `reduction_fee_unavailable`,
 `reduction_reserved` and `reduction_dust` explain waiting; none authorizes an
 automatic taker exit. Unsupported rollback must reject an enabled stored policy.
-The position worker wakes the native serialized account reader when its full
-snapshot exceeds half the configured freshness budget. This also keeps an
-absent hedge leg known while private WebSocket traffic remains healthy. Failed
-reads cannot renew evidence; `reduction_position_unavailable` waits for verified
-data. Quote and transport checks do not perform that network read.
+Failed reads cannot renew [position evidence](#managed-hedge-position-checks).
+When `reduction_position_unavailable` appears, the controller is waiting for
+verified data.
 See the [implementation and qualification checklist](plans/MM_PERPETUAL_REDUCTION_QUOTE_TDD_PLAN.md)
 before activation; local tests alone do not close Demo or release gates.
 

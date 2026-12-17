@@ -16,7 +16,7 @@ from hummingbot.cli import profile_switch
 from hummingbot.cli.service import ServiceHost
 from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.client.config.runtime_config import RuntimeSettings
-from hummingbot.core.data_type.common import PositionAction
+from hummingbot.core.data_type.common import PositionAction, PositionMode, PositionSide
 from hummingbot.core.data_type.order_book import OrderBook
 from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
@@ -56,6 +56,10 @@ async def setup_host():
         connector.account_positions = {}
         connector.get_balance.return_value = Decimal("1000")
         connector.get_available_balance.return_value = Decimal("1000")
+    swap = connectors['okx_perpetual']
+    swap.position_mode = PositionMode.HEDGE
+    swap.position_absence_times = {(pair, side): 1000 for pair in prices for side in (PositionSide.LONG, PositionSide.SHORT)}
+    swap.position_observations = {}
     provider.get_connector_with_fallback.side_effect = connectors.__getitem__
     configs = catalogue.controller_configs("follow_market", "both", None)
     controllers = {}

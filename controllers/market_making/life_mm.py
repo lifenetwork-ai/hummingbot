@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_valid
 
 from controllers.market_making import pmm_simple
 from hummingbot.connector.okx_order_status import price_recently_rejected
+from hummingbot.connector.okx_position_evidence import PositionEvidenceUnavailable
 from hummingbot.core.balance_verifier import BalanceVerifier, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -238,6 +239,14 @@ class LifeMMConfig(pmm_simple.PMMSimpleConfig):
     @property
     def triple_barrier_config(self):
         return super().triple_barrier_config.model_copy(update={"open_order_type": OrderType.LIMIT_MAKER})
+
+
+def _filled_entry(executor):
+    info = getattr(executor, 'custom_info', None)
+    if not isinstance(info, dict) or info.get('entry_order_filled') is not True or executor.config.type != 'position_executor':
+        return False
+    barriers = executor.config.triple_barrier_config
+    return all(getattr(barriers, field) is None for field in ('stop_loss', 'take_profit', 'time_limit', 'trailing_stop'))
 
 
 class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
@@ -933,15 +942,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         """Value inventory and size proposals together, after preparation and before queue I/O."""
         self._refresh_cycle()
         report_ready = self.executors_update_event.is_set()
-        if (self._control_error or not self._session_admitted or not self.market_data_provider.ready or not self.processed_data["ready"]
-                or (not report_ready and not self.exposure_within_caps()
-                    and not (self.reduction_enabled and self.reduction_ready()))):
+        unavailable = (self._control_error or not self._session_admitted or not self.market_data_provider.ready
+                       or not self.processed_data["ready"])
+        if unavailable or (not report_ready and not self.exposure_within_caps()
+                           and not (self.reduction_enabled and self.reduction_ready())):
             self._reset_quote_diagnostics()
             reason = self._quote_readiness_reason() or 'inventory_limit'
             trace_reason = ('own_depth_recovering' if self._quote_guard.recovering_own_depth
                             and reason in ('market_price_unavailable', 'guard_recovering') else None)
             self._quote_reason(reason, trace_reason=trace_reason)
-            return self.stop_quote_actions()
+            return self.stop_quote_actions(wait_for_account=not unavailable)
         elif report_ready:
             return self.determine_executor_actions()
         else:
@@ -977,7 +987,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if revision is not None and event.revision != revision:
             event.set()
 
-    def stop_quote_actions(self):
+    def stop_quote_actions(self, *, wait_for_account=False):
         active = {executor.id for executor in self.executors_info if executor.is_active}
         if self.reduction_enabled:
             try:
@@ -986,6 +996,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             except (ValueError, ArithmeticError, TypeError, AttributeError):
                 pass
         self._stops_requested.intersection_update(active)
+        if wait_for_account:
+            # A completed entry has no resting quote to withdraw. Keep its
+            # reservation until the normal account-confirmed handoff.
+            active.difference_update(e.id for e in self.executors_info if e.is_active and _filled_entry(e))
         actions = [StopExecutorAction(controller_id=self.config.id, executor_id=executor_id, keep_position=True)
                    for executor_id in active - self._stops_requested]
         self._stops_requested.update(active)
@@ -1008,20 +1022,21 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             except (ValueError, ArithmeticError, AttributeError, TypeError) as error:
                 self._reset_quote_diagnostics()
                 self._quote_reason(str(error) if str(error).startswith('reduction_') else 'reduction_basis_unavailable')
-                return self.stop_quote_actions()
+                return self.stop_quote_actions(wait_for_account=isinstance(error, PositionEvidenceUnavailable))
         exposure, within_caps = None, False
-        inventory_reason = 'inventory_limit'
+        basis_unavailable = False
         if self._session_admitted and self.processed_data.get("ready"):
             try:
                 exposure = self._exposure()
                 within_caps = self._within_caps(*exposure)
             except (ValueError, ArithmeticError, TypeError):
-                inventory_reason = 'inventory_basis_unavailable'
+                basis_unavailable = True
         if not within_caps:
+            inventory_reason = 'inventory_basis_unavailable' if basis_unavailable else 'inventory_limit'
             self._reset_quote_diagnostics()
             readiness = self._quote_readiness_reason()
             self._quote_reason(readiness or 'inventory_limit', trace_reason=readiness or inventory_reason)
-            return self.stop_quote_actions()
+            return self.stop_quote_actions(wait_for_account=basis_unavailable)
         completed = self._completed_entry_actions()
         refresh = completed + self._defense_refresh_actions()
         if refresh or (self._spread_policy.defense is not None and self._stops_requested):
@@ -1050,14 +1065,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         for executor in self.executors_info:
             if not executor.is_active or executor.id in self._stops_requested:
                 continue
-            info = getattr(executor, 'custom_info', None)
-            if not isinstance(info, dict) or info.get('entry_order_filled') is not True:
+            if not _filled_entry(executor):
                 continue
-            if executor.config.type != 'position_executor':
-                continue
-            barriers = executor.config.triple_barrier_config
-            if any(getattr(barriers, field) is not None for field in ('stop_loss', 'take_profit', 'time_limit', 'trailing_stop')):
-                continue
+            info = executor.custom_info
             stamp = info.get('entry_order_last_fill_timestamp')
             if not self._entry_account_covers_fill(executor, stamp, info.get('entry_fill_received_ns', 0),
                                                    info.get('entry_fill_trade_id')):
@@ -1172,17 +1182,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def _calculate_exposure(self, *, exclude_id=None):
         if self.reduction_enabled:
             return self._reduction_exposure()
-        connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         if self.config.connector_name == "okx":
+            connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
             long = admission_balance(connector, self.config.trading_pair.split("-")[0],
                                      connectors=self.market_data_provider.connectors).spot_inventory()
             short = Decimal("0")
         else:
-            self._require_position_evidence(connector)
-            positions = [position for position in connector.account_positions.values()
-                         if position.trading_pair == self.config.trading_pair]
-            long = sum((abs(position.amount) for position in positions if position.position_side == PositionSide.LONG), Decimal("0"))
-            short = sum((abs(position.amount) for position in positions if position.position_side == PositionSide.SHORT), Decimal("0"))
+            long, short = self._reduction_venue(include_isolated=True)
         # Reserve each active entry through cancellation/hold. is_trading becomes
         # true on the first partial fill, while the remainder can still fill and
         # account updates may lag. Counting its full amount is conservative until
@@ -1636,6 +1642,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         await super().on_start()
         if self.reduction_enabled:
             self._reduction_fee_task = asyncio.create_task(self.poll_reduction_fees(), name='mm-reduction-fees')
+        if self.config.connector_name == 'okx_perpetual':
             self._reduction_position_task = asyncio.create_task(self.poll_reduction_positions(), name='mm-reduction-positions')
         self._startup_stage = "ready"
 

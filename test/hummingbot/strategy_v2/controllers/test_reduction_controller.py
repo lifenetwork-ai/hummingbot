@@ -683,3 +683,20 @@ def test_reduction_proposal_reads_one_snapshot_and_dispatch_reads_again(levels, 
     connector.get_available_balance.side_effect = lambda _: D(0)
     assert controller.prepare_reduction_quote(closes[0]) is None
     assert source.call_count == 2
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_stale_position_withdraws_working_peer_but_retains_completed_entry(side):
+    controller, connector, state = maker()
+    configs = [a.executor_config.model_copy(update={'controller_id': controller.config.id})
+               for a in controller.create_actions_proposal()]
+    assert len(configs) == 2
+    state[0] = replace(state[0], executors=tuple(ExecutorQuoteState(c, RunnableStatus.RUNNING, False) for c in configs))
+    controller.executors_info = [
+        SimpleNamespace(id=c.id, config=c, is_active=True, custom_info=dict(entry_order_filled=c.side == side))
+        for c in configs
+    ]
+    connector.position_absence_times.clear()
+    stops = controller.determine_executor_actions()
+    assert {a.executor_id for a in stops} == {c.id for c in configs if c.side != side}
+    assert controller._stops_requested == {c.id for c in configs if c.side != side}

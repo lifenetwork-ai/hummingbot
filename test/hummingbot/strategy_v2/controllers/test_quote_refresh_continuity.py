@@ -30,6 +30,9 @@ async def resting_pair(monkeypatch, connector_name, side):
     state.orchestrator.active_executors[state.controller.config.id].append(peer)
     state.peer, state.peer_order = peer, order
     state.controller.market_data_provider.time.return_value = 1061
+    if connector_name == 'okx_perpetual':
+        for observation in state.connector.position_observations.values():
+            observation['observed_at'] = 1061
     state.strategy.current_timestamp = 1061
     state.controller.executors_info = [state.executor.executor_info, peer.executor_info]
     return state

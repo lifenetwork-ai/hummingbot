@@ -19,6 +19,7 @@ from hummingbot.connector.okx_account_observations import (
     shared_account_identity,
     signed_after_frame,
 )
+from hummingbot.connector.okx_position_evidence import position_is_fresh
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import current_balance_samples
 
@@ -448,7 +449,7 @@ class BalanceVerifier:
             return False
         key = keys[0]
         stamp = connector.position_observations[key].get('observed_at')
-        if not _timestamp(stamp) or stamp < fill_at or not 0 <= now - stamp <= max_age:
+        if not position_is_fresh(stamp, now, max_age) or stamp < fill_at:
             return False
         native_ms = connector.position_update_ms.get(key)
         fill_ms = _venue_ms(fill_at)

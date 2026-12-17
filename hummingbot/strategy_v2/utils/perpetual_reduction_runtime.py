@@ -7,8 +7,9 @@ from dataclasses import dataclass, replace
 from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Optional, Tuple
 
+from hummingbot.connector.okx_position_evidence import position_is_fresh, verified_hedge_amounts
 from hummingbot.connector.okx_reduction_fee import FEE_POLL_SECONDS, FeeObservation, read_reduction_fee
-from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.order_submission_guard import recovery_side_permitted
 from hummingbot.strategy_v2.executors.data_types import ExecutorConfigBase
@@ -133,17 +134,16 @@ class PerpetualReductionMixin:
         does not keep that snapshot fresh: native backup reads can be 120s apart.
         Reuse its coalescing event rather than start a second competing reader.
         """
-        if not self.reduction_enabled:
+        if self.config.connector_name != 'okx_perpetual':
             return False
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         stamp = connector.position_snapshot_times.get(self.config.trading_pair)
         now = self.market_data_provider.time()
         if not isinstance(now, (int, float)) or isinstance(now, bool) or not math.isfinite(now):
             raise ValueError('reduction_position_unavailable')
-        if (isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(stamp)
-                and 0 <= now - stamp <= float(self.config.max_data_age_seconds) / 2):
+        if position_is_fresh(stamp, now, self.config.max_data_age_seconds / 2):
             try:
-                self._reduction_venue()
+                self._reduction_venue(include_isolated=True)
             except (ValueError, ArithmeticError, AttributeError, TypeError):
                 pass  # A newer WS event may have invalidated a leg's evidence.
             else:
@@ -218,51 +218,10 @@ class PerpetualReductionMixin:
     def _reduction_configs(self, state):
         return [row.config for row in state.executors if not row.applied] + list(self._reduction_queued.values())
 
-    def _require_position_evidence(self, connector):
-        # An isolated push awaiting metadata is not yet in account_positions.
-        # Cross-only closes can still use independently verified cross legs.
-        verify = getattr(connector, 'position_evidence_is_current', None)
-        if verify is not None and not verify(self.config.trading_pair):
-            raise ValueError('reduction_position_unavailable')
-
     def _reduction_venue(self, *, include_isolated=False):
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-        if include_isolated:
-            self._require_position_evidence(connector)
-        if connector.position_mode != PositionMode.HEDGE:
-            raise ValueError('reduction_position_unavailable')
-        now = self.market_data_provider.time()
-
-        def fresh(stamp):
-            return (isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(stamp)
-                    and 0 <= now - stamp <= self.config.max_data_age_seconds)
-
-        amounts = []
-        for leg in (PositionSide.LONG, PositionSide.SHORT):
-            cross, isolated = None, ZERO
-            for key, position in connector.account_positions.items():
-                if position.trading_pair != self.config.trading_pair or position.position_side != leg:
-                    continue
-                observation = connector.position_observations.get(key)
-                if not isinstance(observation, dict):
-                    raise ValueError('reduction_position_unavailable')
-                mode = observation.get('margin_mode')
-                if mode == 'isolated' and not include_isolated:
-                    continue  # A cross CLOSE can use only its own margin mode.
-                if (mode not in ('cross', 'isolated') or not fresh(observation.get('observed_at'))
-                        or not position.amount.is_finite() or (leg == PositionSide.LONG and position.amount < 0)
-                        or (leg == PositionSide.SHORT and position.amount > 0)):
-                    raise ValueError('reduction_position_unavailable')
-                if mode == 'isolated':
-                    isolated += abs(position.amount)
-                elif cross is None:
-                    cross = abs(position.amount)
-                else:
-                    raise ValueError('reduction_position_unavailable')
-            if cross is None and not fresh(connector.position_absence_times.get((self.config.trading_pair, leg))):
-                raise ValueError('reduction_position_unavailable')
-            amounts.append((cross or ZERO) + isolated)
-        return tuple(amounts)
+        return verified_hedge_amounts(connector, self.config.trading_pair, self.market_data_provider.time(),
+                                      self.config.max_data_age_seconds, include_isolated=include_isolated)
 
     @staticmethod
     def _close_reservation(config):

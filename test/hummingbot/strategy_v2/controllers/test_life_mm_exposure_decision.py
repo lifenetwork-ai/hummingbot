@@ -62,6 +62,7 @@ async def test_decisions_and_public_risk_checks_do_not_reuse_a_previous_snapshot
             from hummingbot.core.data_type.common import PositionSide
             connector.account_positions = {'long': SimpleNamespace(
                 trading_pair='LIFE-USDT', position_side=PositionSide.LONG, amount=Decimal('1800'))}
+            connector.position_observations = {'long': dict(observed_at=1000, margin_mode='cross')}
         assert not controller.exposure_within_caps()
         stops = controller.determine_executor_actions()
         assert len(stops) == 6 and all(isinstance(action, StopExecutorAction) and action.keep_position for action in stops)

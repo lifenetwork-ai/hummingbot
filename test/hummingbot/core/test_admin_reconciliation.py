@@ -218,8 +218,8 @@ async def test_perpetual_comparison_uses_contract_metadata_and_keeps_both_legs_w
 
     async def read(path_url, **kwargs):
         return {"code": "0", "data": [] if path_url.endswith("orders-pending") else [
-            dict(instId="LIFE-USDT-SWAP", posSide="long", pos="60"),
-            dict(instId="LIFE-USDT-SWAP", posSide="short", pos="40")]}
+            dict(instId="LIFE-USDT-SWAP", posSide="long", pos="60", mgnMode="cross"),
+            dict(instId="LIFE-USDT-SWAP", posSide="short", pos="40", mgnMode="cross")]}
     connector._api_get = AsyncMock(side_effect=read)
     snapshot = dict(truncated=False, orders=[], fills=[])
     result = await check_market(connector, "perpetual", snapshot, ReconciliationRequest(),

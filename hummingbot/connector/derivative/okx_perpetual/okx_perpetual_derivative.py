@@ -55,6 +55,8 @@ from hummingbot.connector.okx_order_terms import order_payload
 from hummingbot.connector.okx_position_evidence import (
     HedgeQuantityConflict,
     PositionState,
+    position_contracts,
+    position_identity,
     position_trade_id,
     swap_position_rows,
 )
@@ -916,7 +918,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
     def _position_key(self, pair, side, row):
         key = self._perpetual_trading.position_key(pair, side)
         if row.get('mgnMode') == 'isolated':
-            return f"{key}:isolated:{row.get('posId') or row.get('ccy') or ''}"
+            return f"{key}:isolated:{row['posId']}"
         return key
 
     def _accept_position_time(self, key, row, *, raced=False, complete=False):
@@ -1012,7 +1014,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         if position_msg.get("posSide") == "net":
             position_side = PositionSide.LONG if Decimal(position_msg["pos"]) > 0 else PositionSide.SHORT
         else:
-            position_side = PositionSide.LONG if position_msg.get("posSide") == "long" else PositionSide.SHORT
+            position_side = {'long': PositionSide.LONG, 'short': PositionSide.SHORT}[position_msg['posSide']]
         return position_side
 
     def get_position_amount(self, position_msg: Dict[str, Any], trading_pair: str) -> Decimal:
@@ -1021,9 +1023,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         Notional changes with valuation and avgPx can be zero/empty, neither is a
         quantity source. Missing instrument metadata must not invent exposure.
         """
-        contracts = Decimal(position_msg["pos"])
-        if not contracts.is_finite():
-            raise ValueError(f"Invalid position contracts for {trading_pair}")
+        contracts = position_contracts(position_msg)
         if contracts == 0:
             return s_decimal_0
         contract_size = self._contract_sizes.get(trading_pair)
@@ -1058,9 +1058,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             changed = ((PositionSide.LONG if side == 'long' else PositionSide.SHORT,)
                        if self.position_mode == PositionMode.HEDGE
                        else (PositionSide.LONG, PositionSide.SHORT))
-            keys = {leg: self._position_key(trading_pair, leg, position_msg) for leg in changed}
             try:
+                position_identity(position_msg)
+                keys = {leg: self._position_key(trading_pair, leg, position_msg) for leg in changed}
                 if trading_pair in self._position_state.rechecks:
+                    position_contracts(position_msg)
                     self._retain_pending_position(trading_pair, keys.values(), position_msg)
                     return
                 for leg, key in keys.items():

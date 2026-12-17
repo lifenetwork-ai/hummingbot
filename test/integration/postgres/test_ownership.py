@@ -1505,7 +1505,8 @@ def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, 
         requests.append(request['params'])
         if fault.startswith('outside_'):
             outside_position = {'outside_scope': '2', 'outside_flat': '0', 'outside_malformed': 'NaN'}[fault]
-            rows = [{'instId': 'ETH-USDT-SWAP', 'pos': outside_position}] if 'instId' not in request['params'] else []
+            outside = dict(instId='ETH-USDT-SWAP', pos=outside_position, posSide='long', mgnMode='cross')
+            rows = [outside] if 'instId' not in request['params'] else []
             return {'code': '0', 'data': rows}
         if reads == 1:
             if fault == 'temporary':

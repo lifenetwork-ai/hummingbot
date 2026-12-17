@@ -151,17 +151,7 @@ class OKXAccountPolling:
         code = str(response.get('code')) if isinstance(response, dict) else None
         if code == OKX_RATE_LIMIT_CODE:
             raise OKXRateLimitError('OKX rate limited the position snapshot.')
-        rows = []
-        for row in swap_position_rows(response):
-            try:
-                instrument = row['instId']
-                amount = Decimal(str(row['pos']))
-                if not isinstance(instrument, str) or not instrument or not amount.is_finite():
-                    raise ValueError()
-            except (KeyError, ArithmeticError, ValueError, TypeError):
-                raise ValueError('OKX SWAP position snapshot is invalid.') from None
-            rows.append((instrument, amount, row))
-        return rows
+        return [(row['instId'], Decimal(str(row['pos'])), row) for row in swap_position_rows(response)]
 
     async def _update_order_status(self):
         tracker = self._order_tracker
