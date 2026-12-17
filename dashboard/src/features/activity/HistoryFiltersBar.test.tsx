@@ -93,6 +93,8 @@ describe('HistoryFiltersBar', () => {
       const eventTypeSelect = screen.getByLabelText(/Event Type/i)
       fireEvent.change(eventTypeSelect, { target: { value: 'session_created' } })
       expect(onChange).toHaveBeenCalledWith({ event_type: 'session_created' })
+      fireEvent.change(eventTypeSelect, { target: { value: 'recovery_session_linked' } })
+      expect(onChange).toHaveBeenCalledWith({ event_type: 'recovery_session_linked' })
 
       const sourceSelect = screen.getByLabelText(/Source/i)
       fireEvent.change(sourceSelect, { target: { value: 'observer' } })

@@ -11,8 +11,6 @@ export function useHistoryController(options: { active: 'events' | 'commands' | 
   const { identity } = useAuth()
   const canRead = identity?.permissions.read === true
   const [filters, setFilters] = useState({ commands: { limit: DEFAULT_HISTORY_PAGE_SIZE } as CommandFilters, events: { limit: DEFAULT_HISTORY_PAGE_SIZE } as EventFilters })
-  // Session selection is not exposed in the events filter until the backend offers a
-  // server-side session search; the timeline always tracks the current session.
   const sessionId = options.currentSessionId
   const validation = { commands: validateHistoryFilters(filters.commands), events: validateHistoryFilters(filters.events) }
   const events = useSessionEvents(sessionId, filters.events, { enabled: canRead && options.active === 'events' && validation.events.valid })

@@ -13,6 +13,7 @@ export const completionStatus: ReadResponse<'getRuntimeStatus'> = { ...contextSt
   operator: { state: 'waiting', label: 'Inventory restriction', detail: 'Spot BUY is restricted; SELL observation remains independent.', next_action: 'wait' },
   session: { id: 'completion-session', generation: 3, profile_id: 'follow_market', status: 'running', started_at: observedAt, expires_at: null,
     step_index: 2, step_expires_at: '2026-11-11T00:02:00Z', config_hash: 'config-pinned', anchors: {},
+    started_by_recovery: false, stopped_by_recovery: false, recovery_previous_session_id: null, recovery_next_session_id: null,
     request: { duration_mode: 'until_stopped', duration_seconds: null, selection: 'random', market_mode: 'both', profile_id: null, profile_ids: ['follow_market'], references: null, step_duration_seconds: 120 } },
   markets: [{ market: 'spot', connector: 'okx', pair: 'LIFE-USDT', base_asset: 'LIFE', quote_asset: 'USDT', admitted: false, ready: false, reason: 'inventory_restricted', inventory_reduction: null, reference_price: '0.1', quote_guard: null, spread_policy: null,
     inventory_skew: { state: 'active', scope: 'account_cash', target_base_pct: null, range_mode: null, inventory_range_pct: null, balance_observed_at: observedAt, evaluated_at: observedAt, base_cash: '0.000000001', cash_quote: '2.500001', base_pct: null, buy_multiplier: '0.1', sell_multiplier: '1', budget_scale: '0.5', valuation_price: '0.1', reason_code: 'inventory_restricted' } }],
@@ -30,7 +31,10 @@ const liquidity: ReadResponse<'getLiquidity'> = { session_id: 'completion-sessio
 const source = <T>(data: T, phase: Source<T>['phase'] = 'ready'): Source<T> => ({ data, phase, error: phase === 'error' ? new Error('source unavailable') : null, refreshing: false })
 export const completionOverview = deriveOverview({ status: source(completionStatus), balances: source(balances), positions: source(positions), liquidity: source(liquidity) })
 export const completionStaleOverview = deriveOverview({ status: source(completionStatus, 'error'), balances: source(balances), positions: source(positions), liquidity: source(liquidity) })
-export const completionConfiguration = buildConfigurationReview(pageProfiles, { catalogue: { ...pageProfiles.catalogue, max_total_amount_quote: '9007199254740993.000001' }, catalogue_hash: 'catalogue-pinned', config_hash: 'config-pinned', session_id: 'completion-session', profile_id: 'follow_market', profile_context: 'at_creation', source: 'session_created_event', legacy_overrides: [], request: completionStatus.session!.request })
+export const completionConfiguration = buildConfigurationReview(pageProfiles, { catalogue: { ...pageProfiles.catalogue, max_total_amount_quote: '9007199254740993.000001' }, catalogue_hash: 'catalogue-pinned', config_hash: 'config-pinned', session_id: 'completion-session', profile_id: 'follow_market', profile_context: 'at_creation', source: 'session_created_event', legacy_overrides: [],
+  started_by_recovery: false, stopped_by_recovery: false, recovery_previous_session_id: null, recovery_next_session_id: null,
+  request: completionStatus.session!.request,
+})
 export const completionRecoveryComparison = buildRecoveryComparison([{ id: 'repair-1', controller_id: 'controller-1', connector: 'okx_perpetual', pair: 'LIFE-USDT', valuation_basis: 'reconstructed_average_entry_not_live_pnl',
   before: { side: 'BUY', amount: '1.00000001', breakeven_price: '0.1', cum_fees_quote: '0.000001', realized_pnl_quote: '-25', unrealized_pnl_quote: '-1', volume_traded_quote: '50.000000001' },
   after: { side: 'BUY', amount: '1.00000001', breakeven_price: '0.2', cum_fees_quote: '0.000001', realized_pnl_quote: '0', unrealized_pnl_quote: '0', volume_traded_quote: '50.000000001' },

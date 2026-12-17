@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate, useSearch } from '@tanstack/react-router'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { Clock, GitCompare, Terminal } from 'lucide-react'
 import { HistoryUnit } from '../features/history/HistoryUnit'
 import { AuditUnit } from '../features/audit/AuditUnit'
@@ -24,6 +24,8 @@ export function ActivityPage() {
   }
 
   const currentSessionId = status.data?.observed_session?.id || status.data?.session?.id || ''
+
+  const viewedSessionId = activeTab === 'events' ? search.session_id || currentSessionId : currentSessionId
 
   const auditTabRef = useRef<HTMLButtonElement>(null)
   const focusAudit = useRef(false)
@@ -94,7 +96,18 @@ export function ActivityPage() {
           </nav>
         </div>
 
-        <HistoryUnit active={historyMode} currentSessionId={currentSessionId || undefined} onAuditForOperation={auditForOperation} />
+        {historyMode === 'events' && viewedSessionId && viewedSessionId !== currentSessionId && (
+          <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-app-muted">
+            <span>Viewing session</span>
+            <CopyableId id={viewedSessionId} copyLabel="Copy viewed session ID" />
+            {currentSessionId && (
+              <Link to="/activity" search={{ tab: 'events' }} className="text-app-action underline">
+                View current session
+              </Link>
+            )}
+          </div>
+        )}
+        <HistoryUnit active={historyMode} sessionId={viewedSessionId || undefined} onAuditForOperation={auditForOperation} />
         {/* Tab content */}
         <ReconciliationUnit active={activeTab === 'reconciliation'} onViewSessionEvents={() => selectTab('events')} />
 

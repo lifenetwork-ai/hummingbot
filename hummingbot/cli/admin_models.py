@@ -162,7 +162,14 @@ class CommandsPage(APIModel):
     next_cursor: Optional[str]
 
 
-class SessionSummary(APIModel):
+class SessionRecoveryHistory(APIModel):
+    started_by_recovery: bool = False
+    stopped_by_recovery: bool = False
+    recovery_previous_session_id: Optional[str] = None
+    recovery_next_session_id: Optional[str] = None
+
+
+class SessionSummary(SessionRecoveryHistory):
     id: str
     request: MMSessionRequest
     config_hash: str
@@ -208,7 +215,7 @@ class ProfilesResponse(APIModel):
     process_identity: Optional[RuntimeIdentity] = None
 
 
-class SessionConfigurationResponse(APIModel):
+class SessionConfigurationResponse(SessionRecoveryHistory):
     session_id: str
     source: Literal["current_session", "session_created_event"]
     profile_id: str
@@ -226,7 +233,7 @@ class ReferenceAnchors(APIModel):
     sources: Dict[str, Decimal]
 
 
-class SessionState(APIModel):
+class SessionState(SessionRecoveryHistory):
     id: str
     request: MMSessionRequest
     config_hash: str

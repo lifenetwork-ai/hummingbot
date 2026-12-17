@@ -5121,6 +5121,16 @@ export interface components {
             profile_context: "current" | "at_creation";
             /** Profile Id */
             profile_id: string;
+            /**
+             * Recovery Next Session Id
+             * @default null
+             */
+            recovery_next_session_id: string | null;
+            /**
+             * Recovery Previous Session Id
+             * @default null
+             */
+            recovery_previous_session_id: string | null;
             request: components["schemas"]["MMSessionRequestOutput"];
             /** Session Id */
             session_id: string;
@@ -5129,6 +5139,16 @@ export interface components {
              * @enum {string}
              */
             source: "current_session" | "session_created_event";
+            /**
+             * Started By Recovery
+             * @default false
+             */
+            started_by_recovery: boolean;
+            /**
+             * Stopped By Recovery
+             * @default false
+             */
+            stopped_by_recovery: boolean;
         };
         /** SessionState */
         SessionStateOutput: {
@@ -5146,9 +5166,24 @@ export interface components {
             id: string;
             /** Profile Id */
             profile_id: string;
+            /**
+             * Recovery Next Session Id
+             * @default null
+             */
+            recovery_next_session_id: string | null;
+            /**
+             * Recovery Previous Session Id
+             * @default null
+             */
+            recovery_previous_session_id: string | null;
             request: components["schemas"]["MMSessionRequestOutput"];
             /** Started At */
             started_at: string | null;
+            /**
+             * Started By Recovery
+             * @default false
+             */
+            started_by_recovery: boolean;
             /**
              * Status
              * @enum {string}
@@ -5158,6 +5193,11 @@ export interface components {
             step_expires_at: string | null;
             /** Step Index */
             step_index: number;
+            /**
+             * Stopped By Recovery
+             * @default false
+             */
+            stopped_by_recovery: boolean;
         };
         /** SessionSummary */
         SessionSummaryOutput: {
@@ -5183,7 +5223,22 @@ export interface components {
             last_event_at: string;
             /** Profile Id */
             profile_id: string;
+            /**
+             * Recovery Next Session Id
+             * @default null
+             */
+            recovery_next_session_id: string | null;
+            /**
+             * Recovery Previous Session Id
+             * @default null
+             */
+            recovery_previous_session_id: string | null;
             request: components["schemas"]["MMSessionRequestOutput"];
+            /**
+             * Started By Recovery
+             * @default false
+             */
+            started_by_recovery: boolean;
             /**
              * State Source
              * @enum {string}
@@ -5194,6 +5249,11 @@ export interface components {
              * @enum {string}
              */
             status: "preparing" | "running" | "stopping" | "stopped" | "expired" | "replaced" | "unknown";
+            /**
+             * Stopped By Recovery
+             * @default false
+             */
+            stopped_by_recovery: boolean;
         };
         /** SessionsPage */
         SessionsPageOutput: {

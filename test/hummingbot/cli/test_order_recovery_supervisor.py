@@ -195,7 +195,7 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
     requests = []
 
     async def handle(request):
-        requests.append((request.headers['Idempotency-Key'], await request.json()))
+        requests.append((request.headers['Idempotency-Key'], request.headers['X-Order-Recovery-Command'], await request.json()))
         if len(requests) == 1:
             request.transport.abort()
         return web.json_response(dict(id='original'), status=202)
@@ -211,7 +211,8 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
     app.router.add_post('/api/v1/admin/commands', handle)
     async with TestServer(app) as server:
         host = SimpleNamespace(settings=SimpleNamespace(bot_id='bot', port=server.port), stop=asyncio.Event(),
-                               revision='revision', admin_settings=SimpleNamespace(username='test', password='test'))
+                               revision='revision', order_recovery_command_token='test-token',
+                               admin_settings=SimpleNamespace(username='test', password='test'))
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(order_recovery_supervisor.supervise(host, 'live'), 5)
     assert len(requests) == 2 and requests[0] == requests[1]

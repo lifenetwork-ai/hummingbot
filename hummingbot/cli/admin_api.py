@@ -409,7 +409,7 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
             raise APIUnavailable("Control store is not ready")
         token = _STATUS_READ_TIMING.set(timing)
         try:
-            row = await self.run_database(self.host.store.read, publication=True)
+            row = await self.run_database(self.host.store.read, publication=True, include_session_recovery=True)
         except (SQLAlchemyError, asyncio.TimeoutError):
             if not hasattr(self.host, "service_status"):
                 raise APIUnavailable("Control store is unavailable") from None
@@ -425,6 +425,8 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
         age = float(row["heartbeat_age_s"]) if row.get("heartbeat_age_s") is not None else None
         owner_available = bool(row.get("owner_uuid")) and age is not None and 0 <= age <= 5
         session = {key: value for key, value in row["mm_session"].items() if key != "catalogue"} if row.get("mm_session") else None
+        if session is not None:
+            session.update(row.get("session_recovery_history", {}))
         now = float(row["database_now"]) if row.get("database_now") is not None else None
         remaining = max(0, session["expires_at"] - now) if session and session.get("expires_at") is not None and now is not None else None
         service = snapshot.get("availability")
@@ -509,12 +511,21 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
         if not 1 <= len(key) <= 128 or any(not 33 <= ord(character) <= 126 for character in key):
             raise RequestError("Idempotency-Key is required", code="idempotency_key_required", field="Idempotency-Key")
         storage = self.storage()
+        principal = request["admin_principal"]
+        recovery_token = getattr(self.host, "order_recovery_command_token", None)
+        supplied_token = request.headers.get("X-Order-Recovery-Command", "")
+        from hummingbot.model.mm_event import ORDER_RECOVERY_SOURCE
+        source = "admin_api"
+        if (recovery_token and principal.kind == "basic" and command.action in ("start", "stop")
+                and request.remote == "127.0.0.1" and supplied_token.isascii()
+                and hmac.compare_digest(supplied_token, recovery_token)):
+            source = ORDER_RECOVERY_SOURCE
         build_request = command.session_request if command.action != "stop" else None
 
         async def submit(catalogue):
             return await self.run_control_database(storage.command, key, payload, catalogue=catalogue,
-                                                   build_request=build_request, principal=request["admin_principal"],
-                                                   audit_request_id=request_id(request))
+                                                   build_request=build_request, principal=principal,
+                                                   audit_request_id=request_id(request), source=source)
 
         receipt = await submit(self.catalogue if build_request is not None else None)
         if receipt is None:

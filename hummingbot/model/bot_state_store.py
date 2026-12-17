@@ -94,7 +94,7 @@ class BotStateStore:
         self._published_checkpoint = None
         self.publication_fence = Lock()
 
-    def read(self, *, publication: bool = False) -> Optional[dict]:
+    def read(self, *, publication: bool = False, include_session_recovery: bool = False) -> Optional[dict]:
         # Public reads can skip the checkpoint table. Strip inlined histories
         # too, since a database can still hold a legacy publication.
         from hummingbot.core.halt_diagnostics import publication_halt_fields
@@ -130,6 +130,12 @@ class BotStateStore:
 
             if publication:
                 row = read_row(columns, source)
+                if include_session_recovery and row is not None and row["mm_session"]:
+                    from hummingbot.model.mm_event import session_recovery_history
+                    identity = row["mm_session"]["id"]
+                    history = session_recovery_history(connection, self.bot_id, (identity,),
+                                                       control_version=row["control_version"])
+                    row = {**row, "session_recovery_history": history.get(identity, {})}
             else:
                 # The pending schema can only publish inline snapshots. If an
                 # owner starts publishing references, the table is now visible.

@@ -11,7 +11,16 @@ import { ActivityPage } from './ActivityPage'
 
 const navigate = vi.fn()
 let searchTab: string | undefined
-vi.mock('@tanstack/react-router', () => ({ useSearch: () => ({ tab: searchTab }), useNavigate: () => navigate }))
+let searchSessionId: string | undefined
+vi.mock('@tanstack/react-router', () => ({
+  useSearch: () => ({ tab: searchTab, session_id: searchSessionId }),
+  useNavigate: () => navigate,
+  Link: ({ search, children, 'aria-label': ariaLabel }: {
+    search: { session_id?: string }; children: React.ReactNode; 'aria-label'?: string
+  }) => (
+    <a href={`/activity?tab=events${search.session_id ? `&session_id=${search.session_id}` : ''}`} aria-label={ariaLabel}>{children}</a>
+  ),
+}))
 
 setupPageApi()
 describe('ActivityPage integrated controller', () => {
@@ -53,6 +62,36 @@ describe('ActivityPage integrated controller', () => {
       searchTab = undefined
     }
   })
+  it('reads a linked previous session without changing the current session', async () => {
+    const eventSessionIds: string[] = []
+    server.use(
+      http.get(`${pageApiUrl}/status`, () => HttpResponse.json({ ...contextStatus, observed_session: { id: 'current-session' } })),
+      http.get(`${pageApiUrl}/sessions/:id/events`, ({ params }) => {
+        eventSessionIds.push(String(params.id))
+        return HttpResponse.json({ items: [], next_cursor: null })
+      }),
+      http.get(`${pageApiUrl}/sessions/:id/configuration`, ({ params }) => HttpResponse.json({
+        session_id: params.id, profile_id: 'follow_market', catalogue: pageProfiles.catalogue,
+        stopped_by_recovery: true, recovery_next_session_id: 'current-session',
+      })),
+    )
+    searchTab = 'events'
+    searchSessionId = 'previous-session'
+    try {
+      render(<ActivityPage />, { wrapper: pageWrapper() })
+      expect(await screen.findByText('Stop requested by')).toBeInTheDocument()
+      expect(screen.getByText('Automatic recovery')).toBeInTheDocument()
+      expect(screen.getByRole('link', { name: 'View next session current-session' })).toHaveAttribute('href', '/activity?tab=events&session_id=current-session')
+      expect(await screen.findByRole('link', { name: 'View current session' })).toHaveAttribute('href', '/activity?tab=events')
+      expect(screen.getByText('Viewing session')).toBeInTheDocument()
+      expect(eventSessionIds).toContain('previous-session')
+      expect(eventSessionIds).not.toContain('current-session')
+    } finally {
+      searchTab = undefined
+      searchSessionId = undefined
+    }
+  })
+
   it('follows a specific check and retains mismatch after receipt success', async () => {
     let writes = 0
     server.use(http.post(`${pageApiUrl}/reconciliation/check`, () => { writes++; return HttpResponse.json({ ...reconciliationReceipt, id: 'check-specific', status: 'accepted' }, { status: 202 }) }),
@@ -89,7 +128,7 @@ describe('ActivityPage integrated controller', () => {
     const reads: URL[] = []
     let writes = 0
     server.use(
-      // The events tab always tracks the current session now; give the status fixture one.
+      // The events tab defaults to the current session.
       http.get(`${pageApiUrl}/status`, () => HttpResponse.json({ ...contextStatus, observed_session: { id: 'past-session' } })),
       http.get(`${pageApiUrl}/commands`, ({ request }) => { reads.push(new URL(request.url)); return HttpResponse.json({ items: [{ ...commandReceipt, id: 'historical-command', status: 'failed', session_id: 'past-session' }], next_cursor: null }) }),
       http.get(`${pageApiUrl}/commands/:id`, ({ params }) => HttpResponse.json({ ...commandReceipt, id: params.id, status: 'failed', session_id: 'past-session' })),

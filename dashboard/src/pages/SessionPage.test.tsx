@@ -9,7 +9,14 @@ import { notify } from '../core/feedback/notify'
 import { server } from '../test/mocks/server'
 import { SessionPage } from './SessionPage'
 const navigate = vi.hoisted(() => vi.fn())
-vi.mock('@tanstack/react-router', () => ({ useNavigate: () => navigate, Link: ({ children, to }: { children: React.ReactNode; to: string }) => <a href={to}>{children}</a> }))
+vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => navigate,
+  Link: ({ children, to, search, 'aria-label': ariaLabel }: {
+    children: React.ReactNode; to: string; search?: { tab: string; session_id: string }; 'aria-label'?: string
+  }) => (
+    <a href={search ? `${to}?tab=${search.tab}&session_id=${search.session_id}` : to} aria-label={ariaLabel}>{children}</a>
+  ),
+}))
 setupPageApi()
 beforeEach(() => navigate.mockClear())
 function stopped() {
@@ -30,12 +37,13 @@ describe('SessionPage integrated controller', () => {
     const session: components['schemas']['SessionStateOutput'] = {
       id: 'running-session', generation: 1, config_hash: 'pinned-hash', status: 'running', profile_id: 'follow_token',
       anchors: {}, started_at: null, expires_at: null, step_expires_at: null, step_index: 0,
+      started_by_recovery: true, stopped_by_recovery: false, recovery_previous_session_id: 'stopped-session', recovery_next_session_id: null,
       request: { market_mode: 'spot', selection: 'random', duration_mode: 'until_stopped', duration_seconds: null,
         profile_id: null, profile_ids: ['follow_token'], references: null, step_duration_seconds: 120 },
     }
     const submit = vi.fn(() => HttpResponse.json(commandReceipt, { status: 202 }))
     server.use(
-      http.get(`${pageApiUrl}/status`, () => HttpResponse.json({ ...contextStatus, session, observed_session: session })),
+      http.get(`${pageApiUrl}/status`, () => HttpResponse.json({ ...contextStatus, session, observed_session: { ...session, started_by_recovery: undefined, recovery_previous_session_id: undefined } })),
       http.get(`${pageApiUrl}/sessions/:id/configuration`, () => HttpResponse.json({
         session_id: session.id, catalogue: pageProfiles.catalogue, config_hash: session.config_hash,
         catalogue_hash: pageProfiles.catalogue_hash, profile_context: 'at_creation', profile_id: session.profile_id, request: session.request,
@@ -48,6 +56,8 @@ describe('SessionPage integrated controller', () => {
     expect(await screen.findByRole('heading', { name: 'Proposed session' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Current session' })).toBeInTheDocument()
     expect(screen.getByText('Running')).toBeInTheDocument()
+    expect(screen.getByText('Automatic recovery')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'View previous session stopped-session' })).toHaveAttribute('href', '/activity?tab=events&session_id=stopped-session')
     expect(screen.getByText('follow_token')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Start new session' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Switch session' })).toHaveAttribute('aria-pressed', 'true')

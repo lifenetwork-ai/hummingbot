@@ -21,6 +21,8 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from hummingbot.model import HummingbotBase
 
+ORDER_RECOVERY_SOURCE = "order_recovery_supervisor"
+
 
 class MMEvent(HummingbotBase):
     __tablename__ = "mm_events"
@@ -80,6 +82,10 @@ def record_transition(connection, bot_id, previous, current, version, *, source=
             payload["previous_closed_session"] = scope
         append_event(connection, bot_id=bot_id, session=current, event_type="session_created", version=version,
                      source=source, principal=principal, identity="configuration", payload=payload)
+        if source == ORDER_RECOVERY_SOURCE and previous and previous["status"] == "stopped":
+            append_event(connection, bot_id=bot_id, session=previous, event_type="recovery_session_linked",
+                         version=version, source=source, principal=principal, identity="recovery_successor",
+                         payload=dict(next_session_id=current["id"]))
         return
     kind = None
     if current["status"] in ("stopping", "stopped", "expired") and current["status"] != previous["status"]:
@@ -94,6 +100,28 @@ def record_transition(connection, bot_id, previous, current, version, *, source=
                     if kind == "step_changed" and current["generation"] == previous["generation"] else None)
         append_event(connection, bot_id=bot_id, session=current, previous=previous, event_type=kind, version=version,
                      source=source, principal=principal, payload=payload, identity=identity)
+
+
+def session_recovery_history(connection, bot_id, session_ids, *, control_version=None):
+    if not session_ids:
+        return {}
+    query = select(MMEvent.session_id, MMEvent.event_type,
+                   MMEvent.payload["previous_session_id"].as_string().label("previous_session_id"),
+                   MMEvent.payload["next_session_id"].as_string().label("next_session_id")).where(
+        MMEvent.bot_id == bot_id, MMEvent.session_id.in_(session_ids), MMEvent.source == ORDER_RECOVERY_SOURCE,
+        MMEvent.event_type.in_(("session_created", "stop_requested", "recovery_session_linked")))
+    if control_version is not None:
+        query = query.where(MMEvent.control_version <= control_version)
+    history = {}
+    for row in connection.execute(query).mappings():
+        fields = history.setdefault(row["session_id"], {})
+        if row["event_type"] == "session_created":
+            fields.update(started_by_recovery=True, recovery_previous_session_id=row["previous_session_id"])
+        elif row["event_type"] == "stop_requested":
+            fields["stopped_by_recovery"] = True
+        else:
+            fields["recovery_next_session_id"] = row["next_session_id"]
+    return history
 
 
 def _guard_diagnostics(guard):

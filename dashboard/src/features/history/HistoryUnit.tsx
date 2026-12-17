@@ -6,12 +6,12 @@ import { SessionEventsTimeline } from '../activity/SessionEventsTimeline'
 export type HistoryUnitMode = 'events' | 'commands' | 'none'
 
 /** Owns Activity history reads, filters and command receipt inspection for one route. */
-export function HistoryUnit({ active, currentSessionId, onAuditForOperation }: {
+export function HistoryUnit({ active, sessionId, onAuditForOperation }: {
   active: HistoryUnitMode
-  currentSessionId?: string
+  sessionId?: string
   onAuditForOperation: (operationId: string) => void
 }) {
-  const history = useHistoryController({ active, currentSessionId })
+  const history = useHistoryController({ active, currentSessionId: sessionId })
   const events = history.events.data?.pages.flatMap((page) => page.items) ?? []
   const commands = history.commands.data?.pages.flatMap((page) => page.items) ?? []
 
