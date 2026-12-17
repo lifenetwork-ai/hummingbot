@@ -22,7 +22,8 @@ from hummingbot.core.data_type.common import PositionMode, PositionSide
 def position_identity(row):
     """A malformed close must never be routed to a cross leg by default."""
     symbol, side, margin = row.get('instId'), row.get('posSide'), row.get('mgnMode')
-    if (not isinstance(symbol, str) or not symbol.strip() or side not in ('long', 'short', 'net')
+    if (not isinstance(symbol, str) or not symbol.endswith('-SWAP') or not symbol[:-5].strip()
+            or side not in ('long', 'short', 'net')
             or margin not in ('cross', 'isolated')):
         raise ValueError('OKX SWAP position snapshot is invalid.')
     isolated_id = row.get('posId') if margin == 'isolated' else None
@@ -211,6 +212,31 @@ class PositionState:
         self.absence = {}
         self.versions = {}
         self.rechecks = {}
+        self._unidentified: dict[tuple[str, str, str], PositionEvidence] = {}
+
+    def invalidate_identity(self, pair, row):
+        self.invalidate(pair)
+        side = row.get('posSide')
+        if side not in ('long', 'short', 'net') or venue_update_ms(row) is None:
+            return
+        # A missing posId on an isolated update cannot supersede cross.
+        # Only an unknown margin mode needs to fence both possible modes.
+        margin = row.get('mgnMode')
+        modes = (margin,) if margin in ('cross', 'isolated') else ('cross', 'isolated')
+        for mode in modes:
+            identity = row['instId'], side, mode
+            previous = self._unidentified.get(identity, PositionEvidence(pair))
+            if previous.accepts(row, raced=False, complete=True, matches_current=None):
+                self._unidentified[identity] = previous.staged(row)
+
+    def accepts(self, key, row, *, raced, complete, matches_current):
+        bound = self._unidentified.get((row['instId'], row['posSide'], row['mgnMode']))
+        if bound and not bound.accepts(row, raced=False, complete=True, matches_current=None):
+            return False
+        leg = self.legs.get(key)
+        if leg is None:
+            return not raced
+        return leg.accepts(row, raced=raced, complete=complete, matches_current=matches_current)
 
     def current(self, key, record):
         position = self.trading.account_positions.get(key)
@@ -218,18 +244,24 @@ class PositionState:
                 and position.trading_pair == record.pair and position.position_side == record.side
                 and position.amount == record.amount)
 
+    def outside_pairs(self, configured):
+        """Account risk also includes updates that never reached the position cache."""
+        pairs = set(self.rechecks)
+        pairs.update(leg.pair for leg in self.legs.values() if leg.pending or leg.observation is not None)
+        pairs.update(position.trading_pair for position in self.trading.account_positions.values())
+        return pairs.difference(configured)
+
     def matches_engine(self, pairs, *, account=False):
         """Reject pending, removed or externally changed legs for the requested scope."""
-        if not pairs.isdisjoint(self.rechecks):
+        if not pairs.isdisjoint(self.rechecks) or (account and self.outside_pairs(pairs)):
             return False
         positions = self.trading.account_positions
         for key, leg in self.legs.items():
             if leg.pair in pairs and (leg.pending or (leg.observation is not None and not self.current(key, leg))):
                 return False
-        return all(key in self.observations if position.trading_pair in pairs else not account
-                   for key, position in positions.items())
+        return all(key in self.observations for key, position in positions.items() if position.trading_pair in pairs)
 
-    def complete(self, pair, observed_keys):
+    def complete(self, pair, observed_keys, *, configured=True):
         # Include private positions still waiting for contract metadata.
         known = {key for key, position in self.trading.account_positions.items() if position.trading_pair == pair}
         known.update(key for key, leg in self.legs.items()
@@ -237,7 +269,12 @@ class PositionState:
         for key in known - observed_keys:
             self.omit(key, pair)
         self.rechecks.pop(pair, None)
-        self.snapshots[pair] = time.time()
+        if configured:
+            self.snapshots[pair] = time.time()
+        else:
+            self.snapshots.pop(pair, None)
+            for side in (PositionSide.LONG, PositionSide.SHORT):
+                self.absence.pop((pair, side), None)
 
     def advance(self, pair):
         self.versions[pair] = self.versions.get(pair, 0) + 1

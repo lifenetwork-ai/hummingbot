@@ -32,7 +32,7 @@ from hummingbot.connector.okx_account_observations import (
     valid_account_time,
     venue_update_ms,
 )
-from hummingbot.connector.okx_account_poll import OKXAccountPolling, swap_contract_size
+from hummingbot.connector.okx_account_poll import OKXAccountPolling, read_swap_position_scope, swap_contract_size
 from hummingbot.connector.okx_order_status import (
     FILL_PAGE_SIZE,
     OKX_RATE_LIMIT_CODE,
@@ -694,7 +694,19 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
 
     async def _status_polling_loop_fetch_updates(self, *, confirmation_only=False):
         other_reads = () if confirmation_only else (self._update_trade_history, self._update_order_status, self._update_balances)
-        await self._read_account_updates(self._update_positions, *other_reads)
+        await self._read_account_updates(self._refresh_positions, *other_reads)
+
+    async def _refresh_positions(self):
+        # Choose the scope on each coalesced wakeup. A pair read already in
+        # flight cannot settle a private update from another instrument.
+        if self.trading_pairs and self._position_state.outside_pairs(self.trading_pairs):
+            try:
+                await self.reconcile_position_snapshot()
+            except SubmissionBlocked as error:
+                # Keep the account fenced without cancelling balance and order reads.
+                self.logger().warning("OKX account position confirmation blocked: %s", error)
+        else:
+            await self._update_positions()
 
     async def _update_trade_history(self):
         results = await safe_gather(*(self._update_pair_trade_history(pair) for pair in tuple(self._trading_pairs)),
@@ -771,7 +783,8 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 and self._position_state.matches_engine(pairs, account=True))
 
     def position_evidence_is_current(self, pair):
-        return self._position_state.matches_engine({pair})
+        return (not self._position_state.outside_pairs(self.trading_pairs)
+                and self._position_state.matches_engine({pair}))
 
     async def _update_positions(self, *, require_snapshot=False):
         # Startup/recovery callers share the same native reader as polling.
@@ -781,36 +794,27 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             self._fill_confirmation_pending = False
             await self._read_positions(require_snapshot=require_snapshot)
 
-    async def _account_position_snapshot(self, symbols):
-        if not symbols:
-            raise ValueError("OKX perpetual position snapshot has no configured instruments.")
-        # A pair-filtered response cannot rule out untracked account exposure.
-        rows = {symbol: [] for symbol in symbols}
-        for instrument, amount, row in await self._read_account_swap_positions(position_mode=self.position_mode):
-            if instrument in rows:
-                rows[instrument].append(row)
-            elif amount:
-                raise SubmissionBlocked("OKX perpetual account has an open position outside the configured instruments.")
-        return rows
-
     async def _read_positions(self, *, require_snapshot=False):
         """
         Retrieves all positions using the REST API.
         """
         pairs = tuple(self._trading_pairs)
-        versions = {pair: self._position_event_versions.get(pair, 0) for pair in pairs}
+        versions = self._position_event_versions.copy()
         mode = self.position_mode
         mode_versions = self._position_mode_versions.copy()
         key_versions = self._position_state.legs.copy()
         started_ns = monotonic_ns()
         symbols = {pair: await self.exchange_symbol_associated_to_pair(pair) for pair in pairs}
         if require_snapshot:
+            if not symbols:
+                raise ValueError("OKX perpetual position snapshot has no configured instruments.")
+            outside = self._position_state.outside_pairs(pairs)
             # An empty position response cannot resolve a conflicting account
             # mode, even if an ordinary position poll already refreshed it.
             if (mode_versions or self._confirmed_position_mode != mode) and await self._fetch_account_position_mode() != mode:
                 raise SubmissionBlocked('OKX perpetual account position mode does not match the configured mode.')
             try:
-                rows = await self._account_position_snapshot(symbols.values())
+                scope = await read_swap_position_scope(self, set(symbols.values()))
             except ValueError as error:
                 for pair in pairs:
                     if isinstance(error, PositionModeConflict):
@@ -820,7 +824,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                     else:
                         self._position_state.invalidate(pair)
                 raise
-            responses = [{"code": CONSTANTS.RET_CODE_OK, "data": rows[symbol]} for symbol in symbols.values()]
+            foreign_symbols = {row['instId'] for row in scope.outside_open + scope.outside_closed}
+            foreign = {symbol: await self.trading_pair_associated_to_exchange_symbol(symbol=symbol)
+                       for symbol in foreign_symbols}
+            responses = [{"code": CONSTANTS.RET_CODE_OK, "data": scope.configured[symbol]} for symbol in symbols.values()]
         else:
             responses = await safe_gather(*(self._api_get(
                 path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT], params={"instId": symbol},
@@ -832,9 +839,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 raise TimeoutError("OKX perpetual position scope changed during reconciliation.")
             if self.position_mode != mode or self._position_mode_versions != mode_versions:
                 raise TimeoutError("OKX perpetual position mode changed during reconciliation.")
+            # Configured pairs still need their per-leg conflict handling below.
+            if any(pair not in active_pairs and version != versions.get(pair, 0)
+                   for pair, version in self._position_event_versions.items()):
+                raise TimeoutError("OKX perpetual position snapshot was superseded.")
+            closes = self._check_outside_positions(scope, foreign)
 
         for (trading_pair, symbol), resp in zip(symbols.items(), responses):
-            raced = self._position_event_versions.get(trading_pair, 0) != versions[trading_pair]
+            raced = self._position_event_versions.get(trading_pair, 0) != versions.get(trading_pair, 0)
             if (trading_pair not in active_pairs
                     or (trading_pair in self._position_state.rechecks and raced)
                     or self._position_mode_versions.get(trading_pair) is not mode_versions.get(trading_pair)):
@@ -892,6 +904,40 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             if mode_observation and mode_observation.awaiting_snapshot:
                 self._position_mode_versions[trading_pair] = mode_observation._replace(awaiting_snapshot=False)
 
+        if require_snapshot:
+            # No awaits since the account version check. Omission from this
+            # complete read proves absence and supersedes pending metadata.
+            for key, (pair, row) in closes.items():
+                self._position_state.stage(key, pair, row)
+                self._position_state.omit(key, pair)
+            for pair in outside:
+                self._position_state.complete(pair, closes.keys(), configured=False)
+                observation = mode_versions.get(pair)
+                if observation and observation.awaiting_snapshot:
+                    self._position_mode_versions[pair] = observation._replace(awaiting_snapshot=False)
+
+    def _check_outside_positions(self, scope, foreign):
+        """Retain ordered risk even when a stale sibling forces a retry. Never apply partial closes."""
+        opened, closed = {}, {}
+        superseded = False
+        for rows, accepted in ((scope.outside_open, opened), (scope.outside_closed, closed)):
+            for row in rows:
+                pair = foreign[row['instId']]
+                key = self._position_key(pair, self.get_position_side(row), row)
+                if self._accept_position_time(key, row, complete=True):
+                    accepted[key] = pair, row
+                else:
+                    superseded = True
+        for pair in {pair for pair, _ in opened.values()}:
+            self._position_state.invalidate(pair)
+        for key, (pair, row) in opened.items():
+            self._position_state.stage(key, pair, row)
+        if superseded:
+            raise TimeoutError("OKX perpetual position snapshot was superseded.")
+        if opened:
+            raise SubmissionBlocked('OKX perpetual account has an open position outside the configured instruments.')
+        return closed
+
     def _invalidate_position_mode(self, pair, row, *, from_stream=False):
         previous = self._position_mode_versions.get(pair)
         stamp = venue_update_ms(row) or 0
@@ -933,10 +979,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             return (current is not None and current.position_side == self.get_position_side(row)
                     and abs(current.amount) == self.get_position_amount(row, current.trading_pair))
 
-        leg = self._position_state.legs.get(key)
-        if leg is None:
-            return not raced
-        return leg.accepts(row, raced=raced, complete=complete, matches_current=matches_current)
+        return self._position_state.accepts(key, row, raced=raced, complete=complete, matches_current=matches_current)
 
     def _recheck_unordered_hedge_quantity(self, pair, leg, key, row, *, from_read=False):
         stamp = venue_update_ms(row)
@@ -1066,6 +1109,11 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                        else (PositionSide.LONG, PositionSide.SHORT))
             try:
                 position_identity(position_msg)
+            except ValueError:
+                self._position_state.invalidate_identity(trading_pair, position_msg)
+                self.request_position_refresh()
+                raise
+            try:
                 keys = {leg: self._position_key(trading_pair, leg, position_msg) for leg in changed}
                 if trading_pair in self._position_state.rechecks:
                     position_contracts(position_msg)

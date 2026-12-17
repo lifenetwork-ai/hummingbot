@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientPayloadError
+from bidict import bidict
 from sqlalchemy import event, text, update
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
@@ -1637,6 +1638,80 @@ def test_spot_checks_swap_positions_after_preparing_order_admission(owned, monke
     assert not owner.allow_new_orders
     assert bool(owned.store.read()['recovery_state'].get('halt')) is (arrival != 'shutdown')
     assert reads.count('/api/v5/account/positions') == 1 and reads[-1] == '/api/v5/account/positions'
+
+
+@pytest.mark.parametrize('update,venue', [
+    (update, venue) for update in ('unknown_size', 'invalid_margin', 'open', 'cached')
+    for venue in ('open', 'closed', 'absent')
+] + [('invalid_margin', 'stale_zero'), ('racing_close', 'closed'), ('racing_close', 'open'), ('replay', 'closed')])
+def test_account_position_scope_at_order_admission(owned, update, venue):
+    class ReadyOKX(OkxPerpetualDerivative):
+        @property
+        def ready(self):
+            return True
+
+    owner, core = owned.owner, reconciliation_core(owned)
+    connector = ReadyOKX(trading_pairs=['BTC-USDT'])
+    core.connector_manager.connectors = {connector.name: connector}
+    connector._perpetual_trading.set_position_mode(PositionMode.HEDGE)
+    connector._confirmed_position_mode = PositionMode.HEDGE
+    connector._contract_sizes['BTC-USDT'] = Decimal('.1')
+    if update != 'unknown_size':
+        connector._contract_sizes['ETH-USDT'] = Decimal('.01')
+    connector._set_trading_pair_symbol_map(bidict({pair + '-SWAP': pair for pair in connector._contract_sizes}))
+    owner._open_orders = AsyncMock(return_value=[])
+    row = dict(instId='ETH-USDT-SWAP', pos='3', posSide='long', mgnMode='cross', uTime='1200',
+               avgPx='100', lever='1', upl='0')
+    closed = dict(row, pos='0', uTime='1300')
+    reads = []
+
+    async def read(*, path_url, params, is_auth_required):
+        assert is_auth_required and not owner.allow_new_orders
+        assert path_url == '/api/v5/account/positions' and params == {'instType': 'SWAP'}
+        reads.append(params)
+        if update == 'racing_close' and len(reads) == 1:
+            await connector._user_stream_event_listener()
+            rows = [row]
+        elif update not in ('cached', 'replay') and len(reads) == 1:
+            rows = []
+        elif venue == 'stale_zero':
+            rows = [dict(closed, uTime='1100')] if len(reads) == 2 else [row]
+        else:
+            opened = dict(row, uTime='1400') if update == 'racing_close' else row
+            rows = {'open': [opened], 'closed': [closed], 'absent': []}[venue]
+        return dict(code='0', data=rows)
+
+    async def messages():
+        event = closed if update == 'racing_close' else row.copy()
+        if update == 'invalid_margin':
+            del event['mgnMode']
+        yield dict(arg=dict(channel='positions', instType='SWAP'), data=[event])
+
+    connector._api_get = read
+    connector._iter_user_event_queue = messages
+
+    async def start():
+        if update == 'racing_close':
+            await owner.reconcile(core)
+        elif update == 'replay':
+            await owner.reconcile(core)
+            await connector._user_stream_event_listener()
+            assert connector.position_evidence_is_current('BTC-USDT')
+        elif update == 'cached':
+            await connector._user_stream_event_listener()
+            await owner.reconcile(core)
+        else:
+            await owner.reconcile(core, before_admission=connector._user_stream_event_listener)
+
+    if venue in ('open', 'stale_zero'):
+        with pytest.raises(SubmissionBlocked, match='outside the configured instruments'):
+            owned.loop.run_until_complete(asyncio.wait_for(start(), 5))
+        assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
+    else:
+        owned.loop.run_until_complete(asyncio.wait_for(start(), 5))
+        assert owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
+        assert not connector.account_positions
+    assert len(reads) == (1 if update in ('cached', 'replay') else 3 if venue == 'stale_zero' else 2)
 
 
 @pytest.mark.parametrize('signed_mode', ['net_mode', 'long_short_mode'])

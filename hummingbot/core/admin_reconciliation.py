@@ -13,6 +13,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from hummingbot.connector.okx_account_observations import venue_update_ms
+from hummingbot.connector.okx_account_poll import read_swap_position_scope
 from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, OKXFillPageInvalid, OKXFillScopeLimit, fill_pages
 from hummingbot.connector.okx_order_terms import OrderTerms, base_quantity
 from hummingbot.connector.okx_position_evidence import cross_hold_compatible, swap_position_rows
@@ -286,14 +287,21 @@ async def check_market(connector, market, snapshot, request, expected, started_a
             else:
                 pairs = sorted({key[0] for key in positions} | {row["pair"] for row in local_orders}
                                | set(connector.trading_pairs or []))
-                if request.pair:
-                    pairs = [request.pair]
                 actual_positions = {}
-                for pair in pairs:
-                    symbol = await connector.exchange_symbol_associated_to_pair(pair)
+                if request.pair:
+                    symbol = await connector.exchange_symbol_associated_to_pair(request.pair)
                     response = await connector._api_get(path_url="/api/v5/account/positions", params={"instId": symbol},
-                                                        is_auth_required=True, trading_pair=pair)
-                    for row in swap_position_rows(response, position_mode=getattr(connector, "position_mode", None)):
+                                                        is_auth_required=True, trading_pair=request.pair)
+                    symbols = {request.pair: symbol}
+                    rows = {symbol: swap_position_rows(response, position_mode=connector.position_mode)}
+                else:
+                    symbols = {pair: await connector.exchange_symbol_associated_to_pair(pair) for pair in pairs}
+                    scope = await read_swap_position_scope(connector, set(symbols.values()))
+                    if scope.outside_open:
+                        result["reasons"].append("unexpected_position_instrument")
+                    rows = scope.configured
+                for pair, symbol in symbols.items():
+                    for row in rows[symbol]:
                         if row.get("instId") != symbol:
                             raise ValueError("Position scope mismatch")
                         amount = connector.get_position_amount(row, pair)

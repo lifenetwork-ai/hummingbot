@@ -62,6 +62,21 @@ The lifecycle tests enforce the following acceptance criteria.
   against restored holds. An open isolated position prevents a match even
   when the total quantity agrees. Startup checks again immediately before
   enabling orders.
+- A private SWAP update outside the configured pairs can block entry before
+  its contract size or margin mode is known. The poll worker then reads the
+  whole account. An unexpected open position keeps entry blocked. A fresh
+  complete read can retire a cached position if the leg is absent or a
+  valid zero supersedes it. A valid timestamp on a private update with
+  unknown margin mode still fences older rows for that instrument and
+  side in both modes. A missing isolated position ID only fences isolated
+  rows. Neither update establishes quantity or confirms a fill.
+- A signed read racing an outside update must be repeated before deciding
+  whether that position is open. When one leg is stale, other ordered open
+  legs remain pending across retries. No partial closes are applied. Even
+  the first explicit zero for an unconfigured SWAP records an ordering
+  watermark so an older private replay cannot reopen the position.
+- An unfiltered admin check uses one account-wide SWAP read. A check with
+  an explicit pair only reports that pair. Neither changes trading state.
 - Stale evidence blocks queued BUY and SELL entries before submission. A
   completed entry waiting for account confirmation keeps its reservation
   while working quotes can be withdrawn. Isolated exposure counts toward

@@ -1,6 +1,7 @@
 """Schedule OKX fill confirmations independently of the regular account poll."""
 import asyncio
 import json
+from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
 from time import monotonic, time
@@ -12,8 +13,37 @@ from hummingbot.connector.okx_order_status import (
     OKXRateLimitError,
     fill_pages,
 )
-from hummingbot.connector.okx_position_evidence import swap_position_rows
+from hummingbot.connector.okx_position_evidence import position_contracts, swap_position_rows
 from hummingbot.core.data_type.in_flight_order import OrderState
+
+
+async def read_swap_position_rows(connector, **request_options):
+    response = await connector._api_get(path_url='/api/v5/account/positions', params={'instType': 'SWAP'},
+                                        is_auth_required=True, **request_options)
+    if isinstance(response, dict) and str(response.get('code')) == OKX_RATE_LIMIT_CODE:
+        raise OKXRateLimitError('OKX rate limited the position snapshot.')
+    return swap_position_rows(response, position_mode=getattr(connector, 'position_mode', None))
+
+
+@dataclass(frozen=True, slots=True)
+class SwapPositionScope:
+    configured: dict[str, list[dict]]
+    outside_open: list[dict]
+    outside_closed: list[dict]
+
+
+async def read_swap_position_scope(connector, symbols) -> SwapPositionScope:
+    """Keep even explicit closes so callers can order the read against private updates."""
+    scope = SwapPositionScope({symbol: [] for symbol in symbols}, [], [])
+    for row in await read_swap_position_rows(connector):
+        instrument = row['instId']
+        if instrument in symbols:
+            scope.configured[instrument].append(row)
+        elif position_contracts(row):
+            scope.outside_open.append(row)
+        else:
+            scope.outside_closed.append(row)
+    return scope
 
 
 def swap_contract_size(instrument):
@@ -145,13 +175,8 @@ class OKXAccountPolling:
                 self._clock_generation += 1
         return await super()._api_get(*args, **kwargs)
 
-    async def _read_account_swap_positions(self, *, position_mode=None, **request_options):
-        response = await self._api_get(path_url='/api/v5/account/positions', params={'instType': 'SWAP'},
-                                       is_auth_required=True, **request_options)
-        code = str(response.get('code')) if isinstance(response, dict) else None
-        if code == OKX_RATE_LIMIT_CODE:
-            raise OKXRateLimitError('OKX rate limited the position snapshot.')
-        rows = swap_position_rows(response, position_mode=position_mode)
+    async def _read_account_swap_positions(self, **request_options):
+        rows = await read_swap_position_rows(self, **request_options)
         return [(row['instId'], Decimal(str(row['pos'])), row) for row in rows]
 
     async def _update_order_status(self):
