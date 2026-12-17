@@ -13,6 +13,11 @@ on:
       - 'dashboard/**'
       - '.github/workflows/frontend.yml'
 
+# Keep every push independent, including queued runs on the same branch.
+concurrency:
+  group: backend-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   OFFLINE_E2E_SHARD_COUNT: '3'
 
