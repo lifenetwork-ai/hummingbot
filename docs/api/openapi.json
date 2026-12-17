@@ -11181,30 +11181,6 @@
             "title": "Profile Id",
             "type": "string"
           },
-          "recovery_next_session_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Recovery Next Session Id"
-          },
-          "recovery_previous_session_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Recovery Previous Session Id"
-          },
           "request": {
             "$ref": "#/components/schemas/MMSessionRequestOutput"
           },
@@ -11219,11 +11195,6 @@
               }
             ],
             "title": "Started At"
-          },
-          "started_by_recovery": {
-            "default": false,
-            "title": "Started By Recovery",
-            "type": "boolean"
           },
           "status": {
             "enum": [
@@ -11251,11 +11222,6 @@
           "step_index": {
             "title": "Step Index",
             "type": "integer"
-          },
-          "stopped_by_recovery": {
-            "default": false,
-            "title": "Stopped By Recovery",
-            "type": "boolean"
           }
         },
         "required": [

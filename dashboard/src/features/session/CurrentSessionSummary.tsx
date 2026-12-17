@@ -16,9 +16,11 @@ const marketNames = {
 
 export function CurrentSessionSummary({
   status,
+  configuration,
   observationState,
 }: {
   status?: RuntimeStatus
+  configuration?: components['schemas']['SessionConfigurationResponseOutput']
   observationState: ObservationState
 }) {
   const observed = observationState === 'fresh' ? status?.observed_session : null
@@ -28,8 +30,7 @@ export function CurrentSessionSummary({
   const label = verifiedHalt ? 'Halted' : running ? 'Running' : observed?.status === 'running' ? 'Activity unverified'
     : observed?.status ?? (observationState === 'fresh' && !session && status?.running === false ? 'No active session' : 'Unverified')
   const request = session?.request
-  const recorded = status?.session
-  const recoverySession = recorded?.id === session?.id ? recorded : undefined
+  const recoverySession = configuration?.session_id === session?.id ? configuration : undefined
 
   return (
     <Surface className="min-w-0 p-5 md:p-6">

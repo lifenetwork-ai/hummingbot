@@ -102,7 +102,7 @@ def record_transition(connection, bot_id, previous, current, version, *, source=
                      source=source, principal=principal, payload=payload, identity=identity)
 
 
-def session_recovery_history(connection, bot_id, session_ids, *, control_version=None):
+def session_recovery_history(connection, bot_id, session_ids):
     if not session_ids:
         return {}
     query = select(MMEvent.session_id, MMEvent.event_type,
@@ -110,8 +110,6 @@ def session_recovery_history(connection, bot_id, session_ids, *, control_version
                    MMEvent.payload["next_session_id"].as_string().label("next_session_id")).where(
         MMEvent.bot_id == bot_id, MMEvent.session_id.in_(session_ids), MMEvent.source == ORDER_RECOVERY_SOURCE,
         MMEvent.event_type.in_(("session_created", "stop_requested", "recovery_session_linked")))
-    if control_version is not None:
-        query = query.where(MMEvent.control_version <= control_version)
     history = {}
     for row in connection.execute(query).mappings():
         fields = history.setdefault(row["session_id"], {})

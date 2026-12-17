@@ -2,7 +2,7 @@ import { Link } from '@tanstack/react-router'
 import type { components } from '../../core/api/schema'
 
 type RecoverySession = Pick<
-  components['schemas']['SessionStateOutput'],
+  components['schemas']['SessionConfigurationResponseOutput'],
   'started_by_recovery' | 'stopped_by_recovery' | 'recovery_previous_session_id' | 'recovery_next_session_id'
 >
 

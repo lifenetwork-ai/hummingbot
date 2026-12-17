@@ -5166,24 +5166,9 @@ export interface components {
             id: string;
             /** Profile Id */
             profile_id: string;
-            /**
-             * Recovery Next Session Id
-             * @default null
-             */
-            recovery_next_session_id: string | null;
-            /**
-             * Recovery Previous Session Id
-             * @default null
-             */
-            recovery_previous_session_id: string | null;
             request: components["schemas"]["MMSessionRequestOutput"];
             /** Started At */
             started_at: string | null;
-            /**
-             * Started By Recovery
-             * @default false
-             */
-            started_by_recovery: boolean;
             /**
              * Status
              * @enum {string}
@@ -5193,11 +5178,6 @@ export interface components {
             step_expires_at: string | null;
             /** Step Index */
             step_index: number;
-            /**
-             * Stopped By Recovery
-             * @default false
-             */
-            stopped_by_recovery: boolean;
         };
         /** SessionSummary */
         SessionSummaryOutput: {

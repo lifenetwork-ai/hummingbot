@@ -33,7 +33,6 @@ const status: Status = {
 status.observed_session = {
   id: 'session-1', generation: 1, profile_id: 'follow_market', status: 'running', started_at: '2026-11-10T23:30:00Z',
   expires_at: null, step_index: 0, step_expires_at: null, config_hash: 'config-1', anchors: {},
-  started_by_recovery: false, stopped_by_recovery: false, recovery_previous_session_id: null, recovery_next_session_id: null,
   request: { duration_mode: 'until_stopped', duration_seconds: null, market_mode: 'spot', profile_id: 'follow_market', profile_ids: null, references: null, selection: 'fixed', step_duration_seconds: null },
 }
 const liquidity: Liquidity = {

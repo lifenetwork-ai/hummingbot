@@ -409,7 +409,7 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
             raise APIUnavailable("Control store is not ready")
         token = _STATUS_READ_TIMING.set(timing)
         try:
-            row = await self.run_database(self.host.store.read, publication=True, include_session_recovery=True)
+            row = await self.run_database(self.host.store.read, publication=True)
         except (SQLAlchemyError, asyncio.TimeoutError):
             if not hasattr(self.host, "service_status"):
                 raise APIUnavailable("Control store is unavailable") from None
@@ -425,8 +425,6 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
         age = float(row["heartbeat_age_s"]) if row.get("heartbeat_age_s") is not None else None
         owner_available = bool(row.get("owner_uuid")) and age is not None and 0 <= age <= 5
         session = {key: value for key, value in row["mm_session"].items() if key != "catalogue"} if row.get("mm_session") else None
-        if session is not None:
-            session.update(row.get("session_recovery_history", {}))
         now = float(row["database_now"]) if row.get("database_now") is not None else None
         remaining = max(0, session["expires_at"] - now) if session and session.get("expires_at") is not None and now is not None else None
         service = snapshot.get("availability")

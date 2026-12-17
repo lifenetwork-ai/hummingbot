@@ -43,8 +43,8 @@ def test_recovery_history_is_scoped_to_bot_source_sessions_and_version():
                  payload=payload, event_key=str(i), created_at=datetime.now(timezone.utc), generation=0)
             for i, (bot, session, event, source, version, payload) in enumerate(events, start=1)
         ])
-        assert session_recovery_history(connection, "our-bot", ("old",), control_version=2) == {
-            "old": {"stopped_by_recovery": True},
+        assert session_recovery_history(connection, "our-bot", ("old",)) == {
+            "old": {"stopped_by_recovery": True, "recovery_next_session_id": "new"},
         }
         assert session_recovery_history(connection, "our-bot", ("old", "new", "manual")) == {
             "old": {"stopped_by_recovery": True, "recovery_next_session_id": "new"},

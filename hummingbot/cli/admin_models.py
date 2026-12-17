@@ -233,7 +233,7 @@ class ReferenceAnchors(APIModel):
     sources: Dict[str, Decimal]
 
 
-class SessionState(SessionRecoveryHistory):
+class SessionState(APIModel):
     id: str
     request: MMSessionRequest
     config_hash: str

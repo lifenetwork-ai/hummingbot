@@ -187,8 +187,9 @@ def test_session_recovery_history_uses_attributed_transitions(pg_engine):
 
     successor = admin.command("recovery-start", dict(action="start", expected_version=2),
                               catalogue=catalogue, request=request, source=ORDER_RECOVERY_SOURCE)["session_id"]
-    current = state.read(publication=True, include_session_recovery=True)
-    assert current["session_recovery_history"] == dict(started_by_recovery=True, recovery_previous_session_id=original)
+    current = state.read(publication=True)
+    assert "session_recovery_history" not in current
+    assert admin.session_configuration(successor)["recovery_previous_session_id"] == original
     assert "started_by_recovery" not in current["mm_session"]
     session_rows = {item["id"]: item for item in admin.sessions_page()["items"]}
     assert session_rows[original]["status"] == "stopped"
