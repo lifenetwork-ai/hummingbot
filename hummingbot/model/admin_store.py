@@ -62,7 +62,7 @@ class AdminStore:
         self.engine = store.engine
         self.bot_id = store.bot_id
 
-    def command(self, idempotency_key, payload, *, catalogue, request=None, build_request=None, principal=None, audit_request_id=None):
+    def command(self, idempotency_key, payload, *, catalogue, request=None, build_request=None, principal=None, audit_request_id=None, source="admin_api"):
         if (not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128
                 or any(not 33 <= ord(character) <= 126 for character in idempotency_key)):
             raise ValueError("Idempotency-Key must contain 1–128 visible ASCII characters")
@@ -104,7 +104,7 @@ class AdminStore:
             result = self.store.request_mm_session(
                 action=payload["action"], expected_version=payload["expected_version"], catalogue=catalogue,
                 request=request, current_session_id=payload.get("session_id"), connection=connection,
-                principal=actor.id if actor else principal, source="admin_api", prepare_switch=True)
+                principal=actor.id if actor else principal, source=source, prepare_switch=True)
             receipt = self._insert_command(connection, {
                 "id": str(uuid.uuid4()), "bot_id": self.bot_id, "idempotency_key": idempotency_key,
                 "request_hash": request_hash, "action": payload["action"], "session_id": result["session_id"],
@@ -144,7 +144,7 @@ class AdminStore:
     def session_configuration(self, session_id):
         from hummingbot.client.config.mm_profiles import MMProfilesConfig
         from hummingbot.core.mm_session import MMSession, MMSessionRequest
-        from hummingbot.model.mm_event import MMEvent
+        from hummingbot.model.mm_event import session_recovery_history
         with self.engine.connect() as connection:
             current = connection.execute(select(BotState.mm_session).where(BotState.bot_id == self.bot_id)).scalar()
             if current and current.get("id") == session_id:
@@ -156,6 +156,7 @@ class AdminStore:
                 if event is None:
                     return None
                 raw, profile, source = event.payload["configuration"], event.new_profile, "session_created_event"
+            history = session_recovery_history(connection, self.bot_id, (session_id,)).get(session_id, {})
         catalogue = MMProfilesConfig.model_validate(MMSession.restore_legacy_random_pool(raw)["catalogue"])
         request = MMSessionRequest.model_validate(raw["request"])
         legacy = []
@@ -169,7 +170,8 @@ class AdminStore:
         return dict(session_id=session_id, source=source, profile_id=profile,
                     profile_context="current" if source == "current_session" else "at_creation",
                     config_hash=raw["config_hash"], catalogue_hash=catalogue.catalogue_hash(),
-                    catalogue=catalogue.model_dump(mode="json"), request=request.model_dump(mode="json"), legacy_overrides=legacy)
+                    catalogue=catalogue.model_dump(mode="json"), request=request.model_dump(mode="json"),
+                    legacy_overrides=legacy, **history)
 
     def observations(self):
         from hummingbot.core.reporting import reporting_view

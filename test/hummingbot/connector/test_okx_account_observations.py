@@ -271,6 +271,24 @@ async def test_spot_balance_read_or_new_fill_supersedes_a_pending_retry():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+@pytest.mark.parametrize('evidence', ['overlap', 'tie', 'omission'])
+async def test_signed_wallet_wait_is_independent_of_private_arrival(connector, arrival, evidence):
+    stamp = 1100 if evidence == 'overlap' else 1200
+    rows = [] if evidence == 'omission' else [cash('USDT', 1, 1000 if evidence == 'overlap' else stamp)]
+    frame = dict(uTime=str(stamp), details=[cash('USDT', 90, stamp)])
+    await interleave_wallet(connector, arrival, dict(uTime='1200', details=rows), frame)
+    assert_quote_blocked(connector)
+    event, = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+    await read_wallet(connector, 1150, cash('USDT', 80, 1150))
+    assert not event.is_set()
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1300, cash('USDT', 80, 1300))
+    assert event.is_set()
+    assert available_quote(connector) == 80
+
+
+@pytest.mark.asyncio
 async def test_signed_recheck_waiters_follow_conflicting_rows_until_both_currencies_are_proven():
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     assets = ('BTC', 'USDT')
@@ -2315,6 +2333,48 @@ async def test_only_exact_replay_after_later_signed_recheck_preserves_wallet_rea
         assert connector.account_balance_observations['USDT'] is before
     else:
         assert_quote_blocked(connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after'])
+async def test_active_poll_rereads_disputed_wallet_before_order_status_finishes(connector, arrival):
+    signed = dict(uTime='1200', details=[cash('USDT', 1, 1000)])
+    frame = dict(uTime='1100', details=[cash('USDT', 90, 1100)])
+    if arrival == 'before':
+        await private_account_update(connector, frame)
+    release = asyncio.Event()
+    confirmed = asyncio.Event()
+    calls = []
+
+    async def balances(**kwargs):
+        calls.append(kwargs['path_url'])
+        if len(calls) == 1:
+            if arrival == 'during':
+                await private_account_update(connector, frame)
+            if arrival == 'after':
+                asyncio.get_running_loop().call_soon(apply_frame)
+            return dict(code='0', data=[signed])
+        confirmed.set()
+        return dict(code='0', data=[dict(uTime='1300', details=[cash('USDT', 80, 1300)])])
+
+    def apply_frame():
+        okx_account_observations.apply_private_account_update(connector, frame)
+
+    connector._api_get = balances
+    connector._update_time_synchronizer = AsyncMock()
+    connector._update_positions = connector._update_trade_history = AsyncMock()
+    connector._update_order_status = release.wait
+    connector._poll_notifier.set()
+    task = asyncio.create_task(connector._status_polling_loop())
+    try:
+        await asyncio.wait_for(confirmed.wait(), 1)
+        assert available_quote(connector) == 80
+        assert len(calls) == 2
+        assert not connector._poll_notifier.full_poll
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

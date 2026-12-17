@@ -2841,6 +2841,13 @@ export interface components {
             /** Timeline Truncated */
             timeline_truncated: boolean;
         };
+        /** OrderRecoverySupervisorStatus */
+        OrderRecoverySupervisorStatusOutput: {
+            /** Order Id */
+            order_id: string;
+            /** Session Id */
+            session_id: string;
+        };
         /** OrderTimeline */
         OrderTimelineOutput: {
             /** Id */
@@ -5121,6 +5128,16 @@ export interface components {
             profile_context: "current" | "at_creation";
             /** Profile Id */
             profile_id: string;
+            /**
+             * Recovery Next Session Id
+             * @default null
+             */
+            recovery_next_session_id: string | null;
+            /**
+             * Recovery Previous Session Id
+             * @default null
+             */
+            recovery_previous_session_id: string | null;
             request: components["schemas"]["MMSessionRequestOutput"];
             /** Session Id */
             session_id: string;
@@ -5129,6 +5146,16 @@ export interface components {
              * @enum {string}
              */
             source: "current_session" | "session_created_event";
+            /**
+             * Started By Recovery
+             * @default false
+             */
+            started_by_recovery: boolean;
+            /**
+             * Stopped By Recovery
+             * @default false
+             */
+            stopped_by_recovery: boolean;
         };
         /** SessionState */
         SessionStateOutput: {
@@ -5183,7 +5210,22 @@ export interface components {
             last_event_at: string;
             /** Profile Id */
             profile_id: string;
+            /**
+             * Recovery Next Session Id
+             * @default null
+             */
+            recovery_next_session_id: string | null;
+            /**
+             * Recovery Previous Session Id
+             * @default null
+             */
+            recovery_previous_session_id: string | null;
             request: components["schemas"]["MMSessionRequestOutput"];
+            /**
+             * Started By Recovery
+             * @default false
+             */
+            started_by_recovery: boolean;
             /**
              * State Source
              * @enum {string}
@@ -5194,6 +5236,11 @@ export interface components {
              * @enum {string}
              */
             status: "preparing" | "running" | "stopping" | "stopped" | "expired" | "replaced" | "unknown";
+            /**
+             * Stopped By Recovery
+             * @default false
+             */
+            stopped_by_recovery: boolean;
         };
         /** SessionsPage */
         SessionsPageOutput: {
@@ -5424,6 +5471,11 @@ export interface components {
             observed_session: components["schemas"]["SessionStateOutput"] | null;
             /** @default null */
             operator: components["schemas"]["OperatorStatusOutput"] | null;
+            /**
+             * @description An active scoped Stop-to-Start attempt on this API process for the reported session.
+             * @default null
+             */
+            order_recovery_supervisor: components["schemas"]["OrderRecoverySupervisorStatusOutput"] | null;
             /**
              * @description Optional account/session reporting observations. Null if projection is unavailable; individual missing metrics remain null. Never controls trading.
              * @default null
@@ -11869,7 +11921,7 @@ export interface operations {
                 limit?: number;
                 cursor?: string | null;
                 event_type?: string | null;
-                source?: ("admin_api" | "scheduler" | "observer" | "cli" | "control") | null;
+                source?: ("admin_api" | "scheduler" | "observer" | "cli" | "control" | "order_recovery_supervisor") | null;
             };
             header?: never;
             path: {

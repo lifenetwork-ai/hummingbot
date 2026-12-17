@@ -36,6 +36,10 @@ export type HistoryFiltersBarProps =
       className?: string
     }
 
+const EVENT_SOURCES = [
+  'admin_api', 'scheduler', 'observer', 'cli', 'control', 'order_recovery_supervisor',
+] as const satisfies readonly NonNullable<EventFilters['source']>[]
+
 const AUDIT_ACTION_OPTIONS = [
   { value: '', label: 'All actions' },
   // Access & Accounts
@@ -290,8 +294,8 @@ function EventsFiltersBar({
           label="Source"
           sizeVariant="sm"
           value={filters.source ?? ''}
-          onChange={(event) => update({ source: event.target.value === 'admin_api' || event.target.value === 'scheduler' || event.target.value === 'observer' || event.target.value === 'cli' || event.target.value === 'control' ? event.target.value : undefined })}
-          options={[{ value: '', label: 'All sources' }, ...(['admin_api', 'scheduler', 'observer', 'cli', 'control'] as const).map((value) => ({ value, label: value }))]}
+          onChange={(event) => update({ source: EVENT_SOURCES.find((source) => source === event.target.value) })}
+          options={[{ value: '', label: 'All sources' }, ...EVENT_SOURCES.map((value) => ({ value, label: value }))]}
         />
       </div>
     </div>

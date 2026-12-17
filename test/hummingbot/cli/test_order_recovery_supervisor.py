@@ -1,4 +1,6 @@
 """The order recovery supervisor must follow the ordinary operator API and fail closed."""
+import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -184,9 +186,81 @@ def test_delegation_defaults_on_only_for_eligible_hosts(monkeypatch, environment
 
 
 @pytest.mark.asyncio
-async def test_lost_recovery_response_retries_same_identity(monkeypatch):
-    import asyncio
+@pytest.mark.parametrize('outcome, expected', [
+    ('preflight_failed', []),
+    ('blocked', ['stop', 'check']),
+    ('error', ['stop', 'check']),
+    ('cancelled', ['stop', 'check']),
+    ('success', ['stop', 'check', 'reset', 'start']),
+])
+async def test_supervisor_tracks_only_the_stop_to_start_attempt(monkeypatch, caplog, outcome, expected):
+    from hummingbot.cli import order_recovery_supervisor
+    from hummingbot.model.recovery_store import RecoveryStore
 
+    api = RecoveryAPI()
+    host = SimpleNamespace(settings=SimpleNamespace(bot_id='bot', port=1234), revision='rev',
+                           order_recovery_command_token='test-token',
+                           admin_settings=SimpleNamespace(username='test', password='test'),
+                           store=SimpleNamespace(engine=None, bot_id='bot'), stop=asyncio.Event(), active_order_recovery=None)
+    observations = []
+
+    def preflight(store, identity):
+        observations.append(('preflight', host.active_order_recovery))
+        return identity == 'lost' and outcome != 'preflight_failed'
+
+    @asynccontextmanager
+    async def request(method, url, *, json, headers, **kwargs):
+        path = url.split('/api/v1/admin/')[1]
+        assert headers.get('X-Order-Recovery-Command') == ('test-token' if path == 'commands' else None)
+        observations.append((path, host.active_order_recovery))
+        if path == 'recovery/operations/check':
+            if outcome == 'blocked':
+                api.check['can_recover'] = False
+            elif outcome == 'error':
+                raise ValueError('Invalid response')
+            elif outcome == 'cancelled':
+                raise asyncio.CancelledError
+
+        async def read():
+            return await api(path, json)
+
+        yield SimpleNamespace(status=202 if method == 'POST' else 200, json=read)
+
+    @asynccontextmanager
+    async def client(**kwargs):
+        yield SimpleNamespace(request=request)
+
+    async def finish_cycle(delay):
+        # End the loop at its first idle wait, after the attempt has unwound.
+        assert host.active_order_recovery is None
+        host.stop.set()
+
+    monkeypatch.setattr(order_recovery_supervisor.aiohttp, 'ClientSession', client)
+    monkeypatch.setattr(RecoveryStore, 'has_reviewed_order_anchor', preflight)
+    monkeypatch.setattr(asyncio, 'sleep', finish_cycle)
+    if outcome == 'cancelled':
+        with pytest.raises(asyncio.CancelledError):
+            await order_recovery_supervisor.supervise(host, 'demo')
+    else:
+        await order_recovery_supervisor.supervise(host, 'demo')
+
+    assert api.actions == expected
+    assert host.active_order_recovery is None
+    events = [getattr(record, 'event', None) for record in caplog.records]
+    assert ('order_recovery_interrupted' in events) == (outcome == 'error')
+    assert ('order_recovery_blocked' in events) == (outcome == 'blocked')
+    boundary = observations.index(('preflight', None)) + 1
+    assert all(scope is None for _, scope in observations[:boundary])
+    if expected:
+        assert observations[boundary][0] == 'commands'
+        assert all(scope == ('demo', dict(order_id='lost', session_id='old')) for _, scope in observations[boundary:])
+        assert observations[-1][0] == ('commands/start' if outcome == 'success' else 'recovery/operations/check')
+    else:
+        assert len(observations) == boundary
+
+
+@pytest.mark.asyncio
+async def test_lost_recovery_response_retries_same_identity(monkeypatch):
     from aiohttp import web
     from aiohttp.test_utils import TestServer
 
@@ -195,23 +269,27 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
     requests = []
 
     async def handle(request):
-        requests.append((request.headers['Idempotency-Key'], await request.json()))
+        requests.append((request.headers['Idempotency-Key'], request.headers['X-Order-Recovery-Command'], await request.json()))
         if len(requests) == 1:
             request.transport.abort()
         return web.json_response(dict(id='original'), status=202)
 
-    async def exercise(api, bot_id, revision, preflight, environment):
+    async def exercise(api, bot_id, revision, preflight, environment, *, track):
         assert environment == 'live'
-        receipt = await api('commands', dict(action='stop', expected_version=10))
-        assert receipt['id'] == 'original'
-        raise asyncio.CancelledError
+        with track(('lost', 'old')):
+            assert host.active_order_recovery == ('live', dict(order_id='lost', session_id='old'))
+            receipt = await api('commands', dict(action='stop', expected_version=10))
+            assert receipt['id'] == 'original'
+            raise asyncio.CancelledError
 
     monkeypatch.setattr(order_recovery_supervisor, 'recover_once', exercise)
     app = web.Application()
     app.router.add_post('/api/v1/admin/commands', handle)
     async with TestServer(app) as server:
         host = SimpleNamespace(settings=SimpleNamespace(bot_id='bot', port=server.port), stop=asyncio.Event(),
-                               revision='revision', admin_settings=SimpleNamespace(username='test', password='test'))
+                               revision='revision', order_recovery_command_token='test-token',
+                               admin_settings=SimpleNamespace(username='test', password='test'))
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(order_recovery_supervisor.supervise(host, 'live'), 5)
+    assert host.active_order_recovery is None
     assert len(requests) == 2 and requests[0] == requests[1]

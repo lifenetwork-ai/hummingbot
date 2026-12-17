@@ -16,6 +16,7 @@ from hummingbot.core.control_errors import RequestError
 from hummingbot.core.mm_drawdown import MMDrawdownMarket
 from hummingbot.core.mm_session import MMSessionRequest, MMSessionStatus
 from hummingbot.core.spot_outflow import SpotOutflowPolicy
+from hummingbot.model.mm_event import MMEventSource
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.models.executors_info import PerformanceReport
 
@@ -162,7 +163,14 @@ class CommandsPage(APIModel):
     next_cursor: Optional[str]
 
 
-class SessionSummary(APIModel):
+class SessionRecoveryHistory(APIModel):
+    started_by_recovery: bool = False
+    stopped_by_recovery: bool = False
+    recovery_previous_session_id: Optional[str] = None
+    recovery_next_session_id: Optional[str] = None
+
+
+class SessionSummary(SessionRecoveryHistory):
     id: str
     request: MMSessionRequest
     config_hash: str
@@ -208,7 +216,7 @@ class ProfilesResponse(APIModel):
     process_identity: Optional[RuntimeIdentity] = None
 
 
-class SessionConfigurationResponse(APIModel):
+class SessionConfigurationResponse(SessionRecoveryHistory):
     session_id: str
     source: Literal["current_session", "session_created_event"]
     profile_id: str
@@ -542,9 +550,16 @@ class AutomaticRecoveryStatus(APIModel):
     order_id: Optional[str] = None
 
 
+class OrderRecoverySupervisorStatus(APIModel):
+    order_id: str
+    session_id: str
+
+
 class StatusResponse(APIModel):
     overview: Optional[OverviewSupplement] = Field(default=None, description="Optional account/session reporting observations. Null if projection is unavailable; individual missing metrics remain null. Never controls trading.")
     automatic_recovery: Optional[AutomaticRecoveryStatus] = None
+    order_recovery_supervisor: Optional[OrderRecoverySupervisorStatus] = Field(
+        default=None, description="An active scoped Stop-to-Start attempt on this API process for the reported session.")
     quote_activity: Dict[Literal['spot', 'perpetual'], QuoteActivity] = Field(default_factory=dict)
     process_identity: Optional[RuntimeIdentity] = None
     owner_identity: Optional[RuntimeIdentity] = None
@@ -960,7 +975,7 @@ class MMEventsQuery(APIModel):
     limit: int = Field(default=100, ge=1, le=500)
     cursor: Optional[str] = Field(default=None, max_length=2048)
     event_type: Optional[str] = Field(default=None, min_length=1, max_length=64)
-    source: Optional[Literal["admin_api", "scheduler", "observer", "cli", "control"]] = None
+    source: Optional[MMEventSource] = None
 
 
 class MMEventView(APIModel):

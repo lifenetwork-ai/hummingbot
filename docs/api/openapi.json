@@ -5375,6 +5375,25 @@
         "title": "OrderDetail",
         "type": "object"
       },
+      "OrderRecoverySupervisorStatusOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "order_id": {
+            "title": "Order Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "session_id"
+        ],
+        "title": "OrderRecoverySupervisorStatus",
+        "type": "object"
+      },
       "OrderTimelineOutput": {
         "additionalProperties": false,
         "properties": {
@@ -11079,6 +11098,30 @@
             "title": "Profile Id",
             "type": "string"
           },
+          "recovery_next_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recovery Next Session Id"
+          },
+          "recovery_previous_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recovery Previous Session Id"
+          },
           "request": {
             "$ref": "#/components/schemas/MMSessionRequestOutput"
           },
@@ -11093,6 +11136,16 @@
             ],
             "title": "Source",
             "type": "string"
+          },
+          "started_by_recovery": {
+            "default": false,
+            "title": "Started By Recovery",
+            "type": "boolean"
+          },
+          "stopped_by_recovery": {
+            "default": false,
+            "title": "Stopped By Recovery",
+            "type": "boolean"
           }
         },
         "required": [
@@ -11243,8 +11296,37 @@
             "title": "Profile Id",
             "type": "string"
           },
+          "recovery_next_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recovery Next Session Id"
+          },
+          "recovery_previous_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recovery Previous Session Id"
+          },
           "request": {
             "$ref": "#/components/schemas/MMSessionRequestOutput"
+          },
+          "started_by_recovery": {
+            "default": false,
+            "title": "Started By Recovery",
+            "type": "boolean"
           },
           "state_source": {
             "enum": [
@@ -11266,6 +11348,11 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "stopped_by_recovery": {
+            "default": false,
+            "title": "Stopped By Recovery",
+            "type": "boolean"
           }
         },
         "required": [
@@ -11973,6 +12060,18 @@
               }
             ],
             "default": null
+          },
+          "order_recovery_supervisor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrderRecoverySupervisorStatusOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "An active scoped Stop-to-Start attempt on this API process for the reported session."
           },
           "overview": {
             "anyOf": [
@@ -23323,7 +23422,8 @@
                     "scheduler",
                     "observer",
                     "cli",
-                    "control"
+                    "control",
+                    "order_recovery_supervisor"
                   ],
                   "type": "string"
                 },

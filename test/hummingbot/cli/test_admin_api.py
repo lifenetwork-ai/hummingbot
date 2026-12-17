@@ -16,7 +16,7 @@ PAYLOAD = dict(action="start", expected_version=0, market_mode="spot", profile_i
 
 
 @asynccontextmanager
-async def client(*, state=None):
+async def client(*, state=None, **host_attributes):
     catalogue = await MMProfilesConfig.load(CATALOGUE)
     settings = AdminSettings(True, "operator", "test-password", basic_auth_enabled=True)
     storage = MagicMock()
@@ -25,6 +25,7 @@ async def client(*, state=None):
                                         created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc))
     storage.command_by_id.return_value = storage.command.return_value
     host = SimpleNamespace(settings=SimpleNamespace(bot_id="hummingbot"), phase="bootstrapping", store=MagicMock())
+    vars(host).update(host_attributes)
     host.store.read.return_value = dict(bot_id="hummingbot", desired_state="running", control_version=1,
                                         acknowledged_version=0, heartbeat_age_s=None, owner_uuid=None, status=None, mm_session=None)
     if state is not None:
@@ -33,6 +34,28 @@ async def client(*, state=None):
     AdminAPI(host, settings, store=storage, catalogue=catalogue).register(app)
     async with TestClient(TestServer(app), headers={"Authorization": BasicAuth("operator", "test-password").encode()}) as http:
         yield http, storage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("environment", "session_id", "visible"), [
+    ("demo", "stopped-session", True),
+    ("live", "stopped-session", False),
+    ("demo", "older-session", False),
+])
+async def test_status_scopes_supervisor_to_process_environment_and_session(monkeypatch, environment, session_id, visible):
+    monkeypatch.setattr("hummingbot.cli.admin_api.process_identity",
+                        lambda _: dict(trading_environment="demo", revision="revision"))
+    scope = dict(order_id="order-1", session_id=session_id)
+    state = dict(bot_id="hummingbot", desired_state="stopped", control_version=8, acknowledged_version=8,
+                 heartbeat_age_s=None, owner_uuid=None,
+                 status=None, mm_session=dict(id="stopped-session", status="stopped", generation=1, step_index=0,
+                                              request=dict(market_mode="spot", profile_id="sideways", duration_seconds=60),
+                                              config_hash="config", profile_id="sideways", anchors={},
+                                              started_at=1000, expires_at=1060, step_expires_at=1060))
+    async with client(state=state, active_order_recovery=(environment, scope)) as (http, _):
+        response = await http.get(ADMIN_PREFIX + "/status")
+        assert response.status == 200
+        assert (await response.json())["order_recovery_supervisor"] == (scope if visible else None)
 
 
 @pytest.mark.asyncio
@@ -140,3 +163,17 @@ async def test_status_offers_unscoped_check_only_for_durable_halt(monkeypatch, d
     assert status['operator']['next_action'] == ('check_recovery' if durable_halt else 'contact_support')
     assert status['recovery']['check_available'] is bool(durable_halt)
     assert latest.call_count == int(bool(durable_halt))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token,source", [(None, "admin_api"), ("forged", "admin_api"),
+                                          ("process-token", "order_recovery_supervisor")])
+async def test_command_source_requires_process_capability(token, source):
+    async with client(order_recovery_command_token="process-token") as (http, storage):
+        headers = {"Idempotency-Key": "key-1"}
+        if token is not None:
+            headers["X-Order-Recovery-Command"] = token
+        response = await http.post(ADMIN_PREFIX + "/commands", headers=headers, json=PAYLOAD)
+        assert response.status == 202
+        assert storage.command.call_args.kwargs["source"] == source
+        assert "process-token" not in await response.text()

@@ -235,10 +235,14 @@ def rotation_scenario(harness):
     assert financial_digest(harness) == history
     ciphertext = credential_digest(harness)
     harness.control(credential_generations=['b'], drop_ws=True)
+    # A completed Set can precede owner acknowledgement of the new control version.
+    # Wait for admission so this assertion exercises exchange validation.
+    poll(lambda: slot(harness, port, 'okx')['actions']['configure']['allowed'],
+         description='Spot credential configuration allowed after rotation')
     # The old key remains a correctly shaped candidate but is expired at OKX.
     data = dict(expected_version=2, expected_control_version=harness.state()['control_version'], credentials=FIXTURE_KEYS['a'])
     code, rejected = harness.admin(port, '/credentials/okx/okx', data, key='reject-expired-rotation')
-    assert code == 422 and rejected['code'] == 'exchange_credentials_rejected'
+    assert code == 422 and rejected['code'] == 'exchange_credentials_rejected', (code, rejected.get('code'))
     assert credential_digest(harness) == ciphertext and financial_digest(harness) == history
     harness.terminate(bot)
     reads = len(harness.ledger()['requests'])

@@ -1095,6 +1095,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             side = getattr(getattr(executor, 'config', None), 'side', None)
             covered = BalanceVerifier.spot_covers_fill(connector, pair, side, fill_at, received_ns, now, max_age,
                                                        connectors=getattr(self.market_data_provider, 'connectors', None))
+            if received_ns > 0:
+                update = getattr(connector, 'resolve_fill_confirmation' if covered else 'request_fill_confirmation', None)
+                if callable(update):
+                    update(received_ns, scope=(pair, side, fill_at))
+            return covered
         else:
             side = PositionSide.LONG if executor.config.side == TradeType.BUY else PositionSide.SHORT
             covered = BalanceVerifier.position_covers_fill(connector, pair, side, fill_at, received_ns, trade_id, now, max_age)

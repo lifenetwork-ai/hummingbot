@@ -58,6 +58,7 @@ class OKXAccountPoll(asyncio.Event):
         super().__init__()
         self.full_poll = False
         self.refresh = asyncio.Event()
+        self.wallet_refresh = False
         self.cancel_ready = asyncio.Event()
         self.pending_cancels = {}
 
@@ -73,8 +74,9 @@ class OKXAccountPoll(asyncio.Event):
         self.full_poll = False
         super().clear()
 
-    def request_refresh(self, *, active):
+    def request_refresh(self, *, active, wallet=False):
         pending = self.refresh.is_set()
+        self.wallet_refresh |= wallet
         self.refresh.set()
         if not active:
             super().set()

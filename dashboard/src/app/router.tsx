@@ -39,7 +39,12 @@ const activityRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/activity',
   component: ActivityPage,
-  validateSearch: (search: Record<string, unknown>): { tab?: 'reconciliation' | 'events' | 'commands' | 'audit' } => ({ tab: search.tab === 'reconciliation' || search.tab === 'events' || search.tab === 'commands' || search.tab === 'audit' ? search.tab : undefined }),
+  validateSearch: (search: Record<string, unknown>): { tab?: 'reconciliation' | 'events' | 'commands' | 'audit'; session_id?: string } => ({
+    tab: search.tab === 'reconciliation' || search.tab === 'events' || search.tab === 'commands' || search.tab === 'audit' ? search.tab : undefined,
+    session_id: search.tab === 'events' && typeof search.session_id === 'string'
+      && search.session_id.length > 0 && search.session_id.length <= 128 && !/[^A-Za-z0-9_-]/.test(search.session_id)
+      ? search.session_id : undefined,
+  }),
 })
 
 const statisticsRoute = createRoute({

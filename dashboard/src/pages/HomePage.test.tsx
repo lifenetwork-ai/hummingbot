@@ -58,7 +58,7 @@ describe('HomePage (Overview)', () => {
           observed_session: { id: 'session-123', generation: 1, profile_id: 'fixed_tight', status: 'running' } as unknown as components['schemas']['SessionStateOutput'],
           operator: null,
           owner_available: true,
-          automatic_recovery: null,
+          order_recovery_supervisor: null, automatic_recovery: null,
           overview: null,
           owner_identity: null,
           phase: 'running',

@@ -47,6 +47,7 @@ from hummingbot.cli.admin_models import (
     MMEventsQuery,
     OrderDetail,
     OrderDetailQuery,
+    OrderRecoverySupervisorStatus,
     OrdersPage,
     OrdersQuery,
     PageQuery,
@@ -478,6 +479,11 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
                                                       and private.get('owner_uuid') == row['owner_uuid']
                                                       and private.get('owner_generation') == row['owner_generation']
                                                       and result.get('expires_at') and datetime.fromisoformat(result['expires_at']).timestamp() > now)
+        attempt = getattr(self.host, 'active_order_recovery', None)
+        if attempt and session and model.process_identity:
+            environment, scope = attempt
+            if model.process_identity.trading_environment == environment and session['id'] == scope['session_id']:
+                model.order_recovery_supervisor = OrderRecoverySupervisorStatus(**scope)
         return web.json_response(model.model_dump(mode="json"))
 
     @api_operation(operation_id="submitCommand", summary="Accept an idempotent start, switch or stop", tag="Control",
@@ -509,12 +515,21 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
         if not 1 <= len(key) <= 128 or any(not 33 <= ord(character) <= 126 for character in key):
             raise RequestError("Idempotency-Key is required", code="idempotency_key_required", field="Idempotency-Key")
         storage = self.storage()
+        principal = request["admin_principal"]
+        recovery_token = getattr(self.host, "order_recovery_command_token", None)
+        supplied_token = request.headers.get("X-Order-Recovery-Command", "")
+        from hummingbot.model.mm_event import ORDER_RECOVERY_SOURCE
+        source = "admin_api"
+        if (recovery_token and principal.kind == "basic" and command.action in ("start", "stop")
+                and request.remote == "127.0.0.1" and supplied_token.isascii()
+                and hmac.compare_digest(supplied_token, recovery_token)):
+            source = ORDER_RECOVERY_SOURCE
         build_request = command.session_request if command.action != "stop" else None
 
         async def submit(catalogue):
             return await self.run_control_database(storage.command, key, payload, catalogue=catalogue,
-                                                   build_request=build_request, principal=request["admin_principal"],
-                                                   audit_request_id=request_id(request))
+                                                   build_request=build_request, principal=principal,
+                                                   audit_request_id=request_id(request), source=source)
 
         receipt = await submit(self.catalogue if build_request is not None else None)
         if receipt is None:

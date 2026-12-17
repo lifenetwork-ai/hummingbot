@@ -624,6 +624,12 @@ selection policy. If interrupted after Stop, inspect `order_recovery_blocked`
 or `order_recovery_interrupted` and the latest operation before proceeding
 manually. A stopped bot is never started by a subsequent supervisor pass.
 
+The admin status field `order_recovery_supervisor` identifies an active
+Stop-to-Start attempt on the responding API process and the reported session.
+It contains the uncertain order ID and original session ID while that attempt
+is active. A null value means this process reports no active attempt for the
+session.
+
 For an order recorded at a whole-second tick, the first session activation
 may be a fraction of a second later. Recovery can use the recorded request
 deadline minus the maximum signed request lifetime as a lower bound on signing

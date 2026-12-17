@@ -1,3 +1,7 @@
+import { useEffect, useRef } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { adminInfiniteKey } from '../../core/api/infinite'
+import { adminKeys } from '../../core/api/queries'
 import { useTrackedReceipts } from '../../core/api/useTrackedReceipts'
 import { deriveRecoveryFence } from './recovery-fence'
 import { useAuth } from '../../core/auth/auth-context'
@@ -7,7 +11,22 @@ import { deriveOperationalContext } from './context'
 /** Called once by OperationalProvider; server state stays in the session QueryClient. */
 export function useOperationalController() {
   const { identity } = useAuth()
+  const client = useQueryClient()
   const status = useAdminQuery('getRuntimeStatus', {})
+  const sessionId = status.data?.session?.id
+  const version = status.data?.control_version
+  const previous = useRef({ sessionId, version })
+  useEffect(() => {
+    // Supervisor commands have no browser receipt. Stop and the successor's
+    // Start both change the previous session's history, even on a pinned page.
+    const last = previous.current
+    previous.current = { sessionId, version }
+    if (last.sessionId && (last.sessionId !== sessionId || last.version !== version)) {
+      const input = { path: { session_id: last.sessionId } }
+      void client.invalidateQueries({ queryKey: adminKeys.query('getSessionConfiguration', input) })
+      void client.invalidateQueries({ queryKey: adminInfiniteKey('getSessionEvents', input) })
+    }
+  }, [client, sessionId, version])
   const balances = useAdminQuery('getBalances', {})
   const recoveryReference = useTrackedReceipts().find((reference) => reference.kind === 'recovery')
   const inspectRecovery = identity?.permissions.manage_recovery === true ? recoveryReference : undefined

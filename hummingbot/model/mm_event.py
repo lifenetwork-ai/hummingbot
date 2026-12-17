@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import re
+from typing import Literal, get_args
 
 from sqlalchemy import (
     JSON,
@@ -20,6 +21,9 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from hummingbot.model import HummingbotBase
+
+MMEventSource = Literal["admin_api", "scheduler", "observer", "cli", "control", "order_recovery_supervisor"]
+ORDER_RECOVERY_SOURCE: MMEventSource = "order_recovery_supervisor"
 
 
 class MMEvent(HummingbotBase):
@@ -80,6 +84,10 @@ def record_transition(connection, bot_id, previous, current, version, *, source=
             payload["previous_closed_session"] = scope
         append_event(connection, bot_id=bot_id, session=current, event_type="session_created", version=version,
                      source=source, principal=principal, identity="configuration", payload=payload)
+        if source == ORDER_RECOVERY_SOURCE and previous and previous["status"] == "stopped":
+            append_event(connection, bot_id=bot_id, session=previous, event_type="recovery_session_linked",
+                         version=version, source=source, principal=principal, identity="recovery_successor",
+                         payload=dict(next_session_id=current["id"]))
         return
     kind = None
     if current["status"] in ("stopping", "stopped", "expired") and current["status"] != previous["status"]:
@@ -94,6 +102,26 @@ def record_transition(connection, bot_id, previous, current, version, *, source=
                     if kind == "step_changed" and current["generation"] == previous["generation"] else None)
         append_event(connection, bot_id=bot_id, session=current, previous=previous, event_type=kind, version=version,
                      source=source, principal=principal, payload=payload, identity=identity)
+
+
+def session_recovery_history(connection, bot_id, session_ids):
+    if not session_ids:
+        return {}
+    query = select(MMEvent.session_id, MMEvent.event_type,
+                   MMEvent.payload["previous_session_id"].as_string().label("previous_session_id"),
+                   MMEvent.payload["next_session_id"].as_string().label("next_session_id")).where(
+        MMEvent.bot_id == bot_id, MMEvent.session_id.in_(session_ids), MMEvent.source == ORDER_RECOVERY_SOURCE,
+        MMEvent.event_type.in_(("session_created", "stop_requested", "recovery_session_linked")))
+    history = {}
+    for row in connection.execute(query).mappings():
+        fields = history.setdefault(row["session_id"], {})
+        if row["event_type"] == "session_created":
+            fields.update(started_by_recovery=True, recovery_previous_session_id=row["previous_session_id"])
+        elif row["event_type"] == "stop_requested":
+            fields["stopped_by_recovery"] = True
+        else:
+            fields["recovery_next_session_id"] = row["next_session_id"]
+    return history
 
 
 def _guard_diagnostics(guard):
@@ -185,7 +213,7 @@ def session_events(store, session_id, *, limit=100, cursor=None, event_type=None
     from hummingbot.model.admin_store import _cursor, _cursor_values
     if (not isinstance(session_id, str) or not 1 <= len(session_id) <= 128 or type(limit) is not int or not 1 <= limit <= 500
             or event_type is not None and (not isinstance(event_type, str) or len(event_type) > 64)
-            or source is not None and source not in ("admin_api", "scheduler", "observer", "cli", "control")):
+            or source is not None and source not in get_args(MMEventSource)):
         raise ValueError("Invalid session event filters")
     scope = dict(bot_id=store.bot_id, session_id=session_id, event_type=event_type, source=source)
     point = _cursor_values(cursor, "mm_events", scope, 1)
