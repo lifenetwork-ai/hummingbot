@@ -200,11 +200,13 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
             request.transport.abort()
         return web.json_response(dict(id='original'), status=202)
 
-    async def exercise(api, bot_id, revision, preflight, environment):
+    async def exercise(api, bot_id, revision, preflight, environment, *, track):
         assert environment == 'live'
-        receipt = await api('commands', dict(action='stop', expected_version=10))
-        assert receipt['id'] == 'original'
-        raise asyncio.CancelledError
+        with track(('lost', 'old')):
+            assert host.active_order_recovery == ('live', dict(order_id='lost', session_id='old'))
+            receipt = await api('commands', dict(action='stop', expected_version=10))
+            assert receipt['id'] == 'original'
+            raise asyncio.CancelledError
 
     monkeypatch.setattr(order_recovery_supervisor, 'recover_once', exercise)
     app = web.Application()
@@ -214,4 +216,5 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
                                revision='revision', admin_settings=SimpleNamespace(username='test', password='test'))
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(order_recovery_supervisor.supervise(host, 'live'), 5)
+    assert host.active_order_recovery is None
     assert len(requests) == 2 and requests[0] == requests[1]

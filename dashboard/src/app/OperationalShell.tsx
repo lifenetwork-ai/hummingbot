@@ -54,6 +54,15 @@ export function OperationalShell() {
   return (
     <>
       <AssetRibbon />
+      {/* The supervisor runs in the API process even while the trading owner is stopped. */}
+      {context.status.phase === 'ready' && context.status.data?.order_recovery_supervisor && (
+        <div className="mx-auto w-full max-w-[1536px] px-4 pt-3 sm:px-6 md:px-8 lg:px-10">
+          <Banner
+            variant="warning"
+            title="Automatic order recovery in progress. Trading may restart automatically. Wait before starting a session or running manual recovery."
+          />
+        </div>
+      )}
       {stopControl.stopPendingRetry && (
         <div className="mx-auto w-full max-w-[1536px] px-4 pt-3 sm:px-6 md:px-8 lg:px-10">
           <Banner

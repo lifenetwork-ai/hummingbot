@@ -19,6 +19,7 @@ class AdminService:
         self.phase = 'api_initializing'
         self._health_warnings = OperationalWarnings(maximum=2)
         self.revision = os.environ.get('K_REVISION') or os.environ.get('COMMIT_SHA') or 'local'
+        self.active_order_recovery = None
 
     async def engine_health(self, path):
         started = time.monotonic()

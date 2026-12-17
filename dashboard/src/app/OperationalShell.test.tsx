@@ -6,6 +6,7 @@ import { ApiProvider } from '../core/api/ApiProvider'
 import { completionStatus } from '../test/mocks/completionFixtures'
 import { commandReceipt } from '../test/mocks/receiptFixtures'
 import { rememberAcceptedReceipt } from '../core/api/receipt-tracking'
+import { useOperationalContext } from '../features/operational-context/useOperationalContext'
 import { OperationalProvider } from '../features/operational-context/OperationalProvider'
 import { contextPrincipal, contextStatus } from '../test/mocks/contextFixtures'
 import { pendingCommand, staleBalances } from '../test/mocks/adminFixtures'
@@ -21,6 +22,31 @@ afterAll(() => vi.unstubAllGlobals())
 const baseUrl = 'https://receipt-shell.test/api/v1/admin'
 
 describe('OperationalShell receipt lifecycle', () => {
+  it('reports supervisor activity through Stop and removes the notice when the supervisor exits', async () => {
+    let active = true
+    server.use(
+      http.get(`${baseUrl}/status`, () => HttpResponse.json({
+        ...completionStatus, desired_state: 'stopped', running: false, owner_available: false,
+        automatic_recovery: null,
+        order_recovery_supervisor: active ? { session_id: 'completion-session', order_id: 'order-1' } : null,
+      })),
+      http.get(`${baseUrl}/balances`, () => HttpResponse.json(staleBalances)),
+      http.get(`${baseUrl}/positions`, () => HttpResponse.json({ markets: [] })),
+    )
+    function Refresh() {
+      const { refreshStatus } = useOperationalContext()
+      return <button onClick={() => void refreshStatus()}>Refresh status</button>
+    }
+    render(<ApiProvider session={{ baseUrl, principalId: contextPrincipal.id, cacheIdentity: 'supervisor' }}>
+      <OperationalProvider><OperationalShell /><Refresh /></OperationalProvider>
+    </ApiProvider>)
+    expect(await screen.findByText(/Trading may restart automatically/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Emergency stop' })).toBeEnabled()
+    active = false
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+    await waitFor(() => expect(screen.queryByText(/Trading may restart automatically/)).not.toBeInTheDocument())
+  })
+
   it.each(['refreshing', 'error'] as const)('keeps a completed receipt open when completion makes status %s', async (scenario) => {
     let statusReads = 0
     let releaseStatus: (() => void) | undefined
