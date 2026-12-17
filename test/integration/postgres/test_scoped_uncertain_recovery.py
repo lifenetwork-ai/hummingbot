@@ -37,18 +37,19 @@ def observe_cash(exchange, asset, amount, observed_at, *, native_ms=None):
             uTime=str(int(observed_at * 1000) if native_ms is None else native_ms)))
 
 
-def isolate(context, exchange, recorder):
+def isolate(context, exchange, recorder, *, btc_balance='.5'):
     from hummingbot.connector.markets_recorder import MarketsRecorder
     MarketsRecorder._shared_instance = recorder
     context.owner.scoped_recovery_enabled = True
     context.owner.automatic_recovery.status['cold_recovery_supported'] = True
     context.owner._mutate_recovery(lambda state: state.update(spot_outflow={
         'policy': {'max_net_outflow_quote': '50'}}))
-    exchange._account_available_balances['BTC'] = Decimal('.5')
+    exchange._account_available_balances['BTC'] = Decimal(btc_balance)
     assert context.owner.automatic_recovery.pause('auto-order')
     # Admission compares this synthetic snapshot to the PostgreSQL clock.
     observed_at = float(context.owner.check_owner()['database_now'])
-    observe_cash(exchange, 'BTC', '.5', observed_at)
+    observe_cash(exchange, 'BTC', btc_balance, observed_at)
+    return observed_at
 
 
 def assert_wallet_gate(owner, exchange):
@@ -1132,12 +1133,12 @@ def test_scoped_sell_after_rejection_requires_unchanged_evidence(managed_native,
     from hummingbot.core.order_submission_guard import session_order_scope
 
     context, exchange, recorder, transport = managed_native
-    isolate(context, exchange, recorder)
+    # Seed exactly one balance covering the quarantined BUY and one SELL.
+    # Two different balances can share a venue millisecond and block admission.
+    stamp = isolate(context, exchange, recorder, btc_balance='.25')
     recovery = context.owner.automatic_recovery
-    # Balance covers the quarantined BUY and one SELL. A rejected order
-    # newer than that balance must not consume the replacement's budget.
-    stamp = float(context.owner.check_owner()['database_now'])
-    observe_cash(exchange, 'BTC', '.25', stamp)
+    assert exchange.get_available_balance('BTC') == Decimal('.25')
+    # A later rejection must not consume the replacement's budget.
     exchange._set_current_timestamp(stamp + .01)
     response = transport.call.return_value
     response.status = 200
