@@ -8,13 +8,16 @@ from test.hummingbot.connector.derivative.okx_perpetual.test_position_absence_pr
     position,
     read_positions,
 )
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from hummingbot.connector.credential_adapters import CredentialAdapterError, OKXCredentialAdapter
 from hummingbot.core.admin_reconciliation import ReconciliationRequest, check_market
+from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import PositionMode
+from hummingbot.core.order_submission_guard import SubmissionBlocked
 
 
 def runtime(reduction=False):
@@ -177,3 +180,90 @@ async def test_net_observation_cannot_verify_a_hedge_account_even_if_flat(size):
     assert not review['complete']
     with pytest.raises(CredentialAdapterError):
         await OKXCredentialAdapter(environ={'OKX_TRADING_ENV': 'demo'}).cleanup_positions(connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol', ['BTC-USDT-SWAP', 'ETH-USDT-SWAP'])
+@pytest.mark.parametrize('side', ['net', 'long'])
+async def test_recovery_reader_uses_verified_account_mode_even_for_flat_rows(symbol, side):
+    from hummingbot.cli.recovery_runtime import RecoveryReader
+    from hummingbot.core.recovery_venue import VenueProof
+
+    _, connector = runtime()
+    # A read-only connector starts in the default mode. Recovery verifies the
+    # account by signed GET and must not depend on a trading loop updating it.
+    connector._perpetual_trading.set_position_mode(PositionMode.ONEWAY)
+    connector._confirmed_position_mode = None
+    row = dict(position(side, '0'), instId=symbol)
+
+    async def read(path_url, **kwargs):
+        if path_url == '/api/v5/account/config':
+            return dict(code='0', data=[dict(uid='123', posMode='long_short_mode', acctLv='2')])
+        assert path_url == '/api/v5/account/positions' and kwargs['params'] == {'instType': 'SWAP'}
+        return dict(code='0', data=[row])
+
+    connector._api_get = read
+    venue = VenueProof({connector.name: RecoveryReader(connector)}, {connector.name: dict(account_id='www:123')},
+                       route='', since=0, end=0, max_pages=1)
+    await venue.verify_accounts()
+    if side == 'net':
+        with pytest.raises(CredentialAdapterError, match='cleanup_position_invalid'):
+            await venue.exposure({})
+    else:
+        await venue.exposure({})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['long', 'short'])
+@pytest.mark.parametrize('boundary', ['startup', 'admin', 'recovery'])
+@pytest.mark.parametrize('cross_size', ['0', '2'])
+async def test_isolated_position_cannot_complete_an_equal_cross_hold(side, boundary, cross_size):
+    ctl, connector = runtime()
+    rows = [dict(position(side, '3'), mgnMode='isolated', posId='101')]
+    if cross_size != '0':
+        rows.append(position(side, cross_size))
+    total = (Decimal(cross_size) + 3) / 10
+    expected = {('BTC-USDT', side.upper()): total}
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=rows))
+    if boundary == 'admin':
+        result = await admin(connector, rows, expected)
+        assert not result['complete'] and result['state'] == 'incomplete'
+        assert 'unsupported_position_margin_mode' in result['reasons']
+    elif boundary == 'recovery':
+        with pytest.raises(CredentialAdapterError, match='unsupported_cleanup_mode'):
+            await OKXCredentialAdapter(environ={'OKX_TRADING_ENV': 'demo'}).cleanup_positions(connector)
+    else:
+        await connector.reconcile_position_snapshot()
+        hold = SimpleNamespace(connector_name=connector.name, trading_pair='BTC-USDT',
+                               net_amount_base=total if side == 'long' else -total)
+        orchestrator = SimpleNamespace(positions_held={'maker': [hold]})
+        core = SimpleNamespace(strategy=SimpleNamespace(executor_orchestrator=orchestrator))
+        with pytest.raises(SubmissionBlocked):
+            BotOwnership._verify_positions(core, connector)
+        assert sum(ctl._exposure()) == total
+        assert sum(ctl._reduction_venue()) == Decimal(cross_size) / 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol', ['BTC-USDT-SWAP', 'ETH-USDT-SWAP'])
+async def test_conflicting_account_snapshot_requires_signed_hedge_reconfirmation(symbol):
+    _, connector = runtime()
+    empty = dict(code='0', data=[])
+    connector._api_get = AsyncMock(side_effect=[
+        empty,
+        dict(code='0', data=[dict(position('net', '0'), instId=symbol)]),
+        dict(code='0', data=[dict(posMode='net_mode')]),
+        dict(code='0', data=[dict(posMode='long_short_mode')]),
+        empty,
+    ])
+    proof = await connector.reconcile_position_snapshot()
+    with pytest.raises(ValueError):
+        await connector.reconcile_position_snapshot()
+    assert not connector.position_snapshot_is_current(proof)
+    with pytest.raises(SubmissionBlocked, match='position mode'):
+        await connector.reconcile_position_snapshot()
+    assert connector.position_mode == PositionMode.HEDGE
+    fresh = await connector.reconcile_position_snapshot()
+    assert connector.position_snapshot_is_current(fresh)
+    assert [call.kwargs['path_url'].split('/')[-1] for call in connector._api_get.await_args_list] == [
+        'positions', 'positions', 'config', 'config', 'positions']

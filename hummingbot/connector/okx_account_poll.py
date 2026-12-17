@@ -145,13 +145,14 @@ class OKXAccountPolling:
                 self._clock_generation += 1
         return await super()._api_get(*args, **kwargs)
 
-    async def _read_account_swap_positions(self, **request_options):
+    async def _read_account_swap_positions(self, *, position_mode=None, **request_options):
         response = await self._api_get(path_url='/api/v5/account/positions', params={'instType': 'SWAP'},
                                        is_auth_required=True, **request_options)
         code = str(response.get('code')) if isinstance(response, dict) else None
         if code == OKX_RATE_LIMIT_CODE:
             raise OKXRateLimitError('OKX rate limited the position snapshot.')
-        return [(row['instId'], Decimal(str(row['pos'])), row) for row in swap_position_rows(response)]
+        rows = swap_position_rows(response, position_mode=position_mode)
+        return [(row['instId'], Decimal(str(row['pos'])), row) for row in rows]
 
     async def _update_order_status(self):
         tracker = self._order_tracker

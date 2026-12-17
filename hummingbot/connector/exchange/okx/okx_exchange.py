@@ -30,6 +30,7 @@ from hummingbot.connector.okx_order_status import (
     validate_cleanup_order,
 )
 from hummingbot.connector.okx_order_terms import order_payload
+from hummingbot.connector.okx_position_evidence import cross_hold_compatible
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -85,7 +86,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             if not size:
                 continue
             key = instrument, row.get('posSide')
-            if key not in expected or key in actual or size < 0 or row.get('mgnMode') != 'cross':
+            if key not in expected or key in actual or size < 0 or not cross_hold_compatible(size, row['mgnMode']):
                 raise SubmissionBlocked('OKX SWAP positions do not match the retained position holds.')
             actual[key] = size * sizes[instrument]
         if actual != expected:

@@ -26,6 +26,7 @@ from hummingbot.connector.okx_order_status import (
     price_recently_rejected,
     remember_rejected_price,
 )
+from hummingbot.connector.okx_position_evidence import cross_hold_compatible
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -2774,6 +2775,8 @@ class BotOwnership:
 
     @staticmethod
     def _verify_positions(core, connector, *, publish_initial=True):
+        from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+
         orchestrator = getattr(core.strategy, "executor_orchestrator", None)
         if getattr(orchestrator, 'initial_positions_by_controller', None):
             verification = orchestrator.position_verification(connector.name, publish=publish_initial)
@@ -2789,8 +2792,12 @@ class BotOwnership:
                     key = (position.trading_pair, side)
                     expected[key] = expected.get(key, Decimal("0")) + abs(position.net_amount_base)
             actual = {}
-            for position in connector.account_positions.values():
+            for position_key, position in connector.account_positions.items():
                 amount = Decimal(position.amount)
+                if isinstance(connector, OkxPerpetualDerivative):
+                    observation = connector.position_observations.get(position_key)
+                    if not cross_hold_compatible(amount, (observation or {}).get('margin_mode')):
+                        raise SubmissionBlocked("Restored OKX positions require verified cross margin.")
                 if amount:
                     side = position.position_side.name
                     if side not in ("LONG", "SHORT"):

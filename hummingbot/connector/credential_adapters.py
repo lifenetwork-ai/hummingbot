@@ -12,7 +12,8 @@ from hummingbot.client.config.config_helpers import (
 )
 from hummingbot.client.config.environment_credentials import connector_environment_fields
 from hummingbot.connector.okx_environment import OKXEnvironment
-from hummingbot.connector.okx_position_evidence import validate_position_rows
+from hummingbot.connector.okx_position_evidence import cross_hold_compatible, validate_position_rows
+from hummingbot.core.data_type.common import PositionMode
 from hummingbot.core.utils.read_retry import http_status, retry_after
 
 OKX_CREDENTIAL_REJECTION_CODES = frozenset({
@@ -134,7 +135,10 @@ class OKXCredentialAdapter:
             if len(response["data"]) > 1000:
                 raise CredentialAdapterError("cleanup_scope_limit", status=409)
             try:
-                rows = validate_position_rows(response["data"], position_mode=getattr(connector, "position_mode", None))
+                # Perpetual cleanup and Recovery require a signed long_short_mode
+                # account. A read-only connector may still have its default mode.
+                mode = PositionMode.HEDGE if connector.name == "okx_perpetual" else None
+                rows = validate_position_rows(response["data"], position_mode=mode)
             except ValueError:
                 raise CredentialAdapterError("cleanup_position_invalid", status=409) from None
             positions = {}
@@ -145,7 +149,7 @@ class OKXCredentialAdapter:
                 if not size:
                     continue
                 instrument = row.get("instId", "")
-                if (row.get("posSide") not in ("long", "short") or row.get("mgnMode") != "cross"
+                if (row.get("posSide") not in ("long", "short") or not cross_hold_compatible(size, row["mgnMode"])
                         or not instrument.endswith("-USDT-SWAP") or instrument.count("-") != 2):
                     raise CredentialAdapterError("unsupported_cleanup_mode")
                 if connector.name != "okx_perpetual":

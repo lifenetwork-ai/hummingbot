@@ -54,6 +54,7 @@ from hummingbot.connector.okx_order_status import (
 from hummingbot.connector.okx_order_terms import order_payload
 from hummingbot.connector.okx_position_evidence import (
     HedgeQuantityConflict,
+    PositionModeConflict,
     PositionState,
     position_contracts,
     position_identity,
@@ -785,7 +786,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             raise ValueError("OKX perpetual position snapshot has no configured instruments.")
         # A pair-filtered response cannot rule out untracked account exposure.
         rows = {symbol: [] for symbol in symbols}
-        for instrument, amount, row in await self._read_account_swap_positions():
+        for instrument, amount, row in await self._read_account_swap_positions(position_mode=self.position_mode):
             if instrument in rows:
                 rows[instrument].append(row)
             elif amount:
@@ -810,9 +811,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 raise SubmissionBlocked('OKX perpetual account position mode does not match the configured mode.')
             try:
                 rows = await self._account_position_snapshot(symbols.values())
-            except ValueError:
+            except ValueError as error:
                 for pair in pairs:
-                    self._position_state.invalidate(pair)
+                    if isinstance(error, PositionModeConflict):
+                        # Reconfirm the account mode for every pair, but never
+                        # use another instrument's timestamp to order its events.
+                        self._invalidate_position_mode(pair, error.row if symbols[pair] == error.row['instId'] else {})
+                    else:
+                        self._position_state.invalidate(pair)
                 raise
             responses = [{"code": CONSTANTS.RET_CODE_OK, "data": rows[symbol]} for symbol in symbols.values()]
         else:
@@ -841,12 +847,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             mode_observation = mode_versions.get(trading_pair)
             try:
                 positions = []
-                for row in swap_position_rows(resp):
+                for row in swap_position_rows(resp, position_mode=self.position_mode):
                     if not isinstance(row, dict) or row.get('instId') != symbol:
                         raise ValueError("Unexpected instrument in position snapshot")
-                    if self.position_mode == PositionMode.HEDGE and row.get('posSide') == 'net':
-                        self._invalidate_position_mode(trading_pair, row)
-                        raise ValueError("Net position in hedge mode")
                     side, position = self._parse_position(trading_pair, row)
                     positions.append((row, side, self._position_key(trading_pair, side, row), position))
                 observed_keys = {key for _, _, key, _ in positions}
@@ -869,7 +872,10 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                     self._observe_position_absence(trading_pair, positions, key_versions, rejected)
             except (KeyError, ValueError, TypeError, ArithmeticError) as error:
                 # Quantities and absence must come from the same complete pair response.
-                self._position_state.invalidate(trading_pair)
+                if isinstance(error, PositionModeConflict) and error.row['instId'] == symbol:
+                    self._invalidate_position_mode(trading_pair, error.row)
+                else:
+                    self._position_state.invalidate(trading_pair)
                 self.logger().warning(f"Invalid position snapshot for {trading_pair}: {error}")
                 if require_snapshot:
                     raise ValueError("OKX perpetual position snapshot is invalid.") from None

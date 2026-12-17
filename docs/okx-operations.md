@@ -54,9 +54,14 @@ The lifecycle tests enforce the following acceptance criteria.
 - A malformed update cannot erase known exposure or confirm a fill. A read
   already in flight when a margin identity becomes invalid cannot prove the
   account flat. A subsequent valid signed read can restore admission.
-- Duplicate legs in a snapshot and net rows on a hedge account cannot verify
-  the position. Trading, startup, admin reconciliation and Recovery must
-  agree on the quantity of a valid cross leg.
+- Duplicate legs invalidate a snapshot. On a hedge account, even a flat
+  net row outside the configured pairs invalidates an account-wide check.
+  After a mode conflict, startup must confirm hedge mode with a signed
+  account read and obtain a new position snapshot before enabling orders.
+- Startup, admin reconciliation and Recovery only match cross positions
+  against restored holds. An open isolated position prevents a match even
+  when the total quantity agrees. Startup checks again immediately before
+  enabling orders.
 - Stale evidence blocks queued BUY and SELL entries before submission. A
   completed entry waiting for account confirmation keeps its reservation
   while working quotes can be withdrawn. Isolated exposure counts toward

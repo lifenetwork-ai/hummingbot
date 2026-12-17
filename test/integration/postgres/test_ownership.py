@@ -1479,7 +1479,7 @@ def test_okx_perpetual_start_cannot_use_unverified_default_mode(owned, mode_avai
 
 
 @pytest.mark.parametrize('fault', ['temporary', 'rejected', 'incomplete', 'stream_race', 'outside_scope', 'outside_flat',
-                                   'outside_malformed'])
+                                   'outside_malformed', 'outside_net_flat'])
 def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, fault):
     class ReadyOKX(OkxPerpetualDerivative):
         @property
@@ -1491,6 +1491,8 @@ def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, 
     connector = ReadyOKX(trading_pairs=['BTC-USDT'])
     core.connector_manager.connectors = {connector.name: connector}
     owner._open_orders = AsyncMock(return_value=[])
+    if fault.startswith('outside_'):
+        connector._perpetual_trading.set_position_mode(PositionMode.HEDGE)
     connector._confirmed_position_mode = connector.position_mode  # Native network startup already verified the mode.
     connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
     connector.position_snapshot_times['BTC-USDT'] = time.time()  # A cached proof from an earlier read.
@@ -1504,8 +1506,9 @@ def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, 
         assert request['is_auth_required'] and not owner.allow_new_orders
         requests.append(request['params'])
         if fault.startswith('outside_'):
-            outside_position = {'outside_scope': '2', 'outside_flat': '0', 'outside_malformed': 'NaN'}[fault]
-            outside = dict(instId='ETH-USDT-SWAP', pos=outside_position, posSide='long', mgnMode='cross')
+            outside_position = {'outside_scope': '2', 'outside_flat': '0', 'outside_malformed': 'NaN', 'outside_net_flat': '0'}[fault]
+            outside = dict(instId='ETH-USDT-SWAP', pos=outside_position, mgnMode='cross',
+                           posSide='net' if fault == 'outside_net_flat' else 'long')
             rows = [outside] if 'instId' not in request['params'] else []
             return {'code': '0', 'data': rows}
         if reads == 1:
@@ -1519,7 +1522,7 @@ def test_okx_perpetual_startup_requires_a_new_complete_position_snapshot(owned, 
         return {'code': '0', 'data': []}
 
     connector._api_get = AsyncMock(side_effect=read_positions)
-    if fault in ('rejected', 'incomplete', 'outside_scope', 'outside_malformed'):
+    if fault in ('rejected', 'incomplete', 'outside_scope', 'outside_malformed', 'outside_net_flat'):
         with pytest.raises((OSError, ValueError, SubmissionBlocked)):
             owned.loop.run_until_complete(asyncio.wait_for(owner.reconcile(core), 5))
         assert reads == 1 and not owner.allow_new_orders
@@ -1681,6 +1684,47 @@ def test_perpetual_revalidates_mode_conflict_before_order_admission(owned, signe
         last_read.append('/api/v5/account/positions')
     assert reads[-len(last_read):] == last_read
     assert reads.count('/api/v5/account/config') == 1
+
+
+@pytest.mark.parametrize('side', ['long', 'short'])
+@pytest.mark.parametrize('isolated', [True, False])
+def test_admission_rechecks_margin_even_when_total_position_is_unchanged(owned, side, isolated):
+    class ReadyOKX(OkxPerpetualDerivative):
+        @property
+        def ready(self):
+            return True
+
+    owner, core = owned.owner, reconciliation_core(owned)
+    connector = ReadyOKX(trading_pairs=['BTC-USDT'])
+    core.connector_manager.connectors = {connector.name: connector}
+    connector._perpetual_trading.set_position_mode(PositionMode.HEDGE)
+    connector._confirmed_position_mode = PositionMode.HEDGE
+    connector.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT-SWAP')
+    connector.trading_pair_associated_to_exchange_symbol = AsyncMock(return_value='BTC-USDT')
+    connector._contract_sizes['BTC-USDT'] = Decimal('.1')
+    owner._open_orders = AsyncMock(return_value=[])
+    hold = SimpleNamespace(connector_name=connector.name, trading_pair='BTC-USDT',
+                           net_amount_base=Decimal('.2' if side == 'long' else '-.2'))
+    core.strategy.executor_orchestrator = SimpleNamespace(positions_held={'maker': [hold]})
+    cross = dict(instId='BTC-USDT-SWAP', pos='2', posSide=side, mgnMode='cross',
+                 avgPx='100', lever='1', upl='0', uTime='1000')
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=[cross]))
+
+    async def refresh():
+        assert not owner.allow_new_orders and 'BTC-USDT' in connector.position_snapshot_times
+        rows = [dict(cross, pos='0' if isolated else '2', uTime='2000'),
+                dict(cross, pos='2' if isolated else '0', uTime='2000', mgnMode='isolated', posId='101')]
+        connector._api_get.return_value = dict(code='0', data=rows)
+        await connector._update_positions()
+
+    startup = owner.reconcile(core, before_admission=refresh)
+    if isolated:
+        with pytest.raises(SubmissionBlocked, match='cross margin'):
+            owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
+        assert not owner.allow_new_orders and owned.store.read()['recovery_state']['halt']
+    else:
+        owned.loop.run_until_complete(asyncio.wait_for(startup, 5))
+        assert owner.allow_new_orders and not owned.store.read()['recovery_state'].get('halt')
 
 
 @pytest.mark.parametrize('arrival', ['owner_read', 'reference_books', 'publish_checkpoint'])

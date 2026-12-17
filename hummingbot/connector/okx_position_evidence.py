@@ -42,6 +42,17 @@ def position_contracts(row):
     return size
 
 
+class PositionModeConflict(ValueError):
+    def __init__(self, row):
+        super().__init__('OKX SWAP position conflicts with hedge mode.')
+        self.row = row
+
+
+def cross_hold_compatible(amount, margin_mode):
+    """A flat leg contributes no exposure. An open isolated leg cannot back a cross hold."""
+    return not amount or margin_mode == 'cross'
+
+
 def validate_position_rows(rows, *, position_mode=None):
     """Check the entire signed response before using even a single zero leg."""
     if not isinstance(rows, list):
@@ -51,7 +62,9 @@ def validate_position_rows(rows, *, position_mode=None):
         if not isinstance(row, dict) or not valid_account_time(row, venue_update_ms(row)):
             raise ValueError('OKX SWAP position snapshot is invalid.')
         identity = position_identity(row)
-        if identity in seen or (position_mode == PositionMode.HEDGE and identity[1] == 'net'):
+        if position_mode == PositionMode.HEDGE and identity[1] == 'net':
+            raise PositionModeConflict(row)
+        if identity in seen:
             raise ValueError('OKX SWAP position snapshot is invalid.')
         seen.add(identity)
         position_contracts(row)

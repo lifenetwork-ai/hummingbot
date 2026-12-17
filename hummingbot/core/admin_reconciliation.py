@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from hummingbot.connector.okx_account_observations import venue_update_ms
 from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, OKXFillPageInvalid, OKXFillScopeLimit, fill_pages
 from hummingbot.connector.okx_order_terms import OrderTerms, base_quantity
-from hummingbot.connector.okx_position_evidence import swap_position_rows
+from hummingbot.connector.okx_position_evidence import cross_hold_compatible, swap_position_rows
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
@@ -297,6 +297,9 @@ async def check_market(connector, market, snapshot, request, expected, started_a
                         if row.get("instId") != symbol:
                             raise ValueError("Position scope mismatch")
                         amount = connector.get_position_amount(row, pair)
+                        if not cross_hold_compatible(amount, row['mgnMode']):
+                            result["reasons"].append("unsupported_position_margin_mode")
+                            continue
                         if int(row.get("uTime", "0")) > int(started_at.timestamp() * 1000):
                             result["reasons"].append("exchange_changed_during_check")
                         if amount:
