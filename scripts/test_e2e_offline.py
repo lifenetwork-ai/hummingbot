@@ -2259,7 +2259,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", default="hummingbot-cloudrun:local")
     parser.add_argument(
-        "--scenario", choices=("all", "managed-lifecycle", "managed-cleanup-faults", "life-mm-recovery",
+        "--scenario", choices=("all", "order-recovery-supervisor", "managed-lifecycle", "managed-cleanup-faults", "life-mm-recovery",
                                *all_scenarios(has_previous_image=True)), default="all")
     parser.add_argument("--previous-image", help="Cached compatible prior image; required for the release upgrade gate.")
     parser.add_argument("--shard", type=parse_shard, metavar="INDEX/COUNT",
@@ -2401,6 +2401,11 @@ def main():
                     elif scenario == "scoped-positive":
                         from test.e2e.offline.scenarios.mm_submission_uncertainty_checks import scoped_positive_scenario
                         scoped_positive_scenario(harness)
+                    elif scenario == "order-recovery-supervisor":
+                        from test.e2e.offline.scenarios.mm_order_recovery_supervisor import (
+                            scenario as supervised_recovery,
+                        )
+                        supervised_recovery(harness)
                     elif scenario == "scoped-uncertainty":
                         from test.e2e.offline.scenarios.mm_submission_uncertainty_checks import scoped_scenario
                         scoped_scenario(harness)

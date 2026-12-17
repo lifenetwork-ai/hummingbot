@@ -68,8 +68,7 @@ class OKXPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self._original_full_order_book_reset_time = self.data_source.FULL_ORDER_BOOK_RESET_DELTA_SECONDS
         self.data_source.FULL_ORDER_BOOK_RESET_DELTA_SECONDS = -1
 
-        self.data_source.logger().setLevel(1)
-        self.data_source.logger().addHandler(self)
+        self.capture_test_logs(self.data_source.logger())
 
         self.connector._set_trading_pair_symbol_map(
             bidict({f"{self.base_asset}{self.quote_asset}": self.trading_pair}))

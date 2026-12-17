@@ -86,6 +86,13 @@ class IsolatedAsyncioWrapperTestCase(unittest.IsolatedAsyncioTestCase):
         assert self.local_event_loop is not self.main_event_loop
         super().setUp()
 
+    def capture_test_logs(self, logger):
+        """Keep the test handler and level scoped to this test, including setup failures."""
+        self.addCleanup(logger.setLevel, logger.level)
+        logger.setLevel(1)
+        logger.addHandler(self)
+        self.addCleanup(logger.removeHandler, self)
+
     def tearDown(self) -> None:
         super().tearDown()
         if self.main_event_loop is not None and not self.main_event_loop.is_closed():

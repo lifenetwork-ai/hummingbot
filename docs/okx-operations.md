@@ -557,7 +557,7 @@ Use the existing Stop → Check → reviewed Recover workflow for a retained HAL
 
 HTTP429/OKX50013 means the venue is busy; it is not a local spread guard rejection.
 Treat a request already passed to transport as unresolved until positive order
-evidence or reviewed reconciliation proves its outcome. A single51603 lookup
+evidence or reviewed reconciliation proves its outcome. A single 51603 lookup
 and an empty recent fill page do not establish that proof. See the official
 [OKX request-expiry contract](https://www.okx.com/docs-v5/en/#overview-transaction-timeouts);
 the request deadline does not by itself prove there were no earlier fills.
@@ -572,8 +572,16 @@ ownership/session/control/credentials/readiness. Unknown/not-found stays paused;
 the worker never resubmits an uncertain POST. Known cancel transport failures use
 the same proof path; an ACK of the cancel request is not terminal evidence.
 
+Authenticated OKX order POSTs use a separate connection pool with a two-second
+idle timeout. A transport failure before response headers emits
+`okx_order_transport_error` with `connection_reused`, `headers_sent`,
+`elapsed_ms` and `error_type`. These fields cannot prove exchange acceptance.
+The transport never replays a POST or follows a redirect.
+
 During scoped recovery, the recovery worker schedules status reads for the
-quarantined pending create. Fill reads, private updates and polling for other
+quarantined pending create, including a pending cancel without an exchange ID.
+Normal cancel polling continues when the exchange ID is known.
+Fill reads, private updates and polling for other
 orders continue. On retry, if both the direct lookup and terminal history miss,
 the worker checks authenticated open orders. Orders on the same connector share
 one discovery scan per retry round. A unique match must pass identity, timing
@@ -585,7 +593,46 @@ overlap before transport, each accounts for the other's full amount and fees.
 A missing original debit for an already submitted peer still blocks the SELL.
 For `okx_wallet_recheck`, compare the asset and both native timestamps. Repeated
 reports of the same balance conflict can share a pending signed read even if
-USD marks or decimal formatting change. The conflict still needs verification.
+USD marks or decimal formatting change. The serial balance reader can recheck
+while order requests are still in flight. After a strictly later signed recheck,
+an exact replay against the same verified currency observation cannot renew
+freshness or trigger another withdrawal. New amounts or timestamps still require
+verification.
+
+### Automatic recovery of an uncertain Spot order
+
+`MM_AUTO_RECOVERY_ENABLED` defaults to `true` on both Demo and Live. On Live,
+the supervisor can stop a session and restart real trading. Set the flag to
+`false` to require manual review after escalation. Read-only reconciliation
+continues in either case. Replace any previous `MM_DEMO_AUTO_RECOVERY_ENABLED`
+setting with the new name before rollout, especially if it was set to `false`.
+
+The supervisor requires `MM_SCOPED_RECOVERY_ENABLED=true` (off by default),
+`EXCHANGE_CREDENTIALS_SOURCE=postgres_kms`, an active Basic admin API and
+a reviewed checkpoint predating the order. It uses the local admin API for
+Stop, Check, Reset and Start. The API process and trading owner must match
+the environment and revision selected at startup throughout recovery.
+Only continuous Spot sessions with an unchanged profile catalogue qualify.
+A timed session, HALT, multiple uncertain orders or an unverified owner prevents intervention.
+
+Every 30 seconds the supervisor checks for a single unresolved Spot maker order
+whose automatic lookup has escalated to operator review after five minutes.
+Stop also withdraws remaining quotes. Check and Reset must independently verify
+the checkpoint and the exact order with no fills, open orders or other repairs.
+Only then can Start create a new session with the same fixed profile or random
+selection policy. If interrupted after Stop, inspect `order_recovery_blocked`
+or `order_recovery_interrupted` and the latest operation before proceeding
+manually. A stopped bot is never started by a subsequent supervisor pass.
+
+For an order recorded at a whole-second tick, the first session activation
+may be a fraction of a second later. Recovery can use the recorded request
+deadline minus the maximum signed request lifetime as a lower bound on signing
+time within that same tick. The original creation time remains the start of
+order-history coverage. The deadline must still fit the recorded session step.
+
+Run `python scripts/test_e2e_offline.py --trading-env demo --scenario order-recovery-supervisor`
+and repeat with `--trading-env live` to exercise the five-minute delay and both
+proofs. Both runs use only the isolated exchange simulator.
 
 `intent_admission_busy` is an expected WARNING before any order transport:
 the initial recorder ownership lock is busy and its read-only transaction has

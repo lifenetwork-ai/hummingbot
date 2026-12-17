@@ -48,6 +48,7 @@ class RuntimeSettings:
     database_pool_size: int = int(DEFAULT_ENV_CONFIG["DB_POOL_SIZE"])
     engine_diagnostics_enabled: bool = False
     scoped_recovery_enabled: bool = False
+    auto_recovery_enabled: bool = DEFAULT_ENV_CONFIG["MM_AUTO_RECOVERY_ENABLED"] == "true"
 
     @classmethod
     def from_environment(cls, environ: Optional[Mapping[str, str]] = None) -> "RuntimeSettings":
@@ -78,12 +79,15 @@ class RuntimeSettings:
         bot_id = values.get("BOT_ID", DEFAULT_ENV_CONFIG["BOT_ID"])
         if not bot_id.strip() or len(bot_id) > 128:
             raise RuntimeConfigurationError("BOT_ID must contain 1–128 characters.")
-        return cls(url, parse_boolean(values.get("ENABLE_AUTO_MIGRATION", DEFAULT_ENV_CONFIG["ENABLE_AUTO_MIGRATION"])),
-                   bot_id, port, pool_size, parse_boolean(values.get(
-                       'ENGINE_DIAGNOSTICS_ENABLED', DEFAULT_ENV_CONFIG['ENGINE_DIAGNOSTICS_ENABLED']),
-                       'ENGINE_DIAGNOSTICS_ENABLED'), parse_boolean(values.get(
-                           'MM_SCOPED_RECOVERY_ENABLED', DEFAULT_ENV_CONFIG['MM_SCOPED_RECOVERY_ENABLED']),
-                           'MM_SCOPED_RECOVERY_ENABLED'))
+
+        def flag(name: str) -> bool:
+            return parse_boolean(values.get(name, DEFAULT_ENV_CONFIG[name]), name)
+
+        return cls(database_url=url, enable_auto_migration=flag("ENABLE_AUTO_MIGRATION"),
+                   bot_id=bot_id, port=port, database_pool_size=pool_size,
+                   engine_diagnostics_enabled=flag("ENGINE_DIAGNOSTICS_ENABLED"),
+                   scoped_recovery_enabled=flag("MM_SCOPED_RECOVERY_ENABLED"),
+                   auto_recovery_enabled=flag("MM_AUTO_RECOVERY_ENABLED"))
 
 
 def storage_backend(environ: Optional[Mapping[str, str]] = None) -> str:

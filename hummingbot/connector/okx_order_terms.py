@@ -9,6 +9,7 @@ from decimal import Decimal
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode
 
 BASE_CURRENCY = 'base_ccy'
+MAX_SIGNED_ORDER_LIFETIME_MS = 5000
 ORDER_TYPE_MAP = {OrderType.LIMIT: 'limit', OrderType.MARKET: 'market', OrderType.LIMIT_MAKER: 'post_only'}
 
 

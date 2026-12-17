@@ -391,14 +391,11 @@ class AbstractExchangeConnectorTests:
 
             self.exchange = self.create_exchange_instance()
 
-            self.exchange.logger().setLevel(1)
-            self.exchange.logger().addHandler(self)
-            self.exchange._order_tracker.logger().setLevel(1)
-            self.exchange._order_tracker.logger().addHandler(self)
+            self.capture_test_logs(self.exchange.logger())
+            self.capture_test_logs(self.exchange._order_tracker.logger())
             if hasattr(self.exchange, "_time_synchronizer"):
                 self.exchange._time_synchronizer.add_time_offset_ms_sample(0)
-                self.exchange._time_synchronizer.logger().setLevel(1)
-                self.exchange._time_synchronizer.logger().addHandler(self)
+                self.capture_test_logs(self.exchange._time_synchronizer.logger())
 
             self._initialize_event_loggers()
 

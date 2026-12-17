@@ -71,6 +71,14 @@ def _matches_session_window(step_event, scope, original, created, deadline):
         return False
     index, ended_at = activation.payload.get('step_index'), activation.payload.get('step_expires_at')
     start_ms = decimal(started) * 1000
+    # The engine clock can stamp the first order at the whole-second tick
+    # preceding activation. expTime is capped at signing time + lifetime, so
+    # it proves a lower bound even when another fence shortens the deadline.
+    # Use that bound only within the recorded tick for session membership.
+    # History and fill verification retain the original, wider window.
+    signed_floor = deadline - okx_order_terms.MAX_SIGNED_ORDER_LIFETIME_MS
+    if created % 1000 == 0 and created < signed_floor < created + 1000:
+        created = signed_floor
     if request.get('selection') == 'fixed':
         return (generation == 0 and last_step == index == 0 and created >= start_ms
                 and (ended_at is None or type(ended_at) in (int, float) and deadline <= decimal(ended_at) * 1000))

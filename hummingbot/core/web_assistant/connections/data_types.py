@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, Mapping, Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 import ujson
@@ -37,6 +38,11 @@ class RESTRequest:
     headers: Optional[Mapping[str, str]] = None
     is_auth_required: bool = False
     throttler_limit_id: Optional[str] = None
+
+    @property
+    def is_okx_order_submission(self) -> bool:
+        return (self.is_auth_required and self.method is RESTMethod.POST
+                and urlsplit(self.url).path == '/api/v5/trade/order')
 
 
 @dataclass

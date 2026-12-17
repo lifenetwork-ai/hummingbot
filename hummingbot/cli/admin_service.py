@@ -88,12 +88,14 @@ class AdminService:
                     phase=self.phase, reason_code='reporting_unavailable', stale=True, incidents=[])
 
     async def run(self):
+        from hummingbot.cli import order_recovery_supervisor
         from hummingbot.cli.service import create_service_app
         from hummingbot.model.bot_state_store import BotStateStore
         from hummingbot.model.db_migration.postgres.connection import create_postgres_engine
         from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
         runner = web.AppRunner(create_service_app(self), access_log=None, shutdown_timeout=.1)
         self.client = ClientSession(timeout=ClientTimeout(total=.3))
+        supervisor = None
         try:
             await runner.setup()
             await web.TCPSite(runner, '0.0.0.0', self.settings.port).start()
@@ -113,9 +115,15 @@ class AdminService:
                                                    allow_missing_liquidity_checkpoint=True)
                 self.store = BotStateStore(self.engine, self.settings.bot_id, checkpoint_schema_pending=not complete)
                 self.bootstrapped, self.phase = True, 'api_running'
+                environment = order_recovery_supervisor.supervisor_environment(self)
+                if environment is not None:
+                    supervisor = asyncio.create_task(order_recovery_supervisor.supervise(self, environment))
                 await self.stop.wait()
         finally:
             self.phase = 'api_stopping'
+            if supervisor is not None:
+                supervisor.cancel()
+                await asyncio.gather(supervisor, return_exceptions=True)
             await runner.cleanup()
             if self.engine is not None:
                 self.engine.dispose()

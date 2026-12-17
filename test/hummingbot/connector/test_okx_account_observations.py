@@ -2219,3 +2219,58 @@ async def test_wallet_replay_metadata_cannot_starve_signed_recheck(connector):
                             dict(uTime='1200', details=[replay]))
     assert not connector._poll_notifier.full_poll
     assert available_quote(connector) == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['duplicate', 'amount', 'frame', 'intervening', 'equal_clock'])
+async def test_only_exact_replay_after_later_signed_recheck_preserves_wallet_readiness(connector, change):
+    await read_wallet(connector, 1200, cash('USDT', 10, 1100))
+    disputed = dict(uTime='1200', details=[cash('USDT', 11, 1100)])
+    await private_account_update(connector, disputed)
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1200 if change == 'equal_clock' else 1300, cash('USDT', 10, 1100))
+    assert available_quote(connector) == 10
+    if change == 'amount':
+        disputed['details'] = [cash('USDT', 9, 1100)]
+    if change == 'frame':
+        disputed['uTime'] = '1300'
+    if change == 'intervening':
+        await read_wallet(connector, 1400, cash('USDT', 12, 1100))
+    connector._poll_notifier.clear()
+    before = connector.account_balance_observations['USDT']
+    await private_account_update(connector, disputed)
+    if change == 'duplicate':
+        assert not connector._poll_notifier.full_poll
+        assert available_quote(connector) == 10
+        assert connector.account_balance_observations['USDT'] is before
+    else:
+        assert_quote_blocked(connector)
+
+
+@pytest.mark.asyncio
+async def test_signed_conflict_is_rechecked_while_unrelated_order_read_is_blocked(connector):
+    await read_wallet(connector, 1200, cash('USDT', 10, 1100))
+    notifier = connector._poll_notifier
+    connector._active_poll_notifier = notifier
+    slow_order = asyncio.Event()
+    first, rechecked = asyncio.Event(), asyncio.Event()
+
+    async def confirm():
+        if not first.is_set():
+            first.set()
+        else:
+            await read_wallet(connector, 1400, cash('USDT', 9, 1400))
+            rechecked.set()
+
+    poll = asyncio.create_task(notifier.read(confirm, slow_order.wait))
+    try:
+        await asyncio.wait_for(first.wait(), 2)
+        await private_account_update(connector, dict(uTime='1200', details=[cash('USDT', 11, 1100)]))
+        assert_quote_blocked(connector)
+        await asyncio.wait_for(rechecked.wait(), 2)
+        assert available_quote(connector) == 9
+        assert not poll.done() and not notifier.full_poll
+    finally:
+        slow_order.set()
+        await poll
+        connector._active_poll_notifier = None

@@ -485,6 +485,11 @@ without making its potential quote proceeds available.
 All new BUY and Perpetual mutations remain paused. Unknown client IDs survive
 Stop and owner handoff. Neither 50013 nor 51603 releases their reservations.
 
+With scoped recovery enabled, `MM_AUTO_RECOVERY_ENABLED=true` (the default
+on Demo and Live) allows the admin service to stop, verify and restart a
+qualifying continuous Spot session. See the [eligibility and manual review
+settings](okx-operations.md#automatic-recovery-of-an-uncertain-spot-order).
+
 Each synchronous proposal or admission check captures one immutable balance
 per connector and currency. Inventory, fill handoff and spending checks in
 the same decision share that evidence and the same controller instances.

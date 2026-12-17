@@ -186,8 +186,10 @@ def unresolved_submission(client_order_id):
 
 
 def recovery_polls_order(connector, order):
-    """One status scheduler for a quarantined create. Keep fill, cancel and private updates live."""
-    if (not order.is_pending_create or _guard is None
+    """A cancel without a venue ID does not settle an uncertain create."""
+    if not (order.is_pending_create or (order.is_pending_cancel_confirmation and not order.exchange_order_id)):
+        return False
+    if (_guard is None
             or getattr(_guard, 'scoped_recovery_enabled', False) is not True or not postgres_requested()
             or _guard.connectors.get(connector.name) is not connector):
         return False

@@ -26,6 +26,7 @@ from hummingbot.connector.okx_order_status import (
     price_recently_rejected,
     remember_rejected_price,
 )
+from hummingbot.connector.okx_order_terms import MAX_SIGNED_ORDER_LIFETIME_MS
 from hummingbot.connector.okx_position_evidence import cross_hold_compatible
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
@@ -2053,7 +2054,7 @@ class BotOwnership:
             else:
                 stamp = headers.get("OK-ACCESS-TIMESTAMP")
                 now = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() if stamp else time.time()
-                expiry = int(now * 1000) + 5000
+                expiry = int(now * 1000) + MAX_SIGNED_ORDER_LIFETIME_MS
                 if bootstrap_deadline is not None:
                     expiry = min(expiry, int(bootstrap_deadline * 1000))
                 if "expTime" in headers:

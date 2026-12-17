@@ -41,8 +41,7 @@ class OkxPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.data_source = OkxPerpetualUserStreamDataSource(
             auth=auth, api_factory=api_factory, domain=self.domain
         )
-        self.data_source.logger().setLevel(1)
-        self.data_source.logger().addHandler(self)
+        self.capture_test_logs(self.data_source.logger())
 
         self.mocking_assistant = NetworkMockingAssistant()
 

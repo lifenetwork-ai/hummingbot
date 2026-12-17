@@ -82,6 +82,15 @@ class BalanceSnapshot:
                                present, started_ns, confirmed, retained)
 
 
+class _PrivateConflict(NamedTuple):
+    reason: str
+    signed_through: int | None
+    floor_ms: int | None
+    event_ms: int
+    native_ms: int
+    amounts: tuple
+
+
 class _BalanceFault(NamedTuple):
     """A bad currency update, or an unreadable whole wallet (key None)."""
     currency_ms: int
@@ -89,7 +98,7 @@ class _BalanceFault(NamedTuple):
     received_ns: int
     needs_signed_read: bool
     bounded_private: bool
-    private_conflict: tuple | None = None
+    private_conflict: _PrivateConflict | None = None
 
 
 class _BalanceConflict(ValueError):
@@ -156,7 +165,13 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                                   reason='wallet_invalid_row', private_conflict=None):
     _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms,
                 bounded_private=bounded_private, require_signed=require_signed, private_conflict=private_conflict)
-    connector._poll_notifier.set()
+    notifier = connector._poll_notifier
+    if private_conflict and getattr(connector, '_active_poll_notifier', None) is notifier:
+        # Let the serial account reader run again while unrelated order GETs
+        # drain. It also preserves a pending refresh if this pass is cancelled.
+        notifier.request_refresh(active=True)
+    else:
+        notifier.set()
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
                                extra=dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
                                           currency_ms=currency_ms, account_ms=account_ms))
@@ -172,10 +187,17 @@ def _request_private_recheck(connector, details, event_ms, native_ms, *, reason,
         amounts['frozenBal'] = _wallet_amount(details.get('frozenBal'))
         if connector.name == 'okx_perpetual' and details['ccy'] == 'USDT':
             amounts['ordFrozen'] = _wallet_amount(details.get('ordFrozen'))
-        key = (reason, signed_through, floor_ms, event_ms, native_ms, tuple(amounts.items()))
+        key = _PrivateConflict(reason, signed_through, floor_ms, event_ms, native_ms, tuple(amounts.items()))
         previous = connector.balance_faults.get(details['ccy'])
         if previous and previous.private_conflict == key:
             return
+        if not connector.balance_faults:
+            resolved = getattr(connector, '_resolved_wallet_replays', {}).get(details['ccy'])
+            if resolved is not None:
+                observation, conflict = resolved
+                if (connector.account_balance_observations.get(details['ccy']) is observation
+                        and conflict._replace(signed_through=signed_through) == key):
+                    return
     signed = signed_through is not None
     _request_balance_verification(connector, details['ccy'], floor_ms if signed else native_ms,
                                   signed_through if signed else event_ms, require_signed=signed,
@@ -197,6 +219,9 @@ def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None):
 def _confirm_wallet(connector):
     """Only a signed read begun after the fault can resolve ties, omissions or unknown assets."""
     snapshot = connector.balance_snapshot
+    # One signed snapshot only. Any intervening read or replacement of the
+    # currency observation invalidates the replay exemption.
+    connector._resolved_wallet_replays = {}
     if snapshot.observed_at is None:
         return
     for asset, fault in tuple(connector.balance_faults.items()):
@@ -214,6 +239,11 @@ def _confirm_wallet(connector):
                     continue
             elif asset in connector.account_balance_observations:
                 continue  # The merge preserved a concurrent private row.
+        conflict = fault.private_conflict
+        if (conflict and conflict.reason == 'wallet_signed_conflict'
+                and snapshot.venue_ms > max(conflict.event_ms, conflict.signed_through)
+                and snapshot.confirmed_times.get(asset) == conflict.floor_ms):
+            connector._resolved_wallet_replays[asset] = (connector.account_balance_observations[asset], conflict)
         del connector.balance_faults[asset]
 
 

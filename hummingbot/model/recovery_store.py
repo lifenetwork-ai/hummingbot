@@ -263,13 +263,37 @@ class RecoveryStore:
                 AdminCommand.created_at.desc(), AdminCommand.id.desc()).limit(1)).mappings().first()
             return dict(row) if row else None
 
+    def has_reviewed_order_anchor(self, identity):
+        """Cheap pre-Stop filter only. Check and Reset still verify the entire account."""
+        from sqlalchemy.orm import Session
+
+        from hummingbot.model.checkpoint_recovery import reviewed_anchor
+        from hummingbot.model.runtime_journal import RuntimeCheckpoint, environment_identity
+
+        with self._snapshot_connection() as connection, Session(bind=connection) as session:
+            if not self._uncertain_orders_pending(connection, (identity,)):
+                return False
+            state = self._state(connection)
+            if state['config_type'] != 'mm-session' or not state['config_file_path']:
+                return False
+            checkpoint = session.get(RuntimeCheckpoint, state['config_file_path'])
+            if checkpoint is None or checkpoint.payload.get('environment') != environment_identity():
+                return False
+            anchor = reviewed_anchor(connection, state, checkpoint)
+            return anchor is not None and connection.scalar(select(exists().where(
+                Order.id == identity, Order.creation_timestamp > anchor['verified_at_ms'])))
+
     def uncertain_orders_pending(self, identities):
+        with self.engine.connect() as connection:
+            return self._uncertain_orders_pending(connection, identities)
+
+    @staticmethod
+    def _uncertain_orders_pending(connection, identities):
         from hummingbot.model.recovery_uncertain import PENDING_STATUS
         from hummingbot.model.runtime_journal import SubmissionAttempt
-        with self.engine.connect() as connection:
-            rows = connection.execute(select(Order.id, Order.market, Order.last_status, Order.exchange_order_id,
-                                             SubmissionAttempt.state).outerjoin(SubmissionAttempt, SubmissionAttempt.order_id == Order.id)
-                                      .where(Order.creation_pending.is_(True)).limit(len(identities) + 1)).all()
+        rows = connection.execute(select(Order.id, Order.market, Order.last_status, Order.exchange_order_id,
+                                         SubmissionAttempt.state).outerjoin(SubmissionAttempt, SubmissionAttempt.order_id == Order.id)
+                                  .where(Order.creation_pending.is_(True)).limit(len(identities) + 1)).all()
         return {row.id for row in rows} == set(identities) and all(
             row.market == 'okx' and row.last_status in PENDING_STATUS.values()
             and row.exchange_order_id is None and row.state == 'uncertain' for row in rows)

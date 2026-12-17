@@ -13,15 +13,15 @@ from test.e2e.offline.scenarios.mm_managed_environment import (
 from scripts.test_e2e_offline import docker, http, poll
 
 
-def initialize(harness, *, cpus=1, memory_mib=None):
+def initialize(harness, *, cpus=1, memory_mib=None, environment='demo'):
     harness.env.update(EXCHANGE_CREDENTIALS_SOURCE='postgres_kms', KMS_PROVIDER='local',
-                       KMS_LOCAL_SECRET_KEY=LOCAL_KEK, KMS_LOCAL_KEY_ID='local-v1', OKX_TRADING_ENV='demo',
+                       KMS_LOCAL_SECRET_KEY=LOCAL_KEK, KMS_LOCAL_KEY_ID='local-v1', OKX_TRADING_ENV=environment,
                        OKX_SITE='www', ADMIN_API_ENABLED='true', ADMIN_BASIC_AUTH_ENABLED='true',
                        ADMIN_API_USERNAME='operator', ADMIN_API_PASSWORD='offline-admin', FUNDING_SYNC_INTERVAL_SECONDS='2')
     bot, port = harness.start('managed-lifecycle', cpus=cpus, memory_mib=memory_mib)
     for connector in ('okx', 'okx_perpetual'):
         save(harness, port, connector, 'a', key='initial-' + connector)
-    poll(lambda: connection_status(harness, port, environment='demo', connected=True), description='initial managed connections')
+    poll(lambda: connection_status(harness, port, environment=environment, connected=True), description='initial managed connections')
     return bot, port
 
 

@@ -282,3 +282,21 @@ raise SystemExit(asyncio.run(run_service(settings=settings, bind_host='127.0.0.1
     assert failures[0]['error_type'] == 'ControlConflict'
     assert failures[0]['severity'] == 'ERROR'
     assert 'private-database-password' not in result.stdout
+
+
+def test_transport_and_wallet_diagnostics_include_only_bounded_request_evidence():
+    record = logging.LogRecord('okx', logging.WARNING, __file__, 1, 'transport failed', (), None)
+    record.event = 'okx_order_transport_error'
+    record.headers_sent, record.connection_reused = True, False
+    record.error_type, record.elapsed_ms = 'ClientConnectionResetError', 32
+    record.headers = {'OK-ACCESS-SIGN': 'sensitive'}
+    record.url = 'https://not-for-logs.invalid/?secret=sensitive'
+    formatter = ServiceFormatter('json', {})
+    line = formatter.format(record)
+    assert 'sensitive' not in line
+    result = json.loads(line)
+    assert result['connection_reused'] is False and result['headers_sent'] is True
+    assert result['elapsed_ms'] == 32 and result['error_type'] == record.error_type
+    record.event, record.asset, record.currency_ms, record.account_ms = 'okx_wallet_recheck', 'USDT', 100, 101
+    wallet = json.loads(formatter.format(record))
+    assert (wallet['asset'], wallet['currency_ms'], wallet['account_ms']) == ('USDT', 100, 101)

@@ -34,6 +34,7 @@ def test_url_escaping_defaults_and_redaction():
     assert settings.enable_auto_migration is False
     assert settings.port == 8080
     assert settings.scoped_recovery_enabled is False
+    assert settings.auto_recovery_enabled is True
     assert "p@ss" not in repr(settings)
     assert "DATABASE_URL" not in repr(settings)
 
@@ -43,6 +44,12 @@ def test_scoped_recovery_requires_explicit_boolean_opt_in(value, expected):
     settings = RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://host/db',
                                                  'MM_SCOPED_RECOVERY_ENABLED': value})
     assert settings.scoped_recovery_enabled is expected
+
+
+@pytest.mark.parametrize('value', ['', 'yes', '1'])
+def test_invalid_auto_recovery_flag_cannot_enable_delegation(value):
+    with pytest.raises(RuntimeConfigurationError, match='MM_AUTO_RECOVERY_ENABLED'):
+        RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://host/db', 'MM_AUTO_RECOVERY_ENABLED': value})
 
 
 def test_scoped_recovery_invalid_flag_is_a_configuration_error():

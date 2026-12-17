@@ -57,8 +57,7 @@ class OkxUserStreamDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
             api_factory=self.connector._web_assistants_factory
         )
 
-        self.data_source.logger().setLevel(1)
-        self.data_source.logger().addHandler(self)
+        self.capture_test_logs(self.data_source.logger())
 
         self.resume_test_event = asyncio.Event()
 

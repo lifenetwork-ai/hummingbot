@@ -241,13 +241,13 @@ def reviewed_anchor(connection, state, checkpoint):
                 and (row['result'].get('verification') or {}).get('verified') is True
                 and (row['result'].get('verification') or {}).get('scope') in (MODE, 'bounded_complete_local_history_and_dedicated_account')
                 and (row['result'].get('verification') or {}).get('recovery_anchor') == anchor
-                and type(anchor.get('journal_watermark')) is int and anchor['journal_watermark'] >= 0
+                and type(anchor.get('journal_watermark')) is int and 0 <= anchor['journal_watermark'] <= checkpoint.watermark
                 and type(anchor.get('prefix_unjournaled_fills')) is int and anchor['prefix_unjournaled_fills'] >= 0
                 and type(anchor.get('verified_at_ms')) is int):
             return dict(anchor)
         return None
     proof = payload.get('proof_sha256')
-    if payload.get('baseline') != 'reviewed_legacy_maintenance' or not isinstance(proof, str) or not re.fullmatch('[a-f0-9]{64}', proof):
+    if checkpoint.watermark < 0 or payload.get('baseline') != 'reviewed_legacy_maintenance' or not isinstance(proof, str) or not re.fullmatch('[a-f0-9]{64}', proof):
         return None
     row = connection.execute(select(AdminAuditEvent).where(AdminAuditEvent.bot_id == state['bot_id'],
                                                            AdminAuditEvent.event_key == 'legacy-baseline:' + proof, AdminAuditEvent.action == 'runtime_baseline_bound',
@@ -297,7 +297,7 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
         if current != previous or not current:
             return None
         anchor = reviewed_anchor(connection, state, checkpoint)
-        if anchor is None or not 0 <= anchor['journal_watermark'] <= checkpoint.watermark:
+        if anchor is None:
             return None
         uncertain = []
         if uncertain_ids:

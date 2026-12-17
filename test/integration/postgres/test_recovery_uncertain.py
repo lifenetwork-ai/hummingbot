@@ -638,3 +638,47 @@ def test_revalidate_uncertain_hash_with_the_native_spot_payload_builder(recoveri
     snapshot = store.operation_snapshot({'uncertain_order_ids': ids})
     assert [item['id'] for item in snapshot['uncertain_orders']] == ids
     assert {call.args[0] for call in build.call_args_list} == set(ids)
+
+
+def test_demo_preflight_requires_reviewed_anchor_and_current_unresolved_order(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identity = seed_uncertain(store)
+    assert store.has_reviewed_order_anchor(identity)
+    assert not store.has_reviewed_order_anchor('missing')
+    with store.engine.begin() as db:
+        db.execute(update(SubmissionAttempt).values(state='terminal'))
+    assert not store.has_reviewed_order_anchor(identity)
+    with store.engine.begin() as db:
+        db.execute(update(SubmissionAttempt).values(state='uncertain'))
+        db.execute(update(RuntimeCheckpoint).values(payload={}))
+    assert not store.has_reviewed_order_anchor(identity)
+
+
+@pytest.mark.parametrize('selection', ['fixed', 'random'])
+@pytest.mark.parametrize('offset, accepted', [(262, True), (180, False), (1000, False)])
+def test_first_tick_needs_signed_send_bound_in_same_second(recovering, monkeypatch, selection, offset, accepted):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identity = seed_uncertain(store)
+    with store.engine.begin() as db:
+        created = db.scalar(select(Order.creation_timestamp).where(Order.id == identity)) // 1000 * 1000
+        session = db.scalar(select(BotState.mm_session))
+        started = created / 1000 + .180509
+        session.update(started_at=started, status='running', step_expires_at=None)
+        if selection == 'random':
+            session['request'].update(selection='random', profile_id=None, step_duration_seconds=30,
+                                      profile_ids=['follow_market', 'sideways'])
+            session['step_expires_at'] = started + 30
+        record_transition(db, store.bot_id, {**session, 'status': 'preparing'}, session, 0)
+        db.execute(update(BotState).values(mm_session={**session, 'status': 'stopped', 'generation': 1}))
+        db.execute(update(Order).where(Order.id == identity).values(creation_timestamp=created, last_update_timestamp=created))
+        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(deadline_ms=created + 5000 + offset))
+    if accepted:
+        proof = store.operation_snapshot({'uncertain_order_id': identity})
+        assert proof['uncertain_order']['created_ms'] == created
+    else:
+        with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+            store.operation_snapshot({'uncertain_order_id': identity})

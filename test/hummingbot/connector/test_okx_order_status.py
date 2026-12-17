@@ -858,3 +858,35 @@ async def test_isolated_recovery_owns_only_its_pending_status_reads(monkeypatch)
     recovery.quarantined.clear()
     await exchange._update_order_status()
     assert sorted(reads[-2:]) == ['peer', 'unknown']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_rotation_cancel_does_not_restart_polling_unknown_create(monkeypatch, side):
+    from hummingbot.core import order_submission_guard as guard
+
+    exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    identity = 'lost-ack'
+    order = InFlightOrder(identity, 'BTC-USDT', OrderType.LIMIT_MAKER, side, Decimal('1'), time.time(), Decimal('100'))
+    exchange._order_tracker.start_tracking_order(order)
+    recovery = SimpleNamespace(isolated=True, quarantined={identity: {}})
+    owner = SimpleNamespace(scoped_recovery_enabled=True, connectors={'okx': exchange}, automatic_recovery=recovery,
+                            sent_intents={identity})
+    monkeypatch.setattr(guard, '_guard', owner)
+    monkeypatch.setattr(guard, 'postgres_requested', lambda: True)
+    exchange.exchange_symbol_associated_to_pair = AsyncMock(return_value='BTC-USDT')
+    exchange._api_post = AsyncMock(return_value={'code': '1', 'data': [{'clOrdId': identity, 'ordId': '', 'sCode': '51400'}]})
+    exchange._request_order_status = AsyncMock(side_effect=OKXOrderNotFoundError('51603'))
+    exchange._handle_update_error_for_active_order = AsyncMock()
+    assert await exchange._execute_order_cancel_and_process_update(order)
+    await asyncio.sleep(0)
+    assert order.is_pending_cancel_confirmation
+    for _ in range(5):
+        await exchange._update_order_status()
+    exchange._request_order_status.assert_not_awaited()
+    # An acknowledged order awaiting cancellation still needs normal terminal readback.
+    order.update_exchange_order_id('123')
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    await exchange._update_order_status()
+    exchange._request_order_status.assert_awaited_once()
+    exchange._api_post.assert_awaited_once()
