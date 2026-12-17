@@ -83,7 +83,7 @@ def check_dev_mode():
             return False
         if not path.isdir(".git"):
             return False
-        current_branch = subprocess.check_output(["git", "symbolic-ref", "--short", "HEAD"]).decode("utf8").rstrip()
+        current_branch = subprocess.check_output(["git", "symbolic-ref", "--quiet", "--short", "HEAD"]).decode("utf8").rstrip()
         if current_branch != "master":
             return True
     except Exception:

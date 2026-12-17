@@ -6,6 +6,7 @@ import { ApiProvider } from '../core/api/ApiProvider'
 import { completionStatus } from '../test/mocks/completionFixtures'
 import { commandReceipt } from '../test/mocks/receiptFixtures'
 import { rememberAcceptedReceipt } from '../core/api/receipt-tracking'
+import { useOperationalContext } from '../features/operational-context/useOperationalContext'
 import { OperationalProvider } from '../features/operational-context/OperationalProvider'
 import { contextPrincipal, contextStatus } from '../test/mocks/contextFixtures'
 import { pendingCommand, staleBalances } from '../test/mocks/adminFixtures'
@@ -21,6 +22,46 @@ afterAll(() => vi.unstubAllGlobals())
 const baseUrl = 'https://receipt-shell.test/api/v1/admin'
 
 describe('OperationalShell receipt lifecycle', () => {
+  it('keeps the last recovery warning through a status outage until a fresh response clears it', async () => {
+    let response: 'active' | 'unavailable' | 'idle' = 'active'
+    server.use(
+      http.get(`${baseUrl}/status`, () => {
+        if (response === 'unavailable') {
+          return HttpResponse.json({ detail: 'Status unavailable', retry_after_seconds: 0 }, { status: 503 })
+        }
+        return HttpResponse.json({
+          ...completionStatus, desired_state: 'stopped', running: false, owner_available: false,
+          automatic_recovery: null,
+          order_recovery_supervisor: response === 'active' ? { session_id: 'completion-session', order_id: 'order-1' } : null,
+        })
+      }),
+      http.get(`${baseUrl}/balances`, () => HttpResponse.json(staleBalances)),
+      http.get(`${baseUrl}/positions`, () => HttpResponse.json({ markets: [] })),
+    )
+    function Refresh() {
+      const { refreshStatus } = useOperationalContext()
+      return <button onClick={() => void refreshStatus()}>Refresh status</button>
+    }
+    render(<ApiProvider session={{ baseUrl, principalId: contextPrincipal.id, cacheIdentity: 'supervisor' }}>
+      <OperationalProvider><OperationalShell /><Refresh /></OperationalProvider>
+    </ApiProvider>)
+    const refresh = screen.getByRole('button', { name: 'Refresh status' })
+    expect(await screen.findByText(/Automatic order recovery in progress/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Emergency stop' })).toBeEnabled()
+    response = 'unavailable'
+    fireEvent.click(refresh)
+    expect(await screen.findByText(/Automatic order recovery was last reported at/)).toBeVisible()
+    expect(screen.getByText(/Trading may restart automatically/)).toBeVisible()
+    expect(screen.queryByText(/Automatic order recovery in progress/)).not.toBeInTheDocument()
+    response = 'active'
+    fireEvent.click(refresh)
+    expect(await screen.findByText(/Automatic order recovery in progress/)).toBeVisible()
+    expect(screen.queryByText(/Automatic order recovery was last reported at/)).not.toBeInTheDocument()
+    response = 'idle'
+    fireEvent.click(refresh)
+    await waitFor(() => expect(screen.queryByText(/Trading may restart automatically/)).not.toBeInTheDocument())
+  })
+
   it.each(['refreshing', 'error'] as const)('keeps a completed receipt open when completion makes status %s', async (scenario) => {
     let statusReads = 0
     let releaseStatus: (() => void) | undefined
@@ -48,7 +89,10 @@ describe('OperationalShell receipt lifecycle', () => {
     fireEvent.click(await screen.findByTitle('command: cmd-done'))
     try {
       await waitFor(() => expect(statusReads).toBe(2))
-      if (scenario === 'error') await screen.findByText(/Cannot verify bot information from backend/)
+      if (scenario === 'error') {
+        await screen.findByText(/Cannot verify bot information from backend/)
+        expect(screen.queryByText(/Trading may restart automatically/)).not.toBeInTheDocument()
+      }
       // Both hook and shell must preserve the read-only reference during invalidation.
       expect(screen.getByLabelText('Tracked operation details')).toBeInTheDocument()
       expect(screen.getByText('Receipt progress: succeeded')).toBeInTheDocument()

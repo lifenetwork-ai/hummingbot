@@ -2841,6 +2841,13 @@ export interface components {
             /** Timeline Truncated */
             timeline_truncated: boolean;
         };
+        /** OrderRecoverySupervisorStatus */
+        OrderRecoverySupervisorStatusOutput: {
+            /** Order Id */
+            order_id: string;
+            /** Session Id */
+            session_id: string;
+        };
         /** OrderTimeline */
         OrderTimelineOutput: {
             /** Id */
@@ -5424,6 +5431,11 @@ export interface components {
             observed_session: components["schemas"]["SessionStateOutput"] | null;
             /** @default null */
             operator: components["schemas"]["OperatorStatusOutput"] | null;
+            /**
+             * @description An active scoped Stop-to-Start attempt on this API process for the reported session.
+             * @default null
+             */
+            order_recovery_supervisor: components["schemas"]["OrderRecoverySupervisorStatusOutput"] | null;
             /**
              * @description Optional account/session reporting observations. Null if projection is unavailable; individual missing metrics remain null. Never controls trading.
              * @default null

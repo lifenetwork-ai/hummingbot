@@ -5375,6 +5375,25 @@
         "title": "OrderDetail",
         "type": "object"
       },
+      "OrderRecoverySupervisorStatusOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "order_id": {
+            "title": "Order Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "session_id"
+        ],
+        "title": "OrderRecoverySupervisorStatus",
+        "type": "object"
+      },
       "OrderTimelineOutput": {
         "additionalProperties": false,
         "properties": {
@@ -11973,6 +11992,18 @@
               }
             ],
             "default": null
+          },
+          "order_recovery_supervisor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrderRecoverySupervisorStatusOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "An active scoped Stop-to-Start attempt on this API process for the reported session."
           },
           "overview": {
             "anyOf": [
