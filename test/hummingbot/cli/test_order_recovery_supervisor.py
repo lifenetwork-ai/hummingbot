@@ -199,6 +199,7 @@ async def test_supervisor_tracks_only_the_stop_to_start_attempt(monkeypatch, cap
 
     api = RecoveryAPI()
     host = SimpleNamespace(settings=SimpleNamespace(bot_id='bot', port=1234), revision='rev',
+                           order_recovery_command_token='test-token',
                            admin_settings=SimpleNamespace(username='test', password='test'),
                            store=SimpleNamespace(engine=None, bot_id='bot'), stop=asyncio.Event(), active_order_recovery=None)
     observations = []
@@ -208,8 +209,9 @@ async def test_supervisor_tracks_only_the_stop_to_start_attempt(monkeypatch, cap
         return identity == 'lost' and outcome != 'preflight_failed'
 
     @asynccontextmanager
-    async def request(method, url, *, json, **kwargs):
+    async def request(method, url, *, json, headers, **kwargs):
         path = url.split('/api/v1/admin/')[1]
+        assert headers.get('X-Order-Recovery-Command') == ('test-token' if path == 'commands' else None)
         observations.append((path, host.active_order_recovery))
         if path == 'recovery/operations/check':
             if outcome == 'blocked':
@@ -267,7 +269,7 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
     requests = []
 
     async def handle(request):
-        requests.append((request.headers['Idempotency-Key'], await request.json()))
+        requests.append((request.headers['Idempotency-Key'], request.headers['X-Order-Recovery-Command'], await request.json()))
         if len(requests) == 1:
             request.transport.abort()
         return web.json_response(dict(id='original'), status=202)
@@ -285,7 +287,8 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
     app.router.add_post('/api/v1/admin/commands', handle)
     async with TestServer(app) as server:
         host = SimpleNamespace(settings=SimpleNamespace(bot_id='bot', port=server.port), stop=asyncio.Event(),
-                               revision='revision', admin_settings=SimpleNamespace(username='test', password='test'))
+                               revision='revision', order_recovery_command_token='test-token',
+                               admin_settings=SimpleNamespace(username='test', password='test'))
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(order_recovery_supervisor.supervise(host, 'live'), 5)
     assert host.active_order_recovery is None

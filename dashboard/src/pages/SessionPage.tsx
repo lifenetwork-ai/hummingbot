@@ -137,7 +137,11 @@ export function SessionPage() {
 
         {step === 'form' && (
           <div className="grid items-start gap-4 lg:grid-cols-[minmax(15rem,1fr)_minmax(0,2fr)]">
-            <CurrentSessionSummary status={context.status.data} observationState={context.observationState} />
+            <CurrentSessionSummary
+              status={context.status.data}
+              configuration={pinned.isSuccess ? pinned.data : undefined}
+              observationState={context.observationState}
+            />
             {context.status.phase === 'ready' && profilesQuery.isSuccess && (
               <SessionConfigForm
                 initialConfig={draftConfig ?? undefined}

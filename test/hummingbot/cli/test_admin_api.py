@@ -163,3 +163,17 @@ async def test_status_offers_unscoped_check_only_for_durable_halt(monkeypatch, d
     assert status['operator']['next_action'] == ('check_recovery' if durable_halt else 'contact_support')
     assert status['recovery']['check_available'] is bool(durable_halt)
     assert latest.call_count == int(bool(durable_halt))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token,source", [(None, "admin_api"), ("forged", "admin_api"),
+                                          ("process-token", "order_recovery_supervisor")])
+async def test_command_source_requires_process_capability(token, source):
+    async with client(order_recovery_command_token="process-token") as (http, storage):
+        headers = {"Idempotency-Key": "key-1"}
+        if token is not None:
+            headers["X-Order-Recovery-Command"] = token
+        response = await http.post(ADMIN_PREFIX + "/commands", headers=headers, json=PAYLOAD)
+        assert response.status == 202
+        assert storage.command.call_args.kwargs["source"] == source
+        assert "process-token" not in await response.text()

@@ -175,6 +175,8 @@ async def supervise(host, environment):
     async with aiohttp.ClientSession(auth=auth, timeout=aiohttp.ClientTimeout(total=15)) as client:
         async def api(path, body=None):
             headers = {'Idempotency-Key': str(uuid4())} if body is not None else {}
+            if path == 'commands' and body is not None:
+                headers['X-Order-Recovery-Command'] = host.order_recovery_command_token
             for attempt in range(3):
                 if host.stop.is_set():
                     raise asyncio.CancelledError

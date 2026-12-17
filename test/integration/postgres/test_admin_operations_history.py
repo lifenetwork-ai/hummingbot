@@ -16,10 +16,11 @@ from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core.mm_session import MMSessionRequest
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.admin_store import AdminStore
+from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
-from hummingbot.model.mm_event import MMEvent
+from hummingbot.model.mm_event import ORDER_RECOVERY_SOURCE, MMEvent, record_transition, session_events
 
 
 def test_operator_history_is_discoverable_pageable_and_keeps_microsecond_ties(pg_engine):
@@ -130,6 +131,10 @@ async def test_history_http_contracts_do_not_expose_storage_receipt_fields(pg_en
         assert item["id"] == receipt["session_id"] and item["created_at"].endswith("Z")
         assert (await client.get(item["configuration_url"])).status == 200
         assert (await client.get(item["events_url"])).status == 200
+        response = await client.get(item["events_url"], params={"source": ORDER_RECOVERY_SOURCE})
+        assert response.status == 200
+        assert (await response.json())["items"] == []
+        assert (await client.get(item["events_url"], params={"source": "unknown"})).status == 422
         assert (await client.get(ADMIN_PREFIX + "/sessions?limit=501")).status == 422
         assert (await client.get(ADMIN_PREFIX + "/commands?action=invalid")).status == 422
         check = await (await client.post(ADMIN_PREFIX + "/reconciliation/check", json={"market": "all"},
@@ -162,3 +167,46 @@ def test_session_discovery_does_not_scan_unrelated_guard_history(pg_engine):
             WHERE bot_id='hummingbot' AND event_type='session_created' ORDER BY id DESC LIMIT 2""")).scalar_one()[0]["Plan"]
     assert "idx_mm_events_bot_id_event_type_id" in {node.get("Index Name") for node in nodes(plan)}, plan
     assert sum(node.get("Rows Removed by Filter", 0) for node in nodes(plan)) <= 2, plan
+
+
+def test_session_recovery_history_uses_attributed_transitions(pg_engine):
+    bootstrap_postgres(pg_engine, auto_migrate=True)
+    state = BotStateStore(pg_engine, "hummingbot")
+    state.ensure()
+    admin = AdminStore(state)
+    catalogue = asyncio.run(MMProfilesConfig.load(CATALOGUE))
+    request = MMSessionRequest(market_mode="spot", profile_id="sideways", duration_mode="until_stopped")
+    original = admin.command("initial-start", dict(action="start", expected_version=0),
+                             catalogue=catalogue, request=request)["session_id"]
+    admin.command("recovery-stop", dict(action="stop", expected_version=1, session_id=original),
+                  catalogue=None, source=ORDER_RECOVERY_SOURCE)
+    assert admin.session_configuration(original)["stopped_by_recovery"] is True
+    assert admin.session_configuration(original).get("recovery_next_session_id") is None
+    stopping = state.read()["mm_session"]
+    stopped = {**stopping, "status": "stopped"}
+    with pg_engine.begin() as connection:
+        record_transition(connection, state.bot_id, stopping, stopped, version=2)
+        connection.execute(update(BotState).where(BotState.bot_id == state.bot_id)
+                           .values(mm_session=stopped, acknowledged_version=2))
+
+    successor = admin.command("recovery-start", dict(action="start", expected_version=2),
+                              catalogue=catalogue, request=request, source=ORDER_RECOVERY_SOURCE)["session_id"]
+    current = state.read(publication=True)
+    assert "session_recovery_history" not in current
+    assert admin.session_configuration(successor)["recovery_previous_session_id"] == original
+    assert "started_by_recovery" not in current["mm_session"]
+    session_rows = {item["id"]: item for item in admin.sessions_page()["items"]}
+    assert session_rows[original]["status"] == "stopped"
+    assert session_rows[original]["stopped_by_recovery"] is True
+    assert session_rows[original]["recovery_next_session_id"] == successor
+    assert session_rows[successor]["recovery_previous_session_id"] == original
+    assert admin.session_configuration(original)["recovery_next_session_id"] == successor
+    assert admin.session_configuration(successor)["started_by_recovery"] is True
+    events = session_events(state, original, source=ORDER_RECOVERY_SOURCE)["items"]
+    assert [row["event_type"] for row in events] == ["recovery_session_linked", "stop_requested"]
+
+    manual = admin.command("manual-switch", dict(action="switch", expected_version=3, session_id=successor),
+                           catalogue=catalogue, request=request)["session_id"]
+    assert not admin.session_configuration(manual).get("started_by_recovery", False)
+    assert admin.session_configuration(manual).get("recovery_previous_session_id") is None
+    assert admin.session_configuration(successor).get("recovery_next_session_id") is None

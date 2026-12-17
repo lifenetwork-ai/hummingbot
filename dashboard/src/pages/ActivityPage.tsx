@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate, useSearch } from '@tanstack/react-router'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { Clock, GitCompare, Terminal } from 'lucide-react'
 import { HistoryUnit } from '../features/history/HistoryUnit'
 import { AuditUnit } from '../features/audit/AuditUnit'
@@ -12,7 +12,7 @@ import { MotionPage } from '../shared/motion/MotionPage'
 export type ActivityTab = 'reconciliation' | 'events' | 'commands' | 'audit'
 
 export function ActivityPage() {
-  const { status, identity } = useOperationalContext()
+  const { status, identity, observationState } = useOperationalContext()
   const search = useSearch({ strict: false })
   const navigate = useNavigate()
   const initialTab: ActivityTab = search.tab === 'events' || search.tab === 'commands' || search.tab === 'audit' ? search.tab : 'reconciliation'
@@ -23,7 +23,9 @@ export function ActivityPage() {
     void navigate({ to: '/activity', search: { tab } })
   }
 
-  const currentSessionId = status.data?.observed_session?.id || status.data?.session?.id || ''
+  const currentSessionId = status.data?.session?.id ?? (observationState === 'fresh' ? status.data?.observed_session?.id : undefined)
+
+  const viewedSessionId = activeTab === 'events' ? search.session_id || currentSessionId : currentSessionId
 
   const auditTabRef = useRef<HTMLButtonElement>(null)
   const focusAudit = useRef(false)
@@ -94,7 +96,18 @@ export function ActivityPage() {
           </nav>
         </div>
 
-        <HistoryUnit active={historyMode} currentSessionId={currentSessionId || undefined} onAuditForOperation={auditForOperation} />
+        {historyMode === 'events' && viewedSessionId && viewedSessionId !== currentSessionId && (
+          <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-app-muted">
+            <span>Viewing session</span>
+            <CopyableId id={viewedSessionId} copyLabel="Copy viewed session ID" />
+            {currentSessionId && (
+              <Link to="/activity" search={{ tab: 'events' }} className="text-app-action underline">
+                View current session
+              </Link>
+            )}
+          </div>
+        )}
+        <HistoryUnit active={historyMode} sessionId={viewedSessionId} onAuditForOperation={auditForOperation} />
         {/* Tab content */}
         <ReconciliationUnit active={activeTab === 'reconciliation'} onViewSessionEvents={() => selectTab('events')} />
 

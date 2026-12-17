@@ -5,6 +5,7 @@ import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
 import { Surface } from '../../shared/components/Surface'
 import { cn } from '../../shared/utils/cn'
+import { SessionRecoveryDetails } from '../session/SessionRecoveryDetails'
 import { formatProfileQuoteLevels } from '../session-control/configuration-review'
 
 export interface PinnedSessionDetailViewProps {
@@ -91,6 +92,11 @@ export function PinnedSessionDetailView({
 
       {!isLoading && pinnedConfig && (
         <div className="space-y-4 text-xs">
+          {(pinnedConfig.started_by_recovery || pinnedConfig.stopped_by_recovery) && (
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2">
+              <SessionRecoveryDetails session={pinnedConfig} />
+            </dl>
+          )}
           {/* Metadata & hashes */}
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-[11px] text-app-muted border-b border-app-border/50 pb-3">
             {pinnedConfig.config_hash && (

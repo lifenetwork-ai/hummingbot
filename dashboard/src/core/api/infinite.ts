@@ -14,9 +14,13 @@ function nextCursor(page: unknown): string | undefined {
   return typeof page.next_cursor === 'string' ? page.next_cursor : undefined
 }
 
+export function adminInfiniteKey<K extends CursorOperation>(operation: K, input: CursorInput<K>) {
+  return ['admin', operation, 'infinite', input] as const
+}
+
 export function adminInfiniteOptions<K extends CursorOperation>(api: AdminApi, operation: K, input: CursorInput<K>) {
   return infiniteQueryOptions({
-    queryKey: ['admin', operation, 'infinite', input] as const,
+    queryKey: adminInfiniteKey(operation, input),
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }): Promise<ReadResponse<K>> => api.read(operation, {
       ...input, query: { ...input.query, ...(pageParam === null ? {} : { cursor: pageParam }) },

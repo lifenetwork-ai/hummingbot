@@ -6,7 +6,7 @@ from sqlalchemy import select, tuple_
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.admin_store import _cursor, _cursor_values
 from hummingbot.model.bot_state import BotState
-from hummingbot.model.mm_event import MMEvent
+from hummingbot.model.mm_event import MMEvent, session_recovery_history
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 COMMAND_ACTIONS = ("start", "switch", "stop")
@@ -65,6 +65,7 @@ def sessions_page(store, *, limit=100, cursor=None):
                                            MMEvent.payload["status"].astext.label("session_status")).where(
             MMEvent.bot_id == store.bot_id, MMEvent.session_id.in_([row["session_id"] for row in selected]),
             MMEvent.event_type.in_(tuple(TRANSITIONS))).distinct(MMEvent.session_id).order_by(MMEvent.session_id, MMEvent.id.desc())).mappings().all() if selected else []
+        history = session_recovery_history(connection, store.bot_id, [row["session_id"] for row in selected])
     by_id = {row["session_id"]: row for row in latest}
     items = []
     for row in selected:
@@ -79,6 +80,6 @@ def sessions_page(store, *, limit=100, cursor=None):
                           status=current.get("status") if is_current else last_status,
                           state_source="current_session" if is_current else "last_recorded_transition",
                           configuration_url=f"/api/v1/admin/sessions/{identity}/configuration",
-                          events_url=f"/api/v1/admin/sessions/{identity}/events"))
+                          events_url=f"/api/v1/admin/sessions/{identity}/events", **history.get(identity, {})))
     return dict(items=items, next_cursor=_cursor("session_list", scope, [selected[-1]["id"]]) if len(rows) > limit else None,
                 current_session_id=current.get("id"), coverage="recorded_session_creations")
