@@ -100,19 +100,24 @@ async def test_account_after_completion_republishes_only_after_both_cash_assets_
 
 
 @pytest.mark.asyncio
-async def test_signed_wallet_catches_up_to_sell_before_the_next_clock_tick(entry_account):
+@pytest.mark.parametrize('regressed', [False, True])
+async def test_signed_wallet_catches_up_to_sell_before_the_next_clock_tick(entry_account, regressed):
     state = entry_account
     state.executor.config = state.executor.config.model_copy(update={'level_id': 'sell_0', 'side': TradeType.SELL})
     state.order.trade_type = TradeType.SELL
     state.controller.config.id = 'maker'
     state.controller._stops_requested = set()
     state.controller.logger = MagicMock()
+    if regressed:
+        state.exchange._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uTime='1999', details=[])]))
+        await state.exchange._update_balances()
+        await asyncio.sleep(0)
     await completed_report(state)
     assert LifeMMController._completed_entry_actions(state.controller) == []
 
     async def balances(**kwargs):
         assert not state.controller.executors_update_event.is_set()
-        stamp = '1999' if state.exchange._api_get.await_count == 1 else '2001'
+        stamp = ('1998' if regressed else '1999') if state.exchange._api_get.await_count == 1 else '2001'
         rows = [dict(ccy=asset, cashBal='100', availBal='100', frozenBal='0', eq='100', availEq='100', uTime=stamp)
                 for asset in ('LIFE', 'USDT')]
         return dict(code='0', data=[dict(uTime=stamp, details=rows)])
@@ -127,6 +132,34 @@ async def test_signed_wallet_catches_up_to_sell_before_the_next_clock_tick(entry
     finally:
         poll.cancel()
         await asyncio.gather(poll, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_private_fill_proof_cancels_only_the_last_waiters_retry(entry_account, monkeypatch):
+    state = entry_account
+    exchange = state.exchange
+    monkeypatch.setattr(exchange, '_fill_retry_delays', (60,))
+    covers = state.controller._entry_account_covers_fill
+    notifier = exchange._poll_notifier
+    assert not covers(state.executor, 2, 1)
+    assert not covers(state.executor, 2.5, 2)
+    exchange._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uTime='1900', details=[])]))
+    await exchange._run_status_poll(notifier)
+    assert not covers(state.executor, 2, 1)
+    assert not covers(state.executor, 2.5, 2)
+    retry = exchange._fill_retry
+    state.observe('LIFE', updated_ms='2100')
+    state.observe('USDT', updated_ms='2100')
+    assert covers(state.executor, 2, 1)
+    assert not retry.cancelled()
+    assert not covers(state.executor, 2.5, 2)
+    state.observe('LIFE')
+    assert not covers(state.executor, 2.5, 2)
+    notifier.set()  # A separate order-status poll must survive.
+    state.observe('USDT')
+    assert covers(state.executor, 2.5, 2)
+    assert retry.cancelled() and not exchange._fill_confirmation_pending
+    assert notifier.full_poll and not notifier.refresh.is_set()
 
 
 @pytest.mark.asyncio

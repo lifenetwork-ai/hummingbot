@@ -452,11 +452,12 @@ def use_wallet(connector, wallet):
 
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-@pytest.mark.parametrize('stage,outcome', [
-    (stage, outcome) for stage in ('intent', 'final')
+@pytest.mark.parametrize('stage,outcome,arrival', [
+    (stage, outcome, arrival) for stage in ('intent', 'final')
     for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict')
-] + [('final', 'expired')])
-def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, monkeypatch):
+    for arrival in (('before', 'during', 'after') if outcome in ('ready', 'insufficient') else ('after',))
+] + [('final', 'expired', 'after')])
+def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, arrival, monkeypatch):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
     rest, transport = assistant()
     wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
@@ -493,9 +494,10 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
     async def submit():
         if stage == 'final':
             await owned.owner.admit_order(connector, order)
-        await read_wallet(wallet, stamp, *(cash(k, v, stamp) for k, v in amounts.items()))
-        await private_account_update(wallet, dict(uTime=str(stamp), details=[cash(asset, 1, stamp)]))
-        assert wallet.balance_faults[asset].private_conflict
+        signed = dict(uTime=str(stamp), details=[cash(k, v, stamp) for k, v in amounts.items()])
+        frame = dict(uTime=str(stamp), details=[cash(asset, 1, stamp)])
+        await interleave_wallet(wallet, arrival, signed, frame)
+        assert wallet.balance_faults[asset].needs_signed_read
         use_wallet(connector, wallet)
         event, = okx_account_observations.pending_wallet_rechecks(connector, order.trading_pair)
         wait = event.wait

@@ -76,6 +76,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         self.account_balance_update_event = asyncio.Event()
         self._fill_retry = None
         self._remaining_fill_delays = iter(())
+        self._pending_fill_checks = set()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     async def reconcile_swap_exposure(self, expected):
@@ -323,11 +324,22 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         if notifier is self._poll_notifier and self._fill_confirmation_pending:
             notifier.request_refresh(active=self._active_poll_notifier is notifier)
 
-    def request_fill_confirmation(self, fill_received_ns):
+    def resolve_fill_confirmation(self, fill_received_ns, *, scope):
+        # Only the controller's full two-currency check can retire this waiter.
+        # Never clear the shared notifier: a full poll or wallet dispute may own it.
+        key = (fill_received_ns, scope)
+        if key in self._pending_fill_checks:
+            self._pending_fill_checks.remove(key)
+            if not self._pending_fill_checks:
+                self._cancel_fill_retry()
+                self._fill_confirmation_pending = False
+
+    def request_fill_confirmation(self, fill_received_ns, *, scope=None):
         # A fill can reach us before the signed wallet covers both currencies.
         # Share one bounded retry sequence across levels and the serial reader.
         new_fill = fill_received_ns > self._last_confirmation_requested_ns
         pending = self._fill_confirmation_pending
+        self._pending_fill_checks.add((fill_received_ns, scope))
         super().request_fill_confirmation(fill_received_ns)
         if new_fill:
             self._cancel_fill_retry()
@@ -343,6 +355,9 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
 
     async def _update_balances(self):
         async with self._balance_read_lock:
+            # Each read consumes one batch. Progress listeners register only
+            # fills still uncovered; requests during I/O belong to the next batch.
+            self._pending_fill_checks.clear()
             self._cancel_fill_retry()
             self._fill_confirmation_pending = False
             await refresh_account_balances(self, self._api_get(
