@@ -456,7 +456,7 @@ def use_wallet(connector, wallet):
     (stage, outcome, arrival) for stage in ('intent', 'final')
     for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict', 'repaired', 'repaired_insufficient')
     for arrival in (('before', 'during', 'after') if outcome in ('ready', 'insufficient') else ('after',))
-] + [('final', 'expired', 'after')])
+] + [('final', 'expired', 'after'), ('final', 'ready', 'queued')])
 def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, arrival, monkeypatch):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
     rest, transport = assistant()
@@ -466,6 +466,22 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
     amounts = {quote: 10000, base: 500}
     stamp = int(time.time() * 1000) - 1000
     blocked = asyncio.Event()
+    turns = []
+    acquire = owned.recorder.order_writes.acquire
+    reads = []
+    read_authority = owned.owner._read_send_authority
+
+    async def count_read(*args, **kwargs):
+        reads.append(args[0])
+        return await read_authority(*args, **kwargs)
+
+    monkeypatch.setattr(owned.owner, '_read_send_authority', count_read)
+
+    async def count_turn(**kwargs):
+        turns.append(kwargs.get('operation'))
+        if arrival == 'queued' and len(turns) == 1:
+            use_wallet(connector, wallet)
+        return await acquire(**kwargs)
 
     async def expired(request):
         request.headers['expTime'] = str(stamp)
@@ -498,12 +514,14 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
     async def submit():
         if stage == 'final':
             await owned.owner.admit_order(connector, order)
+        monkeypatch.setattr(owned.recorder.order_writes, 'acquire', count_turn)
         signed = dict(uTime=str(stamp), details=[cash(k, v, stamp) for k, v in amounts.items()])
         frame = dict(uTime=str(stamp), details=[cash(asset, 1, stamp)])
-        await interleave_wallet(wallet, arrival, signed, frame)
+        await interleave_wallet(wallet, 'after' if arrival == 'queued' else arrival, signed, frame)
         assert wallet.balance_faults[asset].needs_signed_read
-        use_wallet(connector, wallet)
-        event, = okx_account_observations.pending_wallet_rechecks(connector, order.trading_pair)
+        if arrival != 'queued':
+            use_wallet(connector, wallet)
+        event, = okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
         wait = event.wait
 
         async def observe_wait():
@@ -524,6 +542,10 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
         if outcome in ('ready', 'repaired'):
             owned.loop.run_until_complete(submit())
             transport.call.assert_awaited_once()
+            # A dispute known before queueing must not cost a second writer turn.
+            assert reads == [order.client_order_id]
+            assert turns.count('final_authority') == (2 if arrival == 'queued' else 1)
+            assert turns.count('intent') == int(stage == 'intent')
         else:
             reason = {'expired': 'expired during wallet verification', 'stopped': None}.get(outcome, 'entry_admission_changed')
             with pytest.raises(SubmissionBlocked, match=reason):

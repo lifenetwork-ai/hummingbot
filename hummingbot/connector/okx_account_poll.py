@@ -57,6 +57,7 @@ class OKXAccountPoll(asyncio.Event):
     def __init__(self):
         super().__init__()
         self.full_poll = False
+        self.last_full_started = None
         self.refresh = asyncio.Event()
         self.wallet_refresh = False
         self.cancel_ready = asyncio.Event()
@@ -180,6 +181,17 @@ class OKXAccountPolling:
     async def _read_account_swap_positions(self, **request_options):
         rows = await read_swap_position_rows(self, **request_options)
         return [(row['instId'], Decimal(str(row['pos'])), row) for row in rows]
+
+    def can_refresh_wallet_only(self):
+        """A dated Spot dispute needs fresh cash, even just after a full sweep."""
+        notifier = self._poll_notifier
+        started = notifier.last_full_started
+        if (self.name != 'okx' or notifier.full_poll or started is None
+                or monotonic() - started >= self.SHORT_POLL_INTERVAL or not self._time_synchronizer.has_time_offset):
+            return False
+        return not any(order.is_pending_cancel_confirmation
+                       or (order.is_pending_create and self._can_poll_order_status(order))
+                       for order in self.in_flight_orders.values())
 
     async def _update_order_status(self):
         tracker = self._order_tracker
@@ -376,7 +388,12 @@ class OKXAccountPolling:
         full = notifier.full_poll
         notifier.clear()
         if full:
+            # Measure from the start. A slow or failed sweep must not buy
+            # another interval without order reads.
+            started = monotonic()
+            notifier.last_full_started = None
             await self._status_polling_loop_fetch_updates()
+            notifier.last_full_started = started
             self._last_poll_timestamp = self.current_timestamp
         else:
             await self._status_polling_loop_fetch_updates(confirmation_only=True)

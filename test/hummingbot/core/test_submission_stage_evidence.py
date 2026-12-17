@@ -53,10 +53,8 @@ async def test_wallet_wait_is_measured_separately_and_cancellation_propagates(mo
     now = [1_000_000_000]
     tracer = EngineDiagnostics(clock=lambda: now[0])
     monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
-    error = gates.MarketReadinessBlocked('entry_admission_changed')
-    error.wallet_rechecks = (asyncio.Event(),)
     with tracer.span(operation, order='fixture'):
-        waiter = asyncio.create_task(BotOwnership._wait_for_wallet(error, field))
+        waiter = asyncio.create_task(BotOwnership._wait_for_wallet((asyncio.Event(),), field))
         await asyncio.sleep(0)
         now[0] += 75_000_000
         waiter.cancel()

@@ -140,6 +140,12 @@ def pending_wallet_rechecks(connector, pair):
     return tuple(pending)
 
 
+async def wait_wallet_confirmations(confirmations):
+    """Wake after both currencies have progressed. Callers still need a fresh admission."""
+    for confirmation in confirmations:
+        await confirmation.wait()
+
+
 def bounded_private_ms(connector, asset):
     """Only an otherwise valid private row with a missing clock can use a peer's signed proof."""
     faults = getattr(connector, 'balance_faults', None)
@@ -185,23 +191,30 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
-                                  reason='wallet_invalid_row', private_conflict=None, signed_dispute=False):
+                                  reason='wallet_invalid_row', private_conflict=None, signed_dispute=False, changed_fields=None):
     _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms,
                 bounded_private=bounded_private, require_signed=require_signed, private_conflict=private_conflict,
                 signed_dispute=signed_dispute)
     notifier = connector._poll_notifier
-    if (private_conflict or signed_dispute) and getattr(connector, '_active_poll_notifier', None) is notifier:
+    active = getattr(connector, '_active_poll_notifier', None) is notifier
+    if (private_conflict or signed_dispute) and active:
         # Let the serial account reader run again while unrelated order GETs
         # drain. It also preserves a pending refresh if this pass is cancelled.
         notifier.request_refresh(active=True, wallet=True)
+    elif private_conflict and reason == 'wallet_signed_conflict' and connector.can_refresh_wallet_only():
+        notifier.request_refresh(active=False, wallet=True)
     else:
         notifier.set()
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
                                extra=dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
-                                          currency_ms=currency_ms, account_ms=account_ms))
+                                          currency_ms=currency_ms, account_ms=account_ms,
+                                          wallet_frame_ms=private_conflict.event_ms if private_conflict else None,
+                                          wallet_row_ms=private_conflict.native_ms if private_conflict else None,
+                                          wallet_changed_fields=changed_fields))
 
 
-def _request_private_recheck(connector, details, event_ms, native_ms, *, reason, signed_through=None, floor_ms=None):
+def _request_private_recheck(connector, details, event_ms, native_ms, *, reason, signed_through=None, floor_ms=None,
+                             changed_fields=None):
     """Reuse a pending read only for the same dated balance conflict."""
     key = None
     if native_ms and event_ms and native_ms <= event_ms:
@@ -225,7 +238,8 @@ def _request_private_recheck(connector, details, event_ms, native_ms, *, reason,
     signed = signed_through is not None
     _request_balance_verification(connector, details['ccy'], floor_ms if signed else native_ms,
                                   signed_through if signed else event_ms, require_signed=signed,
-                                  reason=reason, private_conflict=key, signed_dispute=signed and key is not None)
+                                  reason=reason, private_conflict=key, signed_dispute=signed and key is not None,
+                                  changed_fields=changed_fields)
 
 
 def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None, local_dispute=False):
@@ -746,8 +760,13 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
                 # Stage the same signed recheck as a WS replay arriving after REST.
                 raise _CoveredBalanceConflict('Conflicting REST and wallet evidence')
             elif covered:
+                # Log only normalized field names, never account amounts or raw frames.
+                changed = [key for key, value in observation.items() if previous.get(key) != value]
+                if asset == 'USDT' and frozen_changed:
+                    changed.append('frozen')
                 _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_signed_conflict',
-                                         signed_through=replay_bound, floor_ms=confirmed_ms)
+                                         signed_through=replay_bound, floor_ms=confirmed_ms,
+                                         changed_fields=','.join(changed) or 'balance_projection')
             else:
                 _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_private_tie')
         if snapshot_ms is None:

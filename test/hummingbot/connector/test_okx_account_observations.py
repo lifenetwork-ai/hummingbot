@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from decimal import Decimal
 from itertools import product
@@ -2410,6 +2411,56 @@ async def test_active_poll_rereads_disputed_wallet_before_order_status_finishes(
         release.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_signed_dispute_log_distinguishes_private_clocks_and_balance_fields(connector, caplog):
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    await read_wallet(connector, 1300, cash('USDT', 10, 1100))
+    detail = dict(cash('USDT', 10, 1100), availBal='3.14159')
+    await private_account_update(connector, dict(uTime='1200', details=[detail]))
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'okx_wallet_recheck']
+    line = ServiceFormatter('json', {}).format(record)
+    logged = json.loads(line)
+    assert logged['account_ms'] == 1300
+    assert logged['wallet_frame_ms'] == 1200
+    assert logged['wallet_row_ms'] == 1100
+    assert logged['wallet_changed_fields'] == 'available_cash'
+    assert '3.14159' not in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['recent', 'due', 'scheduled', 'clock_reset', 'cancel', 'cancel_no_ack', 'missing_ack'])
+async def test_spot_wallet_dispute_after_full_poll_rechecks_cash_without_repeating_recent_sweep(monkeypatch, case):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    notifier = connector._poll_notifier
+    now = [100.]
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now[0])
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    connector._update_order_status = AsyncMock()
+    connector._api_get = AsyncMock(side_effect=[
+        dict(code='0', data=[dict(uTime='1200', details=[cash('USDT', 10, 1100)])]),
+        dict(code='0', data=[dict(uTime='1400', details=[cash('USDT', 9, 1400)])]),
+    ])
+    notifier.set()
+    await connector._run_status_poll(notifier)
+    if case == 'scheduled':
+        notifier.set()
+    if case == 'clock_reset':
+        connector._time_synchronizer.clear_time_offset_ms_samples()
+    if case in ('cancel', 'cancel_no_ack', 'missing_ack'):
+        connector.in_flight_orders['urgent'] = SimpleNamespace(
+            is_pending_create=case == 'missing_ack', is_pending_cancel_confirmation=case != 'missing_ack',
+            exchange_order_id='1' if case == 'cancel' else None)
+    now[0] += connector.SHORT_POLL_INTERVAL if case == 'due' else .1
+    await private_account_update(connector, dict(uTime='1200', details=[cash('USDT', 11, 1100)]))
+    assert_quote_blocked(connector)
+    assert notifier.is_set()
+    await connector._run_status_poll(notifier)
+    assert available_quote(connector) == 9
+    assert connector._api_get.await_count == 2
+    assert connector._update_order_status.await_count == (1 if case == 'recent' else 2)
 
 
 @pytest.mark.asyncio

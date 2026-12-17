@@ -11,6 +11,7 @@ from async_timeout import timeout
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from controllers.market_making import pmm_simple
+from hummingbot.connector import okx_account_observations
 from hummingbot.connector.okx_order_status import price_recently_rejected
 from hummingbot.connector.okx_position_evidence import PositionEvidenceUnavailable
 from hummingbot.core.balance_verifier import BalanceVerifier, inventory_cash
@@ -267,6 +268,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             raise ValueError("Listing bootstrap requires managed MM session ownership")
         super().__init__(config, *args, **kwargs)
         self._executor_progress = asyncio.Event() if config.runtime_config_managed and config.mm_session_id else None
+        self._wallet_confirmations = ()
         if self._executor_progress is not None:
             self.executors_update_event = _ExecutorUpdateEvent(self._executor_progress)
         self._bootstrap = (ListingBootstrap(config.quote_guards, anchor=config.initial_anchor, sideways_range=config.sideways_range,
@@ -922,6 +924,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
     @trace_runtime('controller.cycle')
     async def control_task(self):
+        self._wallet_confirmations = ()
         if self._executor_progress is not None:
             self._executor_progress.clear()
             observe_spot_quote_controller(self.config, 'cycle')
@@ -972,6 +975,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return
             if remaining > 0:
                 delay = min(delay, remaining)
+        if self._wallet_confirmations:
+            # A signed read may finish before the next executor publication.
+            # Only wake the loop. The next cycle recomputes funds and guards.
+            async with asyncio.TaskGroup() as group:
+                wallet = group.create_task(okx_account_observations.wait_wallet_confirmations(self._wallet_confirmations))
+                progress = group.create_task(self._executor_progress.wait())
+                _, pending = await asyncio.wait((wallet, progress), timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+            return
         try:
             await asyncio.wait_for(self._executor_progress.wait(), timeout=delay)
         except asyncio.TimeoutError:
@@ -1250,6 +1263,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             quote, base = entry_funds(connector, self.config.trading_pair, spot=spot,
                                       connectors=self.market_data_provider.connectors)
         except ValueError:
+            if spot and exclude_id is None and self._executor_progress is not None:
+                self._wallet_confirmations = okx_account_observations.pending_wallet_rechecks(
+                    connector, self.config.trading_pair)
             self._quote_reason('account_balance_unavailable')
             return None
         defense = self._spread_policy.defense is not None

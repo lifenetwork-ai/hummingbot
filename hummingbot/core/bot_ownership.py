@@ -20,7 +20,11 @@ from sqlalchemy import Text, case, column, func, select, text, update, values
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 
-from hummingbot.connector.okx_account_observations import live_account_identity, pending_wallet_rechecks
+from hummingbot.connector.okx_account_observations import (
+    live_account_identity,
+    pending_wallet_rechecks,
+    wait_wallet_confirmations,
+)
 from hummingbot.connector.okx_order_status import (
     OKXPriceLimitOrderRejection,
     price_recently_rejected,
@@ -51,6 +55,7 @@ from hummingbot.core.order_submission_guard import (
     SubmissionBlocked,
     current_executor_scope,
     current_quote_level,
+    current_session_scope,
     has_rejection_proof,
     no_ack_or_fill,
 )
@@ -1058,17 +1063,42 @@ class BotOwnership:
             pass
         return deadline
 
+    def _quote_wallet_rechecks(self, connector, order):
+        from hummingbot.core.cleanup_authority import current_cleanup_scope
+
+        if (current_session_scope() is None or getattr(connector, 'name', None) != 'okx'
+                or getattr(order, 'order_type', None) != OrderType.LIMIT_MAKER
+                or order.position == PositionAction.CLOSE or not order.is_pending_create or order.exchange_order_id
+                or order.client_order_id in self.sent_intents or current_cleanup_scope() is not None):
+            return ()
+        return pending_wallet_rechecks(connector, order.trading_pair)
+
+    def _send_wallet_rechecks(self, request):
+        connector = self.connectors.get('okx')
+        scope = current_executor_scope()
+        if (connector is None or current_session_scope() is None or not isinstance(scope, dict)
+                or scope.get('connector_name') != 'okx' or not isinstance(scope.get('trading_pair'), str)):
+            return ()
+        # The executor scope is a scheduling hint only. The native order and
+        # payload must still match, and the actual gate reads them afresh.
+        if not pending_wallet_rechecks(connector, scope['trading_pair']):
+            return ()
+        _, _, client_id = self._order_payload(request)
+        if client_id not in self.active_intents or client_id in self.cleanup_intents:
+            return ()
+        return self._quote_wallet_rechecks(connector, connector.in_flight_orders.get(client_id))
+
     @staticmethod
-    async def _wait_for_wallet(error, timing):
+    async def _wait_for_wallet(confirmations, timing):
         # Only a wakeup. The caller must take a new snapshot and repeat every
         # admission check, including owner, session, funds and quote validity.
         try:
             with submission_timing(timing):
                 async with asyncio.timeout(WALLET_RECHECK_WAIT_SECONDS):
-                    for confirmation in error.wallet_rechecks:
-                        await confirmation.wait()
+                    await wait_wallet_confirmations(confirmations)
         except TimeoutError:
-            raise error from None
+            return False
+        return True
 
     @trace_runtime('order.admission', order_parameter='order')
     async def admit_order(self, connector, order):
@@ -1076,7 +1106,12 @@ class BotOwnership:
         # Shutdown must also drain tasks waiting before any durable intent exists.
         self._track_submission_task(order)
         checkpoint_deadline = None
-        wallet_waited = False
+        # Don't queue a known disputed quote ahead of ready writes. Even on
+        # timeout the real gate decides, with no second wallet wait budget.
+        confirmations = self._quote_wallet_rechecks(connector, order)
+        wallet_waited = bool(confirmations)
+        if wallet_waited:
+            await self._wait_for_wallet(confirmations, 'admission_wallet_wait_ms')
         while True:
             # Wait on the existing native identity before any durable intent or
             # send exists. Release the shared slot: final-send fences and health/
@@ -1107,7 +1142,8 @@ class BotOwnership:
                 if wallet_waited or not error.wallet_rechecks:
                     raise
                 wallet_waited = True
-                await self._wait_for_wallet(error, 'admission_wallet_wait_ms')
+                if not await self._wait_for_wallet(error.wallet_rechecks, 'admission_wallet_wait_ms'):
+                    raise
                 continue
             summary = self._intent_admission_warnings.recover('ownership_row')
             if summary is not None:
@@ -1345,7 +1381,6 @@ class BotOwnership:
 
     def _prepare_order_intent(self, connector, order, *, staged=(), authority=None):
         from hummingbot.core.cleanup_authority import current_cleanup_scope
-        from hummingbot.core.order_submission_guard import current_session_scope
         cleanup = current_cleanup_scope()
         row = (self.check_owner(new_risk=cleanup is None, include_pending=True, order_authority=cleanup is None)
                if authority is None else authority)
@@ -1897,7 +1932,12 @@ class BotOwnership:
         try:
             if path != ORDER_PATH:
                 return await self._authorize_rest(request)
+            confirmations = self._send_wallet_rechecks(request)
             while True:
+                if confirmations:
+                    wallet_waited = True
+                    await self._wait_for_wallet(confirmations, 'final_wallet_wait_ms')
+                    confirmations = ()
                 checkpoint_ready = self.position_checkpoint_ready
                 try:
                     recorder = self._order_recorder()
@@ -1914,6 +1954,11 @@ class BotOwnership:
                             raise SubmissionBlocked('Order recorder changed before final send authorization.')
                         if wallet_waited:
                             return await self._authorize_rest(request, waited_for='wallet')
+                        # A dispute may have arrived in the queue. Release the
+                        # writer before waiting and read authority only afterwards.
+                        confirmations = self._send_wallet_rechecks(request)
+                        if confirmations:
+                            continue
                         if checkpoint_deadline is not None:
                             return await self._authorize_rest(request, waited_for='checkpoint')
                         return await self._authorize_rest(request)
@@ -1924,7 +1969,8 @@ class BotOwnership:
                     if wallet_waited or not error.wallet_rechecks:
                         raise
                     wallet_waited = True
-                    await self._wait_for_wallet(error, 'final_wallet_wait_ms')
+                    if not await self._wait_for_wallet(error.wallet_rechecks, 'final_wallet_wait_ms'):
+                        raise
         finally:
             # Native create tasks retain their original lifetime tracking.
             # A direct caller is retained until its proof has settled, then
@@ -2022,10 +2068,8 @@ class BotOwnership:
         if recorder is not None:
             recorder.sql_manager.assert_persistence_healthy()
 
-    async def _authorize_order(self, request, lease, *, waited_for):
-        from hummingbot.connector.markets_recorder import MarketsRecorder
-        from hummingbot.core.order_submission_guard import active_guard
-
+    @staticmethod
+    def _order_payload(request):
         payload = getattr(request, "data", None)
         try:
             data = json.loads(payload or "{}")
@@ -2036,6 +2080,13 @@ class BotOwnership:
         client_id = data.get("clOrdId")
         if not isinstance(client_id, str) or not client_id:
             raise SubmissionBlocked("Order submission requires a client order identity.")
+        return payload, data, client_id
+
+    async def _authorize_order(self, request, lease, *, waited_for):
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.core.order_submission_guard import active_guard
+
+        payload, data, client_id = self._order_payload(request)
         cleanup = self.cleanup_intents.get(client_id)
         with submission_timing('final_owner_read_ms'):
             row = await self._read_send_authority(client_id, lease, new_risk=cleanup is None)
@@ -2192,9 +2243,8 @@ class BotOwnership:
             if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
                 raise MarketDataOrderWait(message)
             error = MarketReadinessBlocked(message)
-            if (unsent_maker and getattr(connector, 'name', None) == 'okx'
-                    and reason in ('entry_admission_changed', 'account_balance_unavailable')):
-                error.wallet_rechecks = pending_wallet_rechecks(connector, order.trading_pair)
+            if unsent_maker and reason in ('entry_admission_changed', 'account_balance_unavailable'):
+                error.wallet_rechecks = self._quote_wallet_rechecks(connector, order)
             raise error
         if pending_maker and price_recently_rejected(connector, order.trading_pair, order.trade_type, order.price):
             # A sibling may have received a rejection while this quote waited

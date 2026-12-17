@@ -69,6 +69,39 @@ async def test_public_session_revocation_is_idempotent_and_identity_still_fences
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('wake', ['wallet', 'publication', 'cancel'])
+async def test_disputed_spot_budget_wakes_on_signed_progress_without_granting_permission(monkeypatch, wake):
+    from controllers.market_making import life_mm
+
+    controller, _ = make_controller(configuration(runtime_config_managed=True, mm_session_id='session', mm_generation=1))
+    connector = controller.market_data_provider.get_connector_with_fallback('okx')
+    controller.update_interval = 60
+    controller.admit_session('session', 1)
+    await controller.update_processed_data()
+    controller._executor_progress.clear()
+    base, quote = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(life_mm, 'entry_funds', MagicMock(side_effect=ValueError))
+    monkeypatch.setattr('hummingbot.connector.okx_account_observations.pending_wallet_rechecks',
+                        lambda market, pair: (base, quote))
+    assert controller.create_actions_proposal() == []
+    assert 'account_balance_unavailable' in controller._quote_diagnostics['reasons']['BUY']
+    waiting = asyncio.create_task(controller._wait_for_control_tick())
+    base.set()
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    if wake == 'cancel':
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    else:
+        (quote if wake == 'wallet' else controller._executor_progress).set()
+        await asyncio.wait_for(waiting, 1)
+        assert controller.create_actions_proposal() == []
+    assert not connector.in_flight_orders
+    assert not quote._waiters and not controller._executor_progress._waiters
+
+
+@pytest.mark.asyncio
 async def test_strict_managed_guard_reevaluates_at_its_recovery_deadline(monkeypatch):
     from test.hummingbot.strategy_v2.controllers.test_quote_guard import observation
 
