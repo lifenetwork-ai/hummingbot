@@ -29,6 +29,17 @@ describe('SecurityAuditView', () => {
     },
   ] as unknown as components['schemas']['AuditEventResponseOutput'][]
 
+  it('shows only reported recovery evidence and never infers a supervisor from a stop', () => {
+    render(<SecurityAuditView entries={[
+      { ...sampleEntries[0], action: 'recovery_order_repaired', outcome: 'succeeded',
+        reason_code: 'verified_native_cancellation', details: { order_id: 'ord-42', other: 'hidden' } },
+      { ...sampleEntries[1], action: 'trading_stop', outcome: 'accepted', target_id: 'not-an-order' },
+    ]} />)
+    expect(screen.getByText('verified_native_cancellation')).toBeInTheDocument()
+    expect(screen.getByText('ord-42')).toBeInTheDocument()
+    expect(screen.queryByText(/hidden|not-an-order|supervisor/i)).not.toBeInTheDocument()
+  })
+
   it('renders actor details when present, and explicitly displays "Unknown" without guessing "System" when missing', () => {
     render(<SecurityAuditView entries={sampleEntries} />)
 

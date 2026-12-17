@@ -7,6 +7,22 @@ import { CursorPagination } from '../../shared/components/CursorPagination'
 import { Surface } from '../../shared/components/Surface'
 import { HistoryFiltersBar } from '../activity/HistoryFiltersBar'
 
+function RecoveryDetails({ entry }: { entry: components['schemas']['AuditEventResponseOutput'] }) {
+  if (!entry.action.startsWith('automatic_recovery_') && !entry.action.startsWith('recovery_')) return null
+  const orderId = typeof entry.details?.order_id === 'string' ? entry.details.order_id : null
+  if (!orderId && !entry.reason_code) return null
+  return (
+    <div className="mt-1 space-y-1 text-xs text-app-muted">
+      {entry.reason_code && <div className="break-words">Reason: <code>{entry.reason_code}</code></div>}
+      {orderId && (
+        <div className="flex items-center gap-1">
+          Order <CopyableId id={orderId} truncateLength={12} copyLabel="Copy order ID" />
+        </div>
+      )}
+    </div>
+  )
+}
+
 export interface SecurityAuditViewProps {
   entries?: components['schemas']['AuditEventResponseOutput'][]
   auditData?: components['schemas']['AuditPageOutput'] | null
@@ -112,10 +128,11 @@ export function SecurityAuditView({
                     <Badge tone="neutral" className="text-[10px] font-mono">
                       {entry.action}
                     </Badge>
+                    <RecoveryDetails entry={entry} />
                   </td>
                   <td className="p-3">
                     <Badge
-                      tone={entry.outcome === 'success' ? 'success' : entry.outcome === 'denied' || entry.outcome === 'failure' ? 'danger' : 'neutral'}
+                      tone={['success', 'succeeded'].includes(entry.outcome) ? 'success' : ['denied', 'failure', 'failed'].includes(entry.outcome) ? 'danger' : 'neutral'}
                       className="text-[10px] font-mono capitalize"
                     >
                       {entry.outcome ?? '—'}

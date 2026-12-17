@@ -60,6 +60,8 @@ const AUDIT_ACTION_OPTIONS = [
   { value: 'recovery_reset_requested', label: 'Recovery reset requested' },
   { value: 'recovery_reset_completed', label: 'Recovery reset completed' },
   { value: 'recovery_reset_failed', label: 'Recovery reset failed' },
+  { value: 'recovery_order_repaired', label: 'Recovery order repaired' },
+  { value: 'recovery_pending_fill_applied', label: 'Recovery pending fill applied' },
   { value: 'recovery_position_repaired', label: 'Recovery position repaired' },
   { value: 'automatic_recovery_paused', label: 'Automatic recovery paused' },
   { value: 'automatic_recovery_order_verified', label: 'Recovery order verified' },

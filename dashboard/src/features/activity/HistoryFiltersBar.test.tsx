@@ -228,6 +228,10 @@ describe('HistoryFiltersBar', () => {
       fireEvent.change(actionSelect, { target: { value: 'login' } })
       expect(onChange).toHaveBeenCalledWith({ action: 'login' })
 
+      for (const action of ['recovery_order_repaired', 'recovery_pending_fill_applied']) {
+        fireEvent.change(actionSelect, { target: { value: action } })
+        expect(onChange).toHaveBeenCalledWith({ action })
+      }
       // Automatic recovery audit actions are filterable when the backend reports them
       fireEvent.change(actionSelect, { target: { value: 'automatic_recovery_order_rejected' } })
       expect(onChange).toHaveBeenCalledWith({ action: 'automatic_recovery_order_rejected' })
