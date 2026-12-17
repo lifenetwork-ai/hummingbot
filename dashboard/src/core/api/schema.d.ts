@@ -11921,7 +11921,7 @@ export interface operations {
                 limit?: number;
                 cursor?: string | null;
                 event_type?: string | null;
-                source?: ("admin_api" | "scheduler" | "observer" | "cli" | "control") | null;
+                source?: ("admin_api" | "scheduler" | "observer" | "cli" | "control" | "order_recovery_supervisor") | null;
             };
             header?: never;
             path: {

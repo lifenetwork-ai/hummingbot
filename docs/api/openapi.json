@@ -23422,7 +23422,8 @@
                     "scheduler",
                     "observer",
                     "cli",
-                    "control"
+                    "control",
+                    "order_recovery_supervisor"
                   ],
                   "type": "string"
                 },

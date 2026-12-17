@@ -16,6 +16,7 @@ from hummingbot.core.control_errors import RequestError
 from hummingbot.core.mm_drawdown import MMDrawdownMarket
 from hummingbot.core.mm_session import MMSessionRequest, MMSessionStatus
 from hummingbot.core.spot_outflow import SpotOutflowPolicy
+from hummingbot.model.mm_event import MMEventSource
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.models.executors_info import PerformanceReport
 
@@ -974,7 +975,7 @@ class MMEventsQuery(APIModel):
     limit: int = Field(default=100, ge=1, le=500)
     cursor: Optional[str] = Field(default=None, max_length=2048)
     event_type: Optional[str] = Field(default=None, min_length=1, max_length=64)
-    source: Optional[Literal["admin_api", "scheduler", "observer", "cli", "control"]] = None
+    source: Optional[MMEventSource] = None
 
 
 class MMEventView(APIModel):

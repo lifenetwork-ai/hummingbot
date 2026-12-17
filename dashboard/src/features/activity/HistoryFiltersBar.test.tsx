@@ -99,6 +99,10 @@ describe('HistoryFiltersBar', () => {
       const sourceSelect = screen.getByLabelText(/Source/i)
       fireEvent.change(sourceSelect, { target: { value: 'observer' } })
       expect(onChange).toHaveBeenCalledWith({ source: 'observer' })
+      fireEvent.change(sourceSelect, { target: { value: 'order_recovery_supervisor' } })
+      expect(onChange).toHaveBeenLastCalledWith({ source: 'order_recovery_supervisor' })
+      fireEvent.change(sourceSelect, { target: { value: '' } })
+      expect(onChange).toHaveBeenLastCalledWith({ source: undefined })
     })
   })
 

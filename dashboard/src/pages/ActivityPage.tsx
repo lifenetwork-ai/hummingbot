@@ -12,7 +12,7 @@ import { MotionPage } from '../shared/motion/MotionPage'
 export type ActivityTab = 'reconciliation' | 'events' | 'commands' | 'audit'
 
 export function ActivityPage() {
-  const { status, identity } = useOperationalContext()
+  const { status, identity, observationState } = useOperationalContext()
   const search = useSearch({ strict: false })
   const navigate = useNavigate()
   const initialTab: ActivityTab = search.tab === 'events' || search.tab === 'commands' || search.tab === 'audit' ? search.tab : 'reconciliation'
@@ -23,7 +23,7 @@ export function ActivityPage() {
     void navigate({ to: '/activity', search: { tab } })
   }
 
-  const currentSessionId = status.data?.observed_session?.id || status.data?.session?.id || ''
+  const currentSessionId = status.data?.session?.id ?? (observationState === 'fresh' ? status.data?.observed_session?.id : undefined)
 
   const viewedSessionId = activeTab === 'events' ? search.session_id || currentSessionId : currentSessionId
 
@@ -107,7 +107,7 @@ export function ActivityPage() {
             )}
           </div>
         )}
-        <HistoryUnit active={historyMode} sessionId={viewedSessionId || undefined} onAuditForOperation={auditForOperation} />
+        <HistoryUnit active={historyMode} sessionId={viewedSessionId} onAuditForOperation={auditForOperation} />
         {/* Tab content */}
         <ReconciliationUnit active={activeTab === 'reconciliation'} onViewSessionEvents={() => selectTab('events')} />
 

@@ -4,6 +4,8 @@ import { http, HttpResponse } from 'msw'
 import { setupPageApi, pageApiUrl, pageProfiles, pageWrapper } from '../test/operationalTest'
 import type { components } from '../core/api/schema'
 import { contextStatus } from '../test/mocks/contextFixtures'
+import { completionStatus } from '../test/mocks/completionFixtures'
+import { useOperationalContext } from '../features/operational-context/useOperationalContext'
 import { commandReceipt } from '../test/mocks/receiptFixtures'
 import { notify } from '../core/feedback/notify'
 import { server } from '../test/mocks/server'
@@ -33,6 +35,36 @@ async function review() {
   fireEvent.click(screen.getByRole('button', { name: /Confirm & Apply New Configuration/ }))
 }
 describe('SessionPage integrated controller', () => {
+  it('refreshes the same session after a supervisor Stop without polling its configuration', async () => {
+    let recovered = false
+    let configReads = 0
+    const session = completionStatus.session!
+    server.use(
+      http.get(`${pageApiUrl}/status`, () => HttpResponse.json(recovered ? {
+        ...completionStatus, control_version: completionStatus.control_version + 1, desired_state: 'stopped',
+        running: false, session: { ...session, status: 'stopped' },
+      } : completionStatus)),
+      http.get(`${pageApiUrl}/sessions/:id/configuration`, () => {
+        configReads++
+        return HttpResponse.json({
+          session_id: session.id, request: session.request, catalogue: pageProfiles.catalogue,
+          config_hash: session.config_hash, catalogue_hash: pageProfiles.catalogue_hash, profile_id: session.profile_id,
+          started_by_recovery: true, stopped_by_recovery: recovered,
+        })
+      }),
+    )
+    function RefreshStatus() {
+      const { refreshStatus } = useOperationalContext()
+      return <button onClick={() => void refreshStatus()}>Refresh status</button>
+    }
+    render(<><SessionPage /><RefreshStatus /></>, { wrapper: pageWrapper() })
+    await screen.findByText('Start requested by')
+    expect(screen.queryByText('Stop requested by')).not.toBeInTheDocument()
+    recovered = true
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+    expect(await screen.findByText('Stop requested by')).toBeVisible()
+    expect(configReads).toBe(2)
+  })
   it('shows the observed session beside the proposal and reviews Switch without submitting it', async () => {
     const session: components['schemas']['SessionStateOutput'] = {
       id: 'running-session', generation: 1, config_hash: 'pinned-hash', status: 'running', profile_id: 'follow_token',

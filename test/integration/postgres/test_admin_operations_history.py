@@ -20,7 +20,7 @@ from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
-from hummingbot.model.mm_event import ORDER_RECOVERY_SOURCE, MMEvent, record_transition
+from hummingbot.model.mm_event import ORDER_RECOVERY_SOURCE, MMEvent, record_transition, session_events
 
 
 def test_operator_history_is_discoverable_pageable_and_keeps_microsecond_ties(pg_engine):
@@ -131,6 +131,10 @@ async def test_history_http_contracts_do_not_expose_storage_receipt_fields(pg_en
         assert item["id"] == receipt["session_id"] and item["created_at"].endswith("Z")
         assert (await client.get(item["configuration_url"])).status == 200
         assert (await client.get(item["events_url"])).status == 200
+        response = await client.get(item["events_url"], params={"source": ORDER_RECOVERY_SOURCE})
+        assert response.status == 200
+        assert (await response.json())["items"] == []
+        assert (await client.get(item["events_url"], params={"source": "unknown"})).status == 422
         assert (await client.get(ADMIN_PREFIX + "/sessions?limit=501")).status == 422
         assert (await client.get(ADMIN_PREFIX + "/commands?action=invalid")).status == 422
         check = await (await client.post(ADMIN_PREFIX + "/reconciliation/check", json={"market": "all"},
@@ -198,6 +202,8 @@ def test_session_recovery_history_uses_attributed_transitions(pg_engine):
     assert session_rows[successor]["recovery_previous_session_id"] == original
     assert admin.session_configuration(original)["recovery_next_session_id"] == successor
     assert admin.session_configuration(successor)["started_by_recovery"] is True
+    events = session_events(state, original, source=ORDER_RECOVERY_SOURCE)["items"]
+    assert [row["event_type"] for row in events] == ["recovery_session_linked", "stop_requested"]
 
     manual = admin.command("manual-switch", dict(action="switch", expected_version=3, session_id=successor),
                            catalogue=catalogue, request=request)["session_id"]

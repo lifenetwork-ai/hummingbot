@@ -199,6 +199,7 @@ async def test_supervisor_tracks_only_the_stop_to_start_attempt(monkeypatch, cap
 
     api = RecoveryAPI()
     host = SimpleNamespace(settings=SimpleNamespace(bot_id='bot', port=1234), revision='rev',
+                           order_recovery_command_token='test-token',
                            admin_settings=SimpleNamespace(username='test', password='test'),
                            store=SimpleNamespace(engine=None, bot_id='bot'), stop=asyncio.Event(), active_order_recovery=None)
     observations = []
@@ -208,8 +209,9 @@ async def test_supervisor_tracks_only_the_stop_to_start_attempt(monkeypatch, cap
         return identity == 'lost' and outcome != 'preflight_failed'
 
     @asynccontextmanager
-    async def request(method, url, *, json, **kwargs):
+    async def request(method, url, *, json, headers, **kwargs):
         path = url.split('/api/v1/admin/')[1]
+        assert headers.get('X-Order-Recovery-Command') == ('test-token' if path == 'commands' else None)
         observations.append((path, host.active_order_recovery))
         if path == 'recovery/operations/check':
             if outcome == 'blocked':

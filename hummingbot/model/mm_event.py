@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import re
+from typing import Literal, get_args
 
 from sqlalchemy import (
     JSON,
@@ -21,7 +22,8 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from hummingbot.model import HummingbotBase
 
-ORDER_RECOVERY_SOURCE = "order_recovery_supervisor"
+MMEventSource = Literal["admin_api", "scheduler", "observer", "cli", "control", "order_recovery_supervisor"]
+ORDER_RECOVERY_SOURCE: MMEventSource = "order_recovery_supervisor"
 
 
 class MMEvent(HummingbotBase):
@@ -211,7 +213,7 @@ def session_events(store, session_id, *, limit=100, cursor=None, event_type=None
     from hummingbot.model.admin_store import _cursor, _cursor_values
     if (not isinstance(session_id, str) or not 1 <= len(session_id) <= 128 or type(limit) is not int or not 1 <= limit <= 500
             or event_type is not None and (not isinstance(event_type, str) or len(event_type) > 64)
-            or source is not None and source not in ("admin_api", "scheduler", "observer", "cli", "control")):
+            or source is not None and source not in get_args(MMEventSource)):
         raise ValueError("Invalid session event filters")
     scope = dict(bot_id=store.bot_id, session_id=session_id, event_type=event_type, source=source)
     point = _cursor_values(cursor, "mm_events", scope, 1)
