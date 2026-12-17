@@ -22,14 +22,19 @@ afterAll(() => vi.unstubAllGlobals())
 const baseUrl = 'https://receipt-shell.test/api/v1/admin'
 
 describe('OperationalShell receipt lifecycle', () => {
-  it('reports supervisor activity through Stop and removes the notice when the supervisor exits', async () => {
-    let active = true
+  it('keeps the last recovery warning through a status outage until a fresh response clears it', async () => {
+    let response: 'active' | 'unavailable' | 'idle' = 'active'
     server.use(
-      http.get(`${baseUrl}/status`, () => HttpResponse.json({
-        ...completionStatus, desired_state: 'stopped', running: false, owner_available: false,
-        automatic_recovery: null,
-        order_recovery_supervisor: active ? { session_id: 'completion-session', order_id: 'order-1' } : null,
-      })),
+      http.get(`${baseUrl}/status`, () => {
+        if (response === 'unavailable') {
+          return HttpResponse.json({ detail: 'Status unavailable', retry_after_seconds: 0 }, { status: 503 })
+        }
+        return HttpResponse.json({
+          ...completionStatus, desired_state: 'stopped', running: false, owner_available: false,
+          automatic_recovery: null,
+          order_recovery_supervisor: response === 'active' ? { session_id: 'completion-session', order_id: 'order-1' } : null,
+        })
+      }),
       http.get(`${baseUrl}/balances`, () => HttpResponse.json(staleBalances)),
       http.get(`${baseUrl}/positions`, () => HttpResponse.json({ markets: [] })),
     )
@@ -40,10 +45,20 @@ describe('OperationalShell receipt lifecycle', () => {
     render(<ApiProvider session={{ baseUrl, principalId: contextPrincipal.id, cacheIdentity: 'supervisor' }}>
       <OperationalProvider><OperationalShell /><Refresh /></OperationalProvider>
     </ApiProvider>)
-    expect(await screen.findByText(/Trading may restart automatically/)).toBeVisible()
+    const refresh = screen.getByRole('button', { name: 'Refresh status' })
+    expect(await screen.findByText(/Automatic order recovery in progress/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Emergency stop' })).toBeEnabled()
-    active = false
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+    response = 'unavailable'
+    fireEvent.click(refresh)
+    expect(await screen.findByText(/Automatic order recovery was last reported at/)).toBeVisible()
+    expect(screen.getByText(/Trading may restart automatically/)).toBeVisible()
+    expect(screen.queryByText(/Automatic order recovery in progress/)).not.toBeInTheDocument()
+    response = 'active'
+    fireEvent.click(refresh)
+    expect(await screen.findByText(/Automatic order recovery in progress/)).toBeVisible()
+    expect(screen.queryByText(/Automatic order recovery was last reported at/)).not.toBeInTheDocument()
+    response = 'idle'
+    fireEvent.click(refresh)
     await waitFor(() => expect(screen.queryByText(/Trading may restart automatically/)).not.toBeInTheDocument())
   })
 
@@ -74,7 +89,10 @@ describe('OperationalShell receipt lifecycle', () => {
     fireEvent.click(await screen.findByTitle('command: cmd-done'))
     try {
       await waitFor(() => expect(statusReads).toBe(2))
-      if (scenario === 'error') await screen.findByText(/Cannot verify bot information from backend/)
+      if (scenario === 'error') {
+        await screen.findByText(/Cannot verify bot information from backend/)
+        expect(screen.queryByText(/Trading may restart automatically/)).not.toBeInTheDocument()
+      }
       // Both hook and shell must preserve the read-only reference during invalidation.
       expect(screen.getByLabelText('Tracked operation details')).toBeInTheDocument()
       expect(screen.getByText('Receipt progress: succeeded')).toBeInTheDocument()

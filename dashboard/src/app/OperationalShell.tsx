@@ -55,11 +55,14 @@ export function OperationalShell() {
     <>
       <AssetRibbon />
       {/* The supervisor runs in the API process even while the trading owner is stopped. */}
-      {context.status.phase === 'ready' && context.status.data?.order_recovery_supervisor && (
+      {context.status.data?.order_recovery_supervisor && (
         <div className="mx-auto w-full max-w-[1536px] px-4 pt-3 sm:px-6 md:px-8 lg:px-10">
           <Banner
             variant="warning"
-            title="Automatic order recovery in progress. Trading may restart automatically. Wait before starting a session or running manual recovery."
+            title={context.status.phase === 'ready'
+              ? 'Automatic order recovery in progress.'
+              : `Automatic order recovery was last reported at ${new Date(context.statusUpdatedAt).toLocaleString()}. Current status is unknown.`}
+            description="Trading may restart automatically. Wait before starting a session or running manual recovery."
           />
         </div>
       )}
