@@ -36,11 +36,6 @@ jobs:
         shell: bash -el {0}
     steps:
       - uses: actions/checkout@v6
-      - name: Restore Conda packages
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/conda-packages
-          key: ${{ runner.os }}-${{ runner.arch }}-conda-packages-${{ hashFiles('setup/environment.yml', '.github/actions/install_env_and_hb/action.yml') }}
       - name: Install environment and Hummingbot
         uses: ./.github/actions/install_env_and_hb
       - name: Run isolated PostgreSQL shard
@@ -78,21 +73,15 @@ jobs:
           path: README.md # placeholder file
           key: ${{ runner.os }}-build-${{ env.CACHE_NUMBER }}-${{ hashFiles('hummingbot/*', '**/*.py', '**/*.py*', '**/*.pxd', '**/*.sql', 'test/*') }}
 
-      # Recreate the environment on each runner using the cached packages.
-      - name: Cache Conda packages
-        id: conda-dependencies
-        uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/conda-packages
-          key: ${{ runner.os }}-${{ runner.arch }}-conda-packages-${{ hashFiles('setup/environment.yml', '.github/actions/install_env_and_hb/action.yml') }}
-
-      # Install environment and Hummingbot
       - name: Install environment and Hummingbot
+        id: setup
         uses: ./.github/actions/install_env_and_hb
+        with:
+          save-environment: 'true'
 
       # Only the pre-commit checks are conditional on code changes.
       - name: Run pre-commit hooks on diff
-        if: steps.program-changes.outputs.cache-hit != 'true' || steps.conda-dependencies.outputs.cache-hit != 'true'
+        if: steps.program-changes.outputs.cache-hit != 'true' || steps.setup.outputs.environment-hit != 'true'
         run: |
           if [ "${{ github.event_name }}" == "pull_request" ]; then
             pre-commit run --files $(git diff --name-only origin/${{ github.base_ref }})
@@ -212,10 +201,47 @@ jobs:
           key: ci-cloudrun-image-${{ github.run_id }}-${{ github.sha }}
           path: ${{ runner.temp }}/cloudrun-image
           lookup-only: true
-      - name: Build and archive the shared image
+      - name: Set up Buildx for layer caching
+        id: cloudrun_buildx
         if: steps.cloudrun_image_cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@v3.12.0
+        continue-on-error: true
+        with:
+          use: false
+      - name: Build with reusable Cloud Run layers
+        id: cloudrun_layer_build
+        if: steps.cloudrun_image_cache.outputs.cache-hit != 'true' && steps.cloudrun_buildx.outcome == 'success'
+        uses: docker/build-push-action@v6
+        continue-on-error: true
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+          DOCKER_BUILD_SUMMARY: 'false'
+        with:
+          builder: ${{ steps.cloudrun_buildx.outputs.name }}
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          target: cloudrun
+          load: true
+          tags: hummingbot-cloudrun:local
+          build-args: |
+            BUILD_JOBS=2
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=cloudrun-ci-amd64,timeout=2m
+          cache-to: type=gha,scope=cloudrun-ci-amd64,mode=max,timeout=2m,ignore-error=true
+      - name: Build without the layer cache if necessary
+        if: steps.cloudrun_image_cache.outputs.cache-hit != 'true' && steps.cloudrun_layer_build.outcome != 'success'
+        run: make build-cloudrun
+      - name: Archive the shared image
+        if: steps.cloudrun_image_cache.outputs.cache-hit != 'true'
+        env:
+          LAYER_BUILD_METADATA: ${{ steps.cloudrun_layer_build.outputs.metadata }}
+          LAYER_BUILD_OUTCOME: ${{ steps.cloudrun_layer_build.outcome }}
         run: |
-          make build-cloudrun
+          if [ "$LAYER_BUILD_OUTCOME" = success ]; then
+            mkdir -p build
+            printf '%s\n' "$LAYER_BUILD_METADATA" > build/cloudrun-image.json
+          fi
           mkdir -p "$RUNNER_TEMP/cloudrun-image"
           docker image inspect --format '{{.Id}}' hummingbot-cloudrun:local > "$RUNNER_TEMP/cloudrun-image/image-id"
           docker save hummingbot-cloudrun:local | gzip -1 > "$RUNNER_TEMP/cloudrun-image/image.tar.gz"
@@ -258,11 +284,6 @@ jobs:
           docker pull postgres:14-alpine
           docker pull registry:2
           if [ -n "$CLOUDRUN_PREVIOUS_IMAGE" ]; then docker pull "$CLOUDRUN_PREVIOUS_IMAGE"; fi
-      - name: Restore Conda packages
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/conda-packages
-          key: ${{ runner.os }}-${{ runner.arch }}-conda-packages-${{ hashFiles('setup/environment.yml', '.github/actions/install_env_and_hb/action.yml') }}
       - name: Install environment and Hummingbot
         uses: ./.github/actions/install_env_and_hb
       - name: Run offline E2E shard

@@ -1,0 +1,57 @@
+name: Compile Hummingbot
+description: Build Cython extensions or restore a matching build
+runs:
+  using: composite
+  steps:
+    - name: Identify the native build environment
+      id: native
+      shell: bash -el {0}
+      continue-on-error: true
+      env:
+        WITHOUT_CYTHON_OPTIMIZATIONS: 'true'
+      run: |
+        fingerprint="$(python .github/actions/compile_hummingbot/cache_extensions.py fingerprint)"
+        printf 'key=%s\n' "$fingerprint" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Cython extensions
+      id: restore
+      if: steps.native.outputs.key != ''
+      uses: actions/cache/restore@v5
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/hbot-cython-extensions
+        key: hbot-cython-${{ runner.os }}-${{ runner.arch }}-${{ steps.native.outputs.key }}-${{ hashFiles('compile', 'setup.py', 'setup/**', 'pyproject.toml', '.github/actions/install_env_and_hb/action.yml', '.github/actions/compile_hummingbot/**', '**/*.pyx', '**/*.pxd', '**/*.pxi', '**/*.c', '**/*.cc', '**/*.cpp', '**/*.h', '**/*.hh', '**/*.hpp', '**/*.inc') }}
+
+    - name: Validate or compile Cython extensions
+      id: build
+      shell: bash -el {0}
+      env:
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        BUNDLE: ${{ runner.temp }}/hbot-cython-extensions
+        WITHOUT_CYTHON_OPTIMIZATIONS: 'true'
+      run: |
+        if [[ "$CACHE_HIT" == true ]] && python .github/actions/compile_hummingbot/cache_extensions.py restore "$BUNDLE"; then
+          echo "Reused verified Cython extensions"
+          exit 0
+        fi
+        ./compile
+        echo 'compiled=true' >> "$GITHUB_OUTPUT"
+
+    - name: Stage compiled Cython extensions
+      id: stage
+      if: steps.build.outputs.compiled == 'true' && steps.restore.outputs.cache-primary-key != '' && steps.restore.outputs.cache-hit != 'true'
+      shell: bash -el {0}
+      continue-on-error: true
+      env:
+        BUNDLE: ${{ runner.temp }}/hbot-cython-extensions
+      run: |
+        python .github/actions/compile_hummingbot/cache_extensions.py stage "$BUNDLE"
+        echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+    - name: Cache compiled Cython extensions
+      if: steps.stage.outputs.ready == 'true'
+      uses: actions/cache/save@v5
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/hbot-cython-extensions
+        key: ${{ steps.restore.outputs.cache-primary-key }}

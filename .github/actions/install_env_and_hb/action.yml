@@ -1,25 +1,113 @@
-name: "Install environment and Hummingbot"
-description: "Installs conda environment, all libraries and compiles Hummingbot"
+name: Install environment and Hummingbot
+description: Reuse a validated Python environment and build native extensions
+inputs:
+  save-environment:
+    description: Only the stable test runner publishes the shared environment
+    default: 'false'
+outputs:
+  environment-hit:
+    description: Whether the exact environment was restored and validated
+    value: ${{ steps.validate.outputs.hit }}
 runs:
-  using: "composite"
+  using: composite
   steps:
-    - name: Set up Miniforge and the Hummingbot environment
+    - name: Set up Miniforge
       uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
       with:
         miniforge-version: '26.9.4-2'
-        python-version: '3.13'
-        environment-file: setup/environment.yml
         activate-environment: hummingbot
         pkgs-dirs: ${{ runner.temp }}/conda-packages
 
-    - name: Compile Hummingbot
+    - name: Identify the environment prefix and daily dependency resolution
+      id: python
       shell: bash -el {0}
-      env:
-        WITHOUT_CYTHON_OPTIMIZATIONS: 'true'
       run: |
         test "${CONDA_DEFAULT_ENV:-}" = hummingbot
+        echo "prefix=$CONDA_PREFIX" >> "$GITHUB_OUTPUT"
+        echo "key=$(printf '%s\n' "$CONDA_PREFIX" "$ImageOS" "$ImageVersion" "$(date -u +%F)" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the Python environment
+      id: restore
+      uses: actions/cache/restore@v5
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/hbot-python
+        key: hbot-python-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.key }}-${{ hashFiles('setup/environment.yml', 'setup/pip_packages.txt', '.github/actions/install_env_and_hb/action.yml') }}
+
+    - name: Validate cached files before activating the environment
+      id: validate
+      if: steps.restore.outputs.cache-hit == 'true'
+      shell: bash
+      env:
+        PREFIX: ${{ steps.python.outputs.prefix }}
+      run: |
+        [[ -d "$RUNNER_TEMP/hbot-python/env" ]] || exit 0
+        cd "$RUNNER_TEMP/hbot-python"
+        if sha256sum --check --quiet manifest.sha256; then
+          mv "$PREFIX" "$RUNNER_TEMP/empty-hummingbot"
+          mv env "$PREFIX"
+          if "$PREFIX/bin/python" -I -c 'import sys, pytest, Cython, numpy, psycopg2, eip712_structs; assert sys.version_info[:2] == (3, 13)'; then
+            echo 'hit=true' >> "$GITHUB_OUTPUT"
+          else
+            mv "$PREFIX" env
+            mv "$RUNNER_TEMP/empty-hummingbot" "$PREFIX"
+          fi
+        fi
+
+    - name: Restore Conda packages for a cold build
+      if: steps.validate.outputs.hit != 'true'
+      id: packages
+      uses: actions/cache/restore@v5
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/conda-packages
+        key: ${{ runner.os }}-${{ runner.arch }}-conda-packages-${{ hashFiles('setup/environment.yml', '.github/actions/install_env_and_hb/action.yml') }}
+
+    - name: Resolve Python 3.13 and install dependencies
+      if: steps.validate.outputs.hit != 'true'
+      shell: bash -el {0}
+      run: |
+        sed -E 's/^  - python[><=].*$/  - python=3.13/' setup/environment.yml > "$RUNNER_TEMP/environment.yml"
+        grep -Fqx '  - python=3.13' "$RUNNER_TEMP/environment.yml"
+        mamba env update --name hummingbot --file "$RUNNER_TEMP/environment.yml"
+        "$CONDA_PREFIX/bin/python" -m pip install --no-deps -r setup/pip_packages.txt
+
+    - name: Save Conda packages for cold builds
+      if: inputs.save-environment == 'true' && steps.packages.outputs.cache-hit != 'true' && steps.packages.outputs.cache-primary-key != ''
+      uses: actions/cache/save@v5
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/conda-packages
+        key: ${{ steps.packages.outputs.cache-primary-key }}
+
+    - name: Snapshot dependencies before attaching the checkout
+      id: snapshot
+      if: inputs.save-environment == 'true' && steps.restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-primary-key != ''
+      shell: bash -el {0}
+      continue-on-error: true
+      run: |
+        set -o pipefail
+        mkdir "$RUNNER_TEMP/hbot-python"
+        cd "$RUNNER_TEMP/hbot-python"
+        cp -al "$CONDA_PREFIX" env
+        find env -type f -print0 | xargs -0 sha256sum > manifest.sha256
+        echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+    - name: Save the Python environment
+      if: steps.snapshot.outputs.ready == 'true'
+      uses: actions/cache/save@v5
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/hbot-python
+        key: ${{ steps.restore.outputs.cache-primary-key }}
+
+    - name: Attach the current checkout
+      shell: bash -el {0}
+      run: |
+        test "${CONDA_DEFAULT_ENV:-}" = hummingbot
+        python -c 'import sys; assert sys.version_info[:2] == (3, 13)'
         site_packages="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
         printf '%s\n' "$PWD" > "$site_packages/hummingbot-checkout.pth"
-        python -m pip install --no-deps -r setup/pip_packages.txt
-        ./compile
         ln -sf "$PWD/bin/hbot" "$CONDA_PREFIX/bin/hbot"
+
+    - uses: ./.github/actions/compile_hummingbot
