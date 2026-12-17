@@ -100,6 +100,7 @@ class _BalanceFault(NamedTuple):
     bounded_private: bool
     private_conflict: _PrivateConflict | None = None
     signed_confirmation: asyncio.Event | None = None
+    signed_dispute: bool = False
 
 
 class _BalanceConflict(ValueError):
@@ -133,7 +134,7 @@ def pending_wallet_rechecks(connector, pair):
     for asset in pair.split('-'):
         fault = faults.get(asset)
         if fault is not None:
-            if not isinstance(fault, _BalanceFault) or fault.signed_confirmation is None:
+            if not isinstance(fault, _BalanceFault) or not fault.signed_dispute or fault.signed_confirmation is None:
                 return ()
             pending.append(fault.signed_confirmation)
     return tuple(pending)
@@ -171,16 +172,16 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
         connector.frozen_quote_observation = None
     # A later dated fault cannot establish the order of an earlier undated one.
     needs_signed_read = require_signed or not (currency_ms or account_ms) or bool(previous and previous.needs_signed_read)
-    # A replay key identifies a late private frame only. Either arrival order
-    # can require the same signed proof. Never promote a malformed row into a wait.
-    confirmation = None
-    if signed_dispute:
-        confirmation = (previous and previous.signed_confirmation) or asyncio.Event()
+    # Existing waiters follow the currency until signed proof clears the latest
+    # fault. Only a current local dispute may invite new waiters.
+    confirmation = previous.signed_confirmation if previous else None
+    if signed_dispute and confirmation is None:
+        confirmation = asyncio.Event()
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
                                   monotonic_ns(), needs_signed_read,
                                   bounded_private and (previous is None or previous.bounded_private), private_conflict,
-                                  confirmation)
+                                  confirmation, signed_dispute)
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,

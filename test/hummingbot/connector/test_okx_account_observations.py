@@ -289,6 +289,41 @@ async def test_signed_wallet_wait_is_independent_of_private_arrival(connector, a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['private', 'signed', 'regressed_currency'])
+async def test_signed_wallet_waiters_survive_invalid_updates_without_accepting_new_waiters(connector, source):
+    pending = okx_account_observations.pending_wallet_rechecks
+    await read_wallet(connector, 1100, cash('USDT', 10, 1100))
+    await private_account_update(connector, dict(uTime='1100', details=[cash('USDT', 9, 1100)]))
+    event, = pending(connector, 'BTC-USDT')
+    waiters = [asyncio.create_task(event.wait()) for _ in range(2)]
+    try:
+        await asyncio.sleep(0)
+        broken = dict(cash('USDT', 8, 1150), eq='invalid')
+        if source == 'private':
+            await private_account_update(connector, dict(uTime='1150', details=[broken]))
+        elif source == 'signed':
+            with pytest.raises((ValueError, ArithmeticError)):
+                await read_wallet(connector, 1150, broken)
+        else:
+            await read_wallet(connector, 1150, cash('USDT', 8, 1000))
+        assert pending(connector, 'BTC-USDT') == ()
+        assert_quote_blocked(connector)
+        await read_wallet(connector, 1120, cash('USDT', 10, 1120))
+        assert_quote_blocked(connector)
+        assert not event.is_set()
+
+        await read_wallet(connector, 1200, cash('USDT', 7, 1200))
+        assert available_quote(connector) == 7
+        assert event.is_set()
+        assert await asyncio.gather(*waiters) == [True, True]
+        assert pending(connector, 'BTC-USDT') == ()
+    finally:
+        for waiter in waiters:
+            waiter.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_signed_recheck_waiters_follow_conflicting_rows_until_both_currencies_are_proven():
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     assets = ('BTC', 'USDT')

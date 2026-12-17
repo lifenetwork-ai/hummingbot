@@ -454,7 +454,7 @@ def use_wallet(connector, wallet):
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('stage,outcome,arrival', [
     (stage, outcome, arrival) for stage in ('intent', 'final')
-    for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict')
+    for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict', 'repaired', 'repaired_insufficient')
     for arrival in (('before', 'during', 'after') if outcome in ('ready', 'insufficient') else ('after',))
 ] + [('final', 'expired', 'after')])
 def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, arrival, monkeypatch):
@@ -484,7 +484,11 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
             return
         if outcome == 'stopped':
             owned.owner.begin_shutdown()
-        if outcome == 'insufficient':
+        if outcome in ('repaired', 'repaired_insufficient'):
+            broken = dict(cash(asset, 1, stamp + 50), eq='invalid')
+            await private_account_update(wallet, dict(uTime=str(stamp + 50), details=[broken]))
+            assert not okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
+        if outcome in ('insufficient', 'repaired_insufficient'):
             amounts[asset] = 0
         await read_wallet(wallet, stamp + 100, *(cash(k, v, stamp + 100) for k, v in amounts.items()))
         if outcome == 'new_conflict':
@@ -517,7 +521,7 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
 
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
-        if outcome == 'ready':
+        if outcome in ('ready', 'repaired'):
             owned.loop.run_until_complete(submit())
             transport.call.assert_awaited_once()
         else:
