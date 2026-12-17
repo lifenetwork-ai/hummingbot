@@ -185,6 +185,16 @@ def unresolved_submission(client_order_id):
     return postgres_requested() and _guard is not None and client_order_id in _guard.sent_intents
 
 
+def recovery_polls_order(connector, order):
+    """One status scheduler for a quarantined create. Keep fill, cancel and private updates live."""
+    if (not order.is_pending_create or _guard is None
+            or getattr(_guard, 'scoped_recovery_enabled', False) is not True or not postgres_requested()
+            or _guard.connectors.get(connector.name) is not connector):
+        return False
+    recovery = _guard.automatic_recovery
+    return recovery.isolated and order.client_order_id in recovery.quarantined
+
+
 def no_ack_or_fill(order):
     return (not order.exchange_order_id and not order.order_fills
             and order.executed_amount_base == 0 and order.executed_amount_quote == 0)

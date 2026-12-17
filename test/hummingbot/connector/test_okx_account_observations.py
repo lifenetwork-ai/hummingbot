@@ -2204,3 +2204,18 @@ async def test_newer_peer_proof_cannot_override_an_independent_fault(managed_wal
     for adapter in markets.values():
         with pytest.raises(ValueError, match='account_balance_unavailable'):
             available_quote(adapter, connectors=markets)
+
+
+@pytest.mark.asyncio
+async def test_wallet_replay_metadata_cannot_starve_signed_recheck(connector):
+    await read_wallet(connector, 1200, cash('USDT', 10, 1100))
+    conflict = dict(cash('USDT', 11, 1100), eqUsd='11.1')
+    await private_account_update(connector, dict(uTime='1200', details=[conflict]))
+    assert_quote_blocked(connector)
+    connector._poll_notifier.clear()
+    # USD conversion changes without a new native balance or account clock.
+    replay = dict(conflict, eqUsd='11.2', cashBal='11.00')
+    await interleave_wallet(connector, 'during', dict(uTime='1300', details=[cash('USDT', 12, 1300)]),
+                            dict(uTime='1200', details=[replay]))
+    assert not connector._poll_notifier.full_poll
+    assert available_quote(connector) == 12

@@ -158,16 +158,21 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                 bounded_private=bounded_private, require_signed=require_signed, private_conflict=private_conflict)
     connector._poll_notifier.set()
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
-                               extra=dict(event='okx_wallet_recheck', reason_code=reason))
+                               extra=dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
+                                          currency_ms=currency_ms, account_ms=account_ms))
 
 
 def _request_private_recheck(connector, details, event_ms, native_ms, *, reason, signed_through=None, floor_ms=None):
-    """Only an identical dated conflict may reuse the pending read, never just a timestamp."""
+    """Reuse a pending read only for the same dated balance conflict."""
     key = None
-    if (native_ms and event_ms and native_ms <= event_ms
-            and all(isinstance(v, (str, int, bool, type(None))) for v in details.values())):
-        # Keep one immutable row per disputed currency. A different fault replaces it.
-        key = (reason, signed_through, floor_ms, event_ms, frozenset((k, type(v), v) for k, v in details.items()))
+    if native_ms and event_ms and native_ms <= event_ms:
+        # The merge already validated the wallet fields. USD marks and decimal
+        # formatting do not change the native debit or advance the frame clock.
+        amounts = _wallet_fields(details)
+        amounts['frozenBal'] = _wallet_amount(details.get('frozenBal'))
+        if connector.name == 'okx_perpetual' and details['ccy'] == 'USDT':
+            amounts['ordFrozen'] = _wallet_amount(details.get('ordFrozen'))
+        key = (reason, signed_through, floor_ms, event_ms, native_ms, tuple(amounts.items()))
         previous = connector.balance_faults.get(details['ccy'])
         if previous and previous.private_conflict == key:
             return

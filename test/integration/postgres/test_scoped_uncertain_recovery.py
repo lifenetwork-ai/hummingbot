@@ -126,9 +126,11 @@ def test_positive_spot_history_replay_settles_only_the_matching_attempt(rotation
     core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
     with patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))), \
             patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': [history]})), \
+            patch.object(context.owner, '_open_orders', AsyncMock(return_value=[])) as pending, \
             patch.object(exchange, '_request_order_fills', AsyncMock(return_value={'code': '0', 'data': [fill]})):
         context.loop.run_until_complete(recovery.step(core, force=True))
         context.loop.run_until_complete(recovery.step(core, force=True))
+    assert pending.await_count == int(older)
     with context.manager.get_new_session() as db:
         saved = db.get(Order, order.client_order_id)
         assert saved.creation_pending is older

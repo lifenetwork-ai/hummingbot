@@ -1128,3 +1128,49 @@ async def test_revalidate_close_cancel_before_fencing_book(source, change):
         assert decode_order_evidence(connector, order, row) == (OrderState.CANCELED, 0)
     assert connector.post_only_close_cancel_ms(order.trading_pair, order.trade_type) == (
         None if change else int(row['uTime']))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('case', ['live', 'partial', 'absent', 'duplicate', 'wrong_price', 'wrong_mode',
+                                  'missing_time', 'old', 'missing_fill', 'changed'])
+async def test_fallback_live_order_still_requires_identity_and_fresh_fill_proof(perpetual, case):
+    from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
+
+    connector, order, status, fill = venue(perpetual)
+    connector._request_order_update = AsyncMock(return_value=dict(code='51603', data=[]))
+    connector._request_recovery_order_history = AsyncMock(return_value=dict(code='0', data=[]))
+    row = dict(status, cTime='1700000000000', tdMode='cross' if perpetual else 'cash',
+               state='live', accFillSz='0', instType='SWAP' if perpetual else 'SPOT')
+    if case in ('partial', 'missing_fill'):
+        row.update(state='partially_filled', accFillSz='5' if perpetual else '.05')
+        fill['fillSz'] = row['accFillSz']
+    if case != 'partial':
+        connector._request_order_fills = AsyncMock(return_value=dict(code='0', data=[]))
+    if case == 'wrong_price':
+        row['px'] = '101'
+    if case == 'wrong_mode':
+        row['tdMode'] = 'isolated'
+    if case == 'missing_time':
+        del row['cTime']
+    if case == 'old':
+        row['cTime'] = '1699999999000'
+    rows = [] if case == 'absent' else [row, row] if case == 'duplicate' else [row]
+    pending = AsyncMock(side_effect=[rows, [] if case == 'changed' else rows])
+
+    async def prove():
+        return await read_order_proof(connector, order, terminal_history=True, open_orders=pending)
+
+    if case in ('live', 'partial'):
+        proof, trades = await prove()
+        assert proof.new_state == (OrderState.OPEN if case == 'live' else OrderState.PARTIALLY_FILLED)
+        assert len(trades) == int(case == 'partial')
+        assert pending.await_count == 2
+        connector._request_order_fills.assert_awaited_once()
+    else:
+        error = OKXOrderNotFoundError if case in ('absent', 'changed') else IOError if case == 'missing_fill' else SubmissionBlocked
+        with pytest.raises(error):
+            await prove()
+        if case not in ('changed', 'missing_fill'):
+            assert order.exchange_order_id is None
+            connector._request_order_fills.assert_not_awaited()

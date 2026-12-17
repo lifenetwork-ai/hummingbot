@@ -261,9 +261,11 @@ class OKXAccountPolling:
             done.set_result(completed)
 
     async def _update_orders_with_error_handler(self, orders, error_handler):
+        from hummingbot.core.order_submission_guard import recovery_polls_order
+
         for order in orders:
             identity = id(order)
-            if identity in self._status_reads:
+            if identity in self._status_reads or recovery_polls_order(self, order):
                 continue
             notifier = self._poll_notifier
             self._status_reads[identity] = False

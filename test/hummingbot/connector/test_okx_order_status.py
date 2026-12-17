@@ -824,3 +824,37 @@ async def test_full_page_cannot_skip_or_replay_a_bill_inside_the_page(bad_bill):
     with pytest.raises(IOError, match='cursor'):
         await anext(fill_pages(fetch, order_id='venue'))
     fetch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_isolated_recovery_owns_only_its_pending_status_reads(monkeypatch):
+    from hummingbot.core import order_submission_guard
+
+    exchange = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    recovery = SimpleNamespace(isolated=True, quarantined={'unknown': {}})
+    guard = SimpleNamespace(scoped_recovery_enabled=True, connectors={'okx': exchange}, automatic_recovery=recovery)
+    monkeypatch.setattr(order_submission_guard, '_guard', guard)
+    monkeypatch.setattr(order_submission_guard, 'postgres_requested', lambda: True)
+    for key in ('unknown', 'peer'):
+        order = InFlightOrder(key, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal('1'), 100, Decimal('100'))
+        exchange._order_tracker.start_tracking_order(order)
+    reads = []
+
+    async def status(tracked_order):
+        reads.append(tracked_order.client_order_id)
+        raise OKXOrderNotFoundError('51603')
+
+    exchange._request_order_status = status
+    exchange._handle_update_error_for_active_order = AsyncMock()
+    for _ in range(5):
+        await exchange._update_order_status()
+    assert reads == ['peer'] * 5
+    # Proof may have learned an ordId but still be waiting for the fill pages.
+    exchange.in_flight_orders['unknown'].update_exchange_order_id('123')
+    exchange._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+    await exchange._update_order_status()
+    assert reads == ['peer'] * 6
+    exchange._request_order_fills.assert_awaited_once()
+    recovery.quarantined.clear()
+    await exchange._update_order_status()
+    assert sorted(reads[-2:]) == ['peer', 'unknown']

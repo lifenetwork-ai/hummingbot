@@ -334,3 +334,35 @@ def test_scoped_sell_rejects_a_fault_even_when_last_good_peer_cash_is_older():
     owner = proof_owner(connectors={'okx': spot, 'okx_perpetual': swap})
     with pytest.raises(MarketReadinessBlocked, match='uncertain_balance_unavailable'):
         authorize_cash_sell(spot, native('.1'), {}, now=101, max_age=5, owner=owner)
+
+
+@pytest.mark.parametrize('cash,reason', [('.41', None), ('.40', 'uncertain_base_reserved')])
+def test_local_sell_siblings_reserve_current_cost_until_prepared(cash, reason):
+    exchange, peer = connector(cash), native('.2', 'other')
+    del peer._cash_sell_reserved_base
+    peer._managed_before_transport = peer._local_submission_in_progress = peer.is_pending_create = True
+    peer.exchange_order_id, peer.order_fills = None, {}
+    peer.executed_amount_base = peer.executed_amount_quote = D(0)
+    exchange.in_flight_orders['other'] = peer
+    exchange.get_fee.return_value = AddedToCostTradeFee(percent=D('.01'), percent_token='BTC')
+    owner = proof_owner(_submission_order_tasks={id(peer): Mock(done=Mock(return_value=False))})
+
+    def check():
+        authorize_cash_sell(exchange, native('.1'), {'BTC': D('.1')}, now=101, max_age=5, owner=owner)
+
+    if reason:
+        with pytest.raises(MarketReadinessBlocked, match=reason):
+            check()
+    else:
+        check()
+    assert not hasattr(peer, '_cash_sell_reserved_base')
+    for field, value in [('exchange_order_id', '123'), ('executed_amount_base', D('.01')),
+                         ('_managed_before_transport', False), ('_local_submission_in_progress', False)]:
+        previous = getattr(peer, field)
+        setattr(peer, field, value)
+        with pytest.raises(MarketReadinessBlocked, match='uncertain_fee_unavailable'):
+            check()
+        setattr(peer, field, previous)
+    owner.sent_intents.add('other')
+    with pytest.raises(MarketReadinessBlocked, match='uncertain_fee_unavailable'):
+        check()

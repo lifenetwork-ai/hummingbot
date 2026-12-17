@@ -7,7 +7,12 @@ from decimal import Decimal, InvalidOperation
 
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee
-from hummingbot.core.order_submission_guard import MarketReadinessBlocked, admission_balance, has_rejection_proof
+from hummingbot.core.order_submission_guard import (
+    MarketReadinessBlocked,
+    admission_balance,
+    has_rejection_proof,
+    no_ack_or_fill,
+)
 
 MAX_UNCERTAIN = 64
 MAX_RESIDENT = 64
@@ -133,6 +138,18 @@ def sell_cost(connector, order):
     return max(cost, number(original, positive=True)) if original is not None else cost
 
 
+def _unprepared_peer(owner, connector, order):
+    """Only a live local create before its intent can still lack an original fee."""
+    if owner is None or owner.lost or getattr(order, '_managed_before_transport', False) is not True:
+        return False
+    identity = order.client_order_id
+    task = owner._submission_order_tasks.get(id(order))
+    return (task is not None and not task.done() and identity not in owner.sent_intents
+            and identity not in owner.active_intents and connector.in_flight_orders.get(identity) is order
+            and getattr(order, '_local_submission_in_progress', False) is True
+            and order.is_pending_create and no_ack_or_fill(order))
+
+
 def authorize_cash_sell(connector, order, base_holds, *, now, max_age, owner=None, reserved_sells=None):
     if (connector.name != 'okx' or order.trade_type != TradeType.SELL
             or order.order_type != OrderType.LIMIT_MAKER or not order.trading_pair.endswith('-USDT')
@@ -165,11 +182,12 @@ def authorize_cash_sell(connector, order, base_holds, *, now, max_age, owner=Non
                 and resident.trade_type == TradeType.SELL
                 and (not resident.is_done or not balance.covers(
                     resident.last_update_timestamp, getattr(resident, 'last_fill_received_ns', 0)))):
-            if getattr(resident, '_cash_sell_reserved_base', None) is None:
+            previous = (reserved_sells or {}).get(identity)
+            if (getattr(resident, '_cash_sell_reserved_base', None) is None
+                    and (previous is not None or not _unprepared_peer(owner, connector, resident))):
                 raise MarketReadinessBlocked('uncertain_fee_unavailable')
             # Reserve the whole native amount, including unacknowledged creates.
             cost = sell_cost(connector, resident)
-            previous = (reserved_sells or {}).get(identity)
             if previous and (resident.trading_pair, resident.amount) == previous[:2]:
                 # base_holds already covers the original debit. Cover any fee increase.
                 cost = max(ZERO, cost - previous[2])

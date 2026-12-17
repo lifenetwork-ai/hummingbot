@@ -356,3 +356,91 @@ def test_physical_verification_commit_loss_preserves_the_other_unknown_and_close
         assert db.execute(text("SELECT count(*) FROM trade_fills WHERE order_id='auto-order'")).scalar_one() == 1
         assert db.execute(text("SELECT count(*) FROM runtime_journal WHERE kind='fill' AND NOT applied")).scalar_one() == 1
         assert db.execute(text("SELECT count(*) FROM admin_audit_events WHERE action='automatic_recovery_order_verified'")).scalar_one() == int(committed)
+
+
+@pytest.mark.parametrize('found', [False, True])
+def test_scoped_retry_rechecks_live_order_without_reposting_or_unlocking_an_absence(managed_native, found):
+    context, exchange, recorder, transport = managed_native
+    isolate(context, exchange, recorder)
+    recovery = context.owner.automatic_recovery
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    order = exchange.in_flight_orders['auto-order']
+    stamp = str(int(order.creation_timestamp * 1000))
+    live = dict(instType='SPOT', instId='BTC-USDT', clOrdId='auto-order', ordId='123', side='buy',
+                tdMode='cash', ordType='post_only', px='100', sz='.1', state='live', accFillSz='0',
+                cTime=stamp, uTime=stamp)
+    lookup = AsyncMock(side_effect=OKXOrderNotFoundError('51603'))
+    pending = AsyncMock(return_value=[live] if found else [])
+    fills = AsyncMock(return_value={'code': '0', 'data': []})
+
+    async def scenario():
+        await recovery.step(core, force=True)
+        assert recovery.isolated and lookup.await_count == 1
+        pending.assert_not_awaited()
+        for _ in range(3):
+            await exchange._update_order_status()
+        assert lookup.await_count == 1
+        await recovery.step(core, force=True)
+
+    with (patch.object(exchange, '_request_order_update', lookup),
+          patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []})),
+          patch.object(exchange, '_request_order_fills', fills),
+          patch.object(context.owner, '_open_orders', pending)):
+        context.loop.run_until_complete(scenario())
+    assert pending.await_count == (2 if found else 1)
+    assert fills.await_count == int(found)
+    with context.manager.get_new_session() as db:
+        saved = db.get(Order, 'auto-order')
+        assert saved.creation_pending is not found
+        assert saved.exchange_order_id == ('123' if found else None)
+        assert db.get(SubmissionAttempt, 'auto-order').state == ('acknowledged' if found else 'uncertain')
+    assert recovery.isolated is not found
+    assert_only_original_mutation(transport)
+
+
+def test_two_local_sell_creates_can_both_proceed_with_full_funding(managed_native):
+    context, exchange, recorder, transport = managed_native
+    isolate(context, exchange, recorder)
+    posted = []
+
+    async def post(request):
+        identity = json.loads(request.data)['clOrdId']
+        posted.append(identity)
+        body = {'code': '0', 'data': [{'clOrdId': identity, 'ordId': 'venue-' + identity, 'sCode': '0'}]}
+        return SimpleNamespace(status=200, json=AsyncMock(return_value=body), text=AsyncMock(return_value=json.dumps(body)))
+
+    async def create(identity):
+        config = executor_info(identity, side='SELL', amount='.1').config.model_copy(update={
+            'mm_session_id': 'mm-auto', 'mm_generation': 0, 'level_id': 'sell_' + identity})
+        with session_order_scope(config.mm_session_id, config.mm_generation,
+                                 level_id=config.level_id, executor=config.model_dump(mode='json')):
+            await exchange._create_order(config.side, identity, config.trading_pair, config.amount,
+                                         OrderType.LIMIT_MAKER, config.entry_price)
+
+    async def scenario():
+        await asyncio.wait_for(asyncio.gather(create('one'), create('two')), 5)
+
+    with patch.object(transport, 'call', AsyncMock(side_effect=post)):
+        context.loop.run_until_complete(scenario())
+    assert sorted(posted) == ['one', 'two']
+    with context.manager.get_new_session() as db:
+        for identity in posted:
+            assert db.get(Order, identity).exchange_order_id == 'venue-' + identity
+        assert db.get(SubmissionAttempt, 'auto-order').state == 'uncertain'
+
+
+def test_unconfirmed_cohort_shares_one_pending_scan_per_retry(managed_native):
+    context, exchange, recorder, transport = managed_native
+    isolate(context, exchange, recorder)
+    clone_pending(context, 'also-unknown')
+    recovery = context.owner.automatic_recovery
+    recovery._isolate(recovery._pending())
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    with (patch.object(exchange, '_request_order_update', AsyncMock(side_effect=OKXOrderNotFoundError('51603'))),
+          patch.object(exchange, '_request_recovery_order_history', AsyncMock(return_value={'code': '0', 'data': []})),
+          patch.object(context.owner, '_open_orders', AsyncMock(return_value=[])) as pending):
+        for count in (0, 1, 2):
+            context.loop.run_until_complete(recovery.step(core, force=True))
+            assert recovery.isolated and set(recovery.quarantined) == {'auto-order', 'also-unknown'}
+            assert pending.await_count == count
+    assert_only_original_mutation(transport)

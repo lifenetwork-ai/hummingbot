@@ -258,13 +258,31 @@ async def _find_history_order(connector, order, *, archive=False):
     raise IOError('recovery_order_history_scope_incomplete')
 
 
-async def read_order_proof(connector, order, *, terminal_history=False, first_terminal_history=None):
+def _pending_order(connector, order, rows):
+    """A pending-list hit is only a candidate. Absence cannot prove rejection."""
+    matches = [row for row in rows if row.get('clOrdId') == order.client_order_id]
+    if not matches:
+        raise OKXOrderNotFoundError('No matching open order in the bounded OKX read')
+    if len(matches) != 1:
+        raise SubmissionBlocked('recovery_order_identity_mismatch')
+    row = matches[0]
+    created = venue_update_ms(row, 'cTime')
+    expected = int(order.creation_timestamp * 1000)
+    if (not created or not expected <= created <= expected + 60000 or (venue_update_ms(row) or 0) < created
+            or row.get('instType') != ('SWAP' if connector.name == 'okx_perpetual' else 'SPOT')
+            or row.get('state') not in ('live', 'partially_filled')):
+        raise SubmissionBlocked('recovery_order_identity_mismatch')
+    return row
+
+
+async def read_order_proof(connector, order, *, terminal_history=False, first_terminal_history=None, open_orders=None):
     """Use native authenticated reads/parsers; validate identity and full fills."""
     can_use_history = terminal_history and connector.name in ('okx', 'okx_perpetual')
     history_used = can_use_history and first_terminal_history is not None
 
-    async def status():
+    async def status(*, after_fills=False):
         nonlocal history_used
+        pending = False
         try:
             actual = order_status_data(await connector._request_order_update(order))
             if not matches_order_creation_time(actual, order):
@@ -272,9 +290,15 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
         except OKXOrderNotFoundError:
             if not can_use_history:
                 raise
-            actual = await read_terminal_order_history(connector, order)
-            history_used = True
-        state, filled = decode_order_evidence(connector, order, actual)
+            try:
+                actual = await read_terminal_order_history(connector, order)
+                history_used = True
+            except OKXOrderNotFoundError:
+                if open_orders is None:
+                    raise
+                actual = _pending_order(connector, order, await open_orders(after_fills=after_fills))
+                pending = True
+        state, filled = decode_order_evidence(connector, order, actual, require_mode=pending)
         return actual, state, filled
 
     if not history_used:
@@ -301,7 +325,7 @@ async def read_order_proof(connector, order, *, terminal_history=False, first_te
         raise SubmissionBlocked('recovery_fill_scope_limit') from None
     except FillProofError as error:
         raise SubmissionBlocked(str(error)) from error
-    last, state, filled = await status()
+    last, state, filled = await status(after_fills=True)
     history_changed = history_used and (first_state, first_filled) != (state, filled)
     latest = _observe_evidence(order, last, state, filled, history_changed=history_changed)
     if history.conflicts != conflicts or observed_amount != filled or not history.covered_by(observed):
@@ -798,10 +822,11 @@ class AutomaticOrderRecovery:
         if cancelled is not None:
             raise cancelled
 
-    async def _merge(self, core, connector, attempt, order):
+    async def _merge(self, core, connector, attempt, order, *, open_orders=None):
         terminal_history = (attempt['state'] in ('uncertain', 'possibly_sent')
                             or (attempt['state'] in ('acknowledged', 'terminal') and bool(attempt.get('exchange_order_id'))))
-        status, trades = await asyncio.wait_for(read_order_proof(connector, order, terminal_history=terminal_history), timeout=10)
+        status, trades = await asyncio.wait_for(read_order_proof(
+            connector, order, terminal_history=terminal_history, open_orders=open_orders), timeout=10)
         await self.owner._read_owner_async(identity_only=True)
         bindings = await self._read_recovery_storage(self._bindings)
         context = attempt['context']
@@ -1294,6 +1319,18 @@ class AutomaticOrderRecovery:
             if now >= self._attempt_ready_at(attempt['order_id'], force=force):
                 ready.append(attempt)
         deferred_errors = []
+        scans, locks = {}, {}
+
+        async def open_orders(connector, *, after_fills):
+            # Share the discovery read only within this retry and connector.
+            # Confirmation must start after this particular order's fills.
+            read = partial(self.owner._open_orders, connector, max_pages=MAX_ORDER_PROOF_PAGES)
+            if after_fills:
+                return await read()
+            async with locks.setdefault(connector, asyncio.Lock()):
+                if connector not in scans:
+                    scans[connector] = await read()
+                return scans[connector]
 
         async def recover(attempt):
             identity = attempt['order_id']
@@ -1303,7 +1340,10 @@ class AutomaticOrderRecovery:
                 order = self._restore_order(connector, attempt)
             try:
                 if not await self._reject_saved_submission(core, connector, attempt, order):
-                    await asyncio.wait_for(self._merge(core, connector, attempt, order), timeout=10)
+                    options = {}
+                    if self.isolated and identity in self.attempt_retry:
+                        options['open_orders'] = partial(open_orders, connector)
+                    await asyncio.wait_for(self._merge(core, connector, attempt, order, **options), timeout=10)
             except (OSError, ClientError) as error:
                 if isinstance(error, ClientError) and not transient_read(error):
                     raise

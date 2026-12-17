@@ -182,7 +182,7 @@ checking current account/environment bindings and absence of conflicting fills o
 venue identity. Intent, saved tracker and runtime audit commit together; no
 position, cost basis or risk checkpoint is reset.
 
-A51603 read, timeout, elapsed time or retry count does not prove non-admission.
+A `51603` read, timeout, elapsed time or retry count does not prove non-admission.
 Those cases remain fenced. After five minutes, both startup and warm recovery
 request operator investigation while reads continue; the operator panel directs
 support instead of offering a blind reset. This does not itself create a HALT.
@@ -571,6 +571,21 @@ order and complete original fills before reopening admission under current
 ownership/session/control/credentials/readiness. Unknown/not-found stays paused;
 the worker never resubmits an uncertain POST. Known cancel transport failures use
 the same proof path; an ACK of the cancel request is not terminal evidence.
+
+During scoped recovery, the recovery worker schedules status reads for the
+quarantined pending create. Fill reads, private updates and polling for other
+orders continue. On retry, if both the direct lookup and terminal history miss,
+the worker checks authenticated open orders. Orders on the same connector share
+one discovery scan per retry round. A unique match must pass identity, timing
+and order-term checks. The worker verifies fills and reads status again before
+committing the result. An empty scan leaves the reservation in place.
+
+Funded Spot cash SELLs still require a verified balance. When two local creates
+overlap before transport, each accounts for the other's full amount and fees.
+A missing original debit for an already submitted peer still blocks the SELL.
+For `okx_wallet_recheck`, compare the asset and both native timestamps. Repeated
+reports of the same balance conflict can share a pending signed read even if
+USD marks or decimal formatting change. The conflict still needs verification.
 
 `intent_admission_busy` is an expected WARNING before any order transport:
 the initial recorder ownership lock is busy and its read-only transaction has
