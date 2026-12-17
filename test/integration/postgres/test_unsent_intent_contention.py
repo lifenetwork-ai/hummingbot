@@ -1,8 +1,6 @@
 """An unsent intent may wait for ownership contention, never uncertain effects."""
 import time
-from concurrent.futures import ThreadPoolExecutor
 from test.integration.postgres.test_ownership import assistant, intent, owned  # noqa: F401
-from threading import Event
 
 import pytest
 from sqlalchemy import event, text
@@ -24,48 +22,49 @@ from hummingbot.model.trade_fill import TradeFill
 def test_contention_evidence_identifies_publication_until_transaction_ends(owned, roll_back, reply_observed):  # noqa: F811
     from hummingbot.model.ownership_lock_observation import observe_ownership_locks
 
-    locked, release = Event(), Event()
+    evidence = None
 
-    def pause_publication(connection, cursor, statement, parameters, context, executemany):
-        if 'WITH publication_target' in statement:
-            locked.set()
-            assert release.wait(3)
-            if roll_back:
-                raise RuntimeError('publication interrupted')
+    def contend_during_publication(connection, cursor, statement, parameters, context, executemany):
+        nonlocal evidence
+        if context.execution_options.get('ownership_row_writer') != 'publication':
+            return
+        # The UPDATE has locked the row. Exercise NOWAIT on the recorder's
+        # separate connection before this transaction can commit or roll back.
+        assert cursor.rowcount == 1
+        assert evidence is None
+        with pytest.raises(IntentAdmissionBusy) as busy:
+            intent(owned)
+        evidence = busy.value.ownership_evidence
+        assert owned.manager.persistence_healthy
+        if roll_back:
+            raise RuntimeError('publication interrupted')
 
+    # Listener order models whether the writer has observed the UPDATE reply.
     if reply_observed:
         observe_ownership_locks(owned.engine)
-    event.listen(owned.engine, 'after_cursor_execute', pause_publication)
+    event.listen(owned.engine, 'after_cursor_execute', contend_during_publication)
     if not reply_observed:
         observe_ownership_locks(owned.engine)
     try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            publishing = executor.submit(
-                owned.store.publish, owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
-                version=owned.owner.version, status={'running': False}, save_balances=False)
-            try:
-                assert locked.wait(3)
-                with pytest.raises(IntentAdmissionBusy) as busy:
-                    intent(owned)
-                evidence = busy.value.ownership_evidence
-                assert evidence['ownership_check_started_at_ns'] <= evidence['ownership_check_finished_at_ns']
-                if reply_observed:
-                    assert evidence['ownership_writer_overlap'] == 'publication'
-                    assert evidence['ownership_writer_observed_us'] > 0
-                    assert 'ownership_writer_in_flight' not in evidence
-                else:
-                    assert evidence['ownership_writer_overlap'] == 'unobserved'
-                    assert evidence['ownership_writer_in_flight'] == 'publication'
-                assert owned.manager.persistence_healthy
-            finally:
-                release.set()
-            if roll_back:
-                with pytest.raises(RuntimeError, match='publication interrupted'):
-                    publishing.result(timeout=3)
-            else:
-                assert publishing.result(timeout=3)
+        publication = dict(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
+                           version=owned.owner.version, status={'running': False}, save_balances=False)
+        if roll_back:
+            with pytest.raises(RuntimeError, match='publication interrupted'):
+                owned.store.publish(**publication)
+        else:
+            assert owned.store.publish(**publication)
     finally:
-        event.remove(owned.engine, 'after_cursor_execute', pause_publication)
+        event.remove(owned.engine, 'after_cursor_execute', contend_during_publication)
+
+    assert evidence is not None
+    assert evidence['ownership_check_started_at_ns'] <= evidence['ownership_check_finished_at_ns']
+    if reply_observed:
+        assert evidence['ownership_writer_overlap'] == 'publication'
+        assert evidence['ownership_writer_observed_us'] > 0
+        assert 'ownership_writer_in_flight' not in evidence
+    else:
+        assert evidence['ownership_writer_overlap'] == 'unobserved'
+        assert evidence['ownership_writer_in_flight'] == 'publication'
 
     owned.owner._intent_admission_retry_at = 0
     with owned.engine.begin() as blocker:

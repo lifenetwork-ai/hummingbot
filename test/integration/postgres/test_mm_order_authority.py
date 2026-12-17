@@ -8,8 +8,7 @@ from test.hummingbot.connector.test_okx_account_observations import (
     private_account_update,
     read_wallet,
 )
-from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import observe_account
-from test.integration.postgres.test_mm_joint_send_readiness import jointly_ready
+from test.integration.postgres.test_mm_joint_send_readiness import jointly_ready, observe_joint_account
 from test.integration.postgres.test_ownership import assistant, owned as _owned
 from test.integration.postgres.test_reduction_transport import send
 from types import SimpleNamespace
@@ -185,7 +184,7 @@ def test_risk_change_during_marker(owned, monkeypatch, venue, side, change, reas
         elif change == 'cap':
             name = peer.config.connector_name
             market = peer.market_data_provider.get_connector_with_fallback(name)
-            observe_account(market, name, (1701, 200 if name == 'okx_perpetual' else 0))
+            observe_joint_account(market, name, (1701, 200 if name == 'okx_perpetual' else 0))
         elif change == 'collateral':
             host._mm_available_quote = lambda controllers: Decimal(0)
         elif change == 'price':

@@ -30,6 +30,15 @@ from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyCon
 owned = _owned
 
 
+def observe_joint_account(connector, name, amounts, *, age=0):
+    # These controllers run on wall time, unlike the unit tests' simulated clock.
+    observed_at = time.time() - age
+    observe_account(connector, name, amounts, at=observed_at)
+    if name == 'okx_perpetual':
+        connector.position_snapshot_times = {'LIFE-USDT': observed_at}
+        connector.position_absence_times = {}  # Both hedge legs are present.
+
+
 def jointly_ready(context, gross_case):
     snapshot = dict(id='joint-session', generation=0, status='running', started_at=time.time() - 1,
                     expires_at=time.time() + 600, step_expires_at=time.time() + 600)
@@ -57,7 +66,7 @@ def jointly_ready(context, gross_case):
         provider.get_order_book.side_effect = None
         stamp = time.time() * (1000 if name == 'okx_perpetual' else 1)
         provider.get_order_book.return_value = SimpleNamespace(snapshot_uid=stamp, last_diff_uid=stamp)
-        observe_account(connector, name, (300, 200) if name == 'okx_perpetual' else (500, 0))
+        observe_joint_account(connector, name, (300, 200) if name == 'okx_perpetual' else (500, 0))
         controllers.append(controller)
     host = ServiceHost.__new__(ServiceHost)
     host.owner = context.owner
@@ -131,7 +140,7 @@ async def send(rest, identity, *, cancel=False):
 
 @pytest.mark.parametrize('change', [
     'spot_inventory', 'negative_spot_inventory', 'long_inventory', 'short_inventory', 'gross_inventory',
-    'peer_provider_unready', 'peer_account_unconfirmed', 'peer_stale', 'peer_generation',
+    'peer_provider_unready', 'peer_account_unconfirmed', 'peer_stale', 'peer_generation', 'peer_position_stale',
 ])
 def test_queued_spot_order_cannot_cross_wire_after_either_market_loses_readiness(owned, change):
     host, controllers = jointly_ready(owned, change == 'gross_inventory')
@@ -143,19 +152,21 @@ def test_queued_spot_order_cannot_cross_wire_after_either_market_loses_readiness
         @asynccontextmanager
         async def execute_task(self, limit_id):
             if change == 'spot_inventory':
-                observe_account(owned.market, 'okx', (1701, 0))
+                observe_joint_account(owned.market, 'okx', (1701, 0))
             elif change == 'negative_spot_inventory':
-                observe_account(owned.market, 'okx', (-1, 0))
+                observe_joint_account(owned.market, 'okx', (-1, 0))
                 controllers[0].executors_info = [SimpleNamespace(
                     is_active=True, is_trading=False,
                     config=SimpleNamespace(side=TradeType.BUY, amount=Decimal('30'),
                                            entry_price=Decimal('.1'), leverage=1))]
             elif change == 'long_inventory':
-                observe_account(peer, 'okx_perpetual', (1701, 200))
+                observe_joint_account(peer, 'okx_perpetual', (1701, 200))
             elif change == 'short_inventory':
-                observe_account(peer, 'okx_perpetual', (300, 1701))
+                observe_joint_account(peer, 'okx_perpetual', (300, 1701))
             elif change == 'gross_inventory':
-                observe_account(peer, 'okx_perpetual', (900, 900))  # Zero net, excessive gross.
+                observe_joint_account(peer, 'okx_perpetual', (900, 900))  # Zero net, excessive gross.
+            elif change == 'peer_position_stale':
+                observe_joint_account(peer, 'okx_perpetual', (300, 200), age=float(perpetual.config.max_data_age_seconds) + 1)
             elif change == 'peer_provider_unready':
                 perpetual.market_data_provider.ready = False
             elif change == 'peer_account_unconfirmed':
@@ -175,7 +186,7 @@ def test_queued_spot_order_cannot_cross_wire_after_either_market_loses_readiness
             owned.loop.run_until_complete(send(rest, 'blocked'))
     transport.call.assert_not_awaited()
     assert 'blocked' not in owned.owner.sent_intents
-    if change.endswith('inventory'):
+    if change.endswith('inventory') or change == 'peer_position_stale':
         assert host.mm_readiness_reason == 'exposure_limit'
     else:
         assert host.mm_readiness_reason is not None
@@ -194,9 +205,9 @@ def test_queued_spot_order_cannot_cross_wire_after_either_market_loses_readiness
     assert not host.mm_runtime_ready()
     assert 'blocked' not in owned.owner.sent_intents
 
-    observe_account(owned.market, 'okx', (500, 0))
+    observe_joint_account(owned.market, 'okx', (500, 0))
     controllers[0].executors_info = []
-    observe_account(peer, 'okx_perpetual', (300, 200))
+    observe_joint_account(peer, 'okx_perpetual', (300, 200))
     perpetual.market_data_provider.ready = True
     perpetual.market_data_provider.get_order_book.return_value = initial_book
     perpetual._account_ready = True
