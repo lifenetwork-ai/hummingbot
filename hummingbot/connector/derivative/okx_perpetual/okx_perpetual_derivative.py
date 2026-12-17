@@ -693,8 +693,15 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         return self._poll_notifier.request_refresh(active=self._active_poll_notifier is self._poll_notifier)
 
     async def _status_polling_loop_fetch_updates(self, *, confirmation_only=False):
+        notifier = self._poll_notifier
+
+        async def confirm():
+            await self._refresh_positions()
+            if notifier.wallet_refresh:
+                await self._update_balances()
+
         other_reads = () if confirmation_only else (self._update_trade_history, self._update_order_status, self._update_balances)
-        await self._read_account_updates(self._refresh_positions, *other_reads)
+        await self._read_account_updates(confirm, *other_reads)
 
     async def _refresh_positions(self):
         # Choose the scope on each coalesced wakeup. A pair read already in

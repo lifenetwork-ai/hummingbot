@@ -549,9 +549,16 @@ class AutomaticRecoveryStatus(APIModel):
     order_id: Optional[str] = None
 
 
+class OrderRecoverySupervisorStatus(APIModel):
+    order_id: str
+    session_id: str
+
+
 class StatusResponse(APIModel):
     overview: Optional[OverviewSupplement] = Field(default=None, description="Optional account/session reporting observations. Null if projection is unavailable; individual missing metrics remain null. Never controls trading.")
     automatic_recovery: Optional[AutomaticRecoveryStatus] = None
+    order_recovery_supervisor: Optional[OrderRecoverySupervisorStatus] = Field(
+        default=None, description="An active scoped Stop-to-Start attempt on this API process for the reported session.")
     quote_activity: Dict[Literal['spot', 'perpetual'], QuoteActivity] = Field(default_factory=dict)
     process_identity: Optional[RuntimeIdentity] = None
     owner_identity: Optional[RuntimeIdentity] = None

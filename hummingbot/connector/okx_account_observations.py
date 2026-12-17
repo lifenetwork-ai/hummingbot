@@ -99,6 +99,7 @@ class _BalanceFault(NamedTuple):
     needs_signed_read: bool
     bounded_private: bool
     private_conflict: _PrivateConflict | None = None
+    signed_confirmation: asyncio.Event | None = None
 
 
 class _BalanceConflict(ValueError):
@@ -121,6 +122,21 @@ def balance_trusted(connector, asset):
     """Faults apply to a single currency or, for unidentified failures, the whole wallet."""
     faults = getattr(connector, 'balance_faults', None)
     return not isinstance(faults, dict) or (None not in faults and asset not in faults)
+
+
+def pending_wallet_rechecks(connector, pair):
+    """Wait only for local REST/WS disputes already awaiting signed proof."""
+    faults = getattr(connector, 'balance_faults', None)
+    if not isinstance(faults, dict) or None in faults:
+        return ()
+    pending = []
+    for asset in pair.split('-'):
+        fault = faults.get(asset)
+        if fault is not None:
+            if not isinstance(fault, _BalanceFault) or fault.signed_confirmation is None:
+                return ()
+            pending.append(fault.signed_confirmation)
+    return tuple(pending)
 
 
 def bounded_private_ms(connector, asset):
@@ -148,28 +164,35 @@ def _currency(detail):
 
 
 def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bounded_private=False, require_signed=False,
-                private_conflict=None):
+                private_conflict=None, signed_dispute=False):
     faults = connector.balance_faults
     previous = faults.get(asset)
     if asset in (None, 'USDT'):
         connector.frozen_quote_observation = None
     # A later dated fault cannot establish the order of an earlier undated one.
     needs_signed_read = require_signed or not (currency_ms or account_ms) or bool(previous and previous.needs_signed_read)
+    # A replay key identifies a late private frame only. Either arrival order
+    # can require the same signed proof. Never promote a malformed row into a wait.
+    confirmation = None
+    if signed_dispute:
+        confirmation = (previous and previous.signed_confirmation) or asyncio.Event()
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
                                   monotonic_ns(), needs_signed_read,
-                                  bounded_private and (previous is None or previous.bounded_private), private_conflict)
+                                  bounded_private and (previous is None or previous.bounded_private), private_conflict,
+                                  confirmation)
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
-                                  reason='wallet_invalid_row', private_conflict=None):
+                                  reason='wallet_invalid_row', private_conflict=None, signed_dispute=False):
     _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms,
-                bounded_private=bounded_private, require_signed=require_signed, private_conflict=private_conflict)
+                bounded_private=bounded_private, require_signed=require_signed, private_conflict=private_conflict,
+                signed_dispute=signed_dispute)
     notifier = connector._poll_notifier
-    if private_conflict and getattr(connector, '_active_poll_notifier', None) is notifier:
+    if (private_conflict or signed_dispute) and getattr(connector, '_active_poll_notifier', None) is notifier:
         # Let the serial account reader run again while unrelated order GETs
         # drain. It also preserves a pending refresh if this pass is cancelled.
-        notifier.request_refresh(active=True)
+        notifier.request_refresh(active=True, wallet=True)
     else:
         notifier.set()
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
@@ -201,10 +224,10 @@ def _request_private_recheck(connector, details, event_ms, native_ms, *, reason,
     signed = signed_through is not None
     _request_balance_verification(connector, details['ccy'], floor_ms if signed else native_ms,
                                   signed_through if signed else event_ms, require_signed=signed,
-                                  reason=reason, private_conflict=key)
+                                  reason=reason, private_conflict=key, signed_dispute=signed and key is not None)
 
 
-def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None):
+def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None, local_dispute=False):
     """Latch a dispute once. A replay must not keep moving the read-start fence."""
     faults = getattr(connector, 'balance_faults', None)
     if not isinstance(faults, dict):
@@ -213,7 +236,7 @@ def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None):
     if (not previous or not previous.needs_signed_read or previous.account_ms < through_ms
             or previous.currency_ms < (currency_ms or 0)):
         _request_balance_verification(connector, asset, currency_ms, through_ms, require_signed=True,
-                                      reason='wallet_signed_dispute')
+                                      reason='wallet_signed_dispute', signed_dispute=local_dispute)
 
 
 def _confirm_wallet(connector):
@@ -245,6 +268,8 @@ def _confirm_wallet(connector):
                 and snapshot.confirmed_times.get(asset) == conflict.floor_ms):
             connector._resolved_wallet_replays[asset] = (connector.account_balance_observations[asset], conflict)
         del connector.balance_faults[asset]
+        if fault.signed_confirmation is not None:
+            fault.signed_confirmation.set()
 
 
 def account_bindings(connectors):
@@ -366,6 +391,9 @@ def valid_account_time(row, stamp, account_ms=None):
 
 async def refresh_account_balances(connector, request):
     """Merge a full REST response with any private updates received during the read."""
+    # Consume only requests predating this read. A conflict during I/O needs
+    # another signed snapshot, even if a position refresh is already queued.
+    connector._poll_notifier.wallet_refresh = False
     observations = connector.account_balance_observations
     before = {asset: observations.get(asset) for asset in observations.keys() | connector._account_balances.keys()
               | connector._account_available_balances.keys()}
@@ -398,6 +426,10 @@ async def refresh_account_balances(connector, request):
             raise
         if snapshot_ms is not None:
             connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
+    else:
+        # A regressed read consumed a poll without publishing a snapshot.
+        # Re-evaluate pending fills against the unchanged, trusted evidence.
+        _notify_balance_update(connector)
     if connector._trading_required:
         await observe_account_identity(connector)
     record_account_equity(connector, account, signed=True, concurrent=connector._account_equity_version != equity_version)
@@ -507,7 +539,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     for asset, (stamp, account_ms) in conflicts.items():
         _request_balance_verification(live, asset, stamp, account_ms, reason='wallet_snapshot_conflict')
     for asset, currency_ms in signed_rechecks.items():
-        request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms)
+        request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms,
+                               local_dispute=snapshot_ms is not None)
     _confirm_wallet(live)
     _observe_wallet(live)
     _notify_balance_update(live)

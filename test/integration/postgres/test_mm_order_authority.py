@@ -1,4 +1,5 @@
 """Exercise controller withdrawal and OKX order terms through the durable send gate."""
+import asyncio
 import time
 from dataclasses import replace
 from decimal import Decimal
@@ -448,6 +449,83 @@ def use_wallet(connector, wallet):
         setattr(connector, key, getattr(wallet, key))
     connector.get_balance.side_effect = wallet.get_balance
     connector.get_available_balance.side_effect = wallet.get_available_balance
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('stage,outcome,arrival', [
+    (stage, outcome, arrival) for stage in ('intent', 'final')
+    for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict')
+    for arrival in (('before', 'during', 'after') if outcome in ('ready', 'insufficient') else ('after',))
+] + [('final', 'expired', 'after')])
+def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, arrival, monkeypatch):
+    _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
+    rest, transport = assistant()
+    wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    base, quote = order.trading_pair.split('-')
+    asset = quote if side == TradeType.BUY else base
+    amounts = {quote: 10000, base: 500}
+    stamp = int(time.time() * 1000) - 1000
+    blocked = asyncio.Event()
+
+    async def expired(request):
+        request.headers['expTime'] = str(stamp)
+        return request
+
+    if outcome == 'expired':
+        rest._auth = SimpleNamespace(rest_authenticate=expired)
+
+    async def confirm():
+        await blocked.wait()
+        assert not owned.owner.submission_admission.locked() and not owned.owner.order_write_scope().locked()
+        assert order.client_order_id not in owned.owner.sent_intents
+        assert (order.client_order_id in owned.owner.active_intents) == (stage == 'final')
+        transport.call.assert_not_awaited()
+        if outcome == 'timeout':
+            return
+        if outcome == 'stopped':
+            owned.owner.begin_shutdown()
+        if outcome == 'insufficient':
+            amounts[asset] = 0
+        await read_wallet(wallet, stamp + 100, *(cash(k, v, stamp + 100) for k, v in amounts.items()))
+        if outcome == 'new_conflict':
+            await private_account_update(wallet, dict(uTime=str(stamp + 100), details=[cash(asset, 1, stamp + 100)]))
+        use_wallet(connector, wallet)
+
+    async def submit():
+        if stage == 'final':
+            await owned.owner.admit_order(connector, order)
+        signed = dict(uTime=str(stamp), details=[cash(k, v, stamp) for k, v in amounts.items()])
+        frame = dict(uTime=str(stamp), details=[cash(asset, 1, stamp)])
+        await interleave_wallet(wallet, arrival, signed, frame)
+        assert wallet.balance_faults[asset].needs_signed_read
+        use_wallet(connector, wallet)
+        event, = okx_account_observations.pending_wallet_rechecks(connector, order.trading_pair)
+        wait = event.wait
+
+        async def observe_wait():
+            blocked.set()
+            return await wait()
+
+        monkeypatch.setattr(event, 'wait', observe_wait)
+        confirmation = asyncio.create_task(confirm())
+        try:
+            if stage == 'intent':
+                await owned.owner.admit_order(connector, order)
+            await send(rest, data)
+        finally:
+            await asyncio.wait_for(confirmation, 1)
+
+    with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
+                             executor=entry.model_dump(mode='json')):
+        if outcome == 'ready':
+            owned.loop.run_until_complete(submit())
+            transport.call.assert_awaited_once()
+        else:
+            reason = {'expired': 'expired during wallet verification', 'stopped': None}.get(outcome, 'entry_admission_changed')
+            with pytest.raises(SubmissionBlocked, match=reason):
+                owned.loop.run_until_complete(submit())
+            transport.call.assert_not_awaited()
+            assert order.client_order_id not in owned.owner.sent_intents
 
 
 @pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])

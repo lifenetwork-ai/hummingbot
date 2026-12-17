@@ -47,6 +47,7 @@ from hummingbot.cli.admin_models import (
     MMEventsQuery,
     OrderDetail,
     OrderDetailQuery,
+    OrderRecoverySupervisorStatus,
     OrdersPage,
     OrdersQuery,
     PageQuery,
@@ -478,6 +479,11 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
                                                       and private.get('owner_uuid') == row['owner_uuid']
                                                       and private.get('owner_generation') == row['owner_generation']
                                                       and result.get('expires_at') and datetime.fromisoformat(result['expires_at']).timestamp() > now)
+        attempt = getattr(self.host, 'active_order_recovery', None)
+        if attempt and session and model.process_identity:
+            environment, scope = attempt
+            if model.process_identity.trading_environment == environment and session['id'] == scope['session_id']:
+                model.order_recovery_supervisor = OrderRecoverySupervisorStatus(**scope)
         return web.json_response(model.model_dump(mode="json"))
 
     @api_operation(operation_id="submitCommand", summary="Accept an idempotent start, switch or stop", tag="Control",

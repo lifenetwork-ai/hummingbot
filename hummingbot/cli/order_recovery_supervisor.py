@@ -1,6 +1,7 @@
 """Scoped order recovery supervisor. All writes use the same fenced API as manual recovery."""
 import asyncio
 import logging
+from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 from urllib.parse import quote
 from uuid import uuid4
@@ -61,7 +62,7 @@ async def _completed(api, path, body):
             await asyncio.sleep(2)
 
 
-async def recover_once(api, bot_id, revision, preflight, environment):
+async def recover_once(api, bot_id, revision, preflight, environment, *, track=nullcontext):
     state = await api('status')
     auto = state.get('automatic_recovery') or {}
     if not (auto.get('operator_required') is True and auto.get('isolated') is True
@@ -120,41 +121,51 @@ async def recover_once(api, bot_id, revision, preflight, environment):
         logger.warning('Order recovery needs review after %s.', stage,
                        extra=dict(event='order_recovery_blocked', scope=stage, session_id=session['id']))
 
-    logger.info('Starting scoped order recovery in %s.', environment, extra=dict(event='order_recovery_stop', session_id=session['id']))
-    stop = await _completed(api, 'commands', dict(action='stop', expected_version=version, session_id=session['id']))
-    version += 1
-    if stop['status'] != 'succeeded' or not await stopped(version):
-        return blocked('stop')
-    scope = 'recovery?uncertain_order_id=' + quote(identity, safe='')
-    overview = await api(scope)
-    if not overview['check_available'] or overview['blockers'] or overview['control_version'] != version:
-        return blocked('scope')
-    payload = dict(expected_version=version, uncertain_order_id=identity)
-    check = await _completed(api, 'recovery/check', payload)
-    preview = check.get('proposed_uncertain_order')
-    if not (check['action'] == 'recovery_check' and check['stage'] == 'review_required' and check['can_recover'] and check['confirmation_token']
-            and not check['proposed_changes'] and not check['proposed_order_changes'] and not check['proposed_uncertain_orders']
-            and preview and _matches(order, preview) and preview['after'] == change['after']
-            and preview['evidence'] == change['evidence'] and _verified(check, preview)):
-        return blocked('check')
-    overview = await api(scope)
-    if not (overview['reset_available'] and not overview['blockers'] and overview['control_version'] == version
-            and overview['operation']['id'] == check['id'] and await stopped(version)
-            and _matches((await api(path))['order'], change)):
-        return blocked('review')
-    reset = await _completed(api, 'recovery/reset', dict(**payload, check_id=check['id'], confirm_order_changes=True,
-                                                         confirmation_token=check['confirmation_token']))
-    version += 1
-    if not (reset['action'] == 'recovery_reset' and reset['stage'] == 'recovered'
-            and _verified(reset, preview) and reset['repaired_uncertain_order'] == preview
-            and not reset['repaired_orders'] and not reset['repaired_positions'] and not reset['repaired_uncertain_orders']
-            and _matches((await api(path))['order'], change, repaired=True) and await stopped(version, restarting=True)):
-        return blocked('reset')
-    result = await _completed(api, 'commands', dict(**start, expected_version=version))
-    logger.info('Order recovery Start result: %s', result['status'], extra=dict(event='order_recovery_start', command_id=result['id']))
+    with track((identity, session['id'])):
+        logger.info('Starting scoped order recovery in %s.', environment, extra=dict(event='order_recovery_stop', session_id=session['id']))
+        stop = await _completed(api, 'commands', dict(action='stop', expected_version=version, session_id=session['id']))
+        version += 1
+        if stop['status'] != 'succeeded' or not await stopped(version):
+            return blocked('stop')
+        scope = 'recovery?uncertain_order_id=' + quote(identity, safe='')
+        overview = await api(scope)
+        if not overview['check_available'] or overview['blockers'] or overview['control_version'] != version:
+            return blocked('scope')
+        payload = dict(expected_version=version, uncertain_order_id=identity)
+        check = await _completed(api, 'recovery/check', payload)
+        preview = check.get('proposed_uncertain_order')
+        if not (check['action'] == 'recovery_check' and check['stage'] == 'review_required' and check['can_recover'] and check['confirmation_token']
+                and not check['proposed_changes'] and not check['proposed_order_changes'] and not check['proposed_uncertain_orders']
+                and preview and _matches(order, preview) and preview['after'] == change['after']
+                and preview['evidence'] == change['evidence'] and _verified(check, preview)):
+            return blocked('check')
+        overview = await api(scope)
+        if not (overview['reset_available'] and not overview['blockers'] and overview['control_version'] == version
+                and overview['operation']['id'] == check['id'] and await stopped(version)
+                and _matches((await api(path))['order'], change)):
+            return blocked('review')
+        reset = await _completed(api, 'recovery/reset', dict(**payload, check_id=check['id'], confirm_order_changes=True,
+                                                             confirmation_token=check['confirmation_token']))
+        version += 1
+        if not (reset['action'] == 'recovery_reset' and reset['stage'] == 'recovered'
+                and _verified(reset, preview) and reset['repaired_uncertain_order'] == preview
+                and not reset['repaired_orders'] and not reset['repaired_positions'] and not reset['repaired_uncertain_orders']
+                and _matches((await api(path))['order'], change, repaired=True) and await stopped(version, restarting=True)):
+            return blocked('reset')
+        result = await _completed(api, 'commands', dict(**start, expected_version=version))
+        logger.info('Order recovery Start result: %s', result['status'], extra=dict(event='order_recovery_start', command_id=result['id']))
 
 
 async def supervise(host, environment):
+    @contextmanager
+    def track(scope):
+        order_id, session_id = scope
+        host.active_order_recovery = (environment, dict(order_id=order_id, session_id=session_id))
+        try:
+            yield
+        finally:
+            host.active_order_recovery = None
+
     async def preflight(identity):
         from hummingbot.model.recovery_store import RecoveryStore
         return await asyncio.to_thread(RecoveryStore(host.store).has_reviewed_order_anchor, identity)
@@ -184,7 +195,7 @@ async def supervise(host, environment):
 
         while not host.stop.is_set():
             try:
-                await recover_once(api, host.settings.bot_id, host.revision, preflight, environment)
+                await recover_once(api, host.settings.bot_id, host.revision, preflight, environment, track=track)
             except Exception as exc:
                 # No tokens, response bodies, credentials or request URLs in logs.
                 logger.warning('Order recovery interrupted in %s.', environment,

@@ -20,7 +20,7 @@ from sqlalchemy import Text, case, column, func, select, text, update, values
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 
-from hummingbot.connector.okx_account_observations import live_account_identity
+from hummingbot.connector.okx_account_observations import live_account_identity, pending_wallet_rechecks
 from hummingbot.connector.okx_order_status import (
     OKXPriceLimitOrderRejection,
     price_recently_rejected,
@@ -86,6 +86,7 @@ MAX_INTENT_BATCH = 10
 MAX_ORDER_RECEIPT_BATCH = 10
 POSITION_CHECKPOINT_ORDER_WAIT_SECONDS = 1.0
 POSITION_CHECKPOINT_ORDER_RECHECK_SECONDS = .1
+WALLET_RECHECK_WAIT_SECONDS = .3
 SHUTDOWN_ORDER_PROOF_CONCURRENCY = 6
 PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY = 10
 SHUTDOWN_TIMEOUT_SECONDS = 8.0
@@ -1057,12 +1058,25 @@ class BotOwnership:
             pass
         return deadline
 
+    @staticmethod
+    async def _wait_for_wallet(error, timing):
+        # Only a wakeup. The caller must take a new snapshot and repeat every
+        # admission check, including owner, session, funds and quote validity.
+        try:
+            with submission_timing(timing):
+                async with asyncio.timeout(WALLET_RECHECK_WAIT_SECONDS):
+                    for confirmation in error.wallet_rechecks:
+                        await confirmation.wait()
+        except TimeoutError:
+            raise error from None
+
     @trace_runtime('order.admission', order_parameter='order')
     async def admit_order(self, connector, order):
         """Serialize native intent writes and yield while waiting for durable admission."""
         # Shutdown must also drain tasks waiting before any durable intent exists.
         self._track_submission_task(order)
         checkpoint_deadline = None
+        wallet_waited = False
         while True:
             # Wait on the existing native identity before any durable intent or
             # send exists. Release the shared slot: final-send fences and health/
@@ -1088,6 +1102,12 @@ class BotOwnership:
             except PositionCheckpointOrderWait as error:
                 # A new order still has no durable intent. Wait outside both locks.
                 checkpoint_deadline = await self._wait_for_position_checkpoint(checkpoint_deadline, error, checkpoint_ready)
+                continue
+            except MarketReadinessBlocked as error:
+                if wallet_waited or not error.wallet_rechecks:
+                    raise
+                wallet_waited = True
+                await self._wait_for_wallet(error, 'admission_wallet_wait_ms')
                 continue
             summary = self._intent_admission_warnings.recover('ownership_row')
             if summary is not None:
@@ -1873,6 +1893,7 @@ class BotOwnership:
         if temporary:
             self.submission_tasks.add(task)
         checkpoint_deadline = None
+        wallet_waited = False
         try:
             if path != ORDER_PATH:
                 return await self._authorize_rest(request)
@@ -1891,12 +1912,19 @@ class BotOwnership:
                             raise SubmissionBlocked('Trading owner changed before final send authorization.')
                         if self._order_recorder() is not recorder:
                             raise SubmissionBlocked('Order recorder changed before final send authorization.')
+                        if wallet_waited:
+                            return await self._authorize_rest(request, waited_for='wallet')
                         if checkpoint_deadline is not None:
-                            return await self._authorize_rest(request, after_checkpoint_wait=True)
+                            return await self._authorize_rest(request, waited_for='checkpoint')
                         return await self._authorize_rest(request)
                 except PositionCheckpointOrderWait as error:
                     # There is a prepared intent, but no durable send yet.
                     checkpoint_deadline = await self._wait_for_position_checkpoint(checkpoint_deadline, error, checkpoint_ready)
+                except MarketReadinessBlocked as error:
+                    if wallet_waited or not error.wallet_rechecks:
+                        raise
+                    wallet_waited = True
+                    await self._wait_for_wallet(error, 'final_wallet_wait_ms')
         finally:
             # Native create tasks retain their original lifetime tracking.
             # A direct caller is retained until its proof has settled, then
@@ -1944,14 +1972,14 @@ class BotOwnership:
         if active_guard() is not self or self.require_owner_connection() is not physical:
             raise CancelNotDispatched('Trading owner changed before cancel authorization.')
 
-    async def _authorize_rest(self, request, *, after_checkpoint_wait=False):
+    async def _authorize_rest(self, request, *, waited_for=None):
         path = urlparse(request.url).path
         if path in CANCEL_PATHS:
             await self._authorize_cancel()
             return None
         if path == ORDER_PATH:
             async with _SendConnection() as lease:
-                return await self._authorize_order(request, lease, after_checkpoint_wait=after_checkpoint_wait)
+                return await self._authorize_order(request, lease, waited_for=waited_for)
         if path not in ACCOUNT_PATHS:
             self.check_owner()
             raise SubmissionBlocked("Unreviewed authenticated exchange mutation is blocked.")
@@ -1994,7 +2022,7 @@ class BotOwnership:
         if recorder is not None:
             recorder.sql_manager.assert_persistence_healthy()
 
-    async def _authorize_order(self, request, lease, *, after_checkpoint_wait):
+    async def _authorize_order(self, request, lease, *, waited_for):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.order_submission_guard import active_guard
 
@@ -2066,7 +2094,9 @@ class BotOwnership:
                             expiry = min(expiry, int(deadline * 1000))
         except (ValueError, TypeError):
             raise SubmissionBlocked("Order request expiration header is invalid.") from None
-        if after_checkpoint_wait and expiry <= int(float(row["database_now"]) * 1000):
+        if waited_for and expiry <= int(float(row["database_now"]) * 1000):
+            if waited_for == 'wallet':
+                raise MarketReadinessBlocked("The unsent quote expired during wallet verification.")
             raise PositionCheckpointOrderWait("The unsent quote expired while waiting for its position checkpoint.")
         headers["expTime"] = str(expiry)
         request.headers = headers.copy()
@@ -2161,7 +2191,11 @@ class BotOwnership:
             message = "MM markets/data/exposure are not jointly ready." + detail
             if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
                 raise MarketDataOrderWait(message)
-            raise MarketReadinessBlocked(message)
+            error = MarketReadinessBlocked(message)
+            if (unsent_maker and getattr(connector, 'name', None) == 'okx'
+                    and reason in ('entry_admission_changed', 'account_balance_unavailable')):
+                error.wallet_rechecks = pending_wallet_rechecks(connector, order.trading_pair)
+            raise error
         if pending_maker and price_recently_rejected(connector, order.trading_pair, order.trade_type, order.price):
             # A sibling may have received a rejection while this quote waited
             # between preparation and the post-throttle native send gate.

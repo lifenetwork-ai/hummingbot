@@ -37,6 +37,28 @@ async def client(*, state=None, **host_attributes):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("environment", "session_id", "visible"), [
+    ("demo", "stopped-session", True),
+    ("live", "stopped-session", False),
+    ("demo", "older-session", False),
+])
+async def test_status_scopes_supervisor_to_process_environment_and_session(monkeypatch, environment, session_id, visible):
+    monkeypatch.setattr("hummingbot.cli.admin_api.process_identity",
+                        lambda _: dict(trading_environment="demo", revision="revision"))
+    scope = dict(order_id="order-1", session_id=session_id)
+    state = dict(bot_id="hummingbot", desired_state="stopped", control_version=8, acknowledged_version=8,
+                 heartbeat_age_s=None, owner_uuid=None,
+                 status=None, mm_session=dict(id="stopped-session", status="stopped", generation=1, step_index=0,
+                                              request=dict(market_mode="spot", profile_id="sideways", duration_seconds=60),
+                                              config_hash="config", profile_id="sideways", anchors={},
+                                              started_at=1000, expires_at=1060, step_expires_at=1060))
+    async with client(state=state, active_order_recovery=(environment, scope)) as (http, _):
+        response = await http.get(ADMIN_PREFIX + "/status")
+        assert response.status == 200
+        assert (await response.json())["order_recovery_supervisor"] == (scope if visible else None)
+
+
+@pytest.mark.asyncio
 async def test_http_command_is_accepted_and_exposes_pending_result():
     async with client() as (http, storage):
         response = await http.post(ADMIN_PREFIX + "/commands", headers={"Idempotency-Key": "key-1"}, json=PAYLOAD)

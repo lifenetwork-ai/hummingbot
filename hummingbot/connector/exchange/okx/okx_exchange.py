@@ -49,6 +49,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
     web_utils = web_utils
     requires_explicit_order_not_found = True
     uses_exchange_ack_timestamp = True
+    _fill_retry_delays = (.25, .5, 1.0, 2.0)
 
     def __init__(self,
                  okx_api_key: str,
@@ -73,6 +74,9 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
         self.account_balance_update_event = asyncio.Event()
+        self._fill_retry = None
+        self._remaining_fill_delays = iter(())
+        self._pending_fill_checks = set()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     async def reconcile_swap_exposure(self, expected):
@@ -310,8 +314,51 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         other_reads = () if confirmation_only else (self._update_order_status,)
         await self._read_account_updates(self._update_all_balances, *other_reads)
 
+    def _cancel_fill_retry(self):
+        if self._fill_retry is not None:
+            self._fill_retry.cancel()
+            self._fill_retry = None
+
+    def _retry_fill_confirmation(self, notifier):
+        self._fill_retry = None
+        if notifier is self._poll_notifier and self._fill_confirmation_pending:
+            notifier.request_refresh(active=self._active_poll_notifier is notifier)
+
+    def resolve_fill_confirmation(self, fill_received_ns, *, scope):
+        # Only the controller's full two-currency check can retire this waiter.
+        # Never clear the shared notifier: a full poll or wallet dispute may own it.
+        key = (fill_received_ns, scope)
+        if key in self._pending_fill_checks:
+            self._pending_fill_checks.remove(key)
+            if not self._pending_fill_checks:
+                self._cancel_fill_retry()
+                self._fill_confirmation_pending = False
+
+    def request_fill_confirmation(self, fill_received_ns, *, scope=None):
+        # A fill can reach us before the signed wallet covers both currencies.
+        # Share one bounded retry sequence across levels and the serial reader.
+        new_fill = fill_received_ns > self._last_confirmation_requested_ns
+        pending = self._fill_confirmation_pending
+        self._pending_fill_checks.add((fill_received_ns, scope))
+        super().request_fill_confirmation(fill_received_ns)
+        if new_fill:
+            self._cancel_fill_retry()
+            self._remaining_fill_delays = iter(self._fill_retry_delays)
+        elif not pending:
+            delay = next(self._remaining_fill_delays, None)
+            if delay is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return  # Synchronous callers retain the ordinary clock poll.
+                self._fill_retry = loop.call_later(delay, self._retry_fill_confirmation, self._poll_notifier)
+
     async def _update_balances(self):
         async with self._balance_read_lock:
+            # Each read consumes one batch. Progress listeners register only
+            # fills still uncovered; requests during I/O belong to the next batch.
+            self._pending_fill_checks.clear()
+            self._cancel_fill_retry()
             self._fill_confirmation_pending = False
             await refresh_account_balances(self, self._api_get(
                 path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))

@@ -21,6 +21,7 @@ class AdminService:
         self.order_recovery_command_token = secrets.token_urlsafe(32)
         self._health_warnings = OperationalWarnings(maximum=2)
         self.revision = os.environ.get('K_REVISION') or os.environ.get('COMMIT_SHA') or 'local'
+        self.active_order_recovery = None
 
     async def engine_health(self, path):
         started = time.monotonic()
