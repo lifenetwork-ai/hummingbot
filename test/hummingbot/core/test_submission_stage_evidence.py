@@ -45,6 +45,27 @@ async def test_admission_timing_accumulates_waits_without_charging_the_held_lock
     assert phase['duration_ms'] == 1112
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation,field', [
+    ('order.admission', 'admission_wallet_wait_ms'), ('order.place', 'final_wallet_wait_ms'),
+])
+async def test_wallet_wait_is_measured_separately_and_cancellation_propagates(monkeypatch, operation, field):
+    now = [1_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    error = gates.MarketReadinessBlocked('entry_admission_changed')
+    error.wallet_rechecks = (asyncio.Event(),)
+    with tracer.span(operation, order='fixture'):
+        waiter = asyncio.create_task(BotOwnership._wait_for_wallet(error, field))
+        await asyncio.sleep(0)
+        now[0] += 75_000_000
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    phase, = tracer.snapshot()['submission_recent']
+    assert phase[field] == 75
+
+
 def test_completed_submission_phases_survive_sql_churn_and_publish_on_watchdog():
     now, records = [10_000_000_000], []
     tracer = EngineDiagnostics(clock=lambda: now[0], emit=records.append, capacity=8)

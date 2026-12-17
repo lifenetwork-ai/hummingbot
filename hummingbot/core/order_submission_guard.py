@@ -78,6 +78,8 @@ class SessionSubmissionBlocked(SubmissionBlocked):
 class MarketReadinessBlocked(SubmissionBlocked):
     """Required market/data/exposure readiness currently prevents submission."""
 
+    wallet_rechecks = ()
+
 
 class MarketDataOrderWait(MarketReadinessBlocked):
     """An unsent managed maker quote needs fresh controller admission."""

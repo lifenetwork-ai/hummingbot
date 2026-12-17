@@ -99,6 +99,7 @@ class _BalanceFault(NamedTuple):
     needs_signed_read: bool
     bounded_private: bool
     private_conflict: _PrivateConflict | None = None
+    signed_confirmation: asyncio.Event | None = None
 
 
 class _BalanceConflict(ValueError):
@@ -121,6 +122,21 @@ def balance_trusted(connector, asset):
     """Faults apply to a single currency or, for unidentified failures, the whole wallet."""
     faults = getattr(connector, 'balance_faults', None)
     return not isinstance(faults, dict) or (None not in faults and asset not in faults)
+
+
+def pending_wallet_rechecks(connector, pair):
+    """Wait only for identifiable private conflicts already awaiting signed proof."""
+    faults = getattr(connector, 'balance_faults', None)
+    if not isinstance(faults, dict) or None in faults:
+        return ()
+    pending = []
+    for asset in pair.split('-'):
+        fault = faults.get(asset)
+        if fault is not None:
+            if not isinstance(fault, _BalanceFault) or fault.private_conflict is None or fault.signed_confirmation is None:
+                return ()
+            pending.append(fault.signed_confirmation)
+    return tuple(pending)
 
 
 def bounded_private_ms(connector, asset):
@@ -155,10 +171,14 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
         connector.frozen_quote_observation = None
     # A later dated fault cannot establish the order of an earlier undated one.
     needs_signed_read = require_signed or not (currency_ms or account_ms) or bool(previous and previous.needs_signed_read)
+    confirmation = previous.signed_confirmation if previous else None
+    if private_conflict and require_signed and confirmation is None:
+        confirmation = asyncio.Event()
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
                                   monotonic_ns(), needs_signed_read,
-                                  bounded_private and (previous is None or previous.bounded_private), private_conflict)
+                                  bounded_private and (previous is None or previous.bounded_private), private_conflict,
+                                  confirmation)
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
@@ -245,6 +265,8 @@ def _confirm_wallet(connector):
                 and snapshot.confirmed_times.get(asset) == conflict.floor_ms):
             connector._resolved_wallet_replays[asset] = (connector.account_balance_observations[asset], conflict)
         del connector.balance_faults[asset]
+        if fault.signed_confirmation is not None:
+            fault.signed_confirmation.set()
 
 
 def account_bindings(connectors):

@@ -100,6 +100,36 @@ async def test_account_after_completion_republishes_only_after_both_cash_assets_
 
 
 @pytest.mark.asyncio
+async def test_signed_wallet_catches_up_to_sell_before_the_next_clock_tick(entry_account):
+    state = entry_account
+    state.executor.config = state.executor.config.model_copy(update={'level_id': 'sell_0', 'side': TradeType.SELL})
+    state.order.trade_type = TradeType.SELL
+    state.controller.config.id = 'maker'
+    state.controller._stops_requested = set()
+    state.controller.logger = MagicMock()
+    await completed_report(state)
+    assert LifeMMController._completed_entry_actions(state.controller) == []
+
+    async def balances(**kwargs):
+        assert not state.controller.executors_update_event.is_set()
+        stamp = '1999' if state.exchange._api_get.await_count == 1 else '2001'
+        rows = [dict(ccy=asset, cashBal='100', availBal='100', frozenBal='0', eq='100', availEq='100', uTime=stamp)
+                for asset in ('LIFE', 'USDT')]
+        return dict(code='0', data=[dict(uTime=stamp, details=rows)])
+
+    state.exchange._api_get = AsyncMock(side_effect=balances)
+    poll = asyncio.create_task(state.exchange._status_polling_loop())
+    try:
+        await asyncio.wait_for(state.controller.executors_update_event.wait(), 2)
+        assert state.exchange._api_get.await_count == 2
+        assert len(LifeMMController._completed_entry_actions(state.controller)) == 1
+        state.strategy.update_executors_info.assert_called_once()
+    finally:
+        poll.cancel()
+        await asyncio.gather(poll, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_spot_sell_trace_distinguishes_late_cash_from_report_publication(entry_account, monkeypatch):
     state = entry_account
     state.executor.config = state.executor.config.model_copy(update={'level_id': 'sell_0', 'side': TradeType.SELL})
