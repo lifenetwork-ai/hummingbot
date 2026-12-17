@@ -269,6 +269,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         super().__init__(config, *args, **kwargs)
         self._executor_progress = asyncio.Event() if config.runtime_config_managed and config.mm_session_id else None
         self._wallet_confirmations = ()
+        self._sell_retention_deadline_ns = None
         if self._executor_progress is not None:
             self.executors_update_event = _ExecutorUpdateEvent(self._executor_progress)
         self._bootstrap = (ListingBootstrap(config.quote_guards, anchor=config.initial_anchor, sideways_range=config.sideways_range,
@@ -925,6 +926,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     @trace_runtime('controller.cycle')
     async def control_task(self):
         self._wallet_confirmations = ()
+        self._sell_retention_deadline_ns = None
         if self._executor_progress is not None:
             self._executor_progress.clear()
             observe_spot_quote_controller(self.config, 'cycle')
@@ -949,6 +951,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                        or not self.processed_data["ready"])
         if unavailable or (not report_ready and not self.exposure_within_caps()
                            and not (self.reduction_enabled and self.reduction_ready())):
+            if not unavailable and self._wait_with_funded_sells():
+                return []
             self._reset_quote_diagnostics()
             reason = self._quote_readiness_reason() or 'inventory_limit'
             trace_reason = ('own_depth_recovering' if self._quote_guard.recovering_own_depth
@@ -976,6 +980,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if remaining > 0:
                 delay = min(delay, remaining)
         if self._wallet_confirmations:
+            if self._sell_retention_deadline_ns is not None:
+                delay = min(delay, max(0, (self._sell_retention_deadline_ns - time.monotonic_ns()) / 1e9))
             # A signed read may finish before the next executor publication.
             # Only wake the loop. The next cycle recomputes funds and guards.
             async with asyncio.TaskGroup() as group:
@@ -1045,6 +1051,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             except (ValueError, ArithmeticError, TypeError):
                 basis_unavailable = True
         if not within_caps:
+            if basis_unavailable and self._wait_with_funded_sells():
+                return []
             inventory_reason = 'inventory_basis_unavailable' if basis_unavailable else 'inventory_limit'
             self._reset_quote_diagnostics()
             readiness = self._quote_readiness_reason()
@@ -1234,6 +1242,61 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         except (ValueError, ArithmeticError, TypeError):
             return False
 
+    def spot_sell_retention_deadline(self):
+        """Only a fully matched, already working Spot SELL ladder can wait for cash proof."""
+        cfg = self.config
+        if (cfg.connector_name != 'okx' or not cfg.runtime_config_managed or not cfg.mm_session_id
+                or self._quote_readiness_reason() or cfg.manual_kill_switch or self.reduction_enabled):
+            return None
+        try:
+            markets = self.market_data_provider.connectors
+            connector = self.market_data_provider.get_connector_with_fallback('okx')
+            if (not isinstance(markets, dict) or markets.get('okx') is not connector or 'okx_perpetual' in markets
+                    or not okx_account_observations.pending_wallet_rechecks(connector, cfg.trading_pair)):
+                return None
+            now = self.market_data_provider.time()
+            matched, venue_ids = set(), set()
+            reserved = Decimal(0)
+            for executor in self.executors_info:
+                if executor.status == RunnableStatus.SHUTTING_DOWN:
+                    return None
+                if not executor.is_active:
+                    continue
+                entry = executor.config
+                if (executor.status != RunnableStatus.RUNNING or executor.is_trading or entry.side != TradeType.SELL
+                        or entry.connector_name != cfg.connector_name or entry.trading_pair != cfg.trading_pair
+                        or executor.id != entry.id or not self._can_prepare_quote(entry)
+                        or not 0 <= now - executor.timestamp < cfg.executor_refresh_time):
+                    return None
+                order = self._acknowledged_entry(connector, entry, executor.custom_info.get('order_ids'))
+                if (order is None or order.current_state != OrderState.OPEN or order.executed_amount_base != 0
+                        or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
+                        or order.exchange_order_id in venue_ids
+                        or connector.in_flight_orders.get(order.client_order_id) is not order
+                        or not self.quote_price_valid(order.price)
+                        or not self.spread_quote_valid(entry.side, order.price, order.amount, level_id=entry.level_id)):
+                    return None
+                matched.add(order.client_order_id)
+                venue_ids.add(order.exchange_order_id)
+                reserved += order.amount
+            if not matched or matched != connector.in_flight_orders.keys():
+                return None
+            base = admission_balance(connector, cfg.trading_pair.split('-')[0], connectors=markets)
+            return base.existing_sell_deadline_ns(connector, reserved, cfg.max_base_inventory)
+        except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError):
+            return None
+
+    def _wait_with_funded_sells(self):
+        deadline = self.spot_sell_retention_deadline()
+        if deadline is None:
+            return False
+        connector = self.market_data_provider.get_connector_with_fallback('okx')
+        self._sell_retention_deadline_ns = deadline
+        self._wallet_confirmations = okx_account_observations.pending_wallet_rechecks(connector, self.config.trading_pair)
+        self._reset_quote_diagnostics()
+        self._quote_reason('account_balance_unavailable')
+        return True
+
     @admission_snapshot()
     def create_actions_proposal(self):
         if self.reduction_enabled:
@@ -1401,7 +1464,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         except (ValueError, ArithmeticError, TypeError) as error:
             self._quote_diagnostics['proposed'] = {'BUY': 0, 'SELL': 0}
             self._quote_diagnostics['error_type'] = type(error).__name__
-            self._quote_reason('proposal_evaluation_unavailable')
+            self._quote_reason('account_balance_unavailable' if str(error) == 'account_balance_unavailable'
+                               else 'proposal_evaluation_unavailable')
             return []
 
     def _prioritize_missing_sides(self, connector, actions, remaining):

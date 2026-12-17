@@ -8,12 +8,14 @@ from typing import NamedTuple
 
 from hummingbot.connector.okx_account_observations import (
     OMITTED_BALANCE,
+    WALLET_RECHECK_WAIT_SECONDS,
     BalanceSnapshot,
     PositionConfirmation,
     balance_trusted,
     bounded_private_ms,
     confirmed_currency_ms,
     currency_after_snapshot,
+    disputed_spot_row,
     live_account_identity,
     request_wallet_recheck,
     shared_account_identity,
@@ -358,6 +360,29 @@ class BalanceVerifier:
         else:
             raise ValueError('account_balance_unavailable')
         return max(inventory, _amount(self.shared().amounts[0]))
+
+    def existing_sell_deadline_ns(self, connector, reserved_base, inventory_cap):
+        """Bound retention of already locked cash. Never credit it to a new order."""
+        if self.trusted or self.selected_peer is not None or not self.present or self.asset == 'USDT':
+            return None
+        conflict = disputed_spot_row(connector, self.asset, self.snapshot)
+        if conflict is None or conflict.native_ms != self.venue_ms:
+            return None
+        start = self.snapshot.read_started_ns
+        deadline = start + int(WALLET_RECHECK_WAIT_SECONDS * 1e9)
+        if not start <= time.monotonic_ns() < deadline:
+            return None
+        private = dict(conflict.amounts)
+        cash, equity = _amount(self.cash), _amount(self.equity)
+        if (cash != _amount(private['cash_balance']) or equity != _amount(private['equity'])
+                or equity != _amount(self.engine_total) or max(cash, equity) > inventory_cap
+                or not 0 < reserved_base <= min(cash, equity)):
+            return None
+        for available, available_equity in ((self.available_cash, self.available_equity),
+                                            (private['available_cash'], private['available_equity'])):
+            if _amount(available) > cash or _amount(available_equity) > equity:
+                return None
+        return deadline
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin

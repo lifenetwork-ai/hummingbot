@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 
 from hummingbot.connector.okx_account_observations import (
+    WALLET_RECHECK_WAIT_SECONDS,
     live_account_identity,
     pending_wallet_rechecks,
     wait_wallet_confirmations,
@@ -91,7 +92,6 @@ MAX_INTENT_BATCH = 10
 MAX_ORDER_RECEIPT_BATCH = 10
 POSITION_CHECKPOINT_ORDER_WAIT_SECONDS = 1.0
 POSITION_CHECKPOINT_ORDER_RECHECK_SECONDS = .1
-WALLET_RECHECK_WAIT_SECONDS = .3
 SHUTDOWN_ORDER_PROOF_CONCURRENCY = 6
 PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY = 10
 SHUTDOWN_TIMEOUT_SECONDS = 8.0

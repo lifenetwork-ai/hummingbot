@@ -384,7 +384,15 @@ class ServiceHost:
                             opening or not controller.reduction_ready(state)):
                         return waiting("exposure_limit")
                 elif not controller.exposure_within_caps():
-                    return waiting("exposure_limit")
+                    if (opening or report_error or len(controllers) != 1
+                            or getattr(strategy, '_is_stop_triggered', False) is True
+                            or self.mm_session.request.market_mode != 'spot'
+                            or controller.spot_sell_retention_deadline() is None):
+                        return waiting("exposure_limit")
+                    # Only the withdrawal decision may keep existing quotes.
+                    # Session admission and native sends still require a verified wallet.
+                    if not retaining_quotes:
+                        return waiting("account_balance_unavailable")
             from hummingbot.strategy_v2.utils.mm_admission import quote_collateral
             pending_quote = Decimal("0")
             for controller in controllers:
@@ -422,9 +430,9 @@ class ServiceHost:
         except Exception:
             return waiting("readiness_check_unavailable")
 
-    def _retain_quotes_during_checkpoint_wait(self, controllers):
+    def _retain_quotes_during_admission_wait(self, controllers):
         reason = self.mm_readiness_reason
-        if (reason not in ('position_checkpoint_pending', 'position_checkpoint_waiting')
+        if (reason not in ('position_checkpoint_pending', 'position_checkpoint_waiting', 'account_balance_unavailable')
                 or self.mm_session.status != 'running'
                 or not controllers or not all(controller.session_admitted for controller in controllers)):
             return False
@@ -1603,7 +1611,7 @@ class ServiceHost:
                 self.phase = "running" if admitted else "waiting_for_mm_readiness"
                 if not admitted:
                     controllers = self._mm_controllers()
-                    if (row["recovery_state"] or {}).get("halt") or not self._retain_quotes_during_checkpoint_wait(controllers):
+                    if (row["recovery_state"] or {}).get("halt") or not self._retain_quotes_during_admission_wait(controllers):
                         for controller in controllers:
                             controller.revoke_session(self.mm_readiness_reason)
                             await controller.send_actions(controller.stop_quote_actions())

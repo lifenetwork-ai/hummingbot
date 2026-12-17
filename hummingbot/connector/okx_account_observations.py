@@ -15,6 +15,7 @@ from hummingbot.connector.okx_scope import OKX_CONNECTORS
 
 OMITTED_BALANCE = (Decimal(0),) * 4
 WALLET_CLOCK_TOLERANCE_MS = 1000
+WALLET_RECHECK_WAIT_SECONDS = .3
 
 
 class PositionConfirmation(NamedTuple):
@@ -101,6 +102,7 @@ class _BalanceFault(NamedTuple):
     private_conflict: _PrivateConflict | None = None
     signed_confirmation: asyncio.Event | None = None
     signed_dispute: bool = False
+    retention_read_ns: int | None = None
 
 
 class _BalanceConflict(ValueError):
@@ -138,6 +140,22 @@ def pending_wallet_rechecks(connector, pair):
                 return ()
             pending.append(fault.signed_confirmation)
     return tuple(pending)
+
+
+def disputed_spot_row(connector, asset, snapshot):
+    """Match the first private conflict to the exact REST read it disputed."""
+    faults = getattr(connector, 'balance_faults', None)
+    if not isinstance(faults, dict) or faults.keys() != {asset} or not isinstance(snapshot, BalanceSnapshot):
+        return None
+    fault = faults[asset]
+    if not isinstance(fault, _BalanceFault) or not fault.retention_read_ns or fault.retention_read_ns != snapshot.read_started_ns:
+        return None
+    conflict = fault.private_conflict
+    if (conflict is None or conflict.reason != 'wallet_signed_conflict'
+            or conflict.native_ms != conflict.floor_ms or conflict.signed_through != snapshot.venue_ms
+            or snapshot.confirmed_times.get(asset) != conflict.native_ms):
+        return None
+    return conflict
 
 
 async def wait_wallet_confirmations(confirmations):
@@ -183,11 +201,14 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     confirmation = previous.signed_confirmation if previous else None
     if signed_dispute and confirmation is None:
         confirmation = asyncio.Event()
+    # A later frame cannot hide an earlier fault or extend the original read.
+    retention_read_ns = (connector.balance_snapshot.read_started_ns
+                         if previous is None and signed_dispute and private_conflict and connector.name == 'okx' else None)
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
                                   monotonic_ns(), needs_signed_read,
                                   bounded_private and (previous is None or previous.bounded_private), private_conflict,
-                                  confirmation, signed_dispute)
+                                  confirmation, signed_dispute, retention_read_ns)
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
