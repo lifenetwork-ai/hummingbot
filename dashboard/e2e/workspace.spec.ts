@@ -168,7 +168,7 @@ test('receipt inspection keeps processing success separate from business outcome
   await expect(details.getByText('Reconciliation result: Mismatch', { exact: true })).toBeVisible()
   await page.getByTitle('recovery: review-inspect').click()
   await expect(details.getByText('Receipt progress: succeeded', { exact: true })).toBeVisible()
-  await expect(details.getByText('Backend has not confirmed recoverable.', { exact: true })).toBeVisible()
+  await expect(details.getByText('Recovery eligibility not confirmed.', { exact: true })).toBeVisible()
   await expect(details.getByText('Recovered per receipt.', { exact: true })).toHaveCount(0)
   await page.getByTitle('recovery: reset-inspect').click()
   await expect(details.getByText('Recovered per receipt.', { exact: true })).toBeVisible()

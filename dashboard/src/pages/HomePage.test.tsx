@@ -133,6 +133,8 @@ describe('HomePage (Overview)', () => {
 
     // Zone 1 — unified command & mandate strip
     expect(screen.getByRole('heading', { name: 'Current operation' })).toBeInTheDocument()
+    const refresh = screen.getByRole('button', { name: /Refresh overview data/ })
+    expect(refresh).toHaveAccessibleName(expect.stringContaining(refresh.textContent))
     expect(screen.getByRole('button', { name: /fixed_tight/i })).toBeInTheDocument()
     expect(screen.getByText(/Guards:/)).toBeInTheDocument()
 

@@ -86,7 +86,7 @@ function FreshnessRefreshPill({
         type="button"
         onClick={onRefresh}
         disabled={refreshing}
-        aria-label="Refresh overview data"
+        aria-label={`${text} — Refresh overview data`}
         title={tooltip}
         className={cn(
           'inline-flex min-h-[30px] items-center gap-1.5 rounded-pill border px-2.5 py-0.5 font-mono text-2xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action disabled:opacity-70',
