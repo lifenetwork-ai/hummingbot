@@ -9,6 +9,7 @@ import { DailyRangeFilterBar } from '../features/statistics/DailyRangeFilterBar'
 import { DailySummaryMetrics } from '../features/statistics/DailySummaryMetrics'
 import { DailyVolumeChart } from '../features/statistics/DailyVolumeChart'
 import { Badge } from '../shared/components/Badge'
+import { Banner } from '../shared/components/Banner'
 import { MotionPage } from '../shared/motion/MotionPage'
 
 export function DailyStatisticsPage() {
@@ -26,6 +27,10 @@ export function DailyStatisticsPage() {
   const data = report.daily.data
   const balances = data?.balances ?? []
   const isStale = report.presentation === 'updating'
+  const isFresh = report.presentation === 'available'
+  const formattedObserved = report.observedAt && Number.isFinite(Date.parse(report.observedAt))
+    ? new Date(report.observedAt).toLocaleTimeString('en-GB')
+    : report.observedAt
 
   return (
     <MotionPage>
@@ -35,26 +40,43 @@ export function DailyStatisticsPage() {
         <section aria-labelledby="daily-trading-report" className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 id="daily-trading-report" className="text-lg font-bold text-app-text">Daily trading report</h2>
-            <Badge tone="neutral" className="gap-1">
-              <Globe size={13} aria-hidden="true" />
-              <span>Reporting timezone: {report.reportingTimezone ?? 'Unverified'}</span>
-            </Badge>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                tone={isFresh ? 'success' : isStale ? 'warning' : 'neutral'}
+                size="sm"
+                className="gap-1.5 font-mono tabular-nums"
+                title={report.observedAt ? `Observed at ${report.observedAt} (${report.presentation})` : `Status: ${report.presentation}`}
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
+                <span>
+                  {isFresh && formattedObserved
+                    ? `Live · ${formattedObserved}`
+                    : isStale
+                      ? `Updating${report.retryAfterSeconds !== null ? ` · retry after ${report.retryAfterSeconds} seconds` : ''}`
+                      : formattedObserved
+                        ? `Observed · ${formattedObserved}`
+                        : 'Awaiting data'}
+                </span>
+              </Badge>
+              <Badge tone="neutral" size="sm" className="gap-1">
+                <Globe size={12} aria-hidden="true" />
+                <span>Reporting timezone: {report.reportingTimezone ?? 'Unverified'}</span>
+              </Badge>
+            </div>
           </div>
 
           {!report.validation.valid && <p role="alert" className="mb-4 text-sm text-app-danger">Invalid date range: {report.validation.reason}</p>}
           {report.daily.error && <p role="alert" className="mb-4 text-sm text-app-danger">Could not load the report. {report.daily.error.message}</p>}
-          <p className="mb-3 text-xs text-app-muted">Observed: {report.observedAt ?? 'None yet'} · retry after {report.retryAfterSeconds ?? '—'} seconds · {report.presentation}</p>
           {/* Stale notice if updating */}
           {isStale && (
-            <div className="mb-6 rounded-card border border-app-warning/30 bg-app-warning/10 p-3.5 text-xs text-app-warning flex items-start gap-2.5">
-              <Clock size={16} aria-hidden="true" className="mt-0.5 shrink-0" />
-              <div>
-                <strong>Statistics updating:</strong>
-                <p className="mt-0.5 text-app-text">
-                  The server is re-aggregating historical data from the database. The data shown below is the latest valid cached copy.
-                </p>
-              </div>
-            </div>
+            <Banner
+              variant="warning"
+              size="sm"
+              icon={Clock}
+              title="Statistics updating:"
+              description="The server is re-aggregating historical data from the database. The data shown below is the latest valid cached copy."
+              className="mb-6"
+            />
           )}
 
           {/* Date Filter Bar */}

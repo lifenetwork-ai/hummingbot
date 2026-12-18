@@ -17,6 +17,7 @@ type DialogProps = PropsWithChildren<{
   footer?: ReactNode
   className?: string
   placement?: 'center' | 'right'
+  closeLabel?: string
 }>
 
 export function Dialog({
@@ -27,6 +28,7 @@ export function Dialog({
   footer,
   className,
   placement = 'center',
+  closeLabel = 'Close',
   children,
 }: DialogProps) {
   const titleId = useId()
@@ -117,7 +119,7 @@ export function Dialog({
         >
           <h2
             id={titleId}
-            className="font-heavy text-2xl font-extrabold tracking-[-0.035em] text-balance"
+            className="font-heavy text-xl font-bold tracking-tight text-app-text text-balance"
           >
             {title}
           </h2>
@@ -125,8 +127,8 @@ export function Dialog({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
-            className="grid h-10 w-10 shrink-0 place-items-center rounded-button text-app-muted transition-[background-color,color,transform] hover:bg-app-surface-muted hover:text-app-text active:scale-[0.96]"
+            aria-label={closeLabel}
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-button text-app-muted transition-[background-color,color,transform] hover:bg-app-surface-muted hover:text-app-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action active:scale-[0.96]"
           >
             <X size={17} />
           </button>
@@ -141,7 +143,7 @@ export function Dialog({
           {description ? (
             <p
               id={descriptionId}
-              className="mb-5 text-sm leading-6 text-app-muted"
+              className="mb-4 text-xs leading-5 text-app-muted"
             >
               {description}
             </p>

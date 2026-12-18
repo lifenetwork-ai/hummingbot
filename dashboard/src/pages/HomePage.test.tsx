@@ -131,22 +131,24 @@ describe('HomePage (Overview)', () => {
 
     render(<HomePage />)
 
-    // Vùng 2 — mandate bar
-    expect(screen.getByText('Assigned mandate')).toBeInTheDocument()
+    // Zone 1 — unified command & mandate strip
+    expect(screen.getByRole('heading', { name: 'Current operation' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /fixed_tight/i })).toBeInTheDocument()
+    expect(screen.getByText(/Guards:/)).toBeInTheDocument()
 
-    // KPI strip — target/actual pairs
-    expect(screen.getByText('Own spread vs planned width')).toBeInTheDocument()
-    expect(screen.getByText('Eligible coverage (two-sided)')).toBeInTheDocument()
-    expect(screen.getByText('Net position & PnL')).toBeInTheDocument()
+    // Zone 2 — visual liquidity card (spread bullet + inline 30m coverage)
+    expect(screen.getByText('LIFE-USDT')).toBeInTheDocument()
+    expect(screen.getByText('Own spread / target')).toBeInTheDocument()
+    expect(screen.getByText('30m eligible coverage')).toBeInTheDocument()
+
+    // Zone 3 — visual capital, inventory & risk bento
     expect(screen.getByText('Trading balances')).toBeInTheDocument()
+    expect(screen.getByText('Positions & inventory')).toBeInTheDocument()
+    expect(screen.getByText('Risk limits')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'View balances →' }))
     expect(screen.getByRole('dialog', { name: 'Account balances' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Close' }))
 
-    // Vùng 3 — liquidity verdict per market; vùng 4 — capital & risk; vùng 5 — assessment & actions
-    expect(screen.getByText('LIFE-USDT')).toBeInTheDocument()
-    expect(screen.getByText('Positions & inventory')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Current operation' })).toBeInTheDocument()
     expect(screen.queryByText('Adjust configuration')).not.toBeInTheDocument()
 
     // Risk guards dialog: opens only on purpose — no rule is shown on the page itself

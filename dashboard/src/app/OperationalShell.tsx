@@ -35,9 +35,9 @@ export function OperationalShell() {
     notify.loading('Submitting stop command...', { id: 'shell-stop' })
     try {
       await stopControl.stop()
-      notify.success('Stop command submitted successfully', {
+      notify.info('Stop receipt received — completion not yet verified', {
         id: 'shell-stop',
-        description: 'Positions remain intact; bot is cancelling open orders.',
+        description: 'Positions remain open; track receipt and exchange observations to verify order cancellation.',
       })
     }
     catch (error) {

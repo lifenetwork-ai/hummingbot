@@ -217,7 +217,7 @@ describe('LiquidityVerdictCard eligible coverage', () => {
         mode="operator"
       />,
     )
-    fireEvent.click(screen.getByRole('button', { name: /coverage details/i }))
+    // Proportional aggregate is visible directly inline without expanding an accordion
     expect(screen.queryByRole('img', { name: '30-minute status timeline' })).not.toBeInTheDocument()
     expect(screen.getByRole('img', { name: 'Proportional coverage time breakdown' })).toBeInTheDocument()
     expect(screen.getByText('Time totals, not a minute-by-minute timeline')).toBeInTheDocument()
@@ -265,10 +265,33 @@ describe('LiquidityVerdictCard eligible coverage', () => {
         mode="foundation"
       />,
     )
-    fireEvent.click(screen.getByRole('button', { name: /coverage details/i }))
     expect(screen.queryByRole('img', { name: '30-minute status timeline' })).not.toBeInTheDocument()
     expect(screen.getByRole('img', { name: 'Proportional coverage time breakdown' })).toBeInTheDocument()
     expect(screen.getByText('(50.0%)')).toBeInTheDocument()
+  })
+
+  it('plots working orders on the price-axis tick strip around mid when snapshot orders are provided', () => {
+    render(
+      <LiquidityVerdictCard
+        markets={[market({ bestBid: '0.04196', bestAsk: '0.04204', spreadActualBps: 19.05, spreadTargetBps: 25 })]}
+        mode="foundation"
+        ordersByMarket={{
+          spot: [
+            { side: 'BUY', price: '0.04196', remaining_quantity: '1000', remaining_notional: '41.96', order_type: 'LIMIT_MAKER', state: 'OPEN' },
+            { side: 'SELL', price: '0.04204', remaining_quantity: '1000', remaining_notional: '42.04', order_type: 'LIMIT_MAKER', state: 'OPEN' },
+          ],
+        }}
+      />,
+    )
+    expect(screen.getByRole('group', { name: /Working order positions around mid price/i })).toBeInTheDocument()
+    const buyTick = screen.getByRole('button', { name: /BUY @ 0\.04196/i })
+    expect(buyTick).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(buyTick)
+    expect(buyTick).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Unpin order detail' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Unpin order detail' }))
+    expect(buyTick).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: /SELL @ 0\.04204/i })).toBeInTheDocument()
   })
 
   it('uses full width when a single market is present', () => {

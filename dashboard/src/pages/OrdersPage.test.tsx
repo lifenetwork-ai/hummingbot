@@ -6,6 +6,8 @@ import { OrdersPage } from './OrdersPage'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children, to, hash }: { children: ReactNode; to: string; hash: string }) => <a href={`${to}#${hash}`}>{children}</a>,
+  useSearch: () => ({}),
+  useNavigate: () => vi.fn(),
 }))
 
 describe('OrdersPage', () => {

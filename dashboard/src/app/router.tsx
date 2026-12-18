@@ -33,6 +33,15 @@ const ordersRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/orders',
   component: OrdersPage,
+  validateSearch: (search: Record<string, unknown>): {
+    tab?: 'working' | 'recorded' | 'fills'
+    market?: 'all' | 'spot' | 'perpetual'
+    state?: 'all' | 'open' | 'closed'
+  } => ({
+    tab: search.tab === 'working' || search.tab === 'recorded' || search.tab === 'fills' ? search.tab : undefined,
+    market: search.market === 'all' || search.market === 'spot' || search.market === 'perpetual' ? search.market : undefined,
+    state: search.state === 'all' || search.state === 'open' || search.state === 'closed' ? search.state : undefined,
+  }),
 })
 
 const activityRoute = createRoute({

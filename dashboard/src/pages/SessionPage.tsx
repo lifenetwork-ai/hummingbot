@@ -43,9 +43,21 @@ export function SessionPage() {
   useEffect(() => {
     if (step === 'tracker' && receipt.data?.status === 'succeeded'
       && (receipt.data.action === 'start' || receipt.data.action === 'switch')) {
+      const actionLabel = receipt.data.action === 'switch'
+        ? 'Switch command completed — check Overview for live quotes'
+        : 'Start command completed — check Overview for live quotes'
+      const profileHint = draftConfig?.selection === 'random'
+        ? 'Random profile cycle requested; verify live quotes on Overview.'
+        : draftConfig?.profileId
+          ? `Profile ${draftConfig.profileId} requested; verify live quotes on Overview.`
+          : 'Verify live quotes on Overview.'
+      notify.info(actionLabel, {
+        id: 'session-submit',
+        description: profileHint,
+      })
       void navigate({ to: '/', replace: true })
     }
-  }, [step, receipt.data?.status, receipt.data?.action, navigate])
+  }, [step, receipt.data?.status, receipt.data?.action, draftConfig?.selection, draftConfig?.profileId, navigate])
   const currentControlVersion = context.controlVersion
   const reportError = (error: unknown) => error instanceof Error ? error.message : 'Could not verify the outcome of the operation.'
   const handleReview = (action: 'start' | 'switch', draft: SessionDraftConfig) => {
@@ -78,7 +90,7 @@ export function SessionPage() {
     }
   }
   const retry = async (stop = false) => {
-    notify.info('Retrying the command with the same Idempotency Key...', { id: 'session-retry' })
+    notify.info('Retrying the previous command...', { id: 'session-retry' })
     try {
       if (stop) await control.retryStop()
       else { await control.retryPending(); setStep('tracker') }

@@ -76,14 +76,28 @@ export function OperationalDiagnosticsCard({ diagnostics, processDiagnostics, cl
   const terminalIncidentIds = new Set(terminalIncidents.map((incident) => `${incident.scope}\0${incident.reason_code}\0${incident.first_seen_at}`))
   const otherIncidents = (service.evidence?.incidents ?? []).filter((incident) =>
     !terminalIncidentIds.has(`${incident.scope}\0${incident.reason_code}\0${incident.first_seen_at}`))
+  const incidentCount = terminalIncidents.length + otherIncidents.length
+  const hasDiagWarning = incidentCount > 0 || outflow.waitingForTerminalVerification || Boolean(processDiagnostics) || service.observation === 'stale'
   return (
-    <Surface className={className ?? 'p-4 md:p-5'} aria-label="Troubleshooting details">
+    <Surface className={className ?? 'px-4 py-3 md:px-5'} aria-label="Troubleshooting details">
       <details className="group/diagnostics">
-        <summary className="flex min-h-11 cursor-pointer list-none flex-wrap items-center gap-2 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action [&::-webkit-details-marker]:hidden">
+        <summary className="flex min-h-10 cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action [&::-webkit-details-marker]:hidden">
           <Activity size={16} className="text-app-action" aria-hidden="true" />
-          <h3 className="text-base font-bold text-app-text">Troubleshooting details</h3>
-          <span className="text-2xs text-app-muted">Supporting evidence — not trading permission or live liquidity</span>
-          <ChevronDown size={16} className="ml-auto shrink-0 text-app-muted group-open/diagnostics:rotate-180" aria-hidden="true" />
+          <h3 className="text-sm font-bold text-app-text">Troubleshooting details</h3>
+          <span className="inline-flex items-center gap-1.5 text-2xs text-app-muted">
+            <span
+              className={hasDiagWarning ? 'h-2 w-2 rounded-full bg-app-warning' : service.observation === 'fresh' ? 'h-2 w-2 rounded-full bg-app-success' : 'h-2 w-2 rounded-full bg-app-muted/50'}
+              aria-hidden="true"
+            />
+            {incidentCount > 0
+              ? `${incidentCount} active ${incidentCount === 1 ? 'incident' : 'incidents'}`
+              : outflow.waitingForTerminalVerification
+                ? `${outflow.pendingTerminalOrders} Spot BUY pending verification`
+                : service.evidence?.phase
+                  ? `Service: ${service.evidence.phase}`
+                  : 'Supporting evidence'}
+          </span>
+          <ChevronDown size={16} className="ml-auto shrink-0 text-app-muted transition-transform group-open/diagnostics:rotate-180" aria-hidden="true" />
         </summary>
 
         {/* Service phase & incidents */}

@@ -48,7 +48,10 @@ export function SessionCountdownRing({ remainingSeconds, totalSeconds, observedA
   const hours = Math.floor(remaining / 3600)
   const minutes = Math.floor((remaining % 3600) / 60)
   const seconds = Math.floor(remaining % 60)
-  const center = hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`
+  const compactRing = size < 56
+  const center = compactRing
+    ? (hours > 0 ? `${hours}h${pad(minutes)}` : `${Math.ceil(remaining / 60)}m`)
+    : (hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`)
 
   const radius = 30
   const circumference = 2 * Math.PI * radius
@@ -60,7 +63,7 @@ export function SessionCountdownRing({ remainingSeconds, totalSeconds, observedA
       style={{ width: size, height: size }}
       role="img"
       aria-label={`Session time remaining ${formatDuration(remaining)}${totalSeconds ? ` of ${formatDuration(totalSeconds)}` : ''}`}
-      title={`${formatDuration(remaining)} remaining${totalSeconds ? ` of ${formatDuration(totalSeconds)}` : ''}${remaining <= 0 ? ' · waiting for backend to confirm end' : ''}`}
+      title={`${formatDuration(remaining)} remaining${totalSeconds ? ` of ${formatDuration(totalSeconds)}` : ''}${remaining <= 0 ? ' · waiting for session end confirmation' : ''}`}
     >
       <svg viewBox="0 0 68 68" className="h-full w-full -rotate-90">
         <circle cx="34" cy="34" r={radius} className="text-app-border" stroke="currentColor" strokeWidth="5" fill="transparent" />
@@ -74,7 +77,7 @@ export function SessionCountdownRing({ remainingSeconds, totalSeconds, observedA
         />
       </svg>
       <div className="absolute inset-0 flex items-center justify-center">
-        <span className={cn('font-mono font-bold tabular-nums', center.length > 5 ? 'text-2xs' : 'text-sm', 'leading-none', low ? 'text-app-warning' : 'text-app-text')}>
+        <span className={cn('font-mono font-bold tabular-nums leading-none', compactRing || center.length > 5 ? 'text-2xs' : 'text-sm', low ? 'text-app-warning' : 'text-app-text')}>
           {center}
         </span>
       </div>

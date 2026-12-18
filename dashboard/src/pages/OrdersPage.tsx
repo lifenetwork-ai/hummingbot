@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Link } from '@tanstack/react-router'
+import { useEffect, useState } from 'react'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { useOrderDetail, useOrders, useFills } from '../features/history/useHistoryQueries'
 import { FillsTable } from '../features/orders/FillsTable'
 import { OrderDetailDrawer } from '../features/orders/OrderDetailDrawer'
@@ -18,9 +18,42 @@ const orderTabs: { id: OrdersTab; label: string }[] = [
 ]
 
 export function OrdersPage() {
-  const [activeTab, setActiveTab] = useState<OrdersTab>('working')
-  const [filters, setFilters] = useState<OrderFilters>({ market: 'all', state: 'all' })
+  const search = useSearch({ strict: false })
+  const navigate = useNavigate()
+  const urlTab: OrdersTab = search.tab === 'recorded' || search.tab === 'fills' ? search.tab : 'working'
+  const urlMarket: OrderFilters['market'] = search.market === 'spot' || search.market === 'perpetual' ? search.market : 'all'
+  const urlState: OrderFilters['state'] = search.state === 'open' || search.state === 'closed' ? search.state : 'all'
+
+  const [activeTab, setActiveTab] = useState<OrdersTab>(urlTab)
+  const [filters, setFilters] = useState<OrderFilters>({ market: urlMarket, state: urlState })
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
+
+  useEffect(() => { setActiveTab(urlTab) }, [urlTab])
+  useEffect(() => { setFilters({ market: urlMarket, state: urlState }) }, [urlMarket, urlState])
+
+  const syncUrl = (nextTab: OrdersTab, nextFilters: OrderFilters) => {
+    void navigate({
+      to: '/orders',
+      replace: true,
+      search: {
+        tab: nextTab === 'working' ? undefined : nextTab,
+        market: nextFilters.market === 'all' ? undefined : nextFilters.market,
+        state: nextTab === 'recorded' && nextFilters.state !== 'all' ? nextFilters.state : undefined,
+      },
+    })
+  }
+
+  const handleSelectTab = (nextTab: OrdersTab) => {
+    setSelectedOrderId(null)
+    setActiveTab(nextTab)
+    syncUrl(nextTab, filters)
+  }
+
+  const handleFiltersChange = (nextFilters: OrderFilters) => {
+    setSelectedOrderId(null)
+    setFilters(nextFilters)
+    syncUrl(activeTab, nextFilters)
+  }
 
   const ordersQuery = useOrders({ query: {
     market: filters.market,
@@ -51,7 +84,7 @@ export function OrdersPage() {
                 key={id}
                 type="button"
                 aria-pressed={activeTab === id}
-                onClick={() => { setSelectedOrderId(null); setActiveTab(id) }}
+                onClick={() => handleSelectTab(id)}
                 className={cn(
                   'min-h-11 border-b-2 px-1 text-left text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action sm:px-2',
                   activeTab === id
@@ -78,7 +111,7 @@ export function OrdersPage() {
           <OrderFiltersBar
             filters={filters}
             showState={activeTab === 'recorded'}
-            onFiltersChange={(next) => { setSelectedOrderId(null); setFilters(next) }}
+            onFiltersChange={handleFiltersChange}
           />
         </div>
 

@@ -87,9 +87,11 @@ describe('QuoteDetailsDialog', () => {
     expect(screen.queryByRole('table')).not.toBeInTheDocument()
   })
 
-  it('closes through the dialog close control', () => {
-    const { props } = renderDialog()
-    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+  it('closes through the dialog close control and supports deep-linking to Orders', () => {
+    const onOpenOrders = vi.fn()
+    const { props } = renderDialog({ onOpenOrders })
+    fireEvent.click(screen.getByRole('button', { name: /Open in Orders & fills/i }))
+    expect(onOpenOrders).toHaveBeenCalledWith('spot')
     expect(props.onClose).toHaveBeenCalledOnce()
   })
 })

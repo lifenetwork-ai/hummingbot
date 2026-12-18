@@ -113,26 +113,35 @@ export function AccountBalancesPanel({ open, onClose, source, onRefresh, changes
   )
 }
 
+function formatSnapshotTime(iso?: string | null): string | null {
+  if (!iso) return null
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms)
+    ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(ms))
+    : iso
+}
+
 function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, 'source' | 'onRefresh' | 'onClose'> & { viewMode: 'visual' | 'table' }) {
   const accounts = source.data?.accounts ?? []
+  const formattedSnapshot = formatSnapshotTime(source.data?.server_time)
   return (
     <>
       {/* Top Snapshot / Refresh inline trigger */}
-      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-app-muted">
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-app-muted">
         <button
           type="button"
           aria-label={source.refreshing ? 'Refreshing…' : 'Refresh'}
           disabled={source.refreshing}
           onClick={() => { void onRefresh() }}
           className="inline-flex min-h-8 items-center gap-2 rounded-sm text-xs text-app-muted transition-colors hover:text-app-action disabled:opacity-60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action"
-          title="Click to refresh balances snapshot"
+          title={source.data?.server_time ? `Click to refresh balances snapshot (${source.data.server_time})` : 'Click to refresh balances snapshot'}
         >
           <RefreshCw size={13} className={cn(source.refreshing && 'animate-spin text-app-action')} aria-hidden="true" />
           <span>
             {source.refreshing
               ? 'Refreshing snapshot…'
-              : source.data?.server_time
-                ? `Snapshot: ${source.data.server_time}`
+              : formattedSnapshot
+                ? `Snapshot: ${formattedSnapshot}`
                 : 'Snapshot time unavailable (click to refresh)'}
           </span>
         </button>
@@ -162,16 +171,16 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                     const stale = source.phase !== 'ready' || !source.data?.owner_available || balance.stale || !balance.present_in_latest_snapshot
                     const m = computeBalanceMetrics(balance)
                     const cashSegments = [
-                      { key: 'avail', fraction: m.cashAvailRatio, label: `Available: ${formatQuantityForDisplay(balance.available_cash)}`, colorClass: 'bg-emerald-500' },
-                      { key: 'frozen', fraction: m.cashFrozenRatio, label: `Cash less available: ${formatQuantityForDisplay(String(m.frozenCash))}`, colorClass: 'bg-emerald-600/60' },
+                      { key: 'avail', fraction: m.cashAvailRatio, label: `Available: ${formatQuantityForDisplay(balance.available_cash)}`, colorClass: 'bg-app-success' },
+                      { key: 'frozen', fraction: m.cashFrozenRatio, label: `Cash less available: ${formatQuantityForDisplay(String(m.frozenCash))}`, colorClass: 'bg-app-warning', hatched: true },
                     ]
                     const equitySegments = [
-                      { key: 'availEq', fraction: m.eqAvailRatio, label: `Available equity: ${formatQuantityForDisplay(balance.available_equity)}`, colorClass: 'bg-sky-500' },
-                      { key: 'margin', fraction: m.eqMarginRatio, label: `Equity less available: ${formatQuantityForDisplay(String(m.usedMargin))}`, colorClass: 'bg-sky-600/60' },
+                      { key: 'availEq', fraction: m.eqAvailRatio, label: `Available equity: ${formatQuantityForDisplay(balance.available_equity)}`, colorClass: 'bg-app-action' },
+                      { key: 'margin', fraction: m.eqMarginRatio, label: `Equity less available: ${formatQuantityForDisplay(String(m.usedMargin))}`, colorClass: 'bg-app-accent', hatched: true },
                     ]
 
                     return (
-                      <div key={`${balance.connector}-${balance.currency}`} className="rounded-button border border-app-border bg-app-surface p-3.5 shadow-sm">
+                      <div key={`${balance.connector}-${balance.currency}`} className="rounded-card border border-app-border bg-app-surface p-4">
                         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-app-border/40 pb-2">
                           <div className="flex items-center gap-2">
                             <span className="font-mono text-sm font-bold text-app-text">{balance.currency}</span>

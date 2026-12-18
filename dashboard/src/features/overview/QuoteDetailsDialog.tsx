@@ -1,3 +1,4 @@
+import { ArrowUpRight } from 'lucide-react'
 import { Badge } from '../../shared/components/Badge'
 import { Dialog } from '../../shared/components/Dialog'
 import { formatAmount, formatAssetAmount, formatPrice, pairAssets } from '../../shared/utils/formatters'
@@ -12,6 +13,7 @@ export type QuoteDetailsDialogProps = {
   market: LiquidityMarketView | null
   orders: OverviewModel['markets'][number]['workingOrders']
   observedAt: string | null
+  onOpenOrders?: (market: 'spot' | 'perpetual') => void
 }
 
 function formatObservedAt(value: string | null) {
@@ -83,7 +85,7 @@ function WorkingOrdersTable({ orders, pair }: { orders: WorkingOrder[]; pair: st
   )
 }
 
-export function QuoteDetailsDialog({ open, onClose, market, orders, observedAt }: QuoteDetailsDialogProps) {
+export function QuoteDetailsDialog({ open, onClose, market, orders, observedAt, onOpenOrders }: QuoteDetailsDialogProps) {
   const isObserved = orders !== null && observedAt !== null
   const titleDescription = market?.pair
     ? `${market.market === 'perpetual' ? 'Perpetual' : 'Spot'} ${market.pair}`
@@ -142,9 +144,22 @@ export function QuoteDetailsDialog({ open, onClose, market, orders, observedAt }
             </div>
           )}
 
-          <p className="border-t border-app-border pt-3 text-xs text-app-muted">
-            Source: bot working-order snapshot
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-app-border pt-3 text-xs text-app-muted">
+            <span>Source: bot working-order snapshot</span>
+            {onOpenOrders && (market.market === 'spot' || market.market === 'perpetual') && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose()
+                  onOpenOrders(market.market as 'spot' | 'perpetual')
+                }}
+                className="inline-flex items-center gap-1 rounded font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+              >
+                <span>Open in Orders &amp; fills</span>
+                <ArrowUpRight size={13} aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
       )}
     </Dialog>

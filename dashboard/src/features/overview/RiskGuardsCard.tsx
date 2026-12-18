@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { AlertCircle, AlertTriangle, ChevronDown, Info, ShieldCheck } from 'lucide-react'
 import type { components } from '../../core/api/schema'
 import { quoteSideActivity, type ObservationState, type OverviewModel } from './model'
@@ -31,8 +32,16 @@ function riskStateLabel(state: RiskRuleState): string {
   return 'Unverified'
 }
 
+function statusBadgeTone(current: boolean, blocked: boolean, warn = false): 'neutral' | 'danger' | 'warning' | 'success' {
+  if (!current) return 'neutral'
+  if (blocked) return 'danger'
+  if (warn) return 'warning'
+  return 'success'
+}
+
 /**
- * Risk policy observations. Per-market policy details remain available in an accordion.
+ * Risk policy observations inside the Capital Protection drawer.
+ * Uses a calm, readable typographic scale and optional section filter pills (All / Limits / Policy rules).
  */
 export function RiskGuardsCard({
   status,
@@ -44,6 +53,7 @@ export function RiskGuardsCard({
   positions,
   ruleLimits,
 }: RiskGuardsCardProps) {
+  const [sectionView, setSectionView] = useState<'all' | 'limits' | 'policies'>('all')
   const assessment = assessRiskRules(status, observation, {
     drawdown: risk?.drawdown ?? status?.drawdown,
     spotOutflow: risk?.spotOutflow ?? status?.spot_outflow,
@@ -102,389 +112,379 @@ export function RiskGuardsCard({
       ? `Global Drawdown at ${(drawdownRatio * 100).toFixed(1)}% of limit`
       : null
 
+  const showLimits = Boolean(ruleLimits) && (sectionView === 'all' || sectionView === 'limits')
+  const showPolicies = sectionView === 'all' || sectionView === 'policies'
+
   return (
-    <div className={cn('min-w-0 space-y-4', className)}>
+    <div className={cn('min-w-0 space-y-5', className)}>
       {/* Top Health Status Banner */}
       <div
         className={cn(
-          'rounded-card border p-3.5 transition-colors',
+          'rounded-card border p-4 transition-colors',
           hasViolations
-            ? 'border-app-danger/40 bg-app-danger/10'
+            ? 'border-app-danger/45 bg-app-danger/10'
             : hasWarnings
-              ? 'border-app-warning/40 bg-app-warning/10'
-              : 'border-app-border/40 bg-app-surface-muted/20'
+              ? 'border-app-warning/45 bg-app-warning/10'
+              : 'border-app-border/70 bg-app-surface-muted/35',
         )}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5">
             <span
               className={cn(
-                'flex h-6 w-6 shrink-0 items-center justify-center rounded-full',
+                'flex h-7 w-7 shrink-0 items-center justify-center rounded-full',
                 hasViolations
                   ? 'bg-app-danger/20 text-app-danger'
                   : hasWarnings
                     ? 'bg-app-warning/20 text-app-warning'
-                    : 'bg-app-success/20 text-app-success'
+                    : 'bg-app-success/20 text-app-success',
               )}
             >
               {hasViolations ? (
-                <AlertCircle size={14} />
+                <AlertCircle size={15} aria-hidden="true" />
               ) : hasWarnings ? (
-                <AlertTriangle size={14} />
+                <AlertTriangle size={15} aria-hidden="true" />
               ) : (
-                <ShieldCheck size={14} />
+                <ShieldCheck size={15} aria-hidden="true" />
               )}
             </span>
-            <span className="text-sm font-bold text-app-text">
-              {hasViolations
-                ? `${assessment.violationCount} Policy Violation${assessment.violationCount > 1 ? 's' : ''}`
-                : hasWarnings
-                  ? 'Policy Limit Attention'
-                  : 'All Policies Protected'}
-            </span>
+            <div>
+              <p className="text-sm font-bold text-app-text">
+                {hasViolations
+                  ? `${assessment.violationCount} Policy Violation${assessment.violationCount > 1 ? 's' : ''}`
+                  : hasWarnings
+                    ? 'Policy Limit Attention'
+                    : 'All Policies Protected'}
+              </p>
+              <p className="mt-0.5 text-xs text-app-muted">
+                {`${assessment.checkedCount === 0 ? '—' : assessment.violationCount} ${assessment.violationCount === 1 ? 'violation' : 'violations'} · ${assessment.checkedCount} of ${assessment.totalCount} rules checked · ${assessment.unverifiedCount} unverified`}
+                {isLoading && <span className="sr-only"> Checking observations.</span>}
+              </p>
+            </div>
           </div>
 
           {warningLabel && (
-            <span className="rounded-full bg-app-warning/20 px-2.5 py-0.5 text-xs font-semibold text-app-warning">
+            <Badge tone="warning" size="sm">
               {warningLabel}
-            </span>
+            </Badge>
           )}
         </div>
-
-        <p className="mt-1.5 text-xs font-medium text-app-muted">
-          {`${assessment.checkedCount === 0 ? '—' : assessment.violationCount} ${assessment.violationCount === 1 ? 'violation' : 'violations'} · ${assessment.checkedCount} of ${assessment.totalCount} rules checked · ${assessment.unverifiedCount} unverified`}
-          {isLoading && <span className="sr-only"> Checking observations.</span>}
-        </p>
       </div>
 
+      {/* Section Filter Pills when both Limits & Policy Rules are present */}
       {ruleLimits && (
-        <details className="group rounded-card border border-app-border/40 bg-app-surface-muted/20 p-3" open>
-          <summary className="flex cursor-pointer select-none items-center justify-between text-xs font-bold uppercase tracking-wider text-app-muted hover:text-app-text">
-            <span>Configured limits (limit → current)</span>
-            <ChevronDown size={14} className="shrink-0 transition-transform group-open:rotate-180" />
-          </summary>
-          <div className="mt-3">
-            {ruleLimits}
-          </div>
-        </details>
+        <div className="inline-flex rounded-button border border-app-border bg-app-bg p-0.5 text-xs" role="group" aria-label="Filter capital protection sections">
+          {([
+            ['all', 'All'],
+            ['limits', 'Configured limits'],
+            ['policies', 'Policy rules'],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={sectionView === key}
+              onClick={() => setSectionView(key)}
+              className={cn(
+                'rounded-button px-3 py-1 font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
+                sectionView === key
+                  ? 'bg-app-action text-white'
+                  : 'text-app-muted hover:text-app-text',
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       )}
 
-      <div className="space-y-3">
-        {markets.map((market, index) => {
-          const guard = market.quote_guard
-          const rule = quoteRules[index]!
-          const guardCurrent = rule.state !== 'unverified'
-          const blocked = rule.state === 'blocked'
-          const deviation = guard?.deviation_bps ?? null
-          return (
-            <section
-              key={rule.id}
-              aria-labelledby={`risk-rule-${rule.id}`}
-              className={cn(
-                'rounded-card border p-3.5 transition-colors',
-                blocked
-                  ? 'border-app-danger/40 bg-app-danger/5'
-                  : 'border-app-border/40 bg-app-surface/40'
-              )}
-            >
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                <h3 id={`risk-rule-${rule.id}`} className="min-w-0 break-words text-base font-bold text-app-text">
-                  Rule {index + 1} · {rule.label}
-                </h3>
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-semibold',
-                    !guardCurrent
-                      ? 'bg-app-surface-muted text-app-muted'
-                      : blocked
-                        ? 'bg-app-danger/20 text-app-danger'
-                        : 'bg-app-success/20 text-app-success'
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'h-1.5 w-1.5 shrink-0 rounded-full',
-                      !guardCurrent ? 'bg-app-muted/60' : blocked ? 'bg-app-danger' : 'bg-app-success'
-                    )}
-                    aria-hidden="true"
-                  />
-                  {riskStateLabel(rule.state)}
-                </span>
-              </div>
+      {/* Configured Limits Heatmap Grid */}
+      {showLimits && (
+        <section aria-label="Configured limits" className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-app-muted">
+              Configured limits (limit → current)
+            </h3>
+          </div>
+          {ruleLimits}
+        </section>
+      )}
 
-              {guard ? (
-                <div className="mt-3">
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                    <div className="rounded-md border border-app-border/30 bg-app-surface-muted/30 p-2">
-                      <span className="text-2xs uppercase tracking-wider text-app-muted">Deviation</span>
-                      <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-app-text">
-                        {deviation !== null ? formatSpread(deviation) : '—'}
-                      </p>
-                    </div>
-                    <div className="rounded-md border border-app-border/30 bg-app-surface-muted/30 p-2">
-                      <span className="text-2xs uppercase tracking-wider text-app-muted">Mode</span>
-                      <p className="mt-0.5 font-mono text-sm font-semibold text-app-text">
-                        {guard?.mode ?? 'unknown'}
-                      </p>
-                    </div>
-                    {guard?.detail && (
-                      <div className="col-span-2 rounded-md border border-app-border/30 bg-app-surface-muted/30 p-2 sm:col-span-1">
-                        <span className="text-2xs uppercase tracking-wider text-app-muted">Boundary Detail</span>
-                        <p className="mt-0.5 truncate font-mono text-xs text-app-muted" title={guard.detail}>
-                          {guard.detail}
+      {/* Policy Rules */}
+      {showPolicies && (
+        <div className="space-y-4">
+          {markets.map((market, index) => {
+            const guard = market.quote_guard
+            const rule = quoteRules[index]!
+            const guardCurrent = rule.state !== 'unverified'
+            const blocked = rule.state === 'blocked'
+            const deviation = guard?.deviation_bps ?? null
+            return (
+              <section
+                key={rule.id}
+                aria-labelledby={`risk-rule-${rule.id}`}
+                className={cn(
+                  'rounded-card border p-4 transition-colors',
+                  blocked
+                    ? 'border-app-danger/45 bg-app-danger/5'
+                    : 'border-app-border/70 bg-app-bg/50',
+                )}
+              >
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <h3 id={`risk-rule-${rule.id}`} className="min-w-0 break-words text-sm font-bold text-app-text">
+                    Rule {index + 1} · {rule.label}
+                  </h3>
+                  <Badge tone={statusBadgeTone(guardCurrent, blocked)} size="sm" className="gap-1.5">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
+                    {riskStateLabel(rule.state)}
+                  </Badge>
+                </div>
+
+                {guard ? (
+                  <div className="mt-3 space-y-3">
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                      <div className="rounded-button border border-app-border/50 bg-app-surface p-2.5">
+                        <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">Deviation</span>
+                        <p className="mt-1 font-mono text-sm font-bold tabular-nums text-app-text">
+                          {deviation !== null ? formatSpread(deviation) : '—'}
                         </p>
                       </div>
-                    )}
+                      <div className="rounded-button border border-app-border/50 bg-app-surface p-2.5">
+                        <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">Mode</span>
+                        <p className="mt-1 font-mono text-sm font-semibold text-app-text">
+                          {guard?.mode ?? 'unknown'}
+                        </p>
+                      </div>
+                      {guard?.detail && (
+                        <div className="col-span-2 rounded-button border border-app-border/50 bg-app-surface p-2.5 sm:col-span-1">
+                          <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">Boundary</span>
+                          <p className="mt-1 truncate font-mono text-xs text-app-muted" title={guard.detail}>
+                            {guard.detail}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    <p className="flex items-start gap-2 text-xs leading-5 text-app-muted">
+                      <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
+                      <span>Maximum deviation threshold is not reported; status reflects active blockers only.</span>
+                    </p>
                   </div>
-
-                  <div className="mt-2.5 flex items-start gap-1.5 rounded bg-app-surface-muted/20 px-2.5 py-1.5 text-xs leading-5 text-app-muted">
-                    <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
-                    <span>Maximum deviation threshold is not provided by the backend; the status reflects blockers only.</span>
-                  </div>
-                </div>
-              ) : (
-                <p className="mt-2 text-xs text-app-muted">No quote guard observation for this market.</p>
-              )}
-
-              {rule.reasonCode && (
-                <p className="mt-2 rounded bg-app-danger/10 px-2 py-1 font-mono text-xs font-semibold text-app-danger">
-                  Reported reason: {rule.reasonCode}
-                </p>
-              )}
-            </section>
-          )
-        })}
-
-        {/* Drawdown */}
-        <section
-          aria-labelledby="risk-drawdown-heading"
-          className={cn(
-            'rounded-card border p-3.5 transition-colors',
-            drawdownBlocked
-              ? 'border-app-danger/40 bg-app-danger/5'
-              : isDrawdownWarn
-                ? 'border-app-warning/40 bg-app-warning/5 ring-1 ring-app-warning/30'
-                : 'border-app-border/40 bg-app-surface/40'
-          )}
-        >
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-            <h3 id="risk-drawdown-heading" className="text-base font-bold text-app-text">
-              Rule {markets.length + 1} · Drawdown
-            </h3>
-            <span
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-semibold',
-                !drawdownCurrent
-                  ? 'bg-app-surface-muted text-app-muted'
-                  : drawdownBlocked
-                    ? 'bg-app-danger/20 text-app-danger'
-                    : isDrawdownWarn
-                      ? 'bg-app-warning/20 text-app-warning'
-                      : 'bg-app-success/20 text-app-success'
-              )}
-            >
-              <span
-                className={cn(
-                  'h-1.5 w-1.5 shrink-0 rounded-full',
-                  !drawdownCurrent
-                    ? 'bg-app-muted/60'
-                    : drawdownBlocked
-                      ? 'bg-app-danger'
-                      : isDrawdownWarn
-                        ? 'bg-app-warning'
-                        : 'bg-app-success'
+                ) : (
+                  <p className="mt-2.5 text-xs text-app-muted">No quote guard observation for this market.</p>
                 )}
-                aria-hidden="true"
-              />
-              {riskStateLabel(drawdownRule.state)}
-            </span>
-          </div>
 
-          {drawdownBlocked && (
-            <>
-              <p className="mt-2 break-words text-xs font-semibold text-app-danger">
-                Blocker: {drawdown?.reason_code ?? 'Blocker reported'}
-              </p>
-              {/* Only the Demo drawdown stops have a reviewed re-arm path; other environments stay support-only. */}
-              {(drawdown?.reason_code === 'drawdown_controller_limit' || drawdown?.reason_code === 'drawdown_global_limit') && (
-                <p className="mt-1 rounded bg-app-action/10 px-2 py-1.5 text-xs font-medium text-app-action">
-                  A reviewed re-arm is available for this Demo drawdown stop: Admin → Incident Recovery → Drawdown Re-arm.
-                  Re-arm keeps limits, peaks and history, and leaves trading stopped.
-                </p>
-              )}
-            </>
-          )}
+                {rule.reasonCode && (
+                  <p className="mt-2.5 rounded-button bg-app-danger/10 px-2.5 py-1.5 font-mono text-xs font-semibold text-app-danger">
+                    Reported reason: {rule.reasonCode}
+                  </p>
+                )}
+              </section>
+            )
+          })}
 
-          <ThresholdBar
-            current={drawdownCurrentNum}
-            max={drawdownMaxNum}
-            currentLabel={drawdownCurrent ? formatUsdt(drawdown?.global_drawdown_quote) : '—'}
-            maxLabel={drawdown?.max_global_drawdown_quote ? formatUsdt(drawdown.max_global_drawdown_quote) : null}
-            className="mt-3"
-          />
-
-          <div className="mt-2.5 flex items-start gap-1.5 rounded bg-app-surface-muted/20 px-2.5 py-1.5 text-sm leading-5 text-app-muted">
-            <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
-            <span>Global drawdown uses the covered bot V2 report peak; it does not represent the full exchange account loss.</span>
-          </div>
-
-          {drawdown?.reason_code && !drawdownBlocked && (
-            <p className="mt-1.5 font-mono text-xs text-app-muted">Reported reason: {drawdown.reason_code}</p>
-          )}
-          {drawdownCurrent && drawdown?.enabled === false && (
-            <p className="mt-1.5 text-xs text-app-muted">Policy disabled.</p>
-          )}
-          {!drawdownCurrent && (
-            <p className="mt-1.5 text-xs text-app-muted">Current state unverified.</p>
-          )}
-        </section>
-
-        {/* Spot Outflow */}
-        <section
-          aria-labelledby="risk-outflow-heading"
-          className={cn(
-            'rounded-card border p-3.5 transition-colors',
-            outflowBlocked
-              ? 'border-app-danger/40 bg-app-danger/5'
-              : isOutflowWarn
-                ? 'border-app-warning/40 bg-app-warning/5 ring-1 ring-app-warning/30'
-                : 'border-app-border/40 bg-app-surface/40'
-          )}
-        >
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h3 id="risk-outflow-heading" className="text-base font-bold text-app-text">
-                Rule {markets.length + 2} · Spot Outflow
+          {/* Drawdown */}
+          <section
+            aria-labelledby="risk-drawdown-heading"
+            className={cn(
+              'rounded-card border p-4 transition-colors',
+              drawdownBlocked
+                ? 'border-app-danger/45 bg-app-danger/5'
+                : isDrawdownWarn
+                  ? 'border-app-warning/45 bg-app-warning/5'
+                  : 'border-app-border/70 bg-app-bg/50',
+            )}
+          >
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <h3 id="risk-drawdown-heading" className="text-sm font-bold text-app-text">
+                Rule {markets.length + 1} · Drawdown
               </h3>
-              {isOutflowWarn && (
-                <span className="rounded bg-app-warning/20 px-1.5 py-0.5 text-2xs font-bold text-app-warning">
-                  Near Limit ({Math.round(outflowRatio * 100)}%)
-                </span>
-              )}
+              <Badge tone={statusBadgeTone(drawdownCurrent, drawdownBlocked, isDrawdownWarn)} size="sm" className="gap-1.5">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
+                {riskStateLabel(drawdownRule.state)}
+              </Badge>
             </div>
-            <span
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-semibold',
-                !outflowCurrent
-                  ? 'bg-app-surface-muted text-app-muted'
-                  : outflowBlocked
-                    ? 'bg-app-danger/20 text-app-danger'
-                    : isOutflowWarn
-                      ? 'bg-app-warning/20 text-app-warning'
-                      : 'bg-app-success/20 text-app-success'
-              )}
-            >
-              <span
-                className={cn(
-                  'h-1.5 w-1.5 shrink-0 rounded-full',
-                  !outflowCurrent
-                    ? 'bg-app-muted/60'
-                    : outflowBlocked
-                      ? 'bg-app-danger'
-                      : isOutflowWarn
-                        ? 'bg-app-warning'
-                        : 'bg-app-success'
+
+            {drawdownBlocked && (
+              <div className="mt-2.5 space-y-2">
+                <p className="break-words text-xs font-semibold text-app-danger">
+                  Blocker: {drawdown?.reason_code ?? 'Blocker reported'}
+                </p>
+                {(drawdown?.reason_code === 'drawdown_controller_limit' || drawdown?.reason_code === 'drawdown_global_limit') && (
+                  <p className="rounded-button bg-app-action/10 px-3 py-2 text-xs leading-5 font-medium text-app-action">
+                    A reviewed re-arm is available for this Demo drawdown stop: Admin → Incident Recovery → Drawdown Re-arm.
+                    Re-arm keeps limits, peaks and history, and leaves trading stopped.
+                  </p>
                 )}
-                aria-hidden="true"
-              />
-              {riskStateLabel(outflowRule.state)}
-            </span>
-          </div>
+              </div>
+            )}
 
-          {outflowBlocked && (
-            <p className="mt-2 break-words text-xs font-semibold text-app-danger">
-              Buy restricted: {outflow?.reason_code ?? 'per policy'}
+            <ThresholdBar
+              current={drawdownCurrentNum}
+              max={drawdownMaxNum}
+              currentLabel={drawdownCurrent ? formatUsdt(drawdown?.global_drawdown_quote) : '—'}
+              maxLabel={drawdown?.max_global_drawdown_quote ? formatUsdt(drawdown.max_global_drawdown_quote) : null}
+              className="mt-3"
+            />
+
+            <p className="mt-3 flex items-start gap-2 text-xs leading-5 text-app-muted">
+              <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
+              <span>Global drawdown uses the covered bot V2 report peak; it does not represent the full exchange account loss.</span>
             </p>
-          )}
 
-          <ThresholdBar
-            current={outflowCurrentNum}
-            max={outflowMaxNum}
-            currentLabel={outflowCurrent ? formatUsdt(outflow?.recorded_net_outflow_quote) : '—'}
-            maxLabel={outflow?.policy?.max_net_outflow_quote ? formatUsdt(outflow.policy.max_net_outflow_quote) : null}
-            className="mt-3"
-          />
+            {drawdown?.reason_code && !drawdownBlocked && (
+              <p className="mt-2 font-mono text-xs text-app-muted">Reported reason: {drawdown.reason_code}</p>
+            )}
+            {drawdownCurrent && drawdown?.enabled === false && (
+              <p className="mt-2 text-xs text-app-muted">Policy disabled.</p>
+            )}
+            {!drawdownCurrent && (
+              <p className="mt-2 text-xs text-app-muted">Current state unverified.</p>
+            )}
+          </section>
 
-          <div className="mt-2.5 flex items-start gap-1.5 rounded bg-app-surface-muted/20 px-2.5 py-1.5 text-sm leading-5 text-app-muted">
-            <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
-            <span>Recorded net outflow within the policy window; this is not the remaining allowance.</span>
-          </div>
+          {/* Spot Outflow */}
+          <section
+            aria-labelledby="risk-outflow-heading"
+            className={cn(
+              'rounded-card border p-4 transition-colors',
+              outflowBlocked
+                ? 'border-app-danger/45 bg-app-danger/5'
+                : isOutflowWarn
+                  ? 'border-app-warning/45 bg-app-warning/5'
+                  : 'border-app-border/70 bg-app-bg/50',
+            )}
+          >
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 id="risk-outflow-heading" className="text-sm font-bold text-app-text">
+                  Rule {markets.length + 2} · Spot Outflow
+                </h3>
+                {isOutflowWarn && (
+                  <Badge tone="warning" size="sm">
+                    Near Limit ({Math.round(outflowRatio * 100)}%)
+                  </Badge>
+                )}
+              </div>
+              <Badge tone={statusBadgeTone(outflowCurrent, outflowBlocked, isOutflowWarn)} size="sm" className="gap-1.5">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
+                {riskStateLabel(outflowRule.state)}
+              </Badge>
+            </div>
 
-          {!outflowBlocked && (
-            <p className="mt-1.5 text-xs text-app-muted">
-              {outflowCurrent ? 'Backend permits buying.' : 'Current state unverified.'}
+            {outflowBlocked && (
+              <p className="mt-2.5 break-words text-xs font-semibold text-app-danger">
+                Buy restricted: {outflow?.reason_code ?? 'per policy'}
+              </p>
+            )}
+
+            <ThresholdBar
+              current={outflowCurrentNum}
+              max={outflowMaxNum}
+              currentLabel={outflowCurrent ? formatUsdt(outflow?.recorded_net_outflow_quote) : '—'}
+              maxLabel={outflow?.policy?.max_net_outflow_quote ? formatUsdt(outflow.policy.max_net_outflow_quote) : null}
+              className="mt-3"
+            />
+
+            <p className="mt-3 flex items-start gap-2 text-xs leading-5 text-app-muted">
+              <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
+              <span>Recorded net outflow within the policy window; this is not the remaining allowance.</span>
             </p>
+
+            {!outflowBlocked && (
+              <p className="mt-2 text-xs text-app-muted">
+                {outflowCurrent ? 'Buying permitted per policy.' : 'Current state unverified.'}
+              </p>
+            )}
+          </section>
+
+          {/* Supplemental Market Policies Accordion */}
+          {policies.length > 0 && (
+            <details className="group min-w-0 rounded-card border border-app-border/60 bg-app-surface-muted/25 p-4">
+              <summary className="flex min-h-8 cursor-pointer select-none items-center justify-between gap-3 text-xs font-bold uppercase tracking-wider text-app-muted hover:text-app-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action">
+                <span className="min-w-0 break-words">Supplemental market policy details</span>
+                <ChevronDown size={15} className="shrink-0 transition-transform group-open:rotate-180" aria-hidden="true" />
+              </summary>
+              <p className="mt-1.5 text-xs leading-5 text-app-muted">Additional context only; these details do not add counted rules.</p>
+              <div className="mt-3.5 min-w-0 space-y-4 border-t border-app-border/50 pt-3.5">
+                {policies.map((policy) => {
+                  const inv = policy.inventory
+                  const guard = policy.guard
+                  const buyEvidence = quoteSideActivity(policy.sideEvidence, 'buy')
+                  const sellEvidence = quoteSideActivity(policy.sideEvidence, 'sell')
+                  return (
+                    <div key={`${policy.market}:${policy.pair}`} className="min-w-0 space-y-3 border-b border-app-border/40 pb-4 last:border-0 last:pb-0">
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                        <span className="min-w-0 break-words text-sm font-bold text-app-text">
+                          {policy.pair}
+                          <span className="ml-1.5 text-xs font-normal uppercase text-app-muted">({policy.market} · {policy.connector})</span>
+                        </span>
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <Badge size="sm" tone={policy.observation !== 'fresh' ? 'neutral' : policy.ready ? 'success' : policy.admitted ? 'brand' : 'warning'}>
+                            {policy.observation !== 'fresh' ? 'NO DATA' : policy.ready ? 'Ready' : policy.admitted ? 'Admitted' : 'Not admitted'}
+                          </Badge>
+                          {policy.reason && <Badge size="sm" tone="warning">blocker</Badge>}
+                        </div>
+                      </div>
+
+                      {policy.reason && (
+                        <p className="break-words text-xs leading-5 font-medium text-app-warning">Restriction reason: {policy.reason}</p>
+                      )}
+
+                      {inv && (
+                        <div className="min-w-0 space-y-2 rounded-button border border-app-border/50 bg-app-surface p-3 text-xs text-app-muted">
+                          <p className="break-words font-semibold text-app-text">
+                            Inventory Skew <span className="font-normal text-app-muted">(scope: {inv.scope ?? 'unknown'})</span>
+                          </p>
+                          <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2">
+                            <div className="min-w-0">
+                              <dt className="text-2xs text-app-muted">Base cash</dt>
+                              <dd className="break-all font-mono font-semibold tabular-nums text-app-text">{inv.base_cash ?? '—'}</dd>
+                            </div>
+                            <div className="min-w-0">
+                              <dt className="text-2xs text-app-muted">Cash quote</dt>
+                              <dd className="break-all font-mono font-semibold tabular-nums text-app-text">{inv.cash_quote ? formatUsdt(inv.cash_quote) : '—'}</dd>
+                            </div>
+                            <div className="min-w-0">
+                              <dt className="text-2xs text-app-muted">Buy multiplier</dt>
+                              <dd className="font-mono font-semibold tabular-nums text-app-text">{inv.buy_multiplier ?? '—'}x</dd>
+                            </div>
+                            <div className="min-w-0">
+                              <dt className="text-2xs text-app-muted">Sell multiplier</dt>
+                              <dd className="font-mono font-semibold tabular-nums text-app-text">{inv.sell_multiplier ?? '—'}x</dd>
+                            </div>
+                            {inv.valuation_price && (
+                              <div className="col-span-2 min-w-0">
+                                <dt className="text-2xs text-app-muted">Valuation price</dt>
+                                <dd className="break-all font-mono font-semibold tabular-nums text-app-text">{inv.valuation_price}</dd>
+                              </div>
+                            )}
+                          </dl>
+                          {inv.reason_code && <p className="break-words font-medium text-app-warning">Inventory blocker: {inv.reason_code}</p>}
+                        </div>
+                      )}
+
+                      {guard && (
+                        <div className="break-words text-xs leading-5 text-app-muted">
+                          <span className="font-semibold text-app-text">Quote Guard: </span>
+                          {policy.observation === 'fresh' && guard.ready ? 'ready' : 'unverified'} · Deviation {guard.deviation_bps !== null && guard.deviation_bps !== undefined ? formatSpread(guard.deviation_bps) : '—'} · {guard.mode ?? 'unknown'}
+                          {guard.reason_code && <span className="text-app-warning"> · Blocker: {guard.reason_code}</span>}
+                        </div>
+                      )}
+
+                      {(buyEvidence?.diagnosis || sellEvidence?.diagnosis) && (
+                        <div className="break-words rounded-button bg-app-action/5 px-3 py-2 text-xs leading-5 text-app-muted">
+                          <span className="font-semibold text-app-action">Recommended action: </span>
+                          {buyEvidence?.diagnosis?.next_action && <span>Buy: {buyEvidence.diagnosis.next_action}. </span>}
+                          {sellEvidence?.diagnosis?.next_action && <span>Sell: {sellEvidence.diagnosis.next_action}.</span>}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </details>
           )}
-        </section>
-      </div>
-
-      {/* Market policies accordion */}
-      {policies.length > 0 && (
-        <details className="group mt-2 min-w-0 rounded-card bg-app-surface-muted/30 p-3 sm:p-4">
-          <summary className="flex min-h-10 cursor-pointer select-none items-center justify-between gap-3 text-sm font-semibold text-app-text hover:text-app-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action">
-            <span className="min-w-0 break-words">Supplemental market policy details</span>
-            <ChevronDown size={16} className="shrink-0 transition-transform group-open:rotate-180" />
-          </summary>
-          <p className="mt-1 text-xs leading-5 text-app-muted">Additional context only; these details do not add counted rules.</p>
-          <div className="mt-3 min-w-0 space-y-4 border-t border-app-border/40 pt-3">
-            {policies.map((policy) => {
-              const inv = policy.inventory
-              const guard = policy.guard
-              const buyEvidence = quoteSideActivity(policy.sideEvidence, 'buy')
-              const sellEvidence = quoteSideActivity(policy.sideEvidence, 'sell')
-              return (
-                <div key={`${policy.market}:${policy.pair}`} className="min-w-0 space-y-3 border-b border-app-border/40 pb-4 last:border-0 last:pb-0">
-                  <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
-                    <span className="min-w-0 break-words text-sm font-bold text-app-text">
-                      {policy.pair}
-                      <span className="ml-1.5 break-words font-normal uppercase text-app-muted">({policy.market} · {policy.connector})</span>
-                    </span>
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <Badge size="sm" tone={policy.observation !== 'fresh' ? 'neutral' : policy.ready ? 'success' : policy.admitted ? 'brand' : 'warning'}>
-                        {policy.observation !== 'fresh' ? 'NO DATA' : policy.ready ? 'Ready' : policy.admitted ? 'Admitted' : 'Not admitted'}
-                      </Badge>
-                      {policy.reason && <span className="break-words text-xs text-app-warning">blocker</span>}
-                    </div>
-                  </div>
-
-                  {policy.reason && (
-                    <p className="break-words text-sm leading-5 text-app-warning">Restriction reason: {policy.reason}</p>
-                  )}
-
-                  {inv && (
-                    <div className="min-w-0 space-y-2 text-sm text-app-muted">
-                      <p className="break-words font-semibold text-app-text">Inventory Skew <span className="font-normal text-app-muted">(scope: {inv.scope ?? 'unknown'})</span></p>
-                      <dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
-                        <div className="min-w-0"><dt className="text-xs">Base cash</dt><dd className="break-all font-mono text-app-text">{inv.base_cash ?? '—'}</dd></div>
-                        <div className="min-w-0"><dt className="text-xs">Cash quote</dt><dd className="break-all font-mono text-app-text">{inv.cash_quote ? formatUsdt(inv.cash_quote) : '—'}</dd></div>
-                        <div className="min-w-0"><dt className="text-xs">Buy multiplier</dt><dd className="break-all font-mono text-app-text">{inv.buy_multiplier ?? '—'}x</dd></div>
-                        <div className="min-w-0"><dt className="text-xs">Sell multiplier</dt><dd className="break-all font-mono text-app-text">{inv.sell_multiplier ?? '—'}x</dd></div>
-                        {inv.valuation_price && <div className="min-w-0"><dt className="text-xs">Valuation price</dt><dd className="break-all font-mono text-app-text">{inv.valuation_price}</dd></div>}
-                      </dl>
-                      {inv.reason_code && <p className="break-words text-app-warning">Inventory blocker: {inv.reason_code}</p>}
-                    </div>
-                  )}
-
-                  {guard && (
-                    <div className="break-words text-sm leading-5 text-app-muted">
-                      <span className="font-semibold text-app-text">Quote Guard: </span>
-                      {policy.observation === 'fresh' && guard.ready ? 'ready' : 'unverified'} · Deviation {guard.deviation_bps !== null && guard.deviation_bps !== undefined ? formatSpread(guard.deviation_bps) : '—'} · {guard.mode ?? 'unknown'}
-                      {guard.reason_code && <span className="text-app-warning"> · Blocker: {guard.reason_code}</span>}
-                    </div>
-                  )}
-
-                  {(buyEvidence?.diagnosis || sellEvidence?.diagnosis) && (
-                    <div className="break-words text-sm leading-5 text-app-muted">
-                      <span className="font-semibold text-app-action">Backend guidance: </span>
-                      {buyEvidence?.diagnosis?.next_action && <span>Buy: {buyEvidence.diagnosis.next_action}. </span>}
-                      {sellEvidence?.diagnosis?.next_action && <span>Sell: {sellEvidence.diagnosis.next_action}.</span>}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        </details>
+        </div>
       )}
     </div>
   )

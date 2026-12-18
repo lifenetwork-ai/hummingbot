@@ -1,7 +1,7 @@
-import { AlertCircle, AlertTriangle, CheckCircle2, Loader2, OctagonAlert } from 'lucide-react'
+import { Loader2, OctagonAlert } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { OperationalContextModel } from '../operational-context/context'
-import { notify } from '../../core/feedback/notify'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
 import { Dialog } from '../../shared/components/Dialog'
@@ -29,7 +29,7 @@ export function StopConfirmationDialog({
 
   const stopAvailability = context?.actions.stop
   const isAllowed = stopAvailability?.allowed === true && Boolean(onConfirm)
-  const blockedReason = stopAvailability?.detail || stopAvailability?.reasonCode || 'Stop action not permitted by backend'
+  const blockedReason = stopAvailability?.detail || stopAvailability?.reasonCode || 'Stop action is currently not permitted'
 
   const sessionId = context?.status.data?.observed_session?.id || context?.status.data?.session?.id || '—'
   const controlVersion = context?.controlVersion ?? '—'
@@ -51,10 +51,6 @@ export function StopConfirmationDialog({
         await onConfirm()
       }
       setSuccessNoticed(true)
-      notify.info('Stop receipt received — completion not yet verified', {
-        id: 'stop-confirmation',
-        description: 'Positions remain intact; observe exchange and receipt to verify outcome.',
-      })
       setTimeout(() => {
         onOpenChange(false)
       }, 1500)
@@ -120,30 +116,23 @@ export function StopConfirmationDialog({
 
         {/* Blocked reason banner if not allowed */}
         {!isAllowed && (
-          <div className="rounded-card border border-app-warning/30 bg-app-warning/10 p-3 text-xs text-app-warning flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Action currently blocked:</strong> {blockedReason}
-            </div>
-          </div>
+          <Banner variant="warning" size="sm">
+            <strong>Action currently blocked:</strong> {blockedReason}
+          </Banner>
         )}
 
         {/* Error message */}
         {(error || localError) && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-xs text-app-danger flex items-start gap-2">
-            <AlertCircle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Command submission error:</strong> {error || localError}
-            </div>
-          </div>
+          <Banner variant="error" size="sm">
+            <strong>Command submission error:</strong> {error || localError}
+          </Banner>
         )}
 
         {/* Success confirmation note */}
         {successNoticed && (
-          <div className="rounded-card border border-app-success/30 bg-app-success/10 p-3 text-xs text-app-success flex items-center gap-2">
-            <CheckCircle2 size={16} />
-            <span>Stop receipt received; completion not yet verified. Track progress in the operational context bar.</span>
-          </div>
+          <Banner variant="success" size="sm">
+            Stop receipt received; completion not yet verified. Track progress in the operational context bar.
+          </Banner>
         )}
 
         {/* Modal Actions */}

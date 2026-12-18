@@ -1,80 +1,319 @@
+import { useEffect, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
-import { ArrowUpRight } from 'lucide-react'
+import { ArrowUpRight, Info } from 'lucide-react'
 import { Badge } from '../../shared/components/Badge'
 import { Surface } from '../../shared/components/Surface'
 import { cn } from '../../shared/utils/cn'
-import { formatAssetAmount } from '../../shared/utils/formatters'
+import { formatAmount, formatAssetAmount } from '../../shared/utils/formatters'
 import { BackendGapChip } from './BackendGapChip'
-import { parseAmount } from './parseAmount'
 import { formatPriceForDisplay, formatRiskValueForDisplay, formatUsdtForDisplay } from './formatNumbers'
 import type { DetailMode } from './LiquidityVerdictCard'
+import type { OverviewModel } from './model'
+import { parseAmount } from './parseAmount'
 import type { CapitalRiskView, MandateLimitRow } from './supplement'
+import { AllocationBar, type AllocationSegment } from './visuals/AllocationBar'
 
-function formatRuleIdLabel(ruleId: string): string {
-  const map: Record<string, string> = {
-    drawdown_global: 'Global Drawdown',
-    drawdown_controller: 'Controller Drawdown',
-    spot_outflow: 'Spot Outflow',
-    quote_deviation: 'Quote Deviation',
-    inventory_base: 'Base Inventory',
-    inventory_long: 'Long Position Limit',
-    inventory_short: 'Short Position Limit',
-    inventory_gross: 'Gross Position Limit',
+function formatMarketPrefix(market?: string | null): string | null {
+  if (!market) return null
+  const normalized = market.toLowerCase()
+  if (normalized === 'spot') return 'Spot'
+  if (normalized === 'perpetual' || normalized === 'perp') return 'Perp'
+  return market.charAt(0).toUpperCase() + market.slice(1)
+}
+
+function formatRuleFullLabel(limit: Pick<MandateLimitRow, 'ruleId' | 'market' | 'controllerId'>): string {
+  const marketPrefix = formatMarketPrefix(limit.market)
+  switch (limit.ruleId) {
+    case 'drawdown_global':
+      return 'Global Drawdown'
+    case 'drawdown_controller':
+      return marketPrefix
+        ? `${marketPrefix} Controller Drawdown`
+        : limit.controllerId
+          ? `Controller Drawdown (${limit.controllerId})`
+          : 'Controller Drawdown'
+    case 'spot_outflow':
+      return 'Spot Outflow'
+    case 'quote_deviation':
+      return marketPrefix ? `${marketPrefix} Quote Deviation` : 'Quote Deviation'
+    case 'inventory_base':
+      return marketPrefix ? `${marketPrefix} Base Inventory` : 'Base Inventory'
+    case 'inventory_long':
+      return marketPrefix ? `${marketPrefix} Long Position Limit` : 'Long Position Limit'
+    case 'inventory_short':
+      return marketPrefix ? `${marketPrefix} Short Position Limit` : 'Short Position Limit'
+    case 'inventory_gross':
+      return marketPrefix ? `${marketPrefix} Gross Position Limit` : 'Gross Position Limit'
+    default: {
+      const readable = limit.ruleId
+        .split('_')
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ')
+      return marketPrefix && !readable.toLowerCase().startsWith(marketPrefix.toLowerCase())
+        ? `${marketPrefix} ${readable}`
+        : readable
+    }
   }
-  if (map[ruleId]) return map[ruleId]
-  return ruleId
-    .split('_')
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(' ')
+}
+
+function formatRuleTileLabel(limit: Pick<MandateLimitRow, 'ruleId' | 'market' | 'controllerId'>): string {
+  const marketPrefix = formatMarketPrefix(limit.market)
+  switch (limit.ruleId) {
+    case 'drawdown_global':
+      return 'Global Drawdown'
+    case 'drawdown_controller':
+      return marketPrefix
+        ? `${marketPrefix} Drawdown`
+        : limit.controllerId
+          ? `Drawdown · ${limit.controllerId}`
+          : 'Controller Drawdown'
+    case 'spot_outflow':
+      return 'Spot Outflow'
+    case 'quote_deviation':
+      return marketPrefix ? `${marketPrefix} Quote Dev` : 'Quote Deviation'
+    case 'inventory_base':
+      return marketPrefix ? `${marketPrefix} Inventory` : 'Base Inventory'
+    case 'inventory_long':
+      return marketPrefix ? `${marketPrefix} Long Cap` : 'Long Cap'
+    case 'inventory_short':
+      return marketPrefix ? `${marketPrefix} Short Cap` : 'Short Cap'
+    case 'inventory_gross':
+      return marketPrefix ? `${marketPrefix} Gross Cap` : 'Gross Cap'
+    default:
+      return formatRuleFullLabel(limit)
+  }
+}
+
+function resolveVenueLabel(source?: string | null, connector?: string | null): string {
+  if (source?.startsWith('okx')) return 'OKX'
+  if (connector) return connector.toUpperCase()
+  if (source) {
+    const prefix = source.split('_')[0]
+    if (prefix && prefix !== 'account' && prefix !== 'balance') {
+      return prefix.toUpperCase()
+    }
+  }
+  return 'Exchange'
+}
+
+const ALLOCATION_COLORS = ['bg-app-action', 'bg-app-success', 'bg-app-accent', 'bg-app-warning']
+
+function buildAllocationSegments(
+  view: CapitalRiskView,
+  accounts?: OverviewModel['accounts'],
+): { caption: string; segments: AllocationSegment[] } | null {
+  if (view.portfolio.available) {
+    const p = view.portfolio.value
+    const stale = view.portfolio.stale
+    if (p.assets && p.assets.length > 0) {
+      const items = p.assets
+        .map((asset, index) => {
+          const val = parseAmount(asset.value_usdt) ?? 0
+          return {
+            key: asset.asset,
+            fraction: val,
+            label: `${asset.asset} · ${formatUsdtForDisplay(asset.value_usdt) ?? asset.value_usdt} USDT`,
+            colorClass: ALLOCATION_COLORS[index % ALLOCATION_COLORS.length],
+            hatched: stale,
+          }
+        })
+        .filter((seg) => seg.fraction > 0)
+      if (items.length > 0) {
+        return { caption: stale ? 'Asset mix (stale valuation)' : 'Asset mix (USDT valuation)', segments: items }
+      }
+    }
+    const raw = [
+      { key: 'usdt', label: 'USDT', val: parseAmount(p.usdt) ?? 0, colorClass: 'bg-app-action' },
+      { key: 'life', label: 'LIFE', val: parseAmount(p.life_usdt) ?? 0, colorClass: 'bg-app-success' },
+      { key: 'other', label: 'Other', val: parseAmount(p.other_assets_usdt) ?? 0, colorClass: 'bg-app-accent' },
+    ].filter((seg) => seg.val > 0)
+    if (raw.length > 0) {
+      return {
+        caption: stale ? 'Asset mix (stale valuation)' : 'Asset mix (USDT valuation)',
+        segments: raw.map((seg) => ({
+          key: seg.key,
+          fraction: seg.val,
+          label: `${seg.label} · ${formatAmount(seg.val, 0)}`,
+          colorClass: seg.colorClass,
+          hatched: stale,
+        })),
+      }
+    }
+  }
+
+  // Honest fallback: USDT available vs reserved/margin from verified account balance (no cross-asset price invention)
+  const usdt = accounts
+    ?.flatMap((a) => a.balances)
+    .find((b) => b.currency.toUpperCase() === 'USDT' && b.observation === 'fresh')
+  if (usdt) {
+    const total = parseAmount(usdt.equity ?? usdt.cash_balance) ?? 0
+    const avail = parseAmount(usdt.available_equity ?? usdt.available_cash) ?? 0
+    if (total > 0) {
+      const clampedAvail = Math.min(total, Math.max(0, avail))
+      const locked = Math.max(0, total - clampedAvail)
+      const segments: AllocationSegment[] = []
+      if (clampedAvail > 0) {
+        segments.push({
+          key: 'usdt-avail',
+          fraction: clampedAvail,
+          label: `USDT available · ${formatAmount(clampedAvail, 0)}`,
+          colorClass: 'bg-app-action',
+        })
+      }
+      if (locked > 0) {
+        segments.push({
+          key: 'usdt-locked',
+          fraction: locked,
+          label: `Margin / reserved · ${formatAmount(locked, 0)}`,
+          colorClass: 'bg-app-warning',
+          hatched: true,
+        })
+      }
+      if (segments.length > 0) {
+        return { caption: 'USDT balance split', segments }
+      }
+    }
+  }
+
+  return null
+}
+
+interface RiskIntensityStyle {
+  level: 'unknown' | 'l0' | 'l1' | 'l2' | 'l3' | 'l4' | 'l5'
+  tile: string
+  card: string
+  badge: string
+  bar: string
+  value: string
+}
+
+/**
+ * Progressive 6-step risk heatmap intensity (0% idle → low → moderate → elevated → high → critical/breached).
+ * Colors deepen smoothly as utilization climbs while preserving legible contrast in both light and dark themes.
+ */
+function riskIntensity(ratio: number | null, status: MandateLimitRow['status']): RiskIntensityStyle {
+  if (status === 'unknown' || ratio === null) {
+    return {
+      level: 'unknown',
+      tile: 'border-dashed border-app-border bg-transparent text-app-muted',
+      card: 'border-dashed border-app-border/60 bg-app-surface/40',
+      badge: 'bg-app-surface-muted text-app-muted',
+      bar: 'bg-app-border',
+      value: 'text-app-muted',
+    }
+  }
+  if (status === 'violated' || ratio >= 0.95) {
+    return {
+      level: 'l5',
+      tile: 'border-app-danger bg-app-danger/35 text-app-text ring-1 ring-app-danger/30',
+      card: 'border-app-danger/70 bg-app-danger/20',
+      badge: 'bg-app-danger/30 text-app-danger',
+      bar: 'bg-app-danger',
+      value: 'text-app-danger',
+    }
+  }
+  if (ratio >= 0.85) {
+    return {
+      level: 'l4',
+      tile: 'border-app-warning/85 bg-app-warning/35 text-app-text',
+      card: 'border-app-warning/70 bg-app-warning/20',
+      badge: 'bg-app-warning/30 text-app-text',
+      bar: 'bg-app-warning',
+      value: 'text-app-warning',
+    }
+  }
+  if (ratio >= 0.7) {
+    return {
+      level: 'l3',
+      tile: 'border-app-warning/45 bg-app-warning/15 text-app-text',
+      card: 'border-app-warning/40 bg-app-warning/10',
+      badge: 'bg-app-warning/20 text-app-warning',
+      bar: 'bg-app-warning/75',
+      value: 'text-app-warning',
+    }
+  }
+  if (ratio >= 0.35) {
+    return {
+      level: 'l2',
+      tile: 'border-app-success/55 bg-app-success/25 text-app-text',
+      card: 'border-app-success/45 bg-app-success/15',
+      badge: 'bg-app-success/25 text-app-success',
+      bar: 'bg-app-success',
+      value: 'text-app-text',
+    }
+  }
+  if (ratio > 0) {
+    return {
+      level: 'l1',
+      tile: 'border-app-success/25 bg-app-success/10 text-app-text',
+      card: 'border-app-success/25 bg-app-success/5',
+      badge: 'bg-app-success/15 text-app-success',
+      bar: 'bg-app-success/65',
+      value: 'text-app-text',
+    }
+  }
+  return {
+    level: 'l0',
+    tile: 'border-app-border/70 bg-app-surface-muted/40 text-app-muted',
+    card: 'border-app-border/40 bg-app-surface/50',
+    badge: 'bg-app-surface-muted text-app-muted',
+    bar: 'bg-app-success/40',
+    value: 'text-app-muted',
+  }
+}
+
+function riskRuleKey(limit: Pick<MandateLimitRow, 'ruleId' | 'market' | 'controllerId'>): string {
+  return `${limit.ruleId}::${limit.market ?? limit.controllerId ?? 'global'}`
 }
 
 /** Danh sách rule limit → current — dùng trong dialog Capital Protection (nguồn duy nhất sau khi gộp nút). */
-export function RiskLimitsList({ limits }: { limits: MandateLimitRow[] }) {
+export function RiskLimitsList({ limits, focusedRuleKey }: { limits: MandateLimitRow[]; focusedRuleKey?: string | null }) {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!focusedRuleKey) return
+    setHighlightedKey(focusedRuleKey)
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(focusedRuleKey) : focusedRuleKey.replaceAll('"', '\\"')
+    const target = containerRef.current?.querySelector<HTMLElement>(`[data-rule-key="${escaped}"]`)
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    const timer = window.setTimeout(() => setHighlightedKey(null), 1800)
+    return () => window.clearTimeout(timer)
+  }, [focusedRuleKey])
+
   if (limits.length === 0) return <p className="text-xs text-app-muted">No risk rules data</p>
   return (
-    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+    <div ref={containerRef} className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
       {limits.map((limit, idx) => {
         const curNum = parseAmount(limit.current)
         const limNum = parseAmount(limit.limit)
         const hasRatio = curNum !== null && limNum !== null && limNum > 0
-        const ratio = hasRatio ? Math.min(1, Math.max(0, curNum / limNum)) : 0
-        const pct = hasRatio ? (ratio * 100).toFixed(1) : null
-        const isDanger = limit.status === 'violated' || (hasRatio && ratio >= 0.95)
-        const isWarn = !isDanger && hasRatio && ratio >= 0.7
+        const ratio = hasRatio ? Math.min(1, Math.max(0, curNum / limNum)) : null
+        const pct = ratio !== null ? (ratio * 100).toFixed(1) : null
+        const intensity = riskIntensity(ratio, limit.status)
+        const fullLabel = formatRuleFullLabel(limit)
+        const ruleKey = riskRuleKey(limit)
+        const isHighlighted = highlightedKey === ruleKey
 
         return (
           <div
-            key={`${limit.ruleId}-${idx}`}
+            key={`${ruleKey}-${idx}`}
+            data-rule-key={ruleKey}
+            data-risk-level={intensity.level}
+            title={`${fullLabel} (${limit.ruleId}${limit.market ? ` · ${limit.market}` : ''})`}
             className={cn(
-              'rounded-md border p-2 transition-colors',
-              isDanger
-                ? 'border-app-danger/40 bg-app-danger/10'
-                : isWarn
-                  ? 'border-app-warning/40 bg-app-warning/10'
-                  : 'border-app-border/40 bg-app-surface/50'
+              'rounded-card border p-3 transition-all duration-300',
+              intensity.card,
+              isHighlighted && 'ring-2 ring-app-action ring-offset-1 ring-offset-app-surface',
             )}
           >
-            <div className="flex items-center justify-between gap-1.5">
-              <div className="min-w-0">
-                <p className="truncate text-xs font-semibold text-app-text">
-                  {formatRuleIdLabel(limit.ruleId)}
-                </p>
-                <p className="truncate font-mono text-2xs text-app-muted">
-                  {limit.ruleId}
-                </p>
-              </div>
+            <div className="flex items-center justify-between gap-2">
+              <p className="min-w-0 truncate text-xs font-semibold text-app-text">
+                {fullLabel}
+              </p>
               <div className="shrink-0 text-right">
                 {pct !== null ? (
-                  <span
-                    className={cn(
-                      'inline-block rounded px-1.5 py-0.2 font-mono text-2xs font-bold',
-                      isDanger
-                        ? 'bg-app-danger/20 text-app-danger'
-                        : isWarn
-                          ? 'bg-app-warning/20 text-app-warning'
-                          : 'bg-app-surface-muted text-app-muted'
-                    )}
-                  >
+                  <span className={cn('inline-block rounded-pill px-2 py-0.5 font-mono text-2xs font-bold tabular-nums', intensity.badge)}>
                     {pct}%
                   </span>
                 ) : (
@@ -83,8 +322,8 @@ export function RiskLimitsList({ limits }: { limits: MandateLimitRow[] }) {
               </div>
             </div>
 
-            <div className="mt-1.5 flex items-baseline justify-between gap-2 font-mono text-2xs">
-              <span className={cn('font-bold', isDanger ? 'text-app-danger' : isWarn ? 'text-app-warning' : 'text-app-text')}>
+            <div className="mt-2 flex items-baseline justify-between gap-2 font-mono text-xs tabular-nums">
+              <span className={cn('font-bold', intensity.value)}>
                 {formatRiskValueForDisplay(limit.current, limit.unit)}
               </span>
               <span className="text-2xs text-app-muted">
@@ -93,19 +332,10 @@ export function RiskLimitsList({ limits }: { limits: MandateLimitRow[] }) {
             </div>
 
             {/* Mini Progress Bar */}
-            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-pill bg-app-border/30">
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-pill bg-app-border/30">
               <div
-                className={cn(
-                  'h-full rounded-pill transition-all duration-300',
-                  isDanger
-                    ? 'bg-app-danger'
-                    : isWarn
-                      ? 'bg-app-warning'
-                      : hasRatio
-                        ? 'bg-app-success'
-                        : 'bg-transparent'
-                )}
-                style={{ width: hasRatio ? `${Math.max(2, ratio * 100)}%` : '0%' }}
+                className={cn('h-full rounded-pill transition-all duration-300', ratio !== null ? intensity.bar : 'bg-transparent')}
+                style={{ width: ratio !== null ? `${Math.max(2, ratio * 100)}%` : '0%' }}
               />
             </div>
           </div>
@@ -116,133 +346,420 @@ export function RiskLimitsList({ limits }: { limits: MandateLimitRow[] }) {
 }
 
 /**
- * Vùng 4 — Vốn và rủi ro: tồn kho/vị thế, guards tóm tắt.
- * "Vốn khả dụng / dành cho lệnh" hiện xem qua dialog chi tiết (Account balances)
- * cho đến khi backend cung cấp reserved_for_open_orders thật thì dựng lại tóm tắt.
- * Portfolio/fees từ supplement; thiếu → chip "chưa có dữ liệu" (không hiện số giả).
- * Hold benchmark ngoài phase — xem backlog, không placeholder thường trực.
+ * Zone 3 — Visual Capital, Inventory & Risk 3-Column Bento.
+ * Card 1: Trading balances (USD equity + session delta + Asset Allocation Bar + fees)
+ * Card 2: Positions & inventory (Bipolar Inventory Skew Gauge + Liquidation Safety Buffer)
+ * Card 3: Risk limits (Compact Risk Matrix + Top-3 closest-to-limit threshold bars)
  */
-export function CapitalRiskCard({ view, mode, onOpenRiskGuards }: { view: CapitalRiskView; mode: DetailMode; onOpenRiskGuards?: () => void }) {
+export function CapitalRiskCard({
+  view,
+  mode,
+  accounts,
+  riskLimits = [],
+  onOpenRiskGuards,
+  onViewBalances,
+}: {
+  view: CapitalRiskView
+  mode: DetailMode
+  accounts?: OverviewModel['accounts']
+  riskLimits?: MandateLimitRow[]
+  onOpenRiskGuards?: (focusedRuleKey?: string) => void
+  onViewBalances?: () => void
+}) {
   const c = view
+  const accountEquityObs = c.accountEquity
+  const accountEquity = accountEquityObs?.available ? accountEquityObs.value : null
+  const venueLabel = resolveVenueLabel(accountEquity?.source, accounts?.[0]?.balances[0]?.connector)
+  const equityObservedTime = accountEquityObs?.available && accountEquityObs.observedAt
+    ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(accountEquityObs.observedAt))
+    : null
+  const allocation = buildAllocationSegments(c, accounts)
+
+  const activeRules = riskLimits.filter((r) => r.status !== 'disabled')
+  const scoredRules = activeRules.map((limit, index) => {
+    const curNum = parseAmount(limit.current)
+    const limNum = parseAmount(limit.limit)
+    const hasRatio = curNum !== null && limNum !== null && limNum > 0
+    const ratio = hasRatio ? Math.min(1, Math.max(0, curNum / limNum)) : null
+    const intensity = riskIntensity(ratio, limit.status)
+    return { limit, index, ratio, intensity }
+  })
+  const topClosestRules = [...scoredRules]
+    .sort((a, b) => {
+      if ((a.intensity.level === 'l5') !== (b.intensity.level === 'l5')) return a.intensity.level === 'l5' ? -1 : 1
+      return (b.ratio ?? -1) - (a.ratio ?? -1)
+    })
+    .slice(0, 3)
 
   return (
-    <div id="capital-risk-card" className="grid scroll-mt-24 grid-cols-1 gap-3 lg:grid-cols-2">
-      {/* Vị thế & tồn kho */}
-      <Surface className="p-4">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-base font-bold text-app-text">Positions &amp; inventory</h3>
-          <Link
-            to="/statistics"
-            className="inline-flex items-center gap-1 text-2xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action rounded-xs"
-          >
-            <span>Controller report</span>
-            <ArrowUpRight aria-hidden="true" size={12} />
-          </Link>
-        </div>
-        {c.positions.length === 0 && (
-          <p className="mt-2 text-xs text-app-muted">No perpetual positions — spot only carries inventory, not positions.</p>
-        )}
-        {c.positions.map((p) => {
-          const entryNum = parseAmount(p.entry)
-          const markNum = null // mark price chưa có trong positions contract — dùng PnL có sẵn của sàn
-          const liqNum = parseAmount(p.liqPrice)
-          const liqDistPct = entryNum !== null && liqNum !== null && entryNum > 0 ? (Math.abs(entryNum - liqNum) / entryNum) * 100 : null
-          const entryDisplay = formatPriceForDisplay(p.entry)
-          const liqDisplay = formatPriceForDisplay(p.liqPrice)
-          const pnlDisplay = formatUsdtForDisplay(p.pnlUsdt, true)
-          const marginDisplay = formatUsdtForDisplay(p.marginUsdt)
-          const amountDisplay = formatAssetAmount(p.amount, p.pair.split('-')[0])
-          const limitDisplay = formatAssetAmount(p.inventoryLimit, p.pair.split('-')[0])
-          const amountNum = parseAmount(p.amount) ?? 0
-          const limitNum = parseAmount(p.inventoryLimit) ?? 0
-          const inventoryPct = limitNum > 0 ? Math.min(100, (amountNum / limitNum) * 100) : null
-          return (
-            <div key={`${p.market}-${p.pair}-${p.side}`} className="mt-2 text-xs">
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="font-semibold text-app-text">{p.market} · <span className={p.side === 'LONG' ? 'text-app-success' : 'text-app-danger'}>{p.side}</span></span>
-                <span className="font-mono text-base font-bold text-app-text">{amountDisplay ?? '—'}</span>
-              </div>
-              <div className="mt-1.5 space-y-0.5 text-2xs text-app-muted">
-                <p>
-                  entry <span className="font-mono tabular-nums text-app-text">{entryDisplay ?? '—'}</span>
-                  {markNum !== null && <> → mark <span className="font-mono tabular-nums text-app-text">{markNum}</span></>}
-                </p>
-                <p>
-                  PnL <span className={cn('font-mono font-bold tabular-nums', (parseAmount(p.pnlUsdt) ?? 0) >= 0 ? 'text-app-success' : 'text-app-danger')}>{pnlDisplay ?? '—'}</span>
-                  {' '}· margin <span className="font-mono tabular-nums text-app-text">{marginDisplay ?? '—'}</span>
-                </p>
-                <p>
-                  liquidation <span className="font-mono tabular-nums text-app-text">{liqDisplay !== null ? `~${liqDisplay}` : '—'}</span>
-                  {liqDistPct !== null && <span className="text-app-warning"> ({liqDistPct.toFixed(1)}% from entry)</span>}
-                </p>
-              </div>
-              {/* Mức dùng hạn mức tồn kho */}
-              <div className="mt-2">
-                <div className="flex items-baseline justify-between text-2xs text-app-muted">
-                  <span>Position / side cap</span>
-                  <span className="font-mono text-app-text">
-                    {amountDisplay ?? '—'} / {limitDisplay ?? '—'}
-                    {inventoryPct !== null ? ` (${Math.round(inventoryPct)}%)` : ''}
+    <div id="capital-risk-card" className="grid scroll-mt-24 grid-cols-1 gap-4 lg:grid-cols-3">
+      {/* Card 1: Trading Balances & Asset Allocation */}
+      <Surface className="flex flex-col justify-between space-y-4 p-4 sm:p-5">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-app-muted">Trading balances</h3>
+            {accountEquity && (
+              <span
+                className="inline-flex cursor-help items-center gap-1 text-2xs text-app-muted"
+                title={`${venueLabel} account equity · includes position PnL · Source: ${accountEquity.source}${equityObservedTime ? ` · Updated ${equityObservedTime}` : ''}`}
+              >
+                <span>{venueLabel}{accountEquityObs?.available && accountEquityObs.stale ? ' · Stale' : ''}</span>
+                <Info size={12} aria-hidden="true" />
+              </span>
+            )}
+          </div>
+
+          {accountEquity ? (
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span className="font-mono text-2xl font-bold tabular-nums text-app-text">
+                  {formatAmount(accountEquity.total_usd, 2)} USD
+                </span>
+                {c.sessionDelta.available && c.sessionDelta.value?.usdt != null && (
+                  <span
+                    className={cn(
+                      'inline-flex items-center rounded-pill px-2 py-0.5 font-mono text-2xs font-bold tabular-nums',
+                      (parseAmount(c.sessionDelta.value.usdt) ?? 0) >= 0
+                        ? 'bg-app-success/15 text-app-success'
+                        : 'bg-app-danger/15 text-app-danger',
+                    )}
+                    title="Session equity delta"
+                  >
+                    {(parseAmount(c.sessionDelta.value.usdt) ?? 0) >= 0 ? '+' : ''}
+                    {formatUsdtForDisplay(c.sessionDelta.value.usdt)} USDT
+                    {c.sessionDelta.value.pct != null && ` (${(parseAmount(c.sessionDelta.value.pct) ?? 0) >= 0 ? '+' : ''}${Number(c.sessionDelta.value.pct).toFixed(2)}%)`}
                   </span>
-                </div>
-                {inventoryPct !== null && (
-                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded-pill bg-app-surface-muted" aria-hidden="true">
-                    <div
-                      className={cn('h-full', inventoryPct > 80 ? 'bg-app-warning' : 'bg-app-action')}
-                      style={{ width: `${inventoryPct}%` }}
-                    />
-                  </div>
                 )}
               </div>
+              <p className="text-2xs text-app-muted">
+                {venueLabel} account equity · includes position PnL
+                {accountEquityObs?.available && accountEquityObs.stale ? ' · stale' : ''}
+              </p>
             </div>
-          )
-        })}
-        <div className="mt-3 space-y-1.5 border-t border-app-border/40 pt-2 text-2xs text-app-muted">
-          {c.sessionDelta.available && c.sessionDelta.value?.usdt != null && (
-            <p className="flex items-center justify-between gap-1.5">
-              <span>Session equity delta</span>
-              <span className={cn('font-mono font-bold', (parseAmount(c.sessionDelta.value.usdt) ?? 0) >= 0 ? 'text-app-success' : 'text-app-danger')}>
-                {(parseAmount(c.sessionDelta.value.usdt) ?? 0) >= 0 ? '+' : ''}{formatUsdtForDisplay(c.sessionDelta.value.usdt)} USDT
-                {c.sessionDelta.value.pct != null && ` (${(parseAmount(c.sessionDelta.value.pct) ?? 0) >= 0 ? '+' : ''}${Number(c.sessionDelta.value.pct).toFixed(2)}%)`}
-              </span>
-            </p>
+          ) : (
+            <div className="space-y-1">
+              <span className="font-mono text-2xl font-bold tabular-nums text-app-text">—</span>
+              <p className="text-xs text-app-muted">
+                {accountEquityObs?.available && accountEquityObs.stale ? 'Account equity is stale' : 'Account equity unavailable'}
+              </p>
+            </div>
           )}
-          <p className="flex items-center justify-between gap-1.5">
-            <span className="flex items-center gap-1.5">
+
+          {allocation && (
+            <AllocationBar
+              caption={allocation.caption}
+              segments={allocation.segments}
+              aria-label={allocation.caption}
+            />
+          )}
+        </div>
+
+        <div className="space-y-2 border-t border-app-border/50 pt-3 text-xs">
+          <div className="flex items-center justify-between gap-2 text-2xs text-app-muted">
+            <span className="flex flex-wrap items-center gap-1.5">
               {c.fees.available
                 ? `Session fees${c.fees.stale ? ' · stale' : ''}${c.fees.value.processing_state === 'catching_up' ? ' · catching up' : ''}${!c.fees.value.history_complete ? ' · history incomplete' : ''}`
                 : 'Session fees'}
-              {!c.fees.available && <BackendGapChip detail={c.fees.reason ?? 'Aggregate session fees unavailable (OverviewSupplement.session.fees).'} />}
+              {!c.fees.available && <BackendGapChip detail={c.fees.reason ?? 'Aggregate session fees are currently unavailable.'} />}
             </span>
-            <span className="font-mono font-bold text-app-text">{c.fees.available ? `${formatUsdtForDisplay(c.fees.value.total_usdt) ?? '—'} USDT` : '—'}</span>
-          </p>
+            <span className="font-mono font-bold tabular-nums text-app-text">
+              {c.fees.available ? `${formatUsdtForDisplay(c.fees.value.total_usdt) ?? '—'} USDT` : '—'}
+            </span>
+          </div>
+
+          {onViewBalances && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={onViewBalances}
+                className="rounded-xs text-xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+              >
+                View balances →
+              </button>
+            </div>
+          )}
         </div>
       </Surface>
 
-      {/* Guards */}
-      <Surface className="p-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-base font-bold text-app-text">Risk limits</h3>
-          <Badge size="sm" tone={c.guardsSummary.status === 'ok' ? 'success' : c.guardsSummary.status === 'attention' ? 'warning' : 'danger'}>
-            {c.guardsSummary.status === 'ok' ? 'STABLE' : c.guardsSummary.status === 'attention' ? 'WATCH' : 'INTERVENE'}
-          </Badge>
+      {/* Card 2: Positions & Inventory (Bipolar Skew + Liquidation Safety Ruler) */}
+      <Surface className="flex flex-col justify-between space-y-4 p-4 sm:p-5">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-app-muted">Positions &amp; inventory</h3>
+            <Link
+              to="/statistics"
+              className="inline-flex items-center gap-1 rounded-xs text-2xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+            >
+              <span>Controller report</span>
+              <ArrowUpRight aria-hidden="true" size={12} />
+            </Link>
+          </div>
+
+          {c.positions.length === 0 ? (
+            c.netPosition.observed ? (
+              <div className="space-y-3 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <Badge tone="neutral" size="sm" className="font-mono">FLAT</Badge>
+                  <span className="font-mono text-xs text-app-muted">0 net perpetual exposure</span>
+                </div>
+                {/* Centered zero-skew bar */}
+                <div className="space-y-1">
+                  <div className="relative h-3 w-full overflow-hidden rounded-pill bg-app-surface-muted" role="img" aria-label="Flat inventory position centered at zero">
+                    <div className="absolute bottom-0 left-1/2 top-0 w-0.5 -translate-x-1/2 bg-app-text/70" />
+                  </div>
+                  <div className="flex justify-between font-mono text-2xs text-app-muted">
+                    <span>Short cap</span>
+                    <span>0</span>
+                    <span>Long cap</span>
+                  </div>
+                </div>
+                <p className="text-xs text-app-muted">No perpetual positions — spot only carries inventory, not positions.</p>
+              </div>
+            ) : (
+              <div className="rounded-card border border-dashed border-app-border bg-app-surface-muted/30 p-4 text-center text-xs text-app-muted">
+                Net position unavailable — check individual positions
+              </div>
+            )
+          ) : (
+            <div className="space-y-4">
+              {c.positions.map((p) => {
+                const entryNum = parseAmount(p.entry)
+                const liqNum = parseAmount(p.liqPrice)
+                const liqDistPct = entryNum !== null && liqNum !== null && entryNum > 0
+                  ? (Math.abs(entryNum - liqNum) / entryNum) * 100
+                  : null
+                const entryDisplay = formatPriceForDisplay(p.entry)
+                const liqDisplay = formatPriceForDisplay(p.liqPrice)
+                const pnlDisplay = formatUsdtForDisplay(p.pnlUsdt, true)
+                const marginDisplay = formatUsdtForDisplay(p.marginUsdt)
+                const amountDisplay = formatAssetAmount(p.amount, p.pair.split('-')[0])
+                const limitDisplay = formatAssetAmount(p.inventoryLimit, p.pair.split('-')[0])
+                const amountNum = Math.abs(parseAmount(p.amount) ?? 0)
+                const limitNum = parseAmount(p.inventoryLimit) ?? 0
+                const inventoryPct = limitNum > 0 ? Math.min(100, (amountNum / limitNum) * 100) : null
+                const isLong = p.side === 'LONG'
+                const skewBarColor = inventoryPct !== null && inventoryPct >= 85
+                  ? 'bg-app-warning'
+                  : isLong ? 'bg-app-success' : 'bg-app-danger'
+                const bufBarColor = liqDistPct !== null
+                  ? (liqDistPct >= 30 ? 'bg-app-success' : liqDistPct >= 15 ? 'bg-app-warning' : 'bg-app-danger')
+                  : 'bg-app-border'
+                const bufFillPct = liqDistPct !== null ? Math.min(100, (liqDistPct / 60) * 100) : 0
+
+                return (
+                  <div key={`${p.market}-${p.pair}-${p.side}`} className="space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-app-text">{p.pair}</span>
+                      <Badge tone={isLong ? 'success' : 'danger'} size="sm" className="font-mono tabular-nums">
+                        {p.side} {amountDisplay ?? '—'}
+                      </Badge>
+                    </div>
+
+                    {/* Bipolar Inventory Skew Gauge (Short Cap <- 0 -> Long Cap) */}
+                    <div className="space-y-1">
+                      <div className="flex items-baseline justify-between gap-2 text-2xs">
+                        <span className="text-app-muted">Position / side cap</span>
+                        <span className="font-mono font-semibold tabular-nums text-app-text">
+                          {amountDisplay ?? '—'} / {limitDisplay ?? '—'}
+                          {inventoryPct !== null ? ` (${Math.round(inventoryPct)}%)` : ''}
+                        </span>
+                      </div>
+                      <div
+                        className="relative h-3.5 w-full overflow-hidden rounded-pill bg-app-surface-muted"
+                        role="img"
+                        aria-label={`Inventory skew: ${p.side} ${inventoryPct !== null ? `${Math.round(inventoryPct)}% of cap` : 'cap unavailable'}`}
+                      >
+                        {/* Warning end zones (>=80%) */}
+                        <div className="absolute bottom-0 left-0 top-0 w-[10%] bg-app-warning/15" aria-hidden="true" />
+                        <div className="absolute bottom-0 right-0 top-0 w-[10%] bg-app-warning/15" aria-hidden="true" />
+                        {inventoryPct !== null && (
+                          <div
+                            className={cn(
+                              'absolute bottom-0.5 top-0.5 transition-[width,left] duration-300',
+                              skewBarColor,
+                              isLong ? 'rounded-r-pill' : 'rounded-l-pill',
+                            )}
+                            style={isLong
+                              ? { left: '50%', width: `${Math.max(2, inventoryPct / 2)}%` }
+                              : { left: `${50 - Math.max(2, inventoryPct / 2)}%`, width: `${Math.max(2, inventoryPct / 2)}%` }}
+                          />
+                        )}
+                        <div className="absolute bottom-0 left-1/2 top-0 w-0.5 -translate-x-1/2 bg-app-text/75" aria-hidden="true" />
+                      </div>
+                      <div className="flex justify-between font-mono text-2xs text-app-muted">
+                        <span>Short cap</span>
+                        <span>0</span>
+                        <span>Long cap</span>
+                      </div>
+                    </div>
+
+                    {/* Liquidation Safety Buffer Ruler */}
+                    <div className="space-y-1.5 rounded-button border border-app-border/60 bg-app-bg p-2.5">
+                      <div className="flex items-center justify-between gap-2 text-2xs">
+                        <span className="text-app-muted">Liquidation buffer</span>
+                        <span className={cn('font-mono font-bold tabular-nums', liqDistPct !== null && liqDistPct < 20 ? 'text-app-warning' : 'text-app-text')}>
+                          {liqDistPct !== null ? `${liqDistPct.toFixed(1)}% from entry` : '—'}
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-pill bg-app-surface-muted" aria-hidden="true">
+                        <div className={cn('h-full rounded-pill transition-[width] duration-300', bufBarColor)} style={{ width: `${bufFillPct}%` }} />
+                      </div>
+                      <div className="flex justify-between font-mono text-2xs tabular-nums text-app-muted">
+                        <span>Liq {liqDisplay !== null ? `~${liqDisplay}` : '—'}</span>
+                        <span>Entry {entryDisplay ?? '—'}</span>
+                      </div>
+                    </div>
+
+                    {/* Compact PnL & Margin footer */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span>
+                        <span className="text-app-muted">PnL </span>
+                        <span className={cn('font-mono font-bold tabular-nums', (parseAmount(p.pnlUsdt) ?? 0) >= 0 ? 'text-app-success' : 'text-app-danger')}>
+                          {pnlDisplay ?? '—'}
+                        </span>
+                      </span>
+                      <span className="font-mono text-2xs tabular-nums text-app-muted">
+                        Margin <span className="text-app-text">{marginDisplay ?? '—'}</span>
+                      </span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </div>
-        <p className="mt-2 text-xs leading-relaxed text-app-text">{c.guardsSummary.headline}</p>
-        <p className="mt-1 text-2xs text-app-muted">
-          <span className="font-mono font-semibold text-app-text">{c.guardsSummary.violationCount}/{c.guardsSummary.totalCount}</span> limits touched
-        </p>
-        {onOpenRiskGuards && (
-          <button
-            type="button"
-            onClick={onOpenRiskGuards}
-            className="mt-2 inline-flex min-h-[28px] items-center gap-1 text-2xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
-          >
-            Rule &amp; policy details <ArrowUpRight size={12} />
-          </button>
-        )}
-        {mode === 'operator' && c.positions.length === 0 && (
-          <p className="mt-2 text-2xs text-app-muted">Mark/liquidation appear once positions are observed.</p>
-        )}
+
+        <div className="flex items-center justify-between border-t border-app-border/50 pt-3 text-2xs text-app-muted">
+          <span>
+            Net PnL:{' '}
+            <strong className={cn('font-mono tabular-nums', (parseAmount(c.netPosition.pnlUsdt) ?? 0) >= 0 ? 'text-app-success' : 'text-app-danger')}>
+              {c.netPosition.pnlUsdt !== null ? `${c.netPosition.pnlUsdt} USDT` : '—'}
+            </strong>
+          </span>
+          {mode === 'operator' && c.positions.length === 0 && (
+            <span>Mark/liq appear with open positions</span>
+          )}
+        </div>
+      </Surface>
+
+      {/* Card 3: Risk Limits Matrix + Top 3 Closest-to-Limit Bars */}
+      <Surface className="flex flex-col justify-between space-y-4 p-4 sm:p-5">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-app-muted">Risk limits</h3>
+            <Badge
+              tone={c.guardsSummary.status === 'ok' ? 'success' : c.guardsSummary.status === 'attention' ? 'warning' : 'danger'}
+              size="sm"
+            >
+              {c.guardsSummary.status === 'ok' ? 'STABLE' : c.guardsSummary.status === 'attention' ? 'WATCH' : 'INTERVENE'}
+            </Badge>
+          </div>
+
+          {scoredRules.length > 0 ? (
+            <>
+              {/* Progressive Heatmap Risk Matrix (2-column readable labels with market scope) */}
+              <ul className="grid grid-cols-2 gap-1.5" aria-label="Risk rule utilization matrix">
+                {scoredRules.map(({ limit, index, ratio, intensity }) => {
+                  const pctText = ratio !== null ? `${Math.round(ratio * 100)}%` : '—'
+                  const fullLabel = formatRuleFullLabel(limit)
+                  const tileLabel = formatRuleTileLabel(limit)
+                  const titleText = `${fullLabel}: ${formatRiskValueForDisplay(limit.current, limit.unit)} / ${formatRiskValueForDisplay(limit.limit, limit.unit)} ${limit.unit}`
+                  return (
+                    <li key={`${limit.ruleId}-${limit.market ?? limit.controllerId ?? index}`} className="min-w-0">
+                      <button
+                        type="button"
+                        data-risk-level={intensity.level}
+                        onClick={() => onOpenRiskGuards?.(riskRuleKey(limit))}
+                        disabled={!onOpenRiskGuards}
+                        title={titleText}
+                        className={cn(
+                          'relative flex w-full min-w-0 items-center justify-between gap-1.5 overflow-hidden rounded-button border px-2 pb-2 pt-1.5 text-left transition-transform hover:scale-[1.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action disabled:hover:scale-100',
+                          intensity.tile,
+                        )}
+                      >
+                        <span className="min-w-0 truncate text-2xs font-medium">{tileLabel}</span>
+                        <span className="shrink-0 font-mono text-2xs font-bold tabular-nums">{pctText}</span>
+                        {ratio !== null && (
+                          <span
+                            className="absolute bottom-0 left-0 right-0 h-1 bg-app-border/25"
+                            aria-hidden="true"
+                          >
+                            <span
+                              className={cn('block h-full transition-[width] duration-300', intensity.bar)}
+                              style={{ width: `${Math.max(ratio > 0 ? 6 : 0, ratio * 100)}%` }}
+                            />
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+
+              {/* Compact 6-Step Heatmap Intensity Scale */}
+              <div className="flex items-center justify-end gap-1 text-2xs text-app-muted" aria-hidden="true">
+                <span>0%</span>
+                <span className="h-2 w-3 rounded-[2px] border border-app-border/70 bg-app-surface-muted/40" title="0% Idle" />
+                <span className="h-2 w-3 rounded-[2px] border border-app-success/25 bg-app-success/10" title="1–34% Low" />
+                <span className="h-2 w-3 rounded-[2px] border border-app-success/55 bg-app-success/25" title="35–69% Moderate" />
+                <span className="h-2 w-3 rounded-[2px] border border-app-warning/45 bg-app-warning/15" title="70–84% Elevated" />
+                <span className="h-2 w-3 rounded-[2px] border border-app-warning/85 bg-app-warning/35" title="85–94% High" />
+                <span className="h-2 w-3 rounded-[2px] border border-app-danger bg-app-danger/35" title="≥95% Critical" />
+                <span>100%</span>
+              </div>
+
+              {/* Top 3 Closest-to-Limit Bullet Bars */}
+              <div className="space-y-2">
+                <p className="text-2xs font-semibold text-app-muted">Closest to threshold</p>
+                {topClosestRules.map(({ limit, index, ratio, intensity }) => (
+                  <div key={`top-${limit.ruleId}-${index}`} className="space-y-1">
+                    <div className="flex items-baseline justify-between gap-2 text-2xs">
+                      <span className="truncate font-medium text-app-text">{formatRuleFullLabel(limit)}</span>
+                      <span className="shrink-0 font-mono tabular-nums text-app-muted">
+                        <strong className={intensity.value}>
+                          {formatRiskValueForDisplay(limit.current, limit.unit)}
+                        </strong>
+                        {' / '}
+                        {formatRiskValueForDisplay(limit.limit, limit.unit)}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-pill bg-app-surface-muted" aria-hidden="true">
+                      <div
+                        className={cn('h-full rounded-pill transition-[width] duration-300', intensity.bar)}
+                        style={{ width: ratio !== null ? `${Math.max(3, ratio * 100)}%` : '0%' }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="space-y-2 py-1">
+              <p className="text-xs leading-relaxed text-app-text">{c.guardsSummary.headline}</p>
+              <p className="text-2xs text-app-muted">
+                <span className="font-mono font-semibold text-app-text">
+                  {c.guardsSummary.violationCount}/{c.guardsSummary.totalCount}
+                </span>{' '}
+                limits touched
+              </p>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between border-t border-app-border/50 pt-3 text-xs">
+          <span className="font-mono text-2xs tabular-nums text-app-muted">
+            {c.guardsSummary.violationCount}/{c.guardsSummary.totalCount} breached
+          </span>
+          {onOpenRiskGuards && (
+            <button
+              type="button"
+              onClick={() => onOpenRiskGuards()}
+              className="inline-flex min-h-[28px] items-center gap-1 rounded text-xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+            >
+              Rule &amp; policy details <ArrowUpRight size={13} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </Surface>
     </div>
   )

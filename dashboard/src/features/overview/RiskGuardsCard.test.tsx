@@ -78,13 +78,13 @@ describe('RiskGuardsCard evidence boundaries', () => {
     expect(screen.getAllByText(/12\.5000 bps/).length).toBe(2)
     expect(screen.getByText('strict')).toBeInTheDocument()
     expect(screen.getByText('Reported reason: deviation_too_high')).toBeInTheDocument()
-    expect(screen.getByText(/Maximum deviation threshold is not provided by the backend/)).toBeInTheDocument()
+    expect(screen.getByText(/Maximum deviation threshold is not reported/)).toBeInTheDocument()
   })
 
   it('keeps stale policy snapshots distinguishable from current permission to buy', () => {
     render(<RiskGuardsCard status={contextStatus} observation="stale" />)
     expect(screen.getByText(/0 of 2 rules checked · 2 unverified/)).toBeInTheDocument()
-    expect(screen.queryByText('Backend allows buying per policy')).not.toBeInTheDocument()
+    expect(screen.queryByText('Buying permitted per policy.')).not.toBeInTheDocument()
   })
 
   it('renders market policies with inventory skew account_cash scope and blocker from completionOverview', () => {
@@ -136,6 +136,7 @@ describe('RiskGuardsCard evidence boundaries', () => {
     expect(screen.getAllByText(/0\.000000001/).length).toBeGreaterThanOrEqual(1)
 
     // Guidance from backend
+    expect(screen.getByText(/Recommended action:/)).toBeInTheDocument()
     expect(screen.getByText(/Review inventory; do not relax guards/)).toBeInTheDocument()
 
     // Ensure no fake utilization threshold is present

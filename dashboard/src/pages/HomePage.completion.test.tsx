@@ -38,7 +38,7 @@ describe('Overview completed model integration', () => {
     render(<HomePage />, { wrapper: pageWrapper() })
     expect((await screen.findAllByText(/12,345\.67/)).length).toBeGreaterThan(0)
     if (positionsFail) expect(await screen.findByText('Positions: API error')).toBeInTheDocument()
-    expect(screen.getByText('Assigned mandate')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Current operation' })).toBeInTheDocument()
     expect(writes).toBe(0)
   })
 
@@ -95,11 +95,11 @@ describe('Overview completed model integration', () => {
       http.get(`${pageApiUrl}/statistics/liquidity`, () => HttpResponse.json(completionOverview.liquidity.data)))
     render(<HomePage />, { wrapper: pageWrapper() })
     expect(await screen.findByText('#2')).toBeInTheDocument()
-    // Zone layout: mandate → KPI (target/actual) → liquidity → capital/risk → assessment
-    expect(screen.getByText('Assigned mandate')).toBeInTheDocument()
-    expect(screen.getByText('Eligible coverage (two-sided)')).toBeInTheDocument()
+    // Unified zone layout: command/mandate → visual liquidity (inline 30m coverage) → capital/inventory/risk bento
+    expect(screen.getByRole('region', { name: 'Current operation' })).toBeInTheDocument()
+    expect(screen.getAllByText('30m eligible coverage').length).toBeGreaterThan(0)
     // Missing eligible rolling evidence remains explicit on the KPI strip
-    expect(screen.getByTitle(/Eligible rolling coverage data unavailable/)).toBeInTheDocument()
+    expect(screen.getByTitle(/Eligible rolling coverage data is currently unavailable/)).toBeInTheDocument()
     expect(screen.getAllByText('ONE-SIDED').length).toBeGreaterThan(0)
     expect(screen.queryByText('Safe')).not.toBeInTheDocument()
     // Guards show no rule on the page — only inside the dialog
@@ -169,9 +169,10 @@ describe('Overview completed model integration', () => {
     )
     render(<HomePage />, { wrapper: pageWrapper() })
     expect(await screen.findByText('Positions: API error')).toBeInTheDocument()
-    // Independent sources still render: the positions error must not hide the KPI strip
-    expect(screen.getByText('Own spread vs planned width')).toBeInTheDocument()
-    expect(screen.getByText('Net position & PnL')).toBeInTheDocument()
+    // Independent sources still render: the positions error must not hide liquidity or balances
+    expect(screen.getAllByText('Own spread / target').length).toBeGreaterThan(0)
+    expect(screen.getByText('Trading balances')).toBeInTheDocument()
+    expect(screen.getByText('Positions & inventory')).toBeInTheDocument()
     fail = false
     fireEvent.click(screen.getByRole('button', { name: 'Retry positions' }))
     await waitFor(() => expect(screen.queryByText('Positions: API error')).not.toBeInTheDocument())
