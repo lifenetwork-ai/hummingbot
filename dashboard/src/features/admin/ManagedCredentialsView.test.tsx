@@ -237,7 +237,7 @@ describe('ManagedCredentialsView', () => {
     renderView([{ ...sampleSlot, fields: [], source: 'environment' as const }])
 
     expect(screen.queryByRole('button', { name: /Set okx credentials/ })).not.toBeInTheDocument()
-    expect(screen.getByText(/backend must run in postgres_kms mode/)).toBeInTheDocument()
+    expect(screen.getByText(/service must run in postgres_kms mode/)).toBeInTheDocument()
   })
 
   it('opens the disconnect flow even while locked, with the reason visible', () => {

@@ -153,7 +153,7 @@ function ReceiptOutcomeView({ outcome, status }: { outcome: ReceiptOutcome; stat
   return (
     <div className="mt-2 space-y-1 text-xs">
       <p className="text-app-text">Action: {outcome.action} · Stage: {outcome.stage}</p>
-      <p className="text-app-muted">{recovered ? 'Recovered per receipt.' : outcome.canRecover ? 'Backend indicates recoverable; follow review procedure.' : 'Backend has not confirmed recoverable.'}</p>
+      <p className="text-app-muted">{recovered ? 'Recovered per receipt.' : outcome.canRecover ? 'Marked as recoverable; follow the review procedure.' : 'Recovery eligibility not confirmed.'}</p>
       {outcome.blockers.length > 0 && <ul className="space-y-1 text-app-muted">
         {outcome.blockers.map((blocker, index) => <li key={`${blocker.code}:${index}`}>
           <span className="font-mono">{blocker.code}</span>: {blocker.detail}{blocker.next_action && ` · ${blocker.next_action}`}
@@ -275,7 +275,7 @@ export function ContextBar({
                       Operational Context Details
                     </h3>
                     <p className="mt-0.5 text-xs text-app-muted">
-                      Authoritative context confirmed by backend API; environment is not inferred from page address.
+                      Authoritative context confirmed by the bot service; environment is not inferred from page address.
                     </p>
                   </div>
                   <div className="flex items-center gap-3">
@@ -361,7 +361,7 @@ export function ContextBar({
                               </Badge>
                             </div>
                           ) : (
-                            `${accounts.length} accounts returned by backend`
+                            `${accounts.length} accounts detected`
                           )}
                         </dd>
 
@@ -395,18 +395,18 @@ export function ContextBar({
 
                       {environmentMismatch && (
                         <p role="alert" className="mt-3 rounded-card border border-app-danger/30 bg-app-danger/5 p-3 text-sm text-app-danger">
-                          Mismatch: backend environment identifiers do not agree. Cannot verify trading context.
+                          Mismatch: reported environment identifiers do not agree. Cannot verify trading context.
                         </p>
                       )}
 
                       {status.phase === 'error' && (
                         <p role="status" className="mt-3 text-sm text-app-danger">
-                          Cannot verify bot information from backend.{botId ? ' Retaining last-read data.' : ''}
+                          Cannot verify bot status.{botId ? ' Retaining last-read data.' : ''}
                         </p>
                       )}
                       {balances.phase === 'error' && (
                         <p role="status" className="mt-2 text-sm text-app-danger">
-                          Cannot verify account information from backend.{accounts.length > 0 ? ' Retaining last-read data.' : ''}
+                          Cannot verify exchange account information.{accounts.length > 0 ? ' Retaining last-read data.' : ''}
                         </p>
                       )}
                     </div>
@@ -427,7 +427,7 @@ export function ContextBar({
                           ))}
                         </ul>
                       ) : (
-                        <p className="mt-1 text-sm text-app-muted">Backend has not provided markets.</p>
+                        <p className="mt-1 text-sm text-app-muted">No markets reported.</p>
                       )}
                     </div>
                   </Surface>
@@ -441,7 +441,7 @@ export function ContextBar({
                       </p>
 
                       <div className="mt-4">
-                        <h4 className="text-sm font-semibold text-app-text">Current capabilities from backend</h4>
+                        <h4 className="text-sm font-semibold text-app-text">Current operational capabilities</h4>
                         {status.phase === 'loading' ? (
                           <ul className="mt-2 space-y-2" aria-label="Loading capabilities">
                             <li className="h-6 w-44 rounded-pill bg-app-surface-muted animate-pulse" />
@@ -465,7 +465,7 @@ export function ContextBar({
                                 {!availability.allowed && (
                                   <span className="flex items-center gap-2 text-xs text-app-muted dark:text-app-muted/75">
                                     <span className="h-1 w-1 rounded-full bg-app-border dark:bg-app-border/80 shrink-0" aria-hidden="true" />
-                                    <span>{availability.detail || availability.reasonCode || 'No reason provided by backend'}</span>
+                                    <span>{availability.detail || availability.reasonCode || 'No reason reported'}</span>
                                   </span>
                                 )}
                               </li>
@@ -474,7 +474,7 @@ export function ContextBar({
                         )}
                       </div>
                       <p className="mt-3 text-xs text-app-muted">
-                        Account permissions do not guarantee action is permitted: backend verifies permissions and state on each command.
+                        Account permissions do not guarantee an action is permitted: permissions and live state are verified on each command.
                       </p>
                     </div>
 
@@ -484,7 +484,7 @@ export function ContextBar({
                           Tracked prior operations ({trackedReceipts.length})
                         </h4>
                         <p className="mt-1 text-xs text-app-muted">
-                          Select an operation to inspect actual status from backend.
+                          Select an operation to inspect its latest status.
                         </p>
                         <ul className="mt-2 flex flex-wrap gap-1.5" aria-label="Tracked operations">
                           {trackedReceipts.map((receipt) => {

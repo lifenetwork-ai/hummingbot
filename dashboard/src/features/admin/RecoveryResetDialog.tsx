@@ -1,7 +1,8 @@
-import { AlertTriangle, CheckCircle2, Loader2, Wrench } from 'lucide-react'
+import { CheckCircle2, Loader2, Wrench } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { components } from '../../core/api/schema'
 import { Badge } from '../../shared/components/Badge'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { Dialog } from '../../shared/components/Dialog'
 
@@ -73,32 +74,31 @@ export function RecoveryResetDialog({
       className="max-w-lg"
     >
       <div className="space-y-4 text-xs text-app-text">
-        <div className="rounded-card border border-app-warning/30 bg-app-warning/10 p-3.5 space-y-2">
-          <div className="flex items-start gap-2.5">
-            <Wrench size={18} className="text-app-warning mt-0.5 shrink-0" />
-            <div>
-              <h4 className="text-sm font-bold text-app-text">
-                {isScoped
-                  ? `Apply uncertain order repairs (${scopedOrders.length})`
-                  : checkpointPreserved
-                    ? 'Confirm verified checkpoint review'
-                    : 'Apply reviewed checkpoint modifications'}
-              </h4>
-              <p className="mt-1 leading-relaxed text-app-muted">
-                {isScoped ? (
-                  <>
-                    The system will record the reviewed uncertain orders as <strong>OrderFailure</strong> in the local ledger after reconciliation. This is a local state repair and does not trade on the exchange.{' '}
-                  </>
-                ) : checkpointPreserved ? (
-                  <>No ledger changes will be applied — financial rows, remaining cost basis and risk checkpoints are preserved as reviewed. </>
-                ) : (
-                  <>The system will synchronize position checkpoints and applies the reviewed changes. </>
-                )}
-                The system will return the bot to a <strong>Safe Stopped (Stopped)</strong> state. The bot will NOT automatically resume trading.
-              </p>
-            </div>
-          </div>
-        </div>
+        <Banner
+          variant="warning"
+          icon={Wrench}
+          title={
+            isScoped
+              ? `Apply uncertain order repairs (${scopedOrders.length})`
+              : checkpointPreserved
+                ? 'Confirm verified checkpoint review'
+                : 'Apply reviewed checkpoint modifications'
+          }
+          description={
+            <>
+              {isScoped ? (
+                <>
+                  The system will record the reviewed uncertain orders as <strong>OrderFailure</strong> in the local ledger after reconciliation. This is a local state repair and does not trade on the exchange.{' '}
+                </>
+              ) : checkpointPreserved ? (
+                <>No ledger changes will be applied — financial rows, remaining cost basis and risk checkpoints are preserved as reviewed. </>
+              ) : (
+                <>The system will synchronize position checkpoints and applies the reviewed changes. </>
+              )}
+              The system will return the bot to a <strong>Safe Stopped (Stopped)</strong> state. The bot will NOT automatically resume trading.
+            </>
+          }
+        />
 
         {/* Scoped orders preview inside dialog */}
         {isScoped && (
@@ -144,21 +144,15 @@ export function RecoveryResetDialog({
         )}
 
         {!previewValid && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-app-danger flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Preview expired:</strong> Run a new Check recovery before confirming Reset.
-            </div>
-          </div>
+          <Banner variant="error" size="sm">
+            <strong>Preview expired:</strong> Run a new Check recovery before confirming Reset.
+          </Banner>
         )}
 
         {error && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-app-danger flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Error applying Reset:</strong> {error}
-            </div>
-          </div>
+          <Banner variant="error" size="sm">
+            <strong>Error applying Reset:</strong> {error}
+          </Banner>
         )}
 
         {lockReason && isConfirmDisabled && !isResetting && (

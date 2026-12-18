@@ -90,7 +90,7 @@ describe('OperationalShell receipt lifecycle', () => {
     try {
       await waitFor(() => expect(statusReads).toBe(2))
       if (scenario === 'error') {
-        await screen.findByText(/Cannot verify bot information from backend/)
+        await screen.findByText(/Cannot verify bot status/)
         expect(screen.queryByText(/Trading may restart automatically/)).not.toBeInTheDocument()
       }
       // Both hook and shell must preserve the read-only reference during invalidation.

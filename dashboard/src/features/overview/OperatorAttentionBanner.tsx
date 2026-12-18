@@ -63,10 +63,10 @@ export function OperatorAttentionBanner({
       : (operator?.label || (isWaiting ? 'Waiting for operational conditions' : isNeedsAttention ? 'Operational warning requires attention' : 'Operational status'))
 
   const rawDetail = isHalted
-    ? (cause?.detail || operator?.detail || recovery?.detail || 'Backend reports HALT; inspect root cause and recovery prerequisites.')
+    ? (cause?.detail || operator?.detail || recovery?.detail || 'Trading is halted; inspect root cause and recovery prerequisites.')
     : waitingForShutdown
       ? (operator?.detail || recovery?.detail || 'Shutdown is being verified. Start and Switch stay disabled; Stop remains available.')
-      : (operator?.detail || 'System state confirmed by controller.')
+      : (operator?.detail || 'System state confirmed.')
   const detail = localizeSystemMessage(rawDetail)
 
   const nextAction = (isHalted ? recovery?.next_action : operator?.next_action) || 'monitor'

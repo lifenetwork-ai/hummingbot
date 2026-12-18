@@ -224,7 +224,7 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
             {!canManage && <p className="mt-4 text-xs text-app-muted">manage_credentials permission is required.</p>}
             {canManage && retryWaitUntil !== undefined && (
               <p className="mt-2 text-xs text-app-muted" aria-live="polite">
-                Retry cleanup is paused until {new Date(retryWaitUntil).toLocaleTimeString('en-US')} (scheduled backend retry).
+                Retry cleanup is paused until {new Date(retryWaitUntil).toLocaleTimeString('en-US')} (scheduled retry).
               </p>
             )}
             {canManage && <div className="mt-4 flex flex-wrap gap-2">
@@ -234,8 +234,8 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
               {fields.length === 0 && (
                 <p className="w-full text-xs text-app-muted">
                   {source === 'environment'
-                    ? 'Credentials come from deployment configuration (environment). To enter credentials here, the backend must run in postgres_kms mode with encryption configured.'
-                    : 'The backend advertised no input fields for this slot.'}
+                    ? 'Credentials come from deployment configuration (environment). To enter credentials here, the service must run in postgres_kms mode with encryption configured.'
+                    : 'No credential input fields are available for this slot.'}
                 </p>
               )}
               {isConfigured && <Button variant="danger" disabled={isSubmitting || Boolean(blocked)} onClick={() => onOpenDisconnect(slot.exchange, slot.connector)}>
@@ -248,7 +248,7 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
             </div>}
             {canManage && blocked === undefined && !openForms[key] && lockedActionHints.length > 0 && (
               <div role="status" className="mt-2 space-y-1 text-xs text-app-warning">
-                {lockedActionHints.map((hint) => <p key={hint.name}>{hint.name} is locked: {hint.reason}. You can still review the flow; the confirm action stays disabled until the backend allows it.</p>)}
+                {lockedActionHints.map((hint) => <p key={hint.name}>{hint.name} is locked: {hint.reason}. You can still review the flow; the confirm action stays disabled until the condition is cleared.</p>)}
                 {!slot.decisions.set.allowed && slot.runtimeGuidance && <p>{slot.runtimeGuidance}</p>}
               </div>
             )}

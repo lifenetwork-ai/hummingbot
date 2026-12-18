@@ -1,6 +1,7 @@
-import { AlertTriangle, CheckCircle2, Loader2, ShieldAlert } from 'lucide-react'
+import { CheckCircle2, Loader2, ShieldAlert } from 'lucide-react'
 import type { components } from '../../core/api/schema'
 import { Badge } from '../../shared/components/Badge'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { Dialog } from '../../shared/components/Dialog'
 
@@ -70,40 +71,37 @@ export function RoleChangeConfirmationDialog({
 
         {/* Warning if demoting an Admin */}
         {isCurrentAdmin && !isTargetAdmin && (
-          <div className="rounded-card border border-app-warning/40 bg-app-warning/10 p-3.5 space-y-2">
-            <div className="flex items-start gap-2.5">
-              <ShieldAlert size={18} className="text-app-warning mt-0.5 shrink-0" />
+          <Banner
+            variant="warning"
+            icon={ShieldAlert}
+            title="Warning: Administrator Demotion"
+            description={
               <div className="space-y-1">
-                <h4 className="text-sm font-bold text-app-text">Warning: Administrator Demotion</h4>
-                <p className="leading-relaxed text-app-muted">
+                <p>
                   This account will lose administrative privileges, and will no longer be able to manage other accounts or modify sensitive configurations.
                 </p>
-                <p className="text-xs text-app-muted">
+                <p>
                   Note: If this is the last active Google Administrator, the system will block this action via the Last Bound Admin guard.
                 </p>
               </div>
-            </div>
-          </div>
+            }
+          />
         )}
 
         {/* Notice if promoting to Admin */}
         {!isCurrentAdmin && isTargetAdmin && (
-          <div className="rounded-card border border-app-action/30 bg-app-action/10 p-3.5 space-y-1 text-app-text">
-            <h4 className="text-sm font-bold">Grant Full Administrator Privileges (Admin)</h4>
-            <p className="leading-relaxed text-app-muted">
-              This account will be granted full administrative access, including managing exchange connections, account authorizations, and incident recovery interventions.
-            </p>
-          </div>
+          <Banner
+            variant="info"
+            title="Grant Full Administrator Privileges (Admin)"
+            description="This account will be granted full administrative access, including managing exchange connections, account authorizations, and incident recovery interventions."
+          />
         )}
 
         {/* Error message */}
         {error && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-app-danger flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Error changing role:</strong> {error}
-            </div>
-          </div>
+          <Banner variant="error" size="sm">
+            <strong>Error changing role:</strong> {error}
+          </Banner>
         )}
 
         {/* Action Buttons */}

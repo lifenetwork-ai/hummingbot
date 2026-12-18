@@ -631,7 +631,7 @@ export function ConfigurationReadOnlyView({
             </h3>
           </div>
           <p className="mt-1 text-xs text-app-muted max-w-xl">
-            All parameters preserved directly from backend DTOs.
+            All parameters shown verbatim as reported by the bot.
           </p>
         </div>
 
@@ -704,7 +704,7 @@ export function ConfigurationReadOnlyView({
           {viewMode === 'pinned' && (
             <span>Default: displays executing configuration with highlighted diffs.</span>
           )}
-          {viewMode === 'catalogue' && <span>Displays template catalogue broadcast by backend.</span>}
+          {viewMode === 'catalogue' && <span>Displays the active template catalogue from the bot.</span>}
           {viewMode === 'diff' && <span>Visual side-by-side audit table between Pinned and Catalogue.</span>}
         </div>
       </div>

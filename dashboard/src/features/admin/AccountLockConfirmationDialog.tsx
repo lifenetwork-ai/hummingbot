@@ -1,6 +1,7 @@
-import { AlertTriangle, CheckCircle2, Loader2, Lock, ShieldAlert, Unlock } from 'lucide-react'
+import { CheckCircle2, Loader2, Lock, ShieldAlert, Unlock } from 'lucide-react'
 import type { components } from '../../core/api/schema'
 import { Badge } from '../../shared/components/Badge'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { Dialog } from '../../shared/components/Dialog'
 
@@ -83,49 +84,40 @@ export function AccountLockConfirmationDialog({
 
         {/* Warning if locking an account */}
         {isLocking && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3.5 space-y-2">
-            <div className="flex items-start gap-2.5">
-              <ShieldAlert size={18} className="text-app-danger mt-0.5 shrink-0" />
-              <div className="space-y-1">
-                <h4 className="text-sm font-bold text-app-danger">
-                  {isAdmin ? 'Warning: Suspending Administrator' : 'Notice on account suspension'}
-                </h4>
-                <p className="leading-relaxed text-app-muted">
+          <Banner
+            variant="error"
+            icon={ShieldAlert}
+            title={isAdmin ? 'Warning: Suspending Administrator' : 'Notice on account suspension'}
+            description={
+              <div className="space-y-1 text-app-muted">
+                <p>
                   Suspended accounts will not be able to log in or perform any actions in the system.
                 </p>
                 {isAdmin && (
-                  <p className="text-2xs text-app-muted">
+                  <p className="text-2xs">
                     Note: If this is the last active Google Administrator, the system will block this action via the Last Bound Admin guard.
                   </p>
                 )}
               </div>
-            </div>
-          </div>
+            }
+          />
         )}
 
         {/* Notice if unlocking an account */}
         {!isLocking && (
-          <div className="rounded-card border border-app-success/30 bg-app-success/10 p-3.5 space-y-1 text-app-text">
-            <div className="flex items-start gap-2.5">
-              <Unlock size={16} className="text-app-success mt-0.5 shrink-0" />
-              <div>
-                <h4 className="text-sm font-bold">Reactivate account</h4>
-                <p className="leading-relaxed text-app-muted">
-                  The account will be reactivated and will be able to log in with Google OAuth under its assigned permissions.
-                </p>
-              </div>
-            </div>
-          </div>
+          <Banner
+            variant="success"
+            icon={Unlock}
+            title="Reactivate account"
+            description="The account will be reactivated and will be able to log in with Google OAuth under its assigned permissions."
+          />
         )}
 
         {/* Error message */}
         {error && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-app-danger flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Error updating status:</strong> {error}
-            </div>
-          </div>
+          <Banner variant="error" size="sm">
+            <strong>Error updating status:</strong> {error}
+          </Banner>
         )}
 
         {/* Action Buttons */}

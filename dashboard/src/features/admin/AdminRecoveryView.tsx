@@ -2,6 +2,7 @@ import { AlertOctagon, CheckCircle2, Clock, Info, Loader2, RefreshCw, ShieldAler
 import { useState } from 'react'
 import type { RecoveryViewModel } from '../recovery/view-model'
 import { Badge } from '../../shared/components/Badge'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { Surface } from '../../shared/components/Surface'
 import { ProposedUncertainOrdersTable } from './ProposedUncertainOrdersTable'
@@ -139,7 +140,7 @@ export function AdminRecoveryView({
           No Incident Recovery Required
         </h3>
         <p className="mx-auto mt-2 max-w-md text-xs text-app-muted">
-          Backend is not in a HALT state requiring generic recovery. Recovery operations only restore ledger state; they do not automatically start trading.
+          The bot is not in a HALT state requiring generic recovery. Recovery operations only restore ledger state; they do not automatically start trading.
         </p>
         <div className="mt-4 flex flex-wrap justify-center gap-2">
           <Button size="sm" variant="secondary" onClick={() => { void onRefresh() }}>
@@ -251,35 +252,28 @@ export function AdminRecoveryView({
 
       {/* Recovered success banner */}
       {recovered && (
-        <div className="mt-5 rounded-card border border-app-success/30 bg-app-success/10 p-4 text-xs text-app-text">
-          <div className="flex items-start gap-3">
-            <CheckCircle2 size={20} className="mt-0.5 shrink-0 text-app-success" />
-            <div>
-              <h4 className="font-bold text-sm">Recovery Succeeded</h4>
-              <p className="mt-1 leading-relaxed">
-                Trading remains in STOPPED state. The system will not automatically Start. Operators must review market conditions and send an explicit Start command if authorized.
-              </p>
-            </div>
-          </div>
-        </div>
+        <Banner
+          variant="success"
+          className="mt-5"
+          title="Recovery Succeeded"
+          description="Trading remains in STOPPED state. The system will not automatically Start. Operators must review market conditions and send an explicit Start command if authorized."
+        />
       )}
 
       {/* Scoped Reset unverified banner — shown only after a recovery_reset action finishes without exact repair proof */}
       {isScoped && !recovered && activeOperation?.action === 'recovery_reset' && (stage === 'recovered' || activeOperation.status === 'succeeded') && (
-        <div className="mt-5 rounded-card border border-app-warning/30 bg-app-warning/10 p-4 text-xs text-app-text">
-          <div className="flex items-start gap-3">
-            <AlertOctagon size={20} className="mt-0.5 shrink-0 text-app-warning" />
-            <div>
-              <h4 className="font-bold text-sm text-app-warning">Recovery Unverified</h4>
-              <p className="mt-1 leading-relaxed">
-                Receipt reports recovery, but repair proof is incomplete for the selected order IDs. Trading remains stopped. Refresh status to re-verify.
-              </p>
-              <Button size="sm" variant="secondary" className="mt-3" onClick={() => { void onRefresh() }}>
-                Refresh status
-              </Button>
-            </div>
-          </div>
-        </div>
+        <Banner
+          variant="warning"
+          icon={AlertOctagon}
+          className="mt-5"
+          title="Recovery Unverified"
+          description="Receipt reports recovery, but repair proof is incomplete for the selected order IDs. Trading remains stopped. Refresh status to re-verify."
+          action={
+            <Button size="sm" variant="secondary" onClick={() => { void onRefresh() }}>
+              Refresh status
+            </Button>
+          }
+        />
       )}
 
       {/* Repaired Uncertain Orders Table */}
@@ -289,17 +283,13 @@ export function AdminRecoveryView({
 
       {/* Check succeeded but can_recover=false notice */}
       {isCheckSucceededButCannotRecover && (
-        <div className="mt-5 rounded-card border border-app-warning/30 bg-app-warning/10 p-4 text-xs text-app-text">
-          <div className="flex items-start gap-3">
-            <AlertOctagon size={20} className="mt-0.5 shrink-0 text-app-warning" />
-            <div>
-              <h4 className="font-bold text-sm text-app-warning">Check completed but cannot recover (can_recover: false)</h4>
-              <p className="mt-1 leading-relaxed">
-                Recovery check completed, but backend determined conditions are not met to proceed with Reset. Please review the blockers below before retrying.
-              </p>
-            </div>
-          </div>
-        </div>
+        <Banner
+          variant="warning"
+          icon={AlertOctagon}
+          className="mt-5"
+          title="Check completed — recovery cannot proceed"
+          description="Recovery check completed, but recovery conditions are not met to proceed with Reset. Please review the blockers below before retrying."
+        />
       )}
 
       {/* Blockers list */}
@@ -314,7 +304,7 @@ export function AdminRecoveryView({
                 <span className="font-mono font-bold text-app-danger">{blocker.code}</span>
                 {blocker.code === 'recovery_risk_stop' && (
                   <p className="mt-1 text-2xs font-medium text-app-warning">
-                    A valid drawdown breach is a risk stop, not checkpoint corruption. Recover stays disabled — this API does not
+                    A valid drawdown breach is a risk stop, not checkpoint corruption. Recover stays disabled — incident recovery does not
                     reset risk limits, PnL peaks or stop latches.
                   </p>
                 )}

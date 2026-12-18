@@ -55,7 +55,7 @@ export function deriveOperationalContext({ identity, status, balances }: Operati
     if (!identity?.permissions.operate) return { allowed: false, reasonCode: 'permission_required', detail: 'This action requires the operate permission.' }
     if (status.phase !== 'ready' || !data) return { allowed: false, reasonCode: 'status_unavailable', detail: 'Refresh the bot status before reviewing this action.' }
     const availability = data.actions?.[action]
-    if (!availability) return { allowed: false, reasonCode: 'availability_unknown', detail: 'The backend has not provided availability for this action.' }
+    if (!availability) return { allowed: false, reasonCode: 'availability_unknown', detail: 'Availability for this action has not been reported yet.' }
     return { allowed: availability.allowed, reasonCode: availability.reason_code, detail: availability.detail }
   }
 

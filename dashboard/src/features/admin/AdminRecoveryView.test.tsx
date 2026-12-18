@@ -287,7 +287,7 @@ describe('AdminRecoveryView', () => {
       />,
     )
 
-    expect(screen.getByText(/Check completed but cannot recover \(can_recover: false\)/)).toBeInTheDocument()
+    expect(screen.getByText(/Check completed — recovery cannot proceed/)).toBeInTheDocument()
     expect(screen.getByText('POSITION_MISMATCH')).toBeInTheDocument()
     expect(screen.getByText('Position does not match ledger')).toBeInTheDocument()
   })

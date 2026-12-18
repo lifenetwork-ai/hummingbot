@@ -1,6 +1,7 @@
-import { AlertCircle, FileSearch, Loader2, Terminal } from 'lucide-react'
+import { FileSearch, Loader2, Terminal } from 'lucide-react'
 import type { ReceiptReference } from '../../core/api/receipt-tracking'
 import { Badge } from '../../shared/components/Badge'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
 import { Dialog } from '../../shared/components/Dialog'
@@ -35,7 +36,7 @@ export function CommandInspectionModal({
       open={isOpen}
       onClose={onClose}
       title="Operation Receipt Inspection"
-      description="Inspect processing progress, status, and observed outcome for backend receipts."
+      description="Inspect processing progress, status, and observed outcome for recorded operations."
     >
       <div className="space-y-4 text-xs">
         {/* Receipt Header details */}
@@ -69,20 +70,19 @@ export function CommandInspectionModal({
 
         {/* Error if present */}
         {inspection?.error && (
-          <div role="alert" className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-xs text-app-danger flex items-start gap-2">
-            <AlertCircle size={16} className="shrink-0 mt-0.5" />
-            <div>
-              <strong className="block font-bold">Error reading receipt:</strong>
-              <p>{inspection.error.message}</p>
-            </div>
-          </div>
+          <Banner
+            variant="error"
+            size="sm"
+            title="Error reading receipt:"
+            description={inspection.error.message}
+          />
         )}
 
         {/* Outcome details */}
         {inspection?.outcome !== undefined && inspection.outcome !== null && (
           <div className="space-y-1.5">
             <span className="font-semibold text-app-text text-2xs block">
-              Typed Outcome:
+              Recorded Outcome:
             </span>
             <pre className="max-h-56 overflow-auto rounded-card border border-app-border bg-app-surface-muted/40 p-3 text-2xs font-mono text-app-text leading-relaxed">
               {typeof inspection.outcome === 'object'
@@ -90,7 +90,7 @@ export function CommandInspectionModal({
                 : String(inspection.outcome)}
             </pre>
             <p className="text-2xs text-app-muted">
-              Notice: A succeeded receipt status only confirms backend acknowledgment; actual exchange effects depend on order book and position observations.
+              Notice: A succeeded receipt status only confirms command acknowledgment; actual exchange effects depend on order book and position observations.
             </p>
           </div>
         )}

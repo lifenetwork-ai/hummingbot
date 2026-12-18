@@ -1,6 +1,7 @@
-import { AlertTriangle, Loader2, ShieldCheck } from 'lucide-react'
+import { Loader2, ShieldCheck } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Badge } from '../../shared/components/Badge'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { Dialog } from '../../shared/components/Dialog'
 import type { DrawdownValuation } from '../recovery/rearm-presentation'
@@ -68,19 +69,18 @@ export function DrawdownRearmDialog({
       className="max-w-lg"
     >
       <div className="space-y-4 text-xs text-app-text">
-        <div className="rounded-card border border-app-warning/30 bg-app-warning/10 p-3.5 space-y-2">
-          <div className="flex items-start gap-2.5">
-            <ShieldCheck size={18} className="text-app-warning mt-0.5 shrink-0" />
-            <div>
-              <h4 className="text-sm font-bold text-app-text">Re-arm keeps risk history</h4>
-              <p className="mt-1 leading-relaxed text-app-muted">
-                Re-arm clears only the reviewed drawdown breach latch. Risk limits, PnL peaks, positions, order and fill
-                history remain bound to the existing checkpoint. The system will leave the bot in a
-                <strong> Safe Stopped (Stopped)</strong> state — it will NOT automatically resume trading.
-              </p>
-            </div>
-          </div>
-        </div>
+        <Banner
+          variant="warning"
+          icon={ShieldCheck}
+          title="Re-arm keeps risk history"
+          description={
+            <>
+              Re-arm clears only the reviewed drawdown breach latch. Risk limits, PnL peaks, positions, order and fill
+              history remain bound to the existing checkpoint. The system will leave the bot in a
+              <strong> Safe Stopped (Stopped)</strong> state — it will NOT automatically resume trading.
+            </>
+          }
+        />
 
         {valuation && (
           <div className="rounded-card border border-app-border bg-app-surface-muted/40 p-3 space-y-2">
@@ -128,21 +128,15 @@ export function DrawdownRearmDialog({
         </label>
 
         {!previewValid && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-app-danger flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Review expired:</strong> Run a new drawdown check before re-arming.
-            </div>
-          </div>
+          <Banner variant="error" size="sm">
+            <strong>Review expired:</strong> Run a new drawdown check before re-arming.
+          </Banner>
         )}
 
         {error && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-app-danger flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Error applying re-arm:</strong> {error}
-            </div>
-          </div>
+          <Banner variant="error" size="sm">
+            <strong>Error applying re-arm:</strong> {error}
+          </Banner>
         )}
 
         <div className="flex justify-end gap-2 pt-1">

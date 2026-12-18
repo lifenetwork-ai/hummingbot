@@ -39,7 +39,7 @@ export function CoverageBarcode({ minutes, slotCount = 30, className }: Coverage
         aria-label={
           hasData
             ? `${slots.length}-minute status barcode: two-sided / one-sided / down`
-            : 'No rolling per-minute history provided by backend'
+            : 'No rolling per-minute history available'
         }
       >
         {slots.map((state, index) => (
@@ -58,7 +58,7 @@ export function CoverageBarcode({ minutes, slotCount = 30, className }: Coverage
                     : state === 'down'
                       ? 'Paused / down'
                       : 'Unknown'
-                : 'NO DATA — backend has not provided per-minute history'
+                : 'NO DATA — per-minute history unavailable'
             }
           />
         ))}

@@ -3,6 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { AlertCircle, ArrowLeft, ArrowRight, CheckCircle2, ChevronDown, ChevronUp, Clock, Loader2, RefreshCw } from 'lucide-react'
 import type { components } from '../../core/api/schema'
 import { Badge } from '../../shared/components/Badge'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
 import { ProfileSignatureChip } from '../../shared/components/ProfileSignatureChip'
@@ -407,15 +408,11 @@ export function CommandReceiptTracker({
 
         {/* Message for Success */}
         {isSuccess && (
-          <div className="rounded-card border border-app-success/30 bg-app-success/10 p-4 text-xs text-app-text flex items-start gap-3">
-            <CheckCircle2 size={18} className="text-app-success mt-0.5 shrink-0" />
-            <div>
-              <h4 className="text-sm font-bold text-app-success">Command successfully applied!</h4>
-              <p className="mt-1">
-                The receipt records the application result of a past operation. Current status, orders, and position observations should still be inspected; not proof of achieving liquidity goals.
-              </p>
-            </div>
-          </div>
+          <Banner
+            variant="success"
+            title="Command successfully applied!"
+            description="The receipt records the application result of a past operation. Current status, orders, and position observations should still be inspected; not proof of achieving liquidity goals."
+          />
         )}
 
         {/* Message for Superseded */}
@@ -433,15 +430,15 @@ export function CommandReceiptTracker({
 
         {/* Message for Failed / Error */}
         {(isFailed || error) && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-4 text-xs text-app-danger flex items-start gap-3">
-            <AlertCircle size={18} className="mt-0.5 shrink-0" />
-            <div>
-              <h4 className="text-sm font-bold">{isFailed ? 'Command execution failed' : 'Operation outcome unverified'}</h4>
-              <p className="mt-1 text-app-text">
-                {receipt?.error || error || 'Backend rejected configuration command. Please verify control version and permissions.'}
-              </p>
-            </div>
-          </div>
+          <Banner
+            variant="error"
+            title={isFailed ? 'Command execution failed' : 'Operation outcome unverified'}
+            description={
+              <span className="text-app-text">
+                {receipt?.error || error || 'Configuration command was rejected. Please verify control version and permissions.'}
+              </span>
+            }
+          />
         )}
 
         {/* Action navigation buttons */}

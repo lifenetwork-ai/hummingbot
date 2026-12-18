@@ -1,5 +1,6 @@
-import { AlertTriangle, Loader2, OctagonAlert, Unlink } from 'lucide-react'
+import { Loader2, OctagonAlert, Unlink } from 'lucide-react'
 import { useRef } from 'react'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { Dialog } from '../../shared/components/Dialog'
 
@@ -72,21 +73,15 @@ export function DisconnectConfirmationDialog({
         </div>
 
         {lockReason && (
-          <div role="status" className="rounded-card border border-app-warning/30 bg-app-warning/10 p-3 flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0 text-app-warning" />
-            <div>
-              <strong>Disconnect is currently locked:</strong> {lockReason}. Resolve this condition, then refresh status.
-            </div>
-          </div>
+          <Banner variant="warning" size="sm">
+            <strong>Disconnect is currently locked:</strong> {lockReason}. Resolve this condition, then refresh status.
+          </Banner>
         )}
 
         {error && (
-          <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3 text-app-danger flex items-start gap-2">
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div>
-              <strong>Error disconnecting exchange:</strong> {error}
-            </div>
-          </div>
+          <Banner variant="error" size="sm">
+            <strong>Error disconnecting exchange:</strong> {error}
+          </Banner>
         )}
 
         {/* Action buttons */}

@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react'
-import { AlertCircle, Clock, HelpCircle, RefreshCw, Cpu } from 'lucide-react'
+import { Clock, HelpCircle, RefreshCw, Cpu } from 'lucide-react'
 import type { PerformancePanelModel } from '../reporting/performance'
 import { Badge } from '../../shared/components/Badge'
+import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
 import { Surface } from '../../shared/components/Surface'
@@ -201,21 +202,21 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
 
       {/* Error state if source.phase === 'error' */}
       {isError && (
-        <div
-          role="alert"
-          className="rounded-card border border-app-danger/30 bg-app-danger/10 p-3.5 text-xs text-app-danger flex items-start gap-2.5"
-        >
-          <AlertCircle size={16} className="mt-0.5 shrink-0" />
-          <div className="space-y-0.5">
-            <strong>Failed to load Controller performance data:</strong>
-            <p className="text-app-text text-2xs">
-              {source.error?.message || 'Unknown server error.'}
-            </p>
-            <p className="text-2xs text-app-muted">
-              Note: This report is a standalone secondary panel; errors here do not interrupt daily statistics or session operations.
-            </p>
-          </div>
-        </div>
+        <Banner
+          variant="error"
+          size="sm"
+          title="Failed to load Controller performance data:"
+          description={
+            <div className="space-y-0.5">
+              <p className="text-app-text text-2xs">
+                {source.error?.message || 'Unknown server error.'}
+              </p>
+              <p className="text-2xs text-app-muted">
+                Note: This report is a standalone secondary panel; errors here do not interrupt daily statistics or session operations.
+              </p>
+            </div>
+          }
+        />
       )}
 
       {/* Loading state */}

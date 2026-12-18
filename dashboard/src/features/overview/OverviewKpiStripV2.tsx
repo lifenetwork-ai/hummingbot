@@ -212,7 +212,7 @@ export function OverviewKpiStripV2({
               </div>
             )
           })}
-          {liquidity.some(m => !m.rollingCoverageAvailable) && <BackendGapChip detail="Eligible rolling coverage data unavailable (status.overview.markets[].coverage)." />}
+          {liquidity.some(m => !m.rollingCoverageAvailable) && <BackendGapChip detail="Eligible rolling coverage data is currently unavailable." />}
         </div>
       </KpiTile>
 

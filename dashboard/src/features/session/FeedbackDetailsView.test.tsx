@@ -18,7 +18,7 @@ describe('FeedbackDetailsView', () => {
     render(<FeedbackDetailsView feedback={feedback} />)
 
     expect(screen.getByText('Code: validation_error')).toBeInTheDocument()
-    expect(screen.getByText(/Inspect and adjust form fields/)).toBeInTheDocument()
+    expect(screen.getByText(/Review and adjust the highlighted fields/)).toBeInTheDocument()
 
     // Open diagnostics
     const toggle = screen.getByRole('button', { name: /Show diagnostics details/ })
@@ -51,7 +51,7 @@ describe('FeedbackDetailsView', () => {
 
     // Outcome unknown warning
     expect(screen.getByText('Outcome Unknown')).toBeInTheDocument()
-    expect(screen.getByText(/Do not create and submit a new mutation with a new idempotency key/)).toBeInTheDocument()
+    expect(screen.getByText(/Do not submit a new request before checking the previous receipt/)).toBeInTheDocument()
 
     // Action buttons
     const retryBtn = screen.getByRole('button', { name: /Retry with same request/ })

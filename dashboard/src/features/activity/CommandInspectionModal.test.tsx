@@ -38,7 +38,7 @@ describe('CommandInspectionModal', () => {
     expect(screen.getByText('succeeded')).toBeInTheDocument()
     expect(screen.getByText(/"session_id": "sess-abc"/)).toBeInTheDocument()
     expect(
-      screen.getByText(/A succeeded receipt status only confirms backend acknowledgment/i),
+      screen.getByText(/A succeeded receipt status only confirms command acknowledgment/i),
     ).toBeInTheDocument()
 
     const auditBtn = screen.getByRole('button', { name: /Find in Audit Log/i })

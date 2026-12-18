@@ -173,7 +173,12 @@ export function UIKitPage() {
               </div>
 
               <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-app-text">Persistent banner (non-dismissible)</h3>
+                <h3 className="text-sm font-semibold text-app-text">Persistent &amp; compact banners (aligned horizontal grid)</h3>
+                <Banner variant="warning" size="sm">
+                  <span className="font-bold">Spot BTC-USDT BUY</span>
+                  {' · '}
+                  <span className="text-app-muted">This side is paused while the bot verifies an unresolved exchange order.</span>
+                </Banner>
                 <Banner
                   variant="warning"
                   title="Gateway degraded performance"

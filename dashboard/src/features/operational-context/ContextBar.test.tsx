@@ -90,7 +90,7 @@ describe('ContextBar', () => {
       balances: ready({ ...staleBalances, owner_available: true, accounts: [{ ...account, environment: 'live',
         balances: account.balances.map((balance) => ({ ...balance, stale: false, present_in_latest_snapshot: true })) }] }),
     })
-    expect(screen.getByRole('alert')).toHaveTextContent('backend environment identifiers do not agree')
+    expect(screen.getByRole('alert')).toHaveTextContent('reported environment identifiers do not agree')
   })
 
   it('shows every account without selecting a trading account', () => {
@@ -99,7 +99,7 @@ describe('ContextBar', () => {
       { ...account, environment: 'demo' },
       { ...account, account_id: 'second-account', environment: 'live' },
     ] }) })
-    expect(screen.getByText('2 accounts returned by backend')).toBeInTheDocument()
+    expect(screen.getByText('2 accounts detected')).toBeInTheDocument()
     expect(screen.getByText('fixture-account · Demo')).toBeInTheDocument()
     expect(screen.getByText('second-account · Live')).toBeInTheDocument()
   })
@@ -263,7 +263,7 @@ describe('ContextBar', () => {
     renderReceipt('succeeded', { kind: 'recovery', action: 'recovery_check', stage: 'blocked', canRecover: false,
       blockers: [{ code: 'owner_unavailable', detail: 'Owner is offline.', next_action: 'wait' }] })
     expect(screen.getByText('Receipt progress: succeeded')).toBeInTheDocument()
-    expect(screen.getByText('Backend has not confirmed recoverable.')).toBeInTheDocument()
+    expect(screen.getByText('Recovery eligibility not confirmed.')).toBeInTheDocument()
     expect(screen.getByText('owner_unavailable')).toBeInTheDocument()
     expect(screen.getByText(/Owner is offline./)).toBeInTheDocument()
   })

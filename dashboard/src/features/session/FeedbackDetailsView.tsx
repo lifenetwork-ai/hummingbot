@@ -18,11 +18,11 @@ export interface FeedbackDetailsViewProps {
 }
 
 const RETRY_GUIDANCE_DESCRIPTIONS: Record<RetryGuidance, string> = {
-  fix_request: 'Inspect and adjust form fields according to backend requirements.',
+  fix_request: 'Review and adjust the highlighted fields to meet validation requirements.',
   refresh_state: 'Session or account state has changed; refresh state before resubmitting.',
-  same_request: 'Request can be safely retried with the same parameters and idempotency key.',
+  same_request: 'This request can be safely retried with the same parameters.',
   wait: 'System is in cooldown; please wait before retrying.',
-  reconnect: 'Log in again to re-verify identity and permissions; do not resubmit mutation directly.',
+  reconnect: 'Sign in again to re-verify identity and permissions before retrying.',
   contact_support: 'Error requires intervention from administrators or engineering team.',
   none: 'Automatic resubmission is not recommended for this request.',
 }
@@ -81,7 +81,7 @@ export function FeedbackDetailsView({
         <div className="rounded border border-app-danger/30 bg-app-danger/10 p-2.5 text-xs text-app-danger space-y-1">
           <strong>Outcome Unknown Warning:</strong>
           <p>
-            Request encountered network failure or timeout prior to receiving acknowledgment. The operation may have completed on the backend. Do not create and submit a new mutation with a new idempotency key without reconciling the previous receipt first.
+            The request timed out or lost connection before confirmation was received. The operation may have already completed. Do not submit a new request before checking the previous receipt.
           </p>
         </div>
       )}

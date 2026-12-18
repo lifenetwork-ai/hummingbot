@@ -85,7 +85,7 @@ export function SessionDiffReview({
           </div>
         </div>
         <p className="mt-1 text-xs text-app-muted">
-          Compare pinned configuration against newly proposed configuration before issuing Switch/Start to backend.
+          Compare the pinned configuration against the newly proposed configuration before submitting Switch/Start.
         </p>
       </div>
 
