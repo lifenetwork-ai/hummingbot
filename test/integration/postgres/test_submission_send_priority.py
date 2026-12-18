@@ -16,6 +16,8 @@ from hummingbot.connector import markets_recorder
 from hummingbot.core import bot_ownership, engine_diagnostics
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
+from hummingbot.core.event.event_forwarder import EventForwarder
+from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.order_submission_guard import session_order_scope
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.db_migration.postgres.connection import _OBSERVATION_ENGINE
@@ -212,9 +214,8 @@ def test_two_sided_ladder_uses_native_persistence_with_production_batch_limits(n
     if previous_ack_limit is not None:
         monkeypatch.setattr(markets_recorder, 'MAX_ORDER_ACK_BATCH', previous_ack_limit)
     first_ready = 0.0
-    dispatched, opened = {}, {}
+    dispatched, acknowledgements = {}, []
     reply = native.transport.call.side_effect
-    stage_ack = native.market._order_tracker._note_creation
 
     def roundtrip(*args):
         time.sleep(.003)
@@ -225,10 +226,10 @@ def test_two_sided_ladder_uses_native_persistence_with_production_batch_limits(n
         dispatched[identity] = (time.perf_counter() - first_ready) * 1000
         return await reply(request)
 
-    def acknowledge(order, new_state):
-        assert new_state is OrderState.OPEN and order.client_order_id not in opened
-        opened[order.client_order_id] = (time.perf_counter() - first_ready) * 1000
-        return stage_ack(order, new_state)
+    def acknowledge(created):
+        elapsed = (time.perf_counter() - first_ready) * 1000
+        order = native.market.in_flight_orders[created.order_id]
+        acknowledgements.append((created.order_id, elapsed, order.current_state))
 
     async def burst():
         nonlocal first_ready
@@ -238,17 +239,25 @@ def test_two_sided_ladder_uses_native_persistence_with_production_batch_limits(n
                 side, f'ladder-{side.name}-{level}', 'LIFE-USDT', Decimal('1'),
                 OrderType.LIMIT_MAKER, Decimal('10')) for side in (TradeType.BUY, TradeType.SELL) for level in range(10)))
 
+    # Measure the committed event visible to the strategy without replacing the tracker.
+    listener = EventForwarder(acknowledge)
+    tags = (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated)
+    for tag in tags:
+        native.market.add_listener(tag, listener)
     event.listen(native.engine, 'after_cursor_execute', roundtrip)
     try:
         with patch.object(native.transport.call, 'side_effect', venue), \
-                patch.object(native.market._order_tracker, '_note_creation', side_effect=acknowledge), \
                 queries(native.engine) as statements:
             native.loop.run_until_complete(asyncio.wait_for(burst(), 10))
     finally:
         event.remove(native.engine, 'after_cursor_execute', roundtrip)
-    assert len(dispatched) == len(opened) == native.transport.call.await_count == 20
+        for tag in tags:
+            native.market.remove_listener(tag, listener)
+    opened = {identity: elapsed for identity, elapsed, _ in acknowledgements}
+    assert len(dispatched) == len(acknowledgements) == len(opened) == native.transport.call.await_count == 20
+    assert all(state is OrderState.OPEN for _, _, state in acknowledgements)
+    assert dispatched.keys() == opened.keys()
     assert all(opened[identity] >= dispatched[identity] for identity in dispatched)
-    assert sorted(dispatched) == sorted(opened)
     with native.manager.get_new_session() as db:
         assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 20
         assert db.query(Order).filter_by(creation_pending=False).count() == 20
