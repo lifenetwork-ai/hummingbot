@@ -366,3 +366,36 @@ def test_local_sell_siblings_reserve_current_cost_until_prepared(cash, reason):
     owner.sent_intents.add('other')
     with pytest.raises(MarketReadinessBlocked, match='uncertain_fee_unavailable'):
         check()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reverse', [False, True])
+async def test_only_consistent_not_found_across_the_whole_cohort_allows_review(reverse):
+    from unittest.mock import AsyncMock
+
+    from hummingbot.core.automatic_recovery import AutomaticOrderRecovery, OKXOrderNotFoundError
+
+    connector = SimpleNamespace(_order_tracker=Mock())
+    recovery = AutomaticOrderRecovery(SimpleNamespace(scoped_recovery_enabled=True, connectors={'okx': connector}))
+    recovery.status.update(phase='reconciling', cold_recovery_supported=True, started_at=1)
+    pending = [attempt('a'), attempt('b')]
+    if reverse:
+        pending.reverse()
+    for item in pending:
+        context = item['context']
+        context.update(session=['session', 1], credential_fingerprint='fingerprint')
+        context['executor'].update(side='BUY', mm_generation=1, mm_session_id='session')
+    recovery.quarantined = {item['order_id']: item for item in pending}
+    recovery._publish_recovery_state = AsyncMock()
+    recovery._reject_saved_submission = AsyncMock(return_value=False)
+
+    async def merge(core, connector, item, order, **kwargs):
+        if item['order_id'] == 'a' and unavailable:
+            raise OSError('temporary outage')
+        raise OKXOrderNotFoundError('51603')
+
+    recovery._merge = merge
+    for unavailable in (True, False):
+        await recovery._recover_pending(None, pending, pending[0]['context']['bindings'], force=True)
+        await recovery._publish_pending_retry(pending)
+        assert recovery.status['reason_code'] == ('order_proof_pending' if unavailable else 'order_not_found_inconclusive')

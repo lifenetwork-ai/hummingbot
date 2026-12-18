@@ -682,3 +682,22 @@ def test_first_tick_needs_signed_send_bound_in_same_second(recovering, monkeypat
     else:
         with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
             store.operation_snapshot({'uncertain_order_id': identity})
+
+
+@pytest.mark.parametrize('all_sells', [False, True])
+def test_preflight_requires_exact_batch_after_anchor(recovering, monkeypatch, all_sells):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identities = seed_uncertain(store, count=2, sell_last=True, all_sells=all_sells)
+    with store.engine.begin() as db:
+        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id.in_(identities)).values(
+            receipt=dict(code='50013', http_status=500)))
+    assert store.has_reviewed_order_anchor(tuple(identities))
+    snapshot = store.operation_snapshot({'uncertain_order_ids': identities})
+    assert [item['id'] for item in snapshot['uncertain_orders']] == identities
+    assert not store.has_reviewed_order_anchor(identities[0])
+    assert not store.has_reviewed_order_anchor((identities[0], identities[0]))
+    with store.engine.begin() as db:
+        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identities[-1]).values(state='terminal'))
+    assert not store.has_reviewed_order_anchor(tuple(identities))

@@ -599,7 +599,7 @@ an exact replay against the same verified currency observation cannot renew
 freshness or trigger another withdrawal. New amounts or timestamps still require
 verification.
 
-### Automatic recovery of an uncertain Spot order
+### Automatic recovery of uncertain Spot orders
 
 `MM_AUTO_RECOVERY_ENABLED` defaults to `true` on both Demo and Live. On Live,
 the supervisor can stop a session and restart real trading. Set the flag to
@@ -613,16 +613,29 @@ a reviewed checkpoint predating the order. It uses the local admin API for
 Stop, Check, Reset and Start. The API process and trading owner must match
 the environment and revision selected at startup throughout recovery.
 Only continuous Spot sessions with an unchanged profile catalogue qualify.
-A timed session, HALT, multiple uncertain orders or an unverified owner prevents intervention.
+A timed session, HALT, incomplete scope or unverified owner prevents intervention.
 
-Every 30 seconds the supervisor checks for a single unresolved Spot maker order
-whose automatic lookup has escalated to operator review after five minutes.
-Stop also withdraws remaining quotes. Check and Reset must independently verify
-the checkpoint and the exact order with no fills, open orders or other repairs.
-Only then can Start create a new session with the same fixed profile or random
-selection policy. If interrupted after Stop, inspect `order_recovery_blocked`
-or `order_recovery_interrupted` and the latest operation before proceeding
-manually. A stopped bot is never started by a subsequent supervisor pass.
+Every 30 seconds the supervisor checks for one to eight unresolved Spot maker
+orders after escalation to operator review. The most recent read for each
+order must be inconclusive due to absence. A temporary read failure keeps
+the batch waiting. Stop withdraws remaining quotes. Check and Reset each
+verify the entire checkpoint and exact order set. A late ACK, fill, open
+order, changed scope or additional repair blocks the batch. Start restores
+the same fixed profile or random selection policy only after confirming
+all reviewed orders have been resolved.
+
+An interrupted supervisor can continue from its own recent Stop and operation
+receipts for up to 20 minutes on the same revision, environment, session,
+configuration and control sequence. A manual Stop, unrelated command, failed
+operation or expired review cannot authorize a new Start. Check the latest
+operation and the logs for `order_recovery_skipped`, `order_recovery_blocked`
+and `order_recovery_interrupted` if the session remains stopped. The
+`automatic_recovery.order_ids` and `retry_count` fields show the isolated
+scope and scheduled retries. Earlier owners may publish only `order_id`.
+
+Two busy order responses (OKX 50013 or HTTP 503) within two seconds briefly
+pace new entries before intent admission. Cancellation, cleanup and closing
+orders remain available. The original POST is never retried by this mechanism.
 
 The admin status field `order_recovery_supervisor` identifies an active
 Stop-to-Start attempt on the responding API process and the reported session.

@@ -274,7 +274,7 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
             request.transport.abort()
         return web.json_response(dict(id='original'), status=202)
 
-    async def exercise(api, bot_id, revision, preflight, environment, *, track):
+    async def exercise(api, bot_id, revision, preflight, environment, *, track, resume, report_skip):
         assert environment == 'live'
         with track(('lost', 'old')):
             assert host.active_order_recovery == ('live', dict(order_id='lost', session_id='old'))
@@ -293,3 +293,137 @@ async def test_lost_recovery_response_retries_same_identity(monkeypatch):
             await asyncio.wait_for(order_recovery_supervisor.supervise(host, 'live'), 5)
     assert host.active_order_recovery is None
     assert len(requests) == 2 and requests[0] == requests[1]
+
+
+class BatchRecoveryAPI(RecoveryAPI):
+    def __init__(self, count=2, environment='demo', mixed=False):
+        super().__init__(environment=environment)
+        self.ids = ['lost' + str(i) for i in range(count)]
+        self.state['automatic_recovery'].update(order_id=self.ids[-1], order_ids=self.ids[::-1], quarantined_orders=count)
+        self.orders = {k: dict(self.order, id=k) for k in self.ids}
+        if mixed:
+            self.orders[self.ids[-1]].update(side='BUY', status='PendingBuy')
+        changes = [dict(self.change, id=k, side=v['side'], before=v['status']) for k, v in self.orders.items()]
+        self.check.update(proposed_uncertain_order=None, proposed_uncertain_orders=deepcopy(changes))
+        self.reset.update(repaired_uncertain_order=None, repaired_uncertain_orders=deepcopy(changes))
+        for op in (self.check, self.reset):
+            op['verification'].pop('uncertain_order_change')
+            op['verification'].update(orders_checked=count, uncertain_order_changes=deepcopy(changes))
+
+    async def preflight(self, identities):
+        return tuple(identities) == tuple(self.ids)
+
+    async def __call__(self, path, body=None):
+        if path.startswith('orders/'):
+            return dict(order=deepcopy(self.orders[path.split('/')[1]]))
+        if path.startswith('recovery?'):
+            assert path == 'recovery?uncertain_order_ids=' + ','.join(self.ids)
+            return await super().__call__('recovery?uncertain_order_id=lost')
+        if path in ('recovery/check', 'recovery/reset'):
+            body = body.copy()
+            assert body.pop('uncertain_order_ids') == self.ids
+            assert 'uncertain_order_id' not in body
+            body['uncertain_order_id'] = 'lost'
+            if path == 'recovery/reset':
+                for row in self.orders.values():
+                    row.update(status='OrderFailure', creation_pending=False)
+        if path == 'recovery/operations/check' and self.fault == 'late_fill':
+            self.orders[self.ids[-1]]['recorded_filled_amount'] = '0.01'
+        return await super().__call__(path, body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('environment', ['demo', 'live'])
+@pytest.mark.parametrize('count,mixed', [(2, False), (2, True), (8, True)])
+async def test_complete_busy_batch_recovers_exactly_once(environment, count, mixed):
+    from hummingbot.cli.order_recovery_supervisor import recover_once
+    api = BatchRecoveryAPI(count, environment, mixed)
+    await recover_once(api, 'bot', 'rev', api.preflight, environment)
+    assert api.actions == ['stop', 'check', 'reset', 'start']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault,expected', [
+    ('duplicate', []), ('unknown', []), ('wrong_count', []), ('known', []), ('oversize', []),
+    ('late_fill', ['stop', 'check']), ('missing_preview', ['stop', 'check']), ('proof', ['stop', 'check']),
+    ('extra', ['stop', 'check']), ('bad_reset', ['stop', 'check', 'reset'])])
+async def test_batch_never_repairs_a_subset_or_resumes_without_complete_proof(fault, expected):
+    from hummingbot.cli.order_recovery_supervisor import recover_once
+    api = BatchRecoveryAPI(9 if fault == 'oversize' else 2)
+    api.fault = fault
+    auto = api.state['automatic_recovery']
+    if fault == 'duplicate':
+        auto['order_ids'][1] = auto['order_ids'][0]
+    elif fault == 'unknown':
+        auto['order_id'] = 'elsewhere'
+    elif fault == 'wrong_count':
+        auto['quarantined_orders'] += 1
+    elif fault == 'known':
+        api.orders['lost0']['exchange_order_id'] = '1'
+    elif fault == 'missing_preview':
+        api.check['proposed_uncertain_orders'].pop()
+    elif fault == 'proof':
+        api.check['verification']['uncertain_order_changes'][1]['price'] = '999'
+    elif fault == 'extra':
+        api.check['proposed_uncertain_order'] = api.change
+    elif fault == 'bad_reset':
+        api.reset['repaired_uncertain_orders'].pop()
+    await recover_once(api, 'bot', 'rev', api.preflight, 'demo')
+    assert api.actions == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('after', ['stop', 'check', 'reset'])
+async def test_interrupted_batch_continues_from_receipts_without_repeating_commands(after):
+    from contextlib import contextmanager
+
+    from hummingbot.cli.order_recovery_supervisor import recover_once
+    api = BatchRecoveryAPI()
+    saved = {}
+
+    @contextmanager
+    def track(scope):
+        saved.update(scope[2])
+        yield
+
+    async def crash(path, body=None):
+        result = await api(path, body)
+        if api.actions and api.actions[-1] == after:
+            raise asyncio.CancelledError
+        return result
+
+    with pytest.raises(asyncio.CancelledError):
+        await recover_once(crash, 'bot', 'rev', api.preflight, 'demo', track=track)
+
+    async def resume(state):
+        return saved, {stage: stage for stage in api.actions if stage != 'stop'}
+
+    await recover_once(api, 'bot', 'rev', api.preflight, 'demo', resume=resume)
+    assert api.actions == ['stop', 'check', 'reset', 'start']
+
+
+@pytest.mark.asyncio
+async def test_preflight_skip_explains_missing_scope_and_keeps_trading(caplog):
+    from hummingbot.cli.order_recovery_supervisor import recover_once
+    api = BatchRecoveryAPI()
+    api.state['automatic_recovery'].pop('order_ids')
+    await recover_once(api, 'bot', 'rev', api.preflight, 'demo')
+    assert not api.actions
+    assert any(getattr(log, 'reason_code', None) == 'incomplete_scope' and log.order_count == 2 for log in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field', ['revision', 'environment', 'session_id', 'config_hash'])
+async def test_resume_refuses_changed_authority(field):
+    from hummingbot.cli.order_recovery_supervisor import recover_once
+    api = BatchRecoveryAPI()
+    api.state.update(running=False, desired_state='stopped')
+    api.state['session']['status'] = 'stopped'
+
+    async def resume(state):
+        plan = dict(session_id='old', config_hash='pinned', revision='rev', environment='demo')
+        plan[field] = 'changed'
+        return plan, {}
+
+    await recover_once(api, 'bot', 'rev', api.preflight, 'demo', resume=resume)
+    assert not api.actions

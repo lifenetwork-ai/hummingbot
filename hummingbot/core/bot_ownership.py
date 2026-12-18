@@ -196,6 +196,8 @@ class BotOwnership:
         self.config_file_path = None
         self.connectors = {}
         self._intent_admission_retry_at = 0.
+        self._last_busy_response = None
+        self._busy_until = self._next_entry = 0.
         self._intent_admission_retry_index = 0
         self._intent_admission_warnings = OperationalWarnings(maximum=1)
         self.active_intents = set()
@@ -1100,12 +1102,39 @@ class BotOwnership:
             return False
         return True
 
+    def _observe_order_pressure(self, receipt):
+        # This is pacing only. The original submission still needs durable proof.
+        if receipt.get('code') != '50013' and receipt.get('http_status') != 503:
+            return
+        now = time.monotonic()
+        if self._last_busy_response is not None and now - self._last_busy_response <= 2:
+            if self._busy_until <= now:
+                logging.getLogger(__name__).warning('OKX busy burst. Spacing new entries.',
+                                                    extra=dict(event='order_entry_backoff', reason_code='okx_busy_burst'))
+            self._busy_until = now + 2
+            self._next_entry = max(self._next_entry, now + .5)
+        self._last_busy_response = now
+
+    def _entry_delay(self, connector, order):
+        from hummingbot.core.cleanup_authority import current_cleanup_scope
+        now = time.monotonic()
+        if (now >= self._busy_until or connector.name not in SUPPORTED_CONNECTORS
+                or current_cleanup_scope() is not None or getattr(order, 'position', None) == PositionAction.CLOSE):
+            return 0.
+        scheduled = max(now, self._next_entry)
+        self._next_entry = scheduled + .1
+        return min(scheduled, self._busy_until) - now
+
     @trace_runtime('order.admission', order_parameter='order')
     async def admit_order(self, connector, order):
         """Serialize native intent writes and yield while waiting for durable admission."""
         # Shutdown must also drain tasks waiting before any durable intent exists.
         self._track_submission_task(order)
         checkpoint_deadline = None
+        # No locks or durable intent during the wait. Admission below rechecks the order.
+        entry_delay = self._entry_delay(connector, order)
+        if entry_delay > 0:
+            await asyncio.sleep(entry_delay)
         # Don't queue a known disputed quote ahead of ready writes. Even on
         # timeout the real gate decides, with no second wallet wait budget.
         confirmations = self._quote_wallet_rechecks(connector, order)
@@ -1596,6 +1625,7 @@ class BotOwnership:
             rows = body.get('data')
             if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
                 receipt['order'] = {key: str(rows[0][key])[:128] for key in ('clOrdId', 'ordId', 'sCode') if key in rows[0]}
+        self._observe_order_pressure(receipt)
         loop = asyncio.get_running_loop()
         stored = loop.create_future()
         self._order_receipts.append((identity, receipt, stored))

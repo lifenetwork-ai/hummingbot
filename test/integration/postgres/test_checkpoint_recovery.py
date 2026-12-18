@@ -339,12 +339,12 @@ def test_interrupted_ledger_resumes_complete_ranges_and_rereads_edits(recovering
     original = checkpoint_recovery._range_hash
     calls = []
 
-    def interrupt(connection, table, number):
+    def interrupt(connection, table, number, count):
         if table.name == 'orders':
             calls.append(number)
             if calls == [0, 1, 2]:
                 raise RuntimeError('interrupt third range')
-        return original(connection, table, number)
+        return original(connection, table, number, count)
 
     with monkeypatch.context() as capture:
         capture.setattr(checkpoint_recovery, '_range_hash', interrupt)
@@ -368,10 +368,10 @@ def test_interrupted_ledger_resumes_complete_ranges_and_rereads_edits(recovering
         with store.engine.begin() as writer:
             writer.execute(update(Order).where(Order.id == 'o00001').values(price=102))
 
-        def fail_first(connection, table, number):
+        def fail_first(connection, table, number, count):
             if table.name == 'orders' and number == 0:
                 raise RuntimeError('interrupt first range')
-            return original(connection, table, number)
+            return original(connection, table, number, count)
 
         capture.setattr(checkpoint_recovery, '_range_hash', fail_first)
         with pytest.raises(RuntimeError, match='interrupt first range'):
@@ -851,3 +851,19 @@ def test_ledger_reuse_falls_back_when_version_proof_is_unavailable(recovering, m
         assert db.exec_driver_sql('SHOW statement_timeout').scalar_one() == '2s'
     assert final['ledger_hash'] == original['ledger_hash']
     hashes.assert_called_once()
+
+
+def test_small_ledger_ranges_use_one_bounded_result_instead_of_server_cursor(recovering):
+    from hummingbot.model.checkpoint_recovery import ledger_hash
+    store, _ = recovering
+    seed_checkpoint(store, orders=12, fills=3)
+    cursors = []
+
+    def capture(_connection, cursor, statement, _parameters, _context, _many):
+        if 'SELECT sha256(' in statement:
+            cursors.append(cursor.name)
+
+    with store.engine.begin() as db:
+        event.listen(db, 'after_cursor_execute', capture)
+        ledger_hash(db)
+    assert cursors and not any(cursors)

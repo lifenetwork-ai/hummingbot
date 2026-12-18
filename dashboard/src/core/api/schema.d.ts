@@ -896,6 +896,11 @@ export interface components {
              */
             order_id: string | null;
             /**
+             * Order Ids
+             * @description Complete isolated order scope when available.
+             */
+            order_ids?: string[];
+            /**
              * Phase
              * @enum {string}
              */
@@ -919,6 +924,11 @@ export interface components {
              * @default 0
              */
             reserved_quote_worst_case: string;
+            /**
+             * Retry Count
+             * @description Recovery retries scheduled during this incident.
+             */
+            retry_count?: number;
             /**
              * Stale
              * @default false

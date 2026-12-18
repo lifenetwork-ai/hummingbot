@@ -177,3 +177,21 @@ async def test_command_source_requires_process_capability(token, source):
         assert response.status == 202
         assert storage.command.call_args.kwargs["source"] == source
         assert "process-token" not in await response.text()
+
+
+@pytest.mark.asyncio
+async def test_only_internal_stop_can_persist_a_private_supervisor_plan():
+    payload = dict(action='stop', expected_version=7, session_id='old')
+    plan = dict(session_id='old', version=8, attempt='only-internal', expected=[{'id': 'a'}, {'id': 'b'}])
+    async with client(order_recovery_command_token='secret', order_recovery_plan=plan) as (http, storage):
+        headers = {'Idempotency-Key': 'only-internal-stop'}
+        path = ADMIN_PREFIX + '/commands'
+        response = await http.post(path, headers=headers, json={**payload, '_supervisor': plan})
+        assert response.status == 422
+        storage.command.assert_not_called()
+        headers['X-Order-Recovery-Command'] = 'secret'
+        storage.command.return_value.update(action='stop', payload={**payload, '_supervisor': plan})
+        response = await http.post(path, headers=headers, json=payload)
+        assert response.status == 202
+        assert storage.command.call_args.args[1]['_supervisor'] == plan
+        assert (await response.json())['payload'] == payload

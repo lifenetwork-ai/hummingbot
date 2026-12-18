@@ -125,3 +125,11 @@ describe('AutomaticRecoveryCard', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 })
+
+it('shows the complete held order list and retry count without treating the primary as an extra order', () => {
+  const status = automaticStatus({ ...baseAutomatic, phase: 'reconciling', order_id: 'first', order_ids: ['first', 'second'], retry_count: 9, quarantined_orders: 2 })
+  render(<AutomaticRecoveryCard presentation={deriveRecoveryPresentation(status, true)} />)
+  expect(screen.getAllByText('first')).toHaveLength(1)
+  expect(screen.getByText('second')).toBeInTheDocument()
+  expect(screen.getByText('9 retries scheduled')).toBeInTheDocument()
+})

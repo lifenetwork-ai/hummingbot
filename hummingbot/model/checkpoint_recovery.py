@@ -146,13 +146,19 @@ class _RangeProof:
                 and self.count == count and latest < (self.xmin & 0xffffffff))
 
 
-def _range_hash(connection, table, number):
+def _range_hash(connection, table, number, count):
     # record_send includes the type, length and binary value of every field,
     # including nulls. Avoid rebuilding wide submission contexts as JSON.
     name = connection.dialect.identifier_preparer.format_table(table)
     statement = select(func.sha256(func.record_send(table.table_valued()))).select_from(table).where(
         text(f"{name}.ctid >= CAST(:lo AS tid) AND {name}.ctid < CAST(:hi AS tid)")
-    ).order_by(*table.primary_key.columns).execution_options(yield_per=BATCH_SIZE)
+    ).order_by(*table.primary_key.columns)
+    # One bounded result avoids DECLARE/FETCH/CLOSE on every small heap range.
+    # The extra hash detects a changed census even outside repeatable read.
+    if count <= BATCH_SIZE:
+        statement = statement.limit(count + 1)
+    else:
+        statement = statement.execution_options(yield_per=BATCH_SIZE)
     params = {'lo': f'({number * _RANGE_PAGES},0)', 'hi': f'({(number + 1) * _RANGE_PAGES},0)'}
     result = hashlib.sha256()
     rows_hashed = 0
@@ -207,7 +213,7 @@ def _stream_ledger_hash(connection, *, counts=None, witness=None, cache=None):
                 digest = saved.digest
                 reused += count
             else:
-                actual, digest = _range_hash(connection, table, number)
+                actual, digest = _range_hash(connection, table, number, count)
                 if actual != count:
                     from hummingbot.core.recovery import RecoveryBlocked
                     raise RecoveryBlocked('recovery_state_changed')

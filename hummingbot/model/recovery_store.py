@@ -263,6 +263,35 @@ class RecoveryStore:
                 AdminCommand.created_at.desc(), AdminCommand.id.desc()).limit(1)).mappings().first()
             return dict(row) if row else None
 
+    def supervised_continuation(self, session_id, version):
+        """Resume only a recent supervisor Stop followed by its own exact receipts."""
+        with self.engine.connect() as db:
+            rows = db.execute(select(AdminCommand.id, AdminCommand.action, AdminCommand.status, AdminCommand.session_id,
+                                     AdminCommand.effective_version, AdminCommand.idempotency_key,
+                                     AdminCommand.payload['_supervisor'].label('plan')).where(
+                AdminCommand.bot_id == self.bot_id,
+                AdminCommand.created_at >= func.now() - timedelta(minutes=20)
+            ).order_by(AdminCommand.created_at.desc(), AdminCommand.id.desc()).limit(4)).all()
+        receipts = {}
+        for row in rows:
+            if row.action == 'stop':
+                plan = row.plan
+                if (not plan or row.status != 'succeeded' or row.session_id != session_id
+                        or plan['session_id'] != session_id or plan['version'] != row.effective_version
+                        or row.idempotency_key != plan['attempt'] + '-stop'
+                        or version != plan['version'] + int('reset' in receipts and receipts['reset'].status == 'succeeded')
+                        or ('reset' in receipts and 'check' not in receipts)
+                        or any(r.idempotency_key != plan['attempt'] + '-' + k for k, r in receipts.items())):
+                    return None
+                return plan, {k: r.id for k, r in receipts.items()}
+            if row.action not in TECHNICAL_ACTIONS or row.status not in ('accepted', 'applying', 'succeeded'):
+                return None
+            stage = row.action.removeprefix('recovery_')
+            if stage in receipts:
+                return None
+            receipts[stage] = row
+        return None
+
     def has_reviewed_order_anchor(self, identity):
         """Cheap pre-Stop filter only. Check and Reset still verify the entire account."""
         from sqlalchemy.orm import Session
@@ -270,8 +299,14 @@ class RecoveryStore:
         from hummingbot.model.checkpoint_recovery import reviewed_anchor
         from hummingbot.model.runtime_journal import RuntimeCheckpoint, environment_identity
 
+        try:
+            identities = (identity,) if isinstance(identity, str) else uncertain_order_ids(dict(uncertain_order_ids=identity))
+        except ValueError:
+            return False
+        if not identities:
+            return False
         with self._snapshot_connection() as connection, Session(bind=connection) as session:
-            if not self._uncertain_orders_pending(connection, (identity,)):
+            if not self._uncertain_orders_pending(connection, identities):
                 return False
             state = self._state(connection)
             if state['config_type'] != 'mm-session' or not state['config_file_path']:
@@ -280,8 +315,8 @@ class RecoveryStore:
             if checkpoint is None or checkpoint.payload.get('environment') != environment_identity():
                 return False
             anchor = reviewed_anchor(connection, state, checkpoint)
-            return anchor is not None and connection.scalar(select(exists().where(
-                Order.id == identity, Order.creation_timestamp > anchor['verified_at_ms'])))
+            return anchor is not None and connection.scalar(select(func.count()).select_from(Order).where(
+                Order.id.in_(identities), Order.creation_timestamp > anchor['verified_at_ms'])) == len(identities)
 
     def uncertain_orders_pending(self, identities):
         with self.engine.connect() as connection:

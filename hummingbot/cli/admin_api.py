@@ -324,7 +324,10 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
 
     @staticmethod
     def command_response(row):
-        return CommandResponse.model_validate({key: value for key, value in row.items() if key in CommandResponse.model_fields})
+        data = {key: value for key, value in row.items() if key in CommandResponse.model_fields}
+        if '_supervisor' in data['payload']:
+            data['payload'] = {k: v for k, v in data['payload'].items() if k != '_supervisor'}
+        return CommandResponse.model_validate(data)
 
     @staticmethod
     def query(request, model):
@@ -479,6 +482,13 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
                                                       and private.get('owner_uuid') == row['owner_uuid']
                                                       and private.get('owner_generation') == row['owner_generation']
                                                       and result.get('expires_at') and datetime.fromisoformat(result['expires_at']).timestamp() > now)
+        skipped = getattr(self.host, 'order_recovery_skip', None)
+        if (skipped and automatic and automatic.get('operator_required') and not model.observation.stale
+                and automatic.get('reason_code') == 'order_not_found_inconclusive' and model.running and not model.recovery.halted):
+            from hummingbot.cli.order_recovery_supervisor import SKIP_REASONS, incident_key
+            key, reason = skipped
+            if key == incident_key(dict(control_version=row['control_version'], session=session, automatic_recovery=automatic)):
+                model.operator.detail += ' ' + SKIP_REASONS[reason]
         attempt = getattr(self.host, 'active_order_recovery', None)
         if attempt and session and model.process_identity:
             environment, scope = attempt
@@ -524,6 +534,13 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
                 and request.remote == "127.0.0.1" and supplied_token.isascii()
                 and hmac.compare_digest(supplied_token, recovery_token)):
             source = ORDER_RECOVERY_SOURCE
+            plan = getattr(self.host, 'order_recovery_plan', None)
+            if command.action == 'stop' and plan:
+                # Only the authenticated loopback supervisor can attach restart context.
+                if (key != plan['attempt'] + '-stop' or payload.get('session_id') != plan['session_id']
+                        or payload['expected_version'] + 1 != plan['version']):
+                    raise ControlConflict('Order recovery scope changed', code='control_version_changed')
+                payload = {**payload, '_supervisor': plan}
         build_request = command.session_request if command.action != "stop" else None
 
         async def submit(catalogue):

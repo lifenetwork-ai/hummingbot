@@ -210,3 +210,33 @@ def test_session_recovery_history_uses_attributed_transitions(pg_engine):
     assert not admin.session_configuration(manual).get("started_by_recovery", False)
     assert admin.session_configuration(manual).get("recovery_previous_session_id") is None
     assert admin.session_configuration(successor).get("recovery_next_session_id") is None
+
+
+def test_recovery_continuation_requires_own_recent_stop_and_exact_receipts(pg_engine):
+    from hummingbot.model.recovery_store import RecoveryStore
+    bootstrap_postgres(pg_engine, auto_migrate=True)
+    state = BotStateStore(pg_engine, 'hummingbot')
+    state.ensure()
+    store = RecoveryStore(state)
+    plan = dict(session_id='old', version=8, attempt='a' * 32)
+    base = dict(bot_id=state.bot_id, session_id='old', request_hash='hash', status='succeeded',
+                expected_version=7, effective_version=8, action='stop')
+    with pg_engine.begin() as db:
+        db.execute(AdminCommand.__table__.insert().values(**base, id='stop', idempotency_key=plan['attempt'] + '-stop',
+                   payload={'_supervisor': plan}, created_at=text('now()'), updated_at=text('now()')))
+    assert store.supervised_continuation('old', 8) == (plan, {})
+    assert store.supervised_continuation('new', 8) is None
+    assert store.supervised_continuation('old', 9) is None
+    for stage in ('check', 'reset'):
+        operation = dict(base, action='recovery_' + stage, expected_version=8,
+                         effective_version=9 if stage == 'reset' else 8)
+        with pg_engine.begin() as db:
+            db.execute(AdminCommand.__table__.insert().values(**operation, id=stage, payload={},
+                       idempotency_key=plan['attempt'] + '-' + stage, created_at=text('clock_timestamp()'), updated_at=text('now()')))
+        receipts = {'check': 'check'} if stage == 'check' else {'check': 'check', 'reset': 'reset'}
+        assert store.supervised_continuation('old', operation['effective_version']) == (plan, receipts)
+    assert store.supervised_continuation('old', 8) is None
+    with pg_engine.begin() as db:
+        db.execute(AdminCommand.__table__.insert().values(**base, id='manual', idempotency_key='manual',
+                   payload={}, created_at=text('clock_timestamp()'), updated_at=text('now()')))
+    assert store.supervised_continuation('old', 9) is None

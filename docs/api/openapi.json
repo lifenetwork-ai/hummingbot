@@ -433,6 +433,15 @@
             "default": null,
             "title": "Order Id"
           },
+          "order_ids": {
+            "description": "Complete isolated order scope when available.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Order Ids",
+            "type": "array"
+          },
           "phase": {
             "enum": [
               "idle",
@@ -475,6 +484,12 @@
             "default": "0",
             "title": "Reserved Quote Worst Case",
             "type": "string"
+          },
+          "retry_count": {
+            "description": "Recovery retries scheduled during this incident.",
+            "minimum": 0,
+            "title": "Retry Count",
+            "type": "integer"
           },
           "stale": {
             "default": false,

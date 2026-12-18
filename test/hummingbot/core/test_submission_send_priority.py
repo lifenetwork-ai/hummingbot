@@ -231,3 +231,39 @@ async def test_final_context_exit_never_yields_after_fresh_send_permission(monke
     assert not owner.submission_admission.locked()
     await asyncio.sleep(0)
     assert callbacks == ['control callback']
+
+
+@pytest.mark.asyncio
+async def test_okx_busy_burst_delays_only_new_entries_before_intent(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from hummingbot.core import bot_ownership
+    owner = BotOwnership(None, 'test')
+    now = 5.
+    monkeypatch.setattr(bot_ownership, 'time', SimpleNamespace(monotonic=lambda: now))
+    order = SimpleNamespace(client_order_id='new')
+    connector = SimpleNamespace(name='okx')
+    owner._observe_order_pressure({'http_status': 500, 'code': '50013'})
+    assert owner._entry_delay(connector, order) == 0
+    owner._observe_order_pressure({'http_status': 503, 'code': '50001'})
+    assert 0 < owner._entry_delay(connector, order) <= 1
+    assert owner._entry_delay(SimpleNamespace(name='other'), order) == 0
+    monkeypatch.setattr('hummingbot.core.cleanup_authority.current_cleanup_scope', lambda: 'emergency')
+    assert owner._entry_delay(connector, order) == 0
+    monkeypatch.setattr('hummingbot.core.cleanup_authority.current_cleanup_scope', lambda: None)
+    owner._track_submission_task = lambda order: None
+    owner._quote_wallet_rechecks = lambda *args: ()
+    owner._admit_intent_turn = AsyncMock(return_value=True)
+
+    async def sleep(delay):
+        nonlocal now
+        owner._admit_intent_turn.assert_not_awaited()
+        now += delay
+
+    monkeypatch.setattr(asyncio, 'sleep', sleep)
+    await owner.admit_order(connector, order)
+    owner._admit_intent_turn.assert_awaited_once_with(connector, order)
+    assert now == pytest.approx(5.6)
+    assert owner._entry_delay(connector, order) == pytest.approx(.1)
+    now = 7.
+    assert owner._entry_delay(connector, order) == 0

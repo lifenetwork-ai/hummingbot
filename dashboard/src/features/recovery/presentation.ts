@@ -67,6 +67,8 @@ export function deriveRecoveryPresentation(
     startedAt: epochMilliseconds(automatic?.started_at),
     lastProgressAt: epochMilliseconds(automatic?.last_progress_at),
     orderId: automatic?.order_id ?? null,
+    orderIds: automatic?.order_ids?.length ? automatic.order_ids : automatic?.order_id ? [automatic.order_id] : [],
+    retryCount: automatic?.retry_count ?? null,
     coldRecoverySupported: automatic?.cold_recovery_supported ?? null,
     halted,
   }

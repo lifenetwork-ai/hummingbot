@@ -50,7 +50,7 @@ function formatTime(value: number | null): string | null {
  * recovery needed" while automatic recovery is operating.
  */
 export function AutomaticRecoveryCard({ presentation, className }: { presentation: RecoveryPresentation; className?: string }) {
-  const { automatic, phase, observation, isolated, quarantinedOrders, reservedBase, reservedQuoteWorstCase, operatorRequired, reasonCode, startedAt, lastProgressAt, retryAt, orderId } = presentation
+  const { automatic, phase, observation, isolated, quarantinedOrders, reservedBase, reservedQuoteWorstCase, operatorRequired, reasonCode, startedAt, lastProgressAt, retryAt, orderIds, retryCount } = presentation
   if (!automatic) return null
 
   const reservedBaseEntries = Object.entries(reservedBase ?? {})
@@ -137,7 +137,8 @@ export function AutomaticRecoveryCard({ presentation, className }: { presentatio
         {lastProgressAt !== null && <span>Last progress: <span className="font-mono text-app-text">{formatTime(lastProgressAt) ?? '—'}</span></span>}
         {retryAt !== null && <span>Next automatic retry: <span className="font-mono text-app-text">{formatTime(retryAt) ?? '—'}</span></span>}
         {reasonCode !== null && <span>Reason code: <span className="font-mono text-app-text">{reasonCode}</span></span>}
-        {orderId !== null && <span>Order: <span className="font-mono text-app-text">{orderId}</span></span>}
+        {retryCount !== null && <span>{retryCount} {retryCount === 1 ? 'retry' : 'retries'} scheduled</span>}
+        {orderIds.map(id => <span key={id} className="min-w-0">Order <span className="break-all font-mono text-app-text">{id}</span></span>)}
       </div>
     </Surface>
   )

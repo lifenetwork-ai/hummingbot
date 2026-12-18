@@ -58,7 +58,7 @@ class ServiceFormatter(logging.Formatter):
                      "buy_wait_stage", "sell_wait_stage", "ownership_reason_code", "sqlstate", "connection_invalidated",
                      "ownership_backend_pid", "child_pid", "probe_started_at_ns", "probe_finished_at_ns",
                      "recovery_probe_started_at_ns", "recovery_probe_finished_at_ns",
-                     "ledger_table", "ledger_range", "rows_hashed", "rows_reused", "fetch_size", "elapsed_ms",
+                     "order_count", "retry_count", "recovery_stage", "ledger_table", "ledger_range", "rows_hashed", "rows_reused", "fetch_size", "elapsed_ms",
                      "ownership_check_started_at_ns", "ownership_check_finished_at_ns",
                      "history_ready_at_start", "history_wait_ms",
                      "ownership_writer_overlap", "ownership_writer_observed_us", "ownership_writer_in_flight"):

@@ -380,6 +380,7 @@ class AutomaticOrderRecovery:
         self.durable_read_slot = asyncio.Semaphore(1)
         self.quarantined = {}
         self.attempt_retry = {}
+        self._not_found = set()
         self.venue_retry_at = {}
         self._sell_waits = {}
 
@@ -392,6 +393,7 @@ class AutomaticOrderRecovery:
         self.quarantined.clear()
         self._sell_waits.clear()
         self.attempt_retry.clear()
+        self._not_found.clear()
         self.venue_retry_at.clear()
         self.bootstrap_orders.clear()
         self.resume_scope = None
@@ -423,7 +425,7 @@ class AutomaticOrderRecovery:
     def _isolate(self, pending, *, retiring=False, authority=None):
         """Opt-in eligibility is never proof of an order's terminal outcome."""
         self.quarantined = {}
-        self.status.update(isolated=False, quarantined_orders=0, admission_mode='paused',
+        self.status.update(isolated=False, quarantined_orders=0, order_ids=[], admission_mode='paused',
                            reserved_base={}, reserved_quote_worst_case='0')
         if getattr(self.owner, 'scoped_recovery_enabled', False) is not True or self.status.get('cold_recovery_supported') is not True:
             return False
@@ -449,7 +451,7 @@ class AutomaticOrderRecovery:
         self.attempt_retry = {identity: retry for identity, retry in self.attempt_retry.items() if identity in self.quarantined}
         self.status.update(isolated=True, quarantined_orders=len(self.quarantined), admission_mode='funded_spot_sell',
                            reserved_base={key: str(value) for key, value in holds.items()}, reserved_quote_worst_case=str(quote),
-                           order_id=pending[0]['order_id'])
+                           order_id=pending[0]['order_id'], order_ids=sorted(self.quarantined))
         return True
 
     def sell_wait_reason(self, pair):
@@ -1303,7 +1305,13 @@ class AutomaticOrderRecovery:
         default = now + 1 if self.isolated else now
         self.next_poll = min(self._attempt_ready_at(attempt['order_id'], default=default) for attempt in remaining)
         wall_time = time.time()
-        self.status.update(next_retry_at=wall_time + max(0, self.next_poll - now),
+        # A last-finishing 51603 must not turn another order's read outage into absence.
+        if self.isolated:
+            current = {attempt['order_id'] for attempt in remaining}
+            self._not_found.intersection_update(current)
+            self.status['reason_code'] = ('order_not_found_inconclusive' if current == self._not_found
+                                          else 'order_proof_pending')
+        self.status.update(retry_count=self.status.get('retry_count', 0) + 1, next_retry_at=wall_time + max(0, self.next_poll - now),
                            operator_required=wall_time - self.status.get('started_at', wall_time) >= 300)
         await self._publish_recovery_state()
 
@@ -1357,13 +1365,16 @@ class AutomaticOrderRecovery:
                 failures = min(previous + 1, 5)
                 delay = max(minimum, min(15, 2 ** (failures - 1)) * random.uniform(.8, 1.2))
                 self.attempt_retry[identity] = (time.monotonic() + delay, failures)
-                self.status.update(reason_code='order_not_found_inconclusive' if isinstance(error, OKXOrderNotFoundError)
-                                   else 'order_proof_pending', next_retry_at=time.time() + delay)
+                if isinstance(error, OKXOrderNotFoundError):
+                    self._not_found.add(identity)
+                else:
+                    self._not_found.discard(identity)
             except SubmissionBlocked as error:
                 if str(error) in MANUAL_PROOFS:
                     self.owner.allow_new_orders = False
                 raise
             else:
+                self._not_found.discard(identity)
                 self.attempt_retry.pop(identity, None)
                 self.venue_retry_at.pop(identity, None)
                 self.status['last_progress_at'] = time.time()
@@ -1415,8 +1426,9 @@ class AutomaticOrderRecovery:
             if not remaining:
                 self.quarantined.clear()
                 self.attempt_retry.clear()
+                self._not_found.clear()
                 self.venue_retry_at.clear()
-                self.status.update(isolated=False, quarantined_orders=0, admission_mode='paused',
+                self.status.update(isolated=False, quarantined_orders=0, order_ids=[], admission_mode='paused',
                                    reserved_base={}, reserved_quote_worst_case='0')
             recovery = row['recovery_state'] or {}
             if (recovery.get('halt') or recovery.get('pending_mutations') or self.owner.shutdown_requested or self.owner.stopping()
