@@ -1,0 +1,204 @@
+"""Offline OKX event permutations and Cloud Logging wallet timing replay."""
+import argparse
+import asyncio
+import json
+import logging
+from decimal import Decimal
+from pathlib import Path
+from random import Random
+
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
+from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.connector.okx_account_observations import apply_private_account_update, refresh_account_balances
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot
+
+PAIR = 'BTC-USDT'
+FIELDS = {'available_cash': 'availBal', 'available_equity': 'availEq', 'cash_balance': 'cashBal', 'equity': 'eq'}
+
+
+def exchange(spot):
+    if spot:
+        return OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    connector = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+    connector._contract_sizes[PAIR] = Decimal('.01')
+    return connector
+
+
+def cash(asset, stamp):
+    return dict(ccy=asset, cashBal='10', availBal='8', eq='10', availEq='8', frozenBal='2', ordFrozen='2', uTime=str(stamp))
+
+
+async def signed(connector, stamp, *rows):
+    async def response():
+        return dict(code='0', data=[dict(uTime=str(stamp), details=list(rows))])
+
+    await refresh_account_balances(connector, response())
+
+
+def wallet_case(payload):
+    """Accept only the observed clock pattern and field names. No IDs, balances or log text."""
+    if payload.get('event') != 'okx_wallet_recheck' or payload.get('reason_code') != 'wallet_signed_conflict':
+        return None
+    asset = payload.get('asset')
+    times = [payload.get(k) for k in ('currency_ms', 'account_ms', 'wallet_frame_ms', 'wallet_row_ms')]
+    if asset not in ('BTC', 'USDT') or not all(type(t) is int and t > 0 for t in times):
+        return None
+    row, read, frame, change = times
+    fields = str(payload.get('wallet_changed_fields', '')).split(',')
+    if change != row or min(read, frame) < row or not set(fields) <= FIELDS.keys() | {'frozen'}:
+        return None
+    return asset, row, read, frame, fields
+
+
+async def replay_conflicts(path, spot):
+    count = skipped = 0
+    for entry in json.loads(path.read_text()):
+        payload = entry.get('jsonPayload', {})
+        if payload.get('reason_code') != 'wallet_signed_conflict':
+            continue
+        case = wallet_case(payload)
+        if case is None:
+            skipped += 1
+            continue
+        # Each logged dispute is independent. Missing intervening fills and
+        # signed reads cannot be inferred from a warning-only export.
+        asset, stamp, read, frame, fields = case
+        connector = exchange(spot)
+        original = cash(asset, stamp)
+        await signed(connector, read, original)
+        changed = original.copy()
+        for field in fields:
+            if field == 'frozen':
+                changed['frozenBal' if spot else 'ordFrozen'] = '3'
+            else:
+                changed[FIELDS[field]] = '9' if field in ('cash_balance', 'equity') else '7'
+        apply_private_account_update(connector, dict(uTime=str(frame), details=[changed]))
+        assert not admission_balance(connector, asset).trusted, case
+        if frame > read:
+            await signed(connector, frame - 1, original)
+            assert not admission_balance(connector, asset).trusted, case
+        await signed(connector, max(frame, read) + 1, changed)
+        assert admission_balance(connector, asset).trusted, case
+        count += 1
+    if not count:
+        raise ValueError('No supported wallet conflicts in Cloud Logging export')
+    return count, skipped
+
+
+async def replay(connector, seed, stamp):
+    """An independent model checks every prefix, then requires convergence after fresh proof."""
+    spot = connector.name == 'okx'
+    side = TradeType.BUY if seed % 2 == 0 else TradeType.SELL
+    terminal = OrderState.CANCELED if seed % 8 < 4 else OrderState.FILLED
+    events = ['ack', 'partial', 'cancel', 'fill', 'duplicate', 'terminal', 'restart', 'BTC', 'USDT', 'stale', 'read']
+    if terminal is OrderState.FILLED:
+        events.append('remainder')
+    Random(seed).shuffle(events)
+    events.extend(('read', 'terminal', 'ack', 'duplicate'))
+    order = InFlightOrder('client', PAIR, OrderType.LIMIT_MAKER, side, Decimal(1), 1, price=Decimal(100),
+                          exchange_order_id='venue', initial_state=OrderState.OPEN,
+                          position=PositionAction.NIL if spot else PositionAction.OPEN)
+    tracker = ClientOrderTracker(connector)
+    tracker.start_tracking_order(order)
+    rows = {asset: cash(asset, stamp) for asset in PAIR.split('-')}
+    await signed(connector, stamp + 1, *rows.values())
+    disputed = set()
+    fills = {}
+    cancelling = settled = False
+    expected = Decimal('.4') if terminal is OrderState.CANCELED else Decimal(1)
+    for index, event in enumerate(events):
+        if event in rows:
+            rows[event] = dict(rows[event], availBal='7', availEq='7')
+            apply_private_account_update(connector, dict(uTime=str(stamp + 3), details=[rows[event]]))
+            disputed.add(event)
+        elif event == 'read':
+            await signed(connector, stamp + 4, *rows.values())
+            disputed.clear()
+        elif event == 'stale':
+            await signed(connector, stamp + 2, *(cash(asset, stamp) for asset in rows))
+        elif event == 'restart':
+            order = InFlightOrder.from_json(order.to_json())
+            tracker = ClientOrderTracker(connector)
+            if settled:
+                tracker.restore_terminal_checkpoint_order(order)
+            else:
+                tracker.start_tracking_order(order)
+        elif event in ('fill', 'duplicate', 'remainder'):
+            identity = '2' if event == 'remainder' else '1'
+            amount = Decimal('.6') if identity == '2' else Decimal('.4')
+            trade = TradeUpdate(identity, 'client', 'venue', PAIR, 2, Decimal(100), amount, amount * 100, AddedToCostTradeFee())
+            tracker.process_trade_update(trade)
+            fills[identity] = amount
+        elif event in ('cancel', 'ack'):
+            state = OrderState.PENDING_CANCEL if event == 'cancel' else OrderState.OPEN
+            await tracker.process_order_update(OrderUpdate(PAIR, 2, state, 'client', 'venue' if event == 'cancel' else None))
+            cancelling |= event == 'cancel'
+        else:
+            state = OrderState.PARTIALLY_FILLED if event == 'partial' else terminal
+            amount = Decimal('.4') if event == 'partial' else expected
+            at = 2 if event == 'partial' else 3
+            row = dict(ordId='venue', clOrdId='client', state=state.name.lower(), uTime=str(at * 1000),
+                       accFillSz=str(amount if spot else amount * 100))
+            await tracker.process_order_update(OrderUpdate(PAIR, at, state, 'client', 'venue', dict(venue_order=row)))
+            settled |= event == 'terminal' and sum(fills.values()) == expected
+        prefix = (seed, events[:index + 1])
+        assert order.executed_amount_base == sum(fills.values()) and order.order_fills.keys() == fills.keys(), prefix
+        assert order.executed_amount_quote == order.executed_amount_base * 100, prefix
+        if settled:
+            assert order.current_state == terminal, prefix
+        elif cancelling:
+            assert order.is_pending_cancel_confirmation, prefix
+        else:
+            assert order.is_open, prefix
+        with admission_snapshot(order):
+            for asset in rows:
+                balance = admission_balance(connector, asset)
+                assert balance.trusted == (asset not in disputed), (prefix, asset)
+                if balance.trusted:
+                    assert balance.available_cash == Decimal(rows[asset]['availBal']), (prefix, asset)
+    assert settled and not disputed, seed
+
+
+async def exercise(seed, cases, seconds=0):
+    connectors = [exchange(True), exchange(False)]
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    count = 0
+    while count < cases or loop.time() - start < seconds:
+        current = seed + count
+        try:
+            await replay(connectors[current // 2 % 2], current, 10000 + count * 10)
+        except Exception as error:
+            error.add_note(f'Replay with --seed {current} --cases 1')
+            raise
+        count += 1
+    return count
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError('Replay requires enabled assertions')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--cases', type=int, default=2048)
+    parser.add_argument('--seconds', type=int, default=0)
+    parser.add_argument('--cloud-log', type=Path)
+    parser.add_argument('--perpetual', action='store_true')
+    args = parser.parse_args()
+    logging.disable(logging.WARNING)
+    if args.cloud_log:
+        count, skipped = asyncio.run(replay_conflicts(args.cloud_log, not args.perpetual))
+        print(f'{count} wallet timing cases passed, {skipped} unsupported conflicts skipped')
+    else:
+        if args.cases < 1 or args.seconds < 0 or args.seed < 0:
+            parser.error('Expected positive cases and nonnegative seed and duration')
+        count = asyncio.run(exercise(args.seed, args.cases, args.seconds))
+        print(f'{count} order and wallet sequences passed, first seed {args.seed}')
+
+
+if __name__ == '__main__':
+    main()

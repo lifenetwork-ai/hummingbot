@@ -198,7 +198,7 @@ class OrderEvidence:
         if filled < self.minimum or previous and (
                 updated_ms is not None and updated_ms < previous.updated_ms
                 or previous.state == OrderState.PARTIALLY_FILLED and not filled
-                or previous.state in (OrderState.CANCELED, OrderState.FILLED) and state != previous.state):
+                or previous.state.holds_against(state, protect_terminal=True, protect_cancel=False)):
             raise ProofRegressed('The venue order proof regressed')
 
     def observe(self, row, state, amount, *, spot_market_size=None):
@@ -267,6 +267,10 @@ class OrderEvidence:
         if latest and (not latest.updated_ms or latest.state == OrderState.PARTIALLY_FILLED
                        and not 0 < latest.filled < order.amount):
             latest = None  # A legacy partial may lack a signed timestamp or exact quantity.
+        # An empty proof would suppress the legacy partial-order fallback
+        # on the next restore. Keep even zero-fill dated venue observations.
+        if latest is None and not self.minimum and not self.conflicts:
+            return None
         trades = {}
         for key, trade in self.trades.items():
             applied = order.order_fills.get(key)

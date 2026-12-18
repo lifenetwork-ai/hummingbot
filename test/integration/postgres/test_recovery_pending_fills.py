@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import event, func, select, text, update
 from sqlalchemy.orm import Session
 
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.recovery import RecoveryBlocked
 from hummingbot.model import recovery_pending_fills
 from hummingbot.model.executors import Executors
@@ -170,7 +171,7 @@ def test_unapplied_fills_do_not_require_lifetime_replay(recovering, monkeypatch,
 
 
 @pytest.mark.parametrize('mutation', ['late', 'duplicate_application', 'incomplete', 'later_application', 'unrelated_work',
-                                      'reused_executor', 'unrelated_executor_collision'])
+                                      'reused_executor', 'unrelated_executor_collision', 'settled_submission'])
 def test_unsupported_pending_work_does_not_qualify_for_bounded_recovery(recovering, monkeypatch, mutation):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
@@ -178,7 +179,11 @@ def test_unsupported_pending_work_does_not_qualify_for_bounded_recovery(recoveri
     identities = seed_pending(store)
     with store.engine.begin() as db:
         order_id = identities[1]
-        if mutation in ('reused_executor', 'unrelated_executor_collision'):
+        if mutation == 'settled_submission':
+            context = db.scalar(select(SubmissionAttempt.context).where(SubmissionAttempt.order_id == order_id))
+            context['order'].update(last_state=str(OrderState.CANCELED.value), managed_terminal_proved=True)
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == order_id).values(context=context))
+        elif mutation in ('reused_executor', 'unrelated_executor_collision'):
             other = identities[2] if mutation == 'reused_executor' else identities[0]
             context = db.scalar(select(SubmissionAttempt.context).where(SubmissionAttempt.order_id == other))
             context['executor']['id'] = 'exec-' + order_id

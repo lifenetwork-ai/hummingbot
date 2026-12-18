@@ -7,6 +7,7 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from enum import Enum, auto
 from time import monotonic_ns
 from types import MappingProxyType
 from typing import Mapping, NamedTuple
@@ -92,6 +93,12 @@ class _PrivateConflict(NamedTuple):
     amounts: tuple
 
 
+class _WalletDecision(Enum):
+    WAIT = auto()
+    RETRY = auto()
+    CONFIRM = auto()
+
+
 class _BalanceFault(NamedTuple):
     """A bad currency update, or an unreadable whole wallet (key None)."""
     currency_ms: int
@@ -104,6 +111,29 @@ class _BalanceFault(NamedTuple):
     signed_dispute: bool = False
     retention_read_ns: int | None = None
     retried_lagging_read: bool = False
+
+    def private_supersedes(self, native_ms):
+        return not self.needs_signed_read and (native_ms or 0) > max(self.currency_ms, self.account_ms)
+
+    def signed_decision(self, asset, snapshot, started_ns, *, present):
+        # A discarded, regressed read has no snapshot. Never use the old
+        # published snapshot as if it had been requested after this dispute.
+        if snapshot is None or snapshot.venue_ms < max(self.account_ms, self.currency_ms):
+            if (self.signed_dispute and self.private_conflict and not self.retried_lagging_read
+                    and started_ns > self.received_ns):
+                return _WalletDecision.RETRY
+            return _WalletDecision.WAIT
+        confirmed = snapshot.confirmed_times.get(asset)
+        superseded = self.bounded_private and signed_after_frame(snapshot.venue_ms, confirmed, self.account_ms)
+        if started_ns <= self.received_ns and not superseded:
+            return _WalletDecision.WAIT
+        if asset is not None:
+            if asset in snapshot.currencies:
+                if confirmed is None or confirmed < self.currency_ms:
+                    return _WalletDecision.WAIT
+            elif present:
+                return _WalletDecision.WAIT  # The merge preserved a concurrent private row.
+        return _WalletDecision.CONFIRM
 
 
 class _BalanceConflict(ValueError):
@@ -280,36 +310,25 @@ def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None, lo
                                       reason='wallet_signed_dispute', signed_dispute=local_dispute)
 
 
-def _confirm_wallet(connector):
-    """Only a signed read begun after the fault can resolve ties, omissions or unknown assets."""
+def _confirm_wallet(connector, *, discarded_read_ns=None):
+    """Settle all currencies against the same signed response, coalescing any retry."""
     snapshot = connector.balance_snapshot
-    # One signed snapshot only. Any intervening read or replacement of the
-    # currency observation invalidates the replay exemption.
-    connector._resolved_wallet_replays = {}
-    if snapshot.observed_at is None:
-        return
+    if discarded_read_ns is None:
+        connector._resolved_wallet_replays = {}
+        if snapshot.observed_at is None:
+            return
+        started_ns = snapshot.read_started_ns
+    else:
+        snapshot = None
+        started_ns = discarded_read_ns
+    retry = False
     for asset, fault in tuple(connector.balance_faults.items()):
-        if snapshot.venue_ms < max(fault.account_ms, fault.currency_ms):
-            # Allow one extra serial read for a lagging wallet. A stalled
-            # venue clock must fall back to regular polling, never spin.
-            if (fault.signed_dispute and fault.private_conflict and not fault.retried_lagging_read
-                    and snapshot.read_started_ns > fault.received_ns):
-                connector.balance_faults[asset] = fault._replace(retried_lagging_read=True)
-                notifier = connector._poll_notifier
-                notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)
+        decision = fault.signed_decision(asset, snapshot, started_ns, present=asset in connector.account_balance_observations)
+        if decision is _WalletDecision.RETRY:
+            connector.balance_faults[asset] = fault._replace(retried_lagging_read=True)
+            retry = True
+        if decision is not _WalletDecision.CONFIRM:
             continue
-        # A valid private amount missing only its currency clock is bounded
-        # by its frame. Even an in-flight read may prove a later native change.
-        superseded = fault.bounded_private and signed_after_frame(
-            snapshot.venue_ms, snapshot.confirmed_times.get(asset), fault.account_ms)
-        if snapshot.read_started_ns <= fault.received_ns and not superseded:
-            continue
-        if asset is not None:
-            if asset in snapshot.currencies:
-                if snapshot.confirmed_times.get(asset, -1) < fault.currency_ms:
-                    continue
-            elif asset in connector.account_balance_observations:
-                continue  # The merge preserved a concurrent private row.
         conflict = fault.private_conflict
         if (conflict and conflict.reason == 'wallet_signed_conflict'
                 and snapshot.venue_ms > max(conflict.event_ms, conflict.signed_through)
@@ -318,6 +337,9 @@ def _confirm_wallet(connector):
         del connector.balance_faults[asset]
         if fault.signed_confirmation is not None:
             fault.signed_confirmation.set()
+    if retry:
+        notifier = connector._poll_notifier
+        notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)
 
 
 def account_bindings(connectors):
@@ -476,6 +498,7 @@ async def refresh_account_balances(connector, request):
             connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
     else:
         # A regressed read consumed a poll without publishing a snapshot.
+        _confirm_wallet(connector, discarded_read_ns=started_ns)
         # Re-evaluate pending fills against the unchanged, trusted evidence.
         _notify_balance_update(connector)
     if connector._trading_required:
@@ -639,7 +662,7 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
                                       require_signed=connector.balance_snapshot.ties_omission(asset, native_ms))
         return False
     fault = connector.balance_faults.get(asset)
-    if accepted and fault and not fault.needs_signed_read and (native_ms or 0) > max(fault.currency_ms, fault.account_ms):
+    if accepted and fault and fault.private_supersedes(native_ms):
         del connector.balance_faults[asset]
     if accepted:
         _observe_wallet(connector, (asset,))

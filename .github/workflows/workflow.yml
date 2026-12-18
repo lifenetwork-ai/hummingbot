@@ -127,6 +127,10 @@ jobs:
           PYTEST_ADDOPTS="$STABLE_PYTEST_OPTS --junitxml=$RUNNER_TEMP/backend-connectors.xml" \
             timeout -s ABRT -k 15s 12m make test COVERAGE_RUN_ARGS=--parallel-mode PYTEST_ARGS=test/hummingbot/connector
 
+      - name: Replay OKX order and wallet sequences
+        timeout-minutes: 2
+        run: make test-okx-replay
+
       - name: Combine coverage and check for skipped tests
         run: |
           coverage combine

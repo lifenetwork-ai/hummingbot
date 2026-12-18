@@ -235,8 +235,55 @@ def suspended_snapshots(tree):
                 yield node.lineno
 
 
-def test_managed_admission_uses_shared_wallet_reads_in_synchronous_scopes():
+def managed_sources():
     root = Path(__file__).resolve().parents[3]
+    layers = ('controllers/market_making', 'hummingbot/core', 'hummingbot/cli', 'hummingbot/model',
+              'hummingbot/connector/exchange/okx', 'hummingbot/connector/derivative/okx_perpetual',
+              'hummingbot/strategy_v2/controllers', 'hummingbot/strategy_v2/utils',
+              'hummingbot/strategy_v2/executors/order_executor')
+    for layer in layers:
+        assert (root / layer).is_dir()
+        for path in (root / layer).rglob('*.py'):
+            yield path.relative_to(root).as_posix(), path.read_text(encoding='utf-8')
+    for path in (root / 'hummingbot/connector').glob('okx_*.py'):
+        yield path.relative_to(root).as_posix(), path.read_text(encoding='utf-8')
+    tracker = 'hummingbot/connector/client_order_tracker.py'
+    yield tracker, (root / tracker).read_text(encoding='utf-8')
+
+
+ORDER_FIELDS = {'current_state', 'executed_amount_base', 'executed_amount_quote', '_recovery_evidence'}
+
+
+def order_writes(tree):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.attr in ORDER_FIELDS:
+            yield node.lineno, node.attr
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('setattr', 'delattr')
+                and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value in ORDER_FIELDS):
+            yield node.lineno, node.args[1].value
+
+
+def test_managed_order_changes_use_tracker_and_fill_proof():
+    violations = []
+    for module, source in managed_sources():
+        if module == 'hummingbot/core/data_type/in_flight_order.py' or not any(key in source for key in ORDER_FIELDS):
+            continue
+        for line, field in order_writes(ast.parse(source, filename=module)):
+            if module == 'hummingbot/core/okx_fill_proof.py' and field == '_recovery_evidence':
+                continue
+            violations.append((module, line, field))
+    assert not violations, f'Use order transitions and verified fills: {violations}'
+
+
+@pytest.mark.parametrize('source', [
+    'order.current_state = OrderState.OPEN', 'tracked.executed_amount_base += amount',
+    'del order._recovery_evidence', 'setattr(tracked, "executed_amount_quote", 0)',
+])
+def test_order_write_guard_detects_bypasses(source):
+    assert len(list(order_writes(ast.parse(source)))) == 1
+
+
+def test_managed_admission_uses_shared_wallet_reads_in_synchronous_scopes():
     # Discover new modules too. The generic connector facades and raw UI
     # projections can read only the specific fields required by their APIs.
     allowed = {
@@ -252,24 +299,15 @@ def test_managed_admission_uses_shared_wallet_reads_in_synchronous_scopes():
         'hummingbot/core/trading_core.py': {'get_balance', 'get_all_balances'},
         'hummingbot/cli/service_observations.py': {'get_all_balances'},
     }
-    layers = ('controllers/market_making', 'hummingbot/core', 'hummingbot/cli', 'hummingbot/model',
-              'hummingbot/connector/exchange/okx', 'hummingbot/connector/derivative/okx_perpetual',
-              'hummingbot/strategy_v2/controllers', 'hummingbot/strategy_v2/utils',
-              'hummingbot/strategy_v2/executors/order_executor')
     violations = []
     suspended = []
-    for layer in (*layers, 'hummingbot/connector'):
-        assert (root / layer).is_dir()
-        pattern = 'okx_*.py' if layer == 'hummingbot/connector' else '**/*.py'
-        for path in (root / layer).glob(pattern):
-            source = path.read_text(encoding='utf-8')
-            if not any(field in source for field in WALLET_FIELDS | EVIDENCE_FIELDS | {'admission_snapshot', 'BalanceVerifier'}):
-                continue
-            module = path.relative_to(root).as_posix()
-            tree = ast.parse(source, filename=module)
-            violations.extend((module, line, field) for line, field in wallet_reads(tree)
-                              if field not in allowed.get(module, ()))
-            suspended.extend((module, line) for line in suspended_snapshots(tree))
+    for module, source in managed_sources():
+        if not any(field in source for field in WALLET_FIELDS | EVIDENCE_FIELDS | {'admission_snapshot', 'BalanceVerifier'}):
+            continue
+        tree = ast.parse(source, filename=module)
+        violations.extend((module, line, field) for line, field in wallet_reads(tree)
+                          if field not in allowed.get(module, ()))
+        suspended.extend((module, line) for line in suspended_snapshots(tree))
     assert not violations, f'Use shared wallet verification: {violations}'
     assert not suspended, f'Read fresh evidence after suspension: {suspended}'
 

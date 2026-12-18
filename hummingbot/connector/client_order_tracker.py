@@ -165,6 +165,9 @@ class ClientOrderTracker:
 
     def start_tracking_order(self, order: InFlightOrder):
         if getattr(self._connector, 'name', None) in OKX_CONNECTORS:
+            # A cancel by client ID can race the first native ACK. The
+            # recorder must bind that ID without reviving the quote.
+            order.preserve_pending_cancel = True
             # OKX allows reuse after settlement. A cached terminal order would
             # otherwise shadow the new ACK in both exact and snapshot lookups.
             self._cached_orders.pop(order.client_order_id, None)
@@ -756,21 +759,22 @@ class ClientOrderTracker:
         # A local cancel ACK can carry the initial exchange ID, but a late
         # REST or cancel ACK cannot reopen a proved terminal identity.
         okx = getattr(self._connector, 'name', None) in OKX_CONNECTORS
-        if (okx and order.is_pending_cancel_confirmation and order.exchange_order_id
-                and update.exchange_order_id == order.exchange_order_id
-                and update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
-            # A status GET can still see the resting order just after a
-            # cancel ACK. Keep the short poll until settlement is visible.
-            order.observe_venue_update(update)
-            return True
         terminal = not order.is_open if okx else order.is_done
         if update.new_state == OrderState.PENDING_CANCEL and terminal:
             if order.exchange_order_id is None and update.exchange_order_id is not None:
                 order.update_exchange_order_id(update.exchange_order_id)
             return True
-        return ((getattr(order, '_managed_terminal_proved', False) is True or okx)
-                and order.current_state in (OrderState.CANCELED, OrderState.FILLED)
-                and update.new_state != order.current_state)
+        if order.current_state.holds_against(
+                update.new_state, protect_terminal=okx or getattr(order, '_managed_terminal_proved', False) is True,
+                protect_cancel=okx):
+            # A client-only ACK cannot release a pending OKX cancel. Only
+            # a correlated venue ID may advance the collateral clock.
+            if order.is_open:
+                if not order.exchange_order_id and update.exchange_order_id:
+                    return False  # Bind the first ACK through the recorder.
+                order.observe_venue_update(update)
+            return True
+        return False
 
     def _apply_order_update(self, order, update):
         previous_state = order.current_state

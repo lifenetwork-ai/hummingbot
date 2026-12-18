@@ -7,7 +7,7 @@ from sqlalchemy import and_, exists, or_, select, tuple_, update
 
 from hummingbot.core.automatic_recovery import eligible
 from hummingbot.core.data_type.common import TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.recovery import FINANCIAL_FIELDS, RecoveryBlocked, decimal
 from hummingbot.model.checkpoint_recovery import fill_identity
@@ -150,6 +150,9 @@ def _transfer(state, active, checkpoint, order, attempt, pending, fills, journal
     if recovered_receipt and receipt['fill_ids'] != sorted(by_id):
         raise blocked
     tracked = InFlightOrder.from_json({**original, 'exchange_order_id': order['exchange_order_id']})
+    # This is the pre-send intent, never an already settled tracking snapshot.
+    if not tracked.is_pending_create or original.get('managed_terminal_proved'):
+        raise blocked
     refs, fees = [], Decimal(0)
     for row in pending:
         payload = row['payload']
@@ -167,7 +170,9 @@ def _transfer(state, active, checkpoint, order, attempt, pending, fills, journal
         refs.append(dict(journal_id=row['id'], trade_id=fill['exchange_trade_id']))
     if tracked.executed_amount_base != tracked.amount:
         raise blocked
-    tracked.current_state = OrderState.FILLED
+    if not tracked.update_with_order_update(OrderUpdate(
+            tracked.trading_pair, tracked.last_update_timestamp, OrderState.FILLED, identity, tracked.exchange_order_id)):
+        raise blocked
     held = held_order_snapshot(tracked)
     if decimal(held['cumulative_fee_paid_quote']) != fees:
         raise blocked

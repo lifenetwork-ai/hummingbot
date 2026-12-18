@@ -32,6 +32,14 @@ class OrderState(Enum):
     CREATED = 9
     COMPLETED = 10
 
+    def holds_against(self, incoming, *, protect_terminal, protect_cancel):
+        """A late observation may contain a fill without changing the order state."""
+        if protect_terminal and self in (OrderState.CANCELED, OrderState.FILLED):
+            return incoming != self
+        if protect_cancel and self is OrderState.PENDING_CANCEL:
+            return incoming in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+        return self is OrderState.PARTIALLY_FILLED and incoming is OrderState.OPEN
+
 
 class OrderUpdate(NamedTuple):
     trading_pair: str
@@ -115,6 +123,7 @@ class InFlightOrder:
         self.amount = amount
         self.exchange_order_id = exchange_order_id
         self.current_state = initial_state
+        self.preserve_pending_cancel = False  # Tracker policy, restored on attachment.
         self.leverage = leverage
         self.position = position
 
@@ -304,8 +313,10 @@ class InFlightOrder:
         if self.last_venue_update_ms:
             result["last_venue_update_ms"] = self.last_venue_update_ms
         evidence = getattr(self, '_recovery_evidence', None)
-        if evidence is not None and (evidence.minimum > 0 or evidence.conflicts):
-            result['okx_order_evidence'] = evidence.checkpoint(self)
+        # A zero-fill observation still fences older reads and contradictory
+        # terminal states across a restart. It cannot finalize an order.
+        if evidence is not None and (saved := evidence.checkpoint(self)) is not None:
+            result['okx_order_evidence'] = saved
         if include_fee_totals:
             result['cumulative_fee_paid_base'] = float(self.cumulative_fee_paid(self.base_asset))
             result['cumulative_fee_paid_quote'] = float(self.cumulative_fee_paid(self.quote_asset))
@@ -382,6 +393,13 @@ class InFlightOrder:
                 and order_update.exchange_order_id != self.exchange_order_id):
             return False
 
+        proved = getattr(self, '_managed_terminal_proved', False) is True
+        hold = self.current_state.holds_against(
+            order_update.new_state, protect_terminal=proved,
+            protect_cancel=self.preserve_pending_cancel or getattr(self, '_managed_recovery_order', False) is True)
+        if hold and proved and self.current_state in (OrderState.CANCELED, OrderState.FILLED):
+            return False
+
         prev_data = (self.exchange_order_id, self.current_state)
 
         if self.exchange_order_id is None and order_update.exchange_order_id is not None:
@@ -389,13 +407,7 @@ class InFlightOrder:
 
         self.observe_venue_update(order_update)
 
-        # A resting or partially filled order can still have a cancellation in
-        # flight. Only terminal venue evidence resolves the managed cancel.
-        awaiting_cancel = (self.is_pending_cancel_confirmation and getattr(self, '_managed_recovery_order', False) is True
-                           and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED))
-        # A resting-order snapshot or submission ACK can arrive after a partial fill.
-        already_partial = self.current_state == OrderState.PARTIALLY_FILLED and order_update.new_state == OrderState.OPEN
-        if not (awaiting_cancel or already_partial):
+        if not hold:
             self.current_state = order_update.new_state
         self.check_processed_by_exchange_condition()
 

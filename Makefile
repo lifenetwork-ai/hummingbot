@@ -63,8 +63,17 @@ development-diff-cover:
 build:
 	docker build --target release --build-arg BUILD_JOBS=$(BUILD_JOBS) -t hummingbot/hummingbot${TAG} -f Dockerfile .
 
+.PHONY: test-okx-replay test-okx-soak
+test-okx-replay:
+	$(PYTHON) -m test.hummingbot.connector.okx_lifecycle_replay --cases 2048
+
+OKX_SOAK_SECONDS ?= 300
+OKX_SOAK_SEED ?= 2048
+test-okx-soak:
+	$(PYTHON) -m test.hummingbot.connector.okx_lifecycle_replay --seed "$(OKX_SOAK_SEED)" --seconds "$(OKX_SOAK_SECONDS)" --cases 1
+
 .PHONY: build-cloudrun test-cloudrun-regression test-e2e-offline review-cloudrun-config deploy-cloudrun
-test-cloudrun-regression:
+test-cloudrun-regression: test-okx-replay
 	set -eu
 	$(PYTHON) -m pytest -q test/hummingbot/client/config
 	$(PYTHON) -m pytest -q test/hummingbot/client/test_performance.py
@@ -72,6 +81,8 @@ test-cloudrun-regression:
 		test/hummingbot/connector/test_markets_recorder.py \
 		test/hummingbot/connector/test_client_order_tracker.py \
 		test/hummingbot/connector/test_terminal_cancel_ack.py \
+		test/hummingbot/connector/test_okx_lifecycle.py \
+		test/hummingbot/core/test_balance_verifier.py \
 		test/hummingbot/connector/test_held_fill_proof_reads.py \
 		test/hummingbot/connector/test_trade_fee_replay.py \
 		test/hummingbot/connector/test_recorder_history_retention.py \

@@ -1,0 +1,121 @@
+"""Regression checks at the boundaries between order tracking, REST and restart."""
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
+from hummingbot.core.okx_fill_proof import ProofRegressed, order_evidence
+
+
+def working_order():
+    return InFlightOrder('client', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal(1), 1,
+                         price=Decimal(100), exchange_order_id='venue', initial_state=OrderState.OPEN)
+
+
+@pytest.mark.parametrize('state', [OrderState.OPEN, OrderState.CANCELED])
+def test_restart_retains_zero_fill_evidence_without_settling_the_order(state):
+    order = working_order()
+    order_evidence(order).observe(dict(ordId='venue', uTime='2000'), state, Decimal(0))
+    restored = InFlightOrder.from_json(order.to_json())
+    assert restored.is_open and not restored.order_fills
+    with pytest.raises(ProofRegressed):
+        order_evidence(restored).require_progress('venue', OrderState.OPEN, Decimal(0),
+                                                  updated_ms=3000 if state == OrderState.CANCELED else 1500)
+
+
+@pytest.mark.parametrize('terminal', [OrderState.CANCELED, OrderState.FILLED])
+def test_restored_proved_order_rejects_delayed_ack_before_advancing_its_clock(terminal):
+    order = working_order()
+    order.current_state = terminal
+    order._managed_terminal_proved = True
+    restored = InFlightOrder.from_json(order.to_json())
+    before = restored.to_json()
+    assert not restored.update_with_order_update(OrderUpdate(
+        order.trading_pair, 2, OrderState.OPEN, 'client', 'venue', dict(venue_update_ms=2000)))
+    assert restored.to_json() == before
+
+
+@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('cancel_id,ack_id', [('venue', None), (None, 'venue'), (None, None)])
+@pytest.mark.asyncio
+async def test_pending_cancel_survives_late_ack(venue, cancel_id, ack_id):
+    tracker = ClientOrderTracker(SimpleNamespace(name=venue, trigger_event=Mock(), current_timestamp=1))
+    order = working_order()
+    if cancel_id is None:
+        order = InFlightOrder('client', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal(1), 1, price=Decimal(100))
+    tracker.start_tracking_order(order)
+    await tracker.process_order_update(OrderUpdate(order.trading_pair, 2, OrderState.PENDING_CANCEL, 'client', cancel_id))
+    await tracker.process_order_update(OrderUpdate(order.trading_pair, 3, OrderState.OPEN, 'client', ack_id))
+    assert order.exchange_order_id == (cancel_id or ack_id)
+    assert order.is_pending_cancel_confirmation
+    assert tracker.needs_short_status_poll()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
+async def test_regressed_read_uses_same_single_fast_retry_as_a_lagging_frame(venue):
+    from test.hummingbot.connector.test_okx_account_observations import cash, private_account_update, read_wallet
+
+    from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+    from hummingbot.connector.okx_account_observations import pending_wallet_rechecks
+
+    wallet = (OkxExchange('', '', '', trading_pairs=[], trading_required=False) if venue == 'okx'
+              else OkxPerpetualDerivative(trading_pairs=[], trading_required=False))
+    row = cash('BTC', 10, 1000)
+    await read_wallet(wallet, 1200, row)
+    await private_account_update(wallet, dict(uTime='1400', details=[dict(row, availBal='7', availEq='7')]))
+    confirmation, = pending_wallet_rechecks(wallet, 'BTC-USDT')
+    reads = iter([1100, 1300])
+    notifier = wallet._active_poll_notifier = wallet._poll_notifier
+
+    async def read():
+        await read_wallet(wallet, next(reads), row)
+
+    await notifier.read(read)
+    assert list(reads) == []
+    assert not confirmation.is_set()
+    await read_wallet(wallet, 1400, row)
+    assert confirmation.is_set()
+
+
+def test_legacy_partial_does_not_lose_its_veto_on_the_second_restart():
+    order = working_order()
+    order.current_state = OrderState.PARTIALLY_FILLED
+    legacy = InFlightOrder.from_json(order.to_json())
+    order_evidence(legacy)
+    again = InFlightOrder.from_json(legacy.to_json())
+    with pytest.raises(ProofRegressed):
+        order_evidence(again).require_progress('venue', OrderState.CANCELED, Decimal(0), updated_ms=3000)
+
+
+@pytest.mark.asyncio
+async def test_generated_order_and_wallet_sequences(caplog):
+    import logging
+    from test.hummingbot.connector.okx_lifecycle_replay import exercise
+
+    caplog.set_level(logging.ERROR)
+    # Cover every side, venue and terminal outcome here. CI also runs the
+    # larger permutation set without tracing every repeated Python call.
+    assert await exercise(0, 64) == 64
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spot', [True, False])
+async def test_cloud_log_projection_skips_unusable_clocks_and_private_context(tmp_path, spot):
+    import json
+    from test.hummingbot.connector.okx_lifecycle_replay import replay_conflicts, wallet_case
+
+    payload = dict(event='okx_wallet_recheck', reason_code='wallet_signed_conflict', currency_ms=1000,
+                   account_ms=1100, wallet_frame_ms=1200, wallet_row_ms=1000, asset='BTC',
+                   wallet_changed_fields='available_cash,available_equity', message='untrusted input')
+    assert wallet_case(payload) == ('BTC', 1000, 1100, 1200, ['available_cash', 'available_equity'])
+    path = tmp_path / 'export.json'
+    path.write_text(json.dumps([dict(jsonPayload=item) for item in (
+        payload, dict(payload, asset='USDT', wallet_changed_fields='equity,frozen'),
+        dict(payload, wallet_row_ms=None), dict(payload, wallet_changed_fields='unknown'), {})]))
+    assert await replay_conflicts(path, spot) == (2, 2)

@@ -148,6 +148,43 @@ an explicitly mounted test wrapper around the normal service entry point. It
 measures SQL/pool/recorder/handler timing and book queues without replacing
 trading decisions or adding a production metrics endpoint.
 
+## OKX order and wallet replay
+
+The stable connector tests cover 64 deterministic event sequences. Backend
+CI also runs `make test-okx-replay` with 2,048 sequences outside coverage
+to limit tracing overhead. Each sequence mixes a Spot or Perpetual BUY or SELL with
+partial execution, duplicate fills, cancel and terminal messages, late ACKs,
+an order checkpoint round trip, conflicting BTC and USDT updates and signed
+wallet reads. After every event the test checks fill totals, cancel and
+terminal states and which balances the admission gate trusts. A fresh signed
+read and complete execution evidence must eventually settle the sequence.
+
+Run a five-minute soak with `make test-okx-soak`. To run an hour starting
+at a different seed, use `make test-okx-soak OKX_SOAK_SECONDS=3600 OKX_SOAK_SEED=1000000`.
+The runner reports the failing seed. Reproduce that sequence on the same
+Python version with the command below, replacing 2048 with that seed.
+
+```sh
+python -m test.hummingbot.connector.okx_lifecycle_replay --seed 2048 --cases 1
+```
+
+To reproduce wallet timing from Cloud Logging, export the relevant revision
+and connector to a local JSON array. Keep the export outside the repository.
+
+```sh
+python -m test.hummingbot.connector.okx_lifecycle_replay --cloud-log /tmp/wallet.json
+```
+
+Use `--perpetual` for a Perpetual export. Each supported
+`okx_wallet_recheck` / `wallet_signed_conflict` warning supplies the asset,
+account and currency clocks, WebSocket frame clock and changed field names.
+The runner uses synthetic amounts and simulates a lagging read when the frame
+is newer, followed by a covering read. It reports unsupported conflicts and
+fails if none can be replayed. Warnings alone cannot reconstruct the original
+balances or intervening events. This offline check exercises the tracker,
+wallet merge and admission observations. PostgreSQL and full process restarts
+are covered separately by integration and deployment-image tests.
+
 ## Workload and resources
 
 For the focused E0 availability matrix, run
