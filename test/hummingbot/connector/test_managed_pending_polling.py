@@ -123,7 +123,10 @@ async def test_first_exchange_id_still_arrives_when_cancel_precedes_open(connect
     await connector._order_tracker.process_order_update(
         OrderUpdate(order.trading_pair, 125, OrderState.OPEN, order.client_order_id, 'venue-id'))
     assert await order.get_exchange_order_id() == 'venue-id'
-    assert order.current_state == (OrderState.PENDING_CANCEL if managed else OrderState.OPEN)
+    # The first ACK identifies the order but cannot resolve a pending OKX cancel.
+    assert order.current_state is OrderState.PENDING_CANCEL
+    assert order.working_since_ns is None
+    assert connector._get_poll_interval(125) == 5
 
 
 async def test_order_fill_poll_reads_older_bills_for_both_markets(connector):

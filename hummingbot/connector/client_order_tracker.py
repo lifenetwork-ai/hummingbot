@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 
 from cachetools import TTLCache
 
+from hummingbot.connector.okx_order_terms import valid_native_id
 from hummingbot.connector.okx_scope import OKX_CONNECTORS, service_recorder_for
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
@@ -560,6 +561,12 @@ class ClientOrderTracker:
             return
 
         if tracked_order:
+            if (getattr(self._connector, 'name', None) in OKX_CONNECTORS
+                    and order_update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
+                if order_update.trading_pair != tracked_order.trading_pair:
+                    return
+                if order_update.exchange_order_id is not None and not valid_native_id(order_update.exchange_order_id):
+                    return
             recorder = service_recorder_for(self._connector)
             if (recorder is not None and recorder.cleanup_operation_id is not None and not cleanup_history_checked
                     and order_update.new_state in (OrderState.CANCELED, OrderState.FILLED)):
@@ -688,12 +695,12 @@ class ClientOrderTracker:
                         and (update.exchange_order_id is None or update.exchange_order_id == order.exchange_order_id)):
                     order.observe_venue_update(update)
                     return
-                retry_open = update.new_state is OrderState.OPEN and order.is_pending_create
+                retry_open = update.new_state is OrderState.OPEN and self._should_emit_creation(order, update)
 
                 def can_apply():
                     current = self.fetch_order(update.client_order_id, update.exchange_order_id)
                     if (current is not order or self._late_order_update(order, update)
-                            or (retry_open and not order.is_pending_create)):
+                            or (retry_open and not self._should_emit_creation(order, update))):
                         return False
                     if terminal_proof is not None and self._terminal_proof_snapshot(order) != terminal_proof:
                         # Evidence can change while waiting for the recorder lock.
@@ -721,7 +728,7 @@ class ClientOrderTracker:
 
                         def publish():
                             if not cancel_ack:
-                                self._finish_tracker_creation(recorder, order, update.new_state, event)
+                                self._finish_tracker_creation(recorder, order, event)
                             recorder.publish_recorded_order_event(self._connector, tag, event)
                             if cancel_ack:
                                 self._finish_tracker_terminal(order, update, tag)
@@ -777,9 +784,11 @@ class ClientOrderTracker:
         return False
 
     def _apply_order_update(self, order, update):
-        previous_state = order.current_state
+        created = self._should_emit_creation(order, update)
         if order.update_with_order_update(update):
-            self._trigger_order_creation(order, previous_state, update.new_state)
+            if created:
+                self._note_creation(order)
+                self._trigger_created_event(order)
             self._trigger_order_completion(order, update)
 
     @staticmethod
@@ -790,9 +799,9 @@ class ClientOrderTracker:
         staged.processed_by_exchange_event = asyncio.Event()
         return staged if staged.update_with_order_update(update) else None
 
-    def _finish_tracker_creation(self, recorder, order, state, event):
+    def _finish_tracker_creation(self, recorder, order, event):
         recorder.finish_recorded_order_creation(self._connector, event)
-        self._note_creation(order, state)
+        self._note_creation(order)
 
     def _finish_tracker_terminal(self, order, update, tag):
         self._note_completion(order, update, tag)
@@ -808,7 +817,7 @@ class ClientOrderTracker:
         if cleanup_terminal:
             staged._managed_terminal_proved = True
 
-        created = self._should_emit_creation(order.current_state, update.new_state)
+        created = self._should_emit_creation(order, update)
         events = [self._creation_event(staged)] if created else []
         terminal = self._terminal_event(staged, update) if not staged.is_open else None
         if terminal is not None:
@@ -834,7 +843,7 @@ class ClientOrderTracker:
         if cleanup_terminal:
             order._managed_terminal_proved = True
         if created:
-            self._finish_tracker_creation(recorder, order, update.new_state, events[0][1])
+            self._finish_tracker_creation(recorder, order, events[0][1])
         for tag, payload in events:
             recorder.publish_recorded_order_event(self._connector, tag, payload)
         if not staged.is_open:
@@ -945,20 +954,21 @@ class ClientOrderTracker:
         )
 
     @staticmethod
-    def _should_emit_creation(previous_state, new_state):
-        return previous_state is OrderState.PENDING_CREATE and new_state not in (
+    def _should_emit_creation(order, update):
+        # A cancel by client ID can precede the first venue acknowledgement.
+        # Persist the new binding once, even though the cancel still takes precedence.
+        if order.preserve_pending_cancel and order.is_pending_cancel_confirmation:
+            return (order.exchange_order_id is None and bool(update.exchange_order_id)
+                    and update.client_order_id == order.client_order_id
+                    and update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED))
+        return order.is_pending_create and update.new_state not in (
             OrderState.PENDING_CREATE, OrderState.CANCELED, OrderState.FAILED, OrderState.PENDING_CANCEL,
         )
 
-    def _note_creation(self, order, new_state):
-        if new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
+    def _note_creation(self, order):
+        if order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
             observe_spot_quote_open(self._connector, order)
         self.logger().info(order.build_order_created_message())
-
-    def _trigger_order_creation(self, tracked_order: InFlightOrder, previous_state: OrderState, new_state: OrderState):
-        if self._should_emit_creation(previous_state, new_state):
-            self._note_creation(tracked_order, new_state)
-            self._trigger_created_event(tracked_order)
 
     def _trigger_order_fills(self,
                              tracked_order: InFlightOrder,

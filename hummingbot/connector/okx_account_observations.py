@@ -92,6 +92,10 @@ class _PrivateConflict(NamedTuple):
     native_ms: int
     amounts: tuple
 
+    def same_frame(self, other):
+        # A lagging REST read advances its own clock, not the private frame.
+        return self._replace(signed_through=other.signed_through) == other
+
 
 class _WalletDecision(Enum):
     WAIT = auto()
@@ -282,14 +286,14 @@ def _request_private_recheck(connector, details, event_ms, native_ms, *, reason,
             amounts['ordFrozen'] = _wallet_amount(details.get('ordFrozen'))
         key = _PrivateConflict(reason, signed_through, floor_ms, event_ms, native_ms, tuple(amounts.items()))
         previous = connector.balance_faults.get(details['ccy'])
-        if previous and previous.private_conflict == key:
+        if previous and previous.private_conflict and previous.private_conflict.same_frame(key):
             return
         if not connector.balance_faults:
             resolved = getattr(connector, '_resolved_wallet_replays', {}).get(details['ccy'])
             if resolved is not None:
                 observation, conflict = resolved
                 if (connector.account_balance_observations.get(details['ccy']) is observation
-                        and conflict._replace(signed_through=signed_through) == key):
+                        and conflict.same_frame(key)):
                     return
     signed = signed_through is not None
     _request_balance_verification(connector, details['ccy'], floor_ms if signed else native_ms,

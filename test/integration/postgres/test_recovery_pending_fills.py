@@ -171,7 +171,8 @@ def test_unapplied_fills_do_not_require_lifetime_replay(recovering, monkeypatch,
 
 
 @pytest.mark.parametrize('mutation', ['late', 'duplicate_application', 'incomplete', 'later_application', 'unrelated_work',
-                                      'reused_executor', 'unrelated_executor_collision', 'settled_submission'])
+                                      'reused_executor', 'unrelated_executor_collision', 'settled_submission',
+                                      'cancel_evidence', 'unresolved_evidence'])
 def test_unsupported_pending_work_does_not_qualify_for_bounded_recovery(recovering, monkeypatch, mutation):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
@@ -179,9 +180,17 @@ def test_unsupported_pending_work_does_not_qualify_for_bounded_recovery(recoveri
     identities = seed_pending(store)
     with store.engine.begin() as db:
         order_id = identities[1]
-        if mutation == 'settled_submission':
+        if mutation in ('settled_submission', 'cancel_evidence', 'unresolved_evidence'):
             context = db.scalar(select(SubmissionAttempt.context).where(SubmissionAttempt.order_id == order_id))
-            context['order'].update(last_state=str(OrderState.CANCELED.value), managed_terminal_proved=True)
+            if mutation == 'settled_submission':
+                context['order'].update(last_state=str(OrderState.CANCELED.value), managed_terminal_proved=True)
+            else:
+                venue = db.scalar(select(Order.exchange_order_id).where(Order.id == order_id))
+                latest = dict(ordId=venue, state='CANCELED', filled='0', uTime=1700000000000)
+                evidence = dict(minimum='0', trades={}, conflicts=0, latest=latest)
+                if mutation == 'unresolved_evidence':
+                    evidence.update(latest=None, conflicts=1, unresolved_ids=['missing'])
+                context['order']['okx_order_evidence'] = evidence
             db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == order_id).values(context=context))
         elif mutation in ('reused_executor', 'unrelated_executor_collision'):
             other = identities[2] if mutation == 'reused_executor' else identities[0]

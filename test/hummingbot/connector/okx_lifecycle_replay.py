@@ -98,9 +98,12 @@ async def replay(connector, seed, stamp):
     if terminal is OrderState.FILLED:
         events.append('remainder')
     Random(seed).shuffle(events)
+    # Cross each side, market and outcome with both sides of the first ACK.
+    starts = [('bind',), ('restart', 'bind'), ('cancel', 'bind'), ('cancel', 'restart', 'bind'),
+              ('cancel', 'bind', 'restart'), ('restart', 'cancel', 'bind')]
+    events[:0] = starts[seed // 8 % len(starts)]
     events.extend(('read', 'terminal', 'ack', 'duplicate'))
     order = InFlightOrder('client', PAIR, OrderType.LIMIT_MAKER, side, Decimal(1), 1, price=Decimal(100),
-                          exchange_order_id='venue', initial_state=OrderState.OPEN,
                           position=PositionAction.NIL if spot else PositionAction.OPEN)
     tracker = ClientOrderTracker(connector)
     tracker.start_tracking_order(order)
@@ -108,7 +111,8 @@ async def replay(connector, seed, stamp):
     await signed(connector, stamp + 1, *rows.values())
     disputed = set()
     fills = {}
-    cancelling = settled = False
+    bound = cancelling = settled = False
+    assert order.is_pending_create and order.exchange_order_id is None
     expected = Decimal('.4') if terminal is OrderState.CANCELED else Decimal(1)
     for index, event in enumerate(events):
         if event in rows:
@@ -121,21 +125,23 @@ async def replay(connector, seed, stamp):
         elif event == 'stale':
             await signed(connector, stamp + 2, *(cash(asset, stamp) for asset in rows))
         elif event == 'restart':
-            order = InFlightOrder.from_json(order.to_json())
             tracker = ClientOrderTracker(connector)
             if settled:
+                order = InFlightOrder.from_json(order.to_json())
                 tracker.restore_terminal_checkpoint_order(order)
             else:
-                tracker.start_tracking_order(order)
+                tracker.restore_tracking_states({'client': order.to_json()})
+                order = tracker.fetch_tracked_order('client')
         elif event in ('fill', 'duplicate', 'remainder'):
             identity = '2' if event == 'remainder' else '1'
             amount = Decimal('.6') if identity == '2' else Decimal('.4')
             trade = TradeUpdate(identity, 'client', 'venue', PAIR, 2, Decimal(100), amount, amount * 100, AddedToCostTradeFee())
             tracker.process_trade_update(trade)
             fills[identity] = amount
-        elif event in ('cancel', 'ack'):
+        elif event in ('cancel', 'ack', 'bind'):
             state = OrderState.PENDING_CANCEL if event == 'cancel' else OrderState.OPEN
-            await tracker.process_order_update(OrderUpdate(PAIR, 2, state, 'client', 'venue' if event == 'cancel' else None))
+            await tracker.process_order_update(OrderUpdate(PAIR, 2, state, 'client', 'venue' if event == 'bind' else None))
+            bound |= event == 'bind'
             cancelling |= event == 'cancel'
         else:
             state = OrderState.PARTIALLY_FILLED if event == 'partial' else terminal
@@ -146,14 +152,18 @@ async def replay(connector, seed, stamp):
             await tracker.process_order_update(OrderUpdate(PAIR, at, state, 'client', 'venue', dict(venue_order=row)))
             settled |= event == 'terminal' and sum(fills.values()) == expected
         prefix = (seed, events[:index + 1])
+        assert order.exchange_order_id == ('venue' if bound else None), prefix
         assert order.executed_amount_base == sum(fills.values()) and order.order_fills.keys() == fills.keys(), prefix
         assert order.executed_amount_quote == order.executed_amount_base * 100, prefix
         if settled:
             assert order.current_state == terminal, prefix
         elif cancelling:
             assert order.is_pending_cancel_confirmation, prefix
+            assert order.working_since_ns is None, prefix
+        elif not bound:
+            assert order.is_pending_create, prefix
         else:
-            assert order.is_open, prefix
+            assert order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED), prefix
         with admission_snapshot(order):
             for asset in rows:
                 balance = admission_balance(connector, asset)

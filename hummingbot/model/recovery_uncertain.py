@@ -6,10 +6,11 @@ from sqlalchemy import exists, func, select, tuple_, update
 from hummingbot.connector import okx_order_terms
 from hummingbot.connector.okx_order_status import OKXPriceLimitOrderRejection, order_rejection_reason
 from hummingbot.core.automatic_recovery import eligible
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.recovery import (
     RecoveryBlocked,
     decimal,
+    is_unacknowledged_order,
     supports_failed_start_order_review,
     supports_halted_order_review,
 )
@@ -191,6 +192,7 @@ def _candidate(db, state, bindings, checkpoint, anchor, order, attempt, tracker_
               for row in bindings if row['state'] == 'active']
     _require(sorted(context['bindings'], key=digest) == sorted(active, key=digest)
              and context['credential_fingerprint'] == checkpoint['credential_fingerprints']['okx'])
+    _require(is_unacknowledged_order(context['order']) and is_unacknowledged_order(raw, allow_pending_cancel=True))
     original = InFlightOrder.from_json(context['order'])
     side = original.trade_type.name
     _require(side in PENDING_STATUS and order['last_status'] == PENDING_STATUS[side] and order['exchange_order_id'] is None
@@ -238,12 +240,9 @@ def _candidate(db, state, bindings, checkpoint, anchor, order, attempt, tracker_
     _require(tracker_row['config_file_path'] == state['config_file_path']
              and tracker_row['market'] == 'okx')
     for native in (original, InFlightOrder.from_json(raw)):
-        _require(native.client_order_id == identity and native.exchange_order_id is None
+        _require(native.client_order_id == identity
                  and native.trading_pair == pair and native.trade_type.name == side and native.position.name == 'NIL'
-                 and native.order_type.name == 'LIMIT_MAKER'
-                 and native.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL)
-                 and native.amount == amount and native.price == price
-                 and not native.executed_amount_base and not native.executed_amount_quote and not native.order_fills)
+                 and native.order_type.name == 'LIMIT_MAKER' and native.amount == amount and native.price == price)
     payload = okx_order_terms.order_payload(identity, pair, original.trade_type, original.order_type,
                                             original.price, original.amount, perpetual=False)
     _require(attempt['payload_hash'] == digest(payload))

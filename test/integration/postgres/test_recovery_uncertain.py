@@ -454,6 +454,25 @@ def test_uncertain_batch_requires_complete_exact_set(recovering, monkeypatch):
         store.operation_snapshot({'uncertain_order_ids': identities})
 
 
+@pytest.mark.parametrize('source', ['intent', 'tracker'])
+def test_uncertain_review_rejects_venue_evidence_without_exchange_id(recovering, monkeypatch, source):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    identity = seed_uncertain(store)
+    with store.engine.begin() as db:
+        if source == 'intent':
+            context = db.scalar(select(SubmissionAttempt.context).where(SubmissionAttempt.order_id == identity))
+            context['order']['okx_order_evidence'] = dict(minimum='0', trades={}, latest=None, conflicts=1, unresolved_ids=['missing'])
+            db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identity).values(context=context))
+        else:
+            tracker = db.scalar(select(MarketState.saved_state))
+            tracker[identity]['last_venue_update_ms'] = 1700000000000
+            db.execute(update(MarketState).values(saved_state=tracker))
+    with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+        store.operation_snapshot({'uncertain_order_id': identity})
+
+
 @pytest.mark.parametrize('fault', [None, 'venue_response', 'venue_order', 'other_gateway', 'buy'])
 def test_stopped_spot_review_accepts_only_an_empty_gateway_timeout_receipt(recovering, monkeypatch, fault):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')

@@ -326,6 +326,39 @@ async def test_signed_wallet_waiters_survive_invalid_updates_without_accepting_n
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+async def test_repeated_private_frame_does_not_restart_lagging_signed_retries(connector, asset):
+    original = cash(asset, 10, 1000)
+    await read_wallet(connector, 1100, original)
+    frame = dict(uTime='1800', details=[dict(original, availBal='7', availEq='7')])
+    await private_account_update(connector, frame)
+    confirmation, = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+    notifier = connector._poll_notifier
+    connector._active_poll_notifier = notifier
+    reads = []
+
+    async def lagging_read():
+        reads.append(1200 + 100 * len(reads))
+        await read_wallet(connector, reads[-1], original)
+        if len(reads) <= 3:
+            await private_account_update(connector, frame)
+
+    try:
+        await notifier.read(lagging_read)
+    finally:
+        connector._active_poll_notifier = None
+    assert reads == [1200, 1300]
+    assert not confirmation.is_set()
+    assert not admission_balance(connector, asset).trusted
+
+    await private_account_update(connector, dict(frame, uTime='1900'))
+    await read_wallet(connector, 1800, original)
+    assert not confirmation.is_set()
+    await read_wallet(connector, 1900, original)
+    assert confirmation.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
 async def test_signed_recheck_must_cover_the_newer_disputed_frame(connector, asset):
     original = cash(asset, 10, 1000)
     await read_wallet(connector, 1100, original)

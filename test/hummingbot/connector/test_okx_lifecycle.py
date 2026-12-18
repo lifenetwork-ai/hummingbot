@@ -42,14 +42,25 @@ def test_restored_proved_order_rejects_delayed_ack_before_advancing_its_clock(te
 @pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])
 @pytest.mark.parametrize('cancel_id,ack_id', [('venue', None), (None, 'venue'), (None, None)])
 @pytest.mark.asyncio
-async def test_pending_cancel_survives_late_ack(venue, cancel_id, ack_id):
-    tracker = ClientOrderTracker(SimpleNamespace(name=venue, trigger_event=Mock(), current_timestamp=1))
+async def test_pending_cancel_survives_late_ack(venue, cancel_id, ack_id, monkeypatch):
+    opened = Mock()
+    monkeypatch.setattr('hummingbot.connector.client_order_tracker.observe_spot_quote_open', opened)
+    created = Mock()
+    tracker = ClientOrderTracker(SimpleNamespace(name=venue, trigger_event=created, current_timestamp=1))
     order = working_order()
     if cancel_id is None:
         order = InFlightOrder('client', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal(1), 1, price=Decimal(100))
     tracker.start_tracking_order(order)
     await tracker.process_order_update(OrderUpdate(order.trading_pair, 2, OrderState.PENDING_CANCEL, 'client', cancel_id))
-    await tracker.process_order_update(OrderUpdate(order.trading_pair, 3, OrderState.OPEN, 'client', ack_id))
+    if cancel_id is None:
+        await tracker.process_order_update(OrderUpdate('ETH-USDT', 2, OrderState.OPEN, 'client', 'other'))
+        await tracker.process_order_update(OrderUpdate(order.trading_pair, 2, OrderState.OPEN, 'client', ' '))
+        assert order.exchange_order_id is None
+    ack = OrderUpdate(order.trading_pair, 3, OrderState.OPEN, 'client', ack_id)
+    await tracker.process_order_update(ack)
+    await tracker.process_order_update(ack)
+    assert created.call_count == int(cancel_id is None and ack_id is not None)
+    opened.assert_not_called()
     assert order.exchange_order_id == (cancel_id or ack_id)
     assert order.is_pending_cancel_confirmation
     assert tracker.needs_short_status_poll()

@@ -9,7 +9,7 @@ from hummingbot.core.automatic_recovery import eligible
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
-from hummingbot.core.recovery import FINANCIAL_FIELDS, RecoveryBlocked, decimal
+from hummingbot.core.recovery import FINANCIAL_FIELDS, RecoveryBlocked, decimal, is_unacknowledged_order
 from hummingbot.model.checkpoint_recovery import fill_identity
 from hummingbot.model.executors import Executors
 from hummingbot.model.order import Order
@@ -133,8 +133,7 @@ def _transfer(state, active, checkpoint, order, attempt, pending, fills, journal
             or not any(r[0] == 'okx' for r in active)
             or original['client_order_id'] != identity or original['trading_pair'] != order['symbol']
             or original['position'] != 'NIL' or order['last_status'] != side.title() + 'OrderCompleted'
-            or original['exchange_order_id'] is not None or original['order_fills']
-            or decimal(original['executed_amount_base']) != 0 or decimal(original['executed_amount_quote']) != 0
+            or not is_unacknowledged_order(original)
             or decimal(original['amount']) != order['amount'] or decimal(original['price']) != order['price']
             or not (native_ack or recovered_receipt)):
         raise blocked
@@ -150,9 +149,6 @@ def _transfer(state, active, checkpoint, order, attempt, pending, fills, journal
     if recovered_receipt and receipt['fill_ids'] != sorted(by_id):
         raise blocked
     tracked = InFlightOrder.from_json({**original, 'exchange_order_id': order['exchange_order_id']})
-    # This is the pre-send intent, never an already settled tracking snapshot.
-    if not tracked.is_pending_create or original.get('managed_terminal_proved'):
-        raise blocked
     refs, fees = [], Decimal(0)
     for row in pending:
         payload = row['payload']

@@ -366,7 +366,7 @@ async def test_review_then_fresh_reset_repairs_only_terminal_metadata(recovering
 
 
 @pytest.mark.parametrize('mutation', ['pending', 'possibly_sent', 'uncertain', 'prepared', 'missing_receipt',
-                         'wrong_receipt', 'context', 'credential', 'binding', 'tracker_fill', 'orphan_tracker',
+                         'wrong_receipt', 'context', 'credential', 'binding', 'intent_evidence', 'tracker_fill', 'orphan_tracker',
                                       'duplicate_tracker', 'malformed_tracker', 'missing_tracker', 'amount', 'terminal_history'])
 def test_unsupported_work_cannot_enter_terminal_checkpoint_route(recovering, monkeypatch, mutation):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
@@ -381,12 +381,14 @@ def test_unsupported_work_cannot_enter_terminal_checkpoint_route(recovering, mon
         elif mutation in ('missing_receipt', 'wrong_receipt'):
             db.execute(update(SubmissionAttempt).values(receipt=None if mutation == 'missing_receipt' else
                        dict(code='0', http_status=200, order=dict(sCode='0', ordId='foreign', clOrdId=identity))))
-        elif mutation in ('context', 'credential', 'binding'):
+        elif mutation in ('context', 'credential', 'binding', 'intent_evidence'):
             context = deepcopy(db.scalar(select(SubmissionAttempt.context)))
             if mutation == 'context':
                 context['config_file_path'] = 'foreign.yml'
             elif mutation == 'credential':
                 context['credential_fingerprint'] = 'changed'
+            elif mutation == 'intent_evidence':
+                context['order']['okx_order_evidence'] = dict(minimum='0', trades={}, latest=None, conflicts=1, unresolved_ids=['missing'])
             else:
                 context['bindings'][0]['version'] += 1
             db.execute(update(SubmissionAttempt).values(context=context))

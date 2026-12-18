@@ -398,7 +398,7 @@ def test_spot_replacement_reports_an_unfinished_gap_and_then_end_to_end_time(mon
                   id='candidate', mm_session_id='session', mm_generation=1, controller_id='controller',
                   trading_pair='BTC-USDT', level_id=f'{side}_0')
     executor = SimpleNamespace(config=config, _completed_entry_fill_timestamp=lambda: 1)
-    order = SimpleNamespace(client_order_id='replacement', exchange_order_id='native',
+    order = SimpleNamespace(client_order_id='replacement', exchange_order_id='native', current_state=OrderState.OPEN,
                             trade_type=TradeType[side.upper()], amount=1, executed_amount_base=0,
                             build_order_created_message=lambda: 'order created')
     request = SimpleNamespace(throttler_limit_id='/api/v5/trade/order', method=RESTMethod.POST, is_auth_required=True,
@@ -424,7 +424,7 @@ def test_spot_replacement_reports_an_unfinished_gap_and_then_end_to_end_time(mon
     assert not pending['replacements']
     if waiting_at == 'proposal':
         dispatch()
-    ClientOrderTracker(SimpleNamespace(name='okx'))._note_creation(order, OrderState.OPEN)
+    ClientOrderTracker(SimpleNamespace(name='okx'))._note_creation(order)
     now[0] += 30_000_000_000
     _, completed = publish()
     sample, = completed['replacements']

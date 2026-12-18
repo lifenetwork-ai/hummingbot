@@ -15,13 +15,45 @@ from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 from hummingbot.core.bot_ownership import OwnershipLost
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.runtime_journal import RuntimeJournal
 from hummingbot.model.trade_fill import TradeFill
 
 managed_native, owned = _managed_native, _owned
+
+
+@pytest.mark.parametrize('perpetual', [False, True])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('state', [OrderState.OPEN, OrderState.PARTIALLY_FILLED])
+def test_first_ack_during_cancel_is_durable_without_reopening(owned, perpetual, side, state):
+    with contextmanager(managed_native.__wrapped__)(owned, perpetual=perpetual, side=side) as (_, exchange, recorder, _):
+        order = exchange.in_flight_orders['auto-order']
+        tracker = exchange._order_tracker
+        assert order.is_pending_create and not order.exchange_order_id
+        ack = OrderUpdate(order.trading_pair, 1700000002, state, order.client_order_id, 'venue-auto')
+
+        async def cancel_then_ack():
+            await tracker.process_order_update(OrderUpdate(
+                order.trading_pair, 1700000001, OrderState.PENDING_CANCEL, order.client_order_id))
+            await tracker.process_order_update(ack)
+            await tracker.process_order_update(ack)
+
+        owned.loop.run_until_complete(cancel_then_ack())
+        assert order.is_pending_cancel_confirmation and order.exchange_order_id == 'venue-auto'
+        with owned.manager.get_new_session() as db:
+            saved = db.get(Order, order.client_order_id)
+            assert saved.exchange_order_id == order.exchange_order_id and not saved.creation_pending
+            status = side.name.title() + 'OrderCreated'
+            assert saved.last_status == status
+            assert db.query(OrderStatus).filter_by(order_id=order.client_order_id, status=status).count() == 1
+            snapshot = recorder.get_market_states('test.yml', exchange, db).saved_state
+        restored = ClientOrderTracker(exchange)
+        restored.restore_tracking_states(snapshot)
+        recovered = restored.fetch_tracked_order(order.client_order_id)
+        assert recovered.exchange_order_id == order.exchange_order_id
+        assert recovered.is_pending_cancel_confirmation and restored.needs_short_status_poll()
 
 
 @pytest.fixture

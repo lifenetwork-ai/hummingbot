@@ -4,7 +4,7 @@ from sqlalchemy import column, exists, func, select, update, values
 from hummingbot.core.automatic_recovery import eligible
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.halt_diagnostics import UNSENT_INTENT_HALT
-from hummingbot.core.recovery import RecoveryBlocked, decimal
+from hummingbot.core.recovery import RecoveryBlocked, decimal, is_unacknowledged_order
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
@@ -22,16 +22,14 @@ def _prepared_candidate(history, state, order, attempt, tracker, credential):
     status = 'Pending' + side.title()
     if (any(attempt[field] is not None for field in ('payload_hash', 'deadline_ms', 'receipt'))
             or not order['creation_pending'] or order['exchange_order_id'] is not None or order['position_applied']
-            or order['last_status'] != status
+            or order['last_status'] != status or not is_unacknowledged_order(raw)
             or tracker_row['config_file_path'] != state['config_file_path'] or tracker_row['market'] != order['market']):
         return None
     for native in (original, tracked):
-        if (native.client_order_id != identity or native.exchange_order_id is not None
-                or native.current_state != OrderState.PENDING_CREATE or native.trading_pair != order['symbol']
+        if (native.client_order_id != identity or native.trading_pair != order['symbol']
                 or native.trade_type.name != side or native.position.name != order['position']
                 or native.order_type.name != order['order_type'] or native.amount != decimal(order['amount'])
-                or native.price != decimal(order['price']) or native.amount <= 0 or native.price <= 0
-                or native.executed_amount_base or native.executed_amount_quote or native.order_fills):
+                or native.price != decimal(order['price']) or native.amount <= 0 or native.price <= 0):
             return None
     if (history != {status: 1}
             or not order['creation_timestamp'] <= order['last_update_timestamp'] <= int(state['database_now'].timestamp() * 1000)):
@@ -93,7 +91,7 @@ def candidates(connection, state, bindings, checkpoint):
             prepared = allow_prepared and attempt['state'] == 'prepared'
             already_canceled = identity in uncertain_ids
             tracked_work = identity in live and (prepared or attempt['state'] == 'acknowledged')
-            if not eligible(context) or not (already_canceled or tracked_work):
+            if not eligible(context) or not (already_canceled or tracked_work) or not is_unacknowledged_order(context['order']):
                 return None
             order = orders.get(identity)
             history = histories[identity]
@@ -122,8 +120,6 @@ def candidates(connection, state, bindings, checkpoint):
                     or original['position'] != order['position']
                     or decimal(original['amount']) != decimal(order['amount']) or decimal(original['price']) != decimal(order['price'])
                     or decimal(order['amount']) <= 0 or decimal(order['price']) <= 0
-                    or decimal(original['executed_amount_base']) != 0 or decimal(original['executed_amount_quote']) != 0
-                    or original['order_fills']
                     or receipt.get('code') != '0' or receipt.get('http_status') != 200
                     or (receipt.get('order') or {}).get('sCode') != '0'
                     or receipt['order'].get('ordId') != order['exchange_order_id']

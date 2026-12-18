@@ -100,6 +100,23 @@ def decimal(value):
     raise RecoveryBlocked('recovery_financial_data_invalid')
 
 
+def is_unacknowledged_order(raw, *, allow_pending_cancel=False):
+    """Only the tracker may contain a local cancel after the original intent.
+
+    Check the serialized fields before restoring or binding an exchange ID.
+    Even a zero-fill venue observation can contradict the proposed history.
+    """
+    from hummingbot.core.data_type.in_flight_order import OrderState
+
+    state = str(raw['last_state'])
+    return ((state == str(OrderState.PENDING_CREATE.value)
+             or allow_pending_cancel and state == str(OrderState.PENDING_CANCEL.value))
+            and raw['exchange_order_id'] is None and raw['order_fills'] == {}
+            and decimal(raw['executed_amount_base']) == 0 and decimal(raw['executed_amount_quote']) == 0
+            and 'okx_order_evidence' not in raw and not raw.get('managed_terminal_proved')
+            and not raw.get('last_venue_update_ms'))
+
+
 def supports_halted_order_review(state, identities):
     """Permit review for a stopped rollover's retained Spot order or complete isolated batch."""
     recovery = state.get('recovery_state') or {}

@@ -152,10 +152,12 @@ trading decisions or adding a production metrics endpoint.
 
 The stable connector tests cover 64 deterministic event sequences. Backend
 CI also runs `make test-okx-replay` with 2,048 sequences outside coverage
-to limit tracing overhead. Each sequence mixes a Spot or Perpetual BUY or SELL with
+to limit tracing overhead. Sequences start at `PENDING_CREATE` and vary the
+order of the first venue ACK, client-ID cancellation and checkpoint restore.
+Each sequence mixes a Spot or Perpetual BUY or SELL with
 partial execution, duplicate fills, cancel and terminal messages, late ACKs,
 an order checkpoint round trip, conflicting BTC and USDT updates and signed
-wallet reads. After every event the test checks fill totals, cancel and
+wallet reads. After every event the test checks the venue ID, fill totals, cancel and
 terminal states and which balances the admission gate trusts. A fresh signed
 read and complete execution evidence must eventually settle the sequence.
 
