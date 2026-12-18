@@ -266,8 +266,12 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
         owned.owner.before_order(connector, order)
-        with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed gate=dispatch wallet_pending=0'):
+        with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed gate=dispatch wallet_pending=0') as rejected:
             owned.loop.run_until_complete(send(rest, data))
+        reason = 'account_balance_unavailable'
+        if change == 'frozen':
+            reason = 'insufficient_quote_balance' if side == TradeType.BUY else 'insufficient_base_balance'
+        assert f'entry_denial={reason}' in str(rejected.value)
     transport.call.assert_not_awaited()
     assert connector.account_balance_observations[asset]['available_cash'] == (0 if change == 'frozen' else initial)
 

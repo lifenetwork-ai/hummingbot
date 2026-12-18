@@ -60,8 +60,29 @@ class OKXAccountPoll(asyncio.Event):
         self.last_full_started = None
         self.refresh = asyncio.Event()
         self.wallet_refresh = False
+        self._wallet_retry = None
         self.cancel_ready = asyncio.Event()
         self.pending_cancels = {}
+
+    def consume_wallet_refresh(self):
+        self.wallet_refresh = False
+        if self._wallet_retry is not None:
+            self._wallet_retry.cancel()
+            self._wallet_retry = None
+
+    def defer_wallet_refresh(self, connector):
+        """After two stale replies give the venue one turn to catch up.
+        A normal signed read consumes this wakeup for the entire account.
+        """
+        if self._wallet_retry is not None or self.wallet_refresh or self.full_poll:
+            return
+
+        def wake():
+            self._wallet_retry = None
+            if connector._poll_notifier is self and connector.balance_faults:
+                self.request_refresh(active=connector._active_poll_notifier is self, wallet=True)
+
+        self._wallet_retry = asyncio.get_running_loop().call_later(.1, wake)
 
     def queue_cancel(self, order):
         self.pending_cancels[order.client_order_id] = order

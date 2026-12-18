@@ -100,6 +100,7 @@ class _PrivateConflict(NamedTuple):
 class _WalletDecision(Enum):
     WAIT = auto()
     RETRY = auto()
+    DEFER = auto()
     CONFIRM = auto()
 
 
@@ -114,7 +115,7 @@ class _BalanceFault(NamedTuple):
     signed_confirmation: asyncio.Event | None = None
     signed_dispute: bool = False
     retention_read_ns: int | None = None
-    retried_lagging_read: bool = False
+    lagging_retries: int = 0
 
     def private_supersedes(self, native_ms):
         return not self.needs_signed_read and (native_ms or 0) > max(self.currency_ms, self.account_ms)
@@ -123,9 +124,11 @@ class _BalanceFault(NamedTuple):
         # A discarded, regressed read has no snapshot. Never use the old
         # published snapshot as if it had been requested after this dispute.
         if snapshot is None or snapshot.venue_ms < max(self.account_ms, self.currency_ms):
-            if (self.signed_dispute and self.private_conflict and not self.retried_lagging_read
-                    and started_ns > self.received_ns):
-                return _WalletDecision.RETRY
+            if self.signed_dispute and self.private_conflict and started_ns > self.received_ns:
+                if self.lagging_retries == 0:
+                    return _WalletDecision.RETRY
+                if self.lagging_retries == 1:
+                    return _WalletDecision.DEFER
             return _WalletDecision.WAIT
         confirmed = snapshot.confirmed_times.get(asset)
         superseded = self.bounded_private and signed_after_frame(snapshot.venue_ms, confirmed, self.account_ms)
@@ -325,12 +328,13 @@ def _confirm_wallet(connector, *, discarded_read_ns=None):
     else:
         snapshot = None
         started_ns = discarded_read_ns
-    retry = False
+    retry = deferred = False
     for asset, fault in tuple(connector.balance_faults.items()):
         decision = fault.signed_decision(asset, snapshot, started_ns, present=asset in connector.account_balance_observations)
-        if decision is _WalletDecision.RETRY:
-            connector.balance_faults[asset] = fault._replace(retried_lagging_read=True)
-            retry = True
+        if decision in (_WalletDecision.RETRY, _WalletDecision.DEFER):
+            connector.balance_faults[asset] = fault._replace(lagging_retries=fault.lagging_retries + 1)
+            retry |= decision is _WalletDecision.RETRY
+            deferred |= decision is _WalletDecision.DEFER
         if decision is not _WalletDecision.CONFIRM:
             continue
         conflict = fault.private_conflict
@@ -344,6 +348,8 @@ def _confirm_wallet(connector, *, discarded_read_ns=None):
     if retry:
         notifier = connector._poll_notifier
         notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)
+    elif deferred:
+        connector._poll_notifier.defer_wallet_refresh(connector)
 
 
 def account_bindings(connectors):
@@ -467,7 +473,7 @@ async def refresh_account_balances(connector, request):
     """Merge a full REST response with any private updates received during the read."""
     # Consume only requests predating this read. A conflict during I/O needs
     # another signed snapshot, even if a position refresh is already queued.
-    connector._poll_notifier.wallet_refresh = False
+    connector._poll_notifier.consume_wallet_refresh()
     observations = connector.account_balance_observations
     before = {asset: observations.get(asset) for asset in observations.keys() | connector._account_balances.keys()
               | connector._account_available_balances.keys()}

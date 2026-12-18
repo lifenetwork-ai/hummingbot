@@ -106,3 +106,24 @@ async def test_proposal_error_records_class_only_and_clears_on_recovery(monkeypa
         assert 'SECRET' not in json.dumps(controller.quote_diagnostics)
     assert controller.create_actions_proposal()
     assert controller.quote_diagnostics.get('error_type') is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_native_denial_is_separate_from_last_proposal(side):
+    controller, _ = make_controller(configuration())
+    await controller.update_processed_data()
+    actions = controller.create_actions_proposal()
+    entry = next(action.executor_config for action in actions if action.executor_config.side == side)
+    snapshot = controller.quote_diagnostics
+    scope = dict(entry.model_dump(mode='json'), controller_id=controller.config.id)
+    order = SimpleNamespace(trading_pair=entry.trading_pair, trade_type=side, amount=entry.amount, price=entry.entry_price)
+    connector = controller.market_data_provider.get_connector_with_fallback.return_value
+    assert controller.native_entry_denial(connector, order, entry.level_id, scope) is None
+    assert controller.native_entry_denial(connector, order, 'wrong', scope) == 'entry_scope_mismatch'
+    connector.get_available_balance.side_effect = lambda asset: Decimal(0)
+    reason = 'insufficient_quote_balance' if side == TradeType.BUY else 'insufficient_base_balance'
+    assert controller.native_entry_denial(connector, order, entry.level_id, scope) == reason
+    controller._stops_requested.add(entry.id)
+    assert controller.native_entry_denial(connector, order, entry.level_id, scope) == 'executor_not_authorized'
+    assert controller.quote_diagnostics == snapshot

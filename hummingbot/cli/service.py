@@ -295,6 +295,7 @@ class ServiceHost:
             current_quote_level,
         )
         self.owner.mm_order_readiness_reason = None
+        self.owner.mm_entry_denial = None
         strategy = self.hb.trading_core.strategy
         if getattr(strategy, 'mm_drawdown_checkpoint_pending', False) is True:
             self.owner.mm_order_readiness_reason = 'drawdown_checkpoint_pending'
@@ -313,10 +314,12 @@ class ServiceHost:
                                               order_id=order.client_order_id):
                 raise QuoteRefreshRequired('level_price_occupied')
             scope = current_executor_scope()
-            if (order.position != PositionAction.CLOSE and isinstance(scope, dict) and not controller.reduction_enabled
-                    and not controller.native_entry_valid(connector, order, level_id, scope)):
-                self.owner.mm_order_readiness_reason = 'entry_admission_changed'
-                return False
+            if order.position != PositionAction.CLOSE and isinstance(scope, dict) and not controller.reduction_enabled:
+                denial = controller.native_entry_denial(connector, order, level_id, scope)
+                if denial is not None:
+                    self.owner.mm_order_readiness_reason = 'entry_admission_changed'
+                    self.owner.mm_entry_denial = denial
+                    return False
         if order.position == PositionAction.CLOSE:
             if (getattr(getattr(controller.config, 'inventory_reduction', None), 'mode', None) != 'close_first'
                     or not self._validate_reduction(controller, order, snapshot)):
@@ -1346,8 +1349,7 @@ class ServiceHost:
         if hasattr(guard, "projection") and guard.projection is not None:
             from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
             if isinstance(guard, SpotOutflowGuard):
-                if await guard.advance(int(row["database_now"] * 1000)):
-                    row = await self.owner.observe_state()  # Stop/version may change between catch-up batches.
+                row = await guard.advance_observation(row)
         from hummingbot.core.mm_drawdown import checkpoint_drawdown_status
         if getattr(self.hb.trading_core, "strategy", None) is None:
             if not self.observations.capture_checkpoint(

@@ -18,7 +18,12 @@ RESTRICTIONS = {
     'bootstrap_quote_crossing': 'bootstrap',
 }
 NORMAL_WAITS = {'active_executor', 'cooldown', 'proposal_pending_confirmation', 'allocation_limit', 'reduction_reserved',
-                'inventory_skew_sell_below_minimum'}
+                'inventory_skew_sell_below_minimum', 'level_price_occupied'}
+
+# Only bounded local codes may enter the per-minute diagnostic.
+_UNVERIFIED_REASONS = ('account_balance_unavailable', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up',
+                       'spot_outflow_unavailable', 'uncertain_order_risk_paused', 'market_data_unavailable',
+                       'session_not_admitted', 'order_size_rejected')
 
 
 class CoverageBucket(tuple):
@@ -28,35 +33,39 @@ class CoverageBucket(tuple):
 
 
 def eligibility(observation, *, now, running):
-    """Fresh resident proposal/order evidence, never readiness alone."""
+    return eligibility_evidence(observation, now=now, running=running)[0]
+
+
+def eligibility_evidence(observation, *, now, running):
+    """Return the coverage state and a safe reason if the evidence is incomplete."""
     if not running or not observation.get('valid') or observation.get('slo_scope_valid') is not True:
-        return 'unknown'
+        return 'unknown', 'scope_unavailable'
     proposal = observation.get('proposal')
     if not isinstance(proposal, dict):
-        return 'unknown'
+        return 'unknown', 'proposal_missing'
     stamp = proposal.get('observed_at')
     if type(stamp) not in (int, float) or not math.isfinite(stamp) or not 0 <= now - stamp <= 5:
-        return 'unknown'
+        return 'unknown', 'proposal_stale'
     reasons = proposal.get('reasons')
     if not isinstance(reasons, dict):
-        return 'unknown'
+        return 'unknown', 'reasons_invalid'
     codes = set()
     for side in ('BUY', 'SELL'):
         raw = reasons.get(side)
         if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
-            return 'unknown'
+            return 'unknown', 'reasons_invalid'
         codes.update(raw)
     readiness = str(observation.get('reason_code') or '').split(':', 1)[0]
     if readiness:
         codes.add(readiness)
     # Missing valuation/private/balance evidence must not be excused by a guard.
-    if codes - set(RESTRICTIONS) - NORMAL_WAITS:
-        return 'unknown'
+    if codes - RESTRICTIONS.keys() - NORMAL_WAITS:
+        return 'unknown', next((reason for reason in _UNVERIFIED_REASONS if reason in codes), 'other_wait')
     for group in GROUPS:
         if any(RESTRICTIONS.get(code) == group for code in codes):
-            return group
+            return group, None
     if not observation.get('eligible') or observation.get('session_admitted') is not True:
-        return 'unknown'
+        return 'unknown', 'not_admitted'
     for side, ids in (('BUY', 'bid_ids'), ('SELL', 'ask_ids')):
         pending = (observation.get('pending_orders') or {}).get(side) or {}
         proposed = (proposal.get('proposed') or {}).get(side, 0)
@@ -64,8 +73,8 @@ def eligibility(observation, *, now, running):
                   or any(isinstance(pending.get(key), int) and pending[key] > 0
                          for key in ('submission_pending', 'cancel_confirmation')))
         if not funded:
-            return 'unknown'
-    return 'eligible'
+            return 'unknown', 'buy_evidence_missing' if side == 'BUY' else 'sell_evidence_missing'
+    return 'eligible', None
 
 
 def add_interval(buckets, *, start, end, state, two_sided):

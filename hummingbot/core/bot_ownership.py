@@ -1138,7 +1138,8 @@ class BotOwnership:
         # No locks or durable intent during the wait. Admission below rechecks the order.
         entry_delay = self._entry_delay(connector, order)
         if entry_delay > 0:
-            await asyncio.sleep(entry_delay)
+            with submission_timing('entry_pacing_ms'):
+                await asyncio.sleep(entry_delay)
         # Don't queue a known disputed quote ahead of ready writes. Even on
         # timeout the real gate decides, with no second wallet wait budget.
         confirmations = self._quote_wallet_rechecks(connector, order)
@@ -2263,6 +2264,7 @@ class BotOwnership:
                           or submission and (connector is None or order is None)):
             raise SubmissionBlocked('Close-first order authority is unavailable')
         self.mm_order_readiness_reason = None
+        self.mm_entry_denial = None
         ready = (self.mm_order_ready_check(connector, order) if self.mm_order_ready_check is not None
                  and connector is not None and order is not None else self.mm_ready_check())
         pending_maker = (submission and getattr(order, 'order_type', None) == OrderType.LIMIT_MAKER
@@ -2275,13 +2277,15 @@ class BotOwnership:
             if (unsent_maker and reason in ('position_checkpoint_pending', 'position_checkpoint_waiting')
                     and getattr(connector, 'name', None) == 'okx' and order.trade_type == TradeType.SELL):
                 raise PositionCheckpointOrderWait(reason)
-            detail = (' reason=' + reason if isinstance(reason, str) and 0 < len(reason) <= 80
-                      and reason.isascii() and all(c.islower() or c.isdigit() or c == '_' for c in reason) else '')
+            detail = ' reason=' + reason if isinstance(reason, str) and re.fullmatch(r'[a-z0-9_]{1,80}', reason) else ''
             message = "MM markets/data/exposure are not jointly ready." + detail
             if gate and pending_maker and reason in ('entry_admission_changed', 'account_balance_unavailable'):
                 # A concurrent wallet dispute is evidence, not necessarily the cause.
                 pending = pending_wallet_rechecks(connector, order.trading_pair)
                 message += f' gate={gate} wallet_pending={len(pending)}'
+            denial = self.mm_entry_denial
+            if reason == 'entry_admission_changed' and isinstance(denial, str) and re.fullmatch(r'[a-z0-9_]{1,80}', denial):
+                message += f' entry_denial={denial}'
             if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
                 raise MarketDataOrderWait(message)
             error = MarketReadinessBlocked(message)

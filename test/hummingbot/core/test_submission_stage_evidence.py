@@ -628,3 +628,27 @@ def test_new_observations_are_info_and_sink_failure_does_not_lose_retryable_batc
     tracer.watch_once()
     assert any(r['event'] == 'order_submission_stages' and r['completed'] for r in emitted)
     assert tracer.sink_errors
+
+
+def test_slow_submit_keeps_stage_times_even_when_each_child_is_fast(monkeypatch):
+    now = [1_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    with tracer.span('order.submit', order='fixture'):
+        with tracer.span('order.admission', order='fixture'):
+            with diagnostic.submission_timing('entry_pacing_ms'):
+                now[0] += 100_000_000
+            with diagnostic.submission_timing('admission_wallet_wait_ms'):
+                now[0] += 200_000_000
+        with tracer.span('order.place', order='fixture'):
+            with diagnostic.submission_timing('final_slot_wait_ms'):
+                now[0] += 450_000_000
+            with diagnostic.submission_timing('transport_receipt_ms'):
+                now[0] += 400_000_000
+    slow, = [r for r in tracer.snapshot()['submission_recent'] if r['operation'] == 'order.submit']
+    assert slow['operation'] == 'order.submit'
+    assert slow['entry_pacing_ms'] == 100
+    assert slow['admission_wallet_wait_ms'] == 200
+    assert slow['placement_ms'] == 850
+    assert slow['final_slot_wait_ms'] == 450
+    assert slow['transport_receipt_ms'] == 400

@@ -14,7 +14,7 @@ from hummingbot.core.overview_coverage import (
     GROUPS,
     CoverageBucket,
     add_interval,
-    eligibility,
+    eligibility_evidence,
     eligibility_fields,
     project_buckets,
 )
@@ -210,7 +210,23 @@ class LiquidityObserver:
         self.previous_owner = None
         self.previous_wall = None
         self._warning_logs = {}
+        self._unknown_intervals = {}
         self._validated_bucket_markets = set()
+
+    def _log_eligibility(self, market, now, reason, seconds):
+        # Diagnostics only. Never persist counters or attribute gaps between
+        # disconnected samples to either endpoint.
+        start, totals = self._unknown_intervals.setdefault(market, (now, {}))
+        if reason:
+            totals[reason] = totals.get(reason, 0.) + seconds
+        if now - start >= 60:
+            if totals:
+                logging.getLogger(__name__).info(
+                    'Unverified MM eligibility market=%s sampled_seconds=%s', market,
+                    {code: round(value, 3) for code, value in totals.items()},
+                    extra=dict(event='mm_eligibility_unknown', scope=market, session_id=self.frame['session_id'],
+                               elapsed_ms=round(sum(totals.values()) * 1000)))
+            self._unknown_intervals[market] = now, {}
 
     def _log_warning(self, market, activity, monotonic_now):
         prior = self._warning_logs.get(market)
@@ -247,6 +263,7 @@ class LiquidityObserver:
             self.previous_owner = None
             self.previous_wall = None
             self._validated_bucket_markets.clear()
+            self._unknown_intervals.clear()
         old = self.frame.get('markets', {})
         if not isinstance(old, dict) or not set(old).union(observations) <= {'spot', 'perpetual'}:
             raise ValueError('liquidity_checkpoint_unavailable')
@@ -292,18 +309,23 @@ class LiquidityObserver:
                     buckets = {second: CoverageBucket(row) for second, row in buckets.items()}
                 self._validated_bucket_markets.add(market)
             buckets = {key: value for key, value in buckets.items() if int(key) + 1 > cutoff}
+            unknown_reason = None
+            credited = 0.
             if (continuous and wall_continuous and abs(delta - wall_delta) <= 1
                     and before and before.get('valid') and observation.get('valid')):
                 credited = min(delta, wall_delta)
                 interval_start = now - credited
                 if credited > 0 and (not history or history[-1]['end'] <= interval_start):
                     running = session.get('status') == 'running'
-                    old_state = eligibility(before, now=self.previous_wall, running=running)
-                    new_state = eligibility(observation, now=now, running=running)
+                    old_state, old_reason = eligibility_evidence(before, now=self.previous_wall, running=running)
+                    new_state, new_reason = eligibility_evidence(observation, now=now, running=running)
                     state = new_state if old_state == new_state else 'unknown'
+                    if state == 'unknown':
+                        unknown_reason = new_reason if old_reason == new_reason and new_reason else 'transition'
                     covered_since = max(interval_start, now - two_sided)
                     add_interval(buckets, start=interval_start, end=covered_since, state=state, two_sided=False)
                     add_interval(buckets, start=covered_since, end=now, state=state, two_sided=True)
+            self._log_eligibility(market, monotonic_now, unknown_reason, credited)
             histories[market] = history
             all_buckets[market] = buckets
             activity = quote_activity(observation, now=now, previous=prior, delta=delta,

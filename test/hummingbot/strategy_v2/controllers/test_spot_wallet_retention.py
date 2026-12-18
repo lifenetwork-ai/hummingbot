@@ -210,3 +210,23 @@ async def test_wallet_wait_does_not_outlive_original_signed_read(monkeypatch):
     now += 50_000_000
     await state.dispute()
     assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('report', [True, False])
+async def test_unproven_base_inventory_withdraws_and_wakes_on_signed_cash(monkeypatch, report):
+    state = await ladder(monkeypatch)
+    await state.dispute(cashBal='990')
+    actions = await state.run(report)
+    assert len(actions) == 10 and all(isinstance(a, StopExecutorAction) for a in actions)
+    controller = state.controller
+    assert controller.quote_diagnostics['reasons']['BUY'] == ['account_balance_unavailable']
+    controller.update_interval = 60
+    controller._executor_progress.clear()
+    waiter = asyncio.create_task(controller._wait_for_control_tick())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    await read_wallet(state.wallet, state.stamp + 200, *state.rows)
+    state.sync()
+    await asyncio.wait_for(waiter, 1)
+    assert controller.exposure_within_caps()

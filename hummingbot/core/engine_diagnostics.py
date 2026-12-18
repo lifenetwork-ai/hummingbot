@@ -56,6 +56,7 @@ _SUBMISSION_TIMING_OPERATIONS = {
     'recorder_lock_wait_ms': 'order.admission',
     'ownership_backoff_ms': 'order.admission',
     'admission_wallet_wait_ms': 'order.admission',
+    'entry_pacing_ms': 'order.admission',
     'ownership_row_check_ms': 'order.intent',
     'final_authority_ms': 'order.place',
     'final_slot_wait_ms': 'order.place',
@@ -608,6 +609,17 @@ class EngineDiagnostics:
                 if row is None or self._closed:
                     return
                 duration = (now - row['at_ns']) / 1e6
+                # Short child spans can add up to a slow submit without ever
+                # crossing their own log threshold. Keep only fixed timing keys.
+                if row['operation'] in ('order.admission', 'order.place'):
+                    parent = self.active.get(row['parent'])
+                    if (parent and parent['operation'] == 'order.submit' and row['order']
+                            and parent['order'] == row['order']):
+                        if row['operation'] == 'order.place':
+                            parent['placement_ms'] = round(duration, 3)
+                        for field, operation in _SUBMISSION_TIMING_OPERATIONS.items():
+                            if operation == row['operation'] and field in row:
+                                parent[field] = row[field]
                 self.recent.append(dict(row, phase='end', end_ns=now, duration_ms=duration, error=bool(error)))
                 if row['operation'].startswith('shutdown.'):
                     self._shutdown_recent.append(dict(row, end_ns=now, duration_ms=duration))

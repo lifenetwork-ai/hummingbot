@@ -334,3 +334,63 @@ def test_catchup_does_not_reclassify_genuine_projection_failure_as_normal_wait(p
         guard.before_order(SimpleNamespace(name='okx'), candidate, {'database_now': 30})
     assert type(denied.value) is SubmissionBlocked
     assert str(denied.value) == projection.reason()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fresh_ms', [30003, 29999])
+async def test_observation_overtaken_by_order_rechecks_database_clock(monkeypatch, fresh_ms):
+    from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+    from hummingbot.core.mm_session import MMSession
+
+    projection = populated(0)
+    guard, row = guarded(projection)
+    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+                       asyncio.Event(), MagicMock())
+    host.owner = guard.owner
+    host.owner.observe_state = AsyncMock(side_effect=[row, dict(row, database_now=fresh_ms / 1000)])
+    host.hb = SimpleNamespace(trading_core=SimpleNamespace(strategy=object()))
+    host.observe_credential_operation = AsyncMock(return_value=False)
+    monkeypatch.setattr('hummingbot.core.order_submission_guard.install_guard', lambda owner: None)
+
+    async def admit_during_observation(_):
+        candidate = order('new-buy', amount='1')
+        candidate.trading_pair, candidate.order_type = 'LIFE-USDT', OrderType.LIMIT_MAKER
+        candidate.trade_type, candidate.is_done = TradeType.BUY, False
+        connector = SimpleNamespace(name='okx', get_fee=MagicMock(return_value=AddedToCostTradeFee()))
+        guard.before_order(connector, candidate, {'database_now': 30.002})
+        return False
+
+    host.observe_recovery_operation = admit_during_observation
+    monkeypatch.setattr(MMSession, 'model_validate', MagicMock(side_effect=StopAsyncIteration))
+    with pytest.raises(StopAsyncIteration):
+        await host.observe_once()
+    assert host.owner.observe_state.await_count == 2
+    assert projection.now_ms == max(30002, fresh_ms)
+    assert 'new-buy' in projection.reservations
+    assert guard.status()['buy_allowed'] is (fresh_ms >= 30002)
+    assert projection.clock_failure is (fresh_ms < 30002)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['overtaken', 'replaced', 'failed_clock'])
+async def test_clock_recheck_cannot_rewind_or_reauthorize_a_changed_projection(change):
+    projection = populated(0)
+    guard, row = guarded(projection)
+    projection.advance(30002)
+
+    async def reread():
+        projection.advance(30005)
+        if change == 'replaced':
+            guard.projection = populated(0)
+        elif change == 'failed_clock':
+            projection.advance(30001)
+        return dict(row, database_now=30.003)
+
+    guard.owner.observe_state = AsyncMock(side_effect=reread)
+    result = await guard.advance_observation(row)
+    assert result['database_now'] == 30.003
+    guard.owner.observe_state.assert_awaited_once()
+    assert projection.now_ms == 30005
+    assert projection.clock_failure is (change == 'failed_clock')
+    if change == 'replaced':
+        assert guard.projection.now_ms == 20000

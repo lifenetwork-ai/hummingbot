@@ -168,11 +168,31 @@ class SpotOutflowGuard:
                     break
         return projection
 
-    async def advance(self, now_ms):
+    async def advance_observation(self, row):
+        """An order may have advanced the projection while the service handled this row."""
+        projection = self.projection
+        now_ms = int(row['database_now'] * 1000)
+        floor = projection.now_ms
+        if now_ms < floor:
+            # One new owner proof distinguishes delivery order from a real
+            # regression. Never clamp a regressed DB clock to the local clock.
+            row = await self.owner.observe_state()
+            if self.owner.spot_outflow is not self or self.projection is not projection:
+                return row
+            now_ms = int(row['database_now'] * 1000)
+        if await self.advance(now_ms, observed_from_ms=floor):
+            row = await self.owner.observe_state()  # Stop/version may change during catch-up.
+        return row
+
+    async def advance(self, now_ms, *, observed_from_ms=None):
         """Catch up on the owner loop; partial projections never authorize BUY."""
         async with self._advance_lock:
             projection, version = self.projection, self.owner.version
             if projection is None:
+                return False
+            # A second overtaking read must neither rewind time nor clear
+            # an existing failure. The next service cycle will sample again.
+            if observed_from_ms is not None and observed_from_ms <= now_ms < projection.now_ms:
                 return False
             if not isinstance(now_ms, int) or now_ms < projection.now_ms:
                 projection.advance(now_ms, max_work=ADVANCE_BATCH)

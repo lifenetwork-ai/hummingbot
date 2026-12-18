@@ -200,3 +200,38 @@ def test_noncanonical_bucket_keys_cannot_credit_the_same_second_twice():
     assert value['observed_seconds'] == 0
     assert value['eligible_seconds'] == 0
     assert value['eligibility_unknown_seconds'] == 1800
+
+
+def test_occupied_tick_needs_independent_funding_and_does_not_hide_missing_evidence():
+    from hummingbot.core.overview_coverage import eligibility
+
+    observer = LiquidityObserver()
+    sample(observer, 1000, quotes=False)
+    observation = observer.previous['spot']
+    reasons = observation['proposal']['reasons']
+    reasons['SELL'] = ['level_price_occupied']
+    assert eligibility(observation, now=1000, running=True) == 'eligible'
+    observation['proposal']['proposed']['SELL'] = 0
+    assert eligibility(observation, now=1000, running=True) == 'unknown'
+    reasons['BUY'] = ['spot_outflow_limit']
+    assert eligibility(observation, now=1000, running=True) == 'policy'
+    reasons['SELL'].append('account_balance_unavailable')
+    assert eligibility(observation, now=1000, running=True) == 'unknown'
+
+
+def test_unverified_intervals_report_bounded_causes_without_credit_or_raw_codes(caplog):
+    import logging
+
+    observer = LiquidityObserver()
+    with caplog.at_level(logging.INFO, logger='hummingbot.core.mm_liquidity'):
+        for i in range(61):
+            reason = ('account_balance_unavailable' if i < 10 else 'private-input' if i < 20
+                      else 'spot_outflow_limit' if i < 30 else None)
+            frame = sample(observer, 1000 + i, restriction=reason)
+    records = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_eligibility_unknown']
+    record, = records
+    assert record.scope == 'spot'
+    assert record.elapsed_ms == 21000
+    assert 'account_balance_unavailable' in record.message and 'transition' in record.message
+    assert 'private-input' not in record.message
+    assert rolling_coverage(frame, 'spot', now=1060)['eligibility_unknown_seconds'] == 21

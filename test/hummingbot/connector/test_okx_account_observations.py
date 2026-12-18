@@ -2554,3 +2554,66 @@ async def test_signed_conflict_is_rechecked_while_unrelated_order_read_is_blocke
         slow_order.set()
         await poll
         connector._active_poll_notifier = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('interruption', ['none', 'resolved', 'replaced'])
+async def test_slow_signed_wallet_gets_one_coalesced_followup(connector, monkeypatch, interruption):
+    original = [cash(asset, 10, 1000) for asset in ('BTC', 'USDT')]
+    await read_wallet(connector, 1100, *original)
+    notifier = connector._poll_notifier
+    scheduled = []
+    loop = asyncio.get_running_loop()
+
+    def schedule(delay, callback, *args):
+        assert 0 < delay < okx_account_observations.WALLET_RECHECK_WAIT_SECONDS
+        handle = Mock()
+        scheduled.append((handle, callback, args))
+        return handle
+
+    monkeypatch.setattr(loop, 'call_later', schedule)
+    await private_account_update(connector, dict(uTime='1300', details=[dict(row, availBal='7') for row in original]))
+    notifier.clear()
+    connector._active_poll_notifier = notifier
+    await notifier.read(lambda: read_wallet(connector, 1200, *original))
+    connector._active_poll_notifier = None
+    assert_quote_blocked(connector)
+    assert not notifier.refresh.is_set()
+    (handle, callback, args), = scheduled
+    if interruption == 'resolved':
+        await read_wallet(connector, 1400, *original)
+    elif interruption == 'replaced':
+        connector._poll_notifier = type(notifier)()
+    if not handle.cancel.called:
+        callback(*args)
+    if interruption != 'none':
+        assert not notifier.is_set() and not connector._poll_notifier.is_set()
+        return
+    assert notifier.is_set() and notifier.wallet_refresh and not notifier.full_poll
+    assert_quote_blocked(connector)
+    await notifier.read(lambda: read_wallet(connector, 1250, *original))
+    assert len(scheduled) == 1 and not notifier.refresh.is_set()
+    assert_quote_blocked(connector)
+    await read_wallet(connector, 1400, *original)
+    assert not connector.balance_faults
+
+
+@pytest.mark.asyncio
+async def test_wallet_recheck_resumes_serial_reader_without_a_tick(connector):
+    rows = [cash(asset, 10, 1000) for asset in ('BTC', 'USDT')]
+    await read_wallet(connector, 1100, *rows)
+    responses = [dict(code='0', data=[dict(uTime=str(t), details=rows)]) for t in (1200, 1200, 1400)]
+    connector._api_request = connector._api_get = AsyncMock(side_effect=responses)
+    connector._update_trade_history = connector._update_order_status = AsyncMock()
+    connector._update_time_synchronizer = connector._refresh_positions = AsyncMock()
+    await private_account_update(connector, dict(uTime='1300', details=[dict(row, availBal='7') for row in rows]))
+    assert_quote_blocked(connector)
+    base, quote = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+    task = asyncio.create_task(connector._status_polling_loop())
+    try:
+        await asyncio.wait_for(asyncio.gather(base.wait(), quote.wait()), timeout=2)
+        assert connector._api_get.await_count == 3
+        assert all(admission_balance(connector, asset).trusted for asset in ('BTC', 'USDT'))
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

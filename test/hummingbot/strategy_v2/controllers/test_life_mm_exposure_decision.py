@@ -80,7 +80,7 @@ async def test_invalid_exposure_still_cancels_even_when_executor_report_is_not_r
     await controller.control_task()
     stops = controller.actions_queue.get_nowait()
     assert len(stops) == 6 and all(isinstance(action, StopExecutorAction) and action.keep_position for action in stops)
-    assert controller.quote_diagnostics['reasons']['BUY'] == ['inventory_limit']
+    assert controller.quote_diagnostics['reasons']['BUY'] == ['account_balance_unavailable']
 
 
 @pytest.mark.asyncio

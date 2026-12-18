@@ -949,12 +949,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         report_ready = self.executors_update_event.is_set()
         unavailable = (self._control_error or not self._session_admitted or not self.market_data_provider.ready
                        or not self.processed_data["ready"])
-        if unavailable or (not report_ready and not self.exposure_within_caps()
-                           and not (self.reduction_enabled and self.reduction_ready())):
+        exposure_reason = None
+        if not unavailable and not report_ready:
+            _, exposure_reason = self._checked_exposure()
+        if unavailable or (exposure_reason and not (self.reduction_enabled and self.reduction_ready())):
             if not unavailable and self._wait_with_funded_quotes():
                 return []
             self._reset_quote_diagnostics()
-            reason = self._quote_readiness_reason() or 'inventory_limit'
+            reason = self._quote_readiness_reason() or exposure_reason or 'readiness_unavailable'
             trace_reason = ('own_depth_recovering' if self._quote_guard.recovering_own_depth
                             and reason in ('market_price_unavailable', 'guard_recovering') else None)
             self._quote_reason(reason, trace_reason=trace_reason)
@@ -1042,21 +1044,15 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 self._reset_quote_diagnostics()
                 self._quote_reason(str(error) if str(error).startswith('reduction_') else 'reduction_basis_unavailable')
                 return self.stop_quote_actions(wait_for_account=isinstance(error, PositionEvidenceUnavailable))
-        exposure, within_caps = None, False
-        basis_unavailable = False
+        exposure, denial = None, 'readiness_unavailable'
         if self._session_admitted and self.processed_data.get("ready"):
-            try:
-                exposure = self._exposure()
-                within_caps = self._within_caps(*exposure)
-            except (ValueError, ArithmeticError, TypeError):
-                basis_unavailable = True
-        if not within_caps:
+            exposure, denial = self._checked_exposure()
+        if denial:
+            basis_unavailable = exposure is None and denial != 'readiness_unavailable'
             if basis_unavailable and self._wait_with_funded_quotes():
                 return []
-            inventory_reason = 'inventory_basis_unavailable' if basis_unavailable else 'inventory_limit'
             self._reset_quote_diagnostics()
-            readiness = self._quote_readiness_reason()
-            self._quote_reason(readiness or 'inventory_limit', trace_reason=readiness or inventory_reason)
+            self._quote_reason(self._quote_readiness_reason() or denial)
             return self.stop_quote_actions(wait_for_account=basis_unavailable)
         completed = self._completed_entry_actions()
         refresh = completed + self._defense_refresh_actions()
@@ -1236,11 +1232,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return ((long_cap is None or long <= long_cap) and (short_cap is None or short <= short_cap)
                 and long + short <= gross_cap)
 
-    def exposure_within_caps(self):
+    def _checked_exposure(self, *, exclude_id=None):
+        """A missing balance is not evidence that the inventory cap was reached."""
         try:
-            return self._within_caps(*self._exposure())
-        except (ValueError, ArithmeticError, TypeError):
-            return False
+            exposure = self._exposure() if exclude_id is None else self._calculate_exposure(exclude_id=exclude_id)
+            return exposure, None if self._within_caps(*exposure) else 'inventory_limit'
+        except (ValueError, ArithmeticError, TypeError) as error:
+            return None, ('account_balance_unavailable' if str(error) == 'account_balance_unavailable'
+                          else 'proposal_evaluation_unavailable')
+
+    def exposure_within_caps(self):
+        return self._checked_exposure()[1] is None
 
     def spot_quote_retention_deadline(self):
         """Hold fully acknowledged Spot quotes during a base free-cash recheck only."""
@@ -1295,13 +1297,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError):
             return None
 
+    def _watch_wallet(self, connector):
+        if self._executor_progress is not None and self.config.connector_name == 'okx':
+            self._wallet_confirmations = okx_account_observations.pending_wallet_rechecks(connector, self.config.trading_pair)
+
     def _wait_with_funded_quotes(self):
+        # A signed read should wake the controller even if existing orders
+        # must be withdrawn. Retention still needs independent funding proof.
+        if self.config.connector_name == 'okx' and self._executor_progress is not None:
+            self._watch_wallet(self.market_data_provider.get_connector_with_fallback('okx'))
         deadline = self.spot_quote_retention_deadline()
         if deadline is None:
             return False
-        connector = self.market_data_provider.get_connector_with_fallback('okx')
         self._quote_retention_deadline_ns = deadline
-        self._wallet_confirmations = okx_account_observations.pending_wallet_rechecks(connector, self.config.trading_pair)
         self._reset_quote_diagnostics()
         self._quote_reason('account_balance_unavailable')
         return True
@@ -1322,27 +1330,32 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return sum((config.amount * config.entry_price for config in self._reserved_entries(exclude_id)
                     if side is None or config.side == side), Decimal(0))
 
-    def _entry_budget(self, connector, *, exclude_id=None, exposure=None):
+    def _entry_budget(self, connector, *, exclude_id=None, exposure=None, reject=None):
+        reject = reject or self._quote_reason
         # A queued entry may already be in the executor report. Replace only its
         # reservation, never that of a peer still awaiting cancellation.
         if exposure is None:
-            exposure = self._exposure() if exclude_id is None else self._calculate_exposure(exclude_id=exclude_id)
-        if not self._within_caps(*exposure):
-            self._quote_reason('inventory_limit')
+            exposure, denial = self._checked_exposure(exclude_id=exclude_id)
+            if denial:
+                if exclude_id is None and denial == 'account_balance_unavailable':
+                    self._watch_wallet(connector)
+                reject(denial)
+                return None
+        elif not self._within_caps(*exposure):
+            reject('inventory_limit')
             return None
         spot = self.config.connector_name == 'okx'
         try:
             quote, base = entry_funds(connector, self.config.trading_pair, spot=spot,
                                       connectors=self.market_data_provider.connectors)
         except ValueError:
-            if spot and exclude_id is None and self._executor_progress is not None:
-                self._wallet_confirmations = okx_account_observations.pending_wallet_rechecks(
-                    connector, self.config.trading_pair)
-            self._quote_reason('account_balance_unavailable')
+            if exclude_id is None:
+                self._watch_wallet(connector)
+            reject('account_balance_unavailable')
             return None
         defense = self._spread_policy.defense is not None
         if defense and any(e.status == RunnableStatus.SHUTTING_DOWN for e in self.executors_info):
-            self._quote_reason('allocation_limit', trace_reason='allocation_waiting_retirement')
+            reject('allocation_limit', trace_reason='allocation_waiting_retirement')
             return None
         allocation = None
         if self.config.inventory_skew.enabled or defense:
@@ -1351,18 +1364,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     and bool(self.config.mm_session_id) and (self._bootstrap is None or self._bootstrap.market_qualified))
         return QuoteBudget(*exposure, quote, base, allocation, fit_spot)
 
-    def _admit_entry(self, connector, budget, side, level_id, price, amount, *, candidate=None, first_limit=None):
+    def _admit_entry(self, connector, budget, side, level_id, price, amount, *, candidate=None, first_limit=None, reject=None):
         """Consume the budget only on acceptance. Native orders have immutable terms."""
         from hummingbot.core.order_submission_guard import recovery_side_permitted, spot_buy_preview
 
+        reject = reject or self._quote_reason
         if budget is None:
             return None
         if not recovery_side_permitted(self.config.connector_name, side):
-            self._quote_reason('uncertain_order_risk_paused', side, level_id=level_id)
+            reject('uncertain_order_risk_paused', side, level_id=level_id)
             return None
         if (side not in (TradeType.BUY, TradeType.SELL) or not price.is_finite() or price <= 0
                 or not amount.is_finite() or amount <= 0):
-            self._quote_reason('order_size_rejected', side, level_id=level_id)
+            reject('order_size_rejected', side, level_id=level_id)
             return None
         spot = self.config.connector_name == 'okx'
         buy = side == TradeType.BUY
@@ -1380,8 +1394,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             fitted = (self._fit_managed_spot_order(connector, candidate, available)
                       if budget.fit_spot and candidate is not None else None)
             if fitted is None:
-                self._quote_reason(reason, side, level_id=level_id,
-                                   trace_reason='allocation_budget_exhausted' if reason == 'allocation_limit' else None)
+                reject(reason, side, level_id=level_id,
+                       trace_reason='allocation_budget_exhausted' if reason == 'allocation_limit' else None)
                 return None
             amount = fitted.amount
             candidate = fitted
@@ -1393,11 +1407,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if cost is None:
                 reason = (denial if denial in ('spot_outflow_limit', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up')
                           else 'spot_outflow_unavailable')
-                self._quote_reason(reason, side, level_id=level_id)
+                reject(reason, side, level_id=level_id)
                 return None
         denial = budget.reserve(side, amount, price, spot=spot, leverage=self.config.leverage, within_caps=self._within_caps)
         if denial:
-            self._quote_reason(denial, side, level_id=level_id)
+            reject(denial, side, level_id=level_id)
             return None
         budget.planned_buy += cost
         return amount
@@ -1419,20 +1433,29 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return (self._quote_executor_authorized(config.id, config.controller_id, config.mm_session_id, config.mm_generation)
                 and config.level_id in self.get_not_active_levels_ids([]))
 
-    def native_entry_valid(self, connector, order, level_id, scope):
-        """Recheck immutable orders at the intent and transport boundaries."""
+    def native_entry_denial(self, connector, order, level_id, scope):
+        """Revalidate immutable terms without mutating the last proposal's evidence."""
+        denial = None
+
+        def reject(reason, *args, **kwargs):
+            nonlocal denial
+            denial = reason
+
         try:
-            if (not self._quote_executor_authorized(scope.get('id'), scope.get('controller_id'),
-                                                    scope.get('mm_session_id'), scope.get('mm_generation'))
-                    or scope.get('level_id') != level_id
-                    or scope.get('connector_name') != self.config.connector_name
+            if not self._quote_executor_authorized(scope.get('id'), scope.get('controller_id'),
+                                                   scope.get('mm_session_id'), scope.get('mm_generation')):
+                return 'executor_not_authorized'
+            if (scope.get('level_id') != level_id or scope.get('connector_name') != self.config.connector_name
                     or scope.get('trading_pair') != order.trading_pair or scope.get('side') != order.trade_type.value
                     or Decimal(scope['entry_price']) != order.price or Decimal(scope['amount']) < order.amount):
-                return False
-            budget = self._entry_budget(connector, exclude_id=scope['id'])
-            return self._admit_entry(connector, budget, order.trade_type, level_id, order.price, order.amount) is not None
+                return 'entry_scope_mismatch'
+            budget = self._entry_budget(connector, exclude_id=scope['id'], reject=reject)
+            amount = self._admit_entry(connector, budget, order.trade_type, level_id, order.price, order.amount, reject=reject)
+            if amount is None:
+                return denial or 'entry_unavailable'
+            return None
         except (ArithmeticError, TypeError, ValueError, KeyError):
-            return False
+            return 'entry_evidence_invalid'
 
     def _create_actions_proposal(self, exposure=None):
         from hummingbot.core.order_submission_guard import scoped_sell_wait
