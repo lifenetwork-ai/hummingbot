@@ -65,7 +65,7 @@ export function DailyVolumeChart({ series, isLoading }: DailyVolumeChartProps) {
             Daily Trading Volume Chart
           </h3>
         </div>
-        <div className="flex items-center gap-3 text-[11px] text-app-muted">
+        <div className="flex items-center gap-3 text-2xs text-app-muted">
           <span className="flex items-center gap-1">
             <span className="h-2.5 w-2.5 rounded-sm bg-app-success" /> Buy Volume
           </span>
@@ -123,7 +123,7 @@ export function DailyVolumeChart({ series, isLoading }: DailyVolumeChartProps) {
                     >
                       {/* Top Total Label */}
                       <div className={cn(
-                        'mb-1.5 font-mono tabular-nums text-[11px] font-bold text-center transition-colors truncate px-0.5',
+                        'mb-1.5 font-mono tabular-nums text-2xs font-bold text-center transition-colors truncate px-0.5',
                         isActive ? 'text-app-action' : 'text-app-text',
                       )}>
                         {val.total > 0 ? formatCompactNumber(val.total) : '0'}
@@ -146,7 +146,7 @@ export function DailyVolumeChart({ series, isLoading }: DailyVolumeChartProps) {
                             style={{ height: `${sellHeightPct}%` }}
                           >
                             {sellHeightPct >= 22 && val.total > 0 && (
-                              <span className="font-mono tabular-nums text-[10px] font-bold text-white tracking-tight drop-shadow-xs px-0.5 select-none truncate">
+                              <span className="font-mono tabular-nums text-2xs font-bold text-white tracking-tight drop-shadow-xs px-0.5 select-none truncate">
                                 {formatCompactNumber(val.sell)}
                               </span>
                             )}
@@ -160,7 +160,7 @@ export function DailyVolumeChart({ series, isLoading }: DailyVolumeChartProps) {
                             style={{ height: `${buyHeightPct}%` }}
                           >
                             {buyHeightPct >= 22 && val.total > 0 && (
-                              <span className="font-mono tabular-nums text-[10px] font-bold text-white tracking-tight drop-shadow-xs px-0.5 select-none truncate">
+                              <span className="font-mono tabular-nums text-2xs font-bold text-white tracking-tight drop-shadow-xs px-0.5 select-none truncate">
                                 {formatCompactNumber(val.buy)}
                               </span>
                             )}
@@ -170,7 +170,7 @@ export function DailyVolumeChart({ series, isLoading }: DailyVolumeChartProps) {
 
                       {/* Day Label (X-Axis) */}
                       <div className={cn(
-                        'mt-2 font-mono tabular-nums text-[11px] font-medium text-center transition-colors select-none',
+                        'mt-2 font-mono tabular-nums text-2xs font-medium text-center transition-colors select-none',
                         isActive ? 'text-app-action' : 'text-app-muted group-hover:text-app-text',
                       )}>
                         {formatDayLabel(day)}
@@ -187,11 +187,11 @@ export function DailyVolumeChart({ series, isLoading }: DailyVolumeChartProps) {
                 <>
                   <div className="flex items-center justify-between gap-2 border-b border-app-border/60 pb-1.5 font-bold">
                     <span className="font-mono tabular-nums text-app-text">{tooltipKey}</span>
-                    <span className="font-mono tabular-nums text-[10px] text-app-muted font-normal">
+                    <span className="font-mono tabular-nums text-2xs text-app-muted font-normal">
                       {tooltipData.fills !== null && tooltipData.fills !== undefined ? `(${tooltipData.fills} fills)` : ''}
                     </span>
                   </div>
-                  <div className="mt-1.5 space-y-1 font-mono tabular-nums text-[11px]">
+                  <div className="mt-1.5 space-y-1 font-mono tabular-nums text-2xs">
                     <div className="flex justify-between items-center gap-2 text-app-muted">
                       <span className="flex items-center gap-1.5">
                         <span className="h-2 w-2 rounded-full bg-app-success" />
@@ -200,7 +200,7 @@ export function DailyVolumeChart({ series, isLoading }: DailyVolumeChartProps) {
                       <span className="font-semibold text-app-success">
                         {formatUsdt(tooltipData.rawBuy)}
                         {tooltipData.total > 0 && (
-                          <span className="text-[10px] text-app-muted font-normal ml-1">
+                          <span className="text-2xs text-app-muted font-normal ml-1">
                             ({((tooltipData.buy / tooltipData.total) * 100).toFixed(1)}%)
                           </span>
                         )}
@@ -214,7 +214,7 @@ export function DailyVolumeChart({ series, isLoading }: DailyVolumeChartProps) {
                       <span className="font-semibold text-app-danger">
                         {formatUsdt(tooltipData.rawSell)}
                         {tooltipData.total > 0 && (
-                          <span className="text-[10px] text-app-muted font-normal ml-1">
+                          <span className="text-2xs text-app-muted font-normal ml-1">
                             ({((tooltipData.sell / tooltipData.total) * 100).toFixed(1)}%)
                           </span>
                         )}

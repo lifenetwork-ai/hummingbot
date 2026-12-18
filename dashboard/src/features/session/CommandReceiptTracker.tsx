@@ -87,17 +87,17 @@ export function CommandReceiptTracker({
                   Command {action} successfully applied
                 </span>
                 {effectiveVersion !== null && effectiveVersion !== undefined && (
-                  <Badge tone="success" className="text-[10px] font-mono">
+                  <Badge size="sm" tone="success" className="font-mono">
                     v{effectiveVersion}
                   </Badge>
                 )}
                 {duration && (
-                  <span className="text-[11px] text-app-muted">
+                  <span className="text-2xs text-app-muted">
                     ({duration})
                   </span>
                 )}
               </div>
-              <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-app-muted text-[11px]">
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-app-muted text-2xs">
                 {payload && (
                   <span className="inline-flex items-center gap-1 font-mono">
                     {previousPayload && payload.action === 'switch' ? (
@@ -137,20 +137,20 @@ export function CommandReceiptTracker({
             <button
               type="button"
               onClick={() => setCollapsed(false)}
-              className="inline-flex items-center gap-1 rounded-md border border-app-border/80 bg-app-surface px-2.5 py-1 text-[11px] font-medium text-app-text hover:bg-app-surface-muted transition-colors"
+              className="inline-flex items-center gap-1 rounded-md border border-app-border/80 bg-app-surface px-2.5 py-1 text-2xs font-medium text-app-text hover:bg-app-surface-muted transition-colors"
             >
               <span>View details</span>
               <ChevronDown size={13} className="text-app-muted" />
             </button>
             <Link
               to="/"
-              className="inline-flex items-center gap-1 text-[11px] font-semibold text-app-action hover:underline ml-1"
+              className="inline-flex items-center gap-1 text-2xs font-semibold text-app-action hover:underline ml-1"
             >
               <ArrowLeft size={12} />
               <span>Overview</span>
             </Link>
             {onReset && (
-              <Button variant="secondary" onClick={onReset} className="h-7 px-2.5 text-[11px] gap-1">
+              <Button size="sm" variant="secondary" onClick={onReset} className="gap-1">
                 <RefreshCw size={12} />
                 <span>New configuration</span>
               </Button>
@@ -173,7 +173,7 @@ export function CommandReceiptTracker({
               <button
                 type="button"
                 onClick={() => setCollapsed(true)}
-                className="inline-flex items-center gap-1 rounded-md border border-app-border/80 bg-app-surface px-2 py-0.5 text-[11px] font-medium text-app-muted hover:text-app-text transition-colors"
+                className="inline-flex items-center gap-1 rounded-md border border-app-border/80 bg-app-surface px-2 py-0.5 text-2xs font-medium text-app-muted hover:text-app-text transition-colors"
               >
                 <span>Collapse</span>
                 <ChevronUp size={12} />
@@ -190,7 +190,7 @@ export function CommandReceiptTracker({
                     ? 'neutral'
                     : 'warning'
             }
-            className="text-xs capitalize"
+            className="capitalize"
           >
             {status}
           </Badge>
@@ -303,7 +303,7 @@ export function CommandReceiptTracker({
                           <td className="p-2.5 font-mono font-bold text-app-text">
                             <span className="inline-flex flex-wrap items-center gap-2">
                               <span className={row.changed ? 'text-app-action' : ''}>{row.to}</span>
-                              {row.changed && <Badge tone="brand" className="text-[10px]">Changed</Badge>}
+                              {row.changed && <Badge size="sm" tone="brand">Changed</Badge>}
                             </span>
                           </td>
                         </tr>
@@ -328,7 +328,7 @@ export function CommandReceiptTracker({
         {/* Submitted configuration from the recorded payload */}
         {receipt?.action === 'stop' ? (
           <div className="rounded-card border border-app-border/80 bg-app-surface-muted/40 p-4 text-xs text-app-muted">
-            <h4 className="font-bold text-app-text">Stop Command</h4>
+            <h4 className="text-sm font-bold text-app-text">Stop Command</h4>
             <p className="mt-1">
               Stops session <span className="font-mono">{receipt.session_id}</span> (expected version v{receipt.expected_version}). Held positions are not automatically closed; inspect actual orders after stopping.
             </p>
@@ -336,7 +336,7 @@ export function CommandReceiptTracker({
         ) : payload ? (
           <div className="rounded-card border border-app-border/80 bg-app-surface-muted/40 p-4">
             <h4 className="text-xs font-bold text-app-text">Submitted Configuration</h4>
-            <p className="mt-0.5 text-[11px] text-app-muted">Recorded exactly as submitted with this command.</p>
+            <p className="mt-0.5 text-2xs text-app-muted">Recorded exactly as submitted with this command.</p>
             <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
               <div>
                 <dt className="text-app-muted">Task profile</dt>
@@ -379,7 +379,7 @@ export function CommandReceiptTracker({
                     {payload.references.map(ref => (
                       <span
                         key={ref.pair}
-                        className="inline-flex items-center rounded-pill border border-app-border/80 bg-app-surface px-2 py-0.5 font-mono text-[11px] text-app-text"
+                        className="inline-flex items-center rounded-pill border border-app-border/80 bg-app-surface px-2 py-0.5 font-mono text-2xs text-app-text"
                       >
                         {ref.pair}
                         <span className="mx-1 text-app-muted">·</span>
@@ -410,7 +410,7 @@ export function CommandReceiptTracker({
           <div className="rounded-card border border-app-success/30 bg-app-success/10 p-4 text-xs text-app-text flex items-start gap-3">
             <CheckCircle2 size={18} className="text-app-success mt-0.5 shrink-0" />
             <div>
-              <h4 className="font-bold text-app-success">Command successfully applied!</h4>
+              <h4 className="text-sm font-bold text-app-success">Command successfully applied!</h4>
               <p className="mt-1">
                 The receipt records the application result of a past operation. Current status, orders, and position observations should still be inspected; not proof of achieving liquidity goals.
               </p>
@@ -423,7 +423,7 @@ export function CommandReceiptTracker({
           <div className="rounded-card border border-app-border bg-app-surface-muted/60 p-4 text-xs text-app-muted flex items-start gap-3">
             <Clock size={18} className="mt-0.5 shrink-0" />
             <div>
-              <h4 className="font-bold text-app-text">Command Superseded</h4>
+              <h4 className="text-sm font-bold text-app-text">Command Superseded</h4>
               <p className="mt-1">
                 A newer configuration command was submitted by another operator or system, overwriting this command.
               </p>
@@ -436,7 +436,7 @@ export function CommandReceiptTracker({
           <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-4 text-xs text-app-danger flex items-start gap-3">
             <AlertCircle size={18} className="mt-0.5 shrink-0" />
             <div>
-              <h4 className="font-bold">{isFailed ? 'Command execution failed' : 'Operation outcome unverified'}</h4>
+              <h4 className="text-sm font-bold">{isFailed ? 'Command execution failed' : 'Operation outcome unverified'}</h4>
               <p className="mt-1 text-app-text">
                 {receipt?.error || error || 'Backend rejected configuration command. Please verify control version and permissions.'}
               </p>
@@ -455,7 +455,7 @@ export function CommandReceiptTracker({
           </Link>
 
           {onReset && isTerminal && (
-            <Button variant="secondary" onClick={onReset} className="gap-1.5 text-xs">
+            <Button size="sm" variant="secondary" onClick={onReset} className="gap-1.5">
               <RefreshCw size={14} />
               <span>Configure new session</span>
             </Button>

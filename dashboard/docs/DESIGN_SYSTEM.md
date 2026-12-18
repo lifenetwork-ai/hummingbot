@@ -19,10 +19,24 @@ Change tokens in `_config.ts`, then run `pnpm run theme:generate`. Do not edit g
 
 ## Typography
 
-- IBM Plex Sans: UI and body text.
-- Inter 800/900: display headlines (`font-heavy`).
-- Distinctive display tracking: `-0.055em` / `-0.06em` for large hero text.
-- App controls and navigation use IBM Plex Sans. Use 15px for standard buttons, tabs, and compact body copy, and 13px for secondary labels and dense tables. Keep 16px for base body copy. Reserve monospace for identifiers and numeric values.
+- **Families:**
+  - `IBM Plex Sans`: UI controls, navigation, and body text (`font-sans`).
+  - `Inter 800/900`: display and page headlines (`font-heavy`).
+  - `IBM Plex Mono`: identifiers, prices, quantities, and tabular numeric metrics (`font-mono tabular-nums`).
+- **Distinctive display tracking:** `-0.055em` / `-0.06em` for editorial/hero pages (`/ui-kit`, 404).
+- **Operational type scale (hard floor `11px` — do not use arbitrary `text-[...px]` values or inline `fontSize`):**
+
+| Level | Token | Size / Line-height | Role |
+|---|---|---|---|
+| **Page Title** | `text-2xl md:text-3xl` | `24px / 32px` → `30px / 36px` | Route-level `<h1>` titles (`font-heavy font-bold tracking-tight`). |
+| **KPI / Dialog Title** | `text-xl sm:text-2xl` / `text-2xl` | `20px / 28px` → `24px / 32px` | Hero KPI values (`font-mono font-bold tabular-nums`) and `Dialog` titles (`font-heavy`). |
+| **Section Title** | `text-lg` | `18px / 28px` | Top-level section `<h2>` and standalone tab panel headings (`font-heavy font-bold` or `font-bold`). |
+| **Card / Sub-section Title** | `text-base` | `16px / 24px` | Card/chart `<h3>` titles (`font-bold`) and base prose body copy. |
+| **Body & Controls** | `text-sm` | `15px / 22px` | Standard `Button` (`size="md"`), nav tabs, `Input`/`Select` (`sizeVariant="md"`), compact body copy, sub-group `<h4>` headings. |
+| **Secondary & Tables** | `text-xs` | `13px / 18px` | Dense tables (`<table>`, `<th>`, `<td>`), helper/metadata copy, timestamps, compact `Button` (`size="sm"`), compact inputs (`sizeVariant="sm"`), standard `Badge` (`size="md"`), `SectionLabel`. |
+| **Micro & Compact Badges** | `text-2xs` | `11px / 16px` | Minimum allowed font size. Compact `Badge` (`size="sm"`), uppercase metadata `<dt>` / KPI tile labels, chart axis & bar data labels, compact chips (`ProfileSignatureChip size="sm"`). |
+
+- Use `Badge size="sm" | "md"` and `Button size="sm" | "md"` instead of overriding font sizes via `className`.
 
 ## Radius and elevation
 

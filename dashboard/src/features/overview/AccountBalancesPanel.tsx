@@ -148,7 +148,7 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
           return (
             <section key={`${account.account_id ?? 'unknown'}-${index}`} aria-label={`Account ${account.account_id ?? 'unverified'}`}>
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <h3 className="break-all font-semibold text-app-text">Account {account.account_id ?? 'unverified'}</h3>
+                <h3 className="break-all text-base font-bold text-app-text">Account {account.account_id ?? 'unverified'}</h3>
                 <span className="rounded-pill bg-app-surface-muted px-2 py-1 text-app-muted">{account.environment}</span>
               </div>
               {!account.identity_verified && <p className="mb-3 text-xs text-app-muted">Account identity unverified</p>}
@@ -175,11 +175,11 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-app-border/40 pb-2">
                           <div className="flex items-center gap-2">
                             <span className="font-mono text-sm font-bold text-app-text">{balance.currency}</span>
-                            <span className="rounded-pill bg-app-surface-muted px-2 py-0.5 text-[10px] font-medium text-app-muted">{balance.connector}</span>
-                            {stale && <Badge tone="warning" className="px-2 py-0.5 text-[10px]">Stale / unverified</Badge>}
+                            <span className="rounded-pill bg-app-surface-muted px-2 py-0.5 text-2xs font-medium text-app-muted">{balance.connector}</span>
+                            {stale && <Badge size="sm" tone="warning">Stale / unverified</Badge>}
                           </div>
                           {m.hasPnl && m.pnl !== null && Math.abs(m.pnl) > 0.00001 && (
-                            <Badge tone={m.pnl >= 0 ? 'success' : 'danger'} className="gap-1 font-mono text-xs">
+                            <Badge tone={m.pnl >= 0 ? 'success' : 'danger'} className="gap-1 font-mono">
                               {m.pnl >= 0 ? <TrendingUp size={12} aria-hidden="true" /> : <TrendingDown size={12} aria-hidden="true" />}
                               {m.pnl >= 0 ? '+' : ''}{formatQuantityForDisplay(String(m.pnl))} PnL
                             </Badge>
@@ -193,14 +193,14 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                               <span className="font-semibold text-app-text">Cash Balance</span>
                               <span className="font-mono font-bold text-app-text">{formatQuantityForDisplay(balance.cash_balance) ?? '—'}</span>
                             </div>
-                            {balance.cash_balance === null ? <p className="mt-1 text-[11px] text-app-muted">Cash balance unavailable</p> : m.cashBal > 0 && m.hasCashAvailability ? (
+                            {balance.cash_balance === null ? <p className="mt-1 text-xs text-app-muted">Cash balance unavailable</p> : m.cashBal > 0 && m.hasCashAvailability ? (
                               <AllocationBar
                                 segments={cashSegments}
                                 className="mt-1.5"
                                 aria-label={`Cash allocation for ${balance.currency}`}
                               />
-                            ) : m.cashBal > 0 ? <p className="mt-1 text-[11px] text-app-muted">Available cash detail unavailable</p> : (
-                              <p className="mt-1 text-[11px] text-app-muted">No cash balance recorded</p>
+                            ) : m.cashBal > 0 ? <p className="mt-1 text-xs text-app-muted">Available cash detail unavailable</p> : (
+                              <p className="mt-1 text-xs text-app-muted">No cash balance recorded</p>
                             )}
                           </div>
 
@@ -210,14 +210,14 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                               <span className="font-semibold text-app-text">Total Equity</span>
                               <span className="font-mono font-bold text-app-text">{formatQuantityForDisplay(balance.equity) ?? '—'}</span>
                             </div>
-                            {balance.equity === null ? <p className="mt-1 text-[11px] text-app-muted">Equity unavailable</p> : m.eq > 0 && m.hasEquityAvailability ? (
+                            {balance.equity === null ? <p className="mt-1 text-xs text-app-muted">Equity unavailable</p> : m.eq > 0 && m.hasEquityAvailability ? (
                               <AllocationBar
                                 segments={equitySegments}
                                 className="mt-1.5"
                                 aria-label={`Equity allocation for ${balance.currency}`}
                               />
-                            ) : m.eq > 0 ? <p className="mt-1 text-[11px] text-app-muted">Available equity detail unavailable</p> : (
-                              <p className="mt-1 text-[11px] text-app-muted">No equity / derivative balance recorded</p>
+                            ) : m.eq > 0 ? <p className="mt-1 text-xs text-app-muted">Available equity detail unavailable</p> : (
+                              <p className="mt-1 text-xs text-app-muted">No equity / derivative balance recorded</p>
                             )}
                           </div>
                         </div>
@@ -262,7 +262,7 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                                 {metrics.hasPnl && metrics.pnl !== null && Math.abs(metrics.pnl) > 0.00001 && (
                                   <span
                                     className={cn(
-                                      'rounded-pill px-1.5 py-0.5 text-[10px] font-mono font-medium',
+                                      'rounded-pill px-1.5 py-0.5 text-2xs font-mono font-medium',
                                       metrics.pnl >= 0 ? 'bg-app-success/15 text-app-success' : 'bg-app-danger/15 text-app-danger',
                                     )}
                                     title={`Unrealized PnL: ${metrics.pnl >= 0 ? '+' : ''}${metrics.pnl}`}
@@ -271,7 +271,7 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                                   </span>
                                 )}
                               </div>
-                              {stale && <span className="mt-1 block whitespace-nowrap text-[10px] font-normal text-app-muted">Stale / unverified</span>}
+                              {stale && <span className="mt-1 block whitespace-nowrap text-2xs font-normal text-app-muted">Stale / unverified</span>}
                             </th>
                             {[balance.cash_balance, balance.available_cash, balance.equity, balance.available_equity].map((value, cellIndex) => (
                               <td key={cellIndex} className="whitespace-nowrap px-3 py-4 text-right font-mono tabular-nums">
@@ -292,7 +292,7 @@ function BalanceSnapshot({ source, onRefresh, viewMode, onClose }: Pick<Props, '
                   <span>Observation &amp; sync details ({account.balances.length} items)</span>
                   <ChevronDown size={14} className="text-app-muted transition-transform group-open:rotate-180" aria-hidden="true" />
                 </summary>
-                <ul className="mt-2.5 space-y-1.5 border-t border-app-border/40 pt-2 text-[11px] leading-relaxed text-app-muted" aria-label="Balance observation details">
+                <ul className="mt-2.5 space-y-1.5 border-t border-app-border/40 pt-2 text-2xs leading-relaxed text-app-muted" aria-label="Balance observation details">
                   {account.balances.map((balance) => (
                     <li key={`${balance.connector}-${balance.currency}`} className="break-words">
                       <span className="font-semibold text-app-text">{balance.currency}</span> · Observed at: {balance.observed_at ?? '—'} · Connector: {balance.connector ?? '—'} · Source: {balance.source ?? '—'} · In latest snapshot: {balance.present_in_latest_snapshot ? 'Yes' : 'No'}

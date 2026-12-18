@@ -77,7 +77,7 @@ export function RecoveryResetDialog({
           <div className="flex items-start gap-2.5">
             <Wrench size={18} className="text-app-warning mt-0.5 shrink-0" />
             <div>
-              <h4 className="font-bold text-app-text">
+              <h4 className="text-sm font-bold text-app-text">
                 {isScoped
                   ? `Apply uncertain order repairs (${scopedOrders.length})`
                   : checkpointPreserved
@@ -112,7 +112,7 @@ export function RecoveryResetDialog({
                   <div>
                     <span className="font-mono font-bold text-app-text">{order.id}</span>
                     <span className="ml-2 font-mono text-app-muted">{order.pair}</span>
-                    <Badge tone={order.side === 'BUY' ? 'success' : 'danger'} className="ml-2 text-[10px]">
+                    <Badge size="sm" tone={order.side === 'BUY' ? 'success' : 'danger'} className="ml-2">
                       {order.side}
                     </Badge>
                   </div>
@@ -162,7 +162,7 @@ export function RecoveryResetDialog({
         )}
 
         {lockReason && isConfirmDisabled && !isResetting && (
-          <p className="text-[11px] text-app-warning" role="note">
+          <p className="text-2xs text-app-warning" role="note">
             {lockReason}
           </p>
         )}

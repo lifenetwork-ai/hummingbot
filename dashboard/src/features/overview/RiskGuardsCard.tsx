@@ -216,20 +216,20 @@ export function RiskGuardsCard({
                 <div className="mt-3">
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <div className="rounded-md border border-app-border/30 bg-app-surface-muted/30 p-2">
-                      <span className="text-[10px] uppercase tracking-wider text-app-muted">Deviation</span>
+                      <span className="text-2xs uppercase tracking-wider text-app-muted">Deviation</span>
                       <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-app-text">
                         {deviation !== null ? formatSpread(deviation) : '—'}
                       </p>
                     </div>
                     <div className="rounded-md border border-app-border/30 bg-app-surface-muted/30 p-2">
-                      <span className="text-[10px] uppercase tracking-wider text-app-muted">Mode</span>
+                      <span className="text-2xs uppercase tracking-wider text-app-muted">Mode</span>
                       <p className="mt-0.5 font-mono text-sm font-semibold text-app-text">
                         {guard?.mode ?? 'unknown'}
                       </p>
                     </div>
                     {guard?.detail && (
                       <div className="col-span-2 rounded-md border border-app-border/30 bg-app-surface-muted/30 p-2 sm:col-span-1">
-                        <span className="text-[10px] uppercase tracking-wider text-app-muted">Boundary Detail</span>
+                        <span className="text-2xs uppercase tracking-wider text-app-muted">Boundary Detail</span>
                         <p className="mt-0.5 truncate font-mono text-xs text-app-muted" title={guard.detail}>
                           {guard.detail}
                         </p>
@@ -357,7 +357,7 @@ export function RiskGuardsCard({
                 Rule {markets.length + 2} · Spot Outflow
               </h3>
               {isOutflowWarn && (
-                <span className="rounded bg-app-warning/20 px-1.5 py-0.5 text-[10px] font-bold text-app-warning">
+                <span className="rounded bg-app-warning/20 px-1.5 py-0.5 text-2xs font-bold text-app-warning">
                   Near Limit ({Math.round(outflowRatio * 100)}%)
                 </span>
               )}
@@ -440,7 +440,7 @@ export function RiskGuardsCard({
                       <span className="ml-1.5 break-words font-normal uppercase text-app-muted">({policy.market} · {policy.connector})</span>
                     </span>
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <Badge tone={policy.observation !== 'fresh' ? 'neutral' : policy.ready ? 'success' : policy.admitted ? 'brand' : 'warning'} className="text-[10px]">
+                      <Badge size="sm" tone={policy.observation !== 'fresh' ? 'neutral' : policy.ready ? 'success' : policy.admitted ? 'brand' : 'warning'}>
                         {policy.observation !== 'fresh' ? 'NO DATA' : policy.ready ? 'Ready' : policy.admitted ? 'Admitted' : 'Not admitted'}
                       </Badge>
                       {policy.reason && <span className="break-words text-xs text-app-warning">blocker</span>}

@@ -35,7 +35,7 @@ export function PinnedSessionDetailView({
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-app-border/80 pb-3">
         <div className="flex items-center gap-2">
           <Layers size={18} className="text-app-action" />
-          <h3 className="font-heavy text-base font-bold text-app-text sm:text-lg">
+          <h3 className="font-heavy text-lg font-bold text-app-text">
             Session Details & Pinned Configuration
           </h3>
         </div>
@@ -61,7 +61,7 @@ export function PinnedSessionDetailView({
             </span>
           )}
           {sessionState?.status && (
-            <Badge tone="neutral" className="text-[10px] ml-1 uppercase">
+            <Badge size="sm" tone="neutral" className="ml-1 uppercase">
               {sessionState.status}
             </Badge>
           )}
@@ -98,31 +98,31 @@ export function PinnedSessionDetailView({
             </dl>
           )}
           {/* Metadata & hashes */}
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-[11px] text-app-muted border-b border-app-border/50 pb-3">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-2xs text-app-muted border-b border-app-border/50 pb-3">
             {pinnedConfig.config_hash && (
               <div>
-                <span className="block text-[10px]">Config Hash:</span>
+                <span className="block text-2xs">Config Hash:</span>
                 <CopyableId id={pinnedConfig.config_hash} truncateLength={10} copyLabel="Copy config hash" />
               </div>
             )}
             {pinnedConfig.catalogue_hash && (
               <div>
-                <span className="block text-[10px]">Catalogue Hash:</span>
+                <span className="block text-2xs">Catalogue Hash:</span>
                 <CopyableId id={pinnedConfig.catalogue_hash} truncateLength={10} copyLabel="Copy catalogue hash" />
               </div>
             )}
             <div>
-              <span className="block text-[10px]">Configuration Source:</span>
-              <Badge tone="brand" className="text-[10px]">{pinnedConfig.source}</Badge>
+              <span className="block text-2xs">Configuration Source:</span>
+              <Badge size="sm" tone="brand">{pinnedConfig.source}</Badge>
             </div>
           </div>
 
-          <p className="text-[11px] text-app-muted">Profile context: {pinnedConfig.profile_context}</p>
+          <p className="text-2xs text-app-muted">Profile context: {pinnedConfig.profile_context}</p>
           {/* Request params */}
           {pinnedConfig.request && (
             <div className="rounded bg-app-surface-muted/30 p-2.5 space-y-1">
-              <span className="font-semibold text-app-text text-[11px] block">Session Launch Request:</span>
-              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-app-muted">
+              <span className="font-semibold text-app-text text-2xs block">Session Launch Request:</span>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-2xs text-app-muted">
                 <span>Selection: <strong className="text-app-text">{pinnedConfig.request.selection}</strong></span>
                 <span>Market: <strong className="text-app-text">{pinnedConfig.request.market_mode}</strong></span>
                 <span>Duration: <strong className="text-app-text">{pinnedConfig.request.duration_mode}</strong>{pinnedConfig.request.duration_seconds ? ` (${pinnedConfig.request.duration_seconds}s)` : ''}</span>
@@ -142,9 +142,9 @@ export function PinnedSessionDetailView({
                 <div key={id} className="rounded border border-app-border/60 p-2.5 space-y-1 bg-app-surface">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-app-text">{id}</span>
-                    <Badge tone="neutral" className="text-[10px]">{profile.scenario}</Badge>
+                    <Badge size="sm" tone="neutral">{profile.scenario}</Badge>
                   </div>
-                  <p className="text-[10px] text-app-muted">Anchor: {profile.anchor}</p>
+                  <p className="text-2xs text-app-muted">Anchor: {profile.anchor}</p>
                 </div>
               ))}
             </div>
@@ -161,9 +161,9 @@ export function PinnedSessionDetailView({
                 <div key={market} className="rounded border border-app-border/60 p-2.5 space-y-1 bg-app-surface">
                   <div className="flex items-center justify-between">
                     <span className="font-bold uppercase text-app-text">{market}</span>
-                    <span className="font-mono text-[10px] text-app-muted">{mConfig.connector_name}</span>
+                    <span className="font-mono text-2xs text-app-muted">{mConfig.connector_name}</span>
                   </div>
-                  <p className="text-[10px] text-app-muted">
+                  <p className="text-2xs text-app-muted">
                     Budget: <strong className="font-mono text-app-text">{mConfig.total_amount_quote ?? '—'} Quote</strong> · Leverage: {mConfig.leverage}x
                   </p>
                   <MarketQuoteLevels levels={profile?.quote_levels?.[market]} market={mConfig} />
@@ -178,7 +178,7 @@ export function PinnedSessionDetailView({
               <Shield size={13} className="text-app-action" />
               <span>Pinned Risk Limits</span>
             </h5>
-            <div className="grid grid-cols-2 gap-2 text-[10px] text-app-muted">
+            <div className="grid grid-cols-2 gap-2 text-2xs text-app-muted">
               <div>Max total quote: <strong className="font-mono text-app-text">{pinnedConfig.catalogue.max_total_amount_quote ?? '—'}</strong></div>
               <div>Max controller drawdown: <strong className="font-mono text-app-text">{pinnedConfig.catalogue.max_controller_drawdown_quote ?? '—'}</strong></div>
               <div>Max global drawdown: <strong className="font-mono text-app-text">{pinnedConfig.catalogue.max_global_drawdown_quote ?? '—'}</strong></div>
@@ -196,12 +196,12 @@ function MarketQuoteLevels({ levels, market }: {
   market: components['schemas']['LifeMMConfigOutput']
 }) {
   return levels ? (
-    <div className="text-[10px] text-app-muted">
+    <div className="text-2xs text-app-muted">
       <p>{formatProfileQuoteLevels(levels, 'buy')}</p>
       <p>{formatProfileQuoteLevels(levels, 'sell')}</p>
     </div>
   ) : (
-    <p className="text-[10px] text-app-muted">
+    <p className="text-2xs text-app-muted">
       Buy Spreads: <span className="font-mono">{market.buy_spreads?.join(', ') || '—'}</span> · Sell: <span className="font-mono">{market.sell_spreads?.join(', ') || '—'}</span>
     </p>
   )

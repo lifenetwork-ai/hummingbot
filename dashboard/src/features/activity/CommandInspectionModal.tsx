@@ -47,21 +47,21 @@ export function CommandInspectionModal({
             </span>
             <div className="flex items-center gap-1.5">
               {isLoading && (
-                <span className="inline-flex items-center gap-1 text-[10px] text-app-muted">
+                <span className="inline-flex items-center gap-1 text-2xs text-app-muted">
                   <Loader2 size={11} className="animate-spin" />
                   <span>Loading…</span>
                 </span>
               )}
-              <Badge
+              <Badge size="sm"
                 tone={isSucceeded ? 'success' : isFailed ? 'danger' : 'brand'}
-                className="text-[10px] uppercase font-bold"
+                className="uppercase font-bold"
               >
                 {inspection?.status ?? inspection?.phase ?? 'unknown'}
               </Badge>
             </div>
           </div>
 
-          <div className="flex items-center justify-between text-[11px] pt-1 border-t border-app-border/40">
+          <div className="flex items-center justify-between text-2xs pt-1 border-t border-app-border/40">
             <span className="text-app-muted">Receipt ID:</span>
             <CopyableId id={reference.id} copyLabel="Copy Receipt ID" />
           </div>
@@ -81,15 +81,15 @@ export function CommandInspectionModal({
         {/* Outcome details */}
         {inspection?.outcome !== undefined && inspection.outcome !== null && (
           <div className="space-y-1.5">
-            <span className="font-semibold text-app-text text-[11px] block">
+            <span className="font-semibold text-app-text text-2xs block">
               Typed Outcome:
             </span>
-            <pre className="max-h-56 overflow-auto rounded-card border border-app-border bg-app-surface-muted/40 p-3 text-[11px] font-mono text-app-text leading-relaxed">
+            <pre className="max-h-56 overflow-auto rounded-card border border-app-border bg-app-surface-muted/40 p-3 text-2xs font-mono text-app-text leading-relaxed">
               {typeof inspection.outcome === 'object'
                 ? JSON.stringify(inspection.outcome, null, 2)
                 : String(inspection.outcome)}
             </pre>
-            <p className="text-[10px] text-app-muted">
+            <p className="text-2xs text-app-muted">
               Notice: A succeeded receipt status only confirms backend acknowledgment; actual exchange effects depend on order book and position observations.
             </p>
           </div>
@@ -100,12 +100,13 @@ export function CommandInspectionModal({
           <div>
             {onAuditForOperation && (
               <Button
+                size="sm"
                 variant="secondary"
                 onClick={() => {
                   onAuditForOperation(reference.id)
                   onClose()
                 }}
-                className="h-8 px-3 text-xs gap-1.5 font-bold"
+                className="gap-1.5 font-bold"
               >
                 <FileSearch size={13} />
                 <span>Find in Audit Log</span>
@@ -113,9 +114,9 @@ export function CommandInspectionModal({
             )}
           </div>
           <Button
+            size="sm"
             variant="secondary"
             onClick={onClose}
-            className="h-8 px-3 text-xs"
           >
             Close
           </Button>

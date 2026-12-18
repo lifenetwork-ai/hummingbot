@@ -116,7 +116,7 @@ export function HomePage() {
 
         {/* Vùng 3 — thanh khoản và mức đạt mục tiêu: verdict theo market + vì sao chưa đạt */}
         <section id="working-orders" className="scroll-mt-24 space-y-3" aria-labelledby="overview-working-orders-heading">
-          <h2 id="overview-working-orders-heading" className="text-base font-bold text-app-text">Liquidity &amp; working orders</h2>
+          <h2 id="overview-working-orders-heading" className="text-lg font-bold text-app-text">Liquidity &amp; working orders</h2>
           {liquidityMarkets.length > 0
             ? <LiquidityVerdictCard markets={liquidityMarkets} mode={mode} />
             : <p className="text-sm text-app-muted">No market quote observations available.</p>}

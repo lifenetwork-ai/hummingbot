@@ -43,15 +43,15 @@ function InlineDiffField({
   const hasDiff = diffValue !== undefined && diffValue !== null && String(value) !== String(diffValue)
 
   return (
-    <div className={cn('text-[11px]', className)}>
-      <span className="block text-[10px] text-app-muted">{label}:</span>
+    <div className={cn('text-2xs', className)}>
+      <span className="block text-2xs text-app-muted">{label}:</span>
       {hasDiff ? (
         <div className="mt-0.5 rounded border border-app-warning/40 bg-app-warning/10 px-1.5 py-0.5">
           <span className="font-mono font-bold text-app-text">
             {value}
             {unit ? ` ${unit}` : ''}
           </span>
-          <span className="block text-[10px] text-app-warning font-medium">
+          <span className="block text-2xs text-app-warning font-medium">
             (New catalogue: {diffValue}{unit ? ` ${unit}` : ''})
           </span>
         </div>
@@ -106,24 +106,24 @@ function SnapshotDisplay({
       <div className="border-b border-app-border/60 pb-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h4 className="font-heavy text-base font-bold text-app-text flex items-center gap-2">
+            <h4 className="font-heavy text-sm font-bold text-app-text flex items-center gap-2">
               <FileText size={16} className="text-app-action" />
               <span>{title}</span>
             </h4>
             <p className="mt-0.5 text-xs text-app-muted">{subtitle}</p>
           </div>
           <div className="flex items-center gap-2">
-            <Badge tone={snapshot.source === 'pinned_session' ? 'brand' : 'neutral'} className="text-xs">
+            <Badge tone={snapshot.source === 'pinned_session' ? 'brand' : 'neutral'}>
               Source: {snapshot.source}
             </Badge>
           </div>
         </div>
 
-        <p className="mt-2 text-[11px] text-app-muted">Profile context: {snapshot.profileContext ?? 'Unknown'}</p>
+        <p className="mt-2 text-2xs text-app-muted">Profile context: {snapshot.profileContext ?? 'Unknown'}</p>
         <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4 text-app-muted">
           {sessionId && (
             <div>
-              <span className="block text-[10px] text-app-muted">Session ID:</span>
+              <span className="block text-2xs text-app-muted">Session ID:</span>
               <CopyableId
                 id={sessionId}
                 truncateLength={sessionId.length > 24 ? 8 : undefined}
@@ -133,13 +133,13 @@ function SnapshotDisplay({
           )}
           {activeProfileId && (
             <div>
-              <span className="block text-[10px] text-app-muted">Active profile:</span>
+              <span className="block text-2xs text-app-muted">Active profile:</span>
               <span className="font-mono font-bold text-app-text">{activeProfileId}</span>
             </div>
           )}
           {configHash && (
             <div>
-              <span className="block text-[10px] text-app-muted">Config Hash (configHash):</span>
+              <span className="block text-2xs text-app-muted">Config Hash (configHash):</span>
               <CopyableId
                 id={configHash}
                 truncateLength={configHash.length > 24 ? 8 : undefined}
@@ -149,7 +149,7 @@ function SnapshotDisplay({
           )}
           {catalogueHash && (
             <div>
-              <span className="block text-[10px] text-app-muted">Catalogue Hash (catalogueHash):</span>
+              <span className="block text-2xs text-app-muted">Catalogue Hash (catalogueHash):</span>
               <CopyableId
                 id={catalogueHash}
                 truncateLength={catalogueHash.length > 24 ? 8 : undefined}
@@ -161,8 +161,8 @@ function SnapshotDisplay({
 
         {request && (
           <div className="mt-2.5 rounded bg-app-surface/60 border border-app-border/50 p-2 text-xs">
-            <span className="font-semibold text-app-text text-[11px] block mb-1">Request Parameters:</span>
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-app-muted">
+            <span className="font-semibold text-app-text text-2xs block mb-1">Request Parameters:</span>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-2xs text-app-muted">
               <span>Selection: <strong className="text-app-text">{request.selection}</strong></span>
               <span>Market: <strong className="text-app-text">{request.market_mode}</strong></span>
               <span>Duration: <strong className="text-app-text">{request.duration_mode}</strong>{request.duration_seconds ? ` (${request.duration_seconds}s)` : ''}</span>
@@ -199,26 +199,26 @@ function SnapshotDisplay({
                   </div>
                   <div className="flex items-center gap-1.5">
                     {isActive && (
-                      <span className="inline-flex items-center gap-1 rounded-pill bg-app-action px-2 py-0.5 text-[10px] font-bold text-white shadow-xs">
+                      <span className="inline-flex items-center gap-1 rounded-pill bg-app-action px-2 py-0.5 text-2xs font-bold text-white shadow-xs">
                         <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
                         RUNNING
                       </span>
                     )}
                     {!isRedundantScenario && value.scenario && (
-                      <Badge tone="neutral" className="text-[10px] font-mono">
+                      <Badge size="sm" tone="neutral" className="font-mono">
                         {value.scenario}
                       </Badge>
                     )}
                   </div>
                 </div>
-                <div className="text-[11px] text-app-muted space-y-0.5">
+                <div className="text-2xs text-app-muted space-y-0.5">
                   <p>Anchor: <span className="font-mono text-app-text">{value.anchor}</span></p>
                   {value.references && value.references.length > 0 && (
                     <div>
                       <span className="block font-medium text-app-text mt-1">Reference Pairs:</span>
                       <ul className="list-disc list-inside pl-1 space-y-0.5">
                         {value.references.map((ref, idx) => (
-                          <li key={idx} className="font-mono text-[10px]">
+                          <li key={idx} className="font-mono text-2xs">
                             {ref.pair} · weight: {ref.weight}
                           </li>
                         ))}
@@ -257,14 +257,14 @@ function SnapshotDisplay({
                 <div className="flex items-center justify-between border-b border-app-border/50 pb-2">
                   <div>
                     <span className="font-bold text-sm text-app-text uppercase">{market}</span>
-                    <span className="ml-2 text-[11px] text-app-muted font-mono">{value.connector_name}</span>
+                    <span className="ml-2 text-2xs text-app-muted font-mono">{value.connector_name}</span>
                   </div>
-                  <Badge tone="neutral" className="text-[10px] font-mono">
+                  <Badge size="sm" tone="neutral" className="font-mono">
                     {value.controller_name}
                   </Badge>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 text-[11px] text-app-muted">
+                <div className="grid grid-cols-2 gap-2 text-2xs text-app-muted">
                   <InlineDiffField
                     label="Allocated Budget"
                     value={value.total_amount_quote ?? '—'}
@@ -316,7 +316,7 @@ function SnapshotDisplay({
                 </div>
 
                 {value.inventory_skew && (
-                  <div className="rounded bg-app-surface-muted/40 p-2 text-[10px] text-app-muted space-y-0.5">
+                  <div className="rounded bg-app-surface-muted/40 p-2 text-2xs text-app-muted space-y-0.5">
                     <span className="font-semibold text-app-text block">Inventory Skew Policy:</span>
                     <p>
                       Target base: {formatPercentage(value.inventory_skew.target_base_pct)} · {value.inventory_skew.inventory_range_pct != null
@@ -327,7 +327,7 @@ function SnapshotDisplay({
                 )}
 
                 {value.quote_guards && (
-                  <div className="rounded bg-app-surface-muted/40 p-2 text-[10px] text-app-muted space-y-0.5">
+                  <div className="rounded bg-app-surface-muted/40 p-2 text-2xs text-app-muted space-y-0.5">
                     <span className="font-semibold text-app-text block">Quote Guard Policy:</span>
                     <p>
                       Max deviation: {formatSpread(value.quote_guards.max_deviation_bps)} · Enabled: {value.quote_guards.enabled ? 'Yes' : 'No'}
@@ -349,17 +349,17 @@ function SnapshotDisplay({
               <Sliders size={13} className="text-app-action" />
               <span>Random Pool Configuration</span>
             </h5>
-            <div className="grid gap-2 sm:grid-cols-3 text-[11px] text-app-muted">
+            <div className="grid gap-2 sm:grid-cols-3 text-2xs text-app-muted">
               <div>
-                <span className="block text-[10px]">Allow Random:</span>
+                <span className="block text-2xs">Allow Random:</span>
                 <span className="font-semibold text-app-text">{random.profile_ids?.length > 0 ? 'Yes' : 'No'}</span>
               </div>
               <div>
-                <span className="block text-[10px]">Step duration:</span>
+                <span className="block text-2xs">Step duration:</span>
                 <span className="font-mono font-bold text-app-text">{random.step_duration_seconds}s</span>
               </div>
               <div>
-                <span className="block text-[10px]">Profile pool:</span>
+                <span className="block text-2xs">Profile pool:</span>
                 <span className="font-mono text-app-text">{random.profile_ids?.join(', ') || '—'}</span>
               </div>
             </div>
@@ -376,7 +376,7 @@ function SnapshotDisplay({
             <Shield size={13} className="text-app-action" />
             <span>Risk Limits</span>
           </h5>
-          <div className="grid gap-2 sm:grid-cols-2 text-[11px] text-app-muted">
+          <div className="grid gap-2 sm:grid-cols-2 text-2xs text-app-muted">
             <InlineDiffField
               label="Max Total Budget"
               value={riskLimits.max_total_amount_quote ?? '—'}
@@ -396,7 +396,7 @@ function SnapshotDisplay({
               unit="Quote"
             />
             <div>
-              <span className="block text-[10px]">Spot Outflow:</span>
+              <span className="block text-2xs">Spot Outflow:</span>
               <span className="font-mono font-bold text-app-text">
                 {riskLimits.spot_outflow ? `${riskLimits.spot_outflow.max_net_outflow_quote} Quote` : 'Not applied'}
               </span>
@@ -575,18 +575,18 @@ function SideBySideDiffTable({
               displayedRows.map((row, idx) => (
                 <tr key={idx} className={row.isDiff ? 'bg-app-warning/5' : ''}>
                   <td className="p-3 font-medium text-app-text">
-                    <span className="block text-[10px] text-app-muted">{row.group}</span>
+                    <span className="block text-2xs text-app-muted">{row.group}</span>
                     <span>{row.name}</span>
                   </td>
                   <td className="p-3 font-mono text-app-text">{row.pinnedVal}</td>
                   <td className="p-3 font-mono text-app-text">{row.catVal}</td>
                   <td className="p-3 text-center">
                     {row.isDiff ? (
-                      <Badge tone="warning" className="text-[10px]">
+                      <Badge size="sm" tone="warning">
                         Changed
                       </Badge>
                     ) : (
-                      <Badge tone="neutral" className="text-[10px]">
+                      <Badge size="sm" tone="neutral">
                         Match
                       </Badge>
                     )}
@@ -640,7 +640,7 @@ export function ConfigurationReadOnlyView({
           {pinned && isHashAvailable && (
             <Badge
               tone={isSync ? 'success' : 'warning'}
-              className="px-2.5 py-1 text-xs font-semibold inline-flex items-center gap-1.5"
+              className="px-2.5 py-1 font-semibold inline-flex items-center gap-1.5"
             >
               {isSync ? (
                 <>
@@ -700,7 +700,7 @@ export function ConfigurationReadOnlyView({
           </button>
         </div>
 
-        <div className="text-[11px] text-app-muted">
+        <div className="text-2xs text-app-muted">
           {viewMode === 'pinned' && (
             <span>Default: displays executing configuration with highlighted diffs.</span>
           )}

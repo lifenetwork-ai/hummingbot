@@ -60,24 +60,24 @@ export function FillsTable({ fills, isLoading, nextCursor, isFetchingNextPage, e
                   <td className="p-3 font-semibold uppercase text-app-muted">{f.market}</td>
                   <td className="p-3 font-mono font-bold text-app-text">{f.pair}</td>
                   <td className="p-3">
-                    <Badge tone={isBuy ? 'success' : 'danger'} className="gap-0.5 text-[10px] font-bold">
+                    <Badge size="sm" tone={isBuy ? 'success' : 'danger'} className="gap-0.5 font-bold">
                       {isBuy ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
                       <span>{f.side}</span>
                     </Badge>
                   </td>
                   <td className="p-3 font-mono font-bold text-app-text">{formatPrice(f.price)}</td>
                   <td className="p-3 font-mono text-app-text">{formatPairAmount(f.amount, f.pair)}</td>
-                  <td className="p-3 font-mono text-app-muted text-[11px]">{feeText}</td>
+                  <td className="p-3 font-mono text-app-muted">{feeText}</td>
                   <td className="p-3">
                     {f.order_id ? (
                       <CopyableId
                         id={f.order_id}
                         truncateLength={10}
                         copyLabel="Copy linked order ID"
-                        codeClassName="text-[11px] text-app-muted"
+                        codeClassName="text-2xs text-app-muted"
                       />
                     ) : (
-                      <span className="font-mono text-app-muted text-[11px]">—</span>
+                      <span className="font-mono text-app-muted text-2xs">—</span>
                     )}
                   </td>
                 </tr>

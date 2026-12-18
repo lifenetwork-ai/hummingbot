@@ -78,11 +78,11 @@ export function DrawdownRearmView({
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Badge tone={rearmed ? 'success' : stage === 'review_required' ? 'brand' : 'neutral'} className="text-xs">
+          <Badge tone={rearmed ? 'success' : stage === 'review_required' ? 'brand' : 'neutral'}>
             {rearmed ? 'Re-armed' : stage === 'review_required' ? 'Ready for review' : 'Observation'}
           </Badge>
           {activeOperation && (
-            <Badge tone="brand" className="text-xs">
+            <Badge tone="brand">
               {activeOperation.status} · {stage}
             </Badge>
           )}
@@ -130,7 +130,7 @@ export function DrawdownRearmView({
       {/* Server-valued drawdown review */}
       {valuation && (
         <div className="mt-4 space-y-1.5">
-          <span className="text-[11px] font-semibold text-app-text">Server drawdown valuation:</span>
+          <span className="text-2xs font-semibold text-app-text">Server drawdown valuation:</span>
           <div className="rounded-card border border-app-border bg-app-surface-muted/40 p-3 text-xs">
             <table className="w-full text-left">
               <thead>
@@ -169,7 +169,7 @@ export function DrawdownRearmView({
               </tbody>
             </table>
             {valuation.withinLimits !== null && (
-              <p className={`mt-2 text-[11px] font-medium ${valuation.withinLimits ? 'text-app-success' : 'text-app-danger'}`}>
+              <p className={`mt-2 text-2xs font-medium ${valuation.withinLimits ? 'text-app-success' : 'text-app-danger'}`}>
                 {valuation.withinLimits
                   ? 'Every applicable drawdown is below its bound limit.'
                   : 'A drawdown is still at or above a bound limit — re-arm is blocked.'}
@@ -205,21 +205,22 @@ export function DrawdownRearmView({
       {/* Action Buttons */}
       <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-app-border/70 pt-4">
         <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={() => { void onRefresh() }} className="h-8 px-3 text-xs">
+          <Button size="sm" variant="secondary" onClick={() => { void onRefresh() }}>
             Refresh status
           </Button>
           {canRetryCheck && (
-            <Button variant="secondary" onClick={() => { void onRetryCheck() }} disabled={isChecking || isRearming} className="h-8 px-3 text-xs">
+            <Button size="sm" variant="secondary" onClick={() => { void onRetryCheck() }} disabled={isChecking || isRearming}>
               Retry same Check
             </Button>
           )}
           <Button
+            size="sm"
             variant="secondary"
             onClick={() => { void onCheckRearm() }}
             disabled={isCheckDisabled}
             title={checkLockReason}
             aria-describedby={checkLockReason ? 'drawdown-check-lock-reason' : undefined}
-            className="h-8 px-3 text-xs gap-1.5 font-bold"
+            className="gap-1.5 font-bold"
           >
             {isChecking ? (
               <>
@@ -242,17 +243,18 @@ export function DrawdownRearmView({
 
         <div className="flex gap-2">
           {canRetryRearm && (
-            <Button variant="secondary" onClick={() => { void onRetryRearm() }} disabled={isChecking || isRearming} className="h-8 px-3 text-xs">
+            <Button size="sm" variant="secondary" onClick={() => { void onRetryRearm() }} disabled={isChecking || isRearming}>
               Retry same Re-arm
             </Button>
           )}
           {stage === 'review_required' && (
             <Button
+              size="sm"
               variant="danger"
               disabled={!reviewDecision.allowed || isChecking || isRearming || !previewValid}
               title={!previewValid ? 'Review expired — run a new check' : reviewDecision.reason ?? (reviewDecision.allowed ? undefined : 'Re-arm unavailable')}
               onClick={() => setRearmDialogOpen(true)}
-              className="h-8 px-3 text-xs font-bold"
+              className="font-bold"
             >
               {isRearming ? (
                 <>

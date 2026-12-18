@@ -74,7 +74,7 @@ export function SessionCountdownRing({ remainingSeconds, totalSeconds, observedA
         />
       </svg>
       <div className="absolute inset-0 flex items-center justify-center">
-        <span className={cn('font-mono font-bold tabular-nums', low ? 'text-app-warning' : 'text-app-text')} style={{ fontSize: center.length > 5 ? 12 : 14 }}>
+        <span className={cn('font-mono font-bold tabular-nums', center.length > 5 ? 'text-2xs' : 'text-sm', 'leading-none', low ? 'text-app-warning' : 'text-app-text')}>
           {center}
         </span>
       </div>

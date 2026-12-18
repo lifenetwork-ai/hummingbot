@@ -16,7 +16,7 @@ export function RepairedUncertainOrdersTable({ orders }: RepairedUncertainOrders
           <CheckCircle2 size={16} className="text-app-success" />
           Repaired Uncertain Orders ({orders.length})
         </h4>
-        <Badge tone="success" className="text-[10px]">
+        <Badge size="sm" tone="success">
           Repaired
         </Badge>
       </div>
@@ -39,7 +39,7 @@ export function RepairedUncertainOrdersTable({ orders }: RepairedUncertainOrders
                 <td className="p-2.5 font-bold text-app-text">{order.id}</td>
                 <td className="p-2.5 text-app-text">{order.pair}</td>
                 <td className="p-2.5">
-                  <Badge tone={order.side === 'BUY' ? 'success' : 'danger'} className="text-[10px]">
+                  <Badge size="sm" tone={order.side === 'BUY' ? 'success' : 'danger'}>
                     {order.side}
                   </Badge>
                 </td>

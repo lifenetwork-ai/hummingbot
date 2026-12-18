@@ -162,9 +162,9 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
-                <Badge tone={connectionLabel.tone} className="text-xs">{connectionLabel.label}</Badge>
-                <Badge tone={source === 'postgres_kms' ? 'brand' : 'neutral'} className="text-xs">{source === 'environment' ? 'Managed by deployment' : source}</Badge>
-                <Badge tone="neutral" className="text-xs">{slot.descriptor?.environment ?? 'environment unknown'}</Badge>
+                <Badge tone={connectionLabel.tone}>{connectionLabel.label}</Badge>
+                <Badge tone={source === 'postgres_kms' ? 'brand' : 'neutral'}>{source === 'environment' ? 'Managed by deployment' : source}</Badge>
+                <Badge tone="neutral">{slot.descriptor?.environment ?? 'environment unknown'}</Badge>
               </div>
             </div>
             {slot.slot?.detail && <p className="mt-3 text-xs text-app-muted">{slot.slot.detail}</p>}
@@ -193,8 +193,8 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
               {slot.cleanup.nextRetryAt && <p className="mt-2 text-app-muted">Next retry: {formatUtc(slot.cleanup.nextRetryAt)}</p>}
               {slot.disconnectedProof && <p role="status" className="mt-2 font-semibold text-app-success">Removal verified by the root operation and all final proofs.</p>}
               <details className="mt-2">
-                <summary className="cursor-pointer text-[11px] text-app-muted">Details</summary>
-                <p className="mt-1 font-mono text-[11px] text-app-muted">
+                <summary className="cursor-pointer text-2xs text-app-muted">Details</summary>
+                <p className="mt-1 font-mono text-2xs text-app-muted">
                   stage: {slot.cleanup.stage ?? '—'}
                   {slot.cleanup.blockedStage && <> · blocked_stage: {slot.cleanup.blockedStage}</>}
                   {slot.cleanup.reasonCode && <> · reason_code: {slot.cleanup.reasonCode}</>}
@@ -216,7 +216,7 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
                     <span>· outcome unknown</span>
                   )}
                 </span>
-                {lock.state === 'unknown' && <Button variant="secondary" className="h-7 px-2 text-xs" onClick={() => { void reviewUnknown(slot, lock.action) }}>Review latest state for same-key retry</Button>}
+                {lock.state === 'unknown' && <Button size="sm" variant="secondary" onClick={() => { void reviewUnknown(slot, lock.action) }}>Review latest state for same-key retry</Button>}
               </div>)}
               {blocked && <p className="text-xs text-app-warning">Follow the exact receipt before sending another change to this slot.</p>}
             </div>}
@@ -242,8 +242,8 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
                 <Unlink size={14} className="mr-1" /> Disconnect
               </Button>}
               {slot.cleanup && <>
-                <Button variant="secondary" className="h-8 px-3 text-xs" disabled={isSubmitting || cooling || !slot.decisions.retry.allowed || Boolean(blocked)} onClick={() => { void onRetryCleanup(slot.exchange, slot.connector, retryKeys[key] ?? crypto.randomUUID()).catch((error) => setErrors((previous) => ({ ...previous, [key]: error instanceof Error ? error.message : 'Cleanup retry failed.' }))) }}>Retry cleanup</Button>
-                {fields.length > 0 && <Button variant="secondary" className="h-8 px-3 text-xs" disabled={isSubmitting || Boolean(blocked)} onClick={() => { setFormActions((previous) => ({ ...previous, [key]: 'repair' })); setOpenForms((previous) => ({ ...previous, [key]: true })) }}>Repair cleanup key</Button>}
+                <Button size="sm" variant="secondary" disabled={isSubmitting || cooling || !slot.decisions.retry.allowed || Boolean(blocked)} onClick={() => { void onRetryCleanup(slot.exchange, slot.connector, retryKeys[key] ?? crypto.randomUUID()).catch((error) => setErrors((previous) => ({ ...previous, [key]: error instanceof Error ? error.message : 'Cleanup retry failed.' }))) }}>Retry cleanup</Button>
+                {fields.length > 0 && <Button size="sm" variant="secondary" disabled={isSubmitting || Boolean(blocked)} onClick={() => { setFormActions((previous) => ({ ...previous, [key]: 'repair' })); setOpenForms((previous) => ({ ...previous, [key]: true })) }}>Repair cleanup key</Button>}
               </>}
             </div>}
             {canManage && blocked === undefined && !openForms[key] && lockedActionHints.length > 0 && (
@@ -288,8 +288,8 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
                 />
               )}
               <div className="flex flex-wrap justify-end gap-2">
-                <Button variant="secondary" type="button" className="h-8 px-3 text-xs" onClick={() => { clear(key); setOpenForms((previous) => ({ ...previous, [key]: false })); setRetryKeys((previous) => { const next = { ...previous }; delete next[key]; return next }) }}>Close</Button>
-                <Button variant="primary" type="submit" disabled={isSubmitting || Boolean(blocked) || cooling || !(formAction === 'repair' ? slot.decisions.repair.allowed : slot.decisions.set.allowed)} className="h-8 px-3 text-xs">{isSubmitting ? <><Loader2 size={14} className="mr-1 animate-spin" />Submitting…</> : formAction === 'repair' ? 'Submit repair' : 'Submit set'}</Button>
+                <Button size="sm" variant="secondary" type="button" onClick={() => { clear(key); setOpenForms((previous) => ({ ...previous, [key]: false })); setRetryKeys((previous) => { const next = { ...previous }; delete next[key]; return next }) }}>Close</Button>
+                <Button size="sm" variant="primary" type="submit" disabled={isSubmitting || Boolean(blocked) || cooling || !(formAction === 'repair' ? slot.decisions.repair.allowed : slot.decisions.set.allowed)}>{isSubmitting ? <><Loader2 size={14} className="mr-1 animate-spin" />Submitting…</> : formAction === 'repair' ? 'Submit repair' : 'Submit set'}</Button>
               </div>
             </form>}
             <details className="mt-4 border-t border-app-border pt-3">

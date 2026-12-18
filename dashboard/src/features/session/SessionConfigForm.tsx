@@ -198,7 +198,7 @@ export function SessionConfigForm({
             ))}
           </SegmentedTrack>
           {(!actionAvailability.start.allowed || !actionAvailability.switch.allowed) && (
-            <p className="mt-1 text-[11px] text-app-muted">
+            <p className="mt-1 text-xs text-app-muted">
               {!actionAvailability.start.allowed && actionAvailability.start.detail}
               {!actionAvailability.start.allowed && !actionAvailability.switch.allowed ? ' · ' : ''}
               {!actionAvailability.switch.allowed && actionAvailability.switch.detail}
@@ -294,7 +294,7 @@ export function SessionConfigForm({
         {/* Read-Only Managed Settings Note */}
         <div className="rounded-card border border-app-border/60 bg-app-surface-muted/20 px-3.5 py-2.5 text-xs text-app-muted flex items-center justify-between gap-2">
           <span>Position budgets, spread skew, and drawdown limits are synchronized automatically from the catalogue YAML.</span>
-          <Badge tone="neutral" className="text-[10px] shrink-0">Managed YAML</Badge>
+          <Badge size="sm" tone="neutral" className="shrink-0">Managed YAML</Badge>
         </div>
 
         {/* Feedback Details and Diagnostics (T-15) */}
@@ -316,7 +316,7 @@ export function SessionConfigForm({
           <Button
             type="submit"
             disabled={isLoading || isSubmitting || !actionAvailability[action].allowed || Boolean(operationBlockedReason)}
-            className="w-full justify-center text-sm sm:w-auto"
+            className="w-full justify-center sm:w-auto"
           >
             <span>Continue: Review Configuration Diff</span>
             <ArrowRight size={16} />

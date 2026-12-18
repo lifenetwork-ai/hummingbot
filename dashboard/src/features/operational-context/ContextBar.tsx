@@ -29,7 +29,7 @@ function CardRefreshingOverlay({ active, label }: { active: boolean; label: stri
       </div>
       <div className="absolute inset-0 bg-app-surface/30 backdrop-blur-[0.5px]" />
       <div className="relative z-10 flex items-start justify-end p-3">
-        <span className="inline-flex items-center gap-1.5 rounded-pill border border-app-border/80 bg-app-surface/95 px-2.5 py-0.5 text-[11px] font-medium text-app-muted shadow-sm backdrop-blur-sm">
+        <span className="inline-flex items-center gap-1.5 rounded-pill border border-app-border/80 bg-app-surface/95 px-2.5 py-0.5 text-2xs font-medium text-app-muted shadow-sm backdrop-blur-sm">
           <Loader2 size={11} className="animate-spin text-app-action shrink-0" />
           <span>{label}</span>
         </span>
@@ -311,7 +311,7 @@ export function ContextBar({
                       }
                     />
                     <div>
-                      <h3 className="font-semibold text-app-text">Connection and bot</h3>
+                      <h3 className="text-base font-bold text-app-text">Connection and bot</h3>
                       <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
                         <dt className="text-app-muted">API</dt>
                         <dd className="break-all font-mono text-xs text-app-text">
@@ -435,7 +435,7 @@ export function ContextBar({
                   <Surface className="relative flex min-h-[340px] flex-col justify-between overflow-hidden p-5">
                     <CardRefreshingOverlay active={Boolean(status.refreshing)} label="Updating permissions…" />
                     <div>
-                      <h3 className="font-semibold text-app-text">Permissions and operational capabilities</h3>
+                      <h3 className="text-base font-bold text-app-text">Permissions and operational capabilities</h3>
                       <p className="mt-2 text-sm text-app-muted">
                         {roleLabel} · {identity?.email ?? identity?.id ?? 'Unknown identity'}
                       </p>
@@ -502,7 +502,7 @@ export function ContextBar({
                                   title={`${receipt.kind}: ${receipt.id}`}
                                   aria-pressed={isSelected}
                                   className={cn(
-                                    'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
+                                    'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-2xs font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
                                     isSelected
                                       ? 'bg-app-action text-white ring-1 ring-app-action'
                                       : 'bg-app-accent/10 text-app-text hover:bg-app-accent/20'
@@ -510,7 +510,7 @@ export function ContextBar({
                                 >
                                   <span>{receipt.kind}: {receipt.id.length > 12 ? `${receipt.id.slice(0, 12)}…` : receipt.id}</span>
                                   {timeLabel && (
-                                    <span className={cn('text-[10px] font-sans font-normal', isSelected ? 'text-white/80' : 'text-app-muted')}>
+                                    <span className={cn('text-2xs font-sans font-normal', isSelected ? 'text-white/80' : 'text-app-muted')}>
                                       ({timeLabel})
                                     </span>
                                   )}
@@ -543,7 +543,7 @@ export function ContextBar({
                               const selectedAcceptedAt = findReceiptAcceptedAt(activeSelected.id)
                               if (!selectedAcceptedAt) return null
                               return (
-                                <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-app-muted border-t border-app-border/40 pt-1.5">
+                                <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-app-muted border-t border-app-border/40 pt-1.5">
                                   <span className="inline-flex items-center gap-1 font-mono">
                                     <Clock size={11} className="text-app-action shrink-0" />
                                     <span>Submitted at:</span>
@@ -593,7 +593,7 @@ export function ContextBar({
                 <details className="group mt-4 rounded-card border border-app-border/80 bg-app-surface/60 p-4 transition-colors">
                   <summary className="flex cursor-pointer items-center justify-between text-xs font-semibold uppercase tracking-wider text-app-muted hover:text-app-text focus:outline-none focus-visible:ring-1 focus-visible:ring-app-action">
                     <span>Technical & diagnostic details</span>
-                    <span className="text-[11px] transition-transform group-open:rotate-180">▼</span>
+                    <span className="text-2xs transition-transform group-open:rotate-180">▼</span>
                   </summary>
                   <div className="mt-3 grid gap-3 border-t border-app-border/60 pt-3 text-xs text-app-muted sm:grid-cols-2">
                     <div className="flex items-center gap-1.5 flex-wrap">
@@ -642,7 +642,7 @@ export function ContextBar({
               <span className={cn('relative inline-flex h-2 w-2 rounded-full', indicator.dotColor)} />
             </span>
 
-            <h2 id="operational-context-title" className="text-[11px] font-bold uppercase tracking-wider text-app-muted shrink-0">
+            <h2 id="operational-context-title" className="text-2xs font-bold uppercase tracking-wider text-app-muted shrink-0">
               Operational context
             </h2>
 
@@ -651,8 +651,8 @@ export function ContextBar({
                 <div className="h-3 w-px bg-app-border/80 hidden sm:block shrink-0" aria-hidden="true" />
 
                 <div className="flex items-center gap-1 text-xs shrink-0">
-                  <span className="text-app-muted text-[11px]">Bot:</span>
-                  <span className="font-mono font-medium text-app-text text-[11px]">
+                  <span className="text-app-muted text-2xs">Bot:</span>
+                  <span className="font-mono font-medium text-app-text text-2xs">
                     {botId ?? (
                       status.phase === 'error' ? (
                         'Failed to read'
@@ -664,7 +664,7 @@ export function ContextBar({
                 </div>
 
                 {accounts.length === 1 && accounts[0].data.account_id && (
-                  <span className="hidden text-[11px] text-app-muted md:inline shrink-0">
+                  <span className="hidden text-2xs text-app-muted md:inline shrink-0">
                     · <span className="font-mono">{accounts[0].data.account_id}</span>
                   </span>
                 )}
@@ -672,13 +672,13 @@ export function ContextBar({
             )}
 
             {(processEnvironment === 'live' || processEnvironment === 'demo') && (
-              <Badge tone={processEnvironment === 'live' ? 'danger' : 'neutral'} className="px-2 py-0.5 text-[10px]">
+              <Badge size="sm" tone={processEnvironment === 'live' ? 'danger' : 'neutral'}>
                 {environmentLabel(processEnvironment)}
               </Badge>
             )}
 
             {/* Freshness & Refreshing Badge: When refreshing, it directly overwrites the freshness label */}
-            <Badge
+            <Badge size="sm"
               tone={
                 status.refreshing || balances.refreshing
                   ? 'neutral'
@@ -690,7 +690,7 @@ export function ContextBar({
                         ? 'danger'
                         : 'neutral'
               }
-              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] shrink-0"
+              className="inline-flex items-center gap-1 shrink-0"
             >
               {status.refreshing || balances.refreshing ? (
                 <>
@@ -709,14 +709,14 @@ export function ContextBar({
             </Badge>
 
             {status.phase === 'error' && (
-              <span className="inline-flex items-center gap-1 rounded-pill border border-app-danger/30 bg-app-danger/10 px-2 py-0.5 text-[10px] font-medium text-app-danger shrink-0">
+              <span className="inline-flex items-center gap-1 rounded-pill border border-app-danger/30 bg-app-danger/10 px-2 py-0.5 text-2xs font-medium text-app-danger shrink-0">
                 <AlertCircle size={11} className="shrink-0" />
                 <span>Cannot verify bot</span>
               </span>
             )}
 
             {environmentMismatch && (
-              <span className="inline-flex items-center gap-1 rounded-pill border border-app-danger/30 bg-app-danger/10 px-2 py-0.5 text-[10px] font-medium text-app-danger shrink-0">
+              <span className="inline-flex items-center gap-1 rounded-pill border border-app-danger/30 bg-app-danger/10 px-2 py-0.5 text-2xs font-medium text-app-danger shrink-0">
                 <AlertTriangle size={11} className="shrink-0" />
                 <span>Environment mismatch</span>
               </span>
@@ -731,7 +731,7 @@ export function ContextBar({
               aria-expanded={isOpen}
               aria-controls="operational-context-panel"
               onClick={handleToggleOpen}
-              className="inline-flex items-center gap-1 rounded-md border border-app-border/80 bg-app-surface px-2.5 py-1 text-[11px] font-medium text-app-text transition-colors hover:bg-app-surface-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+              className="inline-flex items-center gap-1 rounded-md border border-app-border/80 bg-app-surface px-2.5 py-1 text-2xs font-medium text-app-text transition-colors hover:bg-app-surface-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
             >
               <span>{isOpen ? 'Collapse' : 'Details'}</span>
               <ChevronUp

@@ -43,7 +43,7 @@ function sortCloseTypes(counts: [string, number][]): [string, number][] {
 function KpiTile({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="rounded-card border border-app-border/70 bg-app-surface-muted/30 p-3.5">
-      <span className="text-[11px] font-medium uppercase tracking-wider text-app-muted">{label}</span>
+      <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">{label}</span>
       <div className="mt-2">{children}</div>
     </div>
   )
@@ -158,27 +158,28 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
 
         <div className="flex flex-wrap items-center gap-2">
           {scope && (
-            <Badge tone="neutral" className="text-[11px] font-mono">
+            <Badge size="sm" tone="neutral" className="font-mono">
               Scope: {scope}
             </Badge>
           )}
           {ownerAvailable !== null && (
-            <Badge tone={ownerAvailable ? 'success' : 'warning'} className="text-[11px]">
+            <Badge size="sm" tone={ownerAvailable ? 'success' : 'warning'}>
               Runtime Owner: {ownerAvailable ? 'Available' : 'Unavailable'}
             </Badge>
           )}
           {observedAt && (
-            <span className="text-[11px] text-app-muted font-mono flex items-center gap-1">
+            <span className="text-2xs text-app-muted font-mono flex items-center gap-1">
               <Clock size={12} />
               {observedAt}
             </span>
           )}
           {onRefresh && (
             <Button
+              size="sm"
               variant="secondary"
               onClick={onRefresh}
               disabled={isRefreshing}
-              className="h-7 px-2.5 text-xs gap-1"
+              className="gap-1"
             >
               <RefreshCw size={12} className={cn(isRefreshing && 'animate-spin')} />
               <span>{isRefreshing ? 'Loading...' : 'Refresh'}</span>
@@ -192,7 +193,7 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
         <HelpCircle size={15} className="mt-0.5 shrink-0 text-app-action" />
         <div className="space-y-1">
           <p className="font-medium text-app-text">{explanation}</p>
-          <p className="text-[11px]">
+          <p className="text-2xs">
             Percentage unit: <strong className="text-app-text">{percentageUnit}</strong> (percentage points) over the <strong className="text-app-text">{percentageDenominator}</strong> denominator (trading volume). This is not return on capital, and controllers are not aggregated into total account PnL.
           </p>
         </div>
@@ -207,10 +208,10 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
           <AlertCircle size={16} className="mt-0.5 shrink-0" />
           <div className="space-y-0.5">
             <strong>Failed to load Controller performance data:</strong>
-            <p className="text-app-text text-[11px]">
+            <p className="text-app-text text-2xs">
               {source.error?.message || 'Unknown server error.'}
             </p>
-            <p className="text-[10px] text-app-muted">
+            <p className="text-2xs text-app-muted">
               Note: This report is a standalone secondary panel; errors here do not interrupt daily statistics or session operations.
             </p>
           </div>
@@ -237,17 +238,17 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
         <div className="grid gap-3 sm:grid-cols-3">
           <KpiTile label="Σ Volume Traded">
             <BigValue>{formatUsdt(sumVolume)}</BigValue>
-            <p className="mt-1 text-[11px] text-app-muted">Across {rows.length} controller{rows.length === 1 ? '' : 's'} · lifetime</p>
+            <p className="mt-1 text-2xs text-app-muted">Across {rows.length} controller{rows.length === 1 ? '' : 's'} · lifetime</p>
           </KpiTile>
           <KpiTile label="Σ Global PnL">
             <BigValue tone={sumGlobalPnl > 0 ? 'positive' : sumGlobalPnl < 0 ? 'negative' : 'default'}>
               {sumGlobalPnl > 0 ? '+' : ''}{formatUsdt(sumGlobalPnl)}
             </BigValue>
-            <p className="mt-1 text-[11px] text-app-muted">Sum of controllers — not account PnL</p>
+            <p className="mt-1 text-2xs text-app-muted">Sum of controllers — not account PnL</p>
           </KpiTile>
           <KpiTile label="Controller Observations">
             <BigValue tone={staleCount + unknownCount === 0 ? 'positive' : 'default'}>{freshCount} fresh</BigValue>
-            <p className="mt-1 text-[11px] text-app-muted">
+            <p className="mt-1 text-2xs text-app-muted">
               {staleCount} stale · {unknownCount} unknown
             </p>
           </KpiTile>
@@ -259,14 +260,14 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
-              <tr className="border-b border-app-border text-[11px] text-app-muted font-medium">
+              <tr className="border-b border-app-border text-2xs text-app-muted font-medium">
                 <th className="py-2.5 px-3">Controller</th>
                 <th className="py-2.5 px-3">Market / Pair</th>
                 <th className="py-2.5 px-3">Observation Status</th>
                 <th className="py-2.5 px-3 text-right">Volume Traded</th>
                 <th className="py-2.5 px-3 text-right">
                   <div>Global PnL (Quote / Pct)</div>
-                  <div className="mt-1 flex items-center justify-end gap-2 font-normal text-[10px]">
+                  <div className="mt-1 flex items-center justify-end gap-2 font-normal text-2xs">
                     <span className="flex items-center gap-1">
                       <span className="inline-block h-1.5 w-3 rounded-pill bg-app-success" aria-hidden="true" />realized
                     </span>
@@ -280,7 +281,7 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                 <th className="py-2.5 px-3 text-right">Unrealized PnL</th>
                 <th className="py-2.5 px-3">
                   <div>Close Types</div>
-                  <div className="mt-1 font-normal text-[10px]">executor closes by exit reason (count)</div>
+                  <div className="mt-1 font-normal text-2xs">executor closes by exit reason (count)</div>
                 </th>
               </tr>
             </thead>
@@ -308,10 +309,10 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                       <div className="font-semibold text-app-text">
                         <CopyableId id={row.controllerId} />
                       </div>
-                      <div className="text-[10px] text-app-muted mt-0.5">
+                      <div className="text-2xs text-app-muted mt-0.5">
                         Connector: {row.connector}
                       </div>
-                      <div className="text-[10px] text-app-muted mt-0.5 font-sans" title={row.valuationBasis}>
+                      <div className="text-2xs text-app-muted mt-0.5 font-sans" title={row.valuationBasis}>
                         Basis: <span className="font-mono">{row.valuationBasis}</span>
                       </div>
                     </td>
@@ -319,22 +320,22 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                     {/* Market / Pair */}
                     <td className="py-3 px-3">
                       <div className="flex items-center gap-1.5">
-                        <Badge tone={row.market === 'perpetual' ? 'brand' : 'neutral'} className="text-[10px] px-1.5 py-0">
+                        <Badge size="sm" tone={row.market === 'perpetual' ? 'brand' : 'neutral'} className="px-1.5 py-0">
                           {row.market}
                         </Badge>
                         <span className="font-bold text-app-text">{row.pair}</span>
                       </div>
-                      <div className="text-[10px] text-app-muted mt-0.5">
+                      <div className="text-2xs text-app-muted mt-0.5">
                         Funding: {row.fundingStatus}
                       </div>
                     </td>
 
                     {/* Observation */}
                     <td className="py-3 px-3">
-                      <Badge tone={obsTone} className="text-[10px] px-2 py-0.5">
+                      <Badge size="sm" tone={obsTone}>
                         {obsLabel}
                       </Badge>
-                      <div className="text-[10px] text-app-muted mt-1 font-sans">
+                      <div className="text-2xs text-app-muted mt-1 font-sans">
                         Observed: <span className="font-mono">{row.observedAt}</span>
                       </div>
                     </td>
@@ -351,7 +352,7 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                       <div className="font-semibold text-app-text">
                         {formatUsdt(row.report.global_pnl_quote)}
                       </div>
-                      <div className="text-[11px] text-app-muted">
+                      <div className="text-2xs text-app-muted">
                         {formatPercentage(row.report.global_pnl_pct, false)}
                       </div>
                       <PnlSplitBar
@@ -366,7 +367,7 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                       <div className="text-app-text">
                         {formatUsdt(row.report.realized_pnl_quote)}
                       </div>
-                      <div className="text-[11px] text-app-muted">
+                      <div className="text-2xs text-app-muted">
                         {formatPercentage(row.report.realized_pnl_pct, false)}
                       </div>
                     </td>
@@ -376,7 +377,7 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                       <div className="text-app-text">
                         {formatUsdt(row.report.unrealized_pnl_quote)}
                       </div>
-                      <div className="text-[11px] text-app-muted">
+                      <div className="text-2xs text-app-muted">
                         {formatPercentage(row.report.unrealized_pnl_pct, false)}
                       </div>
                     </td>
@@ -384,7 +385,7 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                     {/* Close Types */}
                     <td className="py-3 px-3 font-sans">
                       {closeTypes.length === 0 ? (
-                        <span className="text-app-muted text-[11px]">—</span>
+                        <span className="text-app-muted text-2xs">—</span>
                       ) : (
                         <>
                           <CloseTypeBar counts={closeTypes} />
@@ -393,7 +394,7 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                             <span
                               key={type}
                               title={`Executor closes by ${CLOSE_TYPE_LABELS[type] ?? type} (${type})`}
-                              className="inline-flex items-center rounded bg-app-surface-muted px-1.5 py-0.5 text-[10px] font-mono text-app-muted border border-app-border/50"
+                              className="inline-flex items-center rounded bg-app-surface-muted px-1.5 py-0.5 text-2xs font-mono text-app-muted border border-app-border/50"
                             >
                               {CLOSE_TYPE_LABELS[type] ?? type}: {count}
                             </span>
@@ -411,7 +412,7 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
       )}
 
       {/* Footer warning */}
-      <div className="border-t border-app-border/50 pt-3 text-[11px] text-app-muted flex items-center justify-between">
+      <div className="border-t border-app-border/50 pt-3 text-2xs text-app-muted flex items-center justify-between">
         <span>Σ tiles are for scale only; metrics are not aggregated into total account PnL.</span>
         <span>Source: v2_controller_report_cache</span>
       </div>

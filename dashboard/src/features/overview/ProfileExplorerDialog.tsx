@@ -88,14 +88,14 @@ function PriceMap({ anchorLife, move, target, spreadBps }: { anchorLife: number 
           để không bao giờ đè nhau khi anchor tiến gần target mid. */}
       <div className="relative h-40">
         {/* hàng 1 — weighted move */}
-        <span className="absolute left-1/2 top-0 -translate-x-1/2 whitespace-nowrap font-mono text-[10px] font-bold tabular-nums text-app-action">
+        <span className="absolute left-1/2 top-0 -translate-x-1/2 whitespace-nowrap font-mono text-2xs font-bold tabular-nums text-app-action">
           {formatPct(move)} weighted move
         </span>
 
         {/* hàng 2 — target mid */}
         <span className="absolute left-1/2 top-5 -translate-x-1/2 whitespace-nowrap rounded-card border border-app-action/40 bg-app-action/10 px-1.5 py-0.5 font-mono text-xs font-bold tabular-nums text-app-text">
           {target !== null ? fmt(target) : '—'}
-          <span className="ml-1 text-[9px] font-normal uppercase tracking-wider text-app-muted">target mid</span>
+          <span className="ml-1 text-2xs font-normal uppercase tracking-wider text-app-muted">target mid</span>
         </span>
 
         {/* hàng 3 — anchor (dịch trái/phải theo move) */}
@@ -104,7 +104,7 @@ function PriceMap({ anchorLife, move, target, spreadBps }: { anchorLife: number 
             className="absolute top-11 -translate-x-1/2 whitespace-nowrap font-mono text-xs tabular-nums text-app-muted"
             style={{ left: `calc(50% + ${anchorOffset}%)` }}
           >
-            {fmt(anchorLife)}<span className="ml-1 text-[9px] uppercase tracking-wider">anchor</span>
+            {fmt(anchorLife)}<span className="ml-1 text-2xs uppercase tracking-wider">anchor</span>
           </span>
         )}
 
@@ -124,14 +124,14 @@ function PriceMap({ anchorLife, move, target, spreadBps }: { anchorLife: number 
 
         {/* hàng 5 — bid / ask tại hai mép dải */}
         <span className="absolute top-[118px] -translate-x-1/2 whitespace-nowrap font-mono text-xs font-bold tabular-nums text-app-success" style={{ left: '18%' }}>
-          {bid !== null ? fmt(bid) : '—'}<span className="ml-1 text-[9px] font-normal uppercase tracking-wider text-app-muted">bid</span>
+          {bid !== null ? fmt(bid) : '—'}<span className="ml-1 text-2xs font-normal uppercase tracking-wider text-app-muted">bid</span>
         </span>
         <span className="absolute top-[118px] translate-x-1/2 whitespace-nowrap font-mono text-xs font-bold tabular-nums text-app-danger" style={{ right: '18%' }}>
-          <span className="mr-1 text-[9px] font-normal uppercase tracking-wider text-app-muted">ask</span>{ask !== null ? fmt(ask) : '—'}
+          <span className="mr-1 text-2xs font-normal uppercase tracking-wider text-app-muted">ask</span>{ask !== null ? fmt(ask) : '—'}
         </span>
 
         {/* hàng 6 — độ rộng spread */}
-        <span className="absolute bottom-0 left-1/2 -translate-x-1/2 font-mono text-[9px] tabular-nums text-app-muted">
+        <span className="absolute bottom-0 left-1/2 -translate-x-1/2 font-mono text-2xs tabular-nums text-app-muted">
           ± {spreadBps ?? '—'} bps
         </span>
       </div>
@@ -143,7 +143,7 @@ function PriceMap({ anchorLife, move, target, spreadBps }: { anchorLife: number 
 function HowItWorksDetails({ scenarioBody }: { scenarioBody?: string }) {
   return (
     <details className="rounded-card bg-app-surface-muted/60 px-3 py-2">
-      <summary className="cursor-pointer list-none text-[11px] font-semibold text-app-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action">
+      <summary className="cursor-pointer list-none text-2xs font-semibold text-app-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action">
         How it works — 3 steps
       </summary>
       {scenarioBody && <p className="mt-1.5 text-xs leading-relaxed text-app-muted">{scenarioBody}</p>}
@@ -223,7 +223,7 @@ export function ProfileExplorerDialog({ open, onClose, activeProfileId, anchorLi
             <p className="text-sm font-semibold text-app-text">{copy?.title}</p>
 
             <PriceMap anchorLife={anchorLife ?? null} move={move} target={target} spreadBps={spreadBps} />
-            <p className="text-center text-[10px] text-app-muted">
+            <p className="text-center text-2xs text-app-muted">
               Visual model shows a simplified single-level symmetric band. Live execution places multi-level orders with dynamic volatility spreads and inventory skewing.
             </p>
 
@@ -233,7 +233,7 @@ export function ProfileExplorerDialog({ open, onClose, activeProfileId, anchorLi
               </p>
             ) : (
               <div className="flex flex-col gap-2.5" data-testid="profile-explorer-references">
-                <p className="flex items-baseline justify-between gap-2 text-[10px] text-app-muted">
+                <p className="flex items-baseline justify-between gap-2 text-2xs text-app-muted">
                   <span>
                     Simulate a reference move since the anchor to see how the target mid responds —{' '}
                     <span className="font-semibold">this is a what-if scenario, not live market data.</span>
@@ -269,7 +269,7 @@ export function ProfileExplorerDialog({ open, onClose, activeProfileId, anchorLi
                       <ContributionBar contribution={contribution} label={`${pair} contribution`} />
                     </div>
                     {/* dòng 3 — readout move → đóng góp, căn phải dưới thanh */}
-                    <p className="text-right font-mono text-[10px] tabular-nums text-app-muted">
+                    <p className="text-right font-mono text-2xs tabular-nums text-app-muted">
                       move {formatPct(delta)} → contribution {formatPct(contribution)}
                     </p>
                   </div>
@@ -279,13 +279,13 @@ export function ProfileExplorerDialog({ open, onClose, activeProfileId, anchorLi
 
             {/* Compact numeric readout (the picture above carries the story) */}
             <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 rounded-card border border-app-border/70 bg-app-surface-muted px-3 py-2 text-xs">
-              <span className="text-[10px] font-medium uppercase tracking-wider text-app-muted">
+              <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">
                 Weighted move <span className="ml-1 font-mono text-sm font-bold tabular-nums text-app-text" data-testid="profile-explorer-move">{formatPct(move)}</span>
               </span>
-              <span className="text-[10px] font-medium uppercase tracking-wider text-app-muted">
+              <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">
                 Target mid <span className="ml-1 font-mono text-sm font-bold tabular-nums text-app-text" data-testid="profile-explorer-target">{target !== null ? formatDisplayPrice(target) : `anchor ${formatPct(move)}`}</span>
               </span>
-              <span className="flex w-full items-start gap-1 text-[11px] leading-relaxed text-app-muted">
+              <span className="flex w-full items-start gap-1 text-2xs leading-relaxed text-app-muted">
                 <Flame size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
                 {anchorLife != null
                   ? `Anchor ${anchorLife} from active session's recorded anchors (captured at session start or step rotation).`

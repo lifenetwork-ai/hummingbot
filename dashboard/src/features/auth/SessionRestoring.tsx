@@ -25,7 +25,7 @@ export function SessionRestoring() {
               <Loader2 className="h-6 w-6 animate-spin text-app-action" aria-hidden="true" />
             </div>
 
-            <h1 className="mt-5 font-heavy text-2xl font-extrabold tracking-tight text-app-text sm:text-3xl">
+            <h1 className="mt-5 font-heavy text-2xl font-extrabold tracking-tight text-app-text md:text-3xl">
               Restoring session…
             </h1>
             <p className="mt-2.5 max-w-sm text-sm leading-6 text-app-muted">

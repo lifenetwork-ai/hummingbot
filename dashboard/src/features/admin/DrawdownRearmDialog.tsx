@@ -72,7 +72,7 @@ export function DrawdownRearmDialog({
           <div className="flex items-start gap-2.5">
             <ShieldCheck size={18} className="text-app-warning mt-0.5 shrink-0" />
             <div>
-              <h4 className="font-bold text-app-text">Re-arm keeps risk history</h4>
+              <h4 className="text-sm font-bold text-app-text">Re-arm keeps risk history</h4>
               <p className="mt-1 leading-relaxed text-app-muted">
                 Re-arm clears only the reviewed drawdown breach latch. Risk limits, PnL peaks, positions, order and fill
                 history remain bound to the existing checkpoint. The system will leave the bot in a
@@ -87,12 +87,12 @@ export function DrawdownRearmDialog({
             <div className="flex items-center justify-between">
               <span className="font-semibold text-app-text">Reviewed valuation</span>
               {withinLimits !== null && (
-                <Badge tone={withinLimits ? 'success' : 'danger'} className="text-[10px]">
+                <Badge size="sm" tone={withinLimits ? 'success' : 'danger'}>
                   {withinLimits ? 'Within limits' : 'Limit reached'}
                 </Badge>
               )}
             </div>
-            <dl className="grid gap-1 font-mono text-[11px] text-app-muted">
+            <dl className="grid gap-1 font-mono text-2xs text-app-muted">
               {valuation.global && (
                 <div>
                   global drawdown: <span className="text-app-text">{valuation.global.drawdown ?? '—'}</span>
@@ -106,7 +106,7 @@ export function DrawdownRearmDialog({
                 </div>
               ))}
             </dl>
-            <p className="text-[10px] text-app-muted">
+            <p className="text-2xs text-app-muted">
               The service re-checks drawdown from fresh OKX books before finalizing; a limit that is reached again leaves HALT in place.
             </p>
           </div>
@@ -146,16 +146,17 @@ export function DrawdownRearmDialog({
         )}
 
         <div className="flex justify-end gap-2 pt-1">
-          <Button variant="secondary" onClick={handleClose} disabled={isRearming} className="h-8 px-3 text-xs">
+          <Button size="sm" variant="secondary" onClick={handleClose} disabled={isRearming}>
             Cancel
           </Button>
           <Button
+            size="sm"
             variant="danger"
             onClick={() => { void handleSubmit() }}
             disabled={isConfirmDisabled}
             title={lockReason}
             aria-describedby={lockReason ? 'drawdown-rearm-lock-reason' : undefined}
-            className="h-8 px-3 text-xs font-bold"
+            className="font-bold"
           >
             {isRearming ? (
               <>
@@ -168,7 +169,7 @@ export function DrawdownRearmDialog({
           </Button>
         </div>
         {lockReason && (
-          <p id="drawdown-rearm-lock-reason" role="note" className="text-[11px] text-app-warning font-medium">
+          <p id="drawdown-rearm-lock-reason" role="note" className="text-2xs text-app-warning font-medium">
             {lockReason}
           </p>
         )}

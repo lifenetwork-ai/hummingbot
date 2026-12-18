@@ -17,7 +17,7 @@ export function LoginCard({ status, error, redirect, onLogin }: LoginCardProps) 
     <Surface className="w-full p-5 sm:p-8">
       <section className="flex w-full flex-col items-center text-center" aria-labelledby="login-title">
         <BrandLogo />
-        <h1 id="login-title" className="mt-6 font-heavy text-2xl font-extrabold tracking-tight text-app-text sm:text-3xl">
+        <h1 id="login-title" className="mt-6 font-heavy text-2xl font-extrabold tracking-tight text-app-text md:text-3xl">
           Sign in
         </h1>
         <p className="mt-2 text-xs leading-5 text-app-muted sm:text-sm sm:leading-6">

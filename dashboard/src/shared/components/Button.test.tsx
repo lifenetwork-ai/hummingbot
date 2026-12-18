@@ -13,13 +13,15 @@ describe('Button', () => {
     expect(onClick).toHaveBeenCalledOnce()
   })
 
-  it('supports all visual variants and custom classes', () => {
+  it('supports all visual variants, sizes, and custom classes', () => {
     expect(buttonClassName()).toContain('bg-app-action')
     expect(buttonClassName('secondary')).toContain('bg-app-surface')
     expect(buttonClassName('ghost')).toContain('bg-transparent')
     expect(buttonClassName('danger', 'extra')).toContain('extra')
-    render(<Button variant="danger" type="submit" disabled>Delete</Button>)
+    expect(buttonClassName('secondary', undefined, 'sm')).toContain('text-xs')
+    render(<Button variant="danger" size="sm" type="submit" disabled>Delete</Button>)
     expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Delete' })).toHaveClass('text-xs')
     expect(screen.getByRole('button', { name: 'Delete' })).toHaveAttribute('type', 'submit')
   })
 })

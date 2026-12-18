@@ -85,10 +85,10 @@ export function OrderDetailDrawer({ open, onClose, order, detail, isDetailLoadin
                 {isBuy ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}
                 <span>{order.side}</span>
               </Badge>
-              <Badge tone="neutral" className="uppercase text-[10px]">
+              <Badge size="sm" tone="neutral" className="uppercase">
                 {actual.market}
               </Badge>
-              <Badge tone={actual.status === 'FILLED' ? 'success' : actual.status === 'CANCELED' ? 'neutral' : 'warning'} className="text-[10px]">
+              <Badge size="sm" tone={actual.status === 'FILLED' ? 'success' : actual.status === 'CANCELED' ? 'neutral' : 'warning'}>
                 {actual.status}
               </Badge>
             </div>
@@ -155,7 +155,7 @@ export function OrderDetailDrawer({ open, onClose, order, detail, isDetailLoadin
                 : fillsError ? <p role="alert" className="mt-2 text-xs text-app-danger">Failed to load fills; fill counts in order list are preserved separately.</p>
                   : fills.length === 0 ? <p className="mt-2 text-xs text-app-muted">No recorded fills for this order.</p>
                     : <ul className="mt-2 space-y-1 text-xs">{fills.map((fill) => <li key={fill.id} className="flex justify-between gap-2"><time className="text-app-muted" dateTime={fill.timestamp}>{new Date(fill.timestamp).toLocaleString('en-US')}</time><span>{fill.side} · {formatPairAmount(fill.amount, fill.pair)} @ {formatPrice(fill.price)}</span><span className="font-mono">{(fill.fee?.flat_fees ?? []).map((fee) => `${fee.amount} ${fee.token}`).join(', ') || (fill.fee_in_quote ?? '—')}</span></li>)}</ul>}
-              {fillsHasNextPage && onNextFillsPage && <Button variant="secondary" className="mt-2 h-8 px-3 text-xs" disabled={fillsFetchingNextPage} onClick={onNextFillsPage}>{fillsFetchingNextPage ? 'Loading...' : 'Load more fills'}</Button>}
+              {fillsHasNextPage && onNextFillsPage && <Button size="sm" variant="secondary" className="mt-2" disabled={fillsFetchingNextPage} onClick={onNextFillsPage}>{fillsFetchingNextPage ? 'Loading...' : 'Load more fills'}</Button>}
             </section>
           </div>
 

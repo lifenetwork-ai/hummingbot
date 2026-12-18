@@ -15,7 +15,7 @@ export function ProposedUncertainOrdersTable({ orders }: ProposedUncertainOrders
         <h4 className="font-heavy text-sm font-bold text-app-text">
           Proposed Uncertain Order Repairs ({orders.length})
         </h4>
-        <span className="text-[10px] text-app-muted">Local ledger review</span>
+        <span className="text-2xs text-app-muted">Local ledger review</span>
       </div>
 
       <div className="overflow-x-auto rounded-card border border-app-border">
@@ -37,10 +37,10 @@ export function ProposedUncertainOrdersTable({ orders }: ProposedUncertainOrders
                 <td className="p-2.5 font-bold text-app-text">{order.id}</td>
                 <td className="p-2.5 text-app-muted">
                   <span className="text-app-text font-semibold">{order.pair}</span>{' '}
-                  <span className="text-[10px] uppercase">({order.connector})</span>
+                  <span className="text-2xs uppercase">({order.connector})</span>
                 </td>
                 <td className="p-2.5">
-                  <Badge tone={order.side === 'BUY' ? 'success' : 'danger'} className="text-[10px]">
+                  <Badge size="sm" tone={order.side === 'BUY' ? 'success' : 'danger'}>
                     {order.side}
                   </Badge>
                 </td>
@@ -51,9 +51,9 @@ export function ProposedUncertainOrdersTable({ orders }: ProposedUncertainOrders
                   <span className="text-app-action font-semibold">→</span>{' '}
                   <span className="font-bold text-app-action">{order.after}</span>
                 </td>
-                <td className="p-2.5 text-[11px] font-sans text-app-muted">
+                <td className="p-2.5 font-sans text-app-muted">
                   <div>{order.evidence}</div>
-                  <div className="text-[10px] text-app-muted/80">
+                  <div className="text-2xs text-app-muted/80">
                     Deadline: {new Date(order.deadline_ms).toLocaleString('en-US')}
                   </div>
                 </td>
@@ -62,7 +62,7 @@ export function ProposedUncertainOrdersTable({ orders }: ProposedUncertainOrders
           </tbody>
         </table>
 
-        <div className="bg-app-surface-muted/30 p-2.5 border-t border-app-border/60 text-[11px] text-app-muted space-y-1">
+        <div className="bg-app-surface-muted/30 p-2.5 border-t border-app-border/60 text-2xs text-app-muted space-y-1">
           <div className="flex items-start gap-1.5">
             <Info size={13} className="shrink-0 mt-0.5 text-app-action" />
             <p className="leading-relaxed">

@@ -101,13 +101,13 @@ export function CountdownRing({
           strokeLinecap="round"
         />
       </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center leading-none">
+      <div className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 leading-none">
         {unavailable ? (
-          <span className="text-[9px] font-semibold text-app-muted">—</span>
+          <span className="text-2xs leading-none font-semibold text-app-muted">—</span>
         ) : (
           <>
-            <span className="font-mono text-[11px] font-bold text-app-text">{centerLabel ?? '—'}</span>
-            <span className="font-mono text-[9px] text-app-muted">{remaining !== null ? `${Math.ceil(remaining)}s` : '—'}</span>
+            <span className="font-mono text-2xs leading-none font-bold text-app-text">{centerLabel ?? '—'}</span>
+            <span className="font-mono text-2xs leading-none text-app-muted">{remaining !== null ? `${Math.ceil(remaining)}s` : '—'}</span>
           </>
         )}
       </div>

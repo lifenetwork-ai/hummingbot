@@ -16,7 +16,7 @@ export function ProfileSignatureChip({
 }: ProfileSignatureChipProps) {
   if (!profileId || profileId === '—' || profileId === 'Unconfigured' || profileId === 'Chưa cấu hình') {
     return (
-      <span className={cn('inline-flex items-center gap-1 rounded-pill border border-app-border/80 bg-app-surface-muted px-2 py-0.5 font-mono text-[11px] text-app-muted', className)}>
+      <span className={cn('inline-flex items-center gap-1 rounded-pill border border-app-border/80 bg-app-surface-muted px-2 py-0.5 font-mono text-2xs text-app-muted', className)}>
         <span>No profile</span>
       </span>
     )
@@ -32,7 +32,7 @@ export function ProfileSignatureChip({
       title={`Strategy profile: ${profileId} (${isRandom ? 'Random rotation' : selection === 'fixed' ? 'Fixed configuration' : 'Unverified selection'})`}
       className={cn(
         'inline-flex items-center gap-1.5 rounded-card font-mono font-bold tracking-tight shadow-xs transition-colors',
-        size === 'sm' ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-xs sm:text-sm',
+        size === 'sm' ? 'px-2 py-0.5 text-2xs' : 'px-2.5 py-1 text-xs sm:text-sm',
         isRandom
           ? 'border border-purple-500/40 bg-purple-500/10 text-purple-400 hover:bg-purple-500/20'
           : isTight

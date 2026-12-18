@@ -123,16 +123,16 @@ export function CommandHistoryList({
                           id={cmd.session_id}
                           truncateLength={10}
                           copyLabel="Copy session ID"
-                          codeClassName="text-[11px] text-app-muted"
+                          codeClassName="text-2xs text-app-muted"
                         />
                       ) : (
-                        <span className="font-mono text-app-muted text-[11px]">—</span>
+                        <span className="font-mono text-app-muted text-2xs">—</span>
                       )}
                     </td>
                     <td className="p-3">
-                      <Badge
+                      <Badge size="sm"
                         tone={cmd.status === 'succeeded' ? 'success' : cmd.status === 'failed' ? 'danger' : 'neutral'}
-                        className="text-[10px] capitalize font-mono"
+                        className="capitalize font-mono"
                       >
                         {cmd.status}
                       </Badge>
@@ -145,10 +145,10 @@ export function CommandHistoryList({
                         id={cmd.id}
                         truncateLength={10}
                         copyLabel="Copy command ID"
-                        codeClassName="text-[11px] text-app-muted"
+                        codeClassName="text-2xs text-app-muted"
                       />
                     </td>
-                    <td className="p-3 font-mono text-[11px] text-app-muted">
+                    <td className="p-3 font-mono text-app-muted">
                       {actorId ? (
                         <CopyableId id={actorId} truncateLength={8} copyLabel="Copy actor ID" />
                       ) : (
@@ -159,9 +159,10 @@ export function CommandHistoryList({
                       <div className="flex items-center justify-end gap-1.5">
                         {onInspectCommand && (
                           <Button
+                            size="sm"
                             variant="secondary"
                             onClick={() => onInspectCommand(cmd.id)}
-                            className="h-6 px-2 text-[10px] gap-1 font-semibold"
+                            className="gap-1 font-semibold"
                             title="Inspect receipt status details"
                           >
                             <Search size={11} />
@@ -170,9 +171,10 @@ export function CommandHistoryList({
                         )}
                         {onAuditForOperation && (
                           <Button
+                            size="sm"
                             variant="secondary"
                             onClick={() => onAuditForOperation(cmd.id)}
-                            className="h-6 px-2 text-[10px] gap-1"
+                            className="gap-1"
                             title="Filter audit log for this operation_id"
                           >
                             <FileSearch size={11} />

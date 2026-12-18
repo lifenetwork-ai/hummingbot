@@ -82,9 +82,6 @@ export function AppShell() {
         <div className="mx-auto flex h-[76px] w-full max-w-[1536px] items-center gap-1 px-3 sm:gap-2 sm:px-6 md:gap-7 md:px-8 lg:px-10">
           <Link to="/" className="flex shrink-0 items-center gap-3" aria-label="LIFE AI Market making — Go to home">
             <BrandLogo className="[&_img]:h-6 sm:[&_img]:h-7" />
-            {/* <span className="hidden border-l border-app-border pl-3 text-[10px] font-semibold uppercase tracking-[0.18em] text-app-muted sm:block">
-              Market making
-            </span> */}
           </Link>
 
           <nav hidden={auth.status !== 'authenticated'} className="hidden items-center gap-1 md:flex" aria-label="Main navigation">
@@ -123,7 +120,7 @@ export function AppShell() {
                 >
                   <span className="sr-only">Account </span>
                   <span className="sr-only sm:hidden">{auth.identity.email ?? auth.identity.id}</span>
-                  <span aria-hidden="true" className="grid h-6 w-6 place-items-center rounded-full bg-app-action/10 text-[11px] font-bold uppercase text-app-action">
+                  <span aria-hidden="true" className="grid h-6 w-6 place-items-center rounded-full bg-app-action/10 text-2xs font-bold uppercase text-app-action">
                     {auth.identity.email ? auth.identity.email[0] : 'U'}
                   </span>
                   <span
@@ -132,7 +129,7 @@ export function AppShell() {
                   >
                     {auth.identity.email ?? auth.identity.id}
                   </span>
-                  <Badge tone={auth.identity.role === 'admin' ? 'brand' : 'neutral'} className="text-[10px] px-1.5 py-0 hidden md:inline-flex">
+                  <Badge size="sm" tone={auth.identity.role === 'admin' ? 'brand' : 'neutral'} className="px-1.5 py-0 hidden md:inline-flex">
                     {auth.identity.role_label || auth.identity.role}
                   </Badge>
                   <ChevronDown
@@ -161,10 +158,10 @@ export function AppShell() {
                             {auth.identity.email ?? auth.identity.id}
                           </p>
                           <div className="mt-0.5 flex items-center gap-1.5">
-                            <Badge tone={auth.identity.role === 'admin' ? 'brand' : 'neutral'} className="text-[10px] px-1.5 py-0">
+                            <Badge size="sm" tone={auth.identity.role === 'admin' ? 'brand' : 'neutral'} className="px-1.5 py-0">
                               {auth.identity.role_label || auth.identity.role}
                             </Badge>
-                            <span className="truncate text-[11px] text-app-muted">Authorized operator</span>
+                            <span className="truncate text-2xs text-app-muted">Authorized operator</span>
                           </div>
                         </div>
                       </div>
@@ -196,7 +193,7 @@ export function AppShell() {
                             <div className={cn('font-semibold', pathname === '/admin' || pathname.startsWith('/admin/') ? 'text-app-action' : 'text-app-text')}>
                               System Administration
                             </div>
-                            <div className="text-[11px] text-app-muted">Exchange connections, accounts & audit logs</div>
+                            <div className="text-2xs text-app-muted">Exchange connections, accounts & audit logs</div>
                           </div>
                         </Link>
                       </div>
@@ -204,7 +201,7 @@ export function AppShell() {
                       <div className="my-1.5 border-t border-app-border/80" />
 
                       <div className="px-1 py-1">
-                        <div className="mb-1.5 px-2 text-[11px] font-medium text-app-muted">
+                        <div className="mb-1.5 px-2 text-2xs font-medium text-app-muted">
                           Theme
                         </div>
                         <div className="grid grid-cols-2 gap-1 rounded-button bg-app-surface-muted p-1 border border-app-border/60">
@@ -305,10 +302,10 @@ export function AppShell() {
                       </span>
                       <div className="min-w-0">
                         <p className="truncate font-semibold text-app-text">{auth.identity.email ?? auth.identity.id}</p>
-                        <p className="text-[11px] text-app-muted">Authorized operator</p>
+                        <p className="text-2xs text-app-muted">Authorized operator</p>
                       </div>
                     </div>
-                    <Badge tone={auth.identity.role === 'admin' ? 'brand' : 'neutral'} className="shrink-0 text-[10px]">
+                    <Badge size="sm" tone={auth.identity.role === 'admin' ? 'brand' : 'neutral'} className="shrink-0">
                       {auth.identity.role_label || auth.identity.role}
                     </Badge>
                   </div>
@@ -362,7 +359,7 @@ export function AppShell() {
               <nav className="grid gap-1" aria-label="Mobile navigation">
                 {auth.status === 'authenticated' && (
                   <>
-                    <div className="px-3 pt-1 pb-1 text-[11px] font-bold uppercase tracking-wider text-app-muted">
+                    <div className="px-3 pt-1 pb-1 text-2xs font-bold uppercase tracking-wider text-app-muted">
                       Operations
                     </div>
                     {operationsNavItems.map((item) => {
@@ -385,7 +382,7 @@ export function AppShell() {
                       )
                     })}
 
-                    <div className="mt-2 px-3 pt-2 pb-1 text-[11px] font-bold uppercase tracking-wider text-app-muted border-t border-app-border/60">
+                    <div className="mt-2 px-3 pt-2 pb-1 text-2xs font-bold uppercase tracking-wider text-app-muted border-t border-app-border/60">
                       Reports & Analytics
                     </div>
                     {reportNavItems.map((item) => {
@@ -408,7 +405,7 @@ export function AppShell() {
                       )
                     })}
 
-                    <div className="mt-2 px-3 pt-2 pb-1 text-[11px] font-bold uppercase tracking-wider text-app-muted border-t border-app-border/60">
+                    <div className="mt-2 px-3 pt-2 pb-1 text-2xs font-bold uppercase tracking-wider text-app-muted border-t border-app-border/60">
                       System
                     </div>
                     <Link

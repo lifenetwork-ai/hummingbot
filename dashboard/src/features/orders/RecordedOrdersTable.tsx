@@ -65,13 +65,13 @@ export function RecordedOrdersTable({
                       id={o.id}
                       truncateLength={8}
                       copyLabel="Copy order ID"
-                      codeClassName="text-[11px] text-app-muted"
+                      codeClassName="text-2xs text-app-muted"
                     />
                   </td>
                   <td className="p-3 font-semibold uppercase text-app-muted">{o.market}</td>
                   <td className="p-3 font-mono font-bold text-app-text">{o.pair}</td>
                   <td className="p-3">
-                    <Badge tone={isBuy ? 'success' : 'danger'} className="gap-0.5 text-[10px] font-bold">
+                    <Badge size="sm" tone={isBuy ? 'success' : 'danger'} className="gap-0.5 font-bold">
                       {isBuy ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
                       <span>{o.side}</span>
                     </Badge>
@@ -80,9 +80,9 @@ export function RecordedOrdersTable({
                   <td className="p-3 font-mono text-app-text">{formatPairAmount(o.amount, o.pair)}</td>
                   <td className="p-3 font-mono text-app-text">{formatPairAmount(o.recorded_remaining_amount, o.pair)}</td>
                   <td className="p-3">
-                    <Badge
+                    <Badge size="sm"
                       tone={o.status === 'FILLED' ? 'success' : o.status === 'CANCELED' ? 'neutral' : 'warning'}
-                      className="text-[10px]"
+
                     >
                       {o.status}
                     </Badge>
@@ -91,7 +91,7 @@ export function RecordedOrdersTable({
                     <button
                       type="button"
                       onClick={() => onSelectOrder(o)}
-                      className="inline-flex items-center gap-1 rounded-button bg-app-surface-muted px-2 py-1 text-[11px] font-semibold text-app-action hover:bg-app-accent/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action"
+                      className="inline-flex items-center gap-1 rounded-button bg-app-surface-muted px-2 py-1 text-2xs font-semibold text-app-action hover:bg-app-accent/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action"
                     >
                       <Eye size={12} />
                       <span>View</span>
@@ -106,7 +106,7 @@ export function RecordedOrdersTable({
 
       {nextCursor && onNextPage && (
         <div className="flex justify-center border-t border-app-border p-3">
-          <Button variant="secondary" onClick={onNextPage} disabled={isFetchingNextPage} className="h-8 px-3 text-xs gap-1">
+          <Button size="sm" variant="secondary" onClick={onNextPage} disabled={isFetchingNextPage} className="gap-1">
             <span>{isFetchingNextPage ? 'Loading...' : 'Load next page'}</span>
             <ChevronRight size={14} />
           </Button>

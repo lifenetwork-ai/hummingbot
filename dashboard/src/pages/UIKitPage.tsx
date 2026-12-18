@@ -40,8 +40,11 @@ export function UIKitPage() {
               <p className="mt-2 text-sm text-app-muted">Inter · 800/900 for headlines</p>
             </div>
             <div>
-              <h3 className="text-xl font-semibold">Section heading</h3>
-              <p className="mt-2 text-base leading-7 text-app-muted">IBM Plex Sans · body copy with a readable, generous line height.</p>
+              <h3 className="text-lg font-bold">Section title (18px · text-lg)</h3>
+              <p className="mt-1 text-base leading-6 text-app-text">Card title &amp; base body copy (16px · text-base)</p>
+              <p className="mt-1 text-sm text-app-muted">Standard buttons, tabs, inputs &amp; compact body (15px · text-sm)</p>
+              <p className="mt-1 text-xs text-app-muted">Dense tables, secondary labels, timestamps &amp; standard badges (13px · text-xs)</p>
+              <p className="mt-1 text-2xs uppercase tracking-wider text-app-muted">Micro labels, compact badges &amp; chart ticks (11px · text-2xs — hard floor)</p>
             </div>
             <div className="flex flex-wrap gap-3">
               {['bg-app-action', 'bg-app-accent', 'bg-app-success', 'bg-app-danger', 'bg-app-surface-muted'].map((color) => (
@@ -58,12 +61,14 @@ export function UIKitPage() {
             <div className="flex flex-wrap items-center gap-3">
               <Button onClick={() => setDialogOpen(true)}>Open dialog <ArrowRight size={16} /></Button>
               <Button variant="secondary">Secondary</Button>
+              <Button variant="secondary" size="sm">Compact (sm)</Button>
               <Button variant="ghost">Ghost</Button>
               <Button variant="danger">Danger</Button>
               <Button disabled>Disabled</Button>
             </div>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Badge>Neutral</Badge><Badge tone="brand">Brand</Badge><Badge tone="success">Success</Badge><Badge tone="danger">Danger</Badge>
+              <Badge size="sm" tone="neutral">Compact sm</Badge><Badge size="sm" tone="brand">Brand sm</Badge>
             </div>
             <div className="max-w-md">
               <Input label="Example input" placeholder="Enter a label" value={label} onChange={(event) => setLabel(event.target.value)} hint="Local preview only — not submitted anywhere." />

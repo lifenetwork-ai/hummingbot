@@ -66,7 +66,7 @@ export function DailyFundingChart({ series, isLoading }: DailyFundingChartProps)
             Daily Funding Payments
           </h3>
         </div>
-        <div className="flex items-center gap-3 text-[11px] text-app-muted">
+        <div className="flex items-center gap-3 text-2xs text-app-muted">
           <span className="flex items-center gap-1">
             <span className="h-2.5 w-2.5 rounded-sm bg-app-success" /> Net income (+)
           </span>
@@ -92,7 +92,7 @@ export function DailyFundingChart({ series, isLoading }: DailyFundingChartProps)
               <div className="absolute inset-x-0 bottom-6 top-6 flex flex-col justify-between pointer-events-none" aria-hidden="true">
                 <div className="border-b border-dashed border-app-border/40 w-full" />
                 <div className="border-b-2 border-app-text/40 w-full relative">
-                  <span className="absolute -left-1 -top-2.5 text-[9px] font-mono tabular-nums text-app-muted bg-app-surface px-1">0</span>
+                  <span className="absolute -left-1 -top-2.5 text-2xs font-mono tabular-nums text-app-muted bg-app-surface px-1">0</span>
                 </div>
                 <div className="border-b border-dashed border-app-border/40 w-full" />
               </div>
@@ -129,7 +129,7 @@ export function DailyFundingChart({ series, isLoading }: DailyFundingChartProps)
                             style={{ height: `${Math.max(14, magnitudePct)}%` }}
                           >
                             {magnitudePct >= 25 && (
-                              <span className="font-mono tabular-nums text-[10px] font-bold text-white tracking-tight drop-shadow-xs px-0.5 truncate">
+                              <span className="font-mono tabular-nums text-2xs font-bold text-white tracking-tight drop-shadow-xs px-0.5 truncate">
                                 {formatCompactFunding(net)}
                               </span>
                             )}
@@ -148,7 +148,7 @@ export function DailyFundingChart({ series, isLoading }: DailyFundingChartProps)
                             style={{ height: `${Math.max(14, magnitudePct)}%` }}
                           >
                             {magnitudePct >= 25 && (
-                              <span className="font-mono tabular-nums text-[10px] font-bold text-white tracking-tight drop-shadow-xs px-0.5 truncate">
+                              <span className="font-mono tabular-nums text-2xs font-bold text-white tracking-tight drop-shadow-xs px-0.5 truncate">
                                 {formatCompactFunding(net)}
                               </span>
                             )}
@@ -162,7 +162,7 @@ export function DailyFundingChart({ series, isLoading }: DailyFundingChartProps)
 
                       {/* Day Label (X-Axis) */}
                       <div className={cn(
-                        'mt-1 font-mono tabular-nums text-[11px] font-medium text-center transition-colors',
+                        'mt-1 font-mono tabular-nums text-2xs font-medium text-center transition-colors',
                         isActive ? 'text-app-action' : 'text-app-muted group-hover:text-app-text',
                       )}>
                         {formatDayLabel(d.day)}
@@ -179,9 +179,9 @@ export function DailyFundingChart({ series, isLoading }: DailyFundingChartProps)
                 <>
                   <div className="flex items-center justify-between gap-2 border-b border-app-border/60 pb-1.5 font-bold">
                     <span className="font-mono tabular-nums text-app-text">{tooltipData.day}</span>
-                    <span className="text-[10px] text-app-muted font-normal">(Perp Contract)</span>
+                    <span className="text-2xs text-app-muted font-normal">(Perp Contract)</span>
                   </div>
-                  <div className="mt-1.5 space-y-1 font-mono tabular-nums text-[11px]">
+                  <div className="mt-1.5 space-y-1 font-mono tabular-nums text-2xs">
                     <div className="flex justify-between items-center gap-2 text-app-muted">
                       <span className="flex items-center gap-1.5">
                         <span className="h-2 w-2 rounded-full bg-app-success" />

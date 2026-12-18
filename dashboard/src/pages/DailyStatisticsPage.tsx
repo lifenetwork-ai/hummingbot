@@ -35,7 +35,7 @@ export function DailyStatisticsPage() {
         <section aria-labelledby="daily-trading-report" className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 id="daily-trading-report" className="text-lg font-bold text-app-text">Daily trading report</h2>
-            <Badge tone="neutral" className="gap-1 text-xs">
+            <Badge tone="neutral" className="gap-1">
               <Globe size={13} aria-hidden="true" />
               <span>Reporting timezone: {report.reportingTimezone ?? 'Unverified'}</span>
             </Badge>

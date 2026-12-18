@@ -64,7 +64,7 @@ export function CoverageBarcode({ minutes, slotCount = 30, className }: Coverage
         ))}
       </div>
       {!hasData && (
-        <div className="mt-1 text-[10px] font-medium uppercase tracking-wider text-app-muted">NO DATA · per-minute rolling</div>
+        <div className="mt-1 text-2xs font-medium uppercase tracking-wider text-app-muted">NO DATA · per-minute rolling</div>
       )}
     </div>
   )

@@ -29,7 +29,7 @@ export function AllocationBar({ segments, caption, className, ...rest }: Allocat
 
   return (
     <div className={cn('w-full', className)} {...rest}>
-      {caption && <div className="mb-1 text-[10px] text-app-muted">{caption}</div>}
+      {caption && <div className="mb-1 text-2xs text-app-muted">{caption}</div>}
       <div
         className="flex h-4 w-full overflow-hidden rounded-pill bg-app-border/30"
         role="img"
@@ -50,7 +50,7 @@ export function AllocationBar({ segments, caption, className, ...rest }: Allocat
       </div>
       <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
         {normalized.map((segment) => (
-          <span key={`${segment.key}-legend`} className="flex items-center gap-1 text-[10px] text-app-muted">
+          <span key={`${segment.key}-legend`} className="flex items-center gap-1 text-2xs text-app-muted">
             <span className={cn('h-2 w-2 rounded-full shrink-0', segment.colorClass)} />
             <span className="truncate">{segment.label}</span>
           </span>

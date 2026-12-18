@@ -34,6 +34,7 @@ export default {
         },
       },
       fontSize: {
+        '2xs': ['0.6875rem', { lineHeight: '1rem' }],
         xs: ['0.8125rem', { lineHeight: '1.125rem' }],
         sm: ['0.9375rem', { lineHeight: '1.375rem' }],
       },

@@ -67,7 +67,7 @@ function CoverageTimeBreakdown({ market, elapsed }: { market: LiquidityMarketVie
         ))}
         {unobserved > 0 && <span className="bg-app-surface-muted/40" style={{ width: `${Math.min(100, (unobserved / elapsed) * 100)}%` }} />}
       </div>
-      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-app-muted">
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-2xs text-app-muted">
         {parts.map((part) => (
           <span key={part.key} className="inline-flex items-center gap-1.5">
             <span className={cn('h-2 w-2 rounded-full', part.color)} />
@@ -124,15 +124,15 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-baseline gap-2">
           <h3 className="text-base font-bold text-app-text">{market.pair ?? market.market}</h3>
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-app-muted">
+          <span className="text-2xs font-semibold uppercase tracking-wider text-app-muted">
             {market.market === 'spot' ? 'Spot' : 'Perp'}
           </span>
         </div>
         <div className="flex items-center gap-1.5">
-          {!orderCountsObserved && <Badge tone="neutral" className="text-[10px]">QUOTE STATE UNKNOWN</Badge>}
-          {hasConfirmedNoActiveQuotes && <Badge tone="neutral" className="text-[10px]">NO ACTIVE QUOTES</Badge>}
-          {hasConfirmedOneSidedOrders && <Badge tone="warning" className="text-[10px]">ONE-SIDED</Badge>}
-          {hasConfirmedTwoSidedQuotes && <Badge tone="success" className="text-[10px]">TWO-SIDED</Badge>}
+          {!orderCountsObserved && <Badge size="sm" tone="neutral">QUOTE STATE UNKNOWN</Badge>}
+          {hasConfirmedNoActiveQuotes && <Badge size="sm" tone="neutral">NO ACTIVE QUOTES</Badge>}
+          {hasConfirmedOneSidedOrders && <Badge size="sm" tone="warning">ONE-SIDED</Badge>}
+          {hasConfirmedTwoSidedQuotes && <Badge size="sm" tone="success">TWO-SIDED</Badge>}
         </div>
       </div>
 
@@ -147,7 +147,7 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
           </span>
           <span className="flex items-baseline gap-1.5 whitespace-nowrap">
             <span
-              className="text-[10px] uppercase tracking-wider text-app-muted cursor-help border-b border-dotted border-app-border/80"
+              className="text-2xs uppercase tracking-wider text-app-muted cursor-help border-b border-dotted border-app-border/80"
               title="Bot's own quotes spread on the exchange (not full market book)"
             >
               Own quotes
@@ -159,7 +159,7 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
               {ownSpread}
             </span>
             <span
-              className="text-[10px] text-app-muted cursor-help"
+              className="text-2xs text-app-muted cursor-help"
               title="Session policy spread target (1 bps = 0.01%)"
             >
               / {plannedSpread}
@@ -197,7 +197,7 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
           </div>
         </div>
 
-        <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-app-muted">
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-2xs text-app-muted">
           <span><span className="font-mono tabular-nums text-app-text">{market.buyOrderCount ?? '—'}</span> orders · <span className="font-mono tabular-nums text-app-text">{market.bidNotional ? formatUsdt(market.bidNotional) : '—'}</span></span>
           <span><span className="font-mono tabular-nums text-app-text">{market.sellOrderCount ?? '—'}</span> orders · <span className="font-mono tabular-nums text-app-text">{market.askNotional ? formatUsdt(market.askNotional) : '—'}</span></span>
         </div>
@@ -208,19 +208,19 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
             className="mt-2.5 rounded-card border border-app-border/40 bg-app-surface-muted/20 p-2"
             title={`Incremental own-order depth by band from mid (basis: ${market.depth.available ? market.depth.value.reference_mid : ''})`}
           >
-            <div className="mb-1.5 flex items-center justify-between text-[10px] text-app-muted">
+            <div className="mb-1.5 flex items-center justify-between text-2xs text-app-muted">
               <span
                 className="font-semibold uppercase tracking-wider cursor-help border-b border-dotted border-app-border/80"
                 title="Own order depth allocated across distance bands from mid price. Incremental = amount placed specifically within this band; Cumulative = total amount from mid up to this band."
               >
                 Depth Ladder
               </span>
-              <span className="font-mono text-[9px] text-app-muted/70">Incremental depth</span>
+              <span className="font-mono text-2xs text-app-muted/70">Incremental depth</span>
             </div>
-            <p className="mb-1.5 text-[10px] text-app-muted">
+            <p className="mb-1.5 text-xs text-app-muted">
               Value of the bot’s working orders by distance from mid price.
             </p>
-            <table className="w-full border-collapse text-[10px]" aria-label="Incremental depth by distance from mid">
+            <table className="w-full border-collapse text-xs" aria-label="Incremental depth by distance from mid">
               <thead>
                 <tr className="text-left">
                   <th scope="col" className="pb-1 font-semibold text-app-muted">Distance from mid</th>
@@ -309,7 +309,7 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
 
           {/* Inline SLA Explanation Guide (toggleable via Info button) */}
           {showSlaHelp && (
-            <div className="mt-2.5 rounded-card border border-app-border/70 bg-app-surface p-3 text-[11px] leading-relaxed shadow-sm">
+            <div className="mt-2.5 rounded-card border border-app-border/70 bg-app-surface p-3 text-2xs leading-relaxed shadow-sm">
               <div className="flex items-center justify-between pb-1.5 border-b border-app-border/40">
                 <span className="font-semibold text-app-text flex items-center gap-1.5 text-xs">
                   <Info size={13} className="text-app-action" />
@@ -318,12 +318,12 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
                 <button
                   type="button"
                   onClick={() => setShowSlaHelp(false)}
-                  className="text-[10px] text-app-muted hover:text-app-text font-medium"
+                  className="text-2xs text-app-muted hover:text-app-text font-medium"
                 >
                   Close
                 </button>
               </div>
-              <div className="mt-2 space-y-1.5 text-[10px]">
+              <div className="mt-2 space-y-1.5 text-2xs">
                 <div className="flex items-start gap-2">
                   <span className="mt-0.5 h-2 w-2 shrink-0 rounded-full bg-app-action" />
                   <div>
@@ -373,15 +373,15 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
             </div>
 
             {/* Timeline Axis / Ruler */}
-            <div className="mt-1 flex items-center justify-between text-[9px] text-app-muted">
+            <div className="mt-1 flex items-center justify-between text-2xs text-app-muted">
               <span>{market.fullWindow ? '30m ago' : 'First observed minute'}</span>
-              {market.fullWindow && <span className="text-[8px] uppercase tracking-wider text-app-muted/60">15m ago</span>}
+              {market.fullWindow && <span className="text-2xs uppercase tracking-wider text-app-muted/60">15m ago</span>}
               <span>Latest observed minute</span>
             </div>
             </> : <CoverageTimeBreakdown market={market} elapsed={elapsed} />}
 
             {/* Detailed Breakdown Legend with % and mm:ss (state definitions live in the Info toggle above) */}
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[10px]">
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-2xs">
               {/* Eligible */}
               <div className="flex items-center gap-1.5 py-0.5">
                 <span className="h-2 w-2 rounded-full bg-app-action" />
@@ -418,7 +418,7 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
           </div>
 
           {whyOpen && (
-            <div className="mt-2 space-y-1.5 border-t border-app-border/40 pt-2 text-[11px]">
+            <div className="mt-2 space-y-1.5 border-t border-app-border/40 pt-2 text-2xs">
               <p>
                 Continuous quoting gap:{' '}
                 <span className={cn('font-mono font-bold', (w.quotingAbsentSeconds ?? 0) > 60 ? 'text-app-danger' : (w.quotingAbsentSeconds ?? 0) > 20 ? 'text-app-warning' : 'text-app-text')}>
@@ -437,7 +437,7 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
         </div>
       )}
       {mode === 'operator' && market.rollingCoverageAvailable && (
-        <div className="mt-3 text-[10px] text-app-muted">
+        <div className="mt-3 text-2xs text-app-muted">
           <p>Total-time coverage {market.totalTimeCoverageFraction !== null ? `${(market.totalTimeCoverageFraction * 100).toFixed(1)}%` : '—'} · eligible coverage {market.coverageFraction !== null ? `${(market.coverageFraction * 100).toFixed(1)}%` : '—'}</p>
           {overallMet && (
             <p>Eligible {formatDuration(market.eligibleSeconds)} · restricted {formatDuration(market.restrictedSeconds)} · eligibility unknown {formatDuration(market.eligibilityUnknownSeconds)}</p>
@@ -447,7 +447,7 @@ function MarketVerdict({ market, mode }: { market: LiquidityMarketView; mode: De
           )}
         </div>
       )}
-      {mode === 'operator' && !market.rollingCoverageAvailable && <p className="mt-3 text-[10px] text-app-muted">Eligible rolling coverage data unavailable.</p>}
+      {mode === 'operator' && !market.rollingCoverageAvailable && <p className="mt-3 text-2xs text-app-muted">Eligible rolling coverage data unavailable.</p>}
     </Surface>
   )
 }

@@ -59,7 +59,7 @@ export function RiskLimitsList({ limits }: { limits: MandateLimitRow[] }) {
                 <p className="truncate text-xs font-semibold text-app-text">
                   {formatRuleIdLabel(limit.ruleId)}
                 </p>
-                <p className="truncate font-mono text-[10px] text-app-muted">
+                <p className="truncate font-mono text-2xs text-app-muted">
                   {limit.ruleId}
                 </p>
               </div>
@@ -67,7 +67,7 @@ export function RiskLimitsList({ limits }: { limits: MandateLimitRow[] }) {
                 {pct !== null ? (
                   <span
                     className={cn(
-                      'inline-block rounded px-1.5 py-0.2 font-mono text-[10px] font-bold',
+                      'inline-block rounded px-1.5 py-0.2 font-mono text-2xs font-bold',
                       isDanger
                         ? 'bg-app-danger/20 text-app-danger'
                         : isWarn
@@ -78,16 +78,16 @@ export function RiskLimitsList({ limits }: { limits: MandateLimitRow[] }) {
                     {pct}%
                   </span>
                 ) : (
-                  <span className="font-mono text-[10px] text-app-muted">—</span>
+                  <span className="font-mono text-2xs text-app-muted">—</span>
                 )}
               </div>
             </div>
 
-            <div className="mt-1.5 flex items-baseline justify-between gap-2 font-mono text-[11px]">
+            <div className="mt-1.5 flex items-baseline justify-between gap-2 font-mono text-2xs">
               <span className={cn('font-bold', isDanger ? 'text-app-danger' : isWarn ? 'text-app-warning' : 'text-app-text')}>
                 {formatRiskValueForDisplay(limit.current, limit.unit)}
               </span>
-              <span className="text-[10px] text-app-muted">
+              <span className="text-2xs text-app-muted">
                 / {formatRiskValueForDisplay(limit.limit, limit.unit)} {limit.unit}
               </span>
             </div>
@@ -130,10 +130,10 @@ export function CapitalRiskCard({ view, mode, onOpenRiskGuards }: { view: Capita
       {/* Vị thế & tồn kho */}
       <Surface className="p-4">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-app-muted">Positions &amp; inventory</h3>
+          <h3 className="text-base font-bold text-app-text">Positions &amp; inventory</h3>
           <Link
             to="/statistics"
-            className="inline-flex items-center gap-1 text-[11px] font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action rounded-xs"
+            className="inline-flex items-center gap-1 text-2xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action rounded-xs"
           >
             <span>Controller report</span>
             <ArrowUpRight aria-hidden="true" size={12} />
@@ -162,7 +162,7 @@ export function CapitalRiskCard({ view, mode, onOpenRiskGuards }: { view: Capita
                 <span className="font-semibold text-app-text">{p.market} · <span className={p.side === 'LONG' ? 'text-app-success' : 'text-app-danger'}>{p.side}</span></span>
                 <span className="font-mono text-base font-bold text-app-text">{amountDisplay ?? '—'}</span>
               </div>
-              <div className="mt-1.5 space-y-0.5 text-[11px] text-app-muted">
+              <div className="mt-1.5 space-y-0.5 text-2xs text-app-muted">
                 <p>
                   entry <span className="font-mono tabular-nums text-app-text">{entryDisplay ?? '—'}</span>
                   {markNum !== null && <> → mark <span className="font-mono tabular-nums text-app-text">{markNum}</span></>}
@@ -178,7 +178,7 @@ export function CapitalRiskCard({ view, mode, onOpenRiskGuards }: { view: Capita
               </div>
               {/* Mức dùng hạn mức tồn kho */}
               <div className="mt-2">
-                <div className="flex items-baseline justify-between text-[10px] text-app-muted">
+                <div className="flex items-baseline justify-between text-2xs text-app-muted">
                   <span>Position / side cap</span>
                   <span className="font-mono text-app-text">
                     {amountDisplay ?? '—'} / {limitDisplay ?? '—'}
@@ -197,7 +197,7 @@ export function CapitalRiskCard({ view, mode, onOpenRiskGuards }: { view: Capita
             </div>
           )
         })}
-        <div className="mt-3 space-y-1.5 border-t border-app-border/40 pt-2 text-[10px] text-app-muted">
+        <div className="mt-3 space-y-1.5 border-t border-app-border/40 pt-2 text-2xs text-app-muted">
           {c.sessionDelta.available && c.sessionDelta.value?.usdt != null && (
             <p className="flex items-center justify-between gap-1.5">
               <span>Session equity delta</span>
@@ -222,26 +222,26 @@ export function CapitalRiskCard({ view, mode, onOpenRiskGuards }: { view: Capita
       {/* Guards */}
       <Surface className="p-4">
         <div className="flex items-center justify-between">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-app-muted">Risk limits</h3>
-          <Badge tone={c.guardsSummary.status === 'ok' ? 'success' : c.guardsSummary.status === 'attention' ? 'warning' : 'danger'} className="text-[10px]">
+          <h3 className="text-base font-bold text-app-text">Risk limits</h3>
+          <Badge size="sm" tone={c.guardsSummary.status === 'ok' ? 'success' : c.guardsSummary.status === 'attention' ? 'warning' : 'danger'}>
             {c.guardsSummary.status === 'ok' ? 'STABLE' : c.guardsSummary.status === 'attention' ? 'WATCH' : 'INTERVENE'}
           </Badge>
         </div>
         <p className="mt-2 text-xs leading-relaxed text-app-text">{c.guardsSummary.headline}</p>
-        <p className="mt-1 text-[10px] text-app-muted">
+        <p className="mt-1 text-2xs text-app-muted">
           <span className="font-mono font-semibold text-app-text">{c.guardsSummary.violationCount}/{c.guardsSummary.totalCount}</span> limits touched
         </p>
         {onOpenRiskGuards && (
           <button
             type="button"
             onClick={onOpenRiskGuards}
-            className="mt-2 inline-flex min-h-[28px] items-center gap-1 text-[11px] font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+            className="mt-2 inline-flex min-h-[28px] items-center gap-1 text-2xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
           >
             Rule &amp; policy details <ArrowUpRight size={12} />
           </button>
         )}
         {mode === 'operator' && c.positions.length === 0 && (
-          <p className="mt-2 text-[10px] text-app-muted">Mark/liquidation appear once positions are observed.</p>
+          <p className="mt-2 text-2xs text-app-muted">Mark/liquidation appear once positions are observed.</p>
         )}
       </Surface>
     </div>

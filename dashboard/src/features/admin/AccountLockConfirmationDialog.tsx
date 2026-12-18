@@ -57,24 +57,24 @@ export function AccountLockConfirmationDialog({
       <div className="space-y-4 text-xs text-app-text">
         {/* Account and Status Transition Info */}
         <div className="rounded-card border border-app-border bg-app-surface-muted/50 p-3.5 space-y-2">
-          <div className="flex items-center justify-between text-app-muted text-[11px]">
+          <div className="flex items-center justify-between text-app-muted text-2xs">
             <span>Account:</span>
             <strong className="text-app-text font-mono">{account.email || account.id}</strong>
           </div>
-          <div className="flex items-center justify-between border-t border-app-border/60 pt-2 text-app-muted text-[11px]">
+          <div className="flex items-center justify-between border-t border-app-border/60 pt-2 text-app-muted text-2xs">
             <span>Current role:</span>
-            <Badge tone={isAdmin ? 'brand' : 'neutral'} className="text-[10px]">
+            <Badge size="sm" tone={isAdmin ? 'brand' : 'neutral'}>
               {ROLE_LABELS[account.role]}
             </Badge>
           </div>
           <div className="flex items-center justify-between border-t border-app-border/60 pt-2">
-            <span className="text-app-muted text-[11px]">Active status:</span>
+            <span className="text-app-muted text-2xs">Active status:</span>
             <div className="flex items-center gap-2">
-              <Badge tone={account.active ? 'success' : 'danger'} className="text-[10px]">
+              <Badge size="sm" tone={account.active ? 'success' : 'danger'}>
                 {account.active ? 'Active' : 'Suspended'}
               </Badge>
               <span className="text-app-muted">→</span>
-              <Badge tone={targetActive ? 'success' : 'danger'} className="text-[10px]">
+              <Badge size="sm" tone={targetActive ? 'success' : 'danger'}>
                 {targetActive ? 'Active' : 'Suspended'}
               </Badge>
             </div>
@@ -87,14 +87,14 @@ export function AccountLockConfirmationDialog({
             <div className="flex items-start gap-2.5">
               <ShieldAlert size={18} className="text-app-danger mt-0.5 shrink-0" />
               <div className="space-y-1">
-                <h4 className="font-bold text-app-danger">
+                <h4 className="text-sm font-bold text-app-danger">
                   {isAdmin ? 'Warning: Suspending Administrator' : 'Notice on account suspension'}
                 </h4>
                 <p className="leading-relaxed text-app-muted">
                   Suspended accounts will not be able to log in or perform any actions in the system.
                 </p>
                 {isAdmin && (
-                  <p className="text-[11px] text-app-muted">
+                  <p className="text-2xs text-app-muted">
                     Note: If this is the last active Google Administrator, the system will block this action via the Last Bound Admin guard.
                   </p>
                 )}
@@ -109,7 +109,7 @@ export function AccountLockConfirmationDialog({
             <div className="flex items-start gap-2.5">
               <Unlock size={16} className="text-app-success mt-0.5 shrink-0" />
               <div>
-                <h4 className="font-bold">Reactivate account</h4>
+                <h4 className="text-sm font-bold">Reactivate account</h4>
                 <p className="leading-relaxed text-app-muted">
                   The account will be reactivated and will be able to log in with Google OAuth under its assigned permissions.
                 </p>

@@ -51,7 +51,7 @@ export function WorkingOrdersTable({ orders, isLoading, nextCursor, isFetchingNe
                 <tr key={o.id} className="transition-colors hover:bg-app-surface-muted/30">
                   <td className="p-3">
                     {o.side ? (
-                      <Badge tone={o.side === 'BUY' ? 'success' : 'danger'} className="gap-0.5 text-[10px] font-bold">
+                      <Badge size="sm" tone={o.side === 'BUY' ? 'success' : 'danger'} className="gap-0.5 font-bold">
                         {o.side === 'BUY' ? <ArrowUpRight size={11} aria-hidden="true" /> : <ArrowDownRight size={11} aria-hidden="true" />}
                         {o.side}
                       </Badge>
@@ -59,10 +59,10 @@ export function WorkingOrdersTable({ orders, isLoading, nextCursor, isFetchingNe
                   </td>
                   <td className="p-3">
                     <div className="whitespace-nowrap font-semibold text-app-text">{o.pair} <span className="font-normal text-app-muted">· {o.market === 'spot' ? 'Spot' : 'Perpetual'}</span></div>
-                    <CopyableId id={o.id} truncateLength={8} copyLabel="Copy order ID" codeClassName="text-[11px] text-app-muted" />
+                    <CopyableId id={o.id} truncateLength={8} copyLabel="Copy order ID" codeClassName="text-2xs text-app-muted" />
                   </td>
                   <td className="p-3">
-                    <Badge tone="neutral" className="whitespace-nowrap text-[10px]">Open in bot data</Badge>
+                    <Badge size="sm" tone="neutral" className="whitespace-nowrap">Open in bot data</Badge>
                     <div className="mt-1 text-app-muted">{o.status}</div>
                   </td>
                   <td className="p-3 text-right font-mono font-bold tabular-nums text-app-text" title={o.price}>{formatPrice(o.price)}</td>
@@ -76,7 +76,7 @@ export function WorkingOrdersTable({ orders, isLoading, nextCursor, isFetchingNe
                     <button
                       type="button"
                       onClick={() => onSelectOrder(o)}
-                      className="inline-flex items-center gap-1 rounded-button bg-app-surface-muted px-2 py-1 text-[11px] font-semibold text-app-action hover:bg-app-accent/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action"
+                      className="inline-flex items-center gap-1 rounded-button bg-app-surface-muted px-2 py-1 text-2xs font-semibold text-app-action hover:bg-app-accent/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-app-action"
                     >
                       <Eye size={12} aria-hidden="true" />
                       <span>View</span>
@@ -90,7 +90,7 @@ export function WorkingOrdersTable({ orders, isLoading, nextCursor, isFetchingNe
       </table>
       {nextCursor && onNextPage && (
         <div className="flex justify-center border-t border-app-border p-3">
-          <Button variant="secondary" onClick={onNextPage} disabled={isFetchingNextPage} className="h-8 px-3 text-xs gap-1">
+          <Button size="sm" variant="secondary" onClick={onNextPage} disabled={isFetchingNextPage} className="gap-1">
             <span>{isFetchingNextPage ? 'Loading...' : 'Load more recorded orders'}</span>
           </Button>
         </div>

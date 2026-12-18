@@ -296,7 +296,7 @@ export function DailyRangeFilterBar({
                   aria-hidden="true"
                   className="h-3 w-px bg-white/35"
                 />
-                <span className="font-mono text-[11px] font-medium tabular-nums">
+                <span className="font-mono text-2xs font-medium tabular-nums">
                   {fromDay} → {toDay}
                 </span>
               </>
@@ -337,7 +337,7 @@ export function DailyRangeFilterBar({
               <div className="mb-3 flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-app-text">Custom range</p>
-                  <p className="truncate text-[11px] text-app-muted">
+                  <p className="truncate text-2xs text-app-muted">
                     Max {REPORTING_RANGE_LIMIT_DAYS} days · {reportingTimezone ?? 'Reporting timezone'}
                   </p>
                 </div>
@@ -375,7 +375,7 @@ export function DailyRangeFilterBar({
               </div>
 
               {/* Weekday Headers */}
-              <div className="mb-1 grid grid-cols-7 text-center text-[11px] font-medium text-app-muted" aria-hidden="true">
+              <div className="mb-1 grid grid-cols-7 text-center text-2xs font-medium text-app-muted" aria-hidden="true">
                 {WEEKDAY_LABELS.map((day) => (
                   <span key={day} className="py-1">{day}</span>
                 ))}
@@ -438,7 +438,7 @@ export function DailyRangeFilterBar({
               </div>
 
               {/* Compact Visual Legend */}
-              <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-app-border/70 pt-2 text-[11px] text-app-muted">
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-app-border/70 pt-2 text-2xs text-app-muted">
                 <span className="inline-flex items-center gap-1.5">
                   <span aria-hidden="true" className="h-2.5 w-2.5 rounded-sm bg-app-action" />
                   <span>From (incl.)</span>
@@ -456,7 +456,7 @@ export function DailyRangeFilterBar({
               {/* Direct Date Inputs */}
               <div className="mt-3 grid grid-cols-2 gap-2.5">
                 <div className="grid gap-1">
-                  <label htmlFor="from-day" className="text-[11px] font-medium text-app-muted">
+                  <label htmlFor="from-day" className="text-2xs font-medium text-app-muted">
                     From day (Inclusive)
                   </label>
                   <input
@@ -468,7 +468,7 @@ export function DailyRangeFilterBar({
                   />
                 </div>
                 <div className="grid gap-1">
-                  <label htmlFor="to-day" className="text-[11px] font-medium text-app-muted">
+                  <label htmlFor="to-day" className="text-2xs font-medium text-app-muted">
                     To day (Exclusive)
                   </label>
                   <input
@@ -484,11 +484,11 @@ export function DailyRangeFilterBar({
               {/* Selection Summary or Validation Alert */}
               <div className="mt-2.5 min-h-[1.25rem]">
                 {!draftValidation.valid && hasBothDraftDates ? (
-                  <p role="alert" className="text-[11px] font-medium text-app-danger">
+                  <p role="alert" className="text-2xs font-medium text-app-danger">
                     Invalid date range: {formatRangeValidationError(draftValidation)}
                   </p>
                 ) : draftSpanDays !== null ? (
-                  <p className="text-[11px] tabular-nums text-app-muted">
+                  <p className="text-2xs tabular-nums text-app-muted">
                     <span className="font-semibold text-app-text">
                       {draftSpanDays} {draftSpanDays === 1 ? 'reporting day' : 'reporting days'}
                     </span>
@@ -496,15 +496,15 @@ export function DailyRangeFilterBar({
                     <span className="font-mono">{draftFrom} → {draftTo}</span> (excl.)
                   </p>
                 ) : draftFrom && !draftTo ? (
-                  <p className="text-[11px] text-app-muted">
+                  <p className="text-2xs text-app-muted">
                     Start <span className="font-mono text-app-text">{draftFrom}</span> · pick an end day (excl.) or click again for 1 day.
                   </p>
                 ) : !draftFrom && draftTo ? (
-                  <p className="text-[11px] text-app-muted">
+                  <p className="text-2xs text-app-muted">
                     End <span className="font-mono text-app-text">{draftTo}</span> (excl.) · pick a start day (incl.).
                   </p>
                 ) : (
-                  <p className="text-[11px] text-app-muted">
+                  <p className="text-2xs text-app-muted">
                     Select a start date (inclusive) and end date (exclusive).
                   </p>
                 )}

@@ -64,12 +64,12 @@ export function FeedbackDetailsView({
         </div>
         <div className="flex items-center gap-1.5">
           {feedback?.code && (
-            <Badge tone="warning" className="text-[10px] font-mono">
+            <Badge size="sm" tone="warning" className="font-mono">
               Code: {feedback.code}
             </Badge>
           )}
           {isOutcomeUnknown && (
-            <Badge tone="danger" className="text-[10px] font-bold">
+            <Badge size="sm" tone="danger" className="font-bold">
               Outcome Unknown
             </Badge>
           )}
@@ -78,7 +78,7 @@ export function FeedbackDetailsView({
 
       {/* Outcome Unknown Critical Warning */}
       {isOutcomeUnknown && (
-        <div className="rounded border border-app-danger/30 bg-app-danger/10 p-2.5 text-[11px] text-app-danger space-y-1">
+        <div className="rounded border border-app-danger/30 bg-app-danger/10 p-2.5 text-xs text-app-danger space-y-1">
           <strong>Outcome Unknown Warning:</strong>
           <p>
             Request encountered network failure or timeout prior to receiving acknowledgment. The operation may have completed on the backend. Do not create and submit a new mutation with a new idempotency key without reconciling the previous receipt first.
@@ -88,11 +88,11 @@ export function FeedbackDetailsView({
 
       {/* Guidance Description */}
       <div className="space-y-1 text-app-text">
-        <p className="font-semibold text-[11px]">
+        <p className="font-semibold text-xs">
           Guidance: <span className="font-normal">{retryDescription}</span>
         </p>
         {feedback?.retryAt && (
-          <p className="text-[10px] text-app-muted">
+          <p className="text-xs text-app-muted">
             Retry available at: {new Date(feedback.retryAt).toLocaleString()}
           </p>
         )}
@@ -101,12 +101,12 @@ export function FeedbackDetailsView({
       {/* Global unmapped or readonly fields errors */}
       {globalFields.length > 0 && (
         <div className="rounded border border-app-border/70 bg-app-surface p-2.5 space-y-1">
-          <span className="font-semibold text-[11px] text-app-text block">
+          <span className="font-semibold text-xs text-app-text block">
             Global / Read-only Fields Errors:
           </span>
           <ul className="space-y-1">
             {globalFields.map((field, idx) => (
-              <li key={idx} className="font-mono text-[10px] text-app-danger flex items-baseline gap-1.5">
+              <li key={idx} className="font-mono text-xs text-app-danger flex items-baseline gap-1.5">
                 <span className="font-semibold text-app-text">{field.path}:</span>
                 <span>{field.code}</span>
               </li>
@@ -120,10 +120,11 @@ export function FeedbackDetailsView({
         <div className="flex flex-wrap gap-2">
           {onRetry && (retry === 'same_request' || retry === 'wait') && (
             <Button
+              size="sm"
               variant="secondary"
               onClick={onRetry}
               disabled={feedback?.retryAt !== null && feedback?.retryAt !== undefined && now < feedback.retryAt}
-              className="h-7 px-2.5 text-xs gap-1 font-bold"
+              className="gap-1 font-bold"
             >
               <RotateCcw size={12} />
               <span>Retry with same request</span>
@@ -131,9 +132,10 @@ export function FeedbackDetailsView({
           )}
           {onRefresh && (
             <Button
+              size="sm"
               variant="secondary"
               onClick={onRefresh}
-              className="h-7 px-2.5 text-xs gap-1"
+              className="gap-1"
             >
               <RefreshCw size={12} />
               <span>Refresh state</span>
@@ -141,9 +143,10 @@ export function FeedbackDetailsView({
           )}
           {onReview && (
             <Button
+              size="sm"
               variant="secondary"
               onClick={onReview}
-              className="h-7 px-2.5 text-xs gap-1"
+              className="gap-1"
             >
               <HelpCircle size={12} />
               <span>Review request</span>
@@ -155,7 +158,7 @@ export function FeedbackDetailsView({
         <button
           type="button"
           onClick={() => setShowDiagnostics((prev) => !prev)}
-          className="inline-flex items-center gap-1 text-[11px] font-semibold text-app-muted hover:text-app-text"
+          className="inline-flex items-center gap-1 text-2xs font-semibold text-app-muted hover:text-app-text"
         >
           {showDiagnostics ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <span>{showDiagnostics ? 'Hide diagnostics details' : 'Show diagnostics details'}</span>
@@ -164,7 +167,7 @@ export function FeedbackDetailsView({
 
       {/* Diagnostics Panel */}
       {showDiagnostics && (
-        <div className="rounded border border-app-border/80 bg-app-surface p-3 text-[11px] font-mono space-y-2 mt-2">
+        <div className="rounded border border-app-border/80 bg-app-surface p-3 text-2xs font-mono space-y-2 mt-2">
           <div className="flex items-center justify-between">
             <span className="text-app-muted">Request ID:</span>
             {hasRequestId && feedback?.requestId ? (

@@ -25,7 +25,7 @@ export function CurrentOperation({ status, markets, observedAt, onQuoteDetails, 
   return (
     <Surface className="p-4 sm:p-5" role="region" aria-labelledby="current-operation-heading">
       <div className="flex flex-wrap items-center gap-3">
-        <h2 id="current-operation-heading" className="text-base font-bold text-app-text">Current operation</h2>
+        <h2 id="current-operation-heading" className="text-lg font-bold text-app-text">Current operation</h2>
         <Badge tone={status === 'RUNNING' ? 'success' : status === 'HALTED' ? 'danger' : 'neutral'}>
           {statusLabels[status]}
         </Badge>
@@ -39,7 +39,7 @@ export function CurrentOperation({ status, markets, observedAt, onQuoteDetails, 
         return (
           <div key={market.market} className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-app-border pt-3">
             <div className="min-w-36">
-              <h3 className="text-sm font-bold text-app-text">{label}</h3>
+              <h3 className="text-base font-bold text-app-text">{label}</h3>
               {observedAt && <time dateTime={observedAt} className="text-xs text-app-muted">
                 {fresh ? 'Observed at' : 'Last snapshot at'} {new Date(observedAt).toLocaleTimeString('en-GB')}
               </time>}

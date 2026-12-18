@@ -19,7 +19,7 @@ export interface BackendGapChipProps {
 export function BackendGapChip({ detail, label = 'NO DATA', className }: BackendGapChipProps) {
   return (
     <span title={detail} className={className}>
-      <Badge tone="neutral" className="gap-1 text-[9px] text-app-muted">
+      <Badge size="sm" tone="neutral" className="gap-1 text-app-muted">
         <span>{label}</span>
         <Info size={10} className="shrink-0 opacity-70" aria-hidden="true" />
       </Badge>

@@ -167,12 +167,12 @@ function FiltersHeader({ title, activeCount, onReset }: { title: string; activeC
         <Filter size={13} className="text-app-action" />
         <span>{title}</span>
         {activeCount > 0 && (
-          <Badge tone="brand" className="ml-1 px-2 py-0.5 text-[10px]">
+          <Badge size="sm" tone="brand" className="ml-1">
             {activeCount} active
           </Badge>
         )}
       </span>
-      <Button variant="secondary" onClick={onReset} className="h-7 px-2.5 text-[11px] gap-1.5">
+      <Button size="sm" variant="secondary" onClick={onReset} className="gap-1.5">
         <RotateCcw size={11} />
         <span>{activeCount > 0 ? `Reset (${activeCount})` : 'Reset filters'}</span>
       </Button>
@@ -437,7 +437,7 @@ function AuditFiltersBar({
 
       {/* Quick time range: segmented control with a persistent active state */}
       <div className="flex flex-wrap items-center gap-2 pb-1">
-        <span className="text-[11px] font-medium text-app-muted flex items-center gap-1">
+        <span className="text-2xs font-medium text-app-muted flex items-center gap-1">
           <Clock size={12} />
           <span>Time range</span>
         </span>
@@ -462,7 +462,7 @@ function AuditFiltersBar({
                 aria-pressed={isActive}
                 onClick={() => applyPreset(seg.id)}
                 className={cn(
-                  'flex h-8 items-center border-r border-app-border px-3 text-[11px] font-medium transition-colors last:border-r-0',
+                  'flex h-8 items-center border-r border-app-border px-3 text-2xs font-medium transition-colors last:border-r-0',
                   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action focus-visible:ring-inset',
                   isActive
                     ? 'bg-app-action text-white'
@@ -475,7 +475,7 @@ function AuditFiltersBar({
           })}
         </div>
         {timeRange === 'custom' && (
-          <Badge tone="neutral" className="px-2 py-0.5 text-[10px]">
+          <Badge size="sm" tone="neutral">
             Custom range
           </Badge>
         )}
@@ -574,15 +574,16 @@ function AuditFiltersBar({
       {/* Advanced filters: collapsed unless one is set */}
       <div>
         <Button
+          size="sm"
           variant="ghost"
           aria-expanded={showAdvanced}
           onClick={() => setShowAdvanced((v) => !v)}
-          className="h-8 px-2 text-[11px] gap-1.5"
+          className="px-2 gap-1.5"
         >
           {showAdvanced ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           <span>{showAdvanced ? 'Hide filters' : 'More filters'}</span>
           {advancedActiveCount > 0 && (
-            <Badge tone="brand" className="px-1.5 py-0 text-[10px]">
+            <Badge size="sm" tone="brand" className="px-1.5 py-0">
               {advancedActiveCount}
             </Badge>
           )}

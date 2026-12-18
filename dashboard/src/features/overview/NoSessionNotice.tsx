@@ -22,7 +22,7 @@ export function NoSessionNotice({ status, className }: NoSessionNoticeProps) {
       <div className="flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
-            <h2 className="text-base font-bold text-app-text">No session has been started yet</h2>
+            <h2 className="text-lg font-bold text-app-text">No session has been started yet</h2>
             <Badge tone="neutral">STOPPED</Badge>
           </div>
           <p className="text-sm text-app-muted">

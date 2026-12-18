@@ -144,9 +144,10 @@ export function AccountsManagementView({
         </div>
 
         <Button
+          size="sm"
           variant="primary"
           onClick={() => setShowAddForm((s) => !s)}
-          className="h-8 px-3 text-xs gap-1.5 font-bold self-start sm:self-auto"
+          className="gap-1.5 font-bold self-start sm:self-auto"
         >
           <Plus size={14} />
           <span>Add Google Account</span>
@@ -219,10 +220,10 @@ export function AccountsManagementView({
           )}
 
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" type="button" onClick={() => setShowAddForm(false)} className="h-8 px-3 text-xs">
+            <Button size="sm" variant="secondary" type="button" onClick={() => setShowAddForm(false)}>
               Cancel
             </Button>
-            <Button variant="primary" type="submit" disabled={isSubmitting} className="h-8 px-3 text-xs font-bold">
+            <Button size="sm" variant="primary" type="submit" disabled={isSubmitting} className="font-bold">
               {isSubmitting ? 'Adding...' : 'Confirm Authorization'}
             </Button>
           </div>
@@ -310,15 +311,16 @@ export function AccountsManagementView({
                       )}
                   </td>
                   <td className="p-3">
-                    <Badge tone={acc.active ? 'success' : 'danger'} className="text-[10px]">
+                    <Badge size="sm" tone={acc.active ? 'success' : 'danger'}>
                       {acc.active ? 'Active' : 'Suspended'} · {acc.bound ? 'Bound to Google' : 'Invitation'}
                     </Badge>
                   </td>
                   <td className="p-3">
                     {onChangeAccount ? (
                       <Button
+                        size="sm"
                         variant={acc.active ? 'secondary' : 'primary'}
-                        className="h-7 px-2.5 text-xs font-medium"
+                        className="font-medium"
                         disabled={isSubmitting}
                         onClick={() => handleRequestStatusChange(acc, !acc.active)}
                       >
@@ -349,7 +351,7 @@ export function AccountsManagementView({
 
       {hasMore && onLoadMore && (
         <div className="mt-4 flex justify-center">
-          <Button variant="secondary" onClick={onLoadMore} disabled={isLoading} className="h-8 px-3 text-xs gap-1">
+          <Button size="sm" variant="secondary" onClick={onLoadMore} disabled={isLoading} className="gap-1">
             <span>{isLoading ? 'Loading...' : 'Load more accounts'}</span>
             <ChevronRight size={14} />
           </Button>

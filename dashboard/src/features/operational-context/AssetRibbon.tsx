@@ -15,10 +15,10 @@ export function AssetRibbon() {
           {account.balances.map(balance => <span key={balance.currency} className="inline-flex items-center gap-2">
             <span className="text-app-muted">Available {balance.currency}:</span><span className="font-mono font-bold" title={balance.available ?? undefined}>{formatAssetAmount(balance.available, balance.currency)}</span>
           </span>)}
-          {account.observation !== 'fresh' && <span className="text-[10px] text-app-muted">({account.observation})</span>}
+          {account.observation !== 'fresh' && <span className="text-2xs text-app-muted">({account.observation})</span>}
         </div>)}
       </div>
-      <Badge tone={model.riskState === 'blocked' ? 'danger' : 'neutral'} className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px]">
+      <Badge size="sm" tone={model.riskState === 'blocked' ? 'danger' : 'neutral'} className="inline-flex items-center gap-1">
         {model.riskState === 'blocked' ? <AlertTriangle size={10} /> : <ShieldCheck size={10} />}
         {model.riskState === 'blocked' ? 'Risk: Blocked' : model.riskState === 'no_reported_blocker' ? 'No reported blockers' : 'Capital guards: Unverified'}
       </Badge>

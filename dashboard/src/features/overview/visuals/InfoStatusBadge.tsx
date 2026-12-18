@@ -20,7 +20,8 @@ export function InfoStatusBadge({ label, tone = 'neutral', detail, className }: 
     <span title={detail} className="inline-flex">
     <Badge
       tone={tone}
-      className={cn('gap-1 text-[10px]', className)}
+      size="sm"
+      className={cn('gap-1', className)}
     >
       <span>{label}</span>
       {detail && <Info size={11} className="shrink-0 opacity-70" aria-hidden="true" />}

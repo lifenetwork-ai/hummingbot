@@ -83,7 +83,7 @@ export const DateTimeInput = forwardRef<HTMLInputElement, DateTimeInputProps>(fu
           <button
             type="button"
             onClick={handleClear}
-            className="text-[10px] text-app-muted hover:text-app-action transition-colors flex items-center gap-0.5"
+            className="text-2xs text-app-muted hover:text-app-action transition-colors flex items-center gap-0.5"
             title={`Clear ${label}`}
           >
             <X size={10} />

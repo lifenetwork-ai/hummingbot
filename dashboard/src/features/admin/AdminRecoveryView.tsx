@@ -142,12 +142,12 @@ export function AdminRecoveryView({
           Backend is not in a HALT state requiring generic recovery. Recovery operations only restore ledger state; they do not automatically start trading.
         </p>
         <div className="mt-4 flex flex-wrap justify-center gap-2">
-          <Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => { void onRefresh() }}>
+          <Button size="sm" variant="secondary" onClick={() => { void onRefresh() }}>
             Refresh status
           </Button>
-          <Button
+          <Button size="sm"
             variant="secondary"
-            className="h-8 px-3 text-xs gap-1.5"
+            className="gap-1.5"
             onClick={() => setScopeMode('scoped')}
           >
             <Tag size={13} />
@@ -179,11 +179,11 @@ export function AdminRecoveryView({
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Badge tone={recovered ? 'success' : halted ? 'danger' : isScoped ? 'brand' : 'neutral'} className="text-xs">
+          <Badge tone={recovered ? 'success' : halted ? 'danger' : isScoped ? 'brand' : 'neutral'}>
             {recovered ? 'Recovered' : presentation.waitingForShutdown ? 'Waiting' : halted ? 'HALT' : isScoped ? 'Scoped' : 'Observation'}
           </Badge>
           {activeOperation && (
-            <Badge tone="brand" className="text-xs">
+            <Badge tone="brand">
               {activeOperation.status} · {stage}
             </Badge>
           )}
@@ -213,8 +213,8 @@ export function AdminRecoveryView({
               <RefreshCw size={14} /> Automatic order recovery {presentation.active ? 'in progress' : 'reported'}
             </h4>
             <div className="flex flex-wrap gap-2">
-              <Badge tone={presentation.active ? 'brand' : 'neutral'} className="text-[11px]">{automatic.phase}</Badge>
-              <Badge tone={presentation.observation === 'fresh' ? 'success' : presentation.observation === 'stale' ? 'warning' : 'neutral'} className="text-[11px]">
+              <Badge size="sm" tone={presentation.active ? 'brand' : 'neutral'}>{automatic.phase}</Badge>
+              <Badge size="sm" tone={presentation.observation === 'fresh' ? 'success' : presentation.observation === 'stale' ? 'warning' : 'neutral'}>
                 {presentation.observation === 'fresh' ? 'Live observation' : presentation.observation === 'stale' ? 'Stale observation' : 'Observation unknown'}
               </Badge>
             </div>
@@ -224,7 +224,7 @@ export function AdminRecoveryView({
             Automatic reconciliation verifies uncertain orders and rechecks current admission conditions before allowing trading.
             {presentation.operatorRequired && <span className="font-semibold text-app-warning"> Operator investigation is required — contact support; do not discard the uncertain reservation.</span>}
           </p>
-          <dl className="mt-2 grid gap-1 font-mono text-[11px] text-app-muted sm:grid-cols-2">
+          <dl className="mt-2 grid gap-1 font-mono text-2xs text-app-muted sm:grid-cols-2">
             {presentation.reasonCode !== null && <div>reason_code: <span className="text-app-text">{presentation.reasonCode}</span></div>}
             {presentation.orderId !== null && <div>order_id: <span className="text-app-text">{presentation.orderId}</span></div>}
             {presentation.startedAt !== null && <div>started_at: <span className="text-app-text">{new Date(presentation.startedAt).toLocaleString('en-US')}</span></div>}
@@ -274,7 +274,7 @@ export function AdminRecoveryView({
               <p className="mt-1 leading-relaxed">
                 Receipt reports recovery, but repair proof is incomplete for the selected order IDs. Trading remains stopped. Refresh status to re-verify.
               </p>
-              <Button variant="secondary" className="mt-3 h-7 px-2.5 text-xs" onClick={() => { void onRefresh() }}>
+              <Button size="sm" variant="secondary" className="mt-3" onClick={() => { void onRefresh() }}>
                 Refresh status
               </Button>
             </div>
@@ -313,7 +313,7 @@ export function AdminRecoveryView({
               <li key={`${blocker.code}-${index}`} className="rounded-button border border-app-border/70 bg-app-surface p-2.5">
                 <span className="font-mono font-bold text-app-danger">{blocker.code}</span>
                 {blocker.code === 'recovery_risk_stop' && (
-                  <p className="mt-1 text-[11px] font-medium text-app-warning">
+                  <p className="mt-1 text-2xs font-medium text-app-warning">
                     A valid drawdown breach is a risk stop, not checkpoint corruption. Recover stays disabled — this API does not
                     reset risk limits, PnL peaks or stop latches.
                   </p>
@@ -333,7 +333,7 @@ export function AdminRecoveryView({
       {/* Verification details from server, presented per the server-selected proof scope */}
       {activeOperation?.verification && (
         <div className="mt-4 space-y-1.5">
-          <span className="text-[11px] font-semibold text-app-text">Server Verification Results:</span>
+          <span className="text-2xs font-semibold text-app-text">Server Verification Results:</span>
           <div className="rounded-card border border-app-border bg-app-surface-muted/40 p-3 text-xs">
             <p className="text-app-text">
               Proof scope:{' '}
@@ -351,12 +351,12 @@ export function AdminRecoveryView({
                 </span>
               )}
             </p>
-            <dl className="mt-2 grid gap-1 font-mono text-[11px] text-app-muted sm:grid-cols-2">
+            <dl className="mt-2 grid gap-1 font-mono text-2xs text-app-muted sm:grid-cols-2">
               <div>orders_checked: <span className="text-app-text">{verification.ordersChecked ?? '—'}</span></div>
               <div>fills_checked: <span className="text-app-text">{verification.fillsChecked ?? '—'}</span></div>
             </dl>
             {verification.ordersCheckedMeaning === 'no_historical_per_order_reads' && (
-              <p className="mt-1.5 text-[11px] text-app-muted">
+              <p className="mt-1.5 text-2xs text-app-muted">
                 orders_checked = 0 means no historical per-order REST reads were needed on this route — the exchange account is still
                 verified against the checkpoint journal. It does not mean the account was left unchecked.
               </p>
@@ -383,7 +383,7 @@ export function AdminRecoveryView({
             <h4 className="font-heavy text-sm font-bold text-app-text">
               Proposed Ledger Repairs Comparison (Before / After)
             </h4>
-            <span className="text-[10px] text-app-muted">All 7 audit fields</span>
+            <span className="text-2xs text-app-muted">All 7 audit fields</span>
           </div>
 
           {comparisonItems.map((repair) => (
@@ -394,7 +394,7 @@ export function AdminRecoveryView({
                   <span className="ml-2 text-xs text-app-muted uppercase font-mono">({repair.connector})</span>
                   <span className="ml-2 text-xs text-app-muted">· Controller: <code className="text-app-text">{repair.controllerId}</code></span>
                 </div>
-                <div className="text-[11px] text-app-muted">
+                <div className="text-2xs text-app-muted">
                   Valuation Basis: <strong className="text-app-text font-mono">{repair.valuationBasis}</strong>
                 </div>
               </div>
@@ -414,10 +414,10 @@ export function AdminRecoveryView({
                         {row.label} ({row.field})
                       </td>
                       <td className="p-2.5 text-app-muted">
-                        {row.before ?? '—'} <span className="text-[10px] text-app-muted/80">{row.unit}</span>
+                        {row.before ?? '—'} <span className="text-2xs text-app-muted/80">{row.unit}</span>
                       </td>
                       <td className="p-2.5 font-bold text-app-action">
-                        {row.after ?? '—'} <span className="text-[10px] text-app-muted/80">{row.unit}</span>
+                        {row.after ?? '—'} <span className="text-2xs text-app-muted/80">{row.unit}</span>
                       </td>
                     </tr>
                   ))}
@@ -425,7 +425,7 @@ export function AdminRecoveryView({
               </table>
 
               {/* Logic explanation notice */}
-              <div className="bg-app-surface-muted/30 p-2.5 border-t border-app-border/60 text-[11px] text-app-muted space-y-1">
+              <div className="bg-app-surface-muted/30 p-2.5 border-t border-app-border/60 text-2xs text-app-muted space-y-1">
                 <div className="flex items-start gap-1.5">
                   <Info size={13} className="shrink-0 mt-0.5 text-app-action" />
                   <p className="leading-relaxed">
@@ -433,7 +433,7 @@ export function AdminRecoveryView({
                     {repair.explanation}
                   </p>
                 </div>
-                <p className="text-[10px] text-app-muted pl-4">
+                <p className="text-2xs text-app-muted pl-4">
                   Note: Reconstructed PnL of 0 does not imply refund or live PnL = 0. Live positions and actual PnL are separate exchange data feeds, not mixed into this ledger comparison.
                 </p>
               </div>
@@ -477,21 +477,22 @@ export function AdminRecoveryView({
       {/* Action Buttons */}
       <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-app-border/70 pt-4">
         <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={() => { void onRefresh() }} className="h-8 px-3 text-xs">
+          <Button size="sm" variant="secondary" onClick={() => { void onRefresh() }}>
             Refresh status
           </Button>
           {isCheckUnknown && (
-            <Button variant="secondary" onClick={() => { void onRetryCheck() }} disabled={presentation.waitingForShutdown || isChecking || isResetting} className="h-8 px-3 text-xs">
+            <Button size="sm" variant="secondary" onClick={() => { void onRetryCheck() }} disabled={presentation.waitingForShutdown || isChecking || isResetting}>
               Retry same Check
             </Button>
           )}
           <Button
+            size="sm"
             variant="secondary"
             onClick={() => { void onCheckRecovery() }}
             disabled={isCheckDisabled}
             title={checkLockReason}
             aria-describedby={isScopedMissingIds ? 'check-recovery-guidance' : undefined}
-            className="h-8 px-3 text-xs gap-1.5 font-bold"
+            className="gap-1.5 font-bold"
           >
             {isChecking ? (
               <>
@@ -514,17 +515,18 @@ export function AdminRecoveryView({
 
         <div className="flex gap-2">
           {isResetUnknown && (
-            <Button variant="secondary" onClick={() => { void onRetryReset() }} disabled={presentation.waitingForShutdown || isChecking || isResetting} className="h-8 px-3 text-xs">
+            <Button size="sm" variant="secondary" onClick={() => { void onRetryReset() }} disabled={presentation.waitingForShutdown || isChecking || isResetting}>
               Retry same Reset
             </Button>
           )}
           {stage === 'review_required' && (
             <Button
+              size="sm"
               variant="danger"
               disabled={presentation.waitingForShutdown || !reviewDecision.allowed || isChecking || isResetting || !previewValid}
               title={!previewValid ? 'Preview expired — run new Check' : reviewDecision.reason ?? (reviewDecision.allowed ? undefined : 'Reset unavailable')}
               onClick={() => setResetDialogOpen(true)}
-              className="h-8 px-3 text-xs font-bold"
+              className="font-bold"
             >
               {isResetting ? (
                 <>

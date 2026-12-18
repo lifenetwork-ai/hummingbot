@@ -1,8 +1,11 @@
 import type { HTMLAttributes, PropsWithChildren } from 'react'
 import { cn } from '../utils/cn'
 
+export type BadgeSize = 'sm' | 'md'
+
 export type BadgeProps = PropsWithChildren<HTMLAttributes<HTMLSpanElement> & {
   tone?: 'neutral' | 'brand' | 'success' | 'danger' | 'warning'
+  size?: BadgeSize
   className?: string
 }>
 
@@ -14,9 +17,14 @@ const styles = {
   warning: 'border-app-warning/25 bg-app-warning/10 text-app-warning',
 } as const
 
-export function Badge({ tone = 'neutral', className, children, ...rest }: BadgeProps) {
+const sizes: Record<BadgeSize, string> = {
+  sm: 'px-2 py-0.5 text-2xs',
+  md: 'px-3 py-1 text-xs',
+}
+
+export function Badge({ tone = 'neutral', size = 'md', className, children, ...rest }: BadgeProps) {
   return (
-    <span className={cn('inline-flex items-center rounded-pill border px-3 py-1 text-xs font-semibold', styles[tone], className)} {...rest}>
+    <span className={cn('inline-flex items-center rounded-pill border font-semibold', sizes[size], styles[tone], className)} {...rest}>
       {children}
     </span>
   )

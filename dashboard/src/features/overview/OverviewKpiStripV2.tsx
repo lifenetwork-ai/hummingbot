@@ -14,7 +14,7 @@ function KpiTile({ label, tooltip, className, children }: { label: string; toolt
   return (
     <Surface className={cn('p-3.5 sm:p-4', className)}>
       <div className="flex items-center gap-1.5">
-        <span className="text-[11px] font-medium uppercase tracking-wider text-app-muted">{label}</span>
+        <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">{label}</span>
         {tooltip && (
           <span className="cursor-help text-app-muted/70 hover:text-app-text" title={tooltip}>
             <Info size={11} aria-hidden="true" />
@@ -70,10 +70,10 @@ function MetricRow({
 }) {
   const content = (
     <>
-      <span className="min-w-0 shrink text-[11px] font-medium uppercase tracking-wider text-app-muted">{label}</span>
+      <span className="min-w-0 shrink text-2xs font-medium uppercase tracking-wider text-app-muted">{label}</span>
       <span className="flex min-w-0 flex-wrap items-baseline gap-1.5 font-mono">
         {children}
-        <span className="text-[10px] font-normal text-app-muted">/ {target}</span>
+        <span className="text-2xs font-normal text-app-muted">/ {target}</span>
       </span>
     </>
   )
@@ -146,7 +146,7 @@ export function OverviewKpiStripV2({
                   {formatAmount(m.spreadActualBps, 2)}
                 </BigValue>
                 {m.spreadActualBps !== null && (
-                  <span className="text-[10px] font-normal text-app-muted cursor-help" title="Basis points (1 bps = 0.01% = 0.0001)">bps</span>
+                  <span className="text-2xs font-normal text-app-muted cursor-help" title="Basis points (1 bps = 0.01% = 0.0001)">bps</span>
                 )}
               </MetricRow>
             )
@@ -179,7 +179,7 @@ export function OverviewKpiStripV2({
             return (
               <div key={m.market} className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-app-muted">{m.market === 'spot' ? 'Spot' : 'Perp'}</span>
+                  <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">{m.market === 'spot' ? 'Spot' : 'Perp'}</span>
                   <button type="button" onClick={() => scrollToAndFlash(`market-card-${m.market}`)} className="text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action rounded">
                     {collecting ? (
                       <span className="text-sm font-semibold tabular-nums text-app-text">Collecting {Math.floor(m.why.elapsedSeconds / 60)} / 30 min</span>
@@ -193,7 +193,7 @@ export function OverviewKpiStripV2({
                     <div className="h-1.5 overflow-hidden rounded-full bg-app-surface-muted" role="progressbar" aria-label={`${m.market === 'spot' ? 'Spot' : 'Perp'} coverage window`} aria-valuemin={0} aria-valuemax={30} aria-valuenow={Math.min(30, Math.floor(m.why.elapsedSeconds / 60))}>
                       <div className="h-full rounded-full bg-app-action" style={{ width: `${Math.min(100, Math.max(0, m.why.elapsedSeconds / 18))}%` }} />
                     </div>
-                    <p className="text-right text-[11px] text-app-muted">{m.coverageFraction === null ? 'Coverage pending' : `Provisional ${(m.coverageFraction * 100).toFixed(1)}%`} · target {targetLabel}</p>
+                    <p className="text-right text-2xs text-app-muted">{m.coverageFraction === null ? 'Coverage pending' : `Provisional ${(m.coverageFraction * 100).toFixed(1)}%`} · target {targetLabel}</p>
                   </>
                 )}
                 {gap !== null && (

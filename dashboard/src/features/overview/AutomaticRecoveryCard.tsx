@@ -70,13 +70,13 @@ export function AutomaticRecoveryCard({ presentation, className }: { presentatio
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex items-center gap-2">
           {active ? <RefreshCw size={16} className="animate-spin text-app-action" aria-hidden="true" /> : <ShieldCheck size={16} className="text-app-muted" aria-hidden="true" />}
-          <h3 className="text-sm font-bold text-app-text">Automatic order recovery</h3>
+          <h3 className="text-base font-bold text-app-text">Automatic order recovery</h3>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Badge tone={operatorRequired ? 'warning' : active ? 'brand' : 'neutral'} className="text-[11px]">
+          <Badge size="sm" tone={operatorRequired ? 'warning' : active ? 'brand' : 'neutral'}>
             {phaseLabel?.title ?? phase ?? 'phase unknown'}
           </Badge>
-          <Badge tone={observation === 'fresh' ? 'success' : observation === 'stale' ? 'warning' : 'neutral'} className="text-[11px]">
+          <Badge size="sm" tone={observation === 'fresh' ? 'success' : observation === 'stale' ? 'warning' : 'neutral'}>
             {OBSERVATION_LABELS[observation] ?? observation}
           </Badge>
         </div>
@@ -115,7 +115,7 @@ export function AutomaticRecoveryCard({ presentation, className }: { presentatio
           <div className="rounded-card border border-app-border bg-app-surface-muted/30 p-2.5">
             <dt className="text-app-muted">Orders held for verification</dt>
             <dd className="mt-0.5 font-mono text-sm font-bold text-app-text">{quarantinedOrders ?? '—'}</dd>
-            <p className="mt-1 text-[10px] text-app-muted">Held back from new risk, not cancelled or lost.</p>
+            <p className="mt-1 text-2xs text-app-muted">Held back from new risk, not cancelled or lost.</p>
           </div>
           <div className="rounded-card border border-app-border bg-app-surface-muted/30 p-2.5">
             <dt className="text-app-muted">Capital reserved (worst case)</dt>
@@ -123,16 +123,16 @@ export function AutomaticRecoveryCard({ presentation, className }: { presentatio
               {reservedQuote !== null ? `≈ ${reservedQuote} USDT` : '—'}
             </dd>
             {reservedBaseEntries.length > 0 && (
-              <p className="mt-1 font-mono text-[10px] text-app-muted">
+              <p className="mt-1 font-mono text-2xs text-app-muted">
                 {reservedBaseEntries.map(([asset, amount]) => `${amount} ${asset}`).join(' · ')}
               </p>
             )}
-            <p className="mt-1 text-[10px] text-app-muted">Reserved until the order outcome is verified — not spendable, not lost.</p>
+            <p className="mt-1 text-2xs text-app-muted">Reserved until the order outcome is verified — not spendable, not lost.</p>
           </div>
         </dl>
       )}
 
-      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-app-muted">
+      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-2xs text-app-muted">
         {startedAt !== null && <span>Started: <span className="font-mono text-app-text">{formatTime(startedAt) ?? '—'}</span></span>}
         {lastProgressAt !== null && <span>Last progress: <span className="font-mono text-app-text">{formatTime(lastProgressAt) ?? '—'}</span></span>}
         {retryAt !== null && <span>Next automatic retry: <span className="font-mono text-app-text">{formatTime(retryAt) ?? '—'}</span></span>}

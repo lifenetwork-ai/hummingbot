@@ -125,15 +125,15 @@ export function SecurityAuditView({
                     )}
                   </td>
                   <td className="p-3">
-                    <Badge tone="neutral" className="text-[10px] font-mono">
+                    <Badge size="sm" tone="neutral" className="font-mono">
                       {entry.action}
                     </Badge>
                     <RecoveryDetails entry={entry} />
                   </td>
                   <td className="p-3">
-                    <Badge
+                    <Badge size="sm"
                       tone={['success', 'succeeded'].includes(entry.outcome) ? 'success' : ['denied', 'failure', 'failed'].includes(entry.outcome) ? 'danger' : 'neutral'}
-                      className="text-[10px] font-mono capitalize"
+                      className="font-mono capitalize"
                     >
                       {entry.outcome ?? '—'}
                     </Badge>

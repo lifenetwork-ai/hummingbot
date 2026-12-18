@@ -92,7 +92,7 @@ export function BalanceChangesTab({ scope }: { scope?: BalanceChangesScope }) {
             }</p>}
           {current.rows.length > 0 && (
             <div className="overflow-x-auto rounded-button border border-app-border">
-              <table aria-label="Cash balance changes by asset" className="w-full text-left text-sm">
+              <table aria-label="Cash balance changes by asset" className="w-full text-left text-xs">
                 <thead className="bg-app-surface-muted text-xs text-app-muted">
                   <tr>{['Asset', 'Opening cash', 'Closing cash', 'Change'].map((title) => <th key={title} scope="col" className="px-3 py-2">{title}</th>)}</tr>
                 </thead>

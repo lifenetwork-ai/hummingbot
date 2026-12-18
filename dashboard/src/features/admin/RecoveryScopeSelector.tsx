@@ -91,11 +91,11 @@ export function RecoveryScopeSelector({
     <div className="mt-5 rounded-card border border-app-border bg-app-surface-muted/30 p-4 text-xs text-app-text">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app-border/60 pb-3">
         <div>
-          <h4 className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-app-text">
+          <h4 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-app-text">
             <Tag size={14} className="text-app-action" />
             Recovery Scope
           </h4>
-          <p className="mt-0.5 text-[11px] text-app-muted">
+          <p className="mt-0.5 text-2xs text-app-muted">
             Select generic system checkpoint recovery or scoped uncertain order review.
           </p>
         </div>
@@ -150,7 +150,7 @@ export function RecoveryScopeSelector({
             />
 
             {suggestedOrderId && suggestionFresh && !currentIds.includes(suggestedOrderId) && (
-              <div className="flex items-center gap-2 text-[11px]">
+              <div className="flex items-center gap-2 text-2xs">
                 <span className="text-app-muted">Suggested from runtime:</span>
                 <button
                   type="button"
@@ -170,11 +170,12 @@ export function RecoveryScopeSelector({
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex flex-wrap items-center gap-2">
               <Button
+                size="sm"
                 variant="primary"
                 onClick={handleApplyScope}
                 disabled={isApplyDisabled}
                 title={applyLockReason}
-                className="h-7 px-3 text-xs font-semibold gap-1"
+                className="font-semibold gap-1"
               >
                 <Check size={12} />
                 <span>Apply order scope</span>
@@ -182,11 +183,12 @@ export function RecoveryScopeSelector({
 
               {currentIds.length > 0 && (
                 <Button
+                  size="sm"
                   variant="secondary"
                   onClick={handleClearReview}
                   disabled={isClearReviewDisabled}
                   title={clearLockReason}
-                  className="h-7 px-3 text-xs gap-1"
+                  className="gap-1"
                 >
                   <RotateCcw size={12} />
                   <span>Xóa review</span>
@@ -195,7 +197,7 @@ export function RecoveryScopeSelector({
             </div>
 
             {applyLockReason && (
-              <span className="text-[11px] text-app-warning" role="note">
+              <span className="text-2xs text-app-warning" role="note">
                 {applyLockReason}
               </span>
             )}
@@ -203,9 +205,9 @@ export function RecoveryScopeSelector({
 
           {currentIds.length > 0 && (
             <div className="mt-2 flex flex-wrap items-center gap-1.5 pt-2 border-t border-app-border/40">
-              <span className="text-[11px] font-semibold text-app-muted">Selected orders ({currentIds.length}):</span>
+              <span className="text-2xs font-semibold text-app-muted">Selected orders ({currentIds.length}):</span>
               {currentIds.map((id) => (
-                <Badge key={id} tone="brand" className="font-mono text-[11px]">
+                <Badge size="sm" key={id} tone="brand" className="font-mono">
                   {id}
                 </Badge>
               ))}

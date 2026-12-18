@@ -78,7 +78,7 @@ export function SessionDiffReview({
               </div>
             )}
             {controlVersion !== null && controlVersion !== undefined && (
-              <Badge tone="brand" className="text-xs">
+              <Badge tone="brand">
                 Control Version: v{controlVersion}
               </Badge>
             )}
@@ -107,7 +107,7 @@ export function SessionDiffReview({
                 <span className={marketChanged ? 'text-app-action' : ''}>
                   {proposedConfig.marketMode}
                 </span>
-                {marketChanged && <Badge tone="brand" className="ml-2 text-[10px]">Changed</Badge>}
+                {marketChanged && <Badge size="sm" tone="brand" className="ml-2">Changed</Badge>}
               </td>
             </tr>
 
@@ -128,7 +128,7 @@ export function SessionDiffReview({
                     selection={proposedConfig.selection}
                     size="sm"
                   />
-                  {profileChanged && <Badge tone="brand" className="text-[10px]">Changed</Badge>}
+                  {profileChanged && <Badge size="sm" tone="brand">Changed</Badge>}
                 </div>
               </td>
             </tr>
@@ -141,7 +141,7 @@ export function SessionDiffReview({
                 <span className={durationChanged ? 'text-app-action' : ''}>
                   {proposedDuration}
                 </span>
-                {durationChanged && <Badge tone="brand" className="ml-2 text-[10px]">Changed</Badge>}
+                {durationChanged && <Badge size="sm" tone="brand" className="ml-2">Changed</Badge>}
               </td>
             </tr>
 

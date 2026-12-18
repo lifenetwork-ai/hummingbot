@@ -83,7 +83,7 @@ export function StopConfirmationDialog({
           <div className="flex items-start gap-3">
             <OctagonAlert className="mt-0.5 shrink-0 text-app-danger" size={20} />
             <div className="space-y-1.5">
-              <h4 className="font-heavy text-base font-bold text-app-danger">
+              <h4 className="font-heavy text-sm font-bold text-app-danger">
                 Stop MM; positions remain open
               </h4>
               <p className="text-xs leading-5 text-app-text">

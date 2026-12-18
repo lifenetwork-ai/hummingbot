@@ -112,7 +112,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
             Daily Account Balance Fluctuations (Daily Balances)
           </h3>
         </div>
-        <span className="text-[11px] text-app-muted">% change from each asset&apos;s first recorded day (0) · Shared wallets not aggregated</span>
+        <span className="text-2xs text-app-muted">% change from each asset&apos;s first recorded day (0) · Shared wallets not aggregated</span>
       </div>
 
       <div className="mt-5">
@@ -145,7 +145,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                       })
                     }
                     className={cn(
-                      'flex items-center gap-1.5 whitespace-nowrap rounded-full border border-app-border bg-app-surface px-2.5 py-1 text-[11px] transition-[opacity,border-color] hover:border-app-action/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
+                      'flex items-center gap-1.5 whitespace-nowrap rounded-full border border-app-border bg-app-surface px-2.5 py-1 text-2xs transition-[opacity,border-color] hover:border-app-action/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
                       isHidden && 'opacity-45',
                     )}
                   >
@@ -165,7 +165,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
             </div>
 
             {model.series.length > MAX_CHART_SERIES && (
-              <p className="mb-2 text-[11px] text-app-muted">
+              <p className="mb-2 text-2xs text-app-muted">
                 Showing the first {MAX_CHART_SERIES} of {model.series.length} asset series; the rest stay in the detail table below.
               </p>
             )}
@@ -179,7 +179,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                     {ticks.map((tick) => (
                       <span
                         key={tick.top}
-                        className="absolute right-1 -translate-y-1/2 font-mono tabular-nums text-[10px] text-app-muted"
+                        className="absolute right-1 -translate-y-1/2 font-mono tabular-nums text-2xs text-app-muted"
                         style={{ top: `${tick.top}%` }}
                       >
                         {tick.label}
@@ -195,7 +195,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                       ))}
                       {/* Baseline: 0 = each asset's first recorded day */}
                       <div className="absolute inset-x-0 border-t-2 border-dashed border-app-text/25" style={{ top: `${yFrac(0)}%` }}>
-                        <span className="absolute right-0 -top-2 bg-app-surface/80 px-1 font-mono text-[9px] text-app-muted">first day = 0</span>
+                        <span className="absolute right-0 -top-2 bg-app-surface/80 px-1 font-mono text-2xs text-app-muted">first day = 0</span>
                       </div>
                     </div>
 
@@ -244,7 +244,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                           {visible.length <= 4 && (
                             <span
                               className={cn(
-                                'pointer-events-none absolute -translate-y-1/2 rounded bg-app-surface/85 px-1 text-[10px] font-semibold text-app-text',
+                                'pointer-events-none absolute -translate-y-1/2 rounded bg-app-surface/85 px-1 text-2xs font-semibold text-app-text',
                                 nearRightEdge && '-translate-x-full',
                               )}
                               style={{ left: `calc(${x}% ${nearRightEdge ? '-' : '+'} 6px)`, top: `${y}%` }}
@@ -306,7 +306,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                         <span
                           key={day}
                           className={cn(
-                            'absolute font-mono tabular-nums text-[10px] font-medium whitespace-nowrap transition-colors',
+                            'absolute font-mono tabular-nums text-2xs font-medium whitespace-nowrap transition-colors',
                             i === 0 ? '' : i === days.length - 1 ? '-translate-x-full' : '-translate-x-1/2',
                             day === activeDayKey ? 'text-app-action' : 'text-app-muted',
                           )}
@@ -327,9 +327,9 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                 <>
                   <div className="flex items-center justify-between gap-2 border-b border-app-border/60 pb-1.5">
                     <span className="font-mono tabular-nums font-bold text-app-text">{tooltipKey}</span>
-                    <span className="text-[10px] text-app-muted">vs first day</span>
+                    <span className="text-2xs text-app-muted">vs first day</span>
                   </div>
-                  <div className="mt-1.5 space-y-1 font-mono tabular-nums text-[11px]">
+                  <div className="mt-1.5 space-y-1 font-mono tabular-nums text-2xs">
                     {visible.map((series, slot) => {
                       const point = seriesValueAt(series, tooltipIndex)
                       const delta = point?.changePct ?? null
@@ -344,7 +344,7 @@ export function DailyBalancesChart({ balances, isLoading }: DailyBalancesChartPr
                               {point?.raw !== null && point?.raw !== undefined ? formatAssetAmount(point.raw, series.currency) : '—'}
                             </span>
                             {delta !== null && (
-                              <span className={cn('text-[10px] font-semibold', delta > 0 ? 'text-app-success' : delta < 0 ? 'text-app-danger' : 'text-app-muted')}>
+                              <span className={cn('text-2xs font-semibold', delta > 0 ? 'text-app-success' : delta < 0 ? 'text-app-danger' : 'text-app-muted')}>
                                 {formatDelta(delta)}
                               </span>
                             )}

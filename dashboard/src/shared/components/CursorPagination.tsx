@@ -22,9 +22,10 @@ export function CursorPagination({ itemLabel, pluralLabel, hasMore, isLoading, o
     <div className="flex justify-center">
       <Button
         variant="secondary"
+        size="sm"
         onClick={onLoadMore}
         disabled={isLoading}
-        className="h-8 px-4 text-xs gap-1"
+        className="px-4 gap-1"
       >
         <span>{isLoading ? 'Loading more…' : `Load more ${plural}`}</span>
         <ChevronRight size={14} />
