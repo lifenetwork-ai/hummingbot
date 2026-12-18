@@ -325,6 +325,37 @@ async def test_signed_wallet_waiters_survive_invalid_updates_without_accepting_n
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+async def test_signed_recheck_must_cover_the_newer_disputed_frame(connector, asset):
+    original = cash(asset, 10, 1000)
+    await read_wallet(connector, 1100, original)
+    await private_account_update(connector, dict(uTime='1300', details=[dict(original, availBal='7', availEq='7')]))
+    confirmation, = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+
+    # The currency clock did not move, but REST still predates the freeze.
+    notifier = connector._poll_notifier
+    connector._active_poll_notifier = notifier
+    reads = []
+
+    async def lagging_read():
+        reads.append(1)
+        assert len(reads) <= 2
+        await read_wallet(connector, 1200, original)
+
+    try:
+        await notifier.read(lagging_read)
+    finally:
+        connector._active_poll_notifier = None
+    assert len(reads) == 2
+    assert not confirmation.is_set()
+    assert not admission_balance(connector, asset).trusted
+    await read_wallet(connector, 1300, dict(original, availBal='7', availEq='7'))
+    assert confirmation.is_set()
+    assert admission_balance(connector, asset).trusted
+    assert connector.get_available_balance(asset) == 7
+
+
+@pytest.mark.asyncio
 async def test_signed_recheck_waiters_follow_conflicting_rows_until_both_currencies_are_proven():
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     assets = ('BTC', 'USDT')

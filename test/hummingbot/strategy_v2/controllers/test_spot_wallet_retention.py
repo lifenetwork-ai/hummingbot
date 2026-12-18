@@ -1,4 +1,4 @@
-"""A discrepancy in free cash alone must not churn funded, acknowledged Spot sells."""
+"""A discrepancy in free base cash alone must not churn funded, acknowledged Spot quotes."""
 import asyncio
 import time
 from decimal import Decimal
@@ -16,7 +16,7 @@ from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction,
 from hummingbot.strategy_v2.models.executors import TrackedOrder
 
 
-async def ladder(monkeypatch):
+async def ladder(monkeypatch, *, mixed=False):
     state = await setup_lifecycle(
         monkeypatch, 'okx', TradeType.SELL, runtime_config_managed=True, mm_session_id='session',
         mm_generation=3, trading_pair='BTC-USDT', max_price='200', initial_anchor='100',
@@ -26,11 +26,13 @@ async def ladder(monkeypatch):
     controller.market_data_provider.connectors = {'okx': connector}
     levels = []
     for i in range(10):
-        config = controller.get_executor_config(f'sell_{i}', Decimal(100) + Decimal(i + 1) / 10, Decimal('.1'))
+        buy = mixed and i == 0
+        config = controller.get_executor_config('buy_0' if buy else f'sell_{i}',
+                                                Decimal('99.9') if buy else Decimal(100) + Decimal(i + 1) / 10, Decimal('.1'))
         config.controller_id = controller.config.id
         level = seed_lifecycle(monkeypatch, controller, config)
         order = level.order
-        order.client_order_id = f'sell-{i}'
+        order.client_order_id = f'{config.side.name.lower()}-{i}'
         order.exchange_order_id = f'venue-{i}'
         level.executor._open_order = TrackedOrder(order.client_order_id)
         level.executor._open_order.order = order
@@ -48,10 +50,10 @@ async def ladder(monkeypatch):
         connector.get_balance.side_effect = wallet.get_balance
         connector.get_available_balance.side_effect = wallet.get_available_balance
 
-    async def dispute(**change):
+    async def dispute(frame_offset=50, **change):
         row = dict(rows[0], availBal='950', availEq='950')
         row.update(change)
-        await private_account_update(wallet, dict(uTime=str(stamp + 50), details=[row]))
+        await private_account_update(wallet, dict(uTime=str(stamp + frame_offset), details=[row]))
         sync()
 
     async def run(report=True):
@@ -72,6 +74,37 @@ async def ladder(monkeypatch):
     assert not any(isinstance(a, StopExecutorAction) for a in await run())
     return SimpleNamespace(controller=controller, connector=connector, levels=levels, wallet=wallet,
                            stamp=stamp, rows=rows, dispute=dispute, sync=sync, run=run)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['ready', 'pending_report', 'cap', 'quote_short', 'partial', 'unconfirmed', 'dual_fault'])
+async def test_mixed_ladder_checks_all_buy_exposure_before_waiting_for_base_cash(monkeypatch, case):
+    state = await ladder(monkeypatch, mixed=True)
+    c = state.controller
+    c.config.max_base_inventory = Decimal('1000.09' if case == 'cap' else '1000.1')
+    buy = state.levels[0].order
+    assert buy.trade_type == TradeType.BUY
+    if case == 'quote_short':
+        await read_wallet(state.wallet, state.stamp + 120, state.rows[0], cash('USDT', 9, state.stamp))
+    elif case == 'unconfirmed':
+        buy.exchange_order_id = None
+    elif case == 'partial':
+        buy.executed_amount_base = Decimal('.01')
+    elif case == 'dual_fault':
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + 140),
+                                                        details=[dict(state.rows[1], availBal='9000')]))
+    await state.dispute(frame_offset=150)
+    actions = await state.run(report=case != 'pending_report')
+    if case in ('ready', 'pending_report'):
+        assert actions == []
+        assert not c.exposure_within_caps()
+        assert not c.create_actions_proposal()
+        assert not c._stops_requested
+        await read_wallet(state.wallet, state.stamp + 200, *state.rows)
+        state.sync()
+        assert c.exposure_within_caps()
+    else:
+        assert len(actions) == 10 and all(isinstance(a, StopExecutorAction) for a in actions)
 
 
 @pytest.mark.asyncio
@@ -136,9 +169,10 @@ async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, c
 
 
 @pytest.mark.asyncio
-async def test_service_keeps_only_an_already_admitted_spot_session_during_recheck(monkeypatch):
+@pytest.mark.parametrize('mixed', [False, True])
+async def test_service_keeps_only_an_already_admitted_spot_session_during_recheck(monkeypatch, mixed):
     host, _, _ = await setup_host()
-    state = await ladder(monkeypatch)
+    state = await ladder(monkeypatch, mixed=mixed)
     c = state.controller
     host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
                                       request=SimpleNamespace(market_mode='spot'),

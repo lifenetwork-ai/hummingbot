@@ -266,7 +266,7 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
         owned.owner.before_order(connector, order)
-        with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
+        with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed gate=dispatch wallet_pending=0'):
             owned.loop.run_until_complete(send(rest, data))
     transport.call.assert_not_awaited()
     assert connector.account_balance_observations[asset]['available_cash'] == (0 if change == 'frozen' else initial)
@@ -454,7 +454,8 @@ def use_wallet(connector, wallet):
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('stage,outcome,arrival', [
     (stage, outcome, arrival) for stage in ('intent', 'final')
-    for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict', 'repaired', 'repaired_insufficient')
+    for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict', 'repaired', 'repaired_insufficient',
+                    'sibling_recheck', 'sibling_insufficient')
     for arrival in (('before', 'during', 'after') if outcome in ('ready', 'insufficient') else ('after',))
 ] + [('final', 'expired', 'after'), ('final', 'ready', 'queued')])
 def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, arrival, monkeypatch):
@@ -509,6 +510,26 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
         await read_wallet(wallet, stamp + 100, *(cash(k, v, stamp + 100) for k, v in amounts.items()))
         if outcome == 'new_conflict':
             await private_account_update(wallet, dict(uTime=str(stamp + 100), details=[cash(asset, 1, stamp + 100)]))
+        if outcome.startswith('sibling_'):
+            # A different currency becomes disputed before the first waiter runs.
+            other = base if asset == quote else quote
+            await private_account_update(wallet, dict(uTime=str(stamp + 120), details=[cash(other, 1, stamp + 100)]))
+            use_wallet(connector, wallet)
+            sibling, = okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
+            waiting = asyncio.Event()
+            wait = sibling.wait
+
+            async def observe_sibling():
+                waiting.set()
+                await wait()
+
+            monkeypatch.setattr(sibling, 'wait', observe_sibling)
+            await asyncio.wait_for(waiting.wait(), 1)
+            assert not owned.owner.submission_admission.locked() and not owned.owner.order_write_scope().locked()
+            transport.call.assert_not_awaited()
+            if outcome == 'sibling_insufficient':
+                amounts[asset] = 0
+            await read_wallet(wallet, stamp + 200, *(cash(k, v, stamp + 200) for k, v in amounts.items()))
         use_wallet(connector, wallet)
 
     async def submit():
@@ -539,7 +560,7 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
 
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
-        if outcome in ('ready', 'repaired'):
+        if outcome in ('ready', 'repaired', 'sibling_recheck'):
             owned.loop.run_until_complete(submit())
             transport.call.assert_awaited_once()
             # A dispute known before queueing must not cost a second writer turn.
@@ -548,8 +569,11 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
             assert turns.count('intent') == int(stage == 'intent')
         else:
             reason = {'expired': 'expired during wallet verification', 'stopped': None}.get(outcome, 'entry_admission_changed')
-            with pytest.raises(SubmissionBlocked, match=reason):
+            with pytest.raises(SubmissionBlocked, match=reason) as rejection:
                 owned.loop.run_until_complete(submit())
+            if reason == 'entry_admission_changed':
+                pending = int(outcome in ('timeout', 'new_conflict'))
+                assert f'gate={stage} wallet_pending={pending}' in str(rejection.value)
             transport.call.assert_not_awaited()
             assert order.client_order_id not in owned.owner.sent_intents
 

@@ -1091,13 +1091,17 @@ class BotOwnership:
         return self._quote_wallet_rechecks(connector, connector.in_flight_orders.get(client_id))
 
     @staticmethod
-    async def _wait_for_wallet(confirmations, timing):
+    async def _wait_for_wallet(confirmations, timing, pending):
         # Only a wakeup. The caller must take a new snapshot and repeat every
         # admission check, including owner, session, funds and quote validity.
         try:
             with submission_timing(timing):
                 async with asyncio.timeout(WALLET_RECHECK_WAIT_SECONDS):
-                    await wait_wallet_confirmations(confirmations)
+                    # Another currency may become disputed while this waiter
+                    # wakes. Follow it outside the writer, under the same deadline.
+                    while confirmations:
+                        await wait_wallet_confirmations(confirmations)
+                        confirmations = tuple(event for event in pending() if not event.is_set())
         except TimeoutError:
             return False
         return True
@@ -1140,7 +1144,8 @@ class BotOwnership:
         confirmations = self._quote_wallet_rechecks(connector, order)
         wallet_waited = bool(confirmations)
         if wallet_waited:
-            await self._wait_for_wallet(confirmations, 'admission_wallet_wait_ms')
+            await self._wait_for_wallet(confirmations, 'admission_wallet_wait_ms',
+                                        partial(self._quote_wallet_rechecks, connector, order))
         while True:
             # Wait on the existing native identity before any durable intent or
             # send exists. Release the shared slot: final-send fences and health/
@@ -1171,7 +1176,8 @@ class BotOwnership:
                 if wallet_waited or not error.wallet_rechecks:
                     raise
                 wallet_waited = True
-                if not await self._wait_for_wallet(error.wallet_rechecks, 'admission_wallet_wait_ms'):
+                if not await self._wait_for_wallet(error.wallet_rechecks, 'admission_wallet_wait_ms',
+                                                   partial(self._quote_wallet_rechecks, connector, order)):
                     raise
                 continue
             summary = self._intent_admission_warnings.recover('ownership_row')
@@ -1354,7 +1360,8 @@ class BotOwnership:
             else:
                 if self.runtime_ready_check is not None and not self.runtime_ready_check():
                     raise SubmissionBlocked("A required runtime task is not healthy.")
-                identity = self._check_mm_authority(row, scope, connector=connector, order=order)
+                gate = 'dispatch' if dispatch else 'final' if sending else 'intent'
+                identity = self._check_mm_authority(row, scope, connector=connector, order=order, gate=gate)
                 if dispatch and identity != expected_identity:
                     raise SessionSubmissionBlocked('binding_mismatch')
             recorder = self._order_recorder()
@@ -1966,7 +1973,7 @@ class BotOwnership:
             while True:
                 if confirmations:
                     wallet_waited = True
-                    await self._wait_for_wallet(confirmations, 'final_wallet_wait_ms')
+                    await self._wait_for_wallet(confirmations, 'final_wallet_wait_ms', partial(self._send_wallet_rechecks, request))
                     confirmations = ()
                 checkpoint_ready = self.position_checkpoint_ready
                 try:
@@ -1999,7 +2006,8 @@ class BotOwnership:
                     if wallet_waited or not error.wallet_rechecks:
                         raise
                     wallet_waited = True
-                    if not await self._wait_for_wallet(error.wallet_rechecks, 'final_wallet_wait_ms'):
+                    if not await self._wait_for_wallet(error.wallet_rechecks, 'final_wallet_wait_ms',
+                                                       partial(self._send_wallet_rechecks, request)):
                         raise
         finally:
             # Native create tasks retain their original lifetime tracking.
@@ -2223,7 +2231,7 @@ class BotOwnership:
             raise
         return None
 
-    def _check_mm_authority(self, row, scope, *, connector=None, order=None, submission=True):
+    def _check_mm_authority(self, row, scope, *, connector=None, order=None, submission=True, gate=None):
         """Recovery may check readiness; each actual send still requires its native order."""
         if row["config_type"] != "mm-session":
             if scope is not None:
@@ -2270,6 +2278,10 @@ class BotOwnership:
             detail = (' reason=' + reason if isinstance(reason, str) and 0 < len(reason) <= 80
                       and reason.isascii() and all(c.islower() or c.isdigit() or c == '_' for c in reason) else '')
             message = "MM markets/data/exposure are not jointly ready." + detail
+            if gate and pending_maker and reason in ('entry_admission_changed', 'account_balance_unavailable'):
+                # A concurrent wallet dispute is evidence, not necessarily the cause.
+                pending = pending_wallet_rechecks(connector, order.trading_pair)
+                message += f' gate={gate} wallet_pending={len(pending)}'
             if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
                 raise MarketDataOrderWait(message)
             error = MarketReadinessBlocked(message)

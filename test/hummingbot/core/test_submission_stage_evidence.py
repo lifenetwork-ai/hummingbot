@@ -9,6 +9,7 @@ import pytest
 
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.exchange_py_base import ExchangePyBase
+from hummingbot.connector.okx_account_observations import WALLET_RECHECK_WAIT_SECONDS
 from hummingbot.core import engine_diagnostics as diagnostic, order_submission_guard as gates
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, TradeType
@@ -54,7 +55,7 @@ async def test_wallet_wait_is_measured_separately_and_cancellation_propagates(mo
     tracer = EngineDiagnostics(clock=lambda: now[0])
     monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
     with tracer.span(operation, order='fixture'):
-        waiter = asyncio.create_task(BotOwnership._wait_for_wallet((asyncio.Event(),), field))
+        waiter = asyncio.create_task(BotOwnership._wait_for_wallet((asyncio.Event(),), field, lambda: ()))
         await asyncio.sleep(0)
         now[0] += 75_000_000
         waiter.cancel()
@@ -62,6 +63,22 @@ async def test_wallet_wait_is_measured_separately_and_cancellation_propagates(mo
             await waiter
     phase, = tracer.snapshot()['submission_recent']
     assert phase[field] == 75
+
+
+@pytest.mark.asyncio
+async def test_wallet_disputes_share_one_wait_budget(monkeypatch):
+    first, second = asyncio.Event(), asyncio.Event()
+    first.set()
+    timeout = asyncio.timeout
+    budgets = []
+
+    def capture(seconds):
+        budgets.append(seconds)
+        return timeout(0)
+
+    monkeypatch.setattr(asyncio, 'timeout', capture)
+    assert not await BotOwnership._wait_for_wallet((first,), 'final_wallet_wait_ms', lambda: (second,))
+    assert budgets == [WALLET_RECHECK_WAIT_SECONDS]
 
 
 def test_completed_submission_phases_survive_sql_churn_and_publish_on_watchdog():

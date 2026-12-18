@@ -103,6 +103,7 @@ class _BalanceFault(NamedTuple):
     signed_confirmation: asyncio.Event | None = None
     signed_dispute: bool = False
     retention_read_ns: int | None = None
+    retried_lagging_read: bool = False
 
 
 class _BalanceConflict(ValueError):
@@ -204,6 +205,10 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     # A later frame cannot hide an earlier fault or extend the original read.
     retention_read_ns = (connector.balance_snapshot.read_started_ns
                          if previous is None and signed_dispute and private_conflict and connector.name == 'okx' else None)
+    # A freeze can change spendable cash without moving the currency clock.
+    # Even a later request can receive a snapshot predating that WS frame.
+    if private_conflict is not None:
+        account_ms = max(account_ms or 0, private_conflict.event_ms)
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0),
                                   monotonic_ns(), needs_signed_read,
@@ -285,6 +290,13 @@ def _confirm_wallet(connector):
         return
     for asset, fault in tuple(connector.balance_faults.items()):
         if snapshot.venue_ms < max(fault.account_ms, fault.currency_ms):
+            # Allow one extra serial read for a lagging wallet. A stalled
+            # venue clock must fall back to regular polling, never spin.
+            if (fault.signed_dispute and fault.private_conflict and not fault.retried_lagging_read
+                    and snapshot.read_started_ns > fault.received_ns):
+                connector.balance_faults[asset] = fault._replace(retried_lagging_read=True)
+                notifier = connector._poll_notifier
+                notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)
             continue
         # A valid private amount missing only its currency clock is bounded
         # by its frame. Even an in-flight read may prove a later native change.

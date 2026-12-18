@@ -387,7 +387,7 @@ class ServiceHost:
                     if (opening or report_error or len(controllers) != 1
                             or getattr(strategy, '_is_stop_triggered', False) is True
                             or self.mm_session.request.market_mode != 'spot'
-                            or controller.spot_sell_retention_deadline() is None):
+                            or controller.spot_quote_retention_deadline() is None):
                         return waiting("exposure_limit")
                     # Only the withdrawal decision may keep existing quotes.
                     # Session admission and native sends still require a verified wallet.
