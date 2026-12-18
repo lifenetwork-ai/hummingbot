@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from decimal import ROUND_DOWN, Decimal
 from test.hummingbot.connector.test_okx_account_observations import cash, read_wallet
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import (
@@ -108,7 +109,9 @@ async def test_only_out_of_range_levels_are_withheld_at_proposal_and_send(monkey
 
 
 @pytest.mark.asyncio
-async def test_guard_wait_retires_unsent_maker_until_a_fresh_controller_proposal(monkeypatch):
+@pytest.mark.parametrize('denial', [None, 'executor_stopping', 'session_not_admitted', 'account_balance_unavailable'])
+@pytest.mark.parametrize('gate', ['intent', 'final'])
+async def test_guard_wait_retires_unsent_maker_until_a_fresh_controller_proposal(monkeypatch, denial, gate, caplog):
     from test.hummingbot.core.test_submission_block_logging import owner_with_row
 
     from hummingbot.core.order_submission_guard import MarketDataOrderWait
@@ -118,19 +121,28 @@ async def test_guard_wait_retires_unsent_maker_until_a_fresh_controller_proposal
     monkeypatch.setattr('hummingbot.core.mm_session.session_permits', lambda *args, **kwargs: True)
 
     def blocked(connector, order):
-        owner.mm_order_readiness_reason = 'guard_recovering'
+        owner.mm_order_readiness_reason = 'entry_admission_changed' if denial else 'guard_recovering'
+        owner.mm_entry_denial = denial
         return False
 
+    owner._quote_wallet_rechecks = lambda *_: ('pending',)
     owner.mm_order_ready_check = blocked
     owner.mm_ready_check = lambda: False
     state.order.exchange_order_id, state.order.current_state = None, OrderState.PENDING_CREATE
     with pytest.raises(MarketDataOrderWait) as blocked_order:
         owner._check_mm_authority({'config_type': 'mm-session', 'mm_session': {}, 'database_now': 1000},
-                                  ('session', 1), connector=state.connector, order=state.order)
+                                  ('session', 1), connector=state.connector, order=state.order, gate=gate)
+    if denial:
+        assert f'entry_denial={denial}' in str(blocked_order.value)
+    assert bool(blocked_order.value.wallet_rechecks) is (denial == 'account_balance_unavailable')
     event = MarketOrderFailureEvent(1000, state.order.client_order_id, OrderType.LIMIT_MAKER,
                                     str(blocked_order.value), type(blocked_order.value).__name__)
     state.order.current_state = OrderState.FAILED
-    state.executor.process_order_failed_event(None, state.connector, event)
+    with caplog.at_level(logging.DEBUG):
+        state.executor.process_order_failed_event(None, state.connector, event)
+    # The connector already emitted the warning for this native order.
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'order_submission_blocked']
+    assert record.levelno == logging.DEBUG
     assert state.executor.status in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED)
     assert state.executor._current_retries == 0
     await state.executor.control_task()

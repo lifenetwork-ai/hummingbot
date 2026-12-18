@@ -1423,11 +1423,27 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         return config if amount == config.amount else config.model_copy(update={'amount': amount})
 
-    def _quote_executor_authorized(self, executor_id, controller_id, session_id, generation):
+    def _quote_executor_denial(self, executor_id, controller_id, session_id, generation):
         """Local authority can expire before the durable session changes or Stop completes."""
-        return (self._session_admitted and not self._control_error
-                and isinstance(executor_id, str) and bool(executor_id) and executor_id not in self._stops_requested
-                and (controller_id, session_id, generation) == (self.config.id, self.config.mm_session_id, self.config.mm_generation))
+        if not isinstance(executor_id, str) or not executor_id:
+            return 'executor_id_invalid'
+        if (controller_id, session_id, generation) != (self.config.id, self.config.mm_session_id, self.config.mm_generation):
+            return 'executor_scope_changed'
+        if self._control_error:
+            return 'controller_error'
+        if not self._session_admitted:
+            # Revocation can also schedule a stop. Prefer the known cause
+            # without exposing arbitrary service or exchange messages.
+            reason = self._session_admission_reason
+            if isinstance(reason, str) and reason in MM_READINESS_REASONS:
+                return 'session_' + reason
+            return 'session_not_admitted'
+        if executor_id in self._stops_requested:
+            return 'executor_stopping'
+        return None
+
+    def _quote_executor_authorized(self, executor_id, controller_id, session_id, generation):
+        return self._quote_executor_denial(executor_id, controller_id, session_id, generation) is None
 
     def _can_prepare_quote(self, config):
         return (self._quote_executor_authorized(config.id, config.controller_id, config.mm_session_id, config.mm_generation)
@@ -1442,9 +1458,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             denial = reason
 
         try:
-            if not self._quote_executor_authorized(scope.get('id'), scope.get('controller_id'),
-                                                   scope.get('mm_session_id'), scope.get('mm_generation')):
-                return 'executor_not_authorized'
+            denial = self._quote_executor_denial(scope.get('id'), scope.get('controller_id'),
+                                                 scope.get('mm_session_id'), scope.get('mm_generation'))
+            if denial:
+                return denial
             if (scope.get('level_id') != level_id or scope.get('connector_name') != self.config.connector_name
                     or scope.get('trading_pair') != order.trading_pair or scope.get('side') != order.trade_type.value
                     or Decimal(scope['entry_price']) != order.price or Decimal(scope['amount']) < order.amount):

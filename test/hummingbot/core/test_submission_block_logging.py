@@ -82,6 +82,7 @@ def test_shutdown_fence_does_not_hide_different_config_or_lost_owner():
 @pytest.mark.parametrize('error_type,level', [
     ('SessionSubmissionBlocked', logging.INFO),
     ('MarketReadinessBlocked', logging.WARNING),
+    ('MarketDataOrderWait', logging.WARNING),
     ('IntentAdmissionBusy', logging.WARNING),
     ('SpotOutflowBlocked', logging.WARNING),
     ('QuoteRefreshRequired', logging.WARNING),
@@ -169,6 +170,7 @@ def test_mm_authority_distinguishes_waiting_from_missing_wiring(scope, permits, 
 
 
 @pytest.mark.parametrize('reason,sent,expected', [
+    ('entry_admission_changed', False, guard.MarketDataOrderWait), ('entry_admission_changed', True, guard.MarketReadinessBlocked),
     ('guard_recovering', False, guard.MarketDataOrderWait), ('guard_recovering', True, guard.MarketReadinessBlocked),
     ('volatility_checkpoint_pending', False, guard.MarketReadinessBlocked), ('exposure_limit', False, guard.MarketReadinessBlocked)])
 def test_market_data_wait_is_scoped_to_unsent_makers_and_market_conditions(monkeypatch, reason, sent, expected):

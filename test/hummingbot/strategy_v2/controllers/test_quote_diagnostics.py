@@ -125,5 +125,17 @@ async def test_native_denial_is_separate_from_last_proposal(side):
     reason = 'insufficient_quote_balance' if side == TradeType.BUY else 'insufficient_base_balance'
     assert controller.native_entry_denial(connector, order, entry.level_id, scope) == reason
     controller._stops_requested.add(entry.id)
-    assert controller.native_entry_denial(connector, order, entry.level_id, scope) == 'executor_not_authorized'
+    assert controller.native_entry_denial(connector, order, entry.level_id, scope) == 'executor_stopping'
+    controller._stops_requested.clear()
+    for changes, code in [({'id': ''}, 'executor_id_invalid'), ({'mm_generation': 100}, 'executor_scope_changed')]:
+        assert controller.native_entry_denial(connector, order, entry.level_id, {**scope, **changes}) == code
+    controller._control_error = True
+    assert controller.native_entry_denial(connector, order, entry.level_id, scope) == 'controller_error'
+    controller._control_error = False
+    controller.revoke_session('account_balance_unavailable')
+    controller._stops_requested.add(entry.id)
+    assert controller.native_entry_denial(connector, order, entry.level_id, scope) == 'session_account_balance_unavailable'
+    controller._stops_requested.clear()
+    controller.revoke_session('private-input')
+    assert controller.native_entry_denial(connector, order, entry.level_id, scope) == 'session_not_admitted'
     assert controller.quote_diagnostics == snapshot

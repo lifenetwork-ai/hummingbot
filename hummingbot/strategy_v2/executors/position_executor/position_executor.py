@@ -921,8 +921,8 @@ class PositionExecutor(ExecutorBase):
             self.logger().error(f"{role} order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
             return
         level, reason = context
-        if event.error_type in ('QuoteRefreshRequired', 'SpotOutflowBlocked', 'SpotOutflowPending'):
-            # The connector owns the bounded operational warning; executor
+        if event.error_type in ('QuoteRefreshRequired', 'SpotOutflowBlocked', 'SpotOutflowPending', 'MarketDataOrderWait'):
+            # The connector owns the operational warning; executor
             # retirement and its per-order diagnostic remain intact.
             level = logging.DEBUG
         if session_closed:

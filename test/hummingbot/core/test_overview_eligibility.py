@@ -235,3 +235,17 @@ def test_unverified_intervals_report_bounded_causes_without_credit_or_raw_codes(
     assert 'account_balance_unavailable' in record.message and 'transition' in record.message
     assert 'private-input' not in record.message
     assert rolling_coverage(frame, 'spot', now=1060)['eligibility_unknown_seconds'] == 21
+
+
+def test_sustained_unknown_eligibility_visible_at_warning_with_bounded_transition_detail(caplog):
+    import logging
+
+    observer = LiquidityObserver()
+    with caplog.at_level(logging.WARNING, logger='hummingbot.core.mm_liquidity'):
+        for i in range(121):
+            reason = 'account_balance_unavailable' if i % 2 and i < 60 or i == 91 else None
+            frame = sample(observer, 1000 + i, restriction=reason)
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_eligibility_unknown']
+    assert record.elapsed_ms == 60000
+    assert 'transition_account_balance_unavailable' in record.message
+    assert rolling_coverage(frame, 'spot', now=1120)['eligibility_unknown_seconds'] == 62

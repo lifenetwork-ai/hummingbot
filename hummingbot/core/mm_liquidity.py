@@ -221,11 +221,15 @@ class LiquidityObserver:
             totals[reason] = totals.get(reason, 0.) + seconds
         if now - start >= 60:
             if totals:
-                logging.getLogger(__name__).info(
+                # Keep brief transitions at INFO. Surface sustained gaps even
+                # on deployments collecting only warnings and errors.
+                elapsed = sum(totals.values())
+                logging.getLogger(__name__).log(
+                    logging.WARNING if elapsed >= 5 else logging.INFO,
                     'Unverified MM eligibility market=%s sampled_seconds=%s', market,
                     {code: round(value, 3) for code, value in totals.items()},
                     extra=dict(event='mm_eligibility_unknown', scope=market, session_id=self.frame['session_id'],
-                               elapsed_ms=round(sum(totals.values()) * 1000)))
+                               elapsed_ms=round(elapsed * 1000), reason_code=max(totals, key=totals.get)))
             self._unknown_intervals[market] = now, {}
 
     def _log_warning(self, market, activity, monotonic_now):
@@ -321,7 +325,14 @@ class LiquidityObserver:
                     new_state, new_reason = eligibility_evidence(observation, now=now, running=running)
                     state = new_state if old_state == new_state else 'unknown'
                     if state == 'unknown':
-                        unknown_reason = new_reason if old_reason == new_reason and new_reason else 'transition'
+                        if old_reason == new_reason and new_reason:
+                            unknown_reason = new_reason
+                        elif bool(old_reason) != bool(new_reason):
+                            # One unknown endpoint is evidence of a transition,
+                            # not proof the entire interval had that cause.
+                            unknown_reason = 'transition_' + (old_reason or new_reason)
+                        else:
+                            unknown_reason = 'transition'
                     covered_since = max(interval_start, now - two_sided)
                     add_interval(buckets, start=interval_start, end=covered_since, state=state, two_sided=False)
                     add_interval(buckets, start=covered_since, end=now, state=state, two_sided=True)

@@ -514,6 +514,25 @@ class BotOwnership:
 
     @trace_runtime('owner.read')
     async def _read_order_authority(self, *, new_risk, client_id=None, lease=None):
+        # A service observation can advance the BUY projection while this
+        # pooled read is in flight. Refresh the entire proof before any write,
+        # never just its timestamp. A clock already behind at read start is
+        # a real failure for the guard to handle.
+        guard = self.spot_outflow if new_risk else None
+        projection = getattr(guard, 'projection', None)
+        if projection is None or (client_id is not None and client_id not in guard.orders):
+            return await self._read_order_authority_once(new_risk, client_id, lease)
+        for _ in range(2):
+            floor = projection.now_ms
+            row = await self._read_order_authority_once(new_risk, client_id, lease)
+            if (guard is not self.spot_outflow or projection is not guard.projection
+                    or not floor <= int(row['database_now'] * 1000) < projection.now_ms):
+                return row
+        # Only affected BUYs wait. A mixed batch can still fund SELLs.
+        row['_outflow_observation_overtaken'] = True
+        return row
+
+    async def _read_order_authority_once(self, new_risk, client_id, lease):
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         if new_risk:
@@ -620,7 +639,9 @@ class BotOwnership:
                     connection.close()
 
         try:
-            return select_state(checkout_for_observation(self.engine))
+            # A refreshed proof reuses the checkout held for the send marker.
+            connection = lease.take() if lease is not None else None
+            return select_state(connection if connection is not None else checkout_for_observation(self.engine))
         except DBAPIError as error:
             if not error.connection_invalidated:
                 raise
@@ -2288,10 +2309,15 @@ class BotOwnership:
                 message += f' entry_denial={denial}'
             if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
                 raise MarketDataOrderWait(message)
-            error = MarketReadinessBlocked(message)
             if unsent_maker and reason in ('entry_admission_changed', 'account_balance_unavailable'):
-                error.wallet_rechecks = self._quote_wallet_rechecks(connector, order)
-            raise error
+                # The old executor cannot repair revoked authority or immutable
+                # terms by resubmitting. Only an actual balance dispute gets
+                # the existing bounded wait on the same unsent identity.
+                error = MarketDataOrderWait(message)
+                if denial in (None, 'account_balance_unavailable'):
+                    error.wallet_rechecks = self._quote_wallet_rechecks(connector, order)
+                raise error
+            raise MarketReadinessBlocked(message)
         if pending_maker and price_recently_rejected(connector, order.trading_pair, order.trade_type, order.price):
             # A sibling may have received a rejection while this quote waited
             # between preparation and the post-throttle native send gate.

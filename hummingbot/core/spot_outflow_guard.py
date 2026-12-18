@@ -301,6 +301,8 @@ class SpotOutflowGuard:
         if connector.name != "okx" or order.trade_type != TradeType.BUY:
             return
         if not dispatch:
+            if row.get('_outflow_observation_overtaken'):
+                raise SpotOutflowPending('spot_outflow_projection_catching_up')
             now_ms = int(row['database_now'] * 1000)
             if self.projection is not None and (not self._catching_up() or now_ms < self.projection.now_ms):
                 self.projection.advance(now_ms, max_work=ADVANCE_BATCH)

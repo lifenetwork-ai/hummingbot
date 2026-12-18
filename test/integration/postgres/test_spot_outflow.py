@@ -88,6 +88,82 @@ def test_binding_and_parallel_pre_intent_final_gate_count_one_reservation(owned)
     assert owned.store.read()["recovery_state"]["spot_outflow"]["binding"] == dict(account_id="account-A", environment="demo", trading_pair="LIFE-USDT")
 
 
+@pytest.mark.parametrize('outcome', ['fresh', 'overtaken_twice', 'rollback', 'stop'])
+def test_final_authority_distinguishes_concurrent_projection_advance_from_clock_rollback(owned, monkeypatch, outcome):
+    from hummingbot.connector.markets_recorder import MarketsRecorder
+
+    session, _ = setup(owned)
+    order = buy(owned, session)
+    projection = owned.owner.spot_outflow.projection
+    initial = projection.now_ms
+    reads = []
+    drain = MarketsRecorder._drain_order_write
+
+    async def deliver(write):
+        result, cancelled = await drain(write)
+        if isinstance(result, dict) and result.get('prepared_send_context') is not None:
+            reads.append(result)
+            # Control delivery order on the owner loop, after the SQL worker has returned.
+            stamp = initial + len(reads) * 2
+            if outcome == 'rollback':
+                stamp = initial - 1
+            elif len(reads) == 1 or outcome == 'overtaken_twice':
+                projection.advance(stamp + 1)
+            elif outcome == 'stop':
+                result['desired_state'] = 'stopped'
+            result['database_now'] = Decimal(stamp) / 1000
+        return result, cancelled
+
+    monkeypatch.setattr(MarketsRecorder, '_drain_order_write', staticmethod(deliver))
+    request = spot_order_request(order)
+    if outcome == 'fresh':
+        asyncio.run(owned.owner.authorize_rest(request))
+        assert order.client_order_id in owned.owner.sent_intents
+        assert projection.now_ms == initial + 4
+    else:
+        with pytest.raises(SpotOutflowPending if outcome == 'overtaken_twice' else SubmissionBlocked):
+            asyncio.run(owned.owner.authorize_rest(request))
+        assert order.client_order_id not in owned.owner.sent_intents
+    assert len(reads) == (1 if outcome == 'rollback' else 2)
+    assert len({row['backend_pid'] for row in reads}) == 1
+    assert projection.clock_failure is (outcome == 'rollback')
+    assert len(projection.reservations) == 1
+
+
+def test_overtaken_intent_batch_waits_only_for_buy_and_persists_sell_once(owned, monkeypatch):
+    session, _ = setup(owned)
+    projection = owned.owner.spot_outflow.projection
+    read = owned.owner._select_pooled_owner
+    reads = []
+
+    def deliver(*args, **kwargs):
+        row = read(*args, **kwargs)
+        reads.append(row)
+        stamp = projection.now_ms + 1
+        row['database_now'] = Decimal(stamp) / 1000
+        owned.loop.call_soon_threadsafe(projection.advance, stamp + 1)
+        return row
+
+    async def submit(side):
+        order = InFlightOrder(side.name, 'LIFE-USDT', OrderType.LIMIT_MAKER, side, Decimal('5'), time.time(), Decimal('10'))
+        owned.market.in_flight_orders[side.name] = order
+        owned.market.tracking_states[side.name] = order.to_json()
+        with session_order_scope(session.id, session.generation):
+            await owned.owner.admit_order(owned.market, order)
+
+    async def batch():
+        return await asyncio.gather(submit(TradeType.BUY), submit(TradeType.SELL), return_exceptions=True)
+
+    monkeypatch.setattr(owned.owner, '_select_pooled_owner', deliver)
+    buy_result, sell_result = owned.loop.run_until_complete(batch())
+    assert isinstance(buy_result, SpotOutflowPending), buy_result
+    assert sell_result is None, sell_result
+    assert len(reads) == 2
+    assert not projection.reservations and not projection.clock_failure
+    with owned.engine.connect() as db:
+        assert db.execute(text('SELECT id FROM orders')).scalars().all() == ['SELL']
+
+
 def test_outflow_initialization_waits_for_owner_proof_with_no_free_pool_connections(owned):
     setup(owned, initialize=False)
     guard, owner = owned.owner.spot_outflow, owned.owner
