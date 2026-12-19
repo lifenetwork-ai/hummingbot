@@ -332,7 +332,7 @@ class ServiceHost:
 
     @admission_snapshot()
     def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False, controllers=None, retaining_quotes=False,
-                         snapshot=None):
+                         snapshot=None, withdrawals=None):
         self.mm_readiness_reason = None
 
         def waiting(reason):
@@ -388,16 +388,21 @@ class ServiceHost:
                     if not controller._within_caps(*controller._reduction_exposure(state)) and (
                             opening or not controller.reduction_ready(state)):
                         return waiting("exposure_limit")
-                elif inventory_wait or not controller.exposure_within_caps():
+                elif inventory_wait:
                     if (opening or report_error or len(controllers) != 1
                             or getattr(strategy, '_is_stop_triggered', False) is True
-                            or self.mm_session.request.market_mode != 'spot'
-                            or controller.spot_quote_retention_deadline() is None):
-                        return waiting("exposure_limit")
-                    # Only the withdrawal decision may keep existing quotes.
-                    # Session admission and native sends still require a verified wallet.
-                    if not retaining_quotes:
+                            or self.mm_session.request.market_mode != 'spot'):
                         return waiting("account_balance_unavailable")
+                    # The withdrawal plan proves retained collateral itself. A disputed
+                    # USDT balance must never be used to fund or admit a new order.
+                    plan = controller.spot_quote_retention()
+                    if plan is None:
+                        return waiting("account_balance_unavailable")
+                    if withdrawals is not None:
+                        withdrawals.append((controller, plan))
+                    return True
+                elif not controller.exposure_within_caps():
+                    return waiting("exposure_limit")
             from hummingbot.strategy_v2.utils.mm_admission import quote_collateral
             pending_quote = Decimal("0")
             for controller in controllers:
@@ -435,16 +440,28 @@ class ServiceHost:
         except Exception:
             return waiting("readiness_check_unavailable")
 
-    def _retain_quotes_during_admission_wait(self, controllers):
+    def _retain_quotes_during_admission_wait(self, controllers, withdrawals=None):
         reason = self.mm_readiness_reason
         if (reason not in ('position_checkpoint_pending', 'position_checkpoint_waiting', 'account_balance_unavailable')
                 or self.mm_session.status != 'running'
                 or not controllers or not all(controller.session_admitted for controller in controllers)):
             return False
-        if not self.mm_runtime_ready(controllers=controllers, retaining_quotes=True):
+        if not self.mm_runtime_ready(controllers=controllers, retaining_quotes=True, withdrawals=withdrawals):
             return False
         self.mm_readiness_reason = self.owner.mm_order_readiness_reason = reason
         return True
+
+    async def _withdraw_unverified_quotes(self, controllers, *, halted):
+        withdrawals = []
+        if halted or not self._retain_quotes_during_admission_wait(controllers, withdrawals):
+            for controller in controllers:
+                controller.revoke_session(self.mm_readiness_reason)
+                await controller.send_actions(controller.stop_quote_actions())
+            return
+        for controller, plan in withdrawals:
+            actions = controller.apply_spot_retention(plan)
+            if actions:
+                await controller.send_actions(actions)
 
     def runtime_problem(self):
         """Cheap send-gate check; never fetch data, restart tasks or query history."""
@@ -1629,10 +1646,7 @@ class ServiceHost:
                 self.phase = "running" if admitted else "waiting_for_mm_readiness"
                 if not admitted:
                     controllers = self._mm_controllers()
-                    if (row["recovery_state"] or {}).get("halt") or not self._retain_quotes_during_admission_wait(controllers):
-                        for controller in controllers:
-                            controller.revoke_session(self.mm_readiness_reason)
-                            await controller.send_actions(controller.stop_quote_actions())
+                    await self._withdraw_unverified_quotes(controllers, halted=(row["recovery_state"] or {}).get("halt"))
                 elif (self.profile_switch is not None and self.profile_switch.promoted
                       and all(controller._startup_stage == 'ready' for controller in self._mm_controllers())):
                     valuation_task = getattr(core.strategy, 'mm_valuation_task', None)

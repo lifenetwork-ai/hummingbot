@@ -18,13 +18,19 @@ if TYPE_CHECKING:
 
 class OkxSpotOrderBook(OrderBook):
     snapshot_timestamp: Optional[float] = None
+    last_applied_timestamp: Optional[float] = None
+
+    def apply_diff_message(self, diff: OrderBookMessage):
+        self.apply_diffs(diff.bids, diff.asks, diff.update_id)
+        # Keep the native millisecond clock separate from the legacy seconds UID.
+        self.last_applied_timestamp = diff.timestamp
 
     def restore_from_snapshot_and_diffs(self, snapshot: OrderBookMessage, diffs: List[OrderBookMessage]):
         self.apply_snapshot(snapshot.bids, snapshot.asks, snapshot.update_id)
-        self.snapshot_timestamp = snapshot.timestamp
+        self.last_applied_timestamp = self.snapshot_timestamp = snapshot.timestamp
         for diff in diffs:
             if diff.timestamp > snapshot.timestamp:
-                self.apply_diffs(diff.bids, diff.asks, diff.update_id)
+                self.apply_diff_message(diff)
 
 
 class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSource):
@@ -45,7 +51,7 @@ class OkxAPIOrderBookDataSource(OkxPublicSubscriptions, OrderBookTrackerDataSour
     def _create_order_book_from_snapshot(self, snapshot_msg: OrderBookMessage) -> OrderBook:
         book = super()._create_order_book_from_snapshot(snapshot_msg)
         if isinstance(book, OkxSpotOrderBook):
-            book.snapshot_timestamp = snapshot_msg.timestamp
+            book.last_applied_timestamp = book.snapshot_timestamp = snapshot_msg.timestamp
         return book
 
     async def get_last_traded_prices(self,

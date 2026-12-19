@@ -15,17 +15,22 @@ from hummingbot.connector.okx_account_observations import (
     bounded_private_ms,
     confirmed_currency_ms,
     currency_after_snapshot,
-    disputed_spot_fault,
     live_account_identity,
     request_wallet_recheck,
     shared_account_identity,
     signed_after_frame,
+    spot_retention_faults,
 )
 from hummingbot.connector.okx_position_evidence import position_is_fresh
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import current_balance_samples
 
 MAX_RETENTION_READ_AGE_NS = 1_000_000_000
+
+
+class SpotRetentionProof(NamedTuple):
+    deadline_ns: int
+    withdraw_buys: bool
 
 
 def _amount(value):
@@ -363,30 +368,55 @@ class BalanceVerifier:
             raise ValueError('account_balance_unavailable')
         return max(inventory, _amount(self.shared().amounts[0]))
 
-    def existing_sell_deadline_ns(self, connector, reserved_base, inventory_cap):
-        """Bound retention of already locked cash. Never credit it to a new order."""
-        if self.trusted or self.selected_peer is not None or not self.present or self.asset == 'USDT':
+    def _retention_deadline_ns(self, fault):
+        """Limit an existing reservation to the first dispute and original REST read."""
+        if self.trusted or fault.private_conflict.native_ms != self.venue_ms:
             return None
-        fault = disputed_spot_fault(connector, self.asset, self.snapshot)
-        if fault is None or fault.private_conflict.native_ms != self.venue_ms:
-            return None
-        # Give the first conflicting frame time to trigger a signed recheck,
-        # without extending the life of old REST evidence on replay.
         start = self.snapshot.read_started_ns
         deadline = min(start + MAX_RETENTION_READ_AGE_NS, fault.received_ns + int(WALLET_RECHECK_WAIT_SECONDS * 1e9))
         if not 0 < start <= fault.received_ns <= time.monotonic_ns() < deadline:
             return None
         private = dict(fault.private_conflict.amounts)
         cash, equity = _amount(self.cash), _amount(self.equity)
-        if (cash != _amount(private['cash_balance']) or equity != _amount(private['equity'])
-                or equity != _amount(self.engine_total) or max(cash, equity) > inventory_cap
-                or not 0 < reserved_base <= min(cash, equity)):
+        private_equity = _amount(private['equity'])
+        # A USDT mark can move independently of BTC. It cannot fund a BUY.
+        if (cash != _amount(private['cash_balance']) or equity != _amount(self.engine_total)
+                or (self.asset != 'USDT' and equity != private_equity)
+                or (self.asset == 'USDT' and _amount(private['frozenBal']) > cash)
+                or _amount(self.available_cash) > cash or _amount(self.available_equity) > equity
+                or _amount(private['available_cash']) > cash or _amount(private['available_equity']) > private_equity):
             return None
-        for available, available_equity in ((self.available_cash, self.available_equity),
-                                            (private['available_cash'], private['available_equity'])):
-            if _amount(available) > cash or _amount(available_equity) > equity:
-                return None
         return deadline
+
+    def spot_retention_proof(self, connector, quote, *, reserved_base, buy_notional, inventory_cap, inventory_time=None):
+        """Prove base inventory even if every outstanding BUY fills before cancellation."""
+        if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
+                or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
+            return None
+        faults = spot_retention_faults(connector, self.asset, self.snapshot)
+        if not faults:
+            return None
+        deadlines = []
+        for balance in (self, quote):
+            fault = faults.get(balance.asset)
+            if fault is None:
+                balance.shared()
+                continue
+            deadline = balance._retention_deadline_ns(fault)
+            if deadline is None:
+                return None
+            deadlines.append(deadline)
+        cash, equity = _amount(self.cash), _amount(self.equity)
+        if (equity != _amount(self.engine_total) or max(cash, equity) > inventory_cap
+                or not 0 <= reserved_base <= min(cash, equity)):
+            return None
+        if quote.trusted:
+            if inventory_time is not None:
+                quote.shared(inventory_time, tolerance=1)
+                _amount(quote.engine_total)
+            if buy_notional > quote.spendable(spot=True):
+                return None
+        return SpotRetentionProof(min(deadlines), withdraw_buys=not quote.trusted)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin

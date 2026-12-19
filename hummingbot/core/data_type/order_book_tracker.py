@@ -897,6 +897,7 @@ class OrderBookTracker:
         message_queue: asyncio.Queue = self._tracking_message_queues[trading_pair]
         order_book: OrderBook = self._order_books[trading_pair]
         snapshot_timestamp = getattr(order_book, "snapshot_timestamp", None)
+        apply_diff_message = getattr(type(order_book), 'apply_diff_message', None)
         last_message_timestamp: float = time.time()
         diff_messages_accepted: int = 0
 
@@ -915,7 +916,10 @@ class OrderBookTracker:
                             or snapshot_timestamp is not None and message.timestamp <= snapshot_timestamp):
                         # A buffered diff may already be covered by the initial snapshot.
                         continue
-                    order_book.apply_diffs(message.bids, message.asks, message.update_id)
+                    if apply_diff_message is not None:
+                        apply_diff_message(order_book, message)
+                    else:
+                        order_book.apply_diffs(message.bids, message.asks, message.update_id)
                     past_diffs_window.append(message)
                     diff_messages_accepted += 1
 

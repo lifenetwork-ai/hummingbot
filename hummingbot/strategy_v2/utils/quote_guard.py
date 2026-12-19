@@ -120,7 +120,22 @@ def _orders(connector, pair, maximum):
     return tuple(values)
 
 
+def _book_version(book):
+    stamp = getattr(book, 'last_applied_timestamp', None)
+    return book.snapshot_uid, book.last_diff_uid, stamp if type(stamp) in (float, int) else None
+
+
 def observe_market(connector, book, pair, *, now, max_age_seconds, max_levels, max_orders):
+    # A moving snapshot is inconclusive. Re-read both sides and all own orders
+    # once, without counting the discarded read as a guard recovery sample.
+    for _ in range(2):
+        result = _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max_orders)
+        if result.detail != 'inconsistent_observation':
+            break
+    return result
+
+
+def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max_orders):
     """Read at most max_levels per side and max_orders potentially visible own orders.
 
     Stable acknowledged, unfilled orders contribute their remaining base quantity.
@@ -132,8 +147,12 @@ def observe_market(connector, book, pair, *, now, max_age_seconds, max_levels, m
     """
     book_at = None
     try:
-        ids = (book.snapshot_uid, book.last_diff_uid)
-        book_at = max(ids) / (1000 if connector.name == "okx_perpetual" else 1)
+        ids = _book_version(book)
+        book_at = max(ids[:2]) / (1000 if connector.name == "okx_perpetual" else 1)
+        if connector.name == 'okx' and ids[2] is not None:
+            if int(ids[2]) != book_at:
+                raise ValueError('inconsistent_observation')
+            book_at = ids[2]
         if book_at <= 0 or not -1 <= now - book_at <= float(max_age_seconds):
             raise ValueError("stale_book")
         orders = _orders(connector, pair, max_orders)
@@ -189,7 +208,7 @@ def observe_market(connector, book, pair, *, now, max_age_seconds, max_levels, m
         if ((rows[0] and rows[1] and rows[0][0][0] >= rows[1][0][0])
                 or (None not in best and best[0] >= best[1])):
             raise ValueError("crossed_book")
-        if ids != (book.snapshot_uid, book.last_diff_uid) or orders != _orders(connector, pair, max_orders):
+        if ids != _book_version(book) or orders != _orders(connector, pair, max_orders):
             raise ValueError("inconsistent_observation")
         mid = (best[0] + best[1]) / 2 if None not in best else None
         spread = (best[1] - best[0]) / mid * 10000 if mid is not None else None

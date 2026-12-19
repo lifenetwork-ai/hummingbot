@@ -180,12 +180,10 @@ def pending_wallet_rechecks(connector, pair):
     return tuple(pending)
 
 
-def disputed_spot_fault(connector, asset, snapshot):
+def _disputed_spot_fault(fault, asset, snapshot):
     """Match the first private conflict to the exact REST read it disputed."""
-    faults = getattr(connector, 'balance_faults', None)
-    if not isinstance(faults, dict) or faults.keys() != {asset} or not isinstance(snapshot, BalanceSnapshot):
+    if not isinstance(snapshot, BalanceSnapshot):
         return None
-    fault = faults[asset]
     if not isinstance(fault, _BalanceFault) or not fault.retention_read_ns or fault.retention_read_ns != snapshot.read_started_ns:
         return None
     conflict = fault.private_conflict
@@ -194,6 +192,20 @@ def disputed_spot_fault(connector, asset, snapshot):
             or snapshot.confirmed_times.get(asset) != conflict.native_ms):
         return None
     return fault
+
+
+def spot_retention_faults(connector, base, snapshot):
+    """Only one dated frame may dispute the pair. This never confirms a wallet."""
+    faults = getattr(connector, 'balance_faults', None)
+    if not isinstance(faults, dict) or not faults or not faults.keys() <= {base, 'USDT'}:
+        return None
+    selected = {}
+    for asset, fault in faults.items():
+        if (_disputed_spot_fault(fault, asset, snapshot) is None or not fault.signed_dispute
+                or fault.signed_confirmation is None):
+            return None
+        selected[asset] = fault
+    return selected if len({row.private_conflict.event_ms for row in selected.values()}) == 1 else None
 
 
 async def wait_wallet_confirmations(confirmations):
@@ -311,7 +323,10 @@ def _conflict_amounts(connector, details):
 def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms):
     """A newer signed envelope can corroborate a Spot freeze without dating a fill."""
     asset = detail['ccy']
-    fault = disputed_spot_fault(connector, asset, connector.balance_snapshot)
+    faults = getattr(connector, 'balance_faults', None)
+    if not isinstance(faults, dict) or faults.keys() != {asset}:
+        return False
+    fault = _disputed_spot_fault(faults[asset], asset, connector.balance_snapshot)
     if fault is None:
         return False
     conflict = fault.private_conflict

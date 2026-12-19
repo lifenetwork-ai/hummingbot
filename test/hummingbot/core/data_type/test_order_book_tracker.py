@@ -582,8 +582,13 @@ class OrderBookTrackerMetricsIntegrationTests(IsolatedAsyncioWrapperTestCase):
             await asyncio.gather(task, return_exceptions=True)
 
     async def test_okx_spot_diff_uses_millisecond_order_within_one_update_id(self):
+        from hummingbot.strategy_v2.utils.quote_guard import observe_market
+
         pair = "BTC-USDT"
         conn = MagicMock(trading_pair_associated_to_exchange_symbol=AsyncMock(return_value=pair))
+        conn.name = 'okx'
+        conn.in_flight_orders = {}
+        conn.trading_rules = {}
         source = OkxAPIOrderBookDataSource([pair], conn, MagicMock())
         tracker = OrderBookTracker(source, [pair])
         with patch.object(source, "_request_order_book_snapshot", return_value={
@@ -602,6 +607,8 @@ class OrderBookTrackerMetricsIntegrationTests(IsolatedAsyncioWrapperTestCase):
             await asyncio.sleep(0)
             self.assertEqual(12, book.snapshot_uid)
             self.assertEqual(12, book.last_diff_uid)
+            self.assertAlmostEqual(12.9, observe_market(conn, book, pair, now=13, max_age_seconds=1,
+                                                        max_levels=10, max_orders=10).book_at)
             self.assertEqual([(100, 2)], [(row.price, row.amount) for row in book.bid_entries()])
             await source._parse_order_book_snapshot_message({
                 "arg": {"instId": pair},
@@ -613,6 +620,8 @@ class OrderBookTrackerMetricsIntegrationTests(IsolatedAsyncioWrapperTestCase):
             }, queue)
             await asyncio.sleep(0)
             self.assertEqual(12.850, book.snapshot_timestamp)
+            self.assertAlmostEqual(12.9, observe_market(conn, book, pair, now=13, max_age_seconds=1,
+                                                        max_levels=10, max_orders=10).book_at)
             self.assertEqual([(100, 2)], [(row.price, row.amount) for row in book.bid_entries()])
         finally:
             worker.cancel()

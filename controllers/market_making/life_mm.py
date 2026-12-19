@@ -33,7 +33,7 @@ from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.utils.inventory_skew import InventorySkewConfig, inventory_skew_ratios
 from hummingbot.strategy_v2.utils.listing_bootstrap import ListingBootstrap
-from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, available_quote, entry_funds
+from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, entry_funds
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig, prepare_natr
 from hummingbot.strategy_v2.utils.perpetual_reduction import InventoryReductionConfig, PerpetualExposureBudget
 from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import PerpetualReductionMixin, quote_effect, quote_price
@@ -54,6 +54,12 @@ class _InventoryFloor:
     quantity: Decimal
     buy_scale: Decimal = Decimal(1)
     buy_budget: Optional[Decimal] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SpotRetention:
+    deadline_ns: int
+    withdraw: frozenset[TradeType]
 
 
 class _ExecutorUpdateEvent(asyncio.Event):
@@ -874,6 +880,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 self._effective_spreads = self._spread_policy.compose(
                     connector, self.config.trading_pair, reference, buy, sell, buy_quote, sell_quote, now=provider.time())
             inventory_wait = False
+            if (self.config.connector_name == 'okx' and self.config.runtime_config_managed
+                    and not self.config.inventory_skew.enabled):
+                connector = self.market_data_provider.get_connector_with_fallback('okx')
+                inventory_wait = bool(okx_account_observations.pending_wallet_rechecks(connector, self.config.trading_pair))
             try:
                 self._update_inventory_skew(guard_status)
             except ValueError as error:
@@ -972,8 +982,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if not unavailable and not report_ready:
             _, exposure_reason = self._checked_exposure()
         if unavailable or (exposure_reason and not (self.reduction_enabled and self.reduction_ready())):
-            if (not unavailable or self.processed_data.get('inventory_wait')) and self._wait_with_funded_quotes():
-                return []
+            if not unavailable or self.processed_data.get('inventory_wait'):
+                actions = self._wallet_wait_actions()
+                if actions is not None:
+                    return actions
             self._reset_quote_diagnostics()
             reason = self._quote_readiness_reason() or exposure_reason or 'readiness_unavailable'
             trace_reason = ('own_depth_recovering' if self._quote_guard.recovering_own_depth
@@ -1027,7 +1039,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if revision is not None and event.revision != revision:
             event.set()
 
-    def stop_quote_actions(self, *, wait_for_account=False):
+    def stop_quote_actions(self, *, wait_for_account=False, sides=None):
         active = {executor.id for executor in self.executors_info if executor.is_active}
         if self.reduction_enabled:
             try:
@@ -1036,6 +1048,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             except (ValueError, ArithmeticError, TypeError, AttributeError):
                 pass
         self._stops_requested.intersection_update(active)
+        if sides is not None:
+            active.intersection_update(e.id for e in self.executors_info if e.config.side in sides)
         if wait_for_account:
             # A completed entry has no resting quote to withdraw. Keep its
             # reservation until the normal account-confirmed handoff.
@@ -1068,8 +1082,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             exposure, denial = self._checked_exposure()
         if denial:
             basis_unavailable = exposure is None and denial != 'readiness_unavailable'
-            if (basis_unavailable or self.processed_data.get('inventory_wait')) and self._wait_with_funded_quotes():
-                return []
+            if basis_unavailable or self.processed_data.get('inventory_wait'):
+                actions = self._wallet_wait_actions()
+                if actions is not None:
+                    return actions
             self._reset_quote_diagnostics()
             self._quote_reason(self._quote_readiness_reason() or denial)
             return self.stop_quote_actions(wait_for_account=basis_unavailable)
@@ -1263,12 +1279,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def exposure_within_caps(self):
         return self._checked_exposure()[1] is None
 
-    def spot_quote_retention_deadline(self):
-        """Hold fully acknowledged Spot quotes during a base free-cash recheck only."""
+    def spot_quote_retention(self):
+        """Plan withdrawals only. No disputed balance grants admission or offsets risk."""
         cfg = self.config
         reason = self._quote_readiness_reason()
         inventory_wait = self.processed_data.get('inventory_wait') and reason == 'account_balance_unavailable'
         if (cfg.connector_name != 'okx' or not cfg.runtime_config_managed or not cfg.mm_session_id
+                or (self._bootstrap is not None and not self._bootstrap.market_qualified)
+                or (self.processed_data.get('quote_guard') or {}).get('ready') is False
                 or (reason and not inventory_wait) or cfg.manual_kill_switch or self.reduction_enabled):
             return None
         try:
@@ -1278,47 +1296,56 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     or not okx_account_observations.pending_wallet_rechecks(connector, cfg.trading_pair)):
                 return None
             now = self.market_data_provider.time()
-            # inventory_cash stops at the first unavailable asset. The base
-            # dispute cannot excuse missing or stale quote-currency evidence.
-            if inventory_wait and inventory_cash(connector, ('USDT',), now, connectors=markets) is None:
-                return None
-            matched, venue_ids = set(), set()
+            base = admission_balance(connector, cfg.trading_pair.split('-')[0], connectors=markets)
+            quote = admission_balance(connector, 'USDT', connectors=markets)
+            withdraw = set()
+            matched, venue_ids, resident = set(), set(), set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             for executor in self.executors_info:
-                if executor.status == RunnableStatus.SHUTTING_DOWN:
-                    return None
-                if not executor.is_active:
+                stopping = executor.status == RunnableStatus.SHUTTING_DOWN
+                if not executor.is_active and not stopping:
                     continue
                 entry = executor.config
-                if (executor.status != RunnableStatus.RUNNING or executor.is_trading
+                denial = self._quote_executor_denial(entry.id, entry.controller_id, entry.mm_session_id, entry.mm_generation)
+                if (executor.status not in (RunnableStatus.RUNNING, RunnableStatus.SHUTTING_DOWN)
                         or entry.side not in (TradeType.BUY, TradeType.SELL)
                         or entry.connector_name != cfg.connector_name or entry.trading_pair != cfg.trading_pair
-                        or executor.id != entry.id or not self._can_prepare_quote(entry)
+                        or executor.id != entry.id or denial not in (None, 'executor_stopping')
+                        or entry.level_id not in self.get_not_active_levels_ids([])
                         or not 0 <= now - executor.timestamp < cfg.executor_refresh_time):
                     return None
-                order = self._acknowledged_entry(connector, entry, executor.custom_info.get('order_ids'))
-                if (order is None or order.current_state != OrderState.OPEN or order.executed_amount_base != 0
-                        or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
-                        or order.exchange_order_id in venue_ids
+                order = self._acknowledged_entry(connector, entry, executor.custom_info.get('order_ids'), include_pending=True)
+                if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
+                        or order.exchange_order_id and order.exchange_order_id in venue_ids
                         or connector.in_flight_orders.get(order.client_order_id) is not order
                         or not self.quote_price_valid(order.price)
                         or not self.spread_quote_valid(entry.side, order.price, order.amount, level_id=entry.level_id, retaining=True)):
                     return None
+                if order.current_state == OrderState.OPEN and order.executed_amount_base != 0:
+                    return None
+                if stopping or denial or executor.is_trading or order.current_state != OrderState.OPEN:
+                    withdraw.add(entry.side)
                 matched.add(order.client_order_id)
                 venue_ids.add(order.exchange_order_id)
+                resident.add(entry.side)
                 if entry.side == TradeType.BUY:
-                    # Reserve every BUY as if filled. Resting SELLs never offset
-                    # this exposure, and disputed funds cannot back a BUY.
+                    # Reserve through cancel ACK, including entries still awaiting creation.
                     pending_buy += entry.amount
                     buy_notional += entry.amount * entry.entry_price
                 else:
                     reserved_sell += order.amount
-            if not matched or matched != connector.in_flight_orders.keys():
+            if not resident or matched != connector.in_flight_orders.keys():
                 return None
-            if pending_buy and buy_notional > available_quote(connector, spot=True, connectors=markets):
+            proof = base.spot_retention_proof(
+                connector, quote, reserved_base=reserved_sell, buy_notional=buy_notional,
+                inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
+            if proof is None:
                 return None
-            base = admission_balance(connector, cfg.trading_pair.split('-')[0], connectors=markets)
-            return base.existing_sell_deadline_ns(connector, reserved_sell, cfg.max_base_inventory - pending_buy)
+            if proof.withdraw_buys:
+                withdraw.add(TradeType.BUY)
+            if resident - withdraw:
+                return _SpotRetention(proof.deadline_ns, frozenset(resident & withdraw))
+            return None
         except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError):
             return None
 
@@ -1326,18 +1353,25 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self._executor_progress is not None and self.config.connector_name == 'okx':
             self._wallet_confirmations = okx_account_observations.pending_wallet_rechecks(connector, self.config.trading_pair)
 
-    def _wait_with_funded_quotes(self):
+    def apply_spot_retention(self, plan):
+        # Service observation can precede the next controller tick. Wake once
+        # so the controller arms its own signed-read waiter and deadline.
+        if self._executor_progress is not None and self._quote_retention_deadline_ns != plan.deadline_ns:
+            self._executor_progress.set()
+        return self.stop_quote_actions(sides=plan.withdraw)
+
+    def _wallet_wait_actions(self):
         # A signed read should wake the controller even if existing orders
         # must be withdrawn. Retention still needs independent funding proof.
         if self.config.connector_name == 'okx' and self._executor_progress is not None:
             self._watch_wallet(self.market_data_provider.get_connector_with_fallback('okx'))
-        deadline = self.spot_quote_retention_deadline()
-        if deadline is None:
-            return False
-        self._quote_retention_deadline_ns = deadline
+        plan = self.spot_quote_retention()
+        if plan is None:
+            return None
+        self._quote_retention_deadline_ns = plan.deadline_ns
         self._reset_quote_diagnostics()
         self._quote_reason('account_balance_unavailable')
-        return True
+        return self.apply_spot_retention(plan)
 
     @admission_snapshot()
     def create_actions_proposal(self):
@@ -1624,7 +1658,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return selected
 
     @staticmethod
-    def _acknowledged_entry(connector, config, identities):
+    def _acknowledged_entry(connector, config, identities, *, include_pending=False):
         """Match a single working native order to its resident level."""
         try:
             if not isinstance(identities, (list, tuple)) or not 1 <= len(identities) <= 3:
@@ -1634,7 +1668,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                        and order.trade_type == config.side]
             if len(matches) == 1:
                 order = matches[0]
-                if (order.exchange_order_id and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+                acknowledged = order.exchange_order_id and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+                pending = include_pending and order.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL)
+                if ((acknowledged or pending)
                         and order.price == quote_price(config) and order.amount.is_finite()
                         and order.executed_amount_base.is_finite()
                         and 0 <= order.executed_amount_base < order.amount <= config.amount):

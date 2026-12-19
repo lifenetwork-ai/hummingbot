@@ -337,3 +337,50 @@ def test_guard_http_contract_uses_decimal_strings_and_utc_timestamps():
     assert body["market_mid"] == "100.0" or body["market_mid"] == "100"
     assert body["book_observed_at"].endswith("Z")
     assert body["evaluated_at"].endswith("Z")
+
+
+@pytest.mark.parametrize('persistent', [True, False])
+def test_recheck_torn_observation_once_without_bypassing_a_persistent_conflict(monkeypatch, persistent):
+    from hummingbot.strategy_v2.utils import quote_guard
+
+    reads = 0
+    original = quote_guard._orders
+
+    def changing_orders(*args):
+        nonlocal reads
+        reads += 1
+        if reads % 2 == 0 and (persistent or reads == 2):
+            return (object(),)
+        return original(*args)
+
+    monkeypatch.setattr(quote_guard, '_orders', changing_orders)
+    result = observation()
+    assert reads == 4
+    if persistent:
+        assert result.detail == 'inconsistent_observation' and result.market_mid is None
+    else:
+        assert result.market_mid == Decimal('100')
+
+
+def test_own_depth_recovery_uses_two_distinct_okx_updates_within_one_second():
+    from hummingbot.connector.exchange.okx.okx_api_order_book_data_source import OkxSpotOrderBook
+    from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
+
+    guard = ready_guard()
+    connector = SimpleNamespace(name='okx', in_flight_orders={'own': order(price='100')})
+    market = OkxSpotOrderBook()
+    levels = dict(trading_pair='LIFE-USDT', update_id=1003, bids=[(99, 20)], asks=[(101, 20)])
+    market.restore_from_snapshot_and_diffs(OrderBookMessage(OrderBookMessageType.SNAPSHOT, levels, 1003.1), [])
+
+    def evaluate(now):
+        observed = observe_market(connector, market, 'LIFE-USDT', now=now, max_age_seconds=1, max_levels=5, max_orders=20)
+        return guard.evaluate(observed, Decimal('100'), now, sample=True)
+
+    assert evaluate(1003.1)['detail'] == 'inconsistent_own_depth'
+    connector.in_flight_orders.clear()
+    assert evaluate(1003.15)['recovery_valid_samples'] == 0
+    for stamp in (1003.2, 1003.2):
+        market.apply_diff_message(OrderBookMessage(OrderBookMessageType.DIFF, levels, stamp))
+        assert evaluate(stamp)['recovery_valid_samples'] == 1
+    market.apply_diff_message(OrderBookMessage(OrderBookMessageType.DIFF, levels, 1003.3))
+    assert evaluate(1003.3)['ready']

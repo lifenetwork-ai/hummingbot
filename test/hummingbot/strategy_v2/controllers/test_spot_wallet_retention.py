@@ -297,3 +297,141 @@ async def test_unproven_base_inventory_withdraws_and_wakes_on_signed_cash(monkey
     state.sync()
     await asyncio.wait_for(waiter, 1)
     assert controller.exposure_within_caps()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('skew', [True, False])
+@pytest.mark.parametrize('case', ['quote', 'both', 'quote_equity', 'pending_buy', 'partial_sell', 'changed_total'])
+async def test_wallet_recheck_separates_resident_sides_from_new_admission(monkeypatch, skew, case):
+    host, _, _ = await setup_host()
+    state = await ladder(monkeypatch, mixed=True, skew=skew)
+    c = state.controller
+    host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                      request=SimpleNamespace(market_mode='spot'),
+                                      catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+    assert host.mm_runtime_ready(controllers=[c])
+    buy = state.levels[0]
+    if case == 'pending_buy':
+        buy.order.current_state = OrderState.PENDING_CREATE
+        buy.order.exchange_order_id = None
+    if case == 'partial_sell':
+        sell = state.levels[1].order
+        sell.current_state = OrderState.PARTIALLY_FILLED
+        sell.executed_amount_base = Decimal('.01')
+    rows = []
+    if case in ('both', 'partial_sell', 'pending_buy'):
+        rows.append(dict(state.rows[0], availBal='950', availEq='950'))
+    if case not in ('partial_sell', 'pending_buy'):
+        rows.append(dict(state.rows[1], availBal='9900', availEq='9900', frozenBal='100',
+                         cashBal='9999' if case == 'changed_total' else '10000',
+                         eq='10001' if case == 'quote_equity' else '10000'))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=rows))
+    state.sync()
+    c.executors_info = [level.executor.executor_info for level in state.levels]
+    assert not host.mm_runtime_ready(controllers=[c], opening=True)
+    assert not host.mm_runtime_ready(controllers=[c])
+    assert host.mm_readiness_reason == 'account_balance_unavailable'
+    assert host._retain_quotes_during_admission_wait([c]) is (case != 'changed_total')
+    assert host.mm_readiness_reason == host.owner.mm_order_readiness_reason == 'account_balance_unavailable'
+    actions = await state.run(report=False)
+    expected = state.levels if case == 'changed_total' else state.levels[1:] if case == 'partial_sell' else [buy]
+    assert {a.executor_id for a in actions if isinstance(a, StopExecutorAction)} == {x.executor.config.id for x in expected}
+    assert len(actions) == len(expected)
+    assert not c.create_actions_proposal()
+    assert c.prepare_entry_order(buy.executor.config) is None
+    assert not await state.run()  # Replaying the report cannot stop the funded side.
+    assert not host.mm_runtime_ready(controllers=[c])
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+    state.sync()
+    assert host.mm_runtime_ready(controllers=[c])
+
+
+@pytest.mark.asyncio
+async def test_quote_only_dispute_does_not_stop_a_funded_sell_ladder(monkeypatch):
+    state = await ladder(monkeypatch, skew=True)
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[
+        dict(state.rows[1], availBal='9900', availEq='9900', frozenBal='100')]))
+    state.sync()
+    assert await state.run() == []
+    assert state.controller._quote_retention_deadline_ns is not None
+    assert not state.controller.create_actions_proposal()
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+    state.sync()
+    await state.run()
+    assert state.controller.processed_data['ready']
+    assert state.controller._quote_retention_deadline_ns is None
+
+
+@pytest.mark.asyncio
+async def test_service_first_withdrawal_keeps_session_fenced_until_recheck_or_deadline(monkeypatch):
+    host, _, _ = await setup_host()
+    state = await ladder(monkeypatch, mixed=True, skew=True)
+    c = state.controller
+    host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                      request=SimpleNamespace(market_mode='spot'),
+                                      catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+    now = state.wallet.balance_snapshot.read_started_ns + 10_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[
+        dict(state.rows[1], availBal='9900', availEq='9900', frozenBal='100')]))
+    state.sync()
+    assert not host.mm_runtime_ready(controllers=[c])
+    c._executor_progress.clear()
+    await host._withdraw_unverified_quotes([c], halted=False)
+    assert c.session_admitted and c._executor_progress.is_set()
+    assert {a.executor_id for a in c.actions_queue.get_nowait()} == {state.levels[0].executor.config.id}
+    state.levels[0].order.current_state = OrderState.PENDING_CANCEL
+    assert await state.run() == []
+    assert not host.mm_runtime_ready(controllers=[c])
+    assert c._quote_retention_deadline_ns == now + 300_000_000
+    now += 300_000_000
+    await host._withdraw_unverified_quotes([c], halted=False)
+    assert host.mm_readiness_reason == 'account_balance_unavailable'
+    assert not c.session_admitted
+    assert {a.executor_id for a in c.actions_queue.get_nowait()} == {x.executor.config.id for x in state.levels[1:]}
+    assert not await state.run()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['halt', 'stop', 'stale_session', 'wrong_market', 'changed_funds', 'bad_frozen'])
+async def test_quote_dispute_cannot_override_independent_shutdown_or_invalid_evidence(monkeypatch, reason):
+    host, _, _ = await setup_host()
+    state = await ladder(monkeypatch, mixed=True, skew=True)
+    c = state.controller
+    host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                      request=SimpleNamespace(market_mode='spot'),
+                                      catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+    row = dict(state.rows[1], availBal='9900', availEq='9900', frozenBal='NaN' if reason == 'bad_frozen' else '100')
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    assert not host.mm_runtime_ready(controllers=[c])
+    if reason == 'stop':
+        host.hb.trading_core.strategy._is_stop_triggered = True
+    elif reason == 'stale_session':
+        host.mm_session.generation += 1
+    elif reason == 'wrong_market':
+        host.mm_session.request.market_mode = 'both'
+    elif reason == 'changed_funds':
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + 210), details=[dict(row, availBal='9950')]))
+        state.sync()
+    await host._withdraw_unverified_quotes([c], halted=reason == 'halt')
+    assert not c.session_admitted
+    assert len(c.actions_queue.get_nowait()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('blocker', ['bootstrap', 'guard', 'over_frozen', 'negative_frozen', 'missing_frozen'])
+async def test_wallet_wait_needs_qualified_market_and_valid_quote_freeze(monkeypatch, blocker):
+    state = await ladder(monkeypatch, mixed=True)
+    c = state.controller
+    frozen = {'over_frozen': '10001', 'negative_frozen': '-1', 'missing_frozen': ''}.get(blocker, '100')
+    row = dict(state.rows[1], availBal='9900', availEq='9900', frozenBal=frozen)
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    c.update_reference()
+    if blocker == 'bootstrap':
+        c._bootstrap = SimpleNamespace(market_qualified=False, lower_price=Decimal(90), upper_price=Decimal(110))
+    elif blocker == 'guard':
+        c.processed_data['quote_guard'] = {'ready': False, 'can_admit': False}
+    assert c.spot_quote_retention() is None
