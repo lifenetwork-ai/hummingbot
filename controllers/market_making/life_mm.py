@@ -60,7 +60,8 @@ class _InventoryFloor:
 @dataclass(frozen=True, slots=True)
 class _SpotRetention:
     deadline_ns: int
-    withdraw: frozenset[TradeType]
+    keep: frozenset[str]
+    withdrawals: dict[str, str]
 
 
 class _ExecutorUpdateEvent(asyncio.Event):
@@ -1040,7 +1041,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if revision is not None and event.revision != revision:
             event.set()
 
-    def stop_quote_actions(self, *, wait_for_account=False, sides=None, reason=None):
+    def stop_quote_actions(self, *, wait_for_account=False, retention=None, reason=None):
         active = {executor.id for executor in self.executors_info if executor.is_active}
         if self.reduction_enabled:
             try:
@@ -1049,8 +1050,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             except (ValueError, ArithmeticError, TypeError, AttributeError):
                 pass
         self._stops_requested.intersection_update(active)
-        if sides is not None:
-            active.intersection_update(e.id for e in self.executors_info if e.config.side in sides)
+        if retention is not None:
+            active.difference_update(retention.keep)
         if wait_for_account:
             # A completed entry has no resting quote to withdraw. Keep its
             # reservation until the normal account-confirmed handoff.
@@ -1060,7 +1061,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._stops_requested.update(active)
         if not self._session_admitted:
             reason = self._session_admission_reason or 'session_not_admitted'
-        observe_spot_withdrawals(self.config, self.executors_info, actions, reason, selective=sides is not None)
+        observe_spot_withdrawals(
+            self.config, self.executors_info, actions, reason,
+            withdrawals=retention.withdrawals if retention is not None else None,
+            retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None)
         return actions
 
     @trace_runtime('controller.proposals')
@@ -1287,6 +1291,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
     def spot_quote_retention(self):
         """Plan withdrawals only. No disputed balance grants admission or offsets risk."""
+        self.processed_data.pop('retention_denial', None)
+
+        def reject(code):
+            self.processed_data['retention_denial'] = code
+            return None
+
         cfg = self.config
         reason = self._quote_readiness_reason()
         inventory_wait = self.processed_data.get('inventory_wait') and reason == 'account_balance_unavailable'
@@ -1294,18 +1304,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 or (self._bootstrap is not None and not self._bootstrap.market_qualified)
                 or (self.processed_data.get('quote_guard') or {}).get('ready') is False
                 or (reason and not inventory_wait) or cfg.manual_kill_switch or self.reduction_enabled):
-            return None
+            return reject('scope_or_readiness')
         try:
             markets = self.market_data_provider.connectors
             connector = self.market_data_provider.get_connector_with_fallback('okx')
             if (not isinstance(markets, dict) or markets.get('okx') is not connector or 'okx_perpetual' in markets
                     or not okx_account_observations.pending_wallet_rechecks(connector, cfg.trading_pair)):
-                return None
+                return reject('wallet_scope')
             now = self.market_data_provider.time()
             base = admission_balance(connector, cfg.trading_pair.split('-')[0], connectors=markets)
             quote = admission_balance(connector, 'USDT', connectors=markets)
-            withdraw = set()
-            matched, venue_ids, resident = set(), set(), set()
+            levels = set(self.get_not_active_levels_ids([]))
+            resident, withdrawals = {}, {}
+            matched, venue_ids, filled_sides = set(), set(), set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             for executor in self.executors_info:
                 stopping = executor.status == RunnableStatus.SHUTTING_DOWN
@@ -1317,43 +1328,65 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         or entry.side not in (TradeType.BUY, TradeType.SELL)
                         or entry.connector_name != cfg.connector_name or entry.trading_pair != cfg.trading_pair
                         or executor.id != entry.id or denial not in (None, 'executor_stopping')
-                        or entry.level_id not in self.get_not_active_levels_ids([])
+                        or entry.level_id not in levels or self.get_trade_type_from_level_id(entry.level_id) != entry.side
+                        or not entry.amount.is_finite() or entry.amount <= 0
+                        or not entry.entry_price.is_finite() or entry.entry_price <= 0
                         or not 0 <= now - executor.timestamp < cfg.executor_refresh_time):
-                    return None
-                order = self._acknowledged_entry(connector, entry, executor.custom_info.get('order_ids'), include_pending=True)
-                if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
-                        or order.exchange_order_id and order.exchange_order_id in venue_ids
-                        or connector.in_flight_orders.get(order.client_order_id) is not order
-                        or not self.quote_price_valid(order.price)
-                        or not self.spread_quote_valid(entry.side, order.price, order.amount, level_id=entry.level_id, retaining=True)):
-                    return None
-                if order.current_state == OrderState.OPEN and order.executed_amount_base != 0:
-                    return None
-                if stopping or denial or executor.is_trading or order.current_state != OrderState.OPEN:
-                    withdraw.add(entry.side)
-                matched.add(order.client_order_id)
-                venue_ids.add(order.exchange_order_id)
-                resident.add(entry.side)
+                    return reject('executor_scope')
+                if entry.id in resident:
+                    return reject('duplicate_executor')
+                resident[entry.id] = entry.side
+                # Reserve even an unsent proposal at full size. Its report can
+                # precede the next connector event, and a stop is not an ACK.
                 if entry.side == TradeType.BUY:
-                    # Reserve through cancel ACK, including entries still awaiting creation.
                     pending_buy += entry.amount
                     buy_notional += entry.amount * entry.entry_price
-                else:
+                identities = executor.custom_info.get('order_ids')
+                if (identities == [] and executor.custom_info.get('entry_not_submitted') is True
+                        and not executor.is_trading and executor.filled_amount_quote == 0):
+                    withdrawals[entry.id] = 'entry_not_submitted'
+                    if entry.side == TradeType.SELL:
+                        reserved_sell += entry.amount
+                    continue
+                order = self._acknowledged_entry(connector, entry, identities, include_pending=True)
+                if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
+                        or order.exchange_order_id and order.exchange_order_id in venue_ids
+                        or connector.in_flight_orders.get(order.client_order_id) is not order):
+                    return reject('order_identity')
+                if (not self.quote_price_valid(order.price)
+                        or not self.spread_quote_valid(entry.side, order.price, order.amount, level_id=entry.level_id, retaining=True)):
+                    return reject('quote_policy')
+                if order.current_state == OrderState.OPEN and order.executed_amount_base != 0:
+                    return reject('inconsistent_fill')
+                if executor.is_trading or order.executed_amount_base or order.current_state == OrderState.PARTIALLY_FILLED:
+                    # A fill changes inventory across the side. A pending ACK alone does not.
+                    filled_sides.add(entry.side)
+                elif stopping or denial:
+                    withdrawals[entry.id] = 'executor_stopping'
+                elif order.current_state != OrderState.OPEN:
+                    withdrawals[entry.id] = order.current_state.name.lower()
+                matched.add(order.client_order_id)
+                venue_ids.add(order.exchange_order_id)
+                if entry.side == TradeType.SELL:
                     reserved_sell += order.amount
             if not resident or matched != connector.in_flight_orders.keys():
-                return None
+                return reject('unmatched_orders')
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, buy_notional=buy_notional,
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
             if proof is None:
-                return None
-            if proof.withdraw_buys:
-                withdraw.add(TradeType.BUY)
-            if resident - withdraw:
-                return _SpotRetention(proof.deadline_ns, frozenset(resident & withdraw))
-            return None
+                return reject('collateral_unverified')
+            for identity, side in resident.items():
+                if side in filled_sides:
+                    withdrawals.setdefault(identity, 'fill_pending')
+                elif proof.withdraw_buys and side == TradeType.BUY:
+                    withdrawals.setdefault(identity, 'quote_balance_unverified')
+            keep = resident.keys() - withdrawals.keys()
+            if not keep:
+                return reject('no_verified_quotes')
+            return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals)
         except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError):
-            return None
+            return reject('invalid_evidence')
 
     def _watch_wallet(self, connector):
         if self._executor_progress is not None and self.config.connector_name == 'okx':
@@ -1364,7 +1397,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         # so the controller arms its own signed-read waiter and deadline.
         if self._executor_progress is not None and self._quote_retention_deadline_ns != plan.deadline_ns:
             self._executor_progress.set()
-        return self.stop_quote_actions(sides=plan.withdraw, reason='account_balance_unavailable')
+        return self.stop_quote_actions(retention=plan, reason='account_balance_unavailable')
 
     def _wallet_wait_actions(self):
         # A signed read should wake the controller even if existing orders

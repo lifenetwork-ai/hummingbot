@@ -970,6 +970,12 @@ class PositionExecutor(ExecutorBase):
     def get_custom_info(self) -> Dict:
         unfilled_managed = not self.filled_amount and (self.config.mm_session_id is not None or self.config.use_configured_entry_price)
         fill = self._completed_entry_fill()
+        # An empty order list is also possible after a cancel or failure. Only
+        # the initial maker state precedes the prepare/send boundary.
+        unsent = (self.config.connector_name == 'okx' and self._is_managed_maker_entry
+                  and not self._entry_quote_prepared and not self._failed_orders
+                  and self._restored_pending_entry is None and self._open_order is None
+                  and self._close_order is None and self._take_profit_limit_order is None)
         return {
             "level_id": self.config.level_id,
             "current_position_average_price": None if unfilled_managed else self.entry_price,
@@ -979,6 +985,7 @@ class PositionExecutor(ExecutorBase):
             "close_price": None if unfilled_managed else self.close_price,
             "open_order_last_update": self._open_order.last_update_timestamp if self._open_order else None,
             "entry_order_filled": fill is not None,
+            **({"entry_not_submitted": True} if unsent else {}),
             "entry_order_last_fill_timestamp": fill.timestamp if fill else None,
             **({"entry_fill_received_ns": fill.received_ns, "entry_fill_trade_id": fill.trade_id} if fill else {}),
             "order_ids": [order.order_id for order in [self._open_order, self._close_order, self._take_profit_limit_order] if order],

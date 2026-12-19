@@ -1,5 +1,6 @@
 """A discrepancy in free base cash alone must not churn funded, acknowledged Spot quotes."""
 import asyncio
+import json
 import time
 from decimal import Decimal
 from test.hummingbot.cli.test_mm_service import setup_host
@@ -15,17 +16,19 @@ from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.logger.service_logging import ServiceFormatter
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import TrackedOrder
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig
 
 
-async def ladder(monkeypatch, *, mixed=False, skew=False):
+async def ladder(monkeypatch, *, buys=0, skew=False):
     if skew:
         monkeypatch.setattr(time, 'time', lambda: 1000.)  # Match the provider clock.
     state = await setup_lifecycle(
         monkeypatch, 'okx', TradeType.SELL, runtime_config_managed=True, mm_session_id='session',
         mm_generation=3, trading_pair='BTC-USDT', max_price='200', initial_anchor='100',
+        buy_spreads=[.001 * (i + 1) for i in range(buys)] if buys > 1 else [.01],
         sell_spreads=[.001 * (i + 1) for i in range(10)])
     controller, connector = state.controller, state.connector
     if skew:
@@ -35,9 +38,9 @@ async def ladder(monkeypatch, *, mixed=False, skew=False):
     controller.market_data_provider.connectors = {'okx': connector}
     levels = []
     for i in range(10):
-        buy = mixed and i == 0
-        config = controller.get_executor_config('buy_0' if buy else f'sell_{i}',
-                                                Decimal('99.9') if buy else Decimal(100) + Decimal(i + 1) / 10, Decimal('.1'))
+        buy = i < buys
+        price = Decimal(100) + Decimal(i + 1) / 10 * (-1 if buy else 1)
+        config = controller.get_executor_config(f'buy_{i}' if buy else f'sell_{i}', price, Decimal('.1'))
         config.controller_id = controller.config.id
         level = seed_lifecycle(monkeypatch, controller, config)
         order = level.order
@@ -89,7 +92,7 @@ async def ladder(monkeypatch, *, mixed=False, skew=False):
 @pytest.mark.parametrize('skew', [False, True])
 @pytest.mark.parametrize('case', ['ready', 'pending_report', 'cap', 'quote_short', 'partial', 'unconfirmed', 'dual_fault'])
 async def test_mixed_ladder_checks_all_buy_exposure_before_waiting_for_base_cash(monkeypatch, case, skew):
-    state = await ladder(monkeypatch, mixed=True, skew=skew)
+    state = await ladder(monkeypatch, buys=1, skew=skew)
     c = state.controller
     c.config.max_base_inventory = Decimal('1000.09' if case == 'cap' else '1000.1')
     buy = state.levels[0].order
@@ -221,7 +224,7 @@ async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, c
 @pytest.mark.parametrize('skew', [False, True])
 async def test_service_keeps_only_an_already_admitted_spot_session_during_recheck(monkeypatch, mixed, skew):
     host, _, _ = await setup_host()
-    state = await ladder(monkeypatch, mixed=mixed, skew=skew)
+    state = await ladder(monkeypatch, buys=int(mixed), skew=skew)
     c = state.controller
     host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
                                       request=SimpleNamespace(market_mode='spot'),
@@ -304,7 +307,7 @@ async def test_unproven_base_inventory_withdraws_and_wakes_on_signed_cash(monkey
 @pytest.mark.parametrize('case', ['quote', 'both', 'quote_equity', 'pending_buy', 'partial_sell', 'changed_total'])
 async def test_wallet_recheck_separates_resident_sides_from_new_admission(monkeypatch, skew, case):
     host, _, _ = await setup_host()
-    state = await ladder(monkeypatch, mixed=True, skew=skew)
+    state = await ladder(monkeypatch, buys=1, skew=skew)
     c = state.controller
     host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
                                       request=SimpleNamespace(market_mode='spot'),
@@ -365,7 +368,7 @@ async def test_quote_only_dispute_does_not_stop_a_funded_sell_ladder(monkeypatch
 @pytest.mark.asyncio
 async def test_service_first_withdrawal_keeps_session_fenced_until_recheck_or_deadline(monkeypatch):
     host, _, _ = await setup_host()
-    state = await ladder(monkeypatch, mixed=True, skew=True)
+    state = await ladder(monkeypatch, buys=1, skew=True)
     c = state.controller
     host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
                                       request=SimpleNamespace(market_mode='spot'),
@@ -397,7 +400,7 @@ async def test_service_first_withdrawal_keeps_session_fenced_until_recheck_or_de
 @pytest.mark.parametrize('reason', ['halt', 'stop', 'stale_session', 'wrong_market', 'changed_funds', 'bad_frozen'])
 async def test_quote_dispute_cannot_override_independent_shutdown_or_invalid_evidence(monkeypatch, reason):
     host, _, _ = await setup_host()
-    state = await ladder(monkeypatch, mixed=True, skew=True)
+    state = await ladder(monkeypatch, buys=1, skew=True)
     c = state.controller
     host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
                                       request=SimpleNamespace(market_mode='spot'),
@@ -423,7 +426,7 @@ async def test_quote_dispute_cannot_override_independent_shutdown_or_invalid_evi
 @pytest.mark.asyncio
 @pytest.mark.parametrize('blocker', ['bootstrap', 'guard', 'over_frozen', 'negative_frozen', 'missing_frozen'])
 async def test_wallet_wait_needs_qualified_market_and_valid_quote_freeze(monkeypatch, blocker):
-    state = await ladder(monkeypatch, mixed=True)
+    state = await ladder(monkeypatch, buys=1)
     c = state.controller
     frozen = {'over_frozen': '10001', 'negative_frozen': '-1', 'missing_frozen': ''}.get(blocker, '100')
     row = dict(state.rows[1], availBal='9900', availEq='9900', frozenBal=frozen)
@@ -440,7 +443,7 @@ async def test_wallet_wait_needs_qualified_market_and_valid_quote_freeze(monkeyp
 @pytest.mark.asyncio
 @pytest.mark.parametrize('sequence', ['btc', 'usdt', 'same', 'staggered', 'reverse', 'unlock'])
 async def test_wallet_burst_keeps_original_deadline_and_never_funds_new_risk(monkeypatch, sequence, caplog):
-    state = await ladder(monkeypatch, mixed=True, skew=True)
+    state = await ladder(monkeypatch, buys=1, skew=True)
     c = state.controller
     now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
     monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
@@ -486,7 +489,7 @@ async def test_wallet_burst_keeps_original_deadline_and_never_funds_new_risk(mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['older', 'tie', 'principal', 'invalid', 'prior_invalid', 'prior_total'])
 async def test_wallet_burst_does_not_hide_conflicting_evidence(monkeypatch, case):
-    state = await ladder(monkeypatch, mixed=True)
+    state = await ladder(monkeypatch, buys=1)
     row = dict(state.rows[0], availBal='999', availEq='999', frozenBal='1')
     first = dict(row)
     second = dict(row, availBal='998', availEq='998', frozenBal='2')
@@ -506,7 +509,7 @@ async def test_wallet_burst_does_not_hide_conflicting_evidence(monkeypatch, case
 
 @pytest.mark.asyncio
 async def test_spot_buy_freeze_cancel_and_release_requires_signed_read_before_requoting(monkeypatch):
-    state = await ladder(monkeypatch, mixed=True)
+    state = await ladder(monkeypatch, buys=1)
     c = state.controller
     buy = state.levels[0]
     locked = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10')
@@ -530,3 +533,115 @@ async def test_spot_buy_freeze_cancel_and_release_requires_signed_read_before_re
     replacements = await state.run()
     assert all(isinstance(action, CreateExecutorAction) for action in replacements)
     assert sum(action.executor_config.level_id == 'buy_0' for action in replacements) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('service_first', [False, True])
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('pending', ['buy', 'sell', 'both', 'cancel', 'unsent'])
+async def test_wallet_wait_only_stops_unproven_executors(monkeypatch, caplog, pending, asset, service_first):
+    host, _, _ = await setup_host()
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                      request=SimpleNamespace(market_mode='spot'),
+                                      catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+    assert host.mm_runtime_ready(controllers=[c])
+    indices = {'buy': [0], 'sell': [5], 'both': [0, 1, 5, 6], 'cancel': [5], 'unsent': [5]}[pending]
+    for i in indices:
+        level = state.levels[i]
+        if pending == 'unsent':
+            level.executor._open_order = None
+            del state.connector.in_flight_orders[level.order.client_order_id]
+        elif pending == 'cancel':
+            level.order.current_state = OrderState.PENDING_CANCEL
+        else:
+            level.order.current_state = OrderState.PENDING_CREATE
+            level.order.exchange_order_id = None
+    c.executors_info = [level.executor.executor_info for level in state.levels]
+    row = (dict(state.rows[0], availBal='999', availEq='999', frozenBal='1') if asset == 'BTC'
+           else dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10'))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    assert not host.mm_runtime_ready(controllers=[c])
+    if service_first:
+        await host._withdraw_unverified_quotes([c], halted=False)
+    actions = await state.run(report=not service_first)
+    expected = set(indices)
+    if asset == 'USDT':
+        expected.update(range(5))
+    assert {a.executor_id for a in actions} == {state.levels[i].executor.config.id for i in expected}
+    assert len(actions) == len(expected)
+    assert all(isinstance(a, StopExecutorAction) and a.keep_position for a in actions)
+    assert c.session_admitted and not c.create_actions_proposal()
+    assert not host.mm_runtime_ready(controllers=[c], opening=True)
+    assert not host.mm_runtime_ready(controllers=[c])
+    await host._withdraw_unverified_quotes([c], halted=False)
+    assert not await state.run()
+    records = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+    assert len(records) == 1 and records[0].scope == 'selected_executors'
+    payload = json.loads(ServiceFormatter('json', {}).format(records[0]))
+    reasons = payload['withdrawal_reasons'].split(',')
+    assert len(reasons) == len(expected)
+    assert reasons.count({'cancel': 'pending_cancel', 'unsent': 'entry_not_submitted'}.get(pending, 'pending_create')) == len(indices)
+    assert reasons.count('quote_balance_unverified') == len(expected) - len(indices)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['orphan', 'attempted', 'restored', 'cap', 'duplicate', 'late_fill'])
+async def test_empty_id_needs_positive_unsent_evidence_and_complete_reservations(monkeypatch, caplog, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    level = state.levels[0]
+    if case == 'attempted':
+        level.executor._entry_quote_prepared = True
+    elif case == 'restored':
+        level.executor._restored_pending_entry = level.order
+    elif case == 'cap':
+        c.config.max_base_inventory = Decimal('1000.49')
+    elif case == 'duplicate':
+        level.executor.config.id = state.levels[1].executor.config.id
+    elif case == 'late_fill':
+        level.order.executed_amount_base = Decimal('.01')
+        level.executor._failed_orders.append(level.executor._open_order)
+    level.executor._open_order = None
+    if case != 'orphan':
+        del state.connector.in_flight_orders[level.order.client_order_id]
+    await state.dispute(frame_offset=200)
+    actions = await state.run()
+    assert {a.executor_id for a in actions} == {x.executor.config.id for x in state.levels}
+    record = next(r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal')
+    assert record.scope == 'controller'
+    expected = {'orphan': 'unmatched_orders', 'cap': 'collateral_unverified', 'duplicate': 'duplicate_executor'}
+    assert json.loads(ServiceFormatter('json', {}).format(record))['retention_denial'] == expected.get(case, 'order_identity')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5])
+async def test_late_ack_does_not_undo_stop_or_extend_wallet_proof(monkeypatch, index):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    level = state.levels[index]
+    order, config = level.order, level.executor.config
+    order.current_state = OrderState.PENDING_CREATE
+    order.exchange_order_id = None
+    await state.dispute(frame_offset=200)
+    actions = await state.run()
+    assert [a.executor_id for a in actions] == [config.id]
+    deadline = c._quote_retention_deadline_ns
+    now += 50_000_000
+    order.current_state = OrderState.OPEN
+    order.exchange_order_id = 'late-ack'
+    assert not await state.run()
+    assert not c._can_prepare_quote(config)
+    order.current_state = OrderState.PENDING_CANCEL
+    assert not await state.run()
+    assert c._quote_retention_deadline_ns == deadline
+    assert not c.create_actions_proposal()
+    now = deadline
+    actions = await state.run()
+    assert len(actions) == 9 and all(isinstance(a, StopExecutorAction) for a in actions)
+    assert config.id not in {a.executor_id for a in actions}

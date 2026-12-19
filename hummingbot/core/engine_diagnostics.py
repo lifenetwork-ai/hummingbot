@@ -338,7 +338,7 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
             pass
 
 
-def observe_spot_withdrawals(config, executors, actions, reason, *, selective=False):
+def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, retention_denial=None):
     """Correlate a withdrawal decision with quote traces, never an exchange ACK."""
     if not actions or config.connector_name != 'okx' or not config.runtime_config_managed:
         return
@@ -352,6 +352,7 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, selective=Fa
             reason = 'readiness_unavailable'
         selected = {action.executor_id for action in actions}
         refs = []
+        causes = []
         for executor in executors:
             if executor.id not in selected:
                 continue
@@ -359,11 +360,14 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, selective=Fa
             orders = [_identity(key) for key in ids[:3]] if isinstance(ids, (tuple, list)) else []
             side = getattr(getattr(executor.config, 'side', None), 'name', None)
             refs.append((side if side in ('BUY', 'SELL') else None, _identity(executor.id), orders))
+            if withdrawals is not None:
+                causes.append(withdrawals.get(executor.id, 'unverified_executor'))
         level = logging.INFO if reason == 'quote_refresh' else logging.WARNING
         logging.getLogger(__name__).log(
             level, 'Spot withdrawal requested %s', json.dumps(refs, separators=(',', ':')),
             extra=dict(event='mm_spot_withdrawal', reason_code=reason, order_count=len(selected),
-                       scope='selected_sides' if selective else 'controller'))
+                       scope='selected_executors' if withdrawals is not None else 'controller',
+                       retention_denial=retention_denial, withdrawal_reasons=','.join(causes) or None))
     except Exception:
         pass  # Malformed diagnostic metadata must not prevent a withdrawal.
 
