@@ -59,10 +59,18 @@ class OKXAccountPoll(asyncio.Event):
         self.full_poll = False
         self.last_full_started = None
         self.refresh = asyncio.Event()
+        self._wallet_only_refresh = False
         self.wallet_refresh = False
         self._wallet_retry = None
         self.cancel_ready = asyncio.Event()
         self.pending_cancels = {}
+
+    def settle_wallet_refresh(self):
+        """Never consume a fill confirmation coalesced with a wallet read."""
+        if self.wallet_refresh and self._wallet_only_refresh:
+            self.refresh.clear()
+            self.wallet_refresh = False
+            self._wallet_only_refresh = False
 
     def consume_wallet_refresh(self):
         self.wallet_refresh = False
@@ -98,6 +106,7 @@ class OKXAccountPoll(asyncio.Event):
 
     def request_refresh(self, *, active, wallet=False):
         pending = self.refresh.is_set()
+        self._wallet_only_refresh = wallet and (not pending or self._wallet_only_refresh)
         self.wallet_refresh |= wallet
         self.refresh.set()
         if not active:

@@ -2617,3 +2617,78 @@ async def test_wallet_recheck_resumes_serial_reader_without_a_tick(connector):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('case', ['match', 'fill_first', 'fill_after', 'tie', 'stale', 'amount', 'frozen',
+                                  'currency', 'cash', 'prior_fault', 'older_frame', 'second_frame', 'full_poll',
+                                  'missing_frozen', 'negative', 'excess_cash', 'excess_equity', 'perpetual', 'sibling_fault'])
+async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, case):
+    connector = (OkxPerpetualDerivative(trading_pairs=[], trading_required=False) if case == 'perpetual'
+                 else OkxExchange('', '', '', trading_pairs=[], trading_required=False))
+    row = cash(asset, 10, 1000)
+    await read_wallet(connector, 1100, row)
+    if case == 'prior_fault':
+        await private_account_update(connector, dict(uTime='1150', details=[dict(row, eq='bad')]))
+    private = dict(row, availBal='7', availEq='7', frozenBal='3')
+    if case == 'cash':
+        private['cashBal'] = '9'
+    elif case == 'missing_frozen':
+        del private['frozenBal']
+    elif case == 'negative':
+        private['frozenBal'] = '-1'
+    elif case == 'excess_equity':
+        private['availEq'] = '11'
+    elif case == 'excess_cash':
+        private['availBal'] = '11'
+    signed = dict(private, availBal=private['availBal'] + '.00')
+    if case == 'amount':
+        signed['availEq'] = '8'
+    elif case == 'frozen':
+        signed['frozenBal'] = '4'
+    elif case == 'currency':
+        signed['uTime'] = '1201'
+    account_ms = {'tie': 1200, 'stale': 1199}.get(case, 1300)
+    notifier = connector._poll_notifier
+    notifier.clear()
+    connector._active_poll_notifier = notifier
+    reads, confirmations = [], []
+
+    async def request(**kwargs):
+        reads.append(1)
+        assert len(reads) <= 2
+        if len(reads) == 1:
+            if case == 'fill_first':
+                connector.request_fill_confirmation(1)
+            frame = dict(uTime='1090' if case == 'older_frame' else '1200', details=[private])
+            await private_account_update(connector, frame)
+            if case == 'full_poll':
+                notifier.set()
+            if case == 'sibling_fault':
+                await private_account_update(connector, dict(uTime='1200', details=[dict(cash('ETH', 1, 1200), eq='bad')]))
+                assert 'ETH' in connector.balance_faults
+            if case == 'second_frame':
+                await private_account_update(connector, dict(frame, uTime='1201'))
+            if case == 'fill_after':
+                connector.request_fill_confirmation(1)
+            confirmations.extend(okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT'))
+            assert not admission_balance(connector, asset).trusted
+            return dict(code='0', data=[dict(uTime=str(account_ms), details=[signed])])
+        assert confirmations[0].is_set() is (case in ('fill_first', 'fill_after'))
+        return dict(code='0', data=[dict(uTime='1400', details=[cash(asset, 8, 1400)])])
+
+    connector._api_get = connector._api_request = request
+    try:
+        await notifier.read(connector._update_balances)
+    finally:
+        connector._active_poll_notifier = None
+    reused = case in ('match', 'full_poll')
+    assert len(reads) == (1 if reused else 2)
+    assert confirmations[0].is_set()
+    assert connector.get_available_balance(asset) == (7 if reused else 8)
+    assert admission_balance(connector, asset).trusted
+    if reused:
+        assert notifier.full_poll is (case == 'full_poll')
+        assert connector.balance_snapshot.confirmed_times[asset] == 1000
+        assert not notifier.wallet_refresh and not notifier.refresh.is_set()

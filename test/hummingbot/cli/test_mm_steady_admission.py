@@ -1,4 +1,5 @@
 """Steady admission uses one fresh strict check; state transitions retain both."""
+import asyncio
 from test.hummingbot.cli.test_mm_service import setup_host
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
@@ -163,3 +164,54 @@ async def test_inactive_sessions_cannot_use_steady_admission(status):
     item.mm_runtime_ready = MagicMock(return_value=True)
     assert not await item.admit_mm_session()
     item.mm_runtime_ready.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['LIFE', 'USDT'])
+@pytest.mark.parametrize('outcome', ['ready', 'provider_down', 'shutdown'])
+async def test_wallet_confirmation_wakes_fresh_session_check_without_poll_timer(monkeypatch, asset, outcome):
+    from test.hummingbot.connector.test_okx_account_observations import cash, private_account_update, read_wallet
+
+    from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+
+    host, controllers, provider = await ready_host()
+    host.bootstrap = AsyncMock()
+    spot = next(c for c in controllers.values() if c.config.connector_name == 'okx')
+    base = spot.config.trading_pair.split('-')[0]
+    asset = base if asset == 'LIFE' else asset
+    wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    rows = [cash(currency, 1000, 1000) for currency in (base, 'USDT')]
+    await read_wallet(wallet, 1100, *rows)
+    mock = provider.get_connector_with_fallback('okx')
+    mock.balance_faults = wallet.balance_faults
+    await private_account_update(wallet, dict(uTime='1200', details=[dict(cash(asset, 1000, 1000), availBal='900')]))
+    waiting = asyncio.Event()
+    checks = []
+    monkeypatch.setattr('hummingbot.cli.service.OBSERVER_INTERVAL_SECONDS', 60)
+
+    async def observe():
+        admitted = await host.admit_mm_session()
+        checks.append(admitted)
+        if len(checks) == 1:
+            assert not admitted
+            spot.revoke_session(host.mm_readiness_reason)
+            waiting.set()
+        else:
+            host.stop.set()
+
+    host.observe_once = observe
+    task = asyncio.create_task(host.run())
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        if outcome == 'shutdown':
+            host.stop.set()
+        else:
+            provider.ready = outcome != 'provider_down'
+            await read_wallet(wallet, 1300, *rows)
+            assert not spot.session_admitted
+        await asyncio.wait_for(task, 1)
+        assert checks == ([False] if outcome == 'shutdown' else [False, outcome == 'ready'])
+        assert spot.session_admitted is (outcome == 'ready')
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
