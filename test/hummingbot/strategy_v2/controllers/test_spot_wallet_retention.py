@@ -909,3 +909,163 @@ async def test_initial_entry_can_reach_tracker_before_next_native_report(monkeyp
     assert all(isinstance(a, StopExecutorAction) and a.keep_position for a in actions)
     assert not c.create_actions_proposal()
     assert c.executors_info is published and published[index].custom_info['order_ids'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('age_ms', [100, 850])
+@pytest.mark.parametrize('snapshot_offset', [215, 270])
+@pytest.mark.parametrize('timing', ['before', 'during', 'after'])
+async def test_signed_refresh_does_not_shorten_or_renew_freeze_wait(monkeypatch, timing, snapshot_offset, age_ms):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    wallet = state.wallet
+    start = wallet.balance_snapshot.read_started_ns
+    now = start + age_ms * 1_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+
+    async def freeze():
+        await state.dispute(frame_offset=230, availBal='999.8', availEq='999.8', frozenBal='.2')
+
+    async def rest(**kwargs):
+        nonlocal now
+        now += 5_000_000
+        if timing == 'during':
+            await freeze()
+        now += 20_000_000
+        return dict(code='0', data=[dict(uTime=str(state.stamp + snapshot_offset), details=state.rows)])
+
+    if timing == 'before':
+        await freeze()
+    now += 5_000_000
+    wallet._api_get = wallet._api_request = rest
+    await wallet._update_balances()
+    if timing == 'after':
+        await freeze()
+    state.sync()
+    if timing == 'before' and snapshot_offset == 270:
+        assert not wallet.balance_faults  # A fresh signed recheck already settled it.
+        return
+    fault = wallet.balance_faults['BTC']
+    assert not fault.signed_confirmation.is_set()
+    assert await state.run() == []
+    assert not state.controller.create_actions_proposal()
+    origin = wallet.balance_snapshot.read_started_ns if timing == 'after' else start
+    now = min(origin + 1_000_000_000, fault.received_ns + 300_000_000)
+    assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['repeat', 'principal', 'native_time', 'invalid_freeze', 'private_mismatch', 'settled'])
+async def test_only_continuous_exact_cash_holds_survive_retries(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    await state.dispute(frame_offset=300, availBal='999', availEq='999',
+                        frozenBal='1.00000001' if case == 'private_mismatch' else '1')
+    first = now
+    row = dict(state.rows[0])
+    if case == 'principal':
+        row = cash('BTC', 999, state.stamp)
+    elif case == 'native_time':
+        row['uTime'] = str(state.stamp + 1)
+    elif case == 'invalid_freeze':
+        row['frozenBal'] = '0.00000001'
+    now += 40_000_000
+    await read_wallet(state.wallet, state.stamp + 150, row, state.rows[1])
+    state.sync()
+    if case == 'settled':
+        confirmation = state.wallet.balance_faults['BTC'].signed_confirmation
+        assert await state.run() == [] and not confirmation.is_set()
+        now += 20_000_000
+        await read_wallet(state.wallet, state.stamp + 400, *state.rows)
+        state.sync()
+        assert confirmation.is_set() and not state.wallet.balance_faults
+        assert state.controller.exposure_within_caps()
+        return
+    if case != 'repeat':
+        assert len(await state.run()) == 10
+        return
+    assert await state.run() == []
+    now += 40_000_000
+    await state.dispute(frame_offset=350, availBal='998', availEq='998', frozenBal='2')
+    now += 40_000_000
+    await read_wallet(state.wallet, state.stamp + 200, *state.rows)
+    state.sync()
+    assert await state.run() == []
+    assert not state.controller.create_actions_proposal()
+    now = first + 300_000_000
+    assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['sent', 'wrong_session', 'pre_dispatch', 'cleanup', 'lost', 'recovery',
+                                  'not_sent', 'restored', 'quote_fault', 'cap', 'fill', 'expired', 'fee',
+                                  'unbalanced', 'peer', 'ack', 'receipt_lost', 'retry'])
+async def test_wallet_wait_requires_in_progress_local_transport_for_pending_ack(monkeypatch, case):
+    from hummingbot.core import order_submission_guard
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    task = asyncio.current_task()
+    owner = SimpleNamespace(connectors={'okx': state.connector}, lost=case == 'lost', allow_new_orders=True,
+                            automatic_recovery=SimpleNamespace(active=case == 'recovery'),
+                            active_intents=set(), sent_intents=set(), cleanup_intents={}, intent_scopes={},
+                            _submission_order_tasks={}, transport_tasks={} if case == 'pre_dispatch' else {task: 1})
+    monkeypatch.setattr(order_submission_guard, '_guard', owner)
+    monkeypatch.setattr(order_submission_guard, 'postgres_requested', lambda: True)
+    for level in state.levels:
+        order = level.order
+        order.current_state = OrderState.PENDING_CREATE
+        order.exchange_order_id = None
+        order._local_submission_in_progress = case != 'restored'
+        identity = order.client_order_id
+        owner._submission_order_tasks[id(order)] = task
+        owner.active_intents.add(identity)
+        owner.intent_scopes[identity] = ('session', 2 if case == 'wrong_session' else 3)
+        if case != 'not_sent':
+            owner.sent_intents.add(identity)
+        if case == 'cleanup':
+            owner.cleanup_intents[identity] = True
+    if case == 'cap':
+        state.controller.config.max_base_inventory = Decimal('1000.49')
+    if case == 'fill':
+        state.levels[0].order.executed_amount_base = Decimal('.01')
+    if case == 'fee':
+        state.levels[5].order._cash_sell_reserved_base = Decimal('999.61')
+    if case == 'peer':
+        state.levels[0].order.current_state = OrderState.OPEN
+        state.levels[0].order.exchange_order_id = 'existing-buy'
+    if case == 'quote_fault':
+        row = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10')
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+        state.sync()
+    else:
+        await state.dispute(frame_offset=200, availBal='999', availEq='999',
+                            frozenBal='1.00000001' if case in ('unbalanced', 'peer') else '1')
+    if case == 'retry':
+        now += 25_000_000
+        await read_wallet(state.wallet, state.stamp + 150, *state.rows)
+        state.sync()
+    actions = await state.run()
+    assert not state.controller.create_actions_proposal()
+    expected = {'sent': 0, 'ack': 0, 'retry': 0, 'expired': 0, 'receipt_lost': 0,
+                'quote_fault': 5, 'fill': 5, 'peer': 9}.get(case, 10)
+    assert len(actions) == expected
+    assert all(isinstance(a, StopExecutorAction) for a in actions)
+    if expected == 5:
+        assert {a.executor_id for a in actions} == {level.executor.config.id for level in state.levels[:5]}
+    if case == 'peer':
+        assert state.levels[0].executor.config.id not in {a.executor_id for a in actions}
+    if case == 'expired':
+        now += 300_000_000
+        assert len(await state.run()) == 10
+    if case in ('ack', 'receipt_lost'):
+        owner.transport_tasks.clear()
+        if case == 'ack':
+            for level in state.levels:
+                level.order.exchange_order_id = 'venue-' + level.order.client_order_id
+                level.order.current_state = OrderState.OPEN
+        assert len(await state.run()) == (0 if case == 'ack' else 10)

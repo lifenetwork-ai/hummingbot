@@ -204,6 +204,23 @@ def no_ack_or_fill(order):
             and order.executed_amount_base == 0 and order.executed_amount_quote == 0)
 
 
+def spot_create_awaiting_ack(connector, order, session_id, generation):
+    """Retention only. A send marker alone can still precede final authorization."""
+    owner = _guard
+    if (owner is None or not postgres_requested() or connector.name != 'okx'
+            or owner.connectors.get(connector.name) is not connector or owner.lost
+            or not owner.allow_new_orders or owner.automatic_recovery.active
+            or session_id is None or generation is None):
+        return False
+    identity = order.client_order_id
+    task = owner._submission_order_tasks.get(id(order))
+    return (task is not None and not task.done() and not task.cancelling() and task in owner.transport_tasks
+            and getattr(order, '_local_submission_in_progress', False) is True
+            and connector.in_flight_orders.get(identity) is order and order.is_pending_create and no_ack_or_fill(order)
+            and identity in owner.active_intents and identity in owner.sent_intents and identity not in owner.cleanup_intents
+            and owner.intent_scopes.get(identity) == (session_id, generation))
+
+
 def has_rejection_proof(owner, order):
     """Exact owner evidence of no send or a correlated, committed exchange rejection."""
     if owner is None or owner.lost or order is None:

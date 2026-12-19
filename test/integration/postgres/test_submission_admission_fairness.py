@@ -28,7 +28,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.halt_diagnostics import halt_cause
-from hummingbot.core.order_submission_guard import session_order_scope
+from hummingbot.core.order_submission_guard import session_order_scope, spot_create_awaiting_ack
 from hummingbot.model.exchange_credential import ExchangeCredential
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
@@ -67,8 +67,15 @@ def native(owned, request):
 
 @pytest.mark.parametrize('echo,venue_id', [('different', '927'), ('requested', ''), ('requested', None)])
 def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
+    during_transport = []
+
+    def awaiting_ack():
+        return spot_create_awaiting_ack(native.market, native.market.in_flight_orders['requested'],
+                                        native.session.id, native.session.generation)
+
     async def reply(request):
         assert json.loads(request.data)['clOrdId'] == 'requested'
+        during_transport.append(awaiting_ack())
         response = MagicMock(status=200)
         response.json = AsyncMock(return_value={'code': '0', 'data': [dict(clOrdId=echo, ordId=venue_id, sCode='0')]})
         return response
@@ -83,6 +90,7 @@ def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
     native.loop.run_until_complete(submit())
     native.transport.call.assert_awaited_once()
     assert native.market.in_flight_orders['requested'].current_state is OrderState.PENDING_CREATE
+    assert during_transport == [True] and not awaiting_ack()
     with native.manager.get_new_session() as db:
         order = db.get(Order, 'requested')
         assert order.creation_pending and order.exchange_order_id is None

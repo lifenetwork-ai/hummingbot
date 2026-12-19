@@ -134,6 +134,11 @@ def sell_cost(connector, order):
             quote_cost += max(ZERO, value)
     if quote_cost >= amount * price:
         raise MarketReadinessBlocked('uncertain_fee_unavailable')
+    return reserved_sell_base(order, cost)
+
+
+def reserved_sell_base(order, cost):
+    """Never reduce a committed fee-inclusive reservation while an order can still fill."""
     original = getattr(order, '_cash_sell_reserved_base', None)
     return max(cost, number(original, positive=True)) if original is not None else cost
 

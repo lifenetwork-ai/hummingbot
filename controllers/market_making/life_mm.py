@@ -25,8 +25,14 @@ from hummingbot.core.engine_diagnostics import (
     trace_runtime,
 )
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
-from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot
+from hummingbot.core.order_submission_guard import (
+    MarketReadinessBlocked,
+    admission_balance,
+    admission_snapshot,
+    spot_create_awaiting_ack,
+)
 from hummingbot.core.position_scope import validate_initial_positions
+from hummingbot.core.uncertain_order_reservations import reserved_sell_base
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -1361,7 +1367,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             quote = admission_balance(connector, 'USDT', connectors=markets)
             levels = set(self.get_not_active_levels_ids([]))
             resident, withdrawals = {}, {}
-            matched, venue_ids, filled_sides = set(), set(), set()
+            matched, venue_ids, filled_sides, awaiting_ack = set(), set(), set(), set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             executors = tuple(self._spot_retention_executors())
             for executor in executors:
@@ -1412,11 +1418,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif stopping or denial:
                     withdrawals[entry.id] = 'executor_stopping'
                 elif order.current_state != OrderState.OPEN:
-                    withdrawals[entry.id] = order.current_state.name.lower()
+                    if spot_create_awaiting_ack(connector, order, entry.mm_session_id, entry.mm_generation):
+                        awaiting_ack.add(entry.id)
+                    else:
+                        withdrawals[entry.id] = order.current_state.name.lower()
                 matched.add(order.client_order_id)
                 venue_ids.add(order.exchange_order_id)
                 if entry.side == TradeType.SELL:
-                    reserved_sell += order.amount
+                    reserved_sell += reserved_sell_base(order, order.amount)
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
             proof = base.spot_retention_proof(
@@ -1427,6 +1436,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     withdrawals.setdefault(identity, 'fill_pending')
                 elif proof.withdraw_buys and side == TradeType.BUY:
                     withdrawals.setdefault(identity, 'quote_balance_unverified')
+                elif identity in awaiting_ack and not proof.exact_cash_holds:
+                    withdrawals.setdefault(identity, 'pending_create')
             keep = resident.keys() - withdrawals.keys()
             if not keep:
                 if set(withdrawals.values()) == {'quote_policy'}:
@@ -1436,7 +1447,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             return reject('collateral_unverified')
-        except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError):
+        except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError, MarketReadinessBlocked):
             return reject('invalid_evidence')
 
     def _watch_wallet(self, connector):

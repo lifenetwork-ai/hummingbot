@@ -34,6 +34,7 @@ class SpotRetentionDenied(ValueError):
 class SpotRetentionProof(NamedTuple):
     deadline_ns: int
     withdraw_buys: bool
+    exact_cash_holds: bool
 
 
 def _amount(value):
@@ -375,7 +376,7 @@ class BalanceVerifier:
         """Limit an existing reservation to the first dispute and original REST read."""
         if self.trusted or fault.private_conflict.native_ms != self.venue_ms:
             raise SpotRetentionDenied('currency_evidence_changed')
-        start = self.snapshot.read_started_ns
+        start = fault.retention_read_ns
         first = fault.retention_started_ns
         now = time.monotonic_ns()
         if first is None or not 0 < start <= first <= fault.received_ns <= now:
@@ -401,9 +402,10 @@ class BalanceVerifier:
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
             raise SpotRetentionDenied('wallet_snapshot_mismatch')
-        faults = spot_retention_faults(connector, self.asset, self.snapshot)
-        if not faults:
+        evidence = spot_retention_faults(connector, self.asset, self.snapshot)
+        if evidence is None:
             raise SpotRetentionDenied('wallet_fault_unverified')
+        faults, exact_cash_holds = evidence
         deadlines = []
         for balance in (self, quote):
             fault = faults.get(balance.asset)
@@ -424,7 +426,7 @@ class BalanceVerifier:
                 _amount(quote.engine_total)
             if buy_notional > quote.spendable(spot=True):
                 raise SpotRetentionDenied('quote_reservation')
-        return SpotRetentionProof(min(deadlines), withdraw_buys=not quote.trusted)
+        return SpotRetentionProof(min(deadlines), withdraw_buys=not quote.trusted, exact_cash_holds=exact_cash_holds)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin

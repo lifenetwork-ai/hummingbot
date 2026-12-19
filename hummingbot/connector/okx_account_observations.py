@@ -119,6 +119,8 @@ class _BalanceFault(NamedTuple):
     retention_read_ns: int | None = None
     lagging_retries: int = 0
     retention_started_ns: int | None = None
+    # A replacement read can preserve the original wait, never confirm the dispute.
+    retention_snapshot: BalanceSnapshot | None = None
 
     def private_supersedes(self, native_ms):
         return not self.needs_signed_read and (native_ms or 0) > max(self.currency_ms, self.account_ms)
@@ -184,14 +186,14 @@ def pending_wallet_rechecks(connector, pair):
 
 
 def _disputed_spot_fault(fault, asset, snapshot):
-    """Match the first private conflict to the exact REST read it disputed."""
+    """Bind a local hold to the exact signed wallet validated for retention."""
     if not isinstance(snapshot, BalanceSnapshot):
         return None
-    if not isinstance(fault, _BalanceFault) or not fault.retention_read_ns or fault.retention_read_ns != snapshot.read_started_ns:
+    if not isinstance(fault, _BalanceFault) or not fault.retention_read_ns or fault.retention_snapshot is not snapshot:
         return None
     conflict = fault.private_conflict
     if (conflict is None or conflict.reason != 'wallet_signed_conflict'
-            or conflict.native_ms != conflict.floor_ms or conflict.signed_through != snapshot.venue_ms
+            or conflict.native_ms != conflict.floor_ms
             or snapshot.confirmed_times.get(asset) != conflict.native_ms):
         return None
     return fault
@@ -201,15 +203,34 @@ def _cash_freeze(connector, asset, conflict):
     """A dated Spot hold or release must account for all cash without changing principal."""
     if conflict is None or conflict.reason != 'wallet_signed_conflict' or not conflict.signed_through:
         return False
-    values = dict(conflict.amounts)
-    signed = connector.account_balance_observations.get(asset, {})
     return (conflict.native_ms == conflict.floor_ms and conflict.event_ms > conflict.signed_through
-            and all(value is not None and value >= 0 for value in values.values())
+            and _cash_hold_matches(connector, asset, dict(conflict.amounts)))
+
+
+def _cash_hold_matches(connector, asset, values):
+    signed = connector.account_balance_observations.get(asset, {})
+    return (all(value is not None and value >= 0 for value in values.values())
             and values['cash_balance'] == signed.get('cash_balance')
             and values['available_cash'] <= values['cash_balance'] and values['frozenBal'] <= values['cash_balance']
             and values['available_cash'] + values['frozenBal'] == values['cash_balance']
             and values['available_equity'] <= values['equity']
             and (asset == 'USDT' or values['equity'] == signed.get('equity')))
+
+
+def _preserves_spot_hold(live, detail, native_ms, started_ns):
+    """Verify both legs against the pre-merge principal before publishing a new wallet."""
+    asset = detail['ccy']
+    previous = live.balance_snapshot
+    if (live.name != 'okx' or started_ns < previous.read_started_ns
+            or previous.confirmed_times.get(asset) != native_ms):
+        return False
+    fault = _disputed_spot_fault(live.balance_faults[asset], asset, previous)
+    if fault is None or not _cash_freeze(live, asset, fault.private_conflict):
+        return False
+    try:
+        return _cash_hold_matches(live, asset, _conflict_amounts(live, detail))
+    except ValueError:
+        return False
 
 
 def spot_retention_faults(connector, base, snapshot):
@@ -223,10 +244,10 @@ def spot_retention_faults(connector, base, snapshot):
                 or fault.signed_confirmation is None):
             return None
         selected[asset] = fault
-    if (len({row.private_conflict.event_ms for row in selected.values()}) > 1
-            and not all(_cash_freeze(connector, asset, fault.private_conflict) for asset, fault in selected.items())):
+    exact = all(_cash_freeze(connector, asset, fault.private_conflict) for asset, fault in selected.items())
+    if not exact and len({row.private_conflict.event_ms for row in selected.values()}) > 1:
         return None
-    return selected
+    return selected, exact
 
 
 async def wait_wallet_confirmations(confirmations):
@@ -297,7 +318,8 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     # hold. The latest receipt still fences any signed reads already in flight.
     received_ns = monotonic_ns()
     retention_read_ns = retention_started_ns = None
-    if signed_dispute and private_conflict and connector.name == 'okx':
+    if (signed_dispute and private_conflict and connector.name == 'okx'
+            and private_conflict.signed_through == connector.balance_snapshot.venue_ms):
         snapshot = connector.balance_snapshot
         if previous is None:
             retention_read_ns, retention_started_ns = snapshot.read_started_ns, received_ns
@@ -317,7 +339,8 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                                   max(account_ms or 0, previous.account_ms if previous else 0, frame_ms),
                                   received_ns, needs_signed_read,
                                   bounded_private and (previous is None or previous.bounded_private), private_conflict,
-                                  confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns)
+                                  confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns,
+                                  retention_snapshot=connector.balance_snapshot if retention_read_ns else None)
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
@@ -361,7 +384,11 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms):
     if fault is None:
         return False
     conflict = fault.private_conflict
-    if (conflict.native_ms != native_ms
+    # Carried holds are withdrawal evidence only. The shortcut for matching
+    # in-flight reads still requires the original disputed snapshot.
+    if (fault.retention_read_ns != connector.balance_snapshot.read_started_ns
+            or conflict.signed_through != connector.balance_snapshot.venue_ms
+            or conflict.native_ms != native_ms
             or not snapshot_ms > conflict.event_ms > conflict.signed_through):
         return False
     return (_cash_freeze(connector, asset, conflict)
@@ -653,6 +680,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         raise ValueError('Invalid currencies in OKX account balance snapshot')
     confirmed = {}
     matching_freezes = {}
+    retained_holds = {}
     conflicts = {}
     signed_rechecks = {}
     for detail in details:
@@ -686,9 +714,11 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             _, native_ms = connector.balance_observation_times[asset]
             if native_ms is not None and snapshot_ms is not None and native_ms <= snapshot_ms:
                 confirmed[asset] = native_ms
-                if (fault and before.get(asset) is live.account_balance_observations.get(asset)
-                        and _confirms_inflight_freeze(live, detail, snapshot_ms, native_ms)):
-                    matching_freezes[asset] = fault
+                if fault and before.get(asset) is live.account_balance_observations.get(asset):
+                    if _confirms_inflight_freeze(live, detail, snapshot_ms, native_ms):
+                        matching_freezes[asset] = fault
+                    if _preserves_spot_hold(live, detail, native_ms, started_ns):
+                        retained_holds[asset] = fault.private_conflict
     for asset in (before.keys() | observations.keys()) - present:
         asset_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
         if private_may_be_newer(asset):
@@ -736,6 +766,12 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms,
                                local_dispute=snapshot_ms is not None)
     _confirm_wallet(live, matching_freezes=matching_freezes)
+    # Confirmation takes precedence. Only a surviving dispute can carry its
+    # original deadlines, including when the reader scheduled a lagging retry.
+    for asset, conflict in retained_holds.items():
+        fault = live.balance_faults.get(asset)
+        if fault is not None and fault.private_conflict is conflict:
+            live.balance_faults[asset] = fault._replace(retention_snapshot=live.balance_snapshot)
     if snapshot_ms and live._wallet_frame_ms:
         live._wallet_frame_ms = {asset: stamp for asset, stamp in live._wallet_frame_ms.items() if stamp > snapshot_ms}
     _observe_wallet(live)
