@@ -4,9 +4,14 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
-from time import monotonic, time
+from time import monotonic, monotonic_ns, time
 
-from hummingbot.connector.okx_account_observations import BalanceSnapshot
+from hummingbot.connector.exchange.okx.okx_constants import OKX_BALANCE_PATH
+from hummingbot.connector.okx_account_observations import (
+    MAX_RETENTION_READ_AGE_NS,
+    WALLET_RECHECK_WAIT_NS,
+    BalanceSnapshot,
+)
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
     OKX_RATE_LIMIT_CODE,
@@ -14,6 +19,7 @@ from hummingbot.connector.okx_order_status import (
     fill_pages,
 )
 from hummingbot.connector.okx_position_evidence import position_contracts, swap_position_rows
+from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.data_type.in_flight_order import OrderState
 
 
@@ -62,6 +68,7 @@ class OKXAccountPoll(asyncio.Event):
         self._wallet_only_refresh = False
         self.wallet_refresh = False
         self._wallet_retry = None
+        self.prefetched_read_ns = None
         self.cancel_ready = asyncio.Event()
         self.pending_cancels = {}
 
@@ -212,6 +219,35 @@ class OKXAccountPolling:
     async def _read_account_swap_positions(self, **request_options):
         rows = await read_swap_position_rows(self, **request_options)
         return [(row['instId'], Decimal(str(row['pos'])), row) for row in rows]
+
+    def prefetch_quote_wallet(self, trading_pair: str) -> float | None:
+        """Leave one recheck window before expiry. Only the serial reader can renew proof."""
+        if self.name != 'okx':
+            return None
+        poll = self._poll_notifier
+        snapshot = self.balance_snapshot
+        start = snapshot.read_started_ns
+        if (not start or not snapshot.observed_at or self.balance_faults or self._fill_confirmation_pending
+                or self._balance_read_lock.locked() or poll.is_set() or poll.refresh.is_set()
+                or not self._time_synchronizer.has_time_offset or poll.prefetched_read_ns == start):
+            return None
+        if not any(order.trading_pair == trading_pair and order.order_type == OrderType.LIMIT_MAKER
+                   and order.current_state == OrderState.OPEN and order.exchange_order_id
+                   for order in self.in_flight_orders.values()):
+            return None
+        age = monotonic_ns() - start
+        if age < 0:
+            return None
+        interval = MAX_RETENTION_READ_AGE_NS - WALLET_RECHECK_WAIT_NS
+        if age < interval:
+            return (interval - age) / 1e9
+        # At most one speculative request per snapshot, even after a stale
+        # response. Urgent wallet/fill polls never consult this marker.
+        if not self.throttler.execute_task(OKX_BALANCE_PATH).within_capacity():
+            return None
+        poll.prefetched_read_ns = start
+        poll.request_refresh(active=self._active_poll_notifier is poll, wallet=True)
+        return interval / 1e9
 
     def can_refresh_wallet_only(self):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""

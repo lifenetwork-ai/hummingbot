@@ -7,8 +7,9 @@ from enum import Enum, auto
 from typing import NamedTuple
 
 from hummingbot.connector.okx_account_observations import (
+    MAX_RETENTION_READ_AGE_NS,
     OMITTED_BALANCE,
-    WALLET_RECHECK_WAIT_SECONDS,
+    WALLET_RECHECK_WAIT_NS,
     BalanceSnapshot,
     PositionConfirmation,
     balance_trusted,
@@ -25,7 +26,9 @@ from hummingbot.connector.okx_position_evidence import position_is_fresh
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import current_balance_samples
 
-MAX_RETENTION_READ_AGE_NS = 1_000_000_000
+
+class SpotRetentionDenied(ValueError):
+    """Fixed reason for rejecting the entire reservation, without wallet amounts."""
 
 
 class SpotRetentionProof(NamedTuple):
@@ -371,14 +374,16 @@ class BalanceVerifier:
     def _retention_deadline_ns(self, fault):
         """Limit an existing reservation to the first dispute and original REST read."""
         if self.trusted or fault.private_conflict.native_ms != self.venue_ms:
-            return None
+            raise SpotRetentionDenied('currency_evidence_changed')
         start = self.snapshot.read_started_ns
         first = fault.retention_started_ns
-        if first is None:
-            return None
-        deadline = min(start + MAX_RETENTION_READ_AGE_NS, first + int(WALLET_RECHECK_WAIT_SECONDS * 1e9))
-        if not 0 < start <= first <= fault.received_ns <= time.monotonic_ns() < deadline:
-            return None
+        now = time.monotonic_ns()
+        if first is None or not 0 < start <= first <= fault.received_ns <= now:
+            raise SpotRetentionDenied('wallet_clock_invalid')
+        if now >= start + MAX_RETENTION_READ_AGE_NS:
+            raise SpotRetentionDenied('signed_read_expired')
+        if now >= first + WALLET_RECHECK_WAIT_NS:
+            raise SpotRetentionDenied('dispute_timeout')
         private = dict(fault.private_conflict.amounts)
         cash, equity = _amount(self.cash), _amount(self.equity)
         private_equity = _amount(private['equity'])
@@ -388,37 +393,37 @@ class BalanceVerifier:
                 or (self.asset == 'USDT' and _amount(private['frozenBal']) > cash)
                 or _amount(self.available_cash) > cash or _amount(self.available_equity) > equity
                 or _amount(private['available_cash']) > cash or _amount(private['available_equity']) > private_equity):
-            return None
-        return deadline
+            raise SpotRetentionDenied('wallet_amount_conflict')
+        return min(start + MAX_RETENTION_READ_AGE_NS, first + WALLET_RECHECK_WAIT_NS)
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, buy_notional, inventory_cap, inventory_time=None):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
-            return None
+            raise SpotRetentionDenied('wallet_snapshot_mismatch')
         faults = spot_retention_faults(connector, self.asset, self.snapshot)
         if not faults:
-            return None
+            raise SpotRetentionDenied('wallet_fault_unverified')
         deadlines = []
         for balance in (self, quote):
             fault = faults.get(balance.asset)
             if fault is None:
                 balance.shared()
                 continue
-            deadline = balance._retention_deadline_ns(fault)
-            if deadline is None:
-                return None
-            deadlines.append(deadline)
+            deadlines.append(balance._retention_deadline_ns(fault))
         cash, equity = _amount(self.cash), _amount(self.equity)
-        if (equity != _amount(self.engine_total) or max(cash, equity) > inventory_cap
-                or not 0 <= reserved_base <= min(cash, equity)):
-            return None
+        if equity != _amount(self.engine_total):
+            raise SpotRetentionDenied('wallet_amount_conflict')
+        if max(cash, equity) > inventory_cap:
+            raise SpotRetentionDenied('inventory_cap')
+        if not 0 <= reserved_base <= min(cash, equity):
+            raise SpotRetentionDenied('base_reservation')
         if quote.trusted:
             if inventory_time is not None:
                 quote.shared(inventory_time, tolerance=1)
                 _amount(quote.engine_total)
             if buy_notional > quote.spendable(spot=True):
-                return None
+                raise SpotRetentionDenied('quote_reservation')
         return SpotRetentionProof(min(deadlines), withdraw_buys=not quote.trusted)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):

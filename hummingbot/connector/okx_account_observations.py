@@ -17,6 +17,8 @@ from hummingbot.connector.okx_scope import OKX_CONNECTORS
 OMITTED_BALANCE = (Decimal(0),) * 4
 WALLET_CLOCK_TOLERANCE_MS = 1000
 WALLET_RECHECK_WAIT_SECONDS = .3
+MAX_RETENTION_READ_AGE_NS = 1_000_000_000
+WALLET_RECHECK_WAIT_NS = int(WALLET_RECHECK_WAIT_SECONDS * 1e9)
 
 
 class PositionConfirmation(NamedTuple):

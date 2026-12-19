@@ -14,7 +14,7 @@ from controllers.market_making import pmm_simple
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.okx_order_status import price_recently_rejected
 from hummingbot.connector.okx_position_evidence import PositionEvidenceUnavailable
-from hummingbot.core.balance_verifier import BalanceVerifier, inventory_cash
+from hummingbot.core.balance_verifier import BalanceVerifier, SpotRetentionDenied, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
@@ -1026,6 +1026,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 for task in pending:
                     task.cancel()
             return
+        if (self.config.connector_name == 'okx' and self._session_admitted and not self._control_error
+                and not self.config.manual_kill_switch and not self.reduction_enabled and self.processed_data.get('ready')):
+            markets = getattr(self.market_data_provider, 'connectors', None)
+            if isinstance(markets, dict) and 'okx_perpetual' not in markets:
+                connector = markets.get('okx')
+                prefetch = getattr(type(connector), 'prefetch_quote_wallet', None)
+                if prefetch is not None:
+                    wake = prefetch(connector, self.config.trading_pair)
+                    if wake is not None:
+                        delay = min(delay, wake)
         try:
             await asyncio.wait_for(self._executor_progress.wait(), timeout=delay)
         except asyncio.TimeoutError:
@@ -1064,7 +1074,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         observe_spot_withdrawals(
             self.config, self.executors_info, actions, reason,
             withdrawals=retention.withdrawals if retention is not None else None,
-            retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None)
+            retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
+            retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None)
         return actions
 
     @trace_runtime('controller.proposals')
@@ -1292,6 +1303,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def spot_quote_retention(self):
         """Plan withdrawals only. No disputed balance grants admission or offsets risk."""
         self.processed_data.pop('retention_denial', None)
+        self.processed_data.pop('retention_detail', None)
 
         def reject(code):
             self.processed_data['retention_denial'] = code
@@ -1355,7 +1367,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     return reject('order_identity')
                 if (not self.quote_price_valid(order.price)
                         or not self.spread_quote_valid(entry.side, order.price, order.amount, level_id=entry.level_id, retaining=True)):
-                    return reject('quote_policy')
+                    # Price eligibility is local. Still count this order's
+                    # reservation and any partial fill until cancellation is proven.
+                    withdrawals[entry.id] = 'quote_policy'
                 if order.current_state == OrderState.OPEN and order.executed_amount_base != 0:
                     return reject('inconsistent_fill')
                 if executor.is_trading or order.executed_amount_base or order.current_state == OrderState.PARTIALLY_FILLED:
@@ -1374,8 +1388,6 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, buy_notional=buy_notional,
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
-            if proof is None:
-                return reject('collateral_unverified')
             for identity, side in resident.items():
                 if side in filled_sides:
                     withdrawals.setdefault(identity, 'fill_pending')
@@ -1383,8 +1395,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     withdrawals.setdefault(identity, 'quote_balance_unverified')
             keep = resident.keys() - withdrawals.keys()
             if not keep:
+                if set(withdrawals.values()) == {'quote_policy'}:
+                    return reject('quote_policy')
                 return reject('no_verified_quotes')
             return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals)
+        except SpotRetentionDenied as error:
+            self.processed_data['retention_detail'] = str(error)
+            return reject('collateral_unverified')
         except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError):
             return reject('invalid_evidence')
 

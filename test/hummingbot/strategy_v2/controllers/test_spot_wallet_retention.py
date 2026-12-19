@@ -144,7 +144,7 @@ async def test_free_cash_dispute_keeps_ten_sells_but_cannot_admit_an_order(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['fee', 'outside_depth', 'usdt', 'next_frame'])
+@pytest.mark.parametrize('change', ['fee', 'all_below_fee', 'outside_depth', 'usdt', 'next_frame'])
 async def test_skew_wait_rechecks_live_price_fee_and_wallet_evidence(monkeypatch, change):
     state = await ladder(monkeypatch, skew=True)
     c = state.controller
@@ -161,8 +161,9 @@ async def test_skew_wait_rechecks_live_price_fee_and_wallet_evidence(monkeypatch
     assert await state.run() == []
     assert not c.processed_data['ready']
     assert not c.spread_quote_valid(TradeType.SELL, Decimal('100.1'), Decimal('.1'))
-    if change == 'fee':
-        state.connector.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.005'))
+    if change in ('fee', 'all_below_fee'):
+        fee = Decimal('.005' if change == 'fee' else '.01')
+        state.connector.get_fee.return_value = AddedToCostTradeFee(percent=fee)
     elif change == 'outside_depth':
         market = book(bids=())
     elif change == 'usdt':
@@ -170,7 +171,17 @@ async def test_skew_wait_rechecks_live_price_fee_and_wallet_evidence(monkeypatch
     else:
         await state.dispute(frame_offset=250, availBal='900', availEq='900')
     actions = await state.run()
-    assert len(actions) == 10 and all(isinstance(a, StopExecutorAction) for a in actions)
+    expected = state.levels
+    if change in ('fee', 'all_below_fee'):
+        # A SELL must still cover its fee at the live reference.
+        expected = [level for level in state.levels if level.order.price - 100 < fee * level.order.price]
+        if change == 'fee':
+            assert 0 < len(expected) < len(state.levels)
+        else:
+            assert expected == state.levels
+            assert c.processed_data['retention_denial'] == 'quote_policy'
+    assert {a.executor_id for a in actions} == {level.executor.config.id for level in expected}
+    assert len(actions) == len(expected) and all(isinstance(a, StopExecutorAction) for a in actions)
 
 
 @pytest.mark.asyncio
@@ -645,3 +656,186 @@ async def test_late_ack_does_not_undo_stop_or_extend_wallet_proof(monkeypatch, i
     actions = await state.run()
     assert len(actions) == 9 and all(isinstance(a, StopExecutorAction) for a in actions)
     assert config.id not in {a.executor_id for a in actions}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('age_ms', [999, 1000])
+async def test_quote_policy_is_local_but_wallet_expiry_fences_every_level(monkeypatch, caplog, bad, asset, age_ms):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    c.config.spread_policy = SpreadPolicyConfig(fee_floor=True)
+    c._spread_policy = SpreadPolicy(c.config.spread_policy)
+    state.connector.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.0008'))
+    now = state.wallet.balance_snapshot.read_started_ns + age_ms * 1_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    level = state.levels[bad]
+    level.executor.config.entry_price = level.order.price = Decimal('99.95' if bad == 0 else '100.05')
+    row = (dict(state.rows[0], availBal='999', availEq='999', frozenBal='1') if asset == 'BTC'
+           else dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10'))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    actions = await state.run()
+    expected = {bad}
+    if asset == 'USDT':
+        expected.update(range(5))
+    if age_ms == 1000:
+        expected = set(range(10))
+    assert {a.executor_id for a in actions} == {state.levels[i].executor.config.id for i in expected}
+    assert all(isinstance(a, StopExecutorAction) and a.keep_position for a in actions)
+    assert not c.create_actions_proposal()
+    record = next(r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal')
+    if age_ms == 1000:
+        assert record.retention_denial == 'collateral_unverified'
+        assert json.loads(ServiceFormatter('json', {}).format(record))['retention_detail'] == 'signed_read_expired'
+    else:
+        assert record.withdrawal_reasons.split(',').count('quote_policy') == 1
+        assert not await state.run()
+        now += 1_000_000
+        assert len(await state.run()) == 10 - len(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['cap', 'partial', 'only_price'])
+async def test_service_reserves_invalid_quote_until_cancel_ack(monkeypatch, case):
+    host, _, _ = await setup_host()
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                      request=SimpleNamespace(market_mode='spot'),
+                                      catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+    c.config.max_base_inventory = Decimal('1000.49' if case == 'cap' else '1000.5')
+    level = state.levels[0]
+    level.executor.config.entry_price = level.order.price = Decimal('201')
+    if case == 'partial':
+        level.order.current_state = OrderState.PARTIALLY_FILLED
+        level.order.executed_amount_base = Decimal('.01')
+    await state.dispute(frame_offset=200)
+    c.executors_info = [item.executor.executor_info for item in state.levels]
+    assert not host.mm_runtime_ready(controllers=[c])
+    await host._withdraw_unverified_quotes([c], halted=False)
+    count = {'cap': 10, 'partial': 5, 'only_price': 1}[case]
+    assert {a.executor_id for a in c.actions_queue.get_nowait()} == {x.executor.config.id for x in state.levels[:count]}
+    assert c.session_admitted is (case != 'cap')
+    if case == 'cap':
+        assert c.processed_data['retention_detail'] == 'inventory_cap'
+    assert not host.mm_runtime_ready(controllers=[c], opening=True)
+
+
+@pytest.mark.asyncio
+async def test_spot_wallet_prefetch_reuses_serial_reader_without_extending_old_proof(monkeypatch):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c, wallet = state.controller, state.wallet
+    c.market_data_provider.connectors = {'okx': wallet}
+    wallet.in_flight_orders.update(state.connector.in_flight_orders)
+    wallet._time_synchronizer.add_time_offset_ms_sample(100)
+    start = wallet.balance_snapshot.read_started_ns
+    now = start + 600_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic_ns', lambda: now)
+    c.update_interval = 5
+    waits = []
+    original = asyncio.wait_for
+
+    async def capture(coro, timeout):
+        waits.append(timeout)
+        return await original(coro, timeout)
+
+    monkeypatch.setattr(asyncio, 'wait_for', capture)
+    c._executor_progress.set()
+    await c._wait_for_control_tick()
+    assert waits == [pytest.approx(.1)]
+    poll = wallet._poll_notifier
+    assert not poll.is_set()
+    now += 100_000_000
+    await c._wait_for_control_tick()
+    assert poll.is_set() and poll.wallet_refresh and not poll.full_poll
+    assert wallet.balance_snapshot.read_started_ns == start
+    poll.clear()
+    poll.refresh.clear()
+    poll.consume_wallet_refresh()
+    # Failed or discarded read must not create a busy retry or renew the snapshot.
+    await c._wait_for_control_tick()
+    assert not poll.is_set()
+    assert wallet.balance_snapshot.read_started_ns == start
+    await read_wallet(wallet, state.stamp + 200, *state.rows)
+    now += 700_000_000
+    await c._wait_for_control_tick()
+    assert poll.is_set() and not poll.full_poll
+    wallet._api_get.reset_mock()
+    await wallet._run_status_poll(poll)
+    wallet._api_get.assert_awaited_once()
+    assert wallet.balance_snapshot.read_started_ns == now
+    assert not poll.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('blocker', ['full', 'fill', 'read', 'dispute', 'stopped', 'shared', 'empty', 'clock', 'throttled'])
+async def test_spot_wallet_prefetch_respects_scope_and_urgent_reads(monkeypatch, blocker):
+    state = await ladder(monkeypatch, buys=5)
+    c, wallet = state.controller, state.wallet
+    c.market_data_provider.connectors = {'okx': wallet}
+    wallet.in_flight_orders.update(state.connector.in_flight_orders)
+    now = wallet.balance_snapshot.read_started_ns + 750_000_000
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    poll = wallet._poll_notifier
+    if blocker != 'clock':
+        wallet._time_synchronizer.add_time_offset_ms_sample(100)
+    if blocker == 'full':
+        poll.set()
+    elif blocker == 'fill':
+        wallet.request_fill_confirmation(now)
+    elif blocker == 'dispute':
+        await state.dispute(frame_offset=200)
+    elif blocker == 'read':
+        await wallet._balance_read_lock.acquire()
+    elif blocker == 'stopped':
+        c.revoke_session()
+    elif blocker == 'shared':
+        c.market_data_provider.connectors['okx_perpetual'] = SimpleNamespace()
+    elif blocker == 'empty':
+        wallet.in_flight_orders.clear()
+    elif blocker == 'throttled':
+        monkeypatch.setattr(wallet.throttler, 'execute_task', lambda *args: SimpleNamespace(within_capacity=lambda: False))
+    before = (poll.is_set(), poll.full_poll, poll.refresh.is_set(), poll.wallet_refresh)
+    c._executor_progress.set()
+    await c._wait_for_control_tick()
+    assert before == (poll.is_set(), poll.full_poll, poll.refresh.is_set(), poll.wallet_refresh)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['renewed', 'regressed', 'in_flight'])
+async def test_only_completed_signed_prefetch_can_protect_live_peers_after_original_expiry(monkeypatch, outcome):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    wallet = state.wallet
+    wallet.in_flight_orders.update(state.connector.in_flight_orders)
+    wallet._time_synchronizer.add_time_offset_ms_sample(100)
+    original = wallet.balance_snapshot
+    now = original.read_started_ns + 700_000_000
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    wallet.prefetch_quote_wallet('BTC-USDT')
+    poll = wallet._poll_notifier
+    assert poll.is_set() and not poll.full_poll
+    if outcome != 'in_flight':
+        reply = state.stamp + (200 if outcome == 'renewed' else 50)
+        wallet._api_get.return_value = dict(code='0', data=[dict(uTime=str(reply), details=state.rows)])
+        wallet._api_get.reset_mock()
+        await wallet._run_status_poll(poll)
+        wallet._api_get.assert_awaited_once()
+    now += 400_000_000
+    await state.dispute(frame_offset=300, availBal='999', availEq='999', frozenBal='1')
+    actions = await state.run()
+    assert not state.controller.create_actions_proposal()
+    if outcome == 'renewed':
+        assert wallet.balance_snapshot.read_started_ns == original.read_started_ns + 700_000_000
+        assert actions == []
+        assert state.controller._quote_retention_deadline_ns == now + 300_000_000
+    else:
+        assert wallet.balance_snapshot is original
+        assert len(actions) == 10
+        assert state.controller.processed_data['retention_detail'] == 'signed_read_expired'
