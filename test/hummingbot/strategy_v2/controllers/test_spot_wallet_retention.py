@@ -435,3 +435,98 @@ async def test_wallet_wait_needs_qualified_market_and_valid_quote_freeze(monkeyp
     elif blocker == 'guard':
         c.processed_data['quote_guard'] = {'ready': False, 'can_admit': False}
     assert c.spot_quote_retention() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sequence', ['btc', 'usdt', 'same', 'staggered', 'reverse', 'unlock'])
+async def test_wallet_burst_keeps_original_deadline_and_never_funds_new_risk(monkeypatch, sequence, caplog):
+    state = await ladder(monkeypatch, mixed=True, skew=True)
+    c = state.controller
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    btc = dict(state.rows[0], availBal='999', availEq='999', frozenBal='1')
+    usdt = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10')
+    first = usdt if sequence in ('reverse', 'usdt', 'unlock') else btc
+    second = dict(btc, availBal='998', availEq='998', frozenBal='2') if sequence == 'btc' else first
+    if sequence == 'staggered':
+        second = usdt
+    elif sequence == 'reverse':
+        second = btc
+    elif sequence == 'unlock':
+        second = state.rows[1]
+    elif sequence == 'usdt':
+        second = dict(usdt, availBal='9980', availEq='9980', frozenBal='20')
+
+    async def send(offset, row):
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[row]))
+        state.sync()
+        return await state.run()
+
+    deadline = now + 300_000_000
+    actions = await send(200, first)
+    if first is usdt:
+        state.levels[0].order.current_state = OrderState.PENDING_CANCEL
+    for offset in (250, 350, 450):
+        now += (50 if offset == 250 else 100) * 1_000_000
+        actions.extend(await send(offset, second))
+        assert c._quote_retention_deadline_ns == deadline
+        assert not c.create_actions_proposal()
+        assert c.prepare_entry_order(state.levels[0].executor.config) is None
+    assert [a.executor_id for a in actions] == ([] if sequence in ('btc', 'same') else [state.levels[0].executor.config.id])
+    now = deadline
+    actions.extend(await state.run())
+    assert len(actions) == 10 and all(isinstance(a, StopExecutorAction) for a in actions)
+    records = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+    assert sum(r.order_count for r in records) == 10
+    assert all(r.reason_code == 'account_balance_unavailable' for r in records)
+    assert all('venue-' not in r.getMessage() for r in records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['older', 'tie', 'principal', 'invalid', 'prior_invalid', 'prior_total'])
+async def test_wallet_burst_does_not_hide_conflicting_evidence(monkeypatch, case):
+    state = await ladder(monkeypatch, mixed=True)
+    row = dict(state.rows[0], availBal='999', availEq='999', frozenBal='1')
+    first = dict(row)
+    second = dict(row, availBal='998', availEq='998', frozenBal='2')
+    if case == 'prior_invalid':
+        first['availEq'] = '1100'
+    elif case == 'prior_total':
+        first['cashBal'] = '1001'
+    elif case == 'principal':
+        second['cashBal'] = '1001'
+    elif case == 'invalid':
+        second['frozenBal'] = '-2'
+    for offset, data in [(200, first), ({'older': 190, 'tie': 200}.get(case, 250), second)]:
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[data]))
+    state.sync()
+    assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+async def test_spot_buy_freeze_cancel_and_release_requires_signed_read_before_requoting(monkeypatch):
+    state = await ladder(monkeypatch, mixed=True)
+    c = state.controller
+    buy = state.levels[0]
+    locked = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10')
+
+    async def update(offset, row):
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[row]))
+        state.sync()
+        return await state.run()
+
+    actions = await update(200, locked)
+    assert [action.executor_id for action in actions] == [buy.executor.config.id]
+    buy.order.current_state = OrderState.PENDING_CANCEL
+    assert not await update(230, locked)
+    buy.order.current_state = OrderState.CANCELED
+    del state.connector.in_flight_orders[buy.order.client_order_id]
+    state.levels.remove(buy)
+    assert not await update(260, state.rows[1])
+    assert not c.create_actions_proposal()
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+    state.sync()
+    replacements = await state.run()
+    assert all(isinstance(action, CreateExecutorAction) for action in replacements)
+    assert sum(action.executor_config.level_id == 'buy_0' for action in replacements) == 1

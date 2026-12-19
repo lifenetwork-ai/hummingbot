@@ -373,8 +373,11 @@ class BalanceVerifier:
         if self.trusted or fault.private_conflict.native_ms != self.venue_ms:
             return None
         start = self.snapshot.read_started_ns
-        deadline = min(start + MAX_RETENTION_READ_AGE_NS, fault.received_ns + int(WALLET_RECHECK_WAIT_SECONDS * 1e9))
-        if not 0 < start <= fault.received_ns <= time.monotonic_ns() < deadline:
+        first = fault.retention_started_ns
+        if first is None:
+            return None
+        deadline = min(start + MAX_RETENTION_READ_AGE_NS, first + int(WALLET_RECHECK_WAIT_SECONDS * 1e9))
+        if not 0 < start <= first <= fault.received_ns <= time.monotonic_ns() < deadline:
             return None
         private = dict(fault.private_conflict.amounts)
         cash, equity = _amount(self.cash), _amount(self.equity)

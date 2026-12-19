@@ -628,3 +628,53 @@ async def test_terminal_notification_keeps_one_worker_and_respects_failure_backo
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['arriving', 'backlog', 'continuous', 'stopping', 'replaced', 'denied', 'failure'])
+async def test_live_outflow_drains_one_extra_batch_without_waiting_for_poll(case):
+    from test.hummingbot.core.test_spot_outflow_fairness import guard_with_pending
+
+    item = host()
+    guard = guard_with_pending(10 if case == 'backlog' else 1)
+    guard._on_terminal_pending = item.poll_outflow
+    guard.projection = SimpleNamespace(reason=lambda: None)
+    guard.reason_code = None
+    guard._identity_matches = lambda: True
+    guard._confirm_committed_fill = AsyncMock(return_value=False)
+    attempts = []
+    item.owner = SimpleNamespace(spot_outflow=guard, allow_new_orders=True)
+    item.running = True
+    controller = MagicMock()
+    item._mm_controllers = lambda: [controller]
+
+    async def confirm(identity):
+        attempts.append(identity)
+        if case != 'backlog' and (case == 'continuous' or len(attempts) == 1):
+            added = f'arriving-{len(attempts)}'
+            guard.orders[added] = (None, SimpleNamespace(is_done=True))
+            guard.mark_terminal_pending(added)
+        if case == 'stopping':
+            item.stop.set()
+        elif case == 'replaced':
+            item.owner.spot_outflow = None
+        elif case == 'denied':
+            item.owner.allow_new_orders = False
+        elif case == 'failure':
+            raise OSError('unverified proof')
+        return True
+
+    guard._confirm = confirm
+    item.poll_outflow()
+    await item.outflow_task
+    assert len(set(attempts)) == len(attempts) == {'arriving': 2, 'continuous': 2, 'backlog': 8}.get(case, 1)
+    if case == 'arriving':
+        assert not guard.terminal_pending
+        controller.notify_spot_outflow_ready.assert_called_once_with('LIFE-USDT')
+    elif case == 'failure':
+        assert item._outflow_retry_at > time.monotonic()
+        assert len(guard.terminal_pending) == 2
+        controller.notify_spot_outflow_ready.assert_not_called()
+    else:
+        assert guard.preview_with_reason(None, 1, 1) == (None, 'spot_outflow_reconciling')
+        controller.notify_spot_outflow_ready.assert_not_called()

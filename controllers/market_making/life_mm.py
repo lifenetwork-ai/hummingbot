@@ -21,6 +21,7 @@ from hummingbot.core.engine_diagnostics import (
     observe_spot_quote_controller,
     observe_spot_quote_entry_stage,
     observe_spot_quote_handoff,
+    observe_spot_withdrawals,
     trace_runtime,
 )
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
@@ -991,7 +992,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             trace_reason = ('own_depth_recovering' if self._quote_guard.recovering_own_depth
                             and reason in ('market_price_unavailable', 'guard_recovering') else None)
             self._quote_reason(reason, trace_reason=trace_reason)
-            return self.stop_quote_actions(wait_for_account=not unavailable)
+            return self.stop_quote_actions(wait_for_account=not unavailable, reason=reason)
         elif report_ready:
             return self.determine_executor_actions()
         else:
@@ -1039,7 +1040,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if revision is not None and event.revision != revision:
             event.set()
 
-    def stop_quote_actions(self, *, wait_for_account=False, sides=None):
+    def stop_quote_actions(self, *, wait_for_account=False, sides=None, reason=None):
         active = {executor.id for executor in self.executors_info if executor.is_active}
         if self.reduction_enabled:
             try:
@@ -1057,6 +1058,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         actions = [StopExecutorAction(controller_id=self.config.id, executor_id=executor_id, keep_position=True)
                    for executor_id in active - self._stops_requested]
         self._stops_requested.update(active)
+        if not self._session_admitted:
+            reason = self._session_admission_reason or 'session_not_admitted'
+        observe_spot_withdrawals(self.config, self.executors_info, actions, reason, selective=sides is not None)
         return actions
 
     @trace_runtime('controller.proposals')
@@ -1087,8 +1091,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if actions is not None:
                     return actions
             self._reset_quote_diagnostics()
-            self._quote_reason(self._quote_readiness_reason() or denial)
-            return self.stop_quote_actions(wait_for_account=basis_unavailable)
+            reason = self._quote_readiness_reason() or denial
+            self._quote_reason(reason)
+            return self.stop_quote_actions(wait_for_account=basis_unavailable, reason=reason)
         completed = self._completed_entry_actions()
         refresh = completed + self._defense_refresh_actions()
         if refresh or (self._spread_policy.defense is not None and self._stops_requested):
@@ -1198,6 +1203,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     level_id=executor.config.level_id):
                 self._stops_requested.add(executor.id)
                 actions.append(StopExecutorAction(controller_id=self.config.id, executor_id=executor.id, keep_position=True))
+        observe_spot_withdrawals(self.config, self.executors_info, actions, 'spread_policy_rejected')
         return actions
 
     def get_levels_to_execute(self):
@@ -1358,7 +1364,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         # so the controller arms its own signed-read waiter and deadline.
         if self._executor_progress is not None and self._quote_retention_deadline_ns != plan.deadline_ns:
             self._executor_progress.set()
-        return self.stop_quote_actions(sides=plan.withdraw)
+        return self.stop_quote_actions(sides=plan.withdraw, reason='account_balance_unavailable')
 
     def _wallet_wait_actions(self):
         # A signed read should wake the controller even if existing orders
@@ -1626,8 +1632,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return []
         delay = self.config.quote_refresh_max_delay_seconds
         if not delay:
-            return [StopExecutorAction(controller_id=self.config.id, executor_id=executor.id, keep_position=True)
-                    for executor in expired]
+            selected = [StopExecutorAction(controller_id=self.config.id, executor_id=executor.id, keep_position=True)
+                        for executor in expired]
+            observe_spot_withdrawals(self.config, expired, selected, 'quote_refresh')
+            return selected
         active = [executor for executor in self.executors_info if executor.is_active]
         valid = set()
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
@@ -1655,6 +1663,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 continue
             selected.append(StopExecutorAction(controller_id=self.config.id, executor_id=executor.id, keep_position=True))
             sides.add(config.side)
+        observe_spot_withdrawals(self.config, expired, selected, 'quote_refresh')
         return selected
 
     @staticmethod

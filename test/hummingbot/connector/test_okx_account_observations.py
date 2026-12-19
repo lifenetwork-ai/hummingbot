@@ -2683,7 +2683,7 @@ async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, c
         await notifier.read(connector._update_balances)
     finally:
         connector._active_poll_notifier = None
-    reused = case in ('match', 'full_poll')
+    reused = case in ('match', 'full_poll', 'second_frame')
     assert len(reads) == (1 if reused else 2)
     assert confirmations[0].is_set()
     assert connector.get_available_balance(asset) == (7 if reused else 8)
@@ -2781,3 +2781,56 @@ async def test_return_to_original_freeze_during_recheck_requires_new_proof(conne
     await read_wallet(connector, 1600, locked)
     assert confirmation.is_set()
     assert admission_balance(connector, asset).spendable(spot=connector.name == 'okx') == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['paired', 'staggered', 'reverse', 'changed', 'mismatch', 'missing', 'tie', 'invalid'])
+async def test_inflight_spot_read_requires_complete_matching_freezes(case):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    initial = [cash('BTC', 10, 1000), cash('USDT', 100, 1000)]
+    await read_wallet(connector, 1100, *initial)
+    btc = dict(initial[0], availBal='9', availEq='9', frozenBal='1')
+    quote = dict(initial[1], availBal='90', availEq='90', frozenBal='10')
+    notifier = connector._poll_notifier
+    notifier.clear()
+    connector._active_poll_notifier = notifier
+    reads, confirmations = [], []
+
+    async def request(**kwargs):
+        reads.append(1)
+        assert len(reads) <= 2
+        if len(reads) == 2:
+            assert not any(event.is_set() for event in confirmations)
+            # A currency returning after a signed omission needs a newer native timestamp.
+            return dict(code='0', data=[dict(uTime='1400', details=[dict(row, uTime='1350') for row in initial])])
+        rows = [btc, quote]
+        if case == 'reverse':
+            rows.reverse()
+        if case == 'invalid':
+            quote['frozenBal'] = '1000'
+        if case in ('staggered', 'reverse', 'tie'):
+            for stamp, row in zip(('1200', '1250'), rows):
+                await private_account_update(connector, dict(uTime=stamp, details=[row]))
+        else:
+            await private_account_update(connector, dict(uTime='1200', details=rows))
+        if case == 'changed':
+            rows[0] = dict(btc, availBal='8', availEq='8', frozenBal='2')
+            await private_account_update(connector, dict(uTime='1250', details=[rows[0]]))
+        confirmations.extend(okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT'))
+        assert len(confirmations) == 2
+        if case == 'mismatch':
+            rows[1] = initial[1]
+        if case == 'missing':
+            rows.pop()
+        return dict(code='0', data=[dict(uTime='1250' if case == 'tie' else '1300', details=rows[::-1])])
+
+    connector._api_get = connector._api_request = request
+    try:
+        await notifier.read(connector._update_balances)
+    finally:
+        connector._active_poll_notifier = None
+    reused = case in ('paired', 'staggered', 'reverse', 'changed')
+    assert len(reads) == (1 if reused else 2)
+    assert all(event.is_set() for event in confirmations)
+    assert not connector.balance_faults
+    assert connector.get_available_balance('USDT') == (90 if reused else 100)

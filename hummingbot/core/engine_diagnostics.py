@@ -338,6 +338,36 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
             pass
 
 
+def observe_spot_withdrawals(config, executors, actions, reason, *, selective=False):
+    """Correlate a withdrawal decision with quote traces, never an exchange ACK."""
+    if not actions or config.connector_name != 'okx' or not config.runtime_config_managed:
+        return
+    try:
+        from hummingbot.core.mm_readiness import MM_READINESS_REASONS
+
+        if reason not in MM_READINESS_REASONS and reason not in {
+                'controller_unavailable', 'session_not_admitted', 'exposure_limit', 'insufficient_collateral',
+                'inventory_limit', 'proposal_evaluation_unavailable', 'session_identity_mismatch',
+                'position_checkpoint_pending', 'position_checkpoint_waiting', 'quote_refresh', 'spread_policy_rejected'}:
+            reason = 'readiness_unavailable'
+        selected = {action.executor_id for action in actions}
+        refs = []
+        for executor in executors:
+            if executor.id not in selected:
+                continue
+            ids = (executor.custom_info or {}).get('order_ids')
+            orders = [_identity(key) for key in ids[:3]] if isinstance(ids, (tuple, list)) else []
+            side = getattr(getattr(executor.config, 'side', None), 'name', None)
+            refs.append((side if side in ('BUY', 'SELL') else None, _identity(executor.id), orders))
+        level = logging.INFO if reason == 'quote_refresh' else logging.WARNING
+        logging.getLogger(__name__).log(
+            level, 'Spot withdrawal requested %s', json.dumps(refs, separators=(',', ':')),
+            extra=dict(event='mm_spot_withdrawal', reason_code=reason, order_count=len(selected),
+                       scope='selected_sides' if selective else 'controller'))
+    except Exception:
+        pass  # Malformed diagnostic metadata must not prevent a withdrawal.
+
+
 def observe_spot_quote_controller(config, stage, *, level_id=None, reason=None):
     tracer = _ACTIVE
     if tracer is not None:
