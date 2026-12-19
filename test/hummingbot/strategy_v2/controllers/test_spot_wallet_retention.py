@@ -5,23 +5,32 @@ from decimal import Decimal
 from test.hummingbot.cli.test_mm_service import setup_host
 from test.hummingbot.connector.test_okx_account_observations import cash, private_account_update, read_wallet
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import seed_lifecycle, setup_lifecycle
+from test.hummingbot.strategy_v2.controllers.test_quote_guard import book, ready_guard
 from types import SimpleNamespace
 
 import pytest
 
+from hummingbot.connector import okx_account_observations
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import TrackedOrder
+from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig
 
 
-async def ladder(monkeypatch, *, mixed=False):
+async def ladder(monkeypatch, *, mixed=False, skew=False):
+    if skew:
+        monkeypatch.setattr(time, 'time', lambda: 1000.)  # Match the provider clock.
     state = await setup_lifecycle(
         monkeypatch, 'okx', TradeType.SELL, runtime_config_managed=True, mm_session_id='session',
         mm_generation=3, trading_pair='BTC-USDT', max_price='200', initial_anchor='100',
         sell_spreads=[.001 * (i + 1) for i in range(10)])
     controller, connector = state.controller, state.connector
+    if skew:
+        controller.config.inventory_skew = type(controller.config.inventory_skew)(
+            enabled=True, inventory_range_pct=Decimal('.02'), target_base_pct=Decimal('.5'))
     connector.name = 'okx'
     controller.market_data_provider.connectors = {'okx': connector}
     levels = []
@@ -77,9 +86,10 @@ async def ladder(monkeypatch, *, mixed=False):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('skew', [False, True])
 @pytest.mark.parametrize('case', ['ready', 'pending_report', 'cap', 'quote_short', 'partial', 'unconfirmed', 'dual_fault'])
-async def test_mixed_ladder_checks_all_buy_exposure_before_waiting_for_base_cash(monkeypatch, case):
-    state = await ladder(monkeypatch, mixed=True)
+async def test_mixed_ladder_checks_all_buy_exposure_before_waiting_for_base_cash(monkeypatch, case, skew):
+    state = await ladder(monkeypatch, mixed=True, skew=skew)
     c = state.controller
     c.config.max_base_inventory = Decimal('1000.09' if case == 'cap' else '1000.1')
     buy = state.levels[0].order
@@ -108,29 +118,65 @@ async def test_mixed_ladder_checks_all_buy_exposure_before_waiting_for_base_cash
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('skew', [False, True])
 @pytest.mark.parametrize('report', [True, False])
-async def test_free_cash_dispute_keeps_ten_sells_but_cannot_admit_an_order(monkeypatch, report):
-    state = await ladder(monkeypatch)
-    await state.dispute()
+async def test_free_cash_dispute_keeps_ten_sells_but_cannot_admit_an_order(monkeypatch, report, skew):
+    state = await ladder(monkeypatch, skew=skew)
+    await state.dispute(frame_offset=200)
     c = state.controller
     assert not c.exposure_within_caps()
     assert await state.run(report) == []
     assert c.create_actions_proposal() == []
+    assert c.prepare_entry_order(state.levels[0].executor.config) is None
+    assert c.determine_executor_actions() == []
     assert not c._stops_requested
     assert 'account_balance_unavailable' in c.quote_diagnostics['reasons']['SELL']
-    await read_wallet(state.wallet, state.stamp + 200, *state.rows)
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
     state.sync()
     assert c.exposure_within_caps()
     actions = await state.run()
-    assert actions and all(isinstance(a, CreateExecutorAction) and a.executor_config.side == TradeType.BUY for a in actions)
+    assert c.processed_data['ready']
+    if not skew:  # Inventory skew may independently suppress BUY.
+        assert actions and all(isinstance(a, CreateExecutorAction) and a.executor_config.side == TradeType.BUY for a in actions)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('condition', ['total', 'equity', 'expired', 'unacknowledged', 'partial', 'revoked',
+@pytest.mark.parametrize('change', ['fee', 'outside_depth', 'usdt', 'next_frame'])
+async def test_skew_wait_rechecks_live_price_fee_and_wallet_evidence(monkeypatch, change):
+    state = await ladder(monkeypatch, skew=True)
+    c = state.controller
+    c._quote_guard = ready_guard()
+    c.config.quote_guards = c._quote_guard.config
+    c.config.spread_policy = SpreadPolicyConfig(fee_floor=True)
+    c._spread_policy = SpreadPolicy(c.config.spread_policy)
+    state.connector.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.0001'))
+    market = book(bids=((99.95, 20),), asks=((100.05, 20),))
+    c.market_data_provider.get_order_book.side_effect = lambda *args: market
+    await state.run()
+    assert c.processed_data['ready'] and c.processed_data['inventory_skew']['state'] == 'active'
+    await state.dispute(frame_offset=200)
+    assert await state.run() == []
+    assert not c.processed_data['ready']
+    assert not c.spread_quote_valid(TradeType.SELL, Decimal('100.1'), Decimal('.1'))
+    if change == 'fee':
+        state.connector.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.005'))
+    elif change == 'outside_depth':
+        market = book(bids=())
+    elif change == 'usdt':
+        state.wallet.account_balance_observations['USDT']['observed_at'] = 0
+    else:
+        await state.dispute(frame_offset=250, availBal='900', availEq='900')
+    actions = await state.run()
+    assert len(actions) == 10 and all(isinstance(a, StopExecutorAction) for a in actions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('skew', [False, True])
+@pytest.mark.parametrize('condition', ['total', 'equity', 'expired', 'unacknowledged', 'partial', 'revoked', 'kill_switch',
                                        'cap', 'stale_book', 'malformed', 'prior_total', 'unknown_order', 'shared',
                                        'duplicate_ack', 'stale_generation', 'expired_quote', 'unfunded', 'bad_available'])
-async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, condition):
-    state = await ladder(monkeypatch)
+async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, condition, skew):
+    state = await ladder(monkeypatch, skew=skew)
     c = state.controller
     if condition == 'prior_total':
         await state.dispute(cashBal='990')
@@ -150,6 +196,8 @@ async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, c
         order.executed_amount_base = Decimal('.01')
     elif condition == 'revoked':
         c.revoke_session()
+    elif condition == 'kill_switch':
+        c.config.manual_kill_switch = True
     elif condition == 'cap':
         c.config.max_base_inventory = Decimal('999')
     elif condition == 'stale_book':
@@ -170,9 +218,10 @@ async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mixed', [False, True])
-async def test_service_keeps_only_an_already_admitted_spot_session_during_recheck(monkeypatch, mixed):
+@pytest.mark.parametrize('skew', [False, True])
+async def test_service_keeps_only_an_already_admitted_spot_session_during_recheck(monkeypatch, mixed, skew):
     host, _, _ = await setup_host()
-    state = await ladder(monkeypatch, mixed=mixed)
+    state = await ladder(monkeypatch, mixed=mixed, skew=skew)
     c = state.controller
     host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
                                       request=SimpleNamespace(market_mode='spot'),
@@ -188,13 +237,19 @@ async def test_service_keeps_only_an_already_admitted_spot_session_during_rechec
 
 
 @pytest.mark.asyncio
-async def test_wallet_wait_does_not_outlive_original_signed_read(monkeypatch):
-    state = await ladder(monkeypatch)
-    await state.dispute()
+@pytest.mark.parametrize('skew', [False, True])
+@pytest.mark.parametrize('age_ms,wait_ms', [(50, 300), (450, 300), (900, 100)])
+async def test_wallet_wait_from_first_dispute_is_bounded_by_signed_read_age(monkeypatch, skew, age_ms, wait_ms):
+    state = await ladder(monkeypatch, skew=skew)
     c = state.controller
     start = state.wallet.balance_snapshot.read_started_ns
-    now = start + 250_000_000
+    now = start + age_ms * 1_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
     monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    await state.dispute(frame_offset=200)
+    assert await state.run() == []
+    now += (wait_ms - 50) * 1_000_000
+    await state.dispute(frame_offset=200)
     assert await state.run() == []
     c.update_interval = 10
     waits = []
@@ -208,8 +263,20 @@ async def test_wallet_wait_does_not_outlive_original_signed_read(monkeypatch):
     await c._wait_for_control_tick()
     assert waits == [pytest.approx(.05)]
     now += 50_000_000
-    await state.dispute()
+    await state.dispute(frame_offset=200)
     assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('age_ms', [-1, 1000, 1500])
+async def test_first_dispute_cannot_retain_quotes_from_future_or_expired_read(monkeypatch, age_ms):
+    state = await ladder(monkeypatch, skew=True)
+    now = state.wallet.balance_snapshot.read_started_ns + age_ms * 1_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    await state.dispute(frame_offset=200)
+    actions = await state.run()
+    assert len(actions) == 10 and all(isinstance(a, StopExecutorAction) for a in actions)
 
 
 @pytest.mark.asyncio

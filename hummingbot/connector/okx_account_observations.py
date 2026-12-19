@@ -180,7 +180,7 @@ def pending_wallet_rechecks(connector, pair):
     return tuple(pending)
 
 
-def disputed_spot_row(connector, asset, snapshot):
+def disputed_spot_fault(connector, asset, snapshot):
     """Match the first private conflict to the exact REST read it disputed."""
     faults = getattr(connector, 'balance_faults', None)
     if not isinstance(faults, dict) or faults.keys() != {asset} or not isinstance(snapshot, BalanceSnapshot):
@@ -193,7 +193,7 @@ def disputed_spot_row(connector, asset, snapshot):
             or conflict.native_ms != conflict.floor_ms or conflict.signed_through != snapshot.venue_ms
             or snapshot.confirmed_times.get(asset) != conflict.native_ms):
         return None
-    return conflict
+    return fault
 
 
 async def wait_wallet_confirmations(confirmations):
@@ -311,8 +311,11 @@ def _conflict_amounts(connector, details):
 def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms):
     """A newer signed envelope can corroborate a Spot freeze without dating a fill."""
     asset = detail['ccy']
-    conflict = disputed_spot_row(connector, asset, connector.balance_snapshot)
-    if (conflict is None or conflict.native_ms != native_ms
+    fault = disputed_spot_fault(connector, asset, connector.balance_snapshot)
+    if fault is None:
+        return False
+    conflict = fault.private_conflict
+    if (conflict.native_ms != native_ms
             or not snapshot_ms > conflict.event_ms > conflict.signed_through):
         return False
     amounts = _conflict_amounts(connector, detail)

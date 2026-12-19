@@ -376,7 +376,8 @@ class ServiceHost:
                         != (self.mm_session.id, self.mm_session.generation)):
                     return waiting("session_identity_mismatch")
                 controller.update_reference()
-                if not (controller.processed_data.get("ready") or (allow_bootstrap_start
+                inventory_wait = retaining_quotes and controller.processed_data.get("inventory_wait") is True
+                if not (inventory_wait or controller.processed_data.get("ready") or (allow_bootstrap_start
                         and (controller.processed_data.get("quote_guard") or {}).get("can_admit"))):
                     reason = controller.processed_data.get("reason", "").split(":", 1)[0]
                     return waiting(reason if reason in MM_READINESS_REASONS else "market_data_unavailable")
@@ -387,7 +388,7 @@ class ServiceHost:
                     if not controller._within_caps(*controller._reduction_exposure(state)) and (
                             opening or not controller.reduction_ready(state)):
                         return waiting("exposure_limit")
-                elif not controller.exposure_within_caps():
+                elif inventory_wait or not controller.exposure_within_caps():
                     if (opening or report_error or len(controllers) != 1
                             or getattr(strategy, '_is_stop_triggered', False) is True
                             or self.mm_session.request.market_mode != 'spot'

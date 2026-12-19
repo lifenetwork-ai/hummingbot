@@ -15,7 +15,7 @@ from hummingbot.connector.okx_account_observations import (
     bounded_private_ms,
     confirmed_currency_ms,
     currency_after_snapshot,
-    disputed_spot_row,
+    disputed_spot_fault,
     live_account_identity,
     request_wallet_recheck,
     shared_account_identity,
@@ -24,6 +24,8 @@ from hummingbot.connector.okx_account_observations import (
 from hummingbot.connector.okx_position_evidence import position_is_fresh
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import current_balance_samples
+
+MAX_RETENTION_READ_AGE_NS = 1_000_000_000
 
 
 def _amount(value):
@@ -365,14 +367,16 @@ class BalanceVerifier:
         """Bound retention of already locked cash. Never credit it to a new order."""
         if self.trusted or self.selected_peer is not None or not self.present or self.asset == 'USDT':
             return None
-        conflict = disputed_spot_row(connector, self.asset, self.snapshot)
-        if conflict is None or conflict.native_ms != self.venue_ms:
+        fault = disputed_spot_fault(connector, self.asset, self.snapshot)
+        if fault is None or fault.private_conflict.native_ms != self.venue_ms:
             return None
+        # Give the first conflicting frame time to trigger a signed recheck,
+        # without extending the life of old REST evidence on replay.
         start = self.snapshot.read_started_ns
-        deadline = start + int(WALLET_RECHECK_WAIT_SECONDS * 1e9)
-        if not start <= time.monotonic_ns() < deadline:
+        deadline = min(start + MAX_RETENTION_READ_AGE_NS, fault.received_ns + int(WALLET_RECHECK_WAIT_SECONDS * 1e9))
+        if not 0 < start <= fault.received_ns <= time.monotonic_ns() < deadline:
             return None
-        private = dict(conflict.amounts)
+        private = dict(fault.private_conflict.amounts)
         cash, equity = _amount(self.cash), _amount(self.equity)
         if (cash != _amount(private['cash_balance']) or equity != _amount(private['equity'])
                 or equity != _amount(self.engine_total) or max(cash, equity) > inventory_cap

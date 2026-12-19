@@ -348,10 +348,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self.config.spread_policy.volatility.enabled:
             self.market_data_provider.acquire_candle_feed(self._spread_candle_config(), self)
 
-    def spread_quote_valid(self, side, price, amount, *, level_id=None):
+    def spread_quote_valid(self, side, price, amount, *, level_id=None, retaining=False):
         if not self.config.spread_policy.enabled:
             return True
-        if not self.processed_data.get("ready"):
+        if not self.processed_data.get("ready") and not (retaining and self.processed_data.get("inventory_wait")):
             return False
         now = self.market_data_provider.time()
         if self._spread_policy.multiplier(now) is None and self.config.spread_policy.volatility.on_unavailable == "wait":
@@ -873,8 +873,27 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     buy_quote, sell_quote = ([value * scale for value in allocations] for allocations in (buy_quote, sell_quote))
                 self._effective_spreads = self._spread_policy.compose(
                     connector, self.config.trading_pair, reference, buy, sell, buy_quote, sell_quote, now=provider.time())
-            self._update_inventory_skew(guard_status)
+            inventory_wait = False
+            try:
+                self._update_inventory_skew(guard_status)
+            except ValueError as error:
+                # Keep evaluating independent price guards for resting orders.
+                # Defense also needs the skew-adjusted size to validate a quote.
+                if (str(error) != 'account_balance_unavailable' or self.config.connector_name != 'okx'
+                        or not self.config.runtime_config_managed or self._spread_policy.defense is not None
+                        or (self._bootstrap is not None and not self._bootstrap.market_qualified)
+                        or (guard_status is not None and not guard_status['ready'])):
+                    raise
+                inventory_wait = True
             self._check_quote_ladder(reference, spread_multiplier, arithmetic)
+            if inventory_wait:
+                # Leave ready=False for every admission path, including queued entries.
+                self.processed_data.update(inventory_wait=True, reason='account_balance_unavailable')
+                if guard_status and guard_status.get('can_admit'):
+                    self.processed_data['quote_guard'] = {**guard_status, 'can_admit': False}
+                if self.config.spread_policy.enabled:
+                    self.processed_data['spread_policy'] = self._spread_status(reason='account_balance_unavailable', sample=sample_guard)
+                return
             # Capture the complete basket together; a missing member never saves partial anchors.
             self._life_anchor, self._source_anchors = life_anchor, dict(source_anchors)
             self._profile_guard_sample = None
@@ -953,7 +972,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if not unavailable and not report_ready:
             _, exposure_reason = self._checked_exposure()
         if unavailable or (exposure_reason and not (self.reduction_enabled and self.reduction_ready())):
-            if not unavailable and self._wait_with_funded_quotes():
+            if (not unavailable or self.processed_data.get('inventory_wait')) and self._wait_with_funded_quotes():
                 return []
             self._reset_quote_diagnostics()
             reason = self._quote_readiness_reason() or exposure_reason or 'readiness_unavailable'
@@ -1049,7 +1068,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             exposure, denial = self._checked_exposure()
         if denial:
             basis_unavailable = exposure is None and denial != 'readiness_unavailable'
-            if basis_unavailable and self._wait_with_funded_quotes():
+            if (basis_unavailable or self.processed_data.get('inventory_wait')) and self._wait_with_funded_quotes():
                 return []
             self._reset_quote_diagnostics()
             self._quote_reason(self._quote_readiness_reason() or denial)
@@ -1247,8 +1266,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def spot_quote_retention_deadline(self):
         """Hold fully acknowledged Spot quotes during a base free-cash recheck only."""
         cfg = self.config
+        reason = self._quote_readiness_reason()
+        inventory_wait = self.processed_data.get('inventory_wait') and reason == 'account_balance_unavailable'
         if (cfg.connector_name != 'okx' or not cfg.runtime_config_managed or not cfg.mm_session_id
-                or self._quote_readiness_reason() or cfg.manual_kill_switch or self.reduction_enabled):
+                or (reason and not inventory_wait) or cfg.manual_kill_switch or self.reduction_enabled):
             return None
         try:
             markets = self.market_data_provider.connectors
@@ -1257,6 +1278,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     or not okx_account_observations.pending_wallet_rechecks(connector, cfg.trading_pair)):
                 return None
             now = self.market_data_provider.time()
+            # inventory_cash stops at the first unavailable asset. The base
+            # dispute cannot excuse missing or stale quote-currency evidence.
+            if inventory_wait and inventory_cash(connector, ('USDT',), now, connectors=markets) is None:
+                return None
             matched, venue_ids = set(), set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             for executor in self.executors_info:
@@ -1277,7 +1302,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         or order.exchange_order_id in venue_ids
                         or connector.in_flight_orders.get(order.client_order_id) is not order
                         or not self.quote_price_valid(order.price)
-                        or not self.spread_quote_valid(entry.side, order.price, order.amount, level_id=entry.level_id)):
+                        or not self.spread_quote_valid(entry.side, order.price, order.amount, level_id=entry.level_id, retaining=True)):
                     return None
                 matched.add(order.client_order_id)
                 venue_ids.add(order.exchange_order_id)
