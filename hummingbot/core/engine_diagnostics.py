@@ -257,10 +257,11 @@ class RecorderWriteTiming:
                             truncated=self._discarded_until is not None and self._discarded_until > start)
             with tracer.lock:
                 row = tracer.active.get(parent)
-                if row is not None and row['operation'] == 'order.place':
+                if row is not None and row['operation'] in ('order.place', 'order.admission'):
+                    field = 'final_slot_wait_evidence' if row['operation'] == 'order.place' else 'recorder_lock_wait_evidence'
                     # A checkpoint retry can reacquire the slot on the same request.
-                    if wait_ms > row.get('final_slot_wait_evidence', {}).get('wait_ms', 0):
-                        row['final_slot_wait_evidence'] = evidence
+                    if wait_ms > row.get(field, {}).get('wait_ms', 0):
+                        row[field] = evidence
         except Exception:
             pass
 
@@ -666,7 +667,8 @@ class EngineDiagnostics:
                 stats['errors'] += bool(error)
                 stats['last_end_ns'] = now
                 stats['max_duration_ms'] = max(stats['max_duration_ms'], duration)
-                if duration >= SLOW_MS[row['operation']] or 'final_slot_wait_evidence' in row:
+                if (duration >= SLOW_MS[row['operation']] or 'final_slot_wait_evidence' in row
+                        or 'recorder_lock_wait_evidence' in row):
                     self._slow.append(dict(row, duration_ms=duration, end_ns=now, error=bool(error)))
                     self._unpublished_slow = min(self._unpublished_slow + 1, len(self._slow))
         except Exception:

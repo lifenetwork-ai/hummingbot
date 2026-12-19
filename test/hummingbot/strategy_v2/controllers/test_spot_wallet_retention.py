@@ -839,3 +839,73 @@ async def test_only_completed_signed_prefetch_can_protect_live_peers_after_origi
         assert wallet.balance_snapshot is original
         assert len(actions) == 10
         assert state.controller.processed_data['retention_detail'] == 'signed_read_expired'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['open', 'pending', 'repriced', 'wrong_generation', 'foreign', 'retry', 'duplicate',
+                                  'cap', 'amount_increase', 'cost_increase', 'partial', 'restored', 'extra_native'])
+async def test_initial_entry_can_reach_tracker_before_next_native_report(monkeypatch, caplog, index, case):
+    from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    level = state.levels[index]
+    executor, order = level.executor, level.order
+    tracked, executor._open_order = executor._open_order, None
+    published = [x.executor.executor_info for x in state.levels]
+    assert published[index].custom_info['entry_not_submitted']
+    executor._open_order = tracked
+    executor._entry_quote_prepared = True
+    active = [x.executor for x in state.levels]
+    level.orchestrator.active_executors[c.config.id] = active
+    if case == 'pending':
+        order.exchange_order_id = None
+        order.current_state = OrderState.PENDING_CREATE
+    elif case == 'repriced':
+        order.amount = Decimal('.09')
+        order.price += Decimal('-.1' if index == 0 else '.1')
+        executor.config = executor.config.model_copy(update=dict(entry_price=order.price, amount=order.amount))
+    elif case == 'wrong_generation':
+        executor.config = executor.config.model_copy(update=dict(mm_generation=2))
+    elif case == 'foreign':
+        active.remove(executor)
+    elif case == 'retry':
+        executor._failed_orders.append(TrackedOrder('previous'))
+    elif case == 'duplicate':
+        active.append(executor)
+    elif case == 'cap':
+        c.config.max_base_inventory = Decimal('1000.49')
+    elif case == 'amount_increase':
+        order.amount = Decimal('.11')
+        executor.config = executor.config.model_copy(update=dict(amount=order.amount))
+    elif case == 'cost_increase':
+        order.price += Decimal('.01')
+        executor.config = executor.config.model_copy(update=dict(entry_price=order.price))
+    elif case == 'partial':
+        order.current_state = OrderState.PARTIALLY_FILLED
+        order.executed_amount_base = Decimal('.01')
+    elif case == 'restored':
+        executor._restored_pending_entry = order
+    elif case == 'extra_native':
+        state.connector.in_flight_orders['foreign'] = order
+    c.executors_info = published
+    level.strategy.executor_orchestrator = level.orchestrator
+    StrategyV2Base.add_controller(level.strategy, SimpleNamespace(
+        id=c.config.id, get_controller_class=lambda: lambda *args: c, runtime_config_managed=True))
+    await state.dispute(frame_offset=200)
+    await c.control_task()
+    actions = [] if c.actions_queue.empty() else c.actions_queue.get_nowait()
+    expected = state.levels
+    if case in ('open', 'repriced'):
+        expected = []
+    elif case == 'pending':
+        expected = [level]
+        record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+        assert json.loads(record.getMessage().removeprefix('Spot withdrawal requested '))[0][2]
+    elif case == 'partial':
+        expected = [x for x in state.levels if x.order.trade_type == order.trade_type]
+    assert {a.executor_id for a in actions} == {x.executor.config.id for x in expected}
+    assert all(isinstance(a, StopExecutorAction) and a.keep_position for a in actions)
+    assert not c.create_actions_proposal()
+    assert c.executors_info is published and published[index].custom_info['order_ids'] == []

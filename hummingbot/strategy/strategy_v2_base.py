@@ -780,6 +780,9 @@ class StrategyV2Base(StrategyPyBase):
             bind = getattr(type(controller), 'bind_reduction_runtime', None)
             if bind is not None:
                 bind(controller, lambda identity=config.id: self.executor_orchestrator.reduction_runtime(identity))
+            bind_entries = getattr(type(controller), 'bind_spot_entries', None)
+            if bind_entries is not None:
+                bind_entries(controller, lambda ids, identity=config.id: self.executor_orchestrator.spot_entries(identity, ids))
             self.controllers[config.id] = controller
         except Exception as e:
             if (getattr(config, 'runtime_config_managed', False) is True

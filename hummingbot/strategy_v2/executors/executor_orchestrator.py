@@ -1458,6 +1458,23 @@ class ExecutorOrchestrator:
         for position in positions:
             position.order_ids.intersection_update(retained_orders)
 
+    def spot_entries(self, controller_id, ids):
+        """Read first attempts on the owner loop without publishing a financial report."""
+        entries = {}
+        for executor in self.active_executors.get(controller_id, ()):
+            identity = executor.config.id
+            if identity not in ids:
+                continue
+            if (identity in entries or not isinstance(executor, PositionExecutor)
+                    or not executor._is_managed_maker_entry or executor._failed_orders
+                    or executor._restored_pending_entry is not None or executor._close_order is not None
+                    or executor._take_profit_limit_order is not None or not executor.is_active):
+                raise ValueError('Ambiguous Spot entry')
+            entries[identity] = executor.executor_info
+        if entries.keys() != ids:
+            raise ValueError('Missing Spot entry')
+        return entries
+
     def get_executors_report(self) -> Dict[str, List[ExecutorInfo]]:
         """
         Generate a report of all executors.

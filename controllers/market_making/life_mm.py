@@ -32,6 +32,7 @@ from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
+from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 from hummingbot.strategy_v2.utils.inventory_skew import InventorySkewConfig, inventory_skew_ratios
 from hummingbot.strategy_v2.utils.listing_bootstrap import ListingBootstrap
 from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, entry_funds
@@ -62,6 +63,7 @@ class _SpotRetention:
     deadline_ns: int
     keep: frozenset[str]
     withdrawals: dict[str, str]
+    executors: tuple[ExecutorInfo, ...]
 
 
 class _ExecutorUpdateEvent(asyncio.Event):
@@ -277,6 +279,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         super().__init__(config, *args, **kwargs)
         self._executor_progress = asyncio.Event() if config.runtime_config_managed and config.mm_session_id else None
         self._wallet_confirmations = ()
+        self._spot_entries = None
         self._quote_retention_deadline_ns = None
         if self._executor_progress is not None:
             self.executors_update_event = _ExecutorUpdateEvent(self._executor_progress)
@@ -1052,7 +1055,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             event.set()
 
     def stop_quote_actions(self, *, wait_for_account=False, retention=None, reason=None):
-        active = {executor.id for executor in self.executors_info if executor.is_active}
+        executors = retention.executors if retention is not None else self.executors_info
+        active = {executor.id for executor in executors if executor.is_active}
         if self.reduction_enabled:
             try:
                 active.update(row.config.id for row in self._reduction_runtime().executors
@@ -1065,14 +1069,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if wait_for_account:
             # A completed entry has no resting quote to withdraw. Keep its
             # reservation until the normal account-confirmed handoff.
-            active.difference_update(e.id for e in self.executors_info if e.is_active and _filled_entry(e))
+            active.difference_update(e.id for e in executors if e.is_active and _filled_entry(e))
         actions = [StopExecutorAction(controller_id=self.config.id, executor_id=executor_id, keep_position=True)
                    for executor_id in active - self._stops_requested]
         self._stops_requested.update(active)
         if not self._session_admitted:
             reason = self._session_admission_reason or 'session_not_admitted'
         observe_spot_withdrawals(
-            self.config, self.executors_info, actions, reason,
+            self.config, executors, actions, reason,
             withdrawals=retention.withdrawals if retention is not None else None,
             retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
             retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None)
@@ -1300,6 +1304,35 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def exposure_within_caps(self):
         return self._checked_exposure()[1] is None
 
+    def bind_spot_entries(self, source):
+        self._spot_entries = source
+
+    def _spot_retention_executors(self):
+        # The initial report can precede place_open_order. Resolve only
+        # those entries, without replacing a published report or admitting risk.
+        published = self.executors_info
+        if self._spot_entries is None:
+            return published
+        unsent = {e.id for e in published if e.is_active and e.custom_info.get('entry_not_submitted') is True
+                  and e.custom_info.get('order_ids') == [] and not e.is_trading and e.filled_amount_quote == 0}
+        if not unsent:
+            return published
+        entries = self._spot_entries(unsent)
+        result = []
+        for row in published:
+            if row.id not in unsent:
+                result.append(row)
+                continue
+            current = entries[row.id]
+            old, new = row.config, current.config
+            # First preparation may reprice and shrink the original budget.
+            if (old.id != row.id or current.id != row.id
+                    or old.model_copy(update=dict(entry_price=new.entry_price, amount=new.amount)) != new
+                    or new.amount > old.amount or new.amount * new.entry_price > old.amount * old.entry_price):
+                raise ValueError('Spot entry changed scope or budget')
+            result.append(current)
+        return result
+
     def spot_quote_retention(self):
         """Plan withdrawals only. No disputed balance grants admission or offsets risk."""
         self.processed_data.pop('retention_denial', None)
@@ -1330,7 +1363,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             resident, withdrawals = {}, {}
             matched, venue_ids, filled_sides = set(), set(), set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
-            for executor in self.executors_info:
+            executors = tuple(self._spot_retention_executors())
+            for executor in executors:
                 stopping = executor.status == RunnableStatus.SHUTTING_DOWN
                 if not executor.is_active and not stopping:
                     continue
@@ -1398,7 +1432,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if set(withdrawals.values()) == {'quote_policy'}:
                     return reject('quote_policy')
                 return reject('no_verified_quotes')
-            return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals)
+            return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             return reject('collateral_unverified')

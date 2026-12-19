@@ -371,3 +371,73 @@ async def test_cooldown_cancellation_and_authority_changes_never_replay_an_admit
         owner.before_order.assert_called_once()
     await asyncio.sleep(0)
     assert not owner.submission_tasks and not owner.submission_admission.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mixed', [False, True])
+async def test_aged_intent_does_not_wait_for_nested_bursts_of_recorder_writes(monkeypatch, mixed):
+    from hummingbot.core import engine_diagnostics, submission_admission
+
+    clock = SimpleNamespace(ms=0)
+    monkeypatch.setattr(submission_admission, 'monotonic', lambda: clock.ms / 1000, raising=False)
+    tracer = EngineDiagnostics(clock=lambda: clock.ms * 1_000_000)
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
+    recorder = SubmissionAdmission(track_writes=True)
+    turns = []
+
+    async def write(scope, label):
+        async with scope:
+            turns.append(label)
+            clock.ms += 60
+
+    async def admit():
+        with tracer.span('order.admission', order='new-maker'):
+            await write(recorder.intent_write(), 'intent')
+
+    async with recorder.write('open_ack'):
+        tasks = [asyncio.create_task(admit())]
+        if mixed:
+            tasks.extend(asyncio.create_task(write(recorder.receipt_write(), f'receipt-{i}')) for i in range(10))
+        tasks.extend(asyncio.create_task(write(recorder.write('fill'), f'fill-{i}')) for i in range(5))
+        await asyncio.sleep(0)
+        clock.ms += 280
+        assert not turns  # No preemption of the current holder.
+    await asyncio.gather(*tasks)
+    assert turns.index('intent') <= (3 if mixed else 1)
+    assert [t for t in turns if t.startswith('fill')] == [f'fill-{i}' for i in range(5)]
+    if mixed:
+        assert turns[0] == 'receipt-0'
+        assert [t for t in turns if t.startswith('receipt')] == [f'receipt-{i}' for i in range(10)]
+    span, = tracer.snapshot()['submission_recent']
+    evidence = span['recorder_lock_wait_evidence']
+    assert evidence['writers']['open_ack']['total_ms'] == 280
+    assert evidence['wait_ms'] == 280 + turns.index('intent') * 60
+    assert not recorder.locked()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_intent_does_not_pass_its_age_to_next_writer(monkeypatch):
+    from hummingbot.core import submission_admission
+
+    clock = SimpleNamespace(ms=0)
+    monkeypatch.setattr(submission_admission, 'monotonic', lambda: clock.ms / 1000)
+    recorder = SubmissionAdmission(track_writes=True)
+    turns = []
+
+    async def write(scope, label):
+        async with scope:
+            turns.append(label)
+
+    async with recorder.write('open_ack'):
+        retired = asyncio.create_task(write(recorder.intent_write(), 'retired'))
+        await asyncio.sleep(0)
+        clock.ms += 500
+        tasks = [asyncio.create_task(write(recorder.intent_write(), 'next'))]
+        tasks.extend(asyncio.create_task(write(recorder.receipt_write(), i)) for i in range(5))
+        await asyncio.sleep(0)
+        retired.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await retired
+    await asyncio.gather(*tasks)
+    assert turns == [0, 1, 2, 3, 'next', 4]
+    assert not recorder.locked() and not recorder._intent_since

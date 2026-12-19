@@ -4,11 +4,13 @@ from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Callable, Optional
 
 from hummingbot.core.engine_diagnostics import RecorderWriteTiming
 
 MAX_READY_SENDS = 4
+INTENT_PRIORITY_WAIT_SECONDS = .1
 
 
 @dataclass(kw_only=True)
@@ -37,6 +39,7 @@ class SubmissionAdmission:
         self._locked = False
         self._admissions, self._sends, self._intent_writes = deque(), deque(), deque()
         self._queued_writes = {}
+        self._intent_since = {}
         self._send_write_waiters = set()
         self._send_streak = 0
         self._write_streak = 0
@@ -54,6 +57,8 @@ class SubmissionAdmission:
                 self._write_timing.acquired(operation)
             return True
         future = asyncio.get_running_loop().create_future()
+        if queue is self._intent_writes:
+            self._intent_since[future] = monotonic()
         if work is not None:
             self._queued_writes[future] = work
         send_write = final and operation in ('transport_receipt', 'final_authority')
@@ -91,6 +96,8 @@ class SubmissionAdmission:
             raise
         finally:
             self._queued_writes.pop(future, None)
+            if queue is self._intent_writes:
+                self._intent_since.pop(future, None)
             if send_write:
                 self._send_write_waiters.discard(future)
 
@@ -125,9 +132,15 @@ class SubmissionAdmission:
         for queue in (self._admissions, self._sends, self._intent_writes):
             while queue and queue[0].done():
                 queue.popleft()
-        if self._sends and (not (self._admissions or self._intent_writes) or self._send_streak < MAX_READY_SENDS):
+        # Two nested bursts can otherwise cost a queued intent 4 * 5 + 4
+        # recorder turns. Once it ages, rotate all three classes one at a
+        # time. Never preempt the holder or reorder evidence within a class.
+        burst = MAX_READY_SENDS
+        if self._intent_writes and monotonic() - self._intent_since[self._intent_writes[0]] >= INTENT_PRIORITY_WAIT_SECONDS:
+            burst = 1
+        if self._sends and (not (self._admissions or self._intent_writes) or self._send_streak < burst):
             queue = self._sends
-        elif self._admissions and (not self._intent_writes or self._write_streak < MAX_READY_SENDS):
+        elif self._admissions and (not self._intent_writes or self._write_streak < burst):
             queue = self._admissions
         elif self._intent_writes:
             queue = self._intent_writes
@@ -166,7 +179,7 @@ class SubmissionAdmission:
         return self.write('transport_receipt', final=True)
 
     def intent_write(self):
-        return self.write('intent', intent_write=True)
+        return self.write('intent', intent_write=True, observe_wait=True)
 
     @asynccontextmanager
     async def write(self, operation, *, final=False, intent_write=False, observe_wait=False,
