@@ -245,6 +245,7 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
     asset = 'USDT' if side == TradeType.BUY else order.trading_pair.split('-')[0]
     connector.balance_snapshot = BalanceSnapshot()
     connector.balance_faults = {}
+    connector._wallet_frame_ms = {}
     connector.balance_observation_times = {}
     connector._account_equity_version = (0, None)
     connector.account_balance_observations = {
@@ -392,7 +393,7 @@ def test_shared_identity_at_dispatch_without_optional_risk_guards(owned, monkeyp
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('arrival', ['before', 'during', 'after', 'newer'])
-@pytest.mark.parametrize('proof', ['overlap', 'omission', 'regression', 'missing-envelope', 'undated-rest'])
+@pytest.mark.parametrize('proof', ['overlap', 'omission', 'regression', 'missing-envelope', 'undated-rest', 'freeze-return'])
 def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, side, arrival, proof):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
     rest, transport = assistant()
@@ -407,6 +408,13 @@ def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, s
         amounts = {'USDT': 10000, base: 500}
         tick = stamp + 50 if arrival == 'newer' else stamp if proof == 'omission' else stamp - 100
         frame = dict(uTime=str(tick), details=[cash(asset, amounts[asset], tick)])
+        if proof == 'freeze-return':
+            # A later WS frame repeats the original freeze while REST reports
+            # a temporary release at the same currency tick.
+            frozen = dict(cash(asset, amounts[asset], stamp - 100), availBal='0', availEq='0', frozenBal=str(amounts[asset]))
+            await read_wallet(wallet, stamp - 50, frozen, cash(other, amounts[other], stamp - 100))
+            if arrival != 'newer':
+                frame = dict(uTime=str(stamp + 10), details=[frozen])
         if proof == 'missing-envelope':
             del frame['uTime']
 
@@ -417,7 +425,9 @@ def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, s
             if proof != 'omission':
                 # With a missing clock, even a funded signed row must not
                 # reach the transport until the two sources can be ordered.
-                if proof in ('missing-envelope', 'undated-rest'):
+                if proof == 'freeze-return':
+                    rows.append(cash(asset, amounts[asset], stamp - 100))
+                elif proof in ('missing-envelope', 'undated-rest'):
                     rows.append(cash(asset, amounts[asset] * 2, '' if proof == 'undated-rest' else stamp - 100))
                 else:
                     rows.append(cash(asset, 0, stamp - 200))
@@ -448,7 +458,7 @@ def test_spot_dispatch_respects_signed_wallet_after_marker(owned, monkeypatch, s
 
 def use_wallet(connector, wallet):
     # Keep the authenticated fixture's order tracker and use the real OKX wallet evidence.
-    for key in ('balance_snapshot', 'balance_faults', 'balance_observation_times',
+    for key in ('balance_snapshot', 'balance_faults', 'balance_observation_times', '_wallet_frame_ms',
                 'account_balance_observations', 'frozen_quote_observation'):
         setattr(connector, key, getattr(wallet, key))
     connector.get_balance.side_effect = wallet.get_balance

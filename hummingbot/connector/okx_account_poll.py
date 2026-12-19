@@ -167,6 +167,7 @@ class OKXAccountPolling:
         self.account_balance_observations = {}
         self._wallet_observer = None
         self.balance_observation_times = {}
+        self._wallet_frame_ms = {}
         self._balance_read_lock = asyncio.Lock()
         self.balance_snapshot = BalanceSnapshot()
         self._account_update_ms = 0

@@ -2692,3 +2692,92 @@ async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, c
         assert notifier.full_poll is (case == 'full_poll')
         assert connector.balance_snapshot.confirmed_times[asset] == 1000
         assert not notifier.wallet_refresh and not notifier.refresh.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('sequence', ['return', 'release-return', 'return-release'])
+@pytest.mark.parametrize('arrival', ['before', 'during', 'after', 'across'])
+async def test_unchanged_wallet_frame_fences_lagging_signed_cash(connector, asset, sequence, arrival):
+    # Availability can change twice without the currency clock moving. The
+    # latest frame agrees with the original read, not with the lagging one.
+    free = cash(asset, 10, 1000)
+    locked = dict(free, availBal='7', availEq='7', frozenBal='3', ordFrozen='3')
+    other = 'BTC' if asset == 'USDT' else 'USDT'
+    sibling = cash(other, 20, 1000)
+    await read_wallet(connector, 1100, locked, sibling)
+    frames = {'release': dict(uTime='1200', details=[free]), 'return': dict(uTime='1400', details=[locked])}
+    events = sequence.split('-')
+
+    async def apply(events):
+        for name in events:
+            await private_account_update(connector, frames[name])
+
+    async def request(**kwargs):
+        if arrival == 'during':
+            await apply(events)
+        elif arrival == 'across':
+            await apply(events[1:])
+        return dict(code='0', data=[dict(uTime='1300', details=[free, sibling])])
+
+    if arrival == 'before':
+        await apply(events)
+    elif arrival == 'across':
+        await apply(events[:1])
+    connector._api_get = connector._api_request = request
+    await connector._update_balances()
+    if arrival == 'after':
+        await apply(events)
+    with pytest.raises(ValueError, match='account_balance_unavailable'):
+        admission_balance(connector, asset).spendable(spot=connector.name == 'okx')
+    assert admission_balance(connector, other).trusted
+    confirmation, = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+    await read_wallet(connector, 1399, free, sibling)
+    assert not confirmation.is_set()
+    assert not admission_balance(connector, asset).trusted
+    await read_wallet(connector, 1500, locked, sibling)
+    assert confirmation.is_set()
+    balance = admission_balance(connector, asset)
+    assert balance.spendable(spot=connector.name == 'okx') == 7
+    assert balance.venue_ms == 1000 and not balance.covers(1.4, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('lagging', ['omission', 'same', 'undated', 'new_tick'])
+async def test_unchanged_wallet_frame_survives_intermediate_reads(connector, asset, lagging):
+    row = cash(asset, 7, 1000)
+    await read_wallet(connector, 1100, row)
+    old = connector.account_balance_observations[asset]
+    await private_account_update(connector, dict(uTime='1400', details=[row]))
+    assert connector.account_balance_observations[asset] is old
+    assert not admission_balance(connector, asset).covers(1.4, 1)
+    assert not connector.balance_faults
+    if lagging == 'same':
+        await read_wallet(connector, 1200, row)
+        assert admission_balance(connector, asset).trusted
+    rows = [] if lagging == 'omission' else [cash(asset, 10, 1250 if lagging == 'new_tick' else 1000)]
+    await read_wallet(connector, '' if lagging == 'undated' else 1300, *rows)
+    assert not admission_balance(connector, asset).trusted
+    await read_wallet(connector, 1500, cash(asset, 8, 1500))
+    assert admission_balance(connector, asset).spendable(spot=connector.name == 'okx') == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('signed_ms', [1400, 1500])
+async def test_return_to_original_freeze_during_recheck_requires_new_proof(connector, asset, signed_ms):
+    free = cash(asset, 10, 1000)
+    locked = dict(free, availBal='7', availEq='7', frozenBal='3', ordFrozen='3')
+    await read_wallet(connector, 1100, locked)
+    await private_account_update(connector, dict(uTime='1200', details=[free]))
+    confirmation, = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+    connector._poll_notifier.clear()
+    await interleave_wallet(connector, 'during', dict(uTime=str(signed_ms), details=[free]),
+                            dict(uTime='1400', details=[locked]))
+    assert not confirmation.is_set()
+    assert not admission_balance(connector, asset).trusted
+    assert connector._poll_notifier.is_set()
+    await read_wallet(connector, 1600, locked)
+    assert confirmation.is_set()
+    assert admission_balance(connector, asset).spendable(spot=connector.name == 'okx') == 7

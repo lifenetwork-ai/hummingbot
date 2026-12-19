@@ -226,6 +226,27 @@ def _currency(detail):
     return asset if isinstance(asset, str) and asset and asset.strip() == asset else None
 
 
+def _remember_wallet_frame(connector, details, native_ms, event_ms, replay_bound=None):
+    """Keep a lower bound for contradictory REST reads, never a currency or freshness timestamp."""
+    if not native_ms or not event_ms or event_ms <= max(native_ms, connector.balance_snapshot.venue_ms):
+        return
+    asset = details['ccy']
+    frames = connector._wallet_frame_ms
+    if event_ms <= frames.get(asset, 0):
+        return
+    frames[asset] = event_ms
+    fault = connector.balance_faults.get(asset)
+    if fault and event_ms >= fault.account_ms:
+        if replay_bound and fault.signed_dispute:
+            # The amount agrees with the published row, but a disputed change
+            # intervened. Reuse the same waiter and fence any in-flight read.
+            _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_signed_conflict',
+                                     signed_through=replay_bound, floor_ms=confirmed_currency_ms(connector, asset),
+                                     changed_fields='balance_projection')
+        else:
+            connector.balance_faults[asset] = fault._replace(account_ms=event_ms, retention_read_ns=None)
+
+
 def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bounded_private=False, require_signed=False,
                 private_conflict=None, signed_dispute=False):
     faults = connector.balance_faults
@@ -246,8 +267,11 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     # Even a later request can receive a snapshot predating that WS frame.
     if private_conflict is not None:
         account_ms = max(account_ms or 0, private_conflict.event_ms)
+    frame_ms = connector._wallet_frame_ms.get(asset, 0)
+    if private_conflict and frame_ms >= private_conflict.event_ms:
+        retention_read_ns = None
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
-                                  max(account_ms or 0, previous.account_ms if previous else 0),
+                                  max(account_ms or 0, previous.account_ms if previous else 0, frame_ms),
                                   monotonic_ns(), needs_signed_read,
                                   bounded_private and (previous is None or previous.bounded_private), private_conflict,
                                   confirmation, signed_dispute, retention_read_ns)
@@ -565,6 +589,11 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         fault = live.balance_faults.get(asset)
         return bool(fault and fault.bounded_private) or observations.get(asset) is not before.get(asset)
 
+    def overlaps_frame(asset):
+        frame_ms = live._wallet_frame_ms.get(asset)
+        return frame_ms is not None and (snapshot_ms is None or snapshot_ms < frame_ms
+                                         or snapshot_ms == frame_ms and asset not in live.balance_faults)
+
     present = frozenset(_currency(row) for row in details)
     if len(present) != len(details) or None in present:
         raise ValueError('Invalid currencies in OKX account balance snapshot')
@@ -588,7 +617,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             continue
         try:
             accepted = _merge_balance_detail(connector, detail, native_ms=native_ms, private=False, snapshot_ms=snapshot_ms,
-                                             concurrent=private_may_be_newer(asset), rechecking=fault is not None)
+                                             concurrent=private_may_be_newer(asset), rechecking=fault is not None,
+                                             overlaps_frame=overlaps_frame(asset))
         except _CoveredBalanceConflict:
             # Keep the staged currency time. A rejected replay cannot advance
             # it, and a missing account clock cannot erase a same-ms tie.
@@ -616,6 +646,9 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             if snapshot_ms is None or confirmed_ms is None or confirmed_ms > snapshot_ms:
                 continue
         if snapshot_ms is not None and asset_ms is not None and asset_ms > snapshot_ms:
+            continue
+        if overlaps_frame(asset) and asset in observations and _contradicts_omission(observations[asset]):
+            signed_rechecks[asset] = confirmed_ms
             continue
         if snapshot_ms and confirmed_ms == snapshot_ms and _contradicts_omission(observations[asset]):
             # Remove the engine balance, but the omission cannot establish zero yet.
@@ -649,6 +682,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms,
                                local_dispute=snapshot_ms is not None)
     _confirm_wallet(live, matching_freeze=matching_freeze)
+    if snapshot_ms and live._wallet_frame_ms:
+        live._wallet_frame_ms = {asset: stamp for asset, stamp in live._wallet_frame_ms.items() if stamp > snapshot_ms}
     _observe_wallet(live)
     _notify_balance_update(live)
 
@@ -729,7 +764,7 @@ def _undated_overlap(signed_ms, signed_row_ms, frame_ms, private_row_ms):
 
 
 def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms=None, event_ms=None,
-                          concurrent=False, rechecking=False):
+                          concurrent=False, rechecking=False, overlaps_frame=False):
     """Publish engine balances and cash evidence from the same accepted currency row."""
     asset = details['ccy']
     previous_ms, confirmed_ms = connector.balance_observation_times.get(asset, (None, None))
@@ -835,7 +870,7 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
     # replay inside the interval, including a repeat of the original row.
     covered = replay_bound is not None
     conflict = False
-    if covers_private or covered or require_match or private_tie:
+    if covers_private or covered or require_match or private_tie or overlaps_frame:
         # Compare amounts, not the timestamp paired with the frozen amount.
         prior_frozen = connector.frozen_quote_observation
         frozen_changed = (frozen_observation != prior_frozen if not (covered or covers_private) else
@@ -861,6 +896,8 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
                                          changed_fields=','.join(changed) or 'balance_projection')
             else:
                 _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_private_tie')
+        elif private:
+            _remember_wallet_frame(connector, details, native_ms, event_ms, replay_bound)
         if snapshot_ms is None:
             _notify_balance_update(connector)
             return False  # A replay cannot renew freshness or confirm a fill.
@@ -873,6 +910,8 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
     if native_ms is None and (snapshot_ms or event_ms):
         observation['undated_frame_ms'] = snapshot_ms or event_ms
     connector.account_balance_observations[asset] = dict(observation, observed_at=time.time(), source='okx_account_balance')
+    if private:
+        _remember_wallet_frame(connector, details, native_ms, event_ms)
     _notify_balance_update(connector)
     if conflict:
         raise _CoveredBalanceConflict('Private cash conflicts with covering OKX wallet read')
