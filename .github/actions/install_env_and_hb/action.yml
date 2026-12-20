@@ -16,10 +16,46 @@ runs:
       shell: bash
       run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
 
+    - name: Cache the Miniforge installer across backend jobs
+      id: installer-cache
+      uses: actions/cache@v5
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/Miniforge3.sh
+        key: miniforge-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/install_env_and_hb/action.yml') }}
+
+    - name: Verify or download Miniforge for Linux x86_64
+      id: installer
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        MINIFORGE_SHA256: bbaf16b3897da24c4be50315934ba74848f617b4495982841d6a0a60e0edbbdf
+      run: |
+        installer="$RUNNER_TEMP/Miniforge3.sh"
+        verify() {
+          printf '%s  %s\n' "$MINIFORGE_SHA256" "$1" | sha256sum -c -
+        }
+        if [[ -f "$installer" && ! -L "$installer" ]] && verify "$installer"; then
+          exit 0
+        fi
+
+        tmp=$(mktemp "$RUNNER_TEMP/miniforge.XXXXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        version=26.9.4-2
+        download=(curl --fail --silent --show-error --location --proto '=https'
+                  --connect-timeout 10 --max-time 60 --retry 2 --output "$tmp")
+        if ! "${download[@]}" "https://github.com/conda-forge/miniforge/releases/download/$version/Miniforge3-$version-Linux-x86_64.sh"; then
+          echo "::warning::Miniforge download failed. Retrying the same asset via the GitHub API."
+          "${download[@]}" -H 'Accept: application/octet-stream' -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/conda-forge/miniforge/releases/assets/715757614
+        fi
+        verify "$tmp"
+        mv -f "$tmp" "$installer"
+
     - name: Set up Miniforge
       uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
       with:
-        miniforge-version: '26.9.4-2'
+        installer-url: file://${{ runner.temp }}/Miniforge3.sh
         activate-environment: hummingbot
         pkgs-dirs: ${{ runner.temp }}/conda-packages
 

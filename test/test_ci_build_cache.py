@@ -1,3 +1,4 @@
+import hashlib
 import os
 import runpy
 import subprocess
@@ -7,6 +8,55 @@ import pytest
 import yaml
 
 GITHUB = Path(__file__).resolve().parents[1] / ".github"
+
+
+@pytest.mark.parametrize("case,requests", [
+    ("cached", []), ("corrupt-cache", ["direct"]), ("cold", ["direct"]),
+    ("403", ["direct", "api"]), ("bad-digest", ["direct", "api"]), ("offline", ["direct", "api"]),
+])
+def test_miniforge_bootstrap_checks_bytes_before_setup(tmp_path, case, requests):
+    action = GITHUB / "actions/install_env_and_hb/action.yml"
+    steps = yaml.safe_load(action.read_text())["runs"]["steps"]
+    setup, = [step for step in steps if step.get("uses", "").startswith("conda-incubator/setup-miniconda@")]
+    assert "miniforge-version" not in setup["with"]
+    cache, = [step for step in steps if step.get("id") == "installer-cache"]
+    verify, = [step for step in steps if step.get("id") == "installer"]
+    assert steps.index(cache) < steps.index(verify) < steps.index(setup)
+    assert setup["with"]["installer-url"] == "file://" + cache["with"]["path"]
+    installer = Path(cache["with"]["path"].replace("${{ runner.temp }}", str(tmp_path)))
+    if case in ("cached", "corrupt-cache"):
+        installer.write_bytes(b"verified" if case == "cached" else b"broken")
+
+    curl = tmp_path / "curl"
+    curl.write_text("""#!/bin/bash
+set -eu
+while [[ "$1" != --output ]]; do shift; done
+out=$2
+case "$*" in
+    *https://github.com/conda-forge/miniforge/releases/download/*)
+        echo direct >> calls
+        [[ "$*" != *"$GH_TOKEN"* ]] || exit 2
+        case "$CASE" in 403|bad-digest|offline) exit 22;; esac ;;
+    *https://api.github.com/repos/conda-forge/miniforge/releases/assets/*)
+        echo api >> calls
+        [[ "$*" == *"application/octet-stream"* && "$*" == *"$GH_TOKEN"* ]] || exit 2
+        [[ "$CASE" != offline ]] || exit 22 ;;
+    *) exit 2 ;;
+esac
+if [[ "$CASE" == bad-digest ]]; then printf corrupt; else printf verified; fi > "$out"
+""")
+    curl.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", RUNNER_TEMP=str(tmp_path),
+               CASE=case, GH_TOKEN="test-token", MINIFORGE_SHA256=hashlib.sha256(b"verified").hexdigest())
+    result = subprocess.run(["bash", "-eo", "pipefail", "-c", verify["run"]], cwd=tmp_path, env=env)
+    calls = tmp_path / "calls"
+    assert (calls.read_text().splitlines() if calls.exists() else []) == requests
+    if case in ("bad-digest", "offline"):
+        assert result.returncode != 0
+        assert not installer.exists()
+    else:
+        assert result.returncode == 0
+        assert installer.read_bytes() == b"verified"
 
 
 def test_native_cache_tracks_package_layout_and_rejects_stale_bundle(tmp_path, monkeypatch):
