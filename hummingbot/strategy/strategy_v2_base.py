@@ -782,7 +782,8 @@ class StrategyV2Base(StrategyPyBase):
                 bind(controller, lambda identity=config.id: self.executor_orchestrator.reduction_runtime(identity))
             bind_entries = getattr(type(controller), 'bind_spot_entries', None)
             if bind_entries is not None:
-                bind_entries(controller, lambda ids, identity=config.id: self.executor_orchestrator.spot_entries(identity, ids))
+                bind_entries(controller, lambda ids, identity=config.id: self.executor_orchestrator.spot_entries(identity, ids),
+                             lambda entries, identity=config.id: self.executor_orchestrator.spot_cancellations(identity, entries))
             self.controllers[config.id] = controller
         except Exception as e:
             if (getattr(config, 'runtime_config_managed', False) is True

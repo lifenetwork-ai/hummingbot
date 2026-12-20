@@ -286,6 +286,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._executor_progress = asyncio.Event() if config.runtime_config_managed and config.mm_session_id else None
         self._wallet_confirmations = ()
         self._spot_entries = None
+        self._spot_cancellations = None
         self._quote_retention_deadline_ns = None
         if self._executor_progress is not None:
             self.executors_update_event = _ExecutorUpdateEvent(self._executor_progress)
@@ -1060,6 +1061,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if revision is not None and event.revision != revision:
             event.set()
 
+    def _prune_quote_stops(self, executors, extra=()):
+        # A shutting-down executor is no longer actionable, but its native
+        # create task can still be waiting at the final send gate.
+        resident = {row.id for row in executors if row.is_active or row.status == RunnableStatus.SHUTTING_DOWN}
+        resident.update(extra)
+        self._stops_requested.intersection_update(resident)
+
     def stop_quote_actions(self, *, wait_for_account=False, retention=None, reason=None):
         executors = retention.executors if retention is not None else self.executors_info
         active = {executor.id for executor in executors if executor.is_active}
@@ -1069,7 +1077,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                               if row.status in (RunnableStatus.NOT_STARTED, RunnableStatus.RUNNING))
             except (ValueError, ArithmeticError, TypeError, AttributeError):
                 pass
-        self._stops_requested.intersection_update(active)
+        self._prune_quote_stops(executors, active)
         if retention is not None:
             active.difference_update(retention.keep)
         if wait_for_account:
@@ -1085,7 +1093,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self.config, executors, actions, reason,
             withdrawals=retention.withdrawals if retention is not None else None,
             retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
-            retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None)
+            retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None,
+            wallet_fault_cause=self.processed_data.get('wallet_fault_cause') if reason == 'account_balance_unavailable' else None)
         return actions
 
     @trace_runtime('controller.proposals')
@@ -1140,9 +1149,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         # existing hold/shutdown path instead of occupying its level until age60.
         # Fresh native account observations must cover the fill before the entry
         # reservation is released; missing data keeps the ordinary refresh path.
-        resident = {executor.id for executor in self.executors_info
-                    if executor.is_active or executor.status == RunnableStatus.SHUTTING_DOWN}
-        self._stops_requested.intersection_update(resident)
+        self._prune_quote_stops(self.executors_info)
         actions = []
         for executor in self.executors_info:
             if not executor.is_active or executor.id in self._stops_requested:
@@ -1218,9 +1225,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def _defense_refresh_actions(self):
         if self._spread_policy.defense is None:
             return []
-        resident = {executor.id for executor in self.executors_info
-                    if executor.is_active or executor.status == RunnableStatus.SHUTTING_DOWN}
-        self._stops_requested.intersection_update(resident)
+        self._prune_quote_stops(self.executors_info)
         actions = []
         for executor in self.executors_info:
             if executor.is_active and executor.id not in self._stops_requested and not self.spread_quote_valid(
@@ -1310,8 +1315,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def exposure_within_caps(self):
         return self._checked_exposure()[1] is None
 
-    def bind_spot_entries(self, source):
+    def bind_spot_entries(self, source, cancellations=None):
         self._spot_entries = source
+        self._spot_cancellations = cancellations
 
     def _spot_retention_executors(self):
         # The initial report can precede place_open_order. Resolve only
@@ -1343,6 +1349,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         """Plan withdrawals only. No disputed balance grants admission or offsets risk."""
         self.processed_data.pop('retention_denial', None)
         self.processed_data.pop('retention_detail', None)
+        self.processed_data.pop('wallet_fault_cause', None)
 
         def reject(code):
             self.processed_data['retention_denial'] = code
@@ -1370,6 +1377,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             matched, venue_ids, filled_sides, awaiting_ack = set(), set(), set(), set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             executors = tuple(self._spot_retention_executors())
+            cancellations = None
+            retired = set()
             for executor in executors:
                 stopping = executor.status == RunnableStatus.SHUTTING_DOWN
                 if not executor.is_active and not stopping:
@@ -1401,6 +1410,24 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         reserved_sell += entry.amount
                     continue
                 order = self._acknowledged_entry(connector, entry, identities, include_pending=True)
+                if (order is None and (stopping or denial == 'executor_stopping') and self._spot_cancellations
+                        and not executor.is_trading and executor.filled_amount_quote == 0):
+                    # The cancel callback can remove the native order one report
+                    # before the executor retires. Keep its budget until then.
+                    if cancellations is None:
+                        cancellations = self._spot_cancellations({
+                            row.id: row.config for row in executors
+                            if row.status == RunnableStatus.SHUTTING_DOWN or row.id in self._stops_requested})
+                    terminal = cancellations.get(entry.id)
+                    if (terminal is not None and identities in ([], [terminal.client_order_id])
+                            and terminal.client_order_id not in connector.in_flight_orders
+                            and terminal.client_order_id not in retired and terminal.exchange_order_id not in venue_ids):
+                        retired.add(terminal.client_order_id)
+                        venue_ids.add(terminal.exchange_order_id)
+                        withdrawals[entry.id] = 'executor_stopping'
+                        if entry.side == TradeType.SELL:
+                            reserved_sell += reserved_sell_base(terminal, entry.amount)
+                        continue
                 if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
                         or order.exchange_order_id and order.exchange_order_id in venue_ids
                         or connector.in_flight_orders.get(order.client_order_id) is not order):
@@ -1446,6 +1473,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
+            self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause
             return reject('collateral_unverified')
         except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError, MarketReadinessBlocked):
             return reject('invalid_evidence')
@@ -1718,6 +1746,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 or not self.spread_quote_valid(config.side, price, amount, level_id=config.level_id)):
             return None
         return config.model_copy(update={'amount': amount})
+
+    def stop_actions_proposal(self):
+        # Revoke send authority as soon as a refresh requests a stop, before
+        # the action queue can yield to an in-flight native create.
+        actions = super().stop_actions_proposal()
+        self._stops_requested.update(action.executor_id for action in actions)
+        return actions
 
     def executors_to_refresh(self):
         now = self.market_data_provider.time()

@@ -985,6 +985,9 @@ async def test_only_continuous_exact_cash_holds_survive_retries(monkeypatch, cas
         return
     if case != 'repeat':
         assert len(await state.run()) == 10
+        expected = {'principal': 'cash_changed', 'native_time': 'currency_time_changed',
+                    'invalid_freeze': 'cash_sum_mismatch', 'private_mismatch': 'cash_sum_mismatch'}
+        assert state.controller.processed_data['wallet_fault_cause'] == expected[case]
         return
     assert await state.run() == []
     now += 40_000_000
@@ -1069,3 +1072,142 @@ async def test_wallet_wait_requires_in_progress_local_transport_for_pending_ack(
                 level.order.exchange_order_id = 'venue-' + level.order.client_order_id
                 level.order.current_state = OrderState.OPEN
         assert len(await state.run()) == (0 if case == 'ack' else 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('repeat', ['retention', 'unavailable', 'refresh'])
+async def test_repeated_withdrawal_cannot_restore_native_send_while_stopping(monkeypatch, index, repeat):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    for level in state.levels:
+        level.executor.config.amount = level.order.amount = Decimal('.01')
+    c.executors_info = [level.executor.executor_info for level in state.levels]
+    level = state.levels[index]
+    actor, order = level.executor, level.order
+    config = actor.config
+    scope = config.model_dump(mode='json')
+    order.current_state = OrderState.PENDING_CREATE
+    order.exchange_order_id = None
+    actor._open_order.order = None
+
+    def denial():
+        return c.native_entry_denial(state.connector, order, config.level_id, scope)
+
+    assert denial() is None
+    if repeat == 'refresh':
+        config.timestamp -= c.config.executor_refresh_time + 1
+        c.executors_info = [item.executor.executor_info for item in state.levels]
+        assert [action.executor_id for action in c.stop_actions_proposal()] == [config.id]
+    else:
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+        assert [action.executor_id for action in await state.run()] == [config.id]
+    actor.early_stop(keep_position=True)
+    assert denial() == 'executor_stopping'
+    if repeat == 'retention':
+        assert not await state.run()
+    else:
+        c.executors_info = [item.executor.executor_info for item in state.levels]
+        assert config.id not in {a.executor_id for a in c.stop_quote_actions()}
+    await read_wallet(state.wallet, state.stamp + 400, *state.rows)
+    state.sync()
+    await c.update_processed_data()
+    assert c.session_admitted and denial() == 'executor_stopping'
+    assert not c._can_prepare_quote(config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['callback', 'stale', 'partial', 'foreign', 'missing', 'duplicate', 'wrong_order',
+                                  'wrong_scope', 'no_venue', 'lost', 'retry', 'unconfirmed', 'empty_identity',
+                                  'sell', 'sell_over_budget'])
+async def test_wallet_withdrawal_isolates_only_proven_zero_fill_cancel(monkeypatch, case):
+    from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    sell = case in ('sell', 'sell_over_budget')
+    level = state.levels[5 if sell else 0]
+    actor, order = level.executor, level.order
+    active = [item.executor for item in state.levels]
+    level.orchestrator.active_executors[c.config.id] = active
+    level.strategy.executor_orchestrator = level.orchestrator
+    StrategyV2Base.add_controller(level.strategy, SimpleNamespace(
+        id=c.config.id, get_controller_class=lambda: lambda *args: c, runtime_config_managed=True))
+
+    async def hold(offset, frozen):
+        row = dict(state.rows[1], availBal=str(10000 - frozen), availEq=str(10000 - frozen), frozenBal=str(frozen))
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[row]))
+        state.sync()
+
+    if sell:
+        order.current_state = OrderState.PENDING_CREATE
+        order.exchange_order_id = None
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+        assert [a.executor_id for a in await state.run()] == [actor.config.id]
+        order.exchange_order_id = 'venue-5'
+        if case == 'sell_over_budget':
+            order._cash_sell_reserved_base = Decimal('1001')
+    else:
+        await hold(200, 50)
+        assert {a.executor_id for a in await state.run()} == {x.executor.config.id for x in state.levels[:5]}
+    actor.early_stop(keep_position=True)
+    del state.connector.in_flight_orders[order.client_order_id]
+    order.current_state = OrderState.CANCELED
+    if case == 'partial':
+        order.executed_amount_base = Decimal('.01')
+    elif case == 'foreign':
+        order.trading_pair = 'OTHER-USDT'
+    elif case == 'missing':
+        active.remove(actor)
+    elif case == 'duplicate':
+        active.append(actor)
+    elif case == 'wrong_scope':
+        actor.config = actor.config.model_copy(update=dict(mm_generation=2))
+    elif case == 'no_venue':
+        order.exchange_order_id = None
+    elif case == 'empty_identity':
+        order.exchange_order_id = ' '
+    elif case == 'lost':
+        order.current_state = OrderState.FAILED
+    elif case == 'retry':
+        actor._failed_orders.append(TrackedOrder('other'))
+    if case != 'unconfirmed':
+        actor.process_order_canceled_event(0, state.connector, SimpleNamespace(order_id=order.client_order_id))
+    if case == 'wrong_order':
+        order.client_order_id = 'other'
+    if case == 'stale':
+        await actor.control_task()
+        assert actor.is_closed  # Controller still has the pre-cancel report.
+    elif case != 'wrong_scope':
+        c.executors_info = [item.executor.executor_info for item in state.levels]
+    if sell:
+        await state.dispute(frame_offset=250, availBal='998', availEq='998', frozenBal='2')
+    else:
+        await hold(250, 40)
+    await c.control_task()
+    actions = [] if c.actions_queue.empty() else c.actions_queue.get_nowait()
+    peers = {item.executor.config.id for item in (state.levels if sell else state.levels[5:]) if item is not level}
+    assert {action.executor_id for action in actions} == (set() if case in ('stale', 'callback', 'sell') else peers)
+    assert not c.create_actions_proposal()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case,cause', [('tie', 'frame_not_newer'), ('inexact', 'cash_sum_mismatch'),
+                                        ('changed', 'cash_changed'), ('incomplete', 'amount_missing')])
+async def test_wallet_retention_reports_sanitized_failure(monkeypatch, caplog, case, cause):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+    changes = dict(availBal='998', availEq='998', frozenBal='2')
+    if case == 'inexact':
+        changes['frozenBal'] = '2.00000001'
+    elif case == 'changed':
+        changes['cashBal'] = '1001'
+    elif case == 'incomplete':
+        changes['frozenBal'] = ''
+    await state.dispute(frame_offset=200 if case == 'tie' else 250, **changes)
+    assert len(await state.run()) == 10
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    assert payload['retention_detail'] == 'wallet_fault_unverified'
+    assert payload['wallet_fault_cause'] == cause
+    assert '2.00000001' not in record.getMessage()

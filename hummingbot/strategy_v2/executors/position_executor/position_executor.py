@@ -6,6 +6,7 @@ from typing import Dict, List, NamedTuple, Optional, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.engine_diagnostics import observe_spot_quote_executor, observe_spot_quote_fill
 from hummingbot.core.event.events import (
@@ -428,10 +429,13 @@ class PositionExecutor(ExecutorBase):
         """Keep the existing retry deadline; terminal callbacks can end idle waiting.
 
         A single ACK cannot release this barrier while another order is pending.
-        No private request is retried inside the wait and no terminal state is inferred.
+        An entry without a native order at shutdown still needs its first
+        cancel when the ACK arrives. Only terminal evidence ends the wait.
         """
         if self.all_orders_completed():
             return
+        entry = self._open_order
+        awaiting_entry = entry if self._is_managed_maker_entry and entry and entry.order is None else None
         deadline = asyncio.create_task(self._sleep(5.0), name="position-shutdown-deadline")
         changed = None
         try:
@@ -443,6 +447,14 @@ class PositionExecutor(ExecutorBase):
                     await deadline
                     break
                 await changed
+                if awaiting_entry is not None and self._open_order is awaiting_entry:
+                    order = awaiting_entry.order
+                    if (order is not None and order.client_order_id == awaiting_entry.order_id
+                            and order.trading_pair == self.config.trading_pair and order.trade_type == self.config.side
+                            and order.exchange_order_id and not order.is_done
+                            and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)):
+                        awaiting_entry = None
+                        self.cancel_open_order()
         finally:
             tasks = [task for task in (deadline, changed) if task is not None]
             for task in tasks:
@@ -763,6 +775,27 @@ class PositionExecutor(ExecutorBase):
                     held.append(tracked.order.to_json())
         return held
 
+    def cancelled_spot_entry(self):
+        """Expose only a single native cancellation with no executed exposure."""
+        if (self.config.connector_name != 'okx' or not self._is_managed_maker_entry
+                or self.status not in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED)
+                or self.close_type not in (CloseType.POSITION_HOLD, CloseType.EARLY_STOP)
+                or self._open_order or self._close_order or self._take_profit_limit_order
+                or self._restored_pending_entry is not None or self._held_position_orders
+                or self._total_executed_amount_backup or len(self._failed_orders) != 1):
+            return None
+        tracked, = self._failed_orders
+        order = tracked.order
+        if (order is not None and order.current_state == OrderState.CANCELED
+                and isinstance(order.exchange_order_id, str) and order.exchange_order_id.strip()
+                and isinstance(order.client_order_id, str) and order.client_order_id.strip() and order.client_order_id == tracked.order_id
+                and order.order_type == OrderType.LIMIT_MAKER and order.trading_pair == self.config.trading_pair
+                and order.trade_type == self.config.side and order.price == self.config.entry_price
+                and 0 < order.amount <= self.config.amount and not order.order_fills
+                and order.executed_amount_base == order.executed_amount_quote == 0):
+            return order
+        return None
+
     def update_tracked_orders_with_order_id(self, order_id: str):
         """
         This method is responsible for updating the tracked orders with the information from the InFlightOrder, using
@@ -774,6 +807,8 @@ class PositionExecutor(ExecutorBase):
         in_flight_order = self.get_in_flight_order(self.config.connector_name, order_id)
         if self._open_order and self._open_order.order_id == order_id:
             self._open_order.order = in_flight_order
+            if self.status == RunnableStatus.SHUTTING_DOWN and self._is_managed_maker_entry:
+                self._shutdown_orders_changed.set()
         elif self._close_order and self._close_order.order_id == order_id:
             self._close_order.order = in_flight_order
         elif self._take_profit_limit_order and self._take_profit_limit_order.order_id == order_id:

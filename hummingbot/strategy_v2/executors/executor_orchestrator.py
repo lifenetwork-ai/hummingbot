@@ -1458,6 +1458,23 @@ class ExecutorOrchestrator:
         for position in positions:
             position.order_ids.intersection_update(retained_orders)
 
+    def spot_cancellations(self, controller_id, entries):
+        """Resolve stale reports on the owner loop without inferring cancellation from absence."""
+        cancelled = {}
+        seen = set()
+        for executor in self.active_executors.get(controller_id, ()):
+            identity = executor.config.id
+            if identity not in entries:
+                continue
+            if (identity in seen or not isinstance(executor, PositionExecutor)
+                    or executor.config != entries[identity] or executor.config.controller_id != controller_id):
+                raise ValueError('Ambiguous Spot cancellation')
+            seen.add(identity)
+            order = executor.cancelled_spot_entry()
+            if order is not None:
+                cancelled[identity] = order
+        return cancelled
+
     def spot_entries(self, controller_id, ids):
         """Read first attempts on the owner loop without publishing a financial report."""
         entries = {}

@@ -167,3 +167,57 @@ async def test_notification_failure_is_propagated_instead_of_spinning(executor):
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         deadline.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('arrival', ['created', 'partial', 'terminal', 'fully_executed', 'different'])
+async def test_managed_stop_cancels_late_entry_once_without_waiting_for_retry(executor, side, arrival, connector):
+    executor.config.mm_session_id = 'session'
+    executor.config.use_configured_entry_price = True
+    executor.config.triple_barrier_config.open_order_type = OrderType.LIMIT_MAKER
+    executor.config.connector_name = connector
+    executor.config.side = side
+    order = executor._open_order.order
+    order.trade_type = side
+    executor._open_order.order = None
+    executor.get_in_flight_order = MagicMock(return_value=order)
+    cancelled = asyncio.Event()
+    executor._strategy.cancel.side_effect = lambda **kwargs: cancelled.set()
+    task, deadline = await pending_shutdown(executor)
+    try:
+        executor._strategy.cancel.assert_not_called()
+        event = SimpleNamespace(order_id='other' if arrival == 'different' else 'open')
+        callback = executor.process_order_created_event
+        if arrival == 'partial':
+            order.current_state = OrderState.PARTIALLY_FILLED
+            order.executed_amount_base = Decimal('.25')
+            callback = executor.process_order_filled_event
+        elif arrival == 'terminal':
+            order.current_state = OrderState.FILLED
+        elif arrival == 'fully_executed':
+            order.executed_amount_base = order.amount
+            callback = executor.process_order_filled_event
+        callback(0, None, event)
+        if arrival in ('created', 'partial'):
+            await asyncio.wait_for(cancelled.wait(), 1)
+            callback(0, None, event)
+            assert not task.done()
+            assert not executor.all_orders_completed()
+        elif arrival == 'different':
+            assert executor._open_order.order is None
+        if arrival not in ('terminal', 'fully_executed'):
+            cancel(executor, 'open')
+        await asyncio.wait_for(asyncio.shield(task), 1)
+        if arrival in ('created', 'partial'):
+            executor._strategy.cancel.assert_called_once_with(
+                connector_name=connector, trading_pair='ETH-USDT', order_id='open')
+            if arrival == 'partial':
+                assert executor._failed_orders[0].executed_amount_base == Decimal('.25')
+        else:
+            executor._strategy.cancel.assert_not_called()
+        assert not deadline.is_set()
+    finally:
+        deadline.set()
+        await asyncio.gather(task, return_exceptions=True)
