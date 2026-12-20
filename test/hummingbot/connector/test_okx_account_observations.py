@@ -280,6 +280,8 @@ async def test_delayed_currency_clock_keeps_one_bounded_wallet_retry_across_leve
         assert len(scheduled) == 1
         delay, callback, args, handle = scheduled.pop()
         assert .25 <= delay <= 1 and not handle.cancelled()
+        if elapsed < 1:
+            assert delay == .25  # Keep the first second responsive across all levels.
         elapsed += delay
         callback(*args)
         assert notifier.refresh.is_set()

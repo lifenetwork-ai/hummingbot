@@ -1048,6 +1048,16 @@ class BotOwnership:
             task.add_done_callback(self.submission_tasks.discard)
         if order is not None and self._submission_order_tasks.get(id(order)) is not task:
             self._submission_order_tasks[id(order)] = task
+            if getattr(order, '_managed_before_transport', False) is True:
+                from hummingbot.core.cleanup_authority import current_cleanup_scope
+
+                # The controller cannot see the create task's contextvars while
+                # it waits for admission. Bind its scope before the first await.
+                entry = current_executor_scope()
+                if (isinstance(entry, dict) and current_cleanup_scope() is None
+                        and order.position != PositionAction.CLOSE and entry.get('level_id') == current_quote_level()):
+                    order._local_quote_scope = (current_session_scope(), entry.get('controller_id'),
+                                                entry.get('id'), current_quote_level())
 
             def forget(finished):
                 if self._submission_order_tasks.get(id(order)) is finished:

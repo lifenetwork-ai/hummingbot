@@ -49,6 +49,7 @@ class AsyncRequestContextBase(ABC):
         self._lock: asyncio.Lock = lock
         self._safety_margin_pct: float = safety_margin_pct
         self._retry_interval: float = retry_interval
+        self._acquired_logs = ()
 
     def flush(self):
         """
@@ -86,6 +87,15 @@ class AsyncRequestContextBase(ABC):
                 for limit, weight in self._related_limits
             ]
             self._task_logs.extend(new_logs)
+            self._acquired_logs = new_logs
+
+    async def release_unused(self):
+        """Refund only this reservation, including linked limits, before dispatch."""
+        async with self._lock:
+            # Concurrent calls can have identical timestamps, weights and limits.
+            reserved = {id(entry) for entry in self._acquired_logs}
+            self._task_logs[:] = [entry for entry in self._task_logs if id(entry) not in reserved]
+            self._acquired_logs = ()
 
     async def __aenter__(self):
         await self.acquire()

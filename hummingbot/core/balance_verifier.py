@@ -37,6 +37,7 @@ class SpotRetentionDenied(ValueError):
 
 class SpotRetentionProof(NamedTuple):
     deadline_ns: int
+    can_wait_before_send: bool
     exact_cash_holds: bool
     quote_disputed: bool
     committed_buys_funded: bool
@@ -443,7 +444,7 @@ class BalanceVerifier:
                        _amount(quote.available_equity), hold.free_floor)
             funded = 0 < buy_notional <= cost <= free
         exact = failure is None and (quote.trusted or (hold is not None and hold.exact))
-        return SpotRetentionProof(min(deadlines), exact_cash_holds=exact,
+        return SpotRetentionProof(min(deadlines), can_wait_before_send=failure is None, exact_cash_holds=exact,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
@@ -505,15 +506,20 @@ class BalanceVerifier:
 
     @classmethod
     def spot_covers_fill(cls, connector, pair, side, fill_at, received_ns, now, max_age, *, connectors=None):
+        return cls.spot_fill_wait(connector, pair, side, fill_at, received_ns, now, max_age, connectors=connectors) is None
+
+    @classmethod
+    def spot_fill_wait(cls, connector, pair, side, fill_at, received_ns, now, max_age, *, connectors=None):
+        """Return the first unverified leg without exposing account amounts."""
         from hummingbot.core.data_type.common import TradeType
 
         base, quote = pair.split('-')
-        for asset, spending_side in ((base, TradeType.SELL), (quote, TradeType.BUY)):
+        for asset, spending_side, leg in ((base, TradeType.SELL, 'base'), (quote, TradeType.BUY, 'quote')):
             try:
                 balance = cls.for_account(connector, asset, connectors, admission=False)
                 balance.shared(now, max_age)
             except ValueError:
-                return False
+                return leg
             # Never substitute another adapter's read-start fence for our own.
             state = balance.state(now, max_age)
             if state is BalanceState.VERIFIED_ZERO and side == spending_side:
@@ -524,8 +530,8 @@ class BalanceVerifier:
                     continue
             if (state is not BalanceState.VERIFIED or not balance.covers(fill_at, received_ns)
                     or not isinstance(balance.cash, Decimal) or not balance.cash.is_finite() or balance.cash < 0):
-                return False
-        return True
+                return leg
+        return None
 
     @staticmethod
     def position_covers_fill(connector, pair, side, fill_at, received_ns, trade_id, now, max_age):

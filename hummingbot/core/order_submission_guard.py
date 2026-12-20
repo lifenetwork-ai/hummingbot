@@ -224,17 +224,37 @@ def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notion
         return None
 
 
-def spot_create_awaiting_ack(connector, order, session_id, generation):
-    """Retention only. A send marker alone can still precede final authorization."""
+def _spot_create_task(connector, order, session_id, generation):
     owner = _spot_retention_owner(connector, session_id, generation)
     if owner is None:
-        return False
+        return None, None
     identity = order.client_order_id
     task = owner._submission_order_tasks.get(id(order))
-    return (task is not None and not task.done() and not task.cancelling() and task in owner.transport_tasks
-            and getattr(order, '_local_submission_in_progress', False) is True
-            and connector.in_flight_orders.get(identity) is order and order.is_pending_create and no_ack_or_fill(order)
-            and identity in owner.active_intents and identity in owner.sent_intents and identity not in owner.cleanup_intents
+    if (task is None or task.done() or task.cancelling() or identity in owner.cleanup_intents
+            or getattr(order, '_local_submission_in_progress', False) is not True
+            or connector.in_flight_orders.get(identity) is not order or not order.is_pending_create or not no_ack_or_fill(order)):
+        return None, None
+    return owner, task
+
+
+def spot_create_before_send(connector, order, entry):
+    """Keep a local waiter only. Both admission gates must still authorize the order."""
+    scope = (entry.mm_session_id, entry.mm_generation)
+    owner, task = _spot_create_task(connector, order, *scope)
+    identity = order.client_order_id
+    return (owner is not None and task in owner.submission_tasks and task not in owner.transport_tasks
+            and getattr(order, '_managed_before_transport', False) is True
+            and getattr(order, '_local_quote_scope', None) == (scope, entry.controller_id, entry.id, entry.level_id)
+            and identity not in owner.sent_intents
+            and (identity not in owner.active_intents or owner.intent_scopes.get(identity) == scope))
+
+
+def spot_create_awaiting_ack(connector, order, session_id, generation):
+    """Retention only. A send marker alone can still precede final authorization."""
+    owner, task = _spot_create_task(connector, order, session_id, generation)
+    identity = order.client_order_id
+    return (owner is not None and task in owner.transport_tasks
+            and identity in owner.active_intents and identity in owner.sent_intents
             and owner.intent_scopes.get(identity) == (session_id, generation))
 
 

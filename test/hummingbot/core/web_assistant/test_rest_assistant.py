@@ -113,3 +113,44 @@ class RESTAssistantTest(IsolatedAsyncioWrapperTestCase):
         self.assertIsNotNone(call_request.headers)
         self.assertEqual(call_request.headers, auth_header)
         await aiohttp_client_session.close()
+
+
+class SpotSubmissionThrottleTest(IsolatedAsyncioWrapperTestCase):
+    async def test_blocked_spot_orders_release_only_their_own_capacity(self):
+        from unittest.mock import AsyncMock
+
+        from hummingbot.core.api_throttler.data_types import LinkedLimitWeightPair
+        from hummingbot.core.order_submission_guard import MarketDataOrderWait
+
+        path = '/api/v5/trade/order'
+        throttle = AsyncThrottler([RateLimit(path, 20, 2, linked_limits=[LinkedLimitWeightPair('pool', 2)]),
+                                   RateLimit('pool', 40, 2)])
+        connection = AsyncMock()
+        assistant = RESTAssistant(connection, throttle)
+        async with throttle.execute_task(path):
+            pass
+        original = list(throttle._task_logs)
+        with patch('hummingbot.core.order_submission_guard.before_rest', side_effect=MarketDataOrderWait('stopping')):
+            for _ in range(20):
+                with self.assertRaises(MarketDataOrderWait):
+                    await assistant.execute_request('https://example.invalid' + path, path, method=RESTMethod.POST,
+                                                    is_auth_required=True, data={})
+                self.assertEqual([id(entry) for entry in original], [id(entry) for entry in throttle._task_logs])
+        connection.call.assert_not_awaited()
+
+    async def test_spot_transport_failure_still_consumes_capacity(self):
+        from unittest.mock import AsyncMock
+
+        from hummingbot.core.order_submission_guard import SubmissionBlocked
+
+        path = '/api/v5/trade/order'
+        throttle = AsyncThrottler([RateLimit(path, 20, 2)])
+        connection = AsyncMock()
+        connection.call.side_effect = SubmissionBlocked('after dispatch')
+        assistant = RESTAssistant(connection, throttle)
+        with patch('hummingbot.core.order_submission_guard.before_rest', return_value=None):
+            with self.assertRaises(SubmissionBlocked):
+                await assistant.execute_request('https://example.invalid' + path, path, method=RESTMethod.POST,
+                                                is_auth_required=True, data={})
+        connection.call.assert_awaited_once()
+        self.assertEqual(1, len(throttle._task_logs))

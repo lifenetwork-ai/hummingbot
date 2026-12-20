@@ -621,8 +621,21 @@ a return to zero requires a post-dispute signed read before new orders can use
 the wallet. A changed cash principal, missing evidence, an overstatement or an
 expired deadline still blocks retention under the corresponding safety checks.
 
-After a Spot fill, all levels share a signed wallet retry schedule of 250 ms,
-500 ms and up to eight one-second delays while confirmation is still needed.
+A local Spot create can wait for that same wallet proof before dispatch. It
+must still belong to the exact active task, session, executor and price level.
+The controller counts its full reservation and honors the original deadline.
+A stop or the start of the send journal write ends this exception. The final
+gate rechecks the wallet, limits and order terms before transport.
+
+For OKX order submissions, `throttle_wait_ms` measures the wait for API
+capacity separately from final authorization. A local refusal at that gate
+releases only the request's own capacity. A failure after dispatch still
+counts against the rate limit.
+
+After a Spot fill, all levels share four 250 ms retry delays and up to eight
+one-second delays while confirmation is still needed. In replacement traces,
+`base_wait_at_ns` and `quote_wait_at_ns` record when each currency was first
+observed blocking the handoff. Checks stop at the first unverified currency.
 Ordinary polling continues after that. Both currency clocks must cover the fill.
 MM submissions need more than 250 ms remaining before the step and session
 deadlines, including after the send marker commits. The venue deadline is unchanged.

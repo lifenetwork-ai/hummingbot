@@ -24,7 +24,12 @@ from hummingbot.connector.okx_order_status import remember_rejected_price
 from hummingbot.core.admission_snapshot import admission_observations
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
-from hummingbot.core.order_submission_guard import SessionSubmissionBlocked, SubmissionBlocked, session_order_scope
+from hummingbot.core.order_submission_guard import (
+    SessionSubmissionBlocked,
+    SubmissionBlocked,
+    session_order_scope,
+    spot_create_before_send,
+)
 from hummingbot.model.runtime_journal import SubmissionAttempt
 from hummingbot.strategy_v2.models.base import RunnableStatus
 
@@ -474,6 +479,7 @@ def use_wallet(connector, wallet):
 ] + [('final', 'expired', 'after'), ('final', 'ready', 'queued')])
 def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, arrival, monkeypatch):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
+    order._local_submission_in_progress = order._managed_before_transport = True
     rest, transport = assistant()
     wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     base, quote = order.trading_pair.split('-')
@@ -510,6 +516,7 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
         assert not owned.owner.submission_admission.locked() and not owned.owner.order_write_scope().locked()
         assert order.client_order_id not in owned.owner.sent_intents
         assert (order.client_order_id in owned.owner.active_intents) == (stage == 'final')
+        assert spot_create_before_send(connector, order, entry)
         transport.call.assert_not_awaited()
         if outcome == 'timeout':
             return
@@ -586,6 +593,7 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
         if outcome in ('ready', 'repaired', 'sibling_recheck', 'moving_quote'):
             owned.loop.run_until_complete(submit())
             transport.call.assert_awaited_once()
+            assert not spot_create_before_send(connector, order, entry)
             # A dispute known before queueing must not cost a second writer turn.
             assert reads == [order.client_order_id]
             assert turns.count('final_authority') == (2 if arrival == 'queued' else 1)

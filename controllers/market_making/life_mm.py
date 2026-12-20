@@ -31,6 +31,7 @@ from hummingbot.core.order_submission_guard import (
     admission_snapshot,
     retained_spot_buy_cost,
     spot_create_awaiting_ack,
+    spot_create_before_send,
 )
 from hummingbot.core.position_scope import validate_initial_positions
 from hummingbot.core.uncertain_order_reservations import reserved_sell_base
@@ -1183,8 +1184,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         pair, max_age = self.config.trading_pair, self.config.max_data_age_seconds
         if self.config.connector_name == 'okx':
             side = getattr(getattr(executor, 'config', None), 'side', None)
-            covered = BalanceVerifier.spot_covers_fill(connector, pair, side, fill_at, received_ns, now, max_age,
-                                                       connectors=getattr(self.market_data_provider, 'connectors', None))
+            waiting = BalanceVerifier.spot_fill_wait(connector, pair, side, fill_at, received_ns, now, max_age,
+                                                     connectors=getattr(self.market_data_provider, 'connectors', None))
+            covered = waiting is None
+            if waiting:
+                observe_spot_quote_entry_stage(executor, f'{waiting}_wait_at_ns')
             if received_ns > 0:
                 update = getattr(connector, 'resolve_fill_confirmation' if covered else 'request_fill_confirmation', None)
                 if callable(update):
@@ -1376,6 +1380,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             levels = set(self.get_not_active_levels_ids([]))
             resident, withdrawals = {}, {}
             matched, venue_ids, filled_sides, awaiting_ack = set(), set(), set(), set()
+            before_send = set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             open_buys = []
             executors = tuple(self._spot_retention_executors())
@@ -1451,6 +1456,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif order.current_state != OrderState.OPEN:
                     if spot_create_awaiting_ack(connector, order, entry.mm_session_id, entry.mm_generation):
                         awaiting_ack.add(entry.id)
+                    elif spot_create_before_send(connector, order, entry):
+                        before_send.add(entry.id)
                     else:
                         withdrawals[entry.id] = order.current_state.name.lower()
                 matched.add(order.client_order_id)
@@ -1473,6 +1480,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             for identity, side in resident.items():
                 if side in filled_sides:
                     withdrawals.setdefault(identity, 'fill_pending')
+                elif identity in before_send:
+                    # The full size is still reserved. A stop would irrevocably
+                    # revoke the very executor waiting for this signed read.
+                    if not proof.can_wait_before_send:
+                        withdrawals.setdefault(identity, 'pending_create')
                 elif side == TradeType.BUY and proof.withdraw_buy(awaiting_ack=identity in awaiting_ack):
                     withdrawals.setdefault(identity, 'quote_balance_unverified')
                 elif identity in awaiting_ack and not proof.exact_cash_holds:

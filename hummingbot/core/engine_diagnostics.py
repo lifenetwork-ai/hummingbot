@@ -58,6 +58,7 @@ _SUBMISSION_TIMING_OPERATIONS = {
     'admission_wallet_wait_ms': 'order.admission',
     'entry_pacing_ms': 'order.admission',
     'ownership_row_check_ms': 'order.intent',
+    'throttle_wait_ms': 'order.place',
     'final_authority_ms': 'order.place',
     'final_slot_wait_ms': 'order.place',
     'final_wallet_wait_ms': 'order.place',
@@ -94,6 +95,7 @@ _QUOTE_REJECTION_CODES = {
     'SubmissionBlocked': 'submission_blocked',
 }
 _QUOTE_HANDOFF_TIMINGS = frozenset({
+    'base_wait_at_ns', 'quote_wait_at_ns',
     'fill_report_at_ns', 'account_wait_at_ns', 'account_ready_at_ns', 'handoff_requested_at_ns',
     'checkpoint_started_at_ns', 'checkpoint_committed_at_ns', 'release_report_at_ns', 'first_proposal_at_ns',
 })
@@ -424,6 +426,12 @@ def observe_spot_quote_submit(order_id):
 def observe_spot_quote_entry_stage(executor, field):
     if _ACTIVE is not None:
         try:
+            # The wallet listener can see the next missing leg before a new
+            # controller report. The tracer still requires the exact filled ID.
+            native = getattr(executor, '_open_order', None)
+            if native is not None:
+                observe_spot_quote_handoff(executor.config, field, native.order_id)
+                return
             info = executor.custom_info
             ids = info.get('order_ids')
             if info.get('entry_order_filled') is True and isinstance(ids, list) and ids:

@@ -1529,3 +1529,85 @@ async def test_quote_recheck_cannot_hide_a_shortfall_between_controller_ticks(mo
     state.sync()
     assert {a.executor_id for a in await state.run()} == {a.executor.config.id for a in state.levels[:4]}
     assert not state.controller.create_actions_proposal()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('stage', ['intent', 'final'])
+@pytest.mark.parametrize('outcome', ['confirmed', 'timeout', 'stop', 'wrong_scope', 'send_started', 'missing_task'])
+async def test_local_quote_survives_only_a_bounded_wallet_wait(monkeypatch, side, asset, stage, outcome):
+    from hummingbot.core import order_submission_guard
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    controller = state.controller
+    for row in state.levels:
+        row.executor.config.amount = row.order.amount = Decimal('.01')
+    level = state.levels[0 if side == TradeType.BUY else 5]
+    order, config = level.order, level.executor.config
+    order.current_state = OrderState.PENDING_CREATE
+    order.exchange_order_id = None
+    order._local_submission_in_progress = order._managed_before_transport = True
+    level.executor._open_order.order = None
+    controller.executors_info = [row.executor.executor_info for row in state.levels]
+    scope = config.model_dump(mode='json')
+    owner = SimpleNamespace(connectors={'okx': state.connector}, lost=False, allow_new_orders=True,
+                            automatic_recovery=SimpleNamespace(active=False), active_intents=set(), sent_intents=set(),
+                            cleanup_intents={}, intent_scopes={}, submission_tasks=set(), transport_tasks={},
+                            _submission_order_tasks={}, spot_outflow=None)
+    monkeypatch.setattr(order_submission_guard, '_guard', owner)
+    monkeypatch.setattr(order_submission_guard, 'postgres_requested', lambda: True)
+    if stage == 'final':
+        owner.active_intents.add(order.client_order_id)
+        owner.intent_scopes[order.client_order_id] = ('session', 3)
+
+    def denial():
+        return controller.native_entry_denial(state.connector, order, config.level_id, scope)
+
+    assert denial() is None
+    submitted = dict(scope, id='wrong') if outcome == 'wrong_scope' else scope
+    if stage == 'final':
+        host, _, _ = await setup_host()
+        host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                          request=SimpleNamespace(market_mode='spot'),
+                                          catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+        assert host.mm_runtime_ready(controllers=[controller])
+    with order_submission_guard.session_order_scope('session', 3, level_id=config.level_id, executor=submitted):
+        BotOwnership._track_submission_task(owner, order)
+        if outcome == 'missing_task':
+            owner._submission_order_tasks.clear()
+        if outcome == 'send_started':
+            order._managed_before_transport = False
+        now = state.wallet.balance_snapshot.read_started_ns + 50_000_000
+        monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+        monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+        if asset == 'BTC':
+            await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+        else:
+            row = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='9.9')
+            await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+            state.sync()
+        pending, = BotOwnership._quote_wallet_rechecks(owner, state.connector, order)
+        if stage == 'final':
+            assert not host.mm_runtime_ready(controllers=[controller])
+            await host._withdraw_unverified_quotes([controller], halted=False)
+        actions = await state.run(report=stage != 'final')
+        assert not controller.create_actions_proposal()
+        assert denial() is not None
+        if outcome in ('wrong_scope', 'missing_task', 'send_started'):
+            assert config.id in {a.executor_id for a in actions}
+            return
+        assert config.id not in {a.executor_id for a in actions}
+        assert not pending.is_set()
+        if outcome == 'timeout':
+            now += 300_000_000
+            assert config.id in {a.executor_id for a in await state.run()}
+        if outcome == 'stop':
+            controller.stop_quote_actions(reason='session_not_admitted')
+        now += 20_000_000
+        await read_wallet(state.wallet, state.stamp + 400, *state.rows)
+        state.sync()
+        assert pending.is_set()
+        await controller.update_processed_data()
+        assert denial() == (None if outcome == 'confirmed' else 'executor_stopping')

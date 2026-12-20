@@ -49,9 +49,9 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
     web_utils = web_utils
     requires_explicit_order_not_found = True
     uses_exchange_ack_timestamp = True
-    # Currency clocks can lag a fill by several seconds. Keep one shared,
-    # demand-driven retry per second before falling back to ordinary polling.
-    _fill_retry_delays = (.25, .5) + (1.0,) * 8
+    # Currency clocks can lag a fill. All levels share a short burst of
+    # retries followed by one-second intervals while proof is outstanding.
+    _fill_retry_delays = (.25,) * 4 + (1.0,) * 8
 
     def __init__(self,
                  okx_api_key: str,

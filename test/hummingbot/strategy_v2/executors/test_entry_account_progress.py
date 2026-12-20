@@ -197,6 +197,8 @@ async def test_spot_sell_trace_distinguishes_late_cash_from_report_publication(e
     assert replacement['fill_at_ns'] == replacement['fill_report_at_ns'] == replacement['account_wait_at_ns']
     assert replacement['account_ready_at_ns'] - replacement['fill_at_ns'] == 39_000_000_000
     assert replacement['handoff_requested_at_ns'] == replacement['account_ready_at_ns']
+    assert replacement['base_wait_at_ns'] == replacement['account_wait_at_ns']
+    assert replacement['quote_wait_at_ns'] < replacement['account_ready_at_ns']
 
 
 @pytest.mark.asyncio

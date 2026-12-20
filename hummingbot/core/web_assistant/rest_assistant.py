@@ -6,11 +6,13 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
 
 from aiohttp import ClientError
 
+from hummingbot.core.api_throttler.async_request_context_base import AsyncRequestContextBase
 from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBase
 from hummingbot.core.engine_diagnostics import (
     observe_spot_quote_dispatch,
     observe_spot_quote_response,
     submission_timing,
+    timed_submission_lock,
 )
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest, RESTResponse
@@ -101,8 +103,13 @@ class RESTAssistant:
             throttler_limit_id=throttler_limit_id
         )
 
-        async with self._throttler.execute_task(limit_id=throttler_limit_id):
-            response = await self.call(request=request, timeout=timeout)
+        reservation = self._throttler.execute_task(limit_id=throttler_limit_id)
+        trace_order = request.is_okx_order_submission
+        async with timed_submission_lock(reservation, 'throttle_wait_ms') if trace_order else reservation:
+            if trace_order:
+                response = await self.call(request=request, timeout=timeout, reservation=reservation)
+            else:
+                response = await self.call(request=request, timeout=timeout)
 
             if 400 <= response.status:
                 accept_error = await return_err(response) if callable(return_err) else return_err
@@ -122,15 +129,29 @@ class RESTAssistant:
                     raise error
             return response
 
-    async def call(self, request: RESTRequest, timeout: Optional[float] = None) -> RESTResponse:
+    async def call(self, request: RESTRequest, timeout: Optional[float] = None, *,
+                   reservation: Optional[AsyncRequestContextBase] = None) -> RESTResponse:
         request = deepcopy(request)
         request = await self._pre_process_request(request)
         request = await self._authenticate(request)
-        from hummingbot.core.order_submission_guard import after_rest, before_rest, completed_rest, failed_rest
+        from hummingbot.core.order_submission_guard import (
+            SubmissionBlocked,
+            after_rest,
+            before_rest,
+            completed_rest,
+            failed_rest,
+        )
         trace_order = request.is_okx_order_submission
         with submission_timing('ready_to_dispatch_ms', finish_on_exit=False) if trace_order else nullcontext() as dispatched:
             with submission_timing('final_authority_ms') if trace_order else nullcontext():
-                context = await before_rest(request)
+                try:
+                    context = await before_rest(request)
+                except SubmissionBlocked:
+                    # A local refusal cannot have reached the wire. Keep the
+                    # charge for any error once dispatch becomes possible.
+                    if trace_order and isinstance(reservation, AsyncRequestContextBase):
+                        await reservation.release_unused()
+                    raise
             if dispatched is not None:
                 dispatched()
         try:

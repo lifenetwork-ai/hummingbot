@@ -652,3 +652,36 @@ def test_slow_submit_keeps_stage_times_even_when_each_child_is_fast(monkeypatch)
     assert slow['placement_ms'] == 850
     assert slow['final_slot_wait_ms'] == 450
     assert slow['transport_receipt_ms'] == 400
+
+
+@pytest.mark.asyncio
+async def test_throttle_wait_is_separate_from_final_check_on_refusal(monkeypatch):
+    from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+    from hummingbot.core.api_throttler.data_types import RateLimit
+    from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
+
+    now = [1_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    path = '/api/v5/trade/order'
+    throttle = AsyncThrottler([RateLimit(path, 1, 2)])
+    rest = RESTAssistant(Mock(), throttle)
+
+    async def deny(request):
+        now[0] += 35_000_000
+        raise gates.MarketDataOrderWait('executor_stopping')
+
+    monkeypatch.setattr(gates, 'before_rest', deny)
+    with tracer.span('order.place', order='fixture'):
+        async with throttle._lock:
+            pending = asyncio.create_task(rest.execute_request(
+                'https://example.invalid' + path, path, method=RESTMethod.POST, data={}, is_auth_required=True))
+            await asyncio.sleep(0)
+            now[0] += 2_000_000_000
+        with pytest.raises(gates.MarketDataOrderWait):
+            await pending
+    phase, = tracer.snapshot()['submission_recent']
+    assert phase['throttle_wait_ms'] == 2000
+    assert phase['final_authority_ms'] == 35
+    assert 'wire_headers_ms' not in phase
+    assert not throttle._task_logs
