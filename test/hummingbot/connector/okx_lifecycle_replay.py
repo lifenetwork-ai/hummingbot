@@ -49,7 +49,12 @@ def wallet_case(payload):
         return None
     row, read, frame, change = times
     fields = str(payload.get('wallet_changed_fields', '')).split(',')
-    if change != row or min(read, frame) < row or not set(fields) <= FIELDS.keys() | {'frozen'}:
+    if change != row or min(read, frame) < row:
+        return None
+    if fields == ['balance_projection']:
+        if frame <= read + 1:
+            return None
+    elif not set(fields) <= FIELDS.keys() | {'frozen'}:
         return None
     return asset, row, read, frame, fields
 
@@ -71,17 +76,29 @@ async def replay_conflicts(path, spot):
         original = cash(asset, stamp)
         await signed(connector, read, original)
         changed = original.copy()
-        for field in fields:
-            if field == 'frozen':
-                changed['frozenBal' if spot else 'ordFrozen'] = '3'
-            else:
-                changed[FIELDS[field]] = '9' if field in ('cash_balance', 'equity') else '7'
+        projection = fields == ['balance_projection']
+        if projection:
+            # Returning to the published amounts doesn't settle the intervening
+            # dispute. Model a freeze inside the gap with synthetic values.
+            locked = dict(original, availBal='7', availEq='7', frozenBal='3', ordFrozen='3')
+            apply_private_account_update(connector, dict(uTime=str(frame - 1), details=[locked]))
+            assert not admission_balance(connector, asset).trusted, case
+            if asset == 'USDT':
+                # A fault clears the connector's frozen quote observation.
+                changed.pop('frozenBal' if spot else 'ordFrozen')
+        else:
+            for field in fields:
+                if field == 'frozen':
+                    changed['frozenBal' if spot else 'ordFrozen'] = '3'
+                else:
+                    changed[FIELDS[field]] = '9' if field in ('cash_balance', 'equity') else '7'
         apply_private_account_update(connector, dict(uTime=str(frame), details=[changed]))
         assert not admission_balance(connector, asset).trusted, case
+        assert connector.balance_faults[asset].private_conflict.event_ms == frame, case
         if frame > read:
             await signed(connector, frame - 1, original)
             assert not admission_balance(connector, asset).trusted, case
-        await signed(connector, max(frame, read) + 1, changed)
+        await signed(connector, max(frame, read) + 1, original if projection else changed)
         assert admission_balance(connector, asset).trusted, case
         count += 1
     if not count:

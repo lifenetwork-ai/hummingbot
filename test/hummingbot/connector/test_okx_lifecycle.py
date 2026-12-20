@@ -126,7 +126,9 @@ async def test_cloud_log_projection_skips_unusable_clocks_and_private_context(tm
                    wallet_changed_fields='available_cash,available_equity', message='untrusted input')
     assert wallet_case(payload) == ('BTC', 1000, 1100, 1200, ['available_cash', 'available_equity'])
     path = tmp_path / 'export.json'
+    projection = dict(payload, wallet_changed_fields='balance_projection')
     path.write_text(json.dumps([dict(jsonPayload=item) for item in (
         payload, dict(payload, asset='USDT', wallet_changed_fields='equity,frozen'),
+        projection, dict(projection, asset='USDT'), dict(projection, wallet_frame_ms=1100),
         dict(payload, wallet_row_ms=None), dict(payload, wallet_changed_fields='unknown'), {})]))
-    assert await replay_conflicts(path, spot) == (2, 2)
+    assert await replay_conflicts(path, spot) == (4, 3)

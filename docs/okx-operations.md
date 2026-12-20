@@ -599,6 +599,19 @@ an exact replay against the same verified currency observation cannot renew
 freshness or trigger another withdrawal. New amounts or timestamps still require
 verification.
 
+For a Spot dispute, `wallet_cash_split` compares private available cash plus
+frozen cash with total cash. `above_cash` and `below_cash` identify the direction
+of a mismatch without recording balances. Even `balanced` requires a signed
+recheck before new orders can use the wallet.
+
+During a USDT recheck, a managed Spot-only session can keep existing BUYs
+for up to 300 ms from the first dispute, with a maximum signed read age of
+one second. Each must have an exact committed ACK and an unfilled reservation
+for the current account and session. Both wallet views must independently
+cover the outstanding cost including fees in free cash. A pending BUY cannot
+use this exception. A proven zero-fill rejection can retire individually
+while its executor report catches up. A missing order alone proves nothing.
+
 ### Automatic recovery of uncertain Spot orders
 
 `MM_AUTO_RECOVERY_ENABLED` defaults to `true` on both Demo and Live. On Live,

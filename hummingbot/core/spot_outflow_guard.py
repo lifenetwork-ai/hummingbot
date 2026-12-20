@@ -412,7 +412,48 @@ class SpotOutflowGuard:
             # event itself is also forwarded to connector listeners.
             terms = (event.exchange_order_id, event.trading_pair, event.type,
                      event.amount, event.price, event.creation_timestamp)
-            self._recorded_creations[event.order_id] = (retained[1], terms)
+            scope = getattr(self.owner, 'intent_scopes', {}).get(event.order_id)
+            previous = self._recorded_creations.get(event.order_id)
+            if previous is not None:
+                # A duplicate after intent pruning cannot erase the original
+                # scope. A conflicting callback cannot rebind an existing ACK.
+                original, recorded_terms, original_scope = previous
+                scope = (original_scope if original is retained[1] and recorded_terms == terms
+                         and scope in (None, original_scope) else None)
+            self._recorded_creations[event.order_id] = (retained[1], terms, scope)
+
+    def _creation_matches(self, order, scope=None):
+        recorded, terms, original_scope = self._recorded_creations.get(order.client_order_id, (None, None, None))
+        return (recorded is order and (scope is None or original_scope == scope)
+                and terms == (order.exchange_order_id, order.trading_pair, order.order_type,
+                              order.amount, order.price, order.creation_timestamp))
+
+    def retained_buy_cost(self, connector, orders, scope, buy_notional):
+        """Read-only upper bound for existing ACKs. This never admits or reserves an order."""
+        projection = self.projection
+        if (not orders or projection is None or self.reason_code or self.initializing or self.terminal_pending
+                or self.pending or self.pending_overflow or self._clock_unverified or projection.reason()
+                or self.binding is None or self.identity() != self.binding):
+            return None
+        remaining = buy_notional
+        for order in orders:
+            key = order.client_order_id
+            registered, original = self.orders.get(key, (None, None))
+            hold = projection.reservations.get(key)
+            if (registered is not connector or original is not order or not self._creation_matches(order, scope)
+                    or order.trading_pair != self.policy['trading_pair'] or order.trade_type != TradeType.BUY
+                    or order.order_type != OrderType.LIMIT_MAKER
+                    or not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
+                    or order.current_state != OrderState.OPEN or order.order_fills
+                    or order.executed_amount_base or order.executed_amount_quote
+                    or hold is None or hold.committed or hold.seen or hold.terminal_amount is not None
+                    or key in projection.future_costs
+                    or (hold.amount, hold.price, hold.flat_fee) != (order.amount, order.price, self._flat_fee(connector, order))):
+                return None
+            remaining -= hold.amount * hold.price
+        # The projection already charges fees and all live BUY reservations.
+        # Also charge any unmatched proposal budget while it drains.
+        return projection.covered_reservation(remaining) if remaining >= ZERO else None
 
     def mark_terminal_pending(self, client_id):
         first = not self.terminal_pending
@@ -632,10 +673,7 @@ class SpotOutflowGuard:
             await self._check_terminal_identity(connector, order)
             if order_evidence(order).snapshot != snapshot:
                 return False
-            recorded_order, recorded_terms = self._recorded_creations.get(client_id, (None, None))
-            terms = (order.exchange_order_id, order.trading_pair, order.order_type,
-                     order.amount, order.price, order.creation_timestamp)
-            if recorded_order is not order or recorded_terms != terms:
+            if not self._creation_matches(order):
                 created = BuyOrderCreatedEvent(
                     timestamp=int(first["uTime"]) / 1000, type=order.order_type, trading_pair=order.trading_pair,
                     amount=order.amount, price=order.price, order_id=client_id, creation_timestamp=order.creation_timestamp,

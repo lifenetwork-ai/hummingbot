@@ -2478,6 +2478,22 @@ async def test_active_poll_rereads_disputed_wallet_before_order_status_finishes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('frozen,split', [('6.85841', 'balanced'), ('6.85841001', 'above_cash'),
+                                          ('6.85840999', 'below_cash'), ('', 'incomplete')])
+async def test_spot_wallet_log_classifies_private_cash_without_amounts(caplog, frozen, split):
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    market = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    await read_wallet(market, 1300, cash('USDT', 10, 1100))
+    detail = dict(cash('USDT', 10, 1100), availBal='3.14159', frozenBal=frozen)
+    await private_account_update(market, dict(uTime='1400', details=[detail]))
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'okx_wallet_recheck']
+    line = ServiceFormatter('json', {}).format(record)
+    assert json.loads(line)['wallet_cash_split'] == split
+    assert '3.14159' not in line and '6.8584' not in line
+
+
+@pytest.mark.asyncio
 async def test_signed_dispute_log_distinguishes_private_clocks_and_balance_fields(connector, caplog):
     from hummingbot.logger.service_logging import ServiceFormatter
 

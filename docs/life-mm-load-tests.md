@@ -181,7 +181,9 @@ Use `--perpetual` for a Perpetual export. Each supported
 `okx_wallet_recheck` / `wallet_signed_conflict` warning supplies the asset,
 account and currency clocks, WebSocket frame clock and changed field names.
 The runner uses synthetic amounts and simulates a lagging read when the frame
-is newer, followed by a covering read. It reports unsupported conflicts and
+is newer, followed by a covering read. For `balance_projection` it inserts a
+synthetic freeze one millisecond before the frame to check that a return to
+the original amounts still requires a covering read. It reports unsupported conflicts and
 fails if none can be replayed. Warnings alone cannot reconstruct the original
 balances or intervening events. This offline check exercises the tracker,
 wallet merge and admission observations. PostgreSQL and full process restarts

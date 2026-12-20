@@ -211,6 +211,22 @@ def _freeze_failure(connector, asset, conflict):
     return _cash_hold_failure(connector, asset, dict(conflict.amounts))
 
 
+def _cash_split(values):
+    """Classify the Spot cash equation without disclosing private amounts."""
+    cash, available, frozen = values['cash_balance'], values['available_cash'], values['frozenBal']
+    if None in (cash, available, frozen):
+        return 'incomplete'
+    if min(cash, available, frozen) < 0:
+        return 'negative'
+    try:
+        total = available + frozen
+    except ArithmeticError:
+        return 'invalid'
+    if available > cash or frozen > cash or total > cash:
+        return 'above_cash'
+    return 'balanced' if total == cash else 'below_cash'
+
+
 def _cash_hold_failure(connector, asset, values):
     signed = connector.account_balance_observations.get(asset, {})
     if any(value is None for value in values.values()):
@@ -220,8 +236,7 @@ def _cash_hold_failure(connector, asset, values):
     cash = values['cash_balance']
     if cash != signed.get('cash_balance'):
         return 'cash_changed'
-    if (values['available_cash'] > cash or values['frozenBal'] > cash
-            or values['available_cash'] + values['frozenBal'] != cash):
+    if _cash_split(values) != 'balanced':
         return 'cash_sum_mismatch'
     if values['available_equity'] > values['equity'] or (asset != 'USDT' and values['equity'] != signed.get('equity')):
         return 'equity_conflict'
@@ -380,12 +395,13 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
         notifier.request_refresh(active=False, wallet=True)
     else:
         notifier.set()
+    split = _cash_split(dict(private_conflict.amounts)) if private_conflict and connector.name == 'okx' else None
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
                                extra=dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
                                           currency_ms=currency_ms, account_ms=account_ms,
                                           wallet_frame_ms=private_conflict.event_ms if private_conflict else None,
                                           wallet_row_ms=private_conflict.native_ms if private_conflict else None,
-                                          wallet_changed_fields=changed_fields))
+                                          wallet_changed_fields=changed_fields, wallet_cash_split=split))
 
 
 def _conflict_amounts(connector, details):

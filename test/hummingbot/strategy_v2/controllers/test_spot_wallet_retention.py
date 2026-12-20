@@ -1,4 +1,4 @@
-"""A discrepancy in free base cash alone must not churn funded, acknowledged Spot quotes."""
+"""A temporary wallet dispute must not churn independently funded, acknowledged Spot quotes."""
 import asyncio
 import json
 import time
@@ -1119,8 +1119,9 @@ async def test_repeated_withdrawal_cannot_restore_native_send_while_stopping(mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['callback', 'stale', 'partial', 'foreign', 'missing', 'duplicate', 'wrong_order',
                                   'wrong_scope', 'no_venue', 'lost', 'retry', 'unconfirmed', 'empty_identity',
-                                  'sell', 'sell_over_budget'])
-async def test_wallet_withdrawal_isolates_only_proven_zero_fill_cancel(monkeypatch, case):
+                                  'sell', 'sell_over_budget', 'unsent', 'exchange_rejected', 'sent', 'no_proof',
+                                  'rejected_fill', 'wrong_proof', 'owner_lost'])
+async def test_wallet_withdrawal_isolates_only_proven_zero_fill_terminal(monkeypatch, case):
     from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 
     state = await ladder(monkeypatch, buys=5, skew=True)
@@ -1171,7 +1172,25 @@ async def test_wallet_withdrawal_isolates_only_proven_zero_fill_cancel(monkeypat
         order.current_state = OrderState.FAILED
     elif case == 'retry':
         actor._failed_orders.append(TrackedOrder('other'))
-    if case != 'unconfirmed':
+    if case in ('unsent', 'exchange_rejected', 'sent', 'no_proof', 'rejected_fill', 'wrong_proof', 'owner_lost'):
+        from hummingbot.core import order_submission_guard
+
+        order.current_state = OrderState.FAILED
+        order.exchange_order_id = None
+        if case == 'rejected_fill':
+            order.executed_amount_base = Decimal('.01')
+        key = order.client_order_id
+        proof = {key: object() if case == 'wrong_proof' else order}
+        owner = SimpleNamespace(lost=case == 'owner_lost', active_intents=set(),
+                                sent_intents={key} if case == 'sent' else set(),
+                                connectors={'okx': state.connector}, allow_new_orders=False,
+                                unsent_rejections={} if case in ('no_proof', 'exchange_rejected') else proof,
+                                exchange_rejections=proof if case == 'exchange_rejected' else {})
+        monkeypatch.setattr(order_submission_guard, '_guard', owner)
+        monkeypatch.setattr(order_submission_guard, 'postgres_requested', lambda: True)
+        actor.process_order_failed_event(0, state.connector, SimpleNamespace(
+            order_id=key, error_type='MarketDataOrderWait', error_message='wallet'))
+    elif case != 'unconfirmed':
         actor.process_order_canceled_event(0, state.connector, SimpleNamespace(order_id=order.client_order_id))
     if case == 'wrong_order':
         order.client_order_id = 'other'
@@ -1187,7 +1206,8 @@ async def test_wallet_withdrawal_isolates_only_proven_zero_fill_cancel(monkeypat
     await c.control_task()
     actions = [] if c.actions_queue.empty() else c.actions_queue.get_nowait()
     peers = {item.executor.config.id for item in (state.levels if sell else state.levels[5:]) if item is not level}
-    assert {action.executor_id for action in actions} == (set() if case in ('stale', 'callback', 'sell') else peers)
+    isolated = case in ('stale', 'callback', 'sell', 'unsent', 'exchange_rejected')
+    assert {action.executor_id for action in actions} == (set() if isolated else peers)
     assert not c.create_actions_proposal()
 
 
@@ -1211,3 +1231,151 @@ async def test_wallet_retention_reports_sanitized_failure(monkeypatch, caplog, c
     assert payload['retention_detail'] == 'wallet_fault_unverified'
     assert payload['wallet_fault_cause'] == cause
     assert '2.00000001' not in record.getMessage()
+
+
+def committed_buy_guard(state, monkeypatch):
+    from hummingbot.core import order_submission_guard
+    from hummingbot.core.spot_outflow import SpotOutflowProjection
+    from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
+
+    connector = state.connector
+    connector.account_uid, connector.trading_environment = 'account', 'demo'
+    connector.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.001'))
+    owner = SimpleNamespace(connectors={'okx': connector}, lost=False, allow_new_orders=True,
+                            automatic_recovery=SimpleNamespace(active=False), intent_scopes={},
+                            active_intents=set(), sent_intents=set(), cleanup_intents={}, _submission_order_tasks={})
+    guard = owner.spot_outflow = SpotOutflowGuard(owner, dict(
+        trading_pair='BTC-USDT', window_seconds=60, max_net_outflow_quote='500', fee_allowance_rate='.01'))
+    guard.binding = guard.identity()
+    guard.reason_code = None
+    guard.projection = SpotOutflowProjection(guard.config, 'BTC-USDT', coverage_start_ms=0)
+    guard.projection.advance(1000000)
+    for level in state.levels:
+        order = level.order
+        if order.trade_type != TradeType.BUY:
+            continue
+        identity = order.client_order_id
+        owner.intent_scopes[identity] = ('session', 3)
+        owner.active_intents.add(identity)
+        owner.sent_intents.add(identity)
+        guard.orders[identity] = (connector, order)
+        assert guard.projection.reserve(order)
+        guard.creation_committed(connector, SimpleNamespace(
+            order_id=identity, exchange_order_id=order.exchange_order_id, type=order.order_type,
+            trading_pair=order.trading_pair, amount=order.amount, price=order.price, creation_timestamp=order.creation_timestamp))
+    monkeypatch.setattr(order_submission_guard, '_guard', owner)
+    monkeypatch.setattr(order_submission_guard, 'postgres_requested', lambda: True)
+    return guard
+
+
+@pytest.mark.asyncio
+async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirmation(monkeypatch):
+    host, _, _ = await setup_host()
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                      request=SimpleNamespace(market_mode='spot'),
+                                      catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+    committed_buy_guard(state, monkeypatch)
+    assert host.mm_runtime_ready(controllers=[c])
+    locked = dict(state.rows[1], availBal='9950', availEq='9950', frozenBal='50')
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[locked]))
+    state.sync()
+    c.executors_info = [item.executor.executor_info for item in state.levels]
+    assert not host.mm_runtime_ready(controllers=[c])
+    await host._withdraw_unverified_quotes([c], halted=False)
+    assert host.mm_readiness_reason == 'account_balance_unavailable'
+    assert c.session_admitted and not await state.run()
+    assert not c.create_actions_proposal()
+    assert c.prepare_entry_order(state.levels[0].executor.config) is None
+    await read_wallet(state.wallet, state.stamp + 300, state.rows[0], locked)
+    state.sync()
+    assert host.mm_runtime_ready(controllers=[c])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['freeze', 'mark', 'release', 'staggered', 'lagging_rest', 'short_cash',
+                                  'fee', 'scope', 'owner', 'recovery', 'missing_ack', 'different_ack', 'reservation',
+                                  'partial', 'unconfirmed', 'over_limit', 'changed_binding', 'terminal', 'contradiction',
+                                  'replayed_ack', 'fill_seen', 'future_cost', 'unknown_fee', 'projection_pending'])
+async def test_usdt_recheck_only_keeps_committed_and_independently_funded_buys(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    guard = committed_buy_guard(state, monkeypatch)
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    first = state.levels[0].order
+    key = first.client_order_id
+    if case in ('scope', 'replayed_ack'):
+        if case == 'scope':
+            guard.owner.intent_scopes[key] = ('previous', 3)
+        else:
+            del guard.owner.intent_scopes[key]
+        guard.creation_committed(state.connector, SimpleNamespace(
+            order_id=key, exchange_order_id=first.exchange_order_id, type=first.order_type,
+            trading_pair=first.trading_pair, amount=first.amount, price=first.price, creation_timestamp=first.creation_timestamp))
+    elif case == 'fill_seen':
+        guard.projection.reservations[key].seen.add(('okx', key, 'partial'))
+    elif case == 'future_cost':
+        guard.projection.future_costs[key] = Decimal('.1')
+    elif case == 'unknown_fee':
+        state.connector.get_fee.return_value = None
+    elif case == 'projection_pending':
+        guard.pending.append({})
+    elif case == 'owner':
+        guard.owner.lost = True
+    elif case == 'recovery':
+        guard.owner.automatic_recovery.active = True
+    elif case == 'missing_ack':
+        guard._recorded_creations.pop(key)
+    elif case == 'different_ack':
+        first.exchange_order_id = 'another-order'
+    elif case == 'reservation':
+        guard.projection.reservations.pop(key)
+    elif case == 'partial':
+        first.executed_amount_base = Decimal('.01')
+        first.current_state = OrderState.PARTIALLY_FILLED
+    elif case == 'unconfirmed':
+        first.current_state = OrderState.PENDING_CREATE
+        first.exchange_order_id = None
+    elif case == 'over_limit':
+        guard.projection.net = Decimal('490')
+    elif case == 'changed_binding':
+        state.connector.account_uid = 'other-account'
+    elif case == 'terminal':
+        guard.mark_terminal_pending(key)
+    elif case == 'staggered':
+        await state.dispute(frame_offset=180, availBal='999', availEq='999', frozenBal='1')
+
+    async def frame(offset, free):
+        row = dict(state.rows[1], availBal=str(free), availEq=str(free), frozenBal=str(10000 - free))
+        if case == 'mark':
+            row.update(eq='10001', availEq='10001')
+        elif case == 'contradiction':
+            row['frozenBal'] = '50.00000001'
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[row]))
+        state.sync()
+
+    await frame(200, {'mark': 10000, 'short_cash': 10, 'fee': 50}.get(case, 9950))
+    actions = await state.run()
+    assert not c.create_actions_proposal()
+    assert c.prepare_entry_order(state.levels[0].executor.config) is None
+    if case == 'unconfirmed':
+        assert [a.executor_id for a in actions] == [state.levels[0].executor.config.id]
+        return
+    if case not in ('freeze', 'release', 'staggered', 'lagging_rest', 'mark', 'replayed_ack'):
+        assert {a.executor_id for a in actions} == {level.executor.config.id for level in state.levels[:5]}
+        return
+    assert actions == []
+    assert guard.projection.reserved() > Decimal('50')
+    now += 80_000_000
+    if case == 'lagging_rest':
+        await read_wallet(state.wallet, state.stamp + 150, *state.rows)
+        state.sync()
+    else:
+        await frame(250, 10000 if case == 'release' else 9900)
+    assert not await state.run()
+    assert not c.create_actions_proposal()
+    now += 220_000_000
+    assert len(await state.run()) == 10

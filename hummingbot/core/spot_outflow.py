@@ -247,8 +247,15 @@ class SpotOutflowProjection:
                                            + item.flat_fee - self.future_costs.get(identity, ZERO))
                                        for identity, item in self.reservations.items()), ZERO)
 
+    def covered_reservation(self, additional=ZERO):
+        """Check the cap and return the cost from the same pass over the holds."""
+        reserved = self.reserved()
+        if max(ZERO, self.net) + reserved + additional <= self.config.max_net_outflow_quote:
+            return reserved + additional
+        return None
+
     def within_limit(self, additional=ZERO):
-        return max(ZERO, self.net) + self.reserved() + additional <= self.config.max_net_outflow_quote
+        return self.covered_reservation(additional) is not None
 
     def reserve(self, order, flat_fee=ZERO):
         if self.reason():

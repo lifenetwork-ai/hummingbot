@@ -28,7 +28,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.halt_diagnostics import halt_cause
-from hummingbot.core.order_submission_guard import session_order_scope, spot_create_awaiting_ack
+from hummingbot.core.order_submission_guard import retained_spot_buy_cost, session_order_scope, spot_create_awaiting_ack
 from hummingbot.model.exchange_credential import ExchangeCredential
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
@@ -95,6 +95,24 @@ def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
         order = db.get(Order, 'requested')
         assert order.creation_pending and order.exchange_order_id is None
         assert db.get(SubmissionAttempt, 'requested').state in ('possibly_sent', 'uncertain')
+
+
+def test_committed_spot_hold_keeps_original_scope_after_pending_intents_drain(native):
+    scope = native.session.id, native.session.generation
+
+    async def submit():
+        for key in ('first-buy', 'second-buy'):
+            with session_order_scope(*scope):
+                await native.market._create_order(TradeType.BUY, key, 'LIFE-USDT', Decimal('5'),
+                                                  OrderType.LIMIT_MAKER, Decimal('10'))
+
+    native.loop.run_until_complete(submit())
+    orders = list(native.market.in_flight_orders.values())
+    assert len(orders) == 2 and all(order.current_state == OrderState.OPEN for order in orders)
+    assert 'first-buy' not in native.owner.intent_scopes
+    assert retained_spot_buy_cost(native.market, orders, *scope, Decimal('100')) == Decimal('101')
+    assert retained_spot_buy_cost(native.market, orders, scope[0], scope[1] + 1, Decimal('100')) is None
+    assert native.transport.call.await_count == 2
 
 
 def _tracking_read(statement):

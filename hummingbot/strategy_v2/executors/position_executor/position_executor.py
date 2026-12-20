@@ -775,8 +775,10 @@ class PositionExecutor(ExecutorBase):
                     held.append(tracked.order.to_json())
         return held
 
-    def cancelled_spot_entry(self):
-        """Expose only a single native cancellation with no executed exposure."""
+    def retired_spot_entry(self):
+        """Return only a confirmed cancellation or a proven rejection without exposure."""
+        from hummingbot.core.order_submission_guard import proved_zero_fill_rejection
+
         if (self.config.connector_name != 'okx' or not self._is_managed_maker_entry
                 or self.status not in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED)
                 or self.close_type not in (CloseType.POSITION_HOLD, CloseType.EARLY_STOP)
@@ -786,14 +788,16 @@ class PositionExecutor(ExecutorBase):
             return None
         tracked, = self._failed_orders
         order = tracked.order
-        if (order is not None and order.current_state == OrderState.CANCELED
-                and isinstance(order.exchange_order_id, str) and order.exchange_order_id.strip()
-                and isinstance(order.client_order_id, str) and order.client_order_id.strip() and order.client_order_id == tracked.order_id
+        if (order is not None and isinstance(order.client_order_id, str) and order.client_order_id.strip() and order.client_order_id == tracked.order_id
                 and order.order_type == OrderType.LIMIT_MAKER and order.trading_pair == self.config.trading_pair
                 and order.trade_type == self.config.side and order.price == self.config.entry_price
                 and 0 < order.amount <= self.config.amount and not order.order_fills
                 and order.executed_amount_base == order.executed_amount_quote == 0):
-            return order
+            if (order.current_state == OrderState.CANCELED and isinstance(order.exchange_order_id, str)
+                    and order.exchange_order_id.strip()):
+                return order
+            if order.is_failure and proved_zero_fill_rejection(order):
+                return order
         return None
 
     def update_tracked_orders_with_order_id(self, order_id: str):

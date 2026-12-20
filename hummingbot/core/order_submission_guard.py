@@ -204,13 +204,30 @@ def no_ack_or_fill(order):
             and order.executed_amount_base == 0 and order.executed_amount_quote == 0)
 
 
-def spot_create_awaiting_ack(connector, order, session_id, generation):
-    """Retention only. A send marker alone can still precede final authorization."""
+def _spot_retention_owner(connector, session_id, generation):
     owner = _guard
     if (owner is None or not postgres_requested() or connector.name != 'okx'
-            or owner.connectors.get(connector.name) is not connector or owner.lost
-            or not owner.allow_new_orders or owner.automatic_recovery.active
-            or session_id is None or generation is None):
+            or owner.connectors.get('okx') is not connector or owner.lost or not owner.allow_new_orders
+            or owner.automatic_recovery.active or not session_id or generation is None):
+        return None
+    return owner
+
+
+def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notional):
+    """Only the current owner can attest to the original funded Spot entries."""
+    owner = _spot_retention_owner(connector, session_id, generation) if orders else None
+    if owner is None or owner.spot_outflow is None:
+        return None
+    try:
+        return owner.spot_outflow.retained_buy_cost(connector, orders, (session_id, generation), buy_notional)
+    except (ValueError, ArithmeticError, TypeError, LookupError, AttributeError):
+        return None
+
+
+def spot_create_awaiting_ack(connector, order, session_id, generation):
+    """Retention only. A send marker alone can still precede final authorization."""
+    owner = _spot_retention_owner(connector, session_id, generation)
+    if owner is None:
         return False
     identity = order.client_order_id
     task = owner._submission_order_tasks.get(id(order))

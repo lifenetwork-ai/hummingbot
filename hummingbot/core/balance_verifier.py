@@ -37,8 +37,12 @@ class SpotRetentionDenied(ValueError):
 
 class SpotRetentionProof(NamedTuple):
     deadline_ns: int
-    withdraw_buys: bool
     exact_cash_holds: bool
+    quote_disputed: bool
+    committed_buys_funded: bool
+
+    def withdraw_buy(self, *, awaiting_ack):
+        return self.quote_disputed and (awaiting_ack or not self.committed_buys_funded)
 
 
 def _amount(value):
@@ -401,7 +405,8 @@ class BalanceVerifier:
             raise SpotRetentionDenied('wallet_amount_conflict')
         return min(start + MAX_RETENTION_READ_AGE_NS, first + WALLET_RECHECK_WAIT_NS)
 
-    def spot_retention_proof(self, connector, quote, *, reserved_base, buy_notional, inventory_cap, inventory_time=None):
+    def spot_retention_proof(self, connector, quote, *, reserved_base, buy_notional, inventory_cap, committed_cost,
+                             inventory_time=None):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -423,13 +428,22 @@ class BalanceVerifier:
             raise SpotRetentionDenied('inventory_cap')
         if not 0 <= reserved_base <= min(cash, equity):
             raise SpotRetentionDenied('base_reservation')
+        funded = False
         if quote.trusted:
             if inventory_time is not None:
                 quote.shared(inventory_time, tolerance=1)
                 _amount(quote.engine_total)
             if buy_notional > quote.spendable(spot=True):
                 raise SpotRetentionDenied('quote_reservation')
-        return SpotRetentionProof(min(deadlines), withdraw_buys=not quote.trusted, exact_cash_holds=failure is None)
+        elif failure is None and (cost := committed_cost()) is not None:
+            # Require enough free cash to cover the entire ladder a second time
+            # on both views. Neither frozen funds nor margin are spending power.
+            private = dict(faults['USDT'].private_conflict.amounts)
+            free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
+                       _amount(quote.available_equity), private['available_cash'], private['available_equity'])
+            funded = 0 < buy_notional <= cost <= free
+        return SpotRetentionProof(min(deadlines), exact_cash_holds=failure is None,
+                                  quote_disputed=not quote.trusted, committed_buys_funded=funded)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin

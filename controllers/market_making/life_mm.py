@@ -29,6 +29,7 @@ from hummingbot.core.order_submission_guard import (
     MarketReadinessBlocked,
     admission_balance,
     admission_snapshot,
+    retained_spot_buy_cost,
     spot_create_awaiting_ack,
 )
 from hummingbot.core.position_scope import validate_initial_positions
@@ -286,7 +287,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._executor_progress = asyncio.Event() if config.runtime_config_managed and config.mm_session_id else None
         self._wallet_confirmations = ()
         self._spot_entries = None
-        self._spot_cancellations = None
+        self._retired_spot_entries = None
         self._quote_retention_deadline_ns = None
         if self._executor_progress is not None:
             self.executors_update_event = _ExecutorUpdateEvent(self._executor_progress)
@@ -1315,9 +1316,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def exposure_within_caps(self):
         return self._checked_exposure()[1] is None
 
-    def bind_spot_entries(self, source, cancellations=None):
+    def bind_spot_entries(self, source, retired_entries=None):
         self._spot_entries = source
-        self._spot_cancellations = cancellations
+        self._retired_spot_entries = retired_entries
 
     def _spot_retention_executors(self):
         # The initial report can precede place_open_order. Resolve only
@@ -1376,8 +1377,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             resident, withdrawals = {}, {}
             matched, venue_ids, filled_sides, awaiting_ack = set(), set(), set(), set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
+            open_buys = []
             executors = tuple(self._spot_retention_executors())
-            cancellations = None
+            terminals = None
             retired = set()
             for executor in executors:
                 stopping = executor.status == RunnableStatus.SHUTTING_DOWN
@@ -1410,20 +1412,22 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         reserved_sell += entry.amount
                     continue
                 order = self._acknowledged_entry(connector, entry, identities, include_pending=True)
-                if (order is None and (stopping or denial == 'executor_stopping') and self._spot_cancellations
+                if (order is None and (stopping or denial == 'executor_stopping') and self._retired_spot_entries
                         and not executor.is_trading and executor.filled_amount_quote == 0):
-                    # The cancel callback can remove the native order one report
+                    # A terminal callback can remove the native order one report
                     # before the executor retires. Keep its budget until then.
-                    if cancellations is None:
-                        cancellations = self._spot_cancellations({
+                    if terminals is None:
+                        terminals = self._retired_spot_entries({
                             row.id: row.config for row in executors
                             if row.status == RunnableStatus.SHUTTING_DOWN or row.id in self._stops_requested})
-                    terminal = cancellations.get(entry.id)
+                    terminal = terminals.get(entry.id)
                     if (terminal is not None and identities in ([], [terminal.client_order_id])
                             and terminal.client_order_id not in connector.in_flight_orders
-                            and terminal.client_order_id not in retired and terminal.exchange_order_id not in venue_ids):
+                            and terminal.client_order_id not in retired
+                            and (not terminal.exchange_order_id or terminal.exchange_order_id not in venue_ids)):
                         retired.add(terminal.client_order_id)
-                        venue_ids.add(terminal.exchange_order_id)
+                        if terminal.exchange_order_id:
+                            venue_ids.add(terminal.exchange_order_id)
                         withdrawals[entry.id] = 'executor_stopping'
                         if entry.side == TradeType.SELL:
                             reserved_sell += reserved_sell_base(terminal, entry.amount)
@@ -1453,15 +1457,23 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 venue_ids.add(order.exchange_order_id)
                 if entry.side == TradeType.SELL:
                     reserved_sell += reserved_sell_base(order, order.amount)
+                elif order.current_state == OrderState.OPEN:
+                    open_buys.append(order)
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
+
+            def committed_cost():
+                if TradeType.BUY in filled_sides:
+                    return None
+                return retained_spot_buy_cost(connector, open_buys, cfg.mm_session_id, cfg.mm_generation, buy_notional)
+
             proof = base.spot_retention_proof(
-                connector, quote, reserved_base=reserved_sell, buy_notional=buy_notional,
+                connector, quote, reserved_base=reserved_sell, buy_notional=buy_notional, committed_cost=committed_cost,
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
             for identity, side in resident.items():
                 if side in filled_sides:
                     withdrawals.setdefault(identity, 'fill_pending')
-                elif proof.withdraw_buys and side == TradeType.BUY:
+                elif side == TradeType.BUY and proof.withdraw_buy(awaiting_ack=identity in awaiting_ack):
                     withdrawals.setdefault(identity, 'quote_balance_unverified')
                 elif identity in awaiting_ack and not proof.exact_cash_holds:
                     withdrawals.setdefault(identity, 'pending_create')
