@@ -1391,6 +1391,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if not executor.is_active and not stopping:
                     continue
                 entry = executor.config
+                age = now - executor.timestamp
                 denial = self._quote_executor_denial(entry.id, entry.controller_id, entry.mm_session_id, entry.mm_generation)
                 if (executor.status not in (RunnableStatus.RUNNING, RunnableStatus.SHUTTING_DOWN)
                         or entry.side not in (TradeType.BUY, TradeType.SELL)
@@ -1399,7 +1400,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         or entry.level_id not in levels or self.get_trade_type_from_level_id(entry.level_id) != entry.side
                         or not entry.amount.is_finite() or entry.amount <= 0
                         or not entry.entry_price.is_finite() or entry.entry_price <= 0
-                        or not 0 <= now - executor.timestamp < cfg.executor_refresh_time):
+                        or not math.isfinite(age) or age < 0):
                     return reject('executor_scope')
                 if entry.id in resident:
                     return reject('duplicate_executor')
@@ -1453,6 +1454,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     filled_sides.add(entry.side)
                 elif stopping or denial:
                     withdrawals[entry.id] = 'executor_stopping'
+                elif age >= cfg.executor_refresh_time:
+                    # Refresh only this level. Keep counting its full exposure
+                    # while the native order can still fill during cancellation.
+                    withdrawals.setdefault(entry.id, 'quote_refresh')
                 elif order.current_state != OrderState.OPEN:
                     if spot_create_awaiting_ack(connector, order, entry.mm_session_id, entry.mm_generation):
                         awaiting_ack.add(entry.id)
@@ -1491,8 +1496,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     withdrawals.setdefault(identity, 'pending_create')
             keep = resident.keys() - withdrawals.keys()
             if not keep:
-                if set(withdrawals.values()) == {'quote_policy'}:
+                causes = set(withdrawals.values())
+                if causes == {'quote_policy'}:
                     return reject('quote_policy')
+                if causes == {'quote_refresh'}:
+                    return reject('quote_refresh')
                 return reject('no_verified_quotes')
             return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors)
         except SpotRetentionDenied as error:

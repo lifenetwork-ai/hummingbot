@@ -188,7 +188,8 @@ async def test_skew_wait_rechecks_live_price_fee_and_wallet_evidence(monkeypatch
 @pytest.mark.parametrize('skew', [False, True])
 @pytest.mark.parametrize('condition', ['total', 'equity', 'expired', 'unacknowledged', 'partial', 'revoked', 'kill_switch',
                                        'cap', 'stale_book', 'malformed', 'prior_total', 'unknown_order', 'shared',
-                                       'duplicate_ack', 'stale_generation', 'expired_quote', 'unfunded', 'bad_available'])
+                                       'duplicate_ack', 'stale_generation', 'future_quote', 'invalid_time', 'all_expired',
+                                       'unfunded', 'bad_available'])
 async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, condition, skew):
     state = await ladder(monkeypatch, skew=skew)
     c = state.controller
@@ -224,10 +225,17 @@ async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, c
         order.exchange_order_id = state.levels[1].order.exchange_order_id
     elif condition == 'stale_generation':
         state.levels[0].executor.config.mm_generation += 1
-    elif condition == 'expired_quote':
-        state.levels[0].executor.config.timestamp -= c.config.executor_refresh_time
+    elif condition == 'future_quote':
+        state.levels[0].executor.config.timestamp += 1
+    elif condition == 'invalid_time':
+        state.levels[0].executor.config.timestamp = float('-inf')
+    elif condition == 'all_expired':
+        for level in state.levels:
+            level.executor.config.timestamp -= c.config.executor_refresh_time
     actions = await state.run()
     assert len(actions) == 10 and all(isinstance(a, StopExecutorAction) for a in actions)
+    if condition == 'all_expired':
+        assert c.processed_data['retention_denial'] == 'quote_refresh'
 
 
 @pytest.mark.asyncio
@@ -549,7 +557,7 @@ async def test_spot_buy_freeze_cancel_and_release_requires_signed_read_before_re
 @pytest.mark.asyncio
 @pytest.mark.parametrize('service_first', [False, True])
 @pytest.mark.parametrize('asset', ['BTC', 'USDT'])
-@pytest.mark.parametrize('pending', ['buy', 'sell', 'both', 'cancel', 'unsent'])
+@pytest.mark.parametrize('pending', ['buy', 'sell', 'both', 'cancel', 'unsent', 'refresh'])
 async def test_wallet_wait_only_stops_unproven_executors(monkeypatch, caplog, pending, asset, service_first):
     host, _, _ = await setup_host()
     state = await ladder(monkeypatch, buys=5, skew=True)
@@ -558,10 +566,12 @@ async def test_wallet_wait_only_stops_unproven_executors(monkeypatch, caplog, pe
                                       request=SimpleNamespace(market_mode='spot'),
                                       catalogue=SimpleNamespace(drawdown_policy=lambda: None))
     assert host.mm_runtime_ready(controllers=[c])
-    indices = {'buy': [0], 'sell': [5], 'both': [0, 1, 5, 6], 'cancel': [5], 'unsent': [5]}[pending]
-    for i in indices:
+    indices = {'buy': [0], 'sell': [5], 'both': [0, 1, 5, 6], 'cancel': [5], 'unsent': [5], 'refresh': [0, 5]}[pending]
+    for offset, i in enumerate(indices):
         level = state.levels[i]
-        if pending == 'unsent':
+        if pending == 'refresh':
+            level.executor.config.timestamp -= c.config.executor_refresh_time + offset
+        elif pending == 'unsent':
             level.executor._open_order = None
             del state.connector.in_flight_orders[level.order.client_order_id]
         elif pending == 'cancel':
@@ -594,8 +604,58 @@ async def test_wallet_wait_only_stops_unproven_executors(monkeypatch, caplog, pe
     payload = json.loads(ServiceFormatter('json', {}).format(records[0]))
     reasons = payload['withdrawal_reasons'].split(',')
     assert len(reasons) == len(expected)
-    assert reasons.count({'cancel': 'pending_cancel', 'unsent': 'entry_not_submitted'}.get(pending, 'pending_create')) == len(indices)
+    cause = {'cancel': 'pending_cancel', 'unsent': 'entry_not_submitted', 'refresh': 'quote_refresh'}
+    assert reasons.count(cause.get(pending, 'pending_create')) == len(indices)
     assert reasons.count('quote_balance_unverified') == len(expected) - len(indices)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['cancel', 'late_fill', 'shortfall', 'invalid_ack'])
+async def test_wallet_refresh_keeps_expired_level_reserved_until_ack(monkeypatch, index, case):
+    state = await ladder(monkeypatch, buys=5)
+    c = state.controller
+    level = state.levels[index]
+    level.executor.config.timestamp -= c.config.executor_refresh_time + 1
+    await state.dispute(frame_offset=200)
+    assert [a.executor_id for a in await state.run()] == [level.executor.config.id]
+    deadline = c._quote_retention_deadline_ns
+    level.executor.early_stop(keep_position=True)
+    level.order.current_state = OrderState.PENDING_CANCEL
+    assert not await state.run()
+    assert c._quote_retention_deadline_ns == deadline
+    assert not c.create_actions_proposal()
+    if case == 'cancel':
+        level.order.current_state = OrderState.CANCELED
+        del state.connector.in_flight_orders[level.order.client_order_id]
+        state.levels.remove(level)
+        assert not await state.run()
+        assert not c.create_actions_proposal()
+        await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+        state.sync()
+        replacements = await state.run()
+        assert all(isinstance(action, CreateExecutorAction) for action in replacements)
+        proposed = [action.executor_config.level_id for action in replacements]
+        assert proposed.count(level.executor.config.level_id) == 1
+        assert not set(proposed).intersection(row.executor.config.level_id for row in state.levels)
+        return
+    if case == 'late_fill':
+        level.order.current_state = OrderState.PARTIALLY_FILLED
+        level.order.executed_amount_base = Decimal('.01')
+    elif case == 'shortfall':
+        if index == 0:
+            c.config.max_base_inventory = Decimal('1000.49')
+        else:
+            level.order._cash_sell_reserved_base = Decimal('999.61')
+    elif case == 'invalid_ack':
+        level.order.exchange_order_id = state.levels[1].order.exchange_order_id
+    actions = await state.run()
+    peers = [row for row in state.levels if row is not level]
+    if case == 'late_fill':
+        peers = [row for row in peers if row.order.trade_type == level.order.trade_type]
+    assert {a.executor_id for a in actions} == {row.executor.config.id for row in peers}
+    if case == 'shortfall':
+        assert c.processed_data['retention_detail'] == ('inventory_cap' if index == 0 else 'base_reservation')
 
 
 @pytest.mark.asyncio
@@ -1301,7 +1361,7 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['freeze', 'mark', 'release', 'staggered', 'lagging_rest', 'short_cash',
+@pytest.mark.parametrize('case', ['freeze', 'mark', 'release', 'staggered', 'lagging_rest', 'short_cash', 'refresh',
                                   'fee', 'scope', 'owner', 'recovery', 'missing_ack', 'different_ack', 'reservation',
                                   'partial', 'unconfirmed', 'over_limit', 'changed_binding', 'terminal', 'contradiction',
                                   'replayed_ack', 'fill_seen', 'future_cost', 'unknown_fee', 'projection_pending'])
@@ -1352,6 +1412,8 @@ async def test_usdt_recheck_only_keeps_committed_and_independently_funded_buys(m
         state.connector.account_uid = 'other-account'
     elif case == 'terminal':
         guard.mark_terminal_pending(key)
+    elif case == 'refresh':
+        state.levels[0].executor.config.timestamp -= c.config.executor_refresh_time
     elif case == 'staggered':
         await state.dispute(frame_offset=180, availBal='999', availEq='999', frozenBal='1')
 
@@ -1368,8 +1430,14 @@ async def test_usdt_recheck_only_keeps_committed_and_independently_funded_buys(m
     actions = await state.run()
     assert not c.create_actions_proposal()
     assert c.prepare_entry_order(state.levels[0].executor.config) is None
-    if case == 'unconfirmed':
+    if case in ('unconfirmed', 'refresh'):
         assert [a.executor_id for a in actions] == [state.levels[0].executor.config.id]
+        if case == 'refresh':
+            assert guard.projection.reserved() > Decimal('50')
+            first.current_state = OrderState.PENDING_CANCEL
+            assert not await state.run()
+            now += 300_000_000
+            assert len(await state.run()) == 9
         return
     if case not in ('freeze', 'release', 'staggered', 'lagging_rest', 'mark', 'replayed_ack'):
         assert {a.executor_id for a in actions} == {level.executor.config.id for level in state.levels[:5]}

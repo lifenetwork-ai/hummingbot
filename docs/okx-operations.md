@@ -621,6 +621,13 @@ a return to zero requires a post-dispute signed read before new orders can use
 the wallet. A changed cash principal, missing evidence, an overstatement or an
 expired deadline still blocks retention under the corresponding safety checks.
 
+During a wallet recheck, a Spot level that reaches `executor_refresh_time`
+is withdrawn with reason `quote_refresh`. The controller keeps its full
+reservation while cancellation is pending and checks the other levels against
+the same wallet deadline. A late fill still triggers a check of the entire
+affected side. Invalid timestamps or a session mismatch still invalidate the
+whole retention plan.
+
 A local Spot create can wait for that same wallet proof before dispatch. It
 must still belong to the exact active task, session, executor and price level.
 The controller counts its full reservation and honors the original deadline.
