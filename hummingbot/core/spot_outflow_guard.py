@@ -34,6 +34,7 @@ from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
 OUTFLOW_AUTHORITY_REFRESH_SECONDS = .25
+TERMINAL_BATCH_SIZE = 4
 
 
 def _observe_status(connector, order, row):
@@ -480,7 +481,7 @@ class SpotOutflowGuard:
             if order.is_done or all_orders:
                 self.mark_terminal_pending(client_id)
         candidates = tuple(islice((identity for identity in self.terminal_pending if identity not in deferred),
-                                  MAX_FILLS if all_orders else 4))
+                                  MAX_FILLS if all_orders else TERMINAL_BATCH_SIZE))
         confirm = self._confirm if retry_deadline is None else partial(self._confirm, retry_deadline=retry_deadline)
 
         async def verify(client_id):

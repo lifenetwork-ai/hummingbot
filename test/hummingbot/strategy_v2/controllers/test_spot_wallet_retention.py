@@ -1269,16 +1269,22 @@ def committed_buy_guard(state, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirmation(monkeypatch):
+@pytest.mark.parametrize('buys,gap', [(5, '0'), (10, '1234.56789012345')])
+async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirmation(monkeypatch, buys, gap):
     host, _, _ = await setup_host()
-    state = await ladder(monkeypatch, buys=5, skew=True)
+    state = await ladder(monkeypatch, buys=buys, skew=True)
+    free = Decimal(10000) - Decimal(gap)
+    signed = dict(state.rows[1], availBal=str(free), availEq=str(free))
+    await read_wallet(state.wallet, state.stamp + 125, state.rows[0], signed)
+    state.sync()
     c = state.controller
     host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
                                       request=SimpleNamespace(market_mode='spot'),
                                       catalogue=SimpleNamespace(drawdown_policy=lambda: None))
-    committed_buy_guard(state, monkeypatch)
+    guard = committed_buy_guard(state, monkeypatch)
     assert host.mm_runtime_ready(controllers=[c])
-    locked = dict(state.rows[1], availBal='9950', availEq='9950', frozenBal='50')
+    available = str(free - 10 * buys)
+    locked = dict(state.rows[1], availBal=available, availEq=available, frozenBal=str(10 * buys))
     await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[locked]))
     state.sync()
     c.executors_info = [item.executor.executor_info for item in state.levels]
@@ -1286,6 +1292,7 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
     await host._withdraw_unverified_quotes([c], halted=False)
     assert host.mm_readiness_reason == 'account_balance_unavailable'
     assert c.session_admitted and not await state.run()
+    assert len(guard.projection.reservations) == buys
     assert not c.create_actions_proposal()
     assert c.prepare_entry_order(state.levels[0].executor.config) is None
     await read_wallet(state.wallet, state.stamp + 300, state.rows[0], locked)
@@ -1377,5 +1384,72 @@ async def test_usdt_recheck_only_keeps_committed_and_independently_funded_buys(m
         await frame(250, 10000 if case == 'release' else 9900)
     assert not await state.run()
     assert not c.create_actions_proposal()
+    now += 220_000_000
+    assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['balanced', 'tiny', 'stable', 'lagging_rest', 'equity_mark', 'changed',
+                                  'overstated', 'missing', 'short', 'cash_changed', 'changed_rest', 'no_ack',
+                                  'gap_cleared', 'signed_stale'])
+async def test_signed_usdt_residual_never_funds_a_new_buy_or_extends_the_wait(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    gap = Decimal({'balanced': '0', 'tiny': '0.00000001', 'short': '9900'}.get(case, '2345.67890123456'))
+
+    def wallet(held, residual=gap):
+        free = str(Decimal(10000) - residual - held)
+        return dict(state.rows[1], availBal=free, availEq=free, frozenBal=str(held))
+
+    signed = wallet(0)
+    if case == 'missing':
+        signed.pop('frozenBal')
+    await read_wallet(state.wallet, state.stamp + 125, state.rows[0], signed)
+    state.sync()
+    now = state.wallet.balance_snapshot.read_started_ns + 10_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    if case == 'no_ack':
+        guard._recorded_creations.clear()
+
+    async def update(offset, row):
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[row]))
+        state.sync()
+        actions = await state.run()
+        assert not state.controller.create_actions_proposal()
+        assert state.controller.prepare_entry_order(state.levels[0].executor.config) is None
+        return {a.executor_id for a in actions}
+
+    if case == 'signed_stale':
+        now += 1_000_000_000
+    first = wallet(50)
+    if case == 'equity_mark':
+        first['eq'] = '8200'
+    if case == 'overstated':
+        first['frozenBal'] = '6000'
+    actions = await update(200, first)
+    if case == 'signed_stale':
+        assert len(actions) == 10
+        return
+    if case in ('missing', 'short', 'overstated', 'no_ack'):
+        assert actions == {level.executor.config.id for level in state.levels[:5]}
+        return
+    assert not actions
+    now += 80_000_000
+    if case in ('lagging_rest', 'changed_rest'):
+        row = wallet(20, gap + 1 if case == 'changed_rest' else gap)
+        await read_wallet(state.wallet, state.stamp + 150, state.rows[0], row)
+        state.sync()
+        actions = await state.run()
+    else:
+        new_gap = gap + (Decimal('.00000001') if case == 'changed' else 0)
+        row = wallet(60, 0 if case == 'gap_cleared' else new_gap)
+        if case == 'cash_changed':
+            row.update(cashBal='10001', frozenBal='61')
+        actions = await update(245, row)
+    if case in ('changed', 'changed_rest', 'cash_changed', 'gap_cleared'):
+        assert len(actions) == 10
+        return
+    assert not actions
     now += 220_000_000
     assert len(await state.run()) == 10

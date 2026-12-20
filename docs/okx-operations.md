@@ -375,10 +375,11 @@ readback and retain the existing shutdown deadline/fence if proof is unavailable
 type without raw provider errors. `service.incidents` uses the corresponding
 `spot_outflow_terminal_*` reason so an unresolved proof can be distinguished from
 a spending cap. Do not clear protective state to make this wait disappear.
-The regular poll checks at most four terminal candidates. An unattempted remainder
-or a new arrival during that poll keeps its reservation and BUY-only wait, without
-being classified as a failed read. Actual unsuccessful proofs retain their stage
-incident and retry backoff; normal backlog continues on the existing poll cadence.
+The regular poll verifies terminal orders in batches of up to four. After the
+first successful batch, the active owner budgets extra batches for at most one
+queued BUY ladder. Further arrivals cannot extend this budget. Unverified orders
+keep their reservations until the next poll. Failed proofs retain their stage
+incident and retry backoff.
 
 Funding a wallet does not erase recorded trading outflow. A local cancel request
 alone does not release uncertain reservations. Restart does not reset HALT or
@@ -609,7 +610,20 @@ for up to 300 ms from the first dispute, with a maximum signed read age of
 one second. Each must have an exact committed ACK and an unfilled reservation
 for the current account and session. Both wallet views must independently
 cover the outstanding cost including fees in free cash. A pending BUY cannot
-use this exception. A proven zero-fill rejection can retire individually
+use this exception. If available plus frozen USDT falls short of total cash,
+the difference must exactly match the last signed row throughout the wait.
+For signed disputes, `wallet_cash_gap_match` records this comparison when
+both rows support it. A match alone does not authorize holding or sending.
+The difference contributes nothing to spendable funds. An overlapping read
+cannot clear this dispute for admission. A post-dispute signed read is required.
+
+After a Spot fill, all levels share a signed wallet retry schedule of 250 ms,
+500 ms and up to eight one-second delays while confirmation is still needed.
+Ordinary polling continues after that. Both currency clocks must cover the fill.
+MM submissions need more than 250 ms remaining before the step and session
+deadlines, including after the send marker commits. The venue deadline is unchanged.
+
+A proven zero-fill rejection can retire individually
 while its executor report catches up. A missing order alone proves nothing.
 
 ### Automatic recovery of uncertain Spot orders

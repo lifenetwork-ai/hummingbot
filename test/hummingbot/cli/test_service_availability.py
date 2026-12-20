@@ -631,8 +631,8 @@ async def test_terminal_notification_keeps_one_worker_and_respects_failure_backo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['arriving', 'backlog', 'continuous', 'stopping', 'replaced', 'denied', 'failure'])
-async def test_live_outflow_drains_one_extra_batch_without_waiting_for_poll(case):
+@pytest.mark.parametrize('case', ['arriving', 'burst', 'backlog', 'continuous', 'stopping', 'replaced', 'denied', 'failure'])
+async def test_live_outflow_drains_a_ladder_without_waiting_for_poll(case):
     from test.hummingbot.core.test_spot_outflow_fairness import guard_with_pending
 
     item = host()
@@ -651,9 +651,10 @@ async def test_live_outflow_drains_one_extra_batch_without_waiting_for_poll(case
     async def confirm(identity):
         attempts.append(identity)
         if case != 'backlog' and (case == 'continuous' or len(attempts) == 1):
-            added = f'arriving-{len(attempts)}'
-            guard.orders[added] = (None, SimpleNamespace(is_done=True))
-            guard.mark_terminal_pending(added)
+            for index in range(9 if case == 'burst' else 1):
+                added = f'arriving-{len(attempts)}-{index}'
+                guard.orders[added] = (None, SimpleNamespace(is_done=True))
+                guard.mark_terminal_pending(added)
         if case == 'stopping':
             item.stop.set()
         elif case == 'replaced':
@@ -667,8 +668,9 @@ async def test_live_outflow_drains_one_extra_batch_without_waiting_for_poll(case
     guard._confirm = confirm
     item.poll_outflow()
     await item.outflow_task
-    assert len(set(attempts)) == len(attempts) == {'arriving': 2, 'continuous': 2, 'backlog': 8}.get(case, 1)
-    if case == 'arriving':
+    expected = {'arriving': 2, 'continuous': 2, 'burst': 10, 'backlog': 10}.get(case, 1)
+    assert len(set(attempts)) == len(attempts) == expected
+    if case in ('arriving', 'burst', 'backlog'):
         assert not guard.terminal_pending
         controller.notify_spot_outflow_ready.assert_called_once_with('LIFE-USDT')
     elif case == 'failure':

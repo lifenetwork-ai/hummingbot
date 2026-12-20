@@ -16,10 +16,11 @@ MMSessionStatus = Literal["preparing", "running", "stopping", "stopped", "expire
 PROFILE_SWITCH_PREPARE_SECONDS = 20
 
 
-def session_permits(state, *, session_id, generation, now):
+def session_permits(state, *, session_id, generation, now, headroom=0):
     """Small final-gate projection; no catalogue parsing or exchange calls."""
     try:
         if not (state['status'] == 'running' and state['id'] == session_id and state['generation'] == generation
+                and math.isfinite(headroom) and headroom >= 0
                 and math.isfinite(now) and math.isfinite(state['started_at']) and state['started_at'] <= now):
             return False
         request = state.get('request') or {}
@@ -27,13 +28,13 @@ def session_permits(state, *, session_id, generation, now):
         end, step = state['expires_at'], state['step_expires_at']
         if mode == 'timed':
             return (end is not None and step is not None and math.isfinite(end) and math.isfinite(step)
-                    and now < min(end, step))
+                    and now + headroom < min(end, step))
         if (mode != 'until_stopped' or (state.get('catalogue') or {}).get('allow_until_stopped') is not True
                 or end is not None or request.get('duration_seconds') is not None):
             return False
         if request.get('selection') == 'fixed':
             return step is None and request.get('step_duration_seconds') is None and bool(request.get('profile_id'))
-        return (request.get('selection') == 'random' and step is not None and math.isfinite(step) and now < step
+        return (request.get('selection') == 'random' and step is not None and math.isfinite(step) and now + headroom < step
                 and type(request.get('step_duration_seconds')) is int and request['step_duration_seconds'] > 0)
     except (KeyError, TypeError, ValueError):
         return False

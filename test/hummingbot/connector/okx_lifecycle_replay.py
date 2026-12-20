@@ -49,14 +49,16 @@ def wallet_case(payload):
         return None
     row, read, frame, change = times
     fields = str(payload.get('wallet_changed_fields', '')).split(',')
-    if change != row or min(read, frame) < row:
+    # A delayed currency change can fall within the signed account interval
+    # even when the private envelope arrives after the read.
+    if not row <= change <= min(read, frame):
         return None
     if fields == ['balance_projection']:
-        if frame <= read + 1:
+        if change != row or frame <= read + 1:
             return None
     elif not set(fields) <= FIELDS.keys() | {'frozen'}:
         return None
-    return asset, row, read, frame, fields
+    return asset, row, read, frame, change, fields
 
 
 async def replay_conflicts(path, spot):
@@ -71,11 +73,11 @@ async def replay_conflicts(path, spot):
             continue
         # Each logged dispute is independent. Missing intervening fills and
         # signed reads cannot be inferred from a warning-only export.
-        asset, stamp, read, frame, fields = case
+        asset, stamp, read, frame, change, fields = case
         connector = exchange(spot)
         original = cash(asset, stamp)
         await signed(connector, read, original)
-        changed = original.copy()
+        changed = dict(original, uTime=str(change))
         projection = fields == ['balance_projection']
         if projection:
             # Returning to the published amounts doesn't settle the intervening
@@ -94,7 +96,8 @@ async def replay_conflicts(path, spot):
                     changed[FIELDS[field]] = '9' if field in ('cash_balance', 'equity') else '7'
         apply_private_account_update(connector, dict(uTime=str(frame), details=[changed]))
         assert not admission_balance(connector, asset).trusted, case
-        assert connector.balance_faults[asset].private_conflict.event_ms == frame, case
+        conflict = connector.balance_faults[asset].private_conflict
+        assert (conflict.event_ms, conflict.native_ms) == (frame, change), case
         if frame > read:
             await signed(connector, frame - 1, original)
             assert not admission_balance(connector, asset).trusted, case

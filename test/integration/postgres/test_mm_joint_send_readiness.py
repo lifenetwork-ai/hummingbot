@@ -80,6 +80,45 @@ def jointly_ready(context, gross_case):
     return host, controllers
 
 
+@pytest.mark.parametrize('deadline', ['step_expires_at', 'expires_at'])
+@pytest.mark.parametrize('phase', ['intent', 'final', 'dispatch'])
+def test_mm_order_requires_transport_time_before_rollover(owned, monkeypatch, deadline, phase):
+    jointly_ready(owned, False)
+    rest, transport = assistant()
+    check = owned.owner._check_mm_authority
+
+    def near_expiry(row, scope, **kwargs):
+        if kwargs.get('gate') == phase:
+            session = dict(row['mm_session'])
+            session[deadline] = float(row['database_now']) + .100
+            row = dict(row, mm_session=session)
+        return check(row, scope, **kwargs)
+
+    order = InFlightOrder('rollover', 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
+                          Decimal('1'), time.time(), Decimal('.099'))
+    owned.market.in_flight_orders['rollover'] = order
+    order._local_submission_in_progress = True
+
+    async def create():
+        # Only the original native create task can retire its committed marker.
+        with session_order_scope('joint-session', 0, level_id='buy_0'):
+            await owned.owner.admit_order(owned.market, order)
+            if phase != 'intent':
+                await send(rest, 'rollover')
+
+    monkeypatch.setattr(owned.owner, '_check_mm_authority', near_expiry)
+    with pytest.raises(SessionSubmissionBlocked, match='session/step'):
+        owned.loop.run_until_complete(create())
+    transport.call.assert_not_awaited()
+    assert 'rollover' not in owned.owner.sent_intents
+    if phase == 'dispatch':
+        assert owned.owner.unsent_rejections['rollover'] is order
+    order.current_state = OrderState.FAILED
+    owned.owner.order_failed(owned.market, order)
+    assert 'rollover' not in owned.owner.active_intents
+    assert not owned.store.read()['recovery_state'].get('halt')
+
+
 def record_intent(context, identity):
     order = InFlightOrder(identity, 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
                           Decimal('1'), time.time(), Decimal('.099'))

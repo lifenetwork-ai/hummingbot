@@ -87,6 +87,8 @@ ACCOUNT_PATHS = {"/api/v5/account/set-leverage", "/api/v5/account/set-position-m
 # Add one early retry for brief row locks, then return to the existing cadence.
 # All waiting orders share the same cooldown.
 INTENT_ADMISSION_RETRY_DELAYS = (.025, .075, .15, .25, .5)
+# Leave transport headroom inside OKX expTime, including after the journal commit.
+MM_SEND_HEADROOM_SECONDS = .250
 MAX_INTENT_BATCH = 10
 # Drain a full burst of admitted orders when their responses are already ready.
 MAX_ORDER_RECEIPT_BATCH = 10
@@ -2262,8 +2264,9 @@ class BotOwnership:
         from hummingbot.core.mm_session import session_permits
         if scope is None:
             raise SubmissionBlocked("MM order submission has no session authority.")
-        if not session_permits(row["mm_session"] or {}, session_id=scope[0], generation=scope[1], now=float(row["database_now"])):
-            raise SessionSubmissionBlocked("MM session/step authority expired or changed.")
+        if not session_permits(row["mm_session"] or {}, session_id=scope[0], generation=scope[1],
+                               now=float(row["database_now"]), headroom=MM_SEND_HEADROOM_SECONDS if submission else 0):
+            raise SessionSubmissionBlocked("MM session/step authority expired, changed or too close to expiry.")
         if self.mm_ready_check is None:
             raise SubmissionBlocked("MM market readiness check is unavailable.")
         # Shared collateral requires one account even without an outflow or

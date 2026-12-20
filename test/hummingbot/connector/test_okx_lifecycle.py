@@ -124,11 +124,14 @@ async def test_cloud_log_projection_skips_unusable_clocks_and_private_context(tm
     payload = dict(event='okx_wallet_recheck', reason_code='wallet_signed_conflict', currency_ms=1000,
                    account_ms=1100, wallet_frame_ms=1200, wallet_row_ms=1000, asset='BTC',
                    wallet_changed_fields='available_cash,available_equity', message='untrusted input')
-    assert wallet_case(payload) == ('BTC', 1000, 1100, 1200, ['available_cash', 'available_equity'])
+    assert wallet_case(payload) == ('BTC', 1000, 1100, 1200, 1000, ['available_cash', 'available_equity'])
     path = tmp_path / 'export.json'
     projection = dict(payload, wallet_changed_fields='balance_projection')
+    late = dict(payload, wallet_row_ms=1050, wallet_changed_fields='cash_balance,available_cash,equity,available_equity')
     path.write_text(json.dumps([dict(jsonPayload=item) for item in (
+        late, dict(late, asset='USDT', wallet_changed_fields=late['wallet_changed_fields'] + ',frozen'),
+        dict(late, wallet_row_ms=999), dict(late, wallet_row_ms=1101), dict(late, wallet_frame_ms=1049),
         payload, dict(payload, asset='USDT', wallet_changed_fields='equity,frozen'),
         projection, dict(projection, asset='USDT'), dict(projection, wallet_frame_ms=1100),
         dict(payload, wallet_row_ms=None), dict(payload, wallet_changed_fields='unknown'), {})]))
-    assert await replay_conflicts(path, spot) == (4, 3)
+    assert await replay_conflicts(path, spot) == (6, 6)

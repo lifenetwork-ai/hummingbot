@@ -70,6 +70,18 @@ async def test_yaml_permission_and_mutually_exclusive_duration_controls_are_enfo
 
 
 @pytest.mark.asyncio
+async def test_random_send_headroom_does_not_advance_rollover():
+    session = MMSession.create(await catalogue(), request(), rng=Random(1))
+    session.ready(now=1000, anchors=anchors(session))
+    raw = session.model_dump(mode='json')
+    assert not session_permits(raw, session_id=session.id, generation=0, now=session.step_expires_at, headroom=-1)
+    for remaining in (.1, .25, .251):
+        now = session.step_expires_at - remaining
+        assert session.permits(session_id=session.id, generation=0, now=now)
+        assert session_permits(raw, session_id=session.id, generation=0, now=now, headroom=.25) is (remaining > .25)
+
+
+@pytest.mark.asyncio
 async def test_missing_timed_deadlines_or_permission_cannot_become_unlimited_send_authority():
     session = MMSession.create(await catalogue(), request(), rng=Random(1))
     session.ready(now=1000, anchors=anchors(session))

@@ -252,6 +252,44 @@ async def test_spot_fill_retries_stale_cash_without_a_clock_tick(monkeypatch, si
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_delayed_currency_clock_keeps_one_bounded_wallet_retry_across_levels(side, monkeypatch):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    notifier = connector._poll_notifier
+    received = time.monotonic_ns()
+    connector.request_fill_confirmation(received)
+    loop = asyncio.get_running_loop()
+    scheduled = []
+
+    def schedule(delay, callback, *args):
+        handle = asyncio.Handle(callback, args, loop)
+        scheduled.append((delay, callback, args, handle))
+        return handle
+
+    # Advance the timer explicitly. A newer account clock cannot date USDT.
+    elapsed = 0
+    while elapsed < 8:
+        notifier.clear()
+        await notifier.read(lambda: read_wallet(
+            connector, 3000 + int(elapsed * 1000), cash('BTC', 1, 2000), cash('USDT', 100, 1999)))
+        assert not BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', side, 2, received, time.time(), 10)
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, 'call_later', schedule)
+            for level in range(10):
+                connector.request_fill_confirmation(received, scope=level)
+        assert len(scheduled) == 1
+        delay, callback, args, handle = scheduled.pop()
+        assert .25 <= delay <= 1 and not handle.cancelled()
+        elapsed += delay
+        callback(*args)
+        assert notifier.refresh.is_set()
+    notifier.clear()
+    await notifier.read(lambda: read_wallet(connector, 13000, cash('BTC', 1, 2000), cash('USDT', 100, 2000)))
+    assert BalanceVerifier.spot_covers_fill(connector, 'BTC-USDT', side, 2, received, time.time(), 10)
+    assert connector._fill_retry is None and not notifier.refresh.is_set()
+
+
+@pytest.mark.asyncio
 async def test_spot_balance_read_or_new_fill_supersedes_a_pending_retry():
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     notifier = connector._poll_notifier
@@ -2478,19 +2516,21 @@ async def test_active_poll_rereads_disputed_wallet_before_order_status_finishes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('frozen,split', [('6.85841', 'balanced'), ('6.85841001', 'above_cash'),
-                                          ('6.85840999', 'below_cash'), ('', 'incomplete')])
-async def test_spot_wallet_log_classifies_private_cash_without_amounts(caplog, frozen, split):
+@pytest.mark.parametrize('frozen,split,match', [
+    ('6.85841', 'balanced', False), ('6.85841001', 'above_cash', None),
+    ('6.85840999', 'below_cash', False), ('5.85841', 'below_cash', True), ('', 'incomplete', None)])
+async def test_spot_wallet_log_classifies_private_cash_without_amounts(caplog, frozen, split, match):
     from hummingbot.logger.service_logging import ServiceFormatter
 
     market = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
-    await read_wallet(market, 1300, cash('USDT', 10, 1100))
+    await read_wallet(market, 1300, dict(cash('USDT', 10, 1100), availBal='9'))
     detail = dict(cash('USDT', 10, 1100), availBal='3.14159', frozenBal=frozen)
     await private_account_update(market, dict(uTime='1400', details=[detail]))
     record, = [r for r in caplog.records if getattr(r, 'event', None) == 'okx_wallet_recheck']
     line = ServiceFormatter('json', {}).format(record)
     assert json.loads(line)['wallet_cash_split'] == split
-    assert '3.14159' not in line and '6.8584' not in line
+    assert json.loads(line).get('wallet_cash_gap_match') is match
+    assert '3.14159' not in line and '6.8584' not in line and '5.8584' not in line
 
 
 @pytest.mark.asyncio
@@ -2639,15 +2679,20 @@ async def test_wallet_recheck_resumes_serial_reader_without_a_tick(connector):
 @pytest.mark.parametrize('asset', ['BTC', 'USDT'])
 @pytest.mark.parametrize('case', ['match', 'fill_first', 'fill_after', 'tie', 'stale', 'amount', 'frozen',
                                   'currency', 'cash', 'prior_fault', 'older_frame', 'second_frame', 'full_poll',
-                                  'missing_frozen', 'negative', 'excess_cash', 'excess_equity', 'perpetual', 'sibling_fault'])
+                                  'missing_frozen', 'negative', 'excess_cash', 'excess_equity', 'perpetual', 'sibling_fault',
+                                  'stable_gap'])
 async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, case):
     connector = (OkxPerpetualDerivative(trading_pairs=[], trading_required=False) if case == 'perpetual'
                  else OkxExchange('', '', '', trading_pairs=[], trading_required=False))
     row = cash(asset, 10, 1000)
+    if case == 'stable_gap':
+        row.update(availBal='9', availEq='9')
     await read_wallet(connector, 1100, row)
     if case == 'prior_fault':
         await private_account_update(connector, dict(uTime='1150', details=[dict(row, eq='bad')]))
     private = dict(row, availBal='7', availEq='7', frozenBal='3')
+    if case == 'stable_gap':
+        private['frozenBal'] = '2'
     if case == 'cash':
         private['cashBal'] = '9'
     elif case == 'missing_frozen':

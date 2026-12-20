@@ -442,7 +442,8 @@ class BalanceVerifier:
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), private['available_cash'], private['available_equity'])
             funded = 0 < buy_notional <= cost <= free
-        return SpotRetentionProof(min(deadlines), exact_cash_holds=failure is None,
+        exact = failure is None and ('USDT' not in faults or self.snapshot.spot_usdt_gap == 0)
+        return SpotRetentionProof(min(deadlines), exact_cash_holds=exact,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
