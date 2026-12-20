@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hummingbot.connector import okx_account_observations
+from hummingbot.connector import okx_account_observations, okx_account_poll
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -20,6 +20,12 @@ from hummingbot.logger.service_logging import ServiceFormatter
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import TrackedOrder
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig
+
+
+def use_wallet_clock(monkeypatch, clock, *, observation_clock=None):
+    monkeypatch.setattr(time, 'monotonic_ns', clock)
+    monkeypatch.setattr(okx_account_poll, 'monotonic_ns', clock)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', observation_clock or clock)
 
 
 async def ladder(monkeypatch, *, buys=0, skew=False):
@@ -83,6 +89,16 @@ async def ladder(monkeypatch, *, buys=0, skew=False):
             actions.extend(controller.actions_queue.get_nowait())
         return actions
 
+    # Order signed reads and private frames independently of runner pauses.
+    # Tests exercising expiry explicitly advance the shared clock instead.
+    now = time.monotonic_ns()
+
+    def observe():
+        nonlocal now
+        now += 1_000_000
+        return now
+
+    use_wallet_clock(monkeypatch, lambda: now, observation_clock=observe)
     await read_wallet(wallet, stamp + 100, *rows)
     sync()
     assert not any(isinstance(a, StopExecutorAction) for a in await run())
@@ -210,7 +226,7 @@ async def test_retention_requires_unambiguous_cash_and_live_scope(monkeypatch, c
     await state.dispute(**changes.get(condition, {}))
     order = state.levels[0].order
     if condition == 'expired':
-        monkeypatch.setattr(time, 'monotonic_ns', lambda: state.wallet.balance_snapshot.read_started_ns + 1_000_000_000)
+        use_wallet_clock(monkeypatch, lambda: state.wallet.balance_snapshot.read_started_ns + 1_000_000_000)
     elif condition == 'unacknowledged':
         order.exchange_order_id = None
     elif condition == 'partial':
@@ -273,8 +289,7 @@ async def test_wallet_wait_from_first_dispute_is_bounded_by_signed_read_age(monk
     c = state.controller
     start = state.wallet.balance_snapshot.read_started_ns
     now = start + age_ms * 1_000_000
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     await state.dispute(frame_offset=200)
     assert await state.run() == []
     now += (wait_ms - 50) * 1_000_000
@@ -301,8 +316,7 @@ async def test_wallet_wait_from_first_dispute_is_bounded_by_signed_read_age(monk
 async def test_first_dispute_cannot_retain_quotes_from_future_or_expired_read(monkeypatch, age_ms):
     state = await ladder(monkeypatch, skew=True)
     now = state.wallet.balance_snapshot.read_started_ns + age_ms * 1_000_000
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     await state.dispute(frame_offset=200)
     actions = await state.run()
     assert len(actions) == 10 and all(isinstance(a, StopExecutorAction) for a in actions)
@@ -400,8 +414,7 @@ async def test_service_first_withdrawal_keeps_session_fenced_until_recheck_or_de
                                       request=SimpleNamespace(market_mode='spot'),
                                       catalogue=SimpleNamespace(drawdown_policy=lambda: None))
     now = state.wallet.balance_snapshot.read_started_ns + 10_000_000
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[
         dict(state.rows[1], availBal='9900', availEq='9900', frozenBal='100')]))
     state.sync()
@@ -472,8 +485,7 @@ async def test_wallet_burst_keeps_original_deadline_and_never_funds_new_risk(mon
     state = await ladder(monkeypatch, buys=1, skew=True)
     c = state.controller
     now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     btc = dict(state.rows[0], availBal='999', availEq='999', frozenBal='1')
     usdt = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10')
     first = usdt if sequence in ('reverse', 'usdt', 'unlock') else btc
@@ -700,8 +712,7 @@ async def test_late_ack_does_not_undo_stop_or_extend_wallet_proof(monkeypatch, i
     state = await ladder(monkeypatch, buys=5, skew=True)
     c = state.controller
     now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     level = state.levels[index]
     order, config = level.order, level.executor.config
     order.current_state = OrderState.PENDING_CREATE
@@ -736,8 +747,7 @@ async def test_quote_policy_is_local_but_wallet_expiry_fences_every_level(monkey
     c._spread_policy = SpreadPolicy(c.config.spread_policy)
     state.connector.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.0008'))
     now = state.wallet.balance_snapshot.read_started_ns + age_ms * 1_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     level = state.levels[bad]
     level.executor.config.entry_price = level.order.price = Decimal('99.95' if bad == 0 else '100.05')
     row = (dict(state.rows[0], availBal='999', availEq='999', frozenBal='1') if asset == 'BTC'
@@ -800,8 +810,7 @@ async def test_spot_wallet_prefetch_reuses_serial_reader_without_extending_old_p
     wallet._time_synchronizer.add_time_offset_ms_sample(100)
     start = wallet.balance_snapshot.read_started_ns
     now = start + 600_000_000
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     c.update_interval = 5
     waits = []
     original = asyncio.wait_for
@@ -846,8 +855,7 @@ async def test_spot_wallet_prefetch_respects_scope_and_urgent_reads(monkeypatch,
     c.market_data_provider.connectors = {'okx': wallet}
     wallet.in_flight_orders.update(state.connector.in_flight_orders)
     now = wallet.balance_snapshot.read_started_ns + 750_000_000
-    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     poll = wallet._poll_notifier
     if blocker != 'clock':
         wallet._time_synchronizer.add_time_offset_ms_sample(100)
@@ -882,9 +890,7 @@ async def test_only_completed_signed_prefetch_can_protect_live_peers_after_origi
     wallet._time_synchronizer.add_time_offset_ms_sample(100)
     original = wallet.balance_snapshot
     now = original.read_started_ns + 700_000_000
-    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     wallet.prefetch_quote_wallet('BTC-USDT')
     poll = wallet._poll_notifier
     assert poll.is_set() and not poll.full_poll
@@ -987,8 +993,7 @@ async def test_signed_refresh_does_not_shorten_or_renew_freeze_wait(monkeypatch,
     wallet = state.wallet
     start = wallet.balance_snapshot.read_started_ns
     now = start + age_ms * 1_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
 
     async def freeze():
         await state.dispute(frame_offset=230, availBal='999.8', availEq='999.8', frozenBal='.2')
@@ -1026,8 +1031,7 @@ async def test_signed_refresh_does_not_shorten_or_renew_freeze_wait(monkeypatch,
 async def test_only_continuous_exact_cash_holds_survive_retries(monkeypatch, case):
     state = await ladder(monkeypatch, buys=5, skew=True)
     now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     await state.dispute(frame_offset=300, availBal='999', availEq='999',
                         frozenBal='1.00000001' if case == 'private_mismatch' else '1')
     first = now
@@ -1077,8 +1081,7 @@ async def test_wallet_wait_requires_in_progress_local_transport_for_pending_ack(
 
     state = await ladder(monkeypatch, buys=5, skew=True)
     now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     task = asyncio.current_task()
     owner = SimpleNamespace(connectors={'okx': state.connector}, lost=case == 'lost', allow_new_orders=True,
                             automatic_recovery=SimpleNamespace(active=case == 'recovery'),
@@ -1350,15 +1353,9 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
                                       catalogue=SimpleNamespace(drawdown_policy=lambda: None))
     guard = committed_buy_guard(state, monkeypatch)
     assert host.mm_runtime_ready(controllers=[c])
-    # Keep the disputed frame and controller turn inside the retention window
-    # even when another test's garbage collection stalls the event loop.
-    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
     available = str(free - 10 * buys)
     locked = dict(state.rows[1], availBal=available, availEq=available, frozenBal=str(10 * buys))
     await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[locked]))
-    now += 100_000_000
     state.sync()
     c.executors_info = [item.executor.executor_info for item in state.levels]
     assert not host.mm_runtime_ready(controllers=[c])
@@ -1368,7 +1365,6 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
     assert len(guard.projection.reservations) == buys
     assert not c.create_actions_proposal()
     assert c.prepare_entry_order(state.levels[0].executor.config) is None
-    now += 50_000_000
     await read_wallet(state.wallet, state.stamp + 300, state.rows[0], locked)
     state.sync()
     assert host.mm_runtime_ready(controllers=[c])
@@ -1384,8 +1380,7 @@ async def test_usdt_recheck_only_keeps_committed_and_independently_funded_buys(m
     c = state.controller
     guard = committed_buy_guard(state, monkeypatch)
     now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     first = state.levels[0].order
     key = first.client_order_id
     if case in ('scope', 'replayed_ack'):
@@ -1489,8 +1484,7 @@ async def test_signed_usdt_residual_never_funds_a_new_buy_or_extends_the_wait(mo
     await read_wallet(state.wallet, state.stamp + 125, state.rows[0], signed)
     state.sync()
     now = state.wallet.balance_snapshot.read_started_ns + 10_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     if case == 'no_ack':
         guard._recorded_creations.clear()
 
@@ -1556,8 +1550,7 @@ async def test_spot_rechecks_preserve_only_independently_funded_sides(monkeypatc
 
     await read_wallet(state.wallet, state.stamp + 125, state.rows[0], quote(0, '0', '9500'))
     now = state.wallet.balance_snapshot.read_started_ns + 40_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
 
     async def frame(offset, *rows):
         await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=list(rows)))
@@ -1671,8 +1664,7 @@ async def test_local_quote_survives_only_a_bounded_wallet_wait(monkeypatch, side
             state.connector.get_fee.return_value = (None if outcome == 'missing_fee' else
                                                     AddedToCostTradeFee(percent=Decimal('.001')))
         now = state.wallet.balance_snapshot.read_started_ns + 50_000_000
-        monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-        monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+        use_wallet_clock(monkeypatch, lambda: now)
         if outcome == 'fee_shortfall':
             # Four committed .1 BTC debits and the local .01 fit only before fees.
             await state.dispute(frame_offset=200, availBal='.41', availEq='.41', frozenBal='1')
@@ -1716,8 +1708,7 @@ async def test_base_gap_keeps_only_funded_quotes_until_original_deadline(monkeyp
     c = state.controller
     start = state.wallet.balance_snapshot.read_started_ns
     now = start + age_ms * 1_000_000
-    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
-    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    use_wallet_clock(monkeypatch, lambda: now)
     deadline = min(now + 300_000_000, start + 1_000_000_000)
     await state.dispute(frame_offset=200, availBal='998.99999999', availEq='998.99999999', frozenBal='1')
     assert not await state.run()
