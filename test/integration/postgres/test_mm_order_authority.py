@@ -469,7 +469,7 @@ def use_wallet(connector, wallet):
 @pytest.mark.parametrize('stage,outcome,arrival', [
     (stage, outcome, arrival) for stage in ('intent', 'final')
     for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict', 'repaired', 'repaired_insufficient',
-                    'sibling_recheck', 'sibling_insufficient')
+                    'sibling_recheck', 'sibling_insufficient', 'moving_quote', 'moving_quote_insufficient')
     for arrival in (('before', 'during', 'after') if outcome in ('ready', 'insufficient') else ('after',))
 ] + [('final', 'expired', 'after'), ('final', 'ready', 'queued')])
 def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, arrival, monkeypatch):
@@ -519,7 +519,7 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
             broken = dict(cash(asset, 1, stamp + 50), eq='invalid')
             await private_account_update(wallet, dict(uTime=str(stamp + 50), details=[broken]))
             assert not okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
-        if outcome in ('insufficient', 'repaired_insufficient'):
+        if outcome in ('insufficient', 'repaired_insufficient', 'moving_quote_insufficient'):
             amounts[asset] = 0
         await read_wallet(wallet, stamp + 100, *(cash(k, v, stamp + 100) for k, v in amounts.items()))
         if outcome == 'new_conflict':
@@ -552,8 +552,17 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
         monkeypatch.setattr(owned.recorder.order_writes, 'acquire', count_turn)
         signed = dict(uTime=str(stamp), details=[cash(k, v, stamp) for k, v in amounts.items()])
         frame = dict(uTime=str(stamp), details=[cash(asset, 1, stamp)])
-        await interleave_wallet(wallet, 'after' if arrival == 'queued' else arrival, signed, frame)
-        assert wallet.balance_faults[asset].needs_signed_read
+        if outcome.startswith('moving_quote'):
+            # Existing funded orders may survive these frames. New orders on
+            # either side still wait for the later signed account read.
+            await read_wallet(wallet, stamp, *signed['details'])
+            for offset, frozen in [(10, '10'), (40, '10.1')]:
+                row = dict(cash(quote, amounts[quote], stamp), availBal='8000', availEq='8000', frozenBal=frozen)
+                await private_account_update(wallet, dict(uTime=str(stamp + offset), details=[row]))
+            assert wallet.balance_faults[quote].needs_signed_read
+        else:
+            await interleave_wallet(wallet, 'after' if arrival == 'queued' else arrival, signed, frame)
+            assert wallet.balance_faults[asset].needs_signed_read
         if arrival != 'queued':
             use_wallet(connector, wallet)
         event, = okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
@@ -574,7 +583,7 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
 
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
-        if outcome in ('ready', 'repaired', 'sibling_recheck'):
+        if outcome in ('ready', 'repaired', 'sibling_recheck', 'moving_quote'):
             owned.loop.run_until_complete(submit())
             transport.call.assert_awaited_once()
             # A dispute known before queueing must not cost a second writer turn.

@@ -1447,9 +1447,85 @@ async def test_signed_usdt_residual_never_funds_a_new_buy_or_extends_the_wait(mo
         if case == 'cash_changed':
             row.update(cashBal='10001', frozenBal='61')
         actions = await update(245, row)
-    if case in ('changed', 'changed_rest', 'cash_changed', 'gap_cleared'):
+    if case == 'cash_changed':
         assert len(actions) == 10
         return
     assert not actions
     now += 220_000_000
     assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sequence', ['usdt', 'equity_frozen', 'btc_first', 'btc_last', 'joint', 'lagging_rest'])
+@pytest.mark.parametrize('evidence', ['funded', 'no_ack', 'short_cash', 'short_equity'])
+async def test_spot_rechecks_preserve_only_independently_funded_sides(monkeypatch, sequence, evidence):
+    state = await ladder(monkeypatch, buys=4, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    if evidence == 'no_ack':
+        guard._recorded_creations.clear()
+    controller = state.controller
+    reserved = guard.projection.reserved()
+    buys = {level.executor.config.id for level in state.levels[:4]}
+    btc = dict(state.rows[0], availBal='999', availEq='999', frozenBal='1')
+
+    def quote(held, adjustment, mark):
+        free = str(Decimal(8000) - held)
+        return dict(state.rows[1], availBal=free, availEq=free, eq=mark, frozenBal=str(held + Decimal(adjustment)))
+
+    await read_wallet(state.wallet, state.stamp + 125, state.rows[0], quote(0, '0', '9500'))
+    now = state.wallet.balance_snapshot.read_started_ns + 40_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+
+    async def frame(offset, *rows):
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=list(rows)))
+
+    first = quote(0 if sequence == 'equity_frozen' else 30, '.01', '9500.05')
+    if evidence == 'short_cash':
+        first['availBal'] = '10'
+    if evidence == 'short_equity':
+        first['availEq'] = '10'
+    if sequence == 'btc_first':
+        await frame(180, btc)
+    await frame(200, first, *([btc] if sequence == 'joint' else []))
+    state.sync()
+    expected = set() if evidence == 'funded' else buys
+    assert {a.executor_id for a in await state.run()} == expected
+    assert not controller.create_actions_proposal()
+    now += 85_000_000
+    second = quote(0 if sequence == 'equity_frozen' else 40, '.02', '9500.10')
+    if sequence == 'lagging_rest':
+        await read_wallet(state.wallet, state.stamp + 175, state.rows[0], second)
+    elif sequence == 'btc_last':
+        await frame(289, btc)
+    else:
+        await frame(289, second)
+    state.sync()
+    assert not await state.run()
+    assert not controller.create_actions_proposal()
+    assert controller.prepare_entry_order(state.levels[0].executor.config) is None
+    assert guard.projection.reserved() == reserved
+    assert okx_account_observations.pending_wallet_rechecks(state.connector, 'BTC-USDT')
+    now += 215_000_000
+    assert {a.executor_id for a in await state.run()} == {a.executor.config.id for a in state.levels} - expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('low', ['first_ws', 'first_rest', 'intermediate_rest', 'intermediate_ws'])
+async def test_quote_recheck_cannot_hide_a_shortfall_between_controller_ticks(monkeypatch, low):
+    state = await ladder(monkeypatch, buys=4, skew=True)
+    committed_buy_guard(state, monkeypatch)
+
+    def quote(stage, held):
+        free = '10' if stage == low else str(8000 - held)
+        return dict(state.rows[1], availBal=free, availEq=free, frozenBal=str(held))
+
+    await read_wallet(state.wallet, state.stamp + 125, state.rows[0], quote('first_rest', 0))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[quote('first_ws', 30)]))
+    await read_wallet(state.wallet, state.stamp + 150, state.rows[0], quote('intermediate_rest', 20))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 240), details=[quote('intermediate_ws', 40)]))
+    await read_wallet(state.wallet, state.stamp + 180, state.rows[0], quote('latest_rest', 25))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 275), details=[quote('latest_ws', 50)]))
+    state.sync()
+    assert {a.executor_id for a in await state.run()} == {a.executor.config.id for a in state.levels[:4]}
+    assert not state.controller.create_actions_proposal()

@@ -608,14 +608,18 @@ recheck before new orders can use the wallet.
 During a USDT recheck, a managed Spot-only session can keep existing BUYs
 for up to 300 ms from the first dispute, with a maximum signed read age of
 one second. Each must have an exact committed ACK and an unfilled reservation
-for the current account and session. Both wallet views must independently
-cover the outstanding cost including fees in free cash. A pending BUY cannot
-use this exception. If available plus frozen USDT falls short of total cash,
-the difference must exactly match the last signed row throughout the wait.
-For signed disputes, `wallet_cash_gap_match` records this comparison when
-both rows support it. A match alone does not authorize holding or sending.
-The difference contributes nothing to spendable funds. An overlapping read
-cannot clear this dispute for admission. A post-dispute signed read is required.
+for the current account and session. The lowest available USDT cash or
+available equity across the original signed row, private updates and lagging
+signed reads must cover the entire BUY ladder again, including fees. A pending
+BUY cannot use this exception. A shortfall withdraws BUYs while independently
+funded Spot SELLs can remain within the original wait.
+
+Available plus frozen USDT may fall short of total cash by a varying amount.
+`wallet_cash_gap_match` reports whether this difference matches the signed row.
+The difference contributes nothing to spendable funds. If a gap occurred, even
+a return to zero requires a post-dispute signed read before new orders can use
+the wallet. A changed cash principal, missing evidence, an overstatement or an
+expired deadline still blocks retention under the corresponding safety checks.
 
 After a Spot fill, all levels share a signed wallet retry schedule of 250 ms,
 500 ms and up to eight one-second delays while confirmation is still needed.

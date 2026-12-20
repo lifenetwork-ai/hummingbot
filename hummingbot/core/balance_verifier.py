@@ -429,20 +429,20 @@ class BalanceVerifier:
         if not 0 <= reserved_base <= min(cash, equity):
             raise SpotRetentionDenied('base_reservation')
         funded = False
+        hold = None if quote.trusted else faults['USDT'].quote_hold
         if quote.trusted:
             if inventory_time is not None:
                 quote.shared(inventory_time, tolerance=1)
                 _amount(quote.engine_total)
             if buy_notional > quote.spendable(spot=True):
                 raise SpotRetentionDenied('quote_reservation')
-        elif failure is None and (cost := committed_cost()) is not None:
-            # Require enough free cash to cover the entire ladder a second time
-            # on both views. Neither frozen funds nor margin are spending power.
-            private = dict(faults['USDT'].private_conflict.amounts)
+        elif failure is None and hold is not None and (cost := committed_cost()) is not None:
+            # Every signed and private view must independently cover the full
+            # committed ladder again, including fees, even between controller ticks.
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
-                       _amount(quote.available_equity), private['available_cash'], private['available_equity'])
+                       _amount(quote.available_equity), hold.free_floor)
             funded = 0 < buy_notional <= cost <= free
-        exact = failure is None and ('USDT' not in faults or self.snapshot.spot_usdt_gap == 0)
+        exact = failure is None and (quote.trusted or (hold is not None and hold.exact))
         return SpotRetentionProof(min(deadlines), exact_cash_holds=exact,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded)
 

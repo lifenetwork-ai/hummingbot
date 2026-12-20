@@ -2680,7 +2680,7 @@ async def test_wallet_recheck_resumes_serial_reader_without_a_tick(connector):
 @pytest.mark.parametrize('case', ['match', 'fill_first', 'fill_after', 'tie', 'stale', 'amount', 'frozen',
                                   'currency', 'cash', 'prior_fault', 'older_frame', 'second_frame', 'full_poll',
                                   'missing_frozen', 'negative', 'excess_cash', 'excess_equity', 'perpetual', 'sibling_fault',
-                                  'stable_gap'])
+                                  'stable_gap', 'gap_opens', 'gap_returns_to_zero'])
 async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, case):
     connector = (OkxPerpetualDerivative(trading_pairs=[], trading_required=False) if case == 'perpetual'
                  else OkxExchange('', '', '', trading_pairs=[], trading_required=False))
@@ -2691,7 +2691,7 @@ async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, c
     if case == 'prior_fault':
         await private_account_update(connector, dict(uTime='1150', details=[dict(row, eq='bad')]))
     private = dict(row, availBal='7', availEq='7', frozenBal='3')
-    if case == 'stable_gap':
+    if case in ('stable_gap', 'gap_opens'):
         private['frozenBal'] = '2'
     if case == 'cash':
         private['cashBal'] = '9'
@@ -2722,6 +2722,8 @@ async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, c
         if len(reads) == 1:
             if case == 'fill_first':
                 connector.request_fill_confirmation(1)
+            if case == 'gap_returns_to_zero':
+                await private_account_update(connector, dict(uTime='1150', details=[dict(private, frozenBal='2')]))
             frame = dict(uTime='1090' if case == 'older_frame' else '1200', details=[private])
             await private_account_update(connector, frame)
             if case == 'full_poll':
