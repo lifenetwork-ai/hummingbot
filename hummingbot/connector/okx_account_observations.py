@@ -564,10 +564,10 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
         del connector.balance_faults[asset]
         if fault.signed_confirmation is not None:
             fault.signed_confirmation.set()
-    if matched and not connector.balance_faults:
+    if snapshot is not None and not connector.balance_faults:
         notifier = connector._poll_notifier
         if getattr(connector, '_active_poll_notifier', None) is notifier:
-            notifier.settle_wallet_refresh()
+            notifier.settle_wallet_refresh(matched=matched)
     if retry:
         notifier = connector._poll_notifier
         notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)

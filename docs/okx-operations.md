@@ -640,8 +640,17 @@ whole retention plan.
 A local Spot create can wait for that same wallet proof before dispatch. It
 must still belong to the exact active task, session, executor and price level.
 The controller counts its full reservation and honors the original deadline.
+For a SELL still waiting to record its first intent, the controller can use
+the current maker fee to reserve its full debit. Once the intent exists, a
+current fee cannot replace a missing original reservation.
 A stop or the start of the send journal write ends this exception. The final
 gate rechecks the wallet, limits and order terms before transport.
+
+Intent admission and final authorization each use a single 300 ms wallet
+wait budget. A second dispute while queued uses only the time remaining in
+that stage. The waiter releases the writer before waiting for signed proof.
+A signed read that starts after a wallet-only wakeup can satisfy it directly.
+A concurrent fill still schedules a separate confirmation.
 
 For OKX order submissions, `throttle_wait_ms` measures the wait for API
 capacity separately from final authorization. A local refusal at that gate

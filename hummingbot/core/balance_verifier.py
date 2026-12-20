@@ -450,8 +450,10 @@ class BalanceVerifier:
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
             funded = 0 < buy_notional <= cost <= free
-        can_wait = failure is None and base_exact
-        exact = can_wait and (quote.trusted or (hold is not None and hold.exact))
+        # Only proven local, unsent tasks may wait on the free-balance
+        # fallback. In-flight ACKs still require exact splits on both assets.
+        can_wait = failure is None and sells_funded
+        exact = can_wait and base_exact and (quote.trusted or (hold is not None and hold.exact))
         return SpotRetentionProof(min(deadlines), can_wait_before_send=can_wait, exact_cash_holds=exact,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded)
 

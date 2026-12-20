@@ -1071,7 +1071,7 @@ async def test_only_continuous_exact_cash_holds_survive_retries(monkeypatch, cas
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['sent', 'wrong_session', 'pre_dispatch', 'cleanup', 'lost', 'recovery',
                                   'not_sent', 'restored', 'quote_fault', 'cap', 'fill', 'expired', 'fee',
-                                  'unbalanced', 'peer', 'ack', 'receipt_lost', 'retry'])
+                                  'unbalanced', 'residual', 'peer', 'ack', 'receipt_lost', 'retry'])
 async def test_wallet_wait_requires_in_progress_local_transport_for_pending_ack(monkeypatch, case):
     from hummingbot.core import order_submission_guard
 
@@ -1113,8 +1113,8 @@ async def test_wallet_wait_requires_in_progress_local_transport_for_pending_ack(
         await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
         state.sync()
     else:
-        await state.dispute(frame_offset=200, availBal='999', availEq='999',
-                            frozenBal='1.00000001' if case in ('unbalanced', 'peer') else '1')
+        frozen = '1.00000001' if case in ('unbalanced', 'peer') else '.99' if case == 'residual' else '1'
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal=frozen)
     if case == 'retry':
         now += 25_000_000
         await read_wallet(state.wallet, state.stamp + 150, *state.rows)
@@ -1607,10 +1607,14 @@ async def test_quote_recheck_cannot_hide_a_shortfall_between_controller_ticks(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
-@pytest.mark.parametrize('stage', ['intent', 'final'])
-@pytest.mark.parametrize('outcome', ['confirmed', 'timeout', 'stop', 'wrong_scope', 'send_started', 'missing_task'])
+@pytest.mark.parametrize('side,asset,stage,outcome', [
+    (side, asset, stage, outcome)
+    for side in (TradeType.BUY, TradeType.SELL)
+    for asset in ('BTC', 'USDT', 'BTC_gap')
+    for stage in ('intent', 'final')
+    for outcome in ('confirmed', 'timeout', 'stop', 'wrong_scope', 'send_started', 'missing_task')
+] + [(TradeType.SELL, 'BTC_gap', 'intent', 'missing_fee'), (TradeType.SELL, 'BTC_gap', 'intent', 'fee_shortfall'),
+     (TradeType.SELL, 'BTC_gap', 'final', 'missing_receipt')])
 async def test_local_quote_survives_only_a_bounded_wallet_wait(monkeypatch, side, asset, stage, outcome):
     from hummingbot.core import order_submission_guard
     from hummingbot.core.bot_ownership import BotOwnership
@@ -1654,11 +1658,19 @@ async def test_local_quote_survives_only_a_bounded_wallet_wait(monkeypatch, side
             owner._submission_order_tasks.clear()
         if outcome == 'send_started':
             order._managed_before_transport = False
+        if side == TradeType.SELL and (stage == 'intent' or outcome == 'missing_receipt'):
+            # No original fee receipt exists until intent persistence.
+            del order._cash_sell_reserved_base
+            state.connector.get_fee.return_value = (None if outcome == 'missing_fee' else
+                                                    AddedToCostTradeFee(percent=Decimal('.001')))
         now = state.wallet.balance_snapshot.read_started_ns + 50_000_000
         monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
         monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
-        if asset == 'BTC':
-            await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+        if outcome == 'fee_shortfall':
+            # Four committed .1 BTC debits and the local .01 fit only before fees.
+            await state.dispute(frame_offset=200, availBal='.41', availEq='.41', frozenBal='1')
+        elif asset in ('BTC', 'BTC_gap'):
+            await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1' if asset == 'BTC' else '.99')
         else:
             row = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='9.9')
             await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
@@ -1670,7 +1682,7 @@ async def test_local_quote_survives_only_a_bounded_wallet_wait(monkeypatch, side
         actions = await state.run(report=stage != 'final')
         assert not controller.create_actions_proposal()
         assert denial() is not None
-        if outcome in ('wrong_scope', 'missing_task', 'send_started'):
+        if outcome in ('wrong_scope', 'missing_task', 'send_started', 'missing_fee', 'fee_shortfall', 'missing_receipt'):
             assert config.id in {a.executor_id for a in actions}
             return
         assert config.id not in {a.executor_id for a in actions}

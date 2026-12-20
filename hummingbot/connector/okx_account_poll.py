@@ -72,9 +72,12 @@ class OKXAccountPoll(asyncio.Event):
         self.cancel_ready = asyncio.Event()
         self.pending_cancels = {}
 
-    def settle_wallet_refresh(self):
-        """Never consume a fill confirmation coalesced with a wallet read."""
-        if self.wallet_refresh and self._wallet_only_refresh:
+    def settle_wallet_refresh(self, *, matched):
+        """A request raised after the read began still needs its own proof."""
+        # consume_wallet_refresh resets wallet_refresh at the actual start
+        # of I/O. A wallet-only wakeup queued before that is already covered.
+        # A coalesced fill must always retain its follow-up read.
+        if self._wallet_only_refresh and (not self.wallet_refresh or matched):
             self.refresh.clear()
             self.wallet_refresh = False
             self._wallet_only_refresh = False

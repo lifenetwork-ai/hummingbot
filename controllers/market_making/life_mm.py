@@ -34,7 +34,7 @@ from hummingbot.core.order_submission_guard import (
     spot_create_before_send,
 )
 from hummingbot.core.position_scope import validate_initial_positions
-from hummingbot.core.uncertain_order_reservations import reserved_sell_base
+from hummingbot.core.uncertain_order_reservations import retained_sell_debit
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -1384,11 +1384,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             sell_costs_known = True
 
-            def reserve_sell(order, amount):
+            def reserve_sell(order, amount, *, local=False):
                 nonlocal reserved_sell, sell_costs_known
-                reserved_sell += reserved_sell_base(order, amount)
-                if getattr(order, '_cash_sell_reserved_base', None) is None:
+                debit = retained_sell_debit(connector, order, amount, before_send=local)
+                if debit is None:
                     sell_costs_known = False
+                reserved_sell += amount if debit is None else debit
 
             open_buys = []
             executors = tuple(self._spot_retention_executors())
@@ -1476,7 +1477,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 matched.add(order.client_order_id)
                 venue_ids.add(order.exchange_order_id)
                 if entry.side == TradeType.SELL:
-                    reserve_sell(order, order.amount)
+                    reserve_sell(order, order.amount, local=entry.id in before_send)
                 elif order.current_state == OrderState.OPEN:
                     open_buys.append(order)
             if not resident or matched != connector.in_flight_orders.keys():

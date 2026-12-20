@@ -9,6 +9,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee
 from hummingbot.core.order_submission_guard import (
     MarketReadinessBlocked,
+    active_guard,
     admission_balance,
     has_rejection_proof,
     no_ack_or_fill,
@@ -153,6 +154,18 @@ def _unprepared_peer(owner, connector, order):
             and identity not in owner.active_intents and connector.in_flight_orders.get(identity) is order
             and getattr(order, '_local_submission_in_progress', False) is True
             and order.is_pending_create and no_ack_or_fill(order))
+
+
+def retained_sell_debit(connector, order, amount, *, before_send):
+    """Keep the original debit. Only a local pre-intent SELL may use current fees."""
+    if getattr(order, '_cash_sell_reserved_base', None) is not None:
+        return reserved_sell_base(order, amount)
+    if not before_send or not _unprepared_peer(active_guard(), connector, order):
+        return None
+    try:
+        return max(amount, sell_cost(connector, order))
+    except (MarketReadinessBlocked, ArithmeticError, ValueError, TypeError, AttributeError, LookupError):
+        return None
 
 
 def authorize_cash_sell(connector, order, base_holds, *, now, max_age, owner=None, reserved_sells=None):

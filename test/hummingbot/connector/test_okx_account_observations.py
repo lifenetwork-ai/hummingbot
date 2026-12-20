@@ -2678,6 +2678,46 @@ async def test_wallet_recheck_resumes_serial_reader_without_a_tick(connector):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['wallet', 'full_poll', 'fill_first', 'fill_after', 'during_read', 'stale'])
+async def test_signed_read_covers_only_preexisting_wallet_wakeup(case):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    row = cash('USDT', 10, 1000)
+    await read_wallet(connector, 1100, row)
+    notifier = connector._active_poll_notifier = connector._poll_notifier
+    notifier.clear()
+    reads = []
+
+    async def dispute():
+        private = dict(row, availBal='7', availEq='7', frozenBal='2')
+        await private_account_update(connector, dict(uTime='1200', details=[private]))
+        assert notifier.wallet_refresh
+
+    async def earlier_read():
+        if case == 'fill_first':
+            connector.request_fill_confirmation(1)
+        if case != 'during_read':
+            await dispute()
+        if case == 'full_poll':
+            notifier.set()
+        if case == 'fill_after':
+            connector.request_fill_confirmation(1)
+
+    async def request(**kwargs):
+        reads.append(1)
+        assert len(reads) <= 2
+        if case == 'during_read' and len(reads) == 1:
+            await dispute()
+        stamp = '1150' if case == 'stale' and len(reads) == 1 else '1400'
+        return dict(code='0', data=[dict(uTime=stamp, details=[row])])
+
+    connector._api_get = connector._api_request = request
+    await notifier.read(connector._update_balances, earlier_read)
+    assert not connector.balance_faults
+    assert len(reads) == (1 if case in ('wallet', 'full_poll') else 2)
+    assert notifier.full_poll == (case == 'full_poll')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('asset', ['BTC', 'USDT'])
 @pytest.mark.parametrize('case', ['match', 'fill_first', 'fill_after', 'tie', 'stale', 'amount', 'frozen',
                                   'currency', 'cash', 'prior_fault', 'older_frame', 'second_frame', 'full_poll',

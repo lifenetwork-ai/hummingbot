@@ -169,6 +169,38 @@ class _SendConnection:
                 raise cancelled
 
 
+class _WalletWait:
+    """One deadline per admission stage, including time spent requeueing."""
+
+    def __init__(self, timing, pending):
+        self.timing = timing
+        self.pending = pending
+        self.deadline = None
+
+    def available(self):
+        return self.deadline is None or asyncio.get_running_loop().time() < self.deadline
+
+    def should_yield_writer(self):
+        return self.available() and bool(self.pending())
+
+    async def wait(self, confirmations):
+        # A wakeup never authorizes a send. Reacquire the writer and repeat
+        # owner, session, funds, expiry and quote checks on fresh evidence.
+        if not confirmations or not self.available():
+            return False
+        if self.deadline is None:
+            self.deadline = asyncio.get_running_loop().time() + WALLET_RECHECK_WAIT_SECONDS
+        try:
+            with submission_timing(self.timing):
+                async with asyncio.timeout_at(self.deadline):
+                    while confirmations:
+                        await wait_wallet_confirmations(confirmations)
+                        confirmations = tuple(event for event in self.pending() if not event.is_set())
+        except TimeoutError:
+            return False
+        return True
+
+
 class BotOwnership:
     def __init__(self, engine, bot_id, *, stopping=None, scoped_recovery=False, on_outflow_terminal_pending=None,
                  on_halt_pending=None):
@@ -1123,22 +1155,6 @@ class BotOwnership:
             return ()
         return self._quote_wallet_rechecks(connector, connector.in_flight_orders.get(client_id))
 
-    @staticmethod
-    async def _wait_for_wallet(confirmations, timing, pending):
-        # Only a wakeup. The caller must take a new snapshot and repeat every
-        # admission check, including owner, session, funds and quote validity.
-        try:
-            with submission_timing(timing):
-                async with asyncio.timeout(WALLET_RECHECK_WAIT_SECONDS):
-                    # Another currency may become disputed while this waiter
-                    # wakes. Follow it outside the writer, under the same deadline.
-                    while confirmations:
-                        await wait_wallet_confirmations(confirmations)
-                        confirmations = tuple(event for event in pending() if not event.is_set())
-        except TimeoutError:
-            return False
-        return True
-
     def _observe_order_pressure(self, receipt):
         # This is pacing only. The original submission still needs durable proof.
         if receipt.get('code') != '50013' and receipt.get('http_status') != 503:
@@ -1175,11 +1191,7 @@ class BotOwnership:
                 await asyncio.sleep(entry_delay)
         # Don't queue a known disputed quote ahead of ready writes. Even on
         # timeout the real gate decides, with no second wallet wait budget.
-        confirmations = self._quote_wallet_rechecks(connector, order)
-        wallet_waited = bool(confirmations)
-        if wallet_waited:
-            await self._wait_for_wallet(confirmations, 'admission_wallet_wait_ms',
-                                        partial(self._quote_wallet_rechecks, connector, order))
+        wallet = _WalletWait('admission_wallet_wait_ms', partial(self._quote_wallet_rechecks, connector, order))
         while True:
             # Wait on the existing native identity before any durable intent or
             # send exists. Release the shared slot: final-send fences and health/
@@ -1188,9 +1200,10 @@ class BotOwnership:
             if delay > 0:
                 with submission_timing('ownership_backoff_ms'):
                     await asyncio.sleep(delay)
+            await wallet.wait(wallet.pending())
             checkpoint_ready = self.position_checkpoint_ready
             try:
-                if not await self._admit_intent_turn(connector, order):
+                if not await self._admit_intent_turn(connector, order, wallet):
                     continue
             except IntentAdmissionBusy as error:
                 # Only the confirmed prewrite rollback takes this path.
@@ -1207,11 +1220,7 @@ class BotOwnership:
                 checkpoint_deadline = await self._wait_for_position_checkpoint(checkpoint_deadline, error, checkpoint_ready)
                 continue
             except MarketReadinessBlocked as error:
-                if wallet_waited or not error.wallet_rechecks:
-                    raise
-                wallet_waited = True
-                if not await self._wait_for_wallet(error.wallet_rechecks, 'admission_wallet_wait_ms',
-                                                   partial(self._quote_wallet_rechecks, connector, order)):
+                if not await wallet.wait(error.wallet_rechecks):
                     raise
                 continue
             summary = self._intent_admission_warnings.recover('ownership_row')
@@ -1221,7 +1230,7 @@ class BotOwnership:
                     extra={'event': 'intent_admission_recovered', 'reason_code': 'intent_admission_ready'})
             return
 
-    async def _admit_intent_turn(self, connector, order):
+    async def _admit_intent_turn(self, connector, order, wallet):
         from hummingbot.connector.markets_recorder import MarketsRecorder
         from hummingbot.core.cleanup_authority import current_cleanup_scope
         from hummingbot.core.order_submission_guard import active_guard
@@ -1262,6 +1271,10 @@ class BotOwnership:
                 if peers:
                     await self._persist_intent_group(recorder, intent, peers)
                     return True
+                # A batch shares one read across peers. For a single quote
+                # release both slots before a now-redundant authority read.
+                if wallet.should_yield_writer():
+                    return False
                 authority = await self._read_order_authority(new_risk=current_cleanup_scope() is None)
                 if active_guard() is not self or MarketsRecorder.service_recorder_for(connector) is not recorder:
                     raise SubmissionBlocked("Owner or recorder changed while reading order admission authority.")
@@ -1999,16 +2012,12 @@ class BotOwnership:
         if temporary:
             self.submission_tasks.add(task)
         checkpoint_deadline = None
-        wallet_waited = False
         try:
             if path != ORDER_PATH:
                 return await self._authorize_rest(request)
-            confirmations = self._send_wallet_rechecks(request)
+            wallet = _WalletWait('final_wallet_wait_ms', partial(self._send_wallet_rechecks, request))
             while True:
-                if confirmations:
-                    wallet_waited = True
-                    await self._wait_for_wallet(confirmations, 'final_wallet_wait_ms', partial(self._send_wallet_rechecks, request))
-                    confirmations = ()
+                await wallet.wait(wallet.pending())
                 checkpoint_ready = self.position_checkpoint_ready
                 try:
                     recorder = self._order_recorder()
@@ -2023,13 +2032,12 @@ class BotOwnership:
                             raise SubmissionBlocked('Trading owner changed before final send authorization.')
                         if self._order_recorder() is not recorder:
                             raise SubmissionBlocked('Order recorder changed before final send authorization.')
-                        if wallet_waited:
-                            return await self._authorize_rest(request, waited_for='wallet')
-                        # A dispute may have arrived in the queue. Release the
-                        # writer before waiting and read authority only afterwards.
-                        confirmations = self._send_wallet_rechecks(request)
-                        if confirmations:
+                        # A new dispute may arrive even after a successful wait.
+                        # Never hold the writer or read authority while waiting.
+                        if wallet.should_yield_writer():
                             continue
+                        if wallet.deadline is not None:
+                            return await self._authorize_rest(request, waited_for='wallet')
                         if checkpoint_deadline is not None:
                             return await self._authorize_rest(request, waited_for='checkpoint')
                         return await self._authorize_rest(request)
@@ -2037,11 +2045,7 @@ class BotOwnership:
                     # There is a prepared intent, but no durable send yet.
                     checkpoint_deadline = await self._wait_for_position_checkpoint(checkpoint_deadline, error, checkpoint_ready)
                 except MarketReadinessBlocked as error:
-                    if wallet_waited or not error.wallet_rechecks:
-                        raise
-                    wallet_waited = True
-                    if not await self._wait_for_wallet(error.wallet_rechecks, 'final_wallet_wait_ms',
-                                                       partial(self._send_wallet_rechecks, request)):
+                    if not await wallet.wait(error.wallet_rechecks):
                         raise
         finally:
             # Native create tasks retain their original lifetime tracking.

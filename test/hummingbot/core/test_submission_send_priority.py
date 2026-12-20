@@ -235,7 +235,7 @@ async def test_final_context_exit_never_yields_after_fresh_send_permission(monke
 
 @pytest.mark.asyncio
 async def test_okx_busy_burst_delays_only_new_entries_before_intent(monkeypatch):
-    from unittest.mock import AsyncMock
+    from unittest.mock import ANY, AsyncMock
 
     from hummingbot.core import bot_ownership
     owner = BotOwnership(None, 'test')
@@ -262,7 +262,7 @@ async def test_okx_busy_burst_delays_only_new_entries_before_intent(monkeypatch)
 
     monkeypatch.setattr(asyncio, 'sleep', sleep)
     await owner.admit_order(connector, order)
-    owner._admit_intent_turn.assert_awaited_once_with(connector, order)
+    owner._admit_intent_turn.assert_awaited_once_with(connector, order, ANY)
     assert now == pytest.approx(5.6)
     assert owner._entry_delay(connector, order) == pytest.approx(.1)
     now = 7.

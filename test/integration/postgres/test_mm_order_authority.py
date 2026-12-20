@@ -474,8 +474,12 @@ def use_wallet(connector, wallet):
 @pytest.mark.parametrize('stage,outcome,arrival', [
     (stage, outcome, arrival) for stage in ('intent', 'final')
     for outcome in ('ready', 'insufficient', 'stopped', 'timeout', 'new_conflict', 'repaired', 'repaired_insufficient',
-                    'sibling_recheck', 'sibling_insufficient', 'moving_quote', 'moving_quote_insufficient')
+                    'sibling_recheck', 'sibling_insufficient', 'moving_quote', 'moving_quote_insufficient',
+                    'queued_again', 'queued_again_insufficient')
     for arrival in (('before', 'during', 'after') if outcome in ('ready', 'insufficient') else ('after',))
+] + [
+    (stage, outcome, 'in_read') for stage in ('intent', 'final')
+    for outcome in ('queued_again', 'queued_again_insufficient')
 ] + [('final', 'expired', 'after'), ('final', 'ready', 'queued')])
 def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage, side, outcome, arrival, monkeypatch):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
@@ -490,18 +494,43 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
     turns = []
     acquire = owned.recorder.order_writes.acquire
     reads = []
-    read_authority = owned.owner._read_send_authority
+    read_authority = owned.owner._read_order_authority
+
+    async def dispute_again():
+        # A second conflict arrives after the first signed reply, either
+        # in the writer queue or while the authority query is in progress.
+        await private_account_update(wallet, dict(uTime=str(stamp + 130), details=[cash(asset, 1, stamp + 100)]))
+        use_wallet(connector, wallet)
+        second, = okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
+        wait = second.wait
+
+        async def confirm_again():
+            assert not owned.owner.submission_admission.locked()
+            assert not owned.owner.order_write_scope().locked()
+            assert len(reads) == int(arrival == 'in_read')
+            assert order.client_order_id not in owned.owner.sent_intents
+            transport.call.assert_not_awaited()
+            if outcome == 'queued_again_insufficient':
+                amounts[asset] = 0
+            await read_wallet(wallet, stamp + 200, *(cash(k, v, stamp + 200) for k, v in amounts.items()))
+            use_wallet(connector, wallet)
+            return await wait()
+
+        monkeypatch.setattr(second, 'wait', confirm_again)
 
     async def count_read(*args, **kwargs):
-        reads.append(args[0])
-        return await read_authority(*args, **kwargs)
-
-    monkeypatch.setattr(owned.owner, '_read_send_authority', count_read)
+        reads.append(kwargs.get('client_id'))
+        result = await read_authority(*args, **kwargs)
+        if arrival == 'in_read' and len(reads) == 1:
+            await dispute_again()
+        return result
 
     async def count_turn(**kwargs):
         turns.append(kwargs.get('operation'))
         if arrival == 'queued' and len(turns) == 1:
             use_wallet(connector, wallet)
+        if outcome.startswith('queued_again') and arrival != 'in_read' and len(turns) == 1:
+            await dispute_again()
         return await acquire(**kwargs)
 
     async def expired(request):
@@ -556,6 +585,7 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
     async def submit():
         if stage == 'final':
             await owned.owner.admit_order(connector, order)
+        monkeypatch.setattr(owned.owner, '_read_order_authority', count_read)
         monkeypatch.setattr(owned.recorder.order_writes, 'acquire', count_turn)
         signed = dict(uTime=str(stamp), details=[cash(k, v, stamp) for k, v in amounts.items()])
         frame = dict(uTime=str(stamp), details=[cash(asset, 1, stamp)])
@@ -568,7 +598,7 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
                 await private_account_update(wallet, dict(uTime=str(stamp + offset), details=[row]))
             assert wallet.balance_faults[quote].needs_signed_read
         else:
-            await interleave_wallet(wallet, 'after' if arrival == 'queued' else arrival, signed, frame)
+            await interleave_wallet(wallet, 'after' if arrival in ('queued', 'in_read') else arrival, signed, frame)
             assert wallet.balance_faults[asset].needs_signed_read
         if arrival != 'queued':
             use_wallet(connector, wallet)
@@ -590,14 +620,18 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
 
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
-        if outcome in ('ready', 'repaired', 'sibling_recheck', 'moving_quote'):
+        if outcome in ('ready', 'repaired', 'sibling_recheck', 'moving_quote', 'queued_again'):
             owned.loop.run_until_complete(submit())
             transport.call.assert_awaited_once()
             assert not spot_create_before_send(connector, order, entry)
             # A dispute known before queueing must not cost a second writer turn.
-            assert reads == [order.client_order_id]
-            assert turns.count('final_authority') == (2 if arrival == 'queued' else 1)
-            assert turns.count('intent') == int(stage == 'intent')
+            expected_reads = ([None] if stage == 'intent' else []) + [order.client_order_id]
+            if arrival == 'in_read':
+                expected_reads.insert(0, expected_reads[0])
+            assert reads == expected_reads
+            queued = arrival == 'queued' or outcome == 'queued_again'
+            assert turns.count('final_authority') == 1 + int(queued and stage == 'final')
+            assert turns.count('intent') == (1 + int(queued) if stage == 'intent' else 0)
         else:
             reason = {'expired': 'expired during wallet verification', 'stopped': None}.get(outcome, 'entry_admission_changed')
             with pytest.raises(SubmissionBlocked, match=reason) as rejection:
