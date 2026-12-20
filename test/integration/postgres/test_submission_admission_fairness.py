@@ -101,6 +101,17 @@ def _tracking_read(statement):
     return 'FROM market_states' in statement or 'JOIN market_states' in statement
 
 
+async def wait_for_sql_barrier(reached, *tasks):
+    """Allow for worker startup, but fail immediately if submission exits before the SQL hook."""
+    done, _ = await asyncio.wait([reached, *tasks], timeout=10, return_when=asyncio.FIRST_COMPLETED)
+    for task in tasks:
+        if task in done:
+            await task
+            pytest.fail('Submission finished before the expected SQL barrier')
+    assert reached in done, 'Submission did not reach the expected SQL barrier'
+    return reached.result()
+
+
 @contextmanager
 def _pause_intent_sql(native, matches, probe=None):
     """Signal the engine from the first matching SQL call without borrowing another recorder worker."""
@@ -116,13 +127,7 @@ def _pause_intent_sql(native, matches, probe=None):
             assert release.wait(4), 'Engine did not release the paused intent SQL'
 
     async def wait(*tasks):
-        done, _ = await asyncio.wait([reached, *tasks], timeout=10, return_when=asyncio.FIRST_COMPLETED)
-        for task in tasks:
-            if task in done:
-                await task
-                pytest.fail('Admission finished before the expected SQL barrier')
-        assert reached in done, 'Admission did not reach the expected SQL barrier'
-        return reached.result()
+        return await wait_for_sql_barrier(reached, *tasks)
 
     event.listen(native.engine, 'before_cursor_execute', hold)
     try:

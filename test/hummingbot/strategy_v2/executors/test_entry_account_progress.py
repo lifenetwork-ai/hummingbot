@@ -36,6 +36,7 @@ async def entry_account(monkeypatch):
         market_data_provider=provider, executors_update_event=asyncio.Event(),
         stop=MagicMock(), wait_closed=AsyncMock(), _session_admitted=True, _control_error=None)
     controller._entry_account_covers_fill = MethodType(LifeMMController._entry_account_covers_fill, controller)
+    controller._prune_quote_stops = MethodType(LifeMMController._prune_quote_stops, controller)
 
     def initialize(strategy):
         strategy.controllers = {'maker': controller}

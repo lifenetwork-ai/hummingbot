@@ -14,7 +14,7 @@ from test.integration.postgres.test_ownership import (
     seed_sent_attempt,
 )
 from test.integration.postgres.test_performance import queries
-from test.integration.postgres.test_submission_admission_fairness import native as native_fixture
+from test.integration.postgres.test_submission_admission_fairness import native as native_fixture, wait_for_sql_barrier
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -654,7 +654,7 @@ def assert_unsent_terminal(native, identity):
 
 @pytest.mark.parametrize('stage,cancel', [('authority', False), ('journal', False), ('authority', True)])
 def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, cancel):
-    entered, release = asyncio.Event(), threading.Event()
+    entered, release = native.loop.create_future(), threading.Event()
     observations = []
     initially_checked_out = native.engine.pool.checkedout()
 
@@ -663,7 +663,7 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, canc
         journal_write = statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values()
         selected = final_read if stage == 'authority' else journal_write
         if selected:
-            native.loop.call_soon_threadsafe(entered.set)
+            native.loop.call_soon_threadsafe(entered.set_result, None)
             observations.append(release.wait(.6))
 
     async def exercise():
@@ -672,7 +672,7 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, canc
                 TradeType.SELL, 'slow-final-' + stage, 'LIFE-USDT', Decimal('1'),
                 OrderType.LIMIT_MAKER, Decimal('10')))
         try:
-            await asyncio.wait_for(entered.wait(), 3)
+            await wait_for_sql_barrier(entered, task)
             native.transport.call.assert_not_awaited()
             if cancel:
                 task.cancel()
@@ -709,7 +709,7 @@ def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, canc
 @pytest.mark.parametrize('action', ['stop', 'cancel', 'version', 'unlock', 'lost_reply'])
 @pytest.mark.usefixtures('single_sql_worker')
 def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(native, action, run_test_worker):
-    entered, release = asyncio.Event(), threading.Event()
+    entered, release = native.loop.create_future(), threading.Event()
     order_id = 'fenced-worker-order'
     marker = []
     initially_checked_out = native.engine.pool.checkedout()
@@ -720,7 +720,7 @@ def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(nativ
             if action == 'lost_reply':
                 connection.invalidate()
                 raise OperationalError('test lost marker response')
-            native.loop.call_soon_threadsafe(entered.set)
+            native.loop.call_soon_threadsafe(entered.set_result, None)
             assert release.wait(3)
 
     def advance_version():
@@ -733,7 +733,7 @@ def test_pooled_mm_send_marker_keeps_transport_closed_during_fence_changes(nativ
                 TradeType.SELL, order_id, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10')))
         try:
             if action != 'lost_reply':
-                await asyncio.wait_for(entered.wait(), 3)
+                await wait_for_sql_barrier(entered, task)
                 if action == 'stop':
                     native.owner.begin_shutdown()
                 elif action == 'cancel':
@@ -812,13 +812,13 @@ def test_no_dispatch_proof_cannot_override_conflicting_durable_evidence(native, 
 
 
 def test_pooled_send_marker_row_lock_timeout_releases_the_proven_unsent_intent(native):
-    entered, aborted = asyncio.Event(), asyncio.Event()
+    entered, aborted = native.loop.create_future(), asyncio.Event()
     release = threading.Event()
     order_id = 'worker-row-lock'
 
     def pause_marker(connection, cursor, statement, parameters, *_):
         if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
-            native.loop.call_soon_threadsafe(entered.set)
+            native.loop.call_soon_threadsafe(entered.set_result, None)
             assert release.wait(3)
 
     def report_abort(context):
@@ -831,7 +831,7 @@ def test_pooled_send_marker_row_lock_timeout_releases_the_proven_unsent_intent(n
             task = asyncio.create_task(native.market._create_order(
                 TradeType.SELL, order_id, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10')))
         try:
-            await asyncio.wait_for(entered.wait(), 3)
+            await wait_for_sql_barrier(entered, task)
             with native.engine.begin() as control:
                 control.execute(select(BotState.bot_id).with_for_update())
                 release.set()
