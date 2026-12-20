@@ -575,3 +575,52 @@ async def test_deferred_authority_cannot_steal_turns_or_strand_writer(monkeypatc
     assert turns == expected[case]
     assert all(result is None or isinstance(result, asyncio.CancelledError) for result in outcomes)
     assert not recorder.locked() and not recorder._deferred_authorities and recorder._owed_intent is None
+
+
+@pytest.mark.asyncio
+async def test_already_queued_authority_does_not_sleep_holding_the_writer(owner, monkeypatch):
+    recorder = SimpleNamespace(order_writes=SubmissionAdmission())
+    owner._order_recorder = lambda: recorder
+    owner._authorize_rest = AsyncMock()
+    sleep = asyncio.sleep
+    yields = []
+
+    async def record_sleep(delay):
+        if asyncio.current_task() is task:
+            yields.append(recorder.order_writes.locked())
+        await sleep(delay)
+
+    async with recorder.order_writes:
+        task = asyncio.create_task(owner.authorize_rest(SimpleNamespace(url='https://offline.invalid/api/v5/trade/order')))
+        monkeypatch.setattr(asyncio, 'sleep', record_sleep)
+        await sleep(0)
+        owner._authorize_rest.assert_not_awaited()
+    await task
+    owner._authorize_rest.assert_awaited_once()
+    assert True not in yields
+
+
+@pytest.mark.asyncio
+async def test_dispute_during_writer_queue_does_not_start_an_intent_batch(owner, monkeypatch):
+    from hummingbot.connector.markets_recorder import MarketsRecorder
+    from hummingbot.core.data_type.common import OrderType
+
+    writer = SubmissionAdmission()
+    recorder = SimpleNamespace(order_writes=writer)
+    monkeypatch.setattr(MarketsRecorder, 'service_recorder_for', lambda connector: recorder)
+    owner._read_order_authority = AsyncMock(side_effect=AssertionError('wallet proof still pending'))
+    connector = SimpleNamespace(name='okx')
+    pending = ()
+    wallet = bot_ownership._WalletWait('admission_wallet_wait_ms', lambda: pending)
+    async with writer:
+        turns = [asyncio.create_task(owner._admit_intent_turn(
+            connector, SimpleNamespace(client_order_id=str(i), order_type=OrderType.LIMIT_MAKER), wallet))
+            for i in range(3)]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert owner.submission_admission.locked()
+        pending = (asyncio.Event(),)
+    results = await asyncio.wait_for(asyncio.gather(*turns, return_exceptions=True), 2)
+    owner._read_order_authority.assert_not_awaited()
+    assert results == [False] * 3
+    assert not writer.locked() and not owner.submission_admission.locked()

@@ -215,3 +215,36 @@ async def test_wallet_confirmation_wakes_fresh_session_check_without_poll_timer(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['position_checkpoint_pending', 'position_checkpoint_waiting'])
+@pytest.mark.parametrize('provider_ready', [True, False])
+async def test_checkpoint_release_wakes_fresh_session_admission(monkeypatch, reason, provider_ready):
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    host, controllers, provider = await ready_host()
+    host.bootstrap = AsyncMock()
+    host.owner.position_checkpoint_ready = asyncio.Event()
+    strategy = host.hb.trading_core.strategy
+    strategy.controller_reports_error = reason
+    monkeypatch.setattr('hummingbot.cli.service.OBSERVER_INTERVAL_SECONDS', 60)
+    checks = []
+
+    async def observe():
+        checks.append(await host.admit_mm_session())
+        if len(checks) == 1:
+            assert not checks[0] and host.mm_readiness_reason == reason
+            for controller in controllers.values():
+                controller.revoke_session(reason)
+            provider.ready = provider_ready
+            strategy.controller_reports_error = None
+            # Report arrives during publication, before the observer starts waiting.
+            BotOwnership.notify_position_checkpoint_ready(host.owner)
+        else:
+            host.stop.set()
+
+    host.observe_once = observe
+    await asyncio.wait_for(host.run(), 1)
+    assert checks == [False, provider_ready]
+    assert all(c.session_admitted is provider_ready for c in controllers.values())

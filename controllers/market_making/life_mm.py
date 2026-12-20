@@ -1427,16 +1427,18 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         reserve_sell(None, entry.amount)
                     continue
                 order = self._acknowledged_entry(connector, entry, identities, include_pending=True)
-                if (order is None and (stopping or denial == 'executor_stopping') and self._retired_spot_entries
+                if (order is None and self._retired_spot_entries
                         and not executor.is_trading and executor.filled_amount_quote == 0):
-                    # A terminal callback can remove the native order one report
-                    # before the executor retires. Keep its budget until then.
+                    # The executor can stop independently of a controller stop.
+                    # Only its exact zero-fill terminal proof can bridge a stale
+                    # running report. Keep its full budget until the next report.
                     if terminals is None:
                         terminals = self._retired_spot_entries({
                             row.id: row.config for row in executors
-                            if row.status == RunnableStatus.SHUTTING_DOWN or row.id in self._stops_requested})
+                            if row.is_active or row.status == RunnableStatus.SHUTTING_DOWN})
                     terminal = terminals.get(entry.id)
-                    if (terminal is not None and identities in ([], [terminal.client_order_id])
+                    empty_stopping_report = identities == [] and (stopping or denial == 'executor_stopping')
+                    if (terminal is not None and (identities == [terminal.client_order_id] or empty_stopping_report)
                             and terminal.client_order_id not in connector.in_flight_orders
                             and terminal.client_order_id not in retired
                             and (not terminal.exchange_order_id or terminal.exchange_order_id not in venue_ids)):

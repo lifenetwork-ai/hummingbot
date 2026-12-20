@@ -52,6 +52,9 @@ SUBMISSION_OPERATIONS = frozenset({
 })
 _SUBMISSION_TIMING_OPERATIONS = {
     'admission_ms': 'order.submit',
+    'blocked_resolution_ms': 'order.submit',
+    'failure_resolution_ms': 'order.submit',
+    'failure_publication_ms': 'order.submit',
     'admission_slot_wait_ms': 'order.admission',
     'recorder_lock_wait_ms': 'order.admission',
     'ownership_backoff_ms': 'order.admission',
@@ -657,6 +660,11 @@ class EngineDiagnostics:
                 if row is None or self._closed:
                     return
                 duration = (now - row['at_ns']) / 1e6
+                if row['operation'] == 'order.submit':
+                    if 'ready_to_dispatch_ms' in row:
+                        row['dispatch_state'] = 'dispatched'
+                    elif 'blocked_resolution_ms' in row:
+                        row['dispatch_state'] = 'blocked'
                 # Short child spans can add up to a slow submit without ever
                 # crossing their own log threshold. Keep only fixed timing keys.
                 if row['operation'] in ('order.admission', 'order.place'):

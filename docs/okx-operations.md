@@ -605,6 +605,15 @@ frozen cash with total cash. `above_cash` and `below_cash` identify the directio
 of a mismatch without recording balances. Even `balanced` requires a signed
 recheck before new orders can use the wallet.
 
+For a Spot conflict, `wallet_cash_change` reports `freeze` or `release` only
+when the cash principal and the gap match the signed observation. It describes
+the direction of the change and cannot identify the order that caused it.
+`wallet_refresh_action` distinguishes a wallet read (`wallet`), a full sweep
+(`full`) and a request sharing pending work (`coalesced`). Count actual REST
+requests separately. A signed read that confirms all disputed currencies can
+clear a pending wallet-only wakeup. Fill confirmations and full sweeps remain
+scheduled.
+
 During a USDT recheck, a managed Spot-only session can keep existing BUYs
 for up to 300 ms from the first dispute, with a maximum signed read age of
 one second. Each must have an exact committed ACK and an unfilled reservation
@@ -637,6 +646,11 @@ the same wallet deadline. A late fill still triggers a check of the entire
 affected side. Invalid timestamps or a session mismatch still invalidate the
 whole retention plan.
 
+An executor may finish before its last running report is replaced. During
+that gap, an exact zero-fill cancellation or rejection for the reported order
+lets funded peers remain in place. The controller still reserves the retired
+order's full budget until the report catches up.
+
 A local Spot create can wait for that same wallet proof before dispatch. It
 must still belong to the exact active task, session, executor and price level.
 The controller counts its full reservation and honors the original deadline.
@@ -661,6 +675,11 @@ grants no trading permission and extends neither deadline.
 In submission traces, `recorder_lock_wait_evidence.writers.order_failure`
 measures time spent waiting behind another order's failure resolution.
 This includes persisting a local rejection before dispatch.
+On `order.submit`, `dispatch_state=blocked` identifies a local block before
+dispatch. `dispatched` means the request reached the transport boundary.
+Only exchange evidence can confirm acceptance. If neither is established,
+the field is absent. Compare `blocked_resolution_ms` or `failure_resolution_ms`
+with `failure_publication_ms` to separate resolution from tracker publication.
 
 For OKX order submissions, `throttle_wait_ms` measures the wait for API
 capacity separately from final authorization. A local refusal at that gate

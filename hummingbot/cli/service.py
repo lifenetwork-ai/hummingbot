@@ -134,7 +134,7 @@ class ServiceHost:
         self.mm_session = None
         self._mm_session_snapshot = None
         self._observer_wakeup = asyncio.Event()
-        self._wallet_confirmations = ()
+        self._admission_confirmations = ()
         self._halt_wakeup = asyncio.Event()
         self.mm_liquidity_state = None
         self.mm_overview_state = None
@@ -592,7 +592,14 @@ class ServiceHost:
                 return None
         return {controller.config.id: controller.reference_state() for controller in controllers}
 
-    def _watch_admission_wallet(self, snapshot):
+    def _watch_admission_progress(self, snapshot):
+        if self.mm_readiness_reason in ('position_checkpoint_pending', 'position_checkpoint_waiting'):
+            # The owner rotates this event after publishing the new report.
+            # Capture it before the observer yields to publication or cleanup.
+            ready = getattr(self.owner, 'position_checkpoint_ready', None)
+            if isinstance(ready, asyncio.Event):
+                self._admission_confirmations = (ready,)
+            return
         # A base balance dispute can also fail the exposure check. Capture
         # the events before yielding, even if REST completes during publication.
         if self.mm_readiness_reason not in ('account_balance_unavailable', 'exposure_limit'):
@@ -600,7 +607,7 @@ class ServiceHost:
         from hummingbot.connector.okx_account_observations import pending_wallet_rechecks
 
         connectors = self.hb.trading_core.connector_manager.connectors
-        self._wallet_confirmations = tuple(
+        self._admission_confirmations = tuple(
             event for controller in snapshot.controllers_for(self._mm_controllers)
             for event in pending_wallet_rechecks(connectors.get(controller.config.connector_name), controller.config.trading_pair))
 
@@ -643,7 +650,7 @@ class ServiceHost:
         if self.mm_session.status == "preparing" or bootstrap is not None:
             with admission_snapshot() as snapshot:
                 if not self.mm_runtime_ready(allow_bootstrap_start=True):
-                    self._watch_admission_wallet(snapshot)
+                    self._watch_admission_progress(snapshot)
                     return False
                 prepared = snapshot.controllers_for(self._mm_controllers)
                 if self.mm_session.status == "preparing":
@@ -662,7 +669,7 @@ class ServiceHost:
         # the same IDs. Never admit instances from before that await.
         with admission_snapshot() as snapshot:
             if not self.mm_runtime_ready():
-                self._watch_admission_wallet(snapshot)
+                self._watch_admission_progress(snapshot)
                 return False
             controllers = snapshot.controllers_for(self._mm_controllers)
             if prepared is not None and (len(controllers) != len(prepared)
@@ -2129,7 +2136,7 @@ class ServiceHost:
         try:
             while not self.stop.is_set():
                 self.observer_progress_at = time.monotonic()
-                self._wallet_confirmations = ()
+                self._admission_confirmations = ()
                 await self.observe_once()
                 self.observer_progress_at = time.monotonic()
                 triggers = {stopping, woken}
@@ -2138,9 +2145,9 @@ class ServiceHost:
                     triggers.add(startup)
                 # Confirmation only wakes the observer. Admission always uses a fresh snapshot.
                 confirmation = None
-                if self._wallet_confirmations:
+                if self._admission_confirmations:
                     from hummingbot.connector.okx_account_observations import wait_wallet_confirmations
-                    confirmation = asyncio.create_task(wait_wallet_confirmations(self._wallet_confirmations))
+                    confirmation = asyncio.create_task(wait_wallet_confirmations(self._admission_confirmations))
                     triggers.add(confirmation)
                 try:
                     done, _ = await asyncio.wait(triggers, timeout=OBSERVER_INTERVAL_SECONDS, return_when=asyncio.FIRST_COMPLETED)

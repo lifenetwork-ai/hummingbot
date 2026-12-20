@@ -505,12 +505,14 @@ class ExchangePyBase(ExchangeBase, ABC):
             from hummingbot.core.order_submission_guard import (
                 QuoteRefreshRequired,
                 SessionSubmissionBlocked,
+                SubmissionBlocked,
                 confirmed_rejected_create,
                 resolve_order_failure,
             )
             cancelled = ex if isinstance(ex, asyncio.CancelledError) else None
             try:
-                unresolved = await resolve_order_failure(self, order, ex)
+                with submission_timing('blocked_resolution_ms' if isinstance(ex, SubmissionBlocked) else 'failure_resolution_ms'):
+                    unresolved = await resolve_order_failure(self, order, ex)
             except asyncio.CancelledError as interruption:
                 # Cancellation can also arrive while the rejection commits.
                 cancelled = interruption
@@ -545,7 +547,8 @@ class ExchangePyBase(ExchangeBase, ABC):
             if failure_update is not None and recorder is not None:
                 # Publish exactly once, outside the rejection writer slot. Stop
                 # must not interrupt the tracker between the commit and eviction.
-                _, interrupted = await recorder._drain_order_job(failure_update)
+                with submission_timing('failure_publication_ms'):
+                    _, interrupted = await recorder._drain_order_job(failure_update)
                 cancelled = cancelled or interrupted
             if cancelled is not None:
                 raise cancelled

@@ -437,6 +437,21 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                                   retention_failure=failure, cash_hold=cash_hold)
 
 
+def _cash_change(previous, current, gap_match):
+    """Describe cash movement only. The wallet frame cannot identify an order."""
+    principal = previous.get('cash_balance')
+    if principal is None or current['cash_balance'] is None:
+        return 'unverified'
+    if principal != current['cash_balance']:
+        return 'principal_changed'
+    before, after = previous.get('available_cash'), current['available_cash']
+    if not gap_match or before is None or after is None:
+        return 'unverified'
+    if before == after:
+        return 'unchanged'
+    return 'freeze' if after < before else 'release'
+
+
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
                                   reason='wallet_invalid_row', private_conflict=None, signed_dispute=False, changed_fields=None):
     _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms,
@@ -444,24 +459,29 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                 signed_dispute=signed_dispute)
     notifier = connector._poll_notifier
     active = getattr(connector, '_active_poll_notifier', None) is notifier
-    if (private_conflict or signed_dispute) and active:
-        # Let the serial account reader run again while unrelated order GETs
-        # drain. It also preserves a pending refresh if this pass is cancelled.
-        notifier.request_refresh(active=True, wallet=True)
-    elif private_conflict and reason == 'wallet_signed_conflict' and connector.can_refresh_wallet_only():
-        notifier.request_refresh(active=False, wallet=True)
+    # A dated local dispute can use the serial reader while order GETs drain,
+    # or just after a full sweep if no urgent order status needs a new sweep.
+    local_wallet = signed_dispute and reason in ('wallet_signed_conflict', 'wallet_signed_dispute')
+    if ((private_conflict or signed_dispute) and active
+            or local_wallet and connector.can_refresh_wallet_only()):
+        queued = notifier.request_refresh(active=active, wallet=True)
+        action = 'wallet' if queued else 'coalesced'
     else:
+        action = 'coalesced' if notifier.full_poll else 'full'
         notifier.set()
-    split = gap_match = None
+    split = gap_match = change = None
     if private_conflict and connector.name == 'okx':
-        split, gap = _cash_split_and_gap(dict(private_conflict.amounts))
+        amounts = dict(private_conflict.amounts)
+        split, gap = _cash_split_and_gap(amounts)
         if signed_dispute:
             gap_match = _cash_gap_match(connector.balance_snapshot, asset, gap)
+            change = _cash_change(connector.account_balance_observations.get(asset, {}), amounts, gap_match)
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
                                extra=dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
                                           currency_ms=currency_ms, account_ms=account_ms,
                                           wallet_frame_ms=private_conflict.event_ms if private_conflict else None,
                                           wallet_row_ms=private_conflict.native_ms if private_conflict else None,
+                                          wallet_refresh_action=action, wallet_cash_change=change,
                                           wallet_changed_fields=changed_fields, wallet_cash_split=split,
                                           wallet_cash_gap_match=gap_match))
 
@@ -575,9 +595,7 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
         if fault.signed_confirmation is not None:
             fault.signed_confirmation.set()
     if snapshot is not None and not connector.balance_faults:
-        notifier = connector._poll_notifier
-        if getattr(connector, '_active_poll_notifier', None) is notifier:
-            notifier.settle_wallet_refresh(matched=matched)
+        connector._poll_notifier.settle_wallet_refresh(matched=matched)
     if retry:
         notifier = connector._poll_notifier
         notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)

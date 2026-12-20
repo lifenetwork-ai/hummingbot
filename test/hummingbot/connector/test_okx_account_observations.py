@@ -2985,3 +2985,83 @@ async def test_inflight_spot_read_requires_complete_matching_freezes(case):
     assert all(event.is_set() for event in confirmations)
     assert not connector.balance_faults
     assert connector.get_available_balance('USDT') == (90 if reused else 100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['wallet', 'fill', 'full', 'stale'])
+async def test_wallet_poll_reuses_signed_read_before_poll_loop_runs(case):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    row = cash('USDT', 10, 1000)
+    await read_wallet(connector, 1100, row)
+    notifier = connector._poll_notifier
+    notifier.last_full_started = time.monotonic()
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    await private_account_update(connector, dict(uTime='1200', details=[dict(row, availBal='7', availEq='7')]))
+    assert notifier.is_set() and notifier.wallet_refresh and not notifier.full_poll
+    if case == 'fill':
+        connector.request_fill_confirmation(1)
+    elif case == 'full':
+        notifier.set()
+    await read_wallet(connector, 1150 if case == 'stale' else 1400, row)
+    assert bool(connector.balance_faults) is (case == 'stale')
+    assert notifier.is_set() is (case != 'wallet')
+    assert notifier.refresh.is_set() is (case in ('fill', 'stale'))
+    assert notifier.full_poll is (case == 'full')
+
+
+@pytest.mark.asyncio
+async def test_wallet_poll_reuses_pending_wake_without_hiding_the_next_fill():
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    poll = connector._poll_notifier
+    waiter = asyncio.create_task(poll.wait())
+    try:
+        await asyncio.sleep(0)
+        poll.request_refresh(active=False, wallet=True)
+        poll.consume_wallet_refresh()
+        poll.settle_wallet_refresh(matched=False)
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        connector.request_fill_confirmation(1)
+        assert await asyncio.wait_for(waiter, 1)
+        assert poll.is_set() and poll.refresh.is_set()
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('local', [True, False])
+async def test_wallet_poll_reuses_recent_sweep_only_for_local_dispute(local):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    poll = connector._poll_notifier
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    poll.last_full_started = time.monotonic()
+    okx_account_observations.request_wallet_recheck(connector, 'BTC', 1200, currency_ms=1100, local_dispute=local)
+    assert poll.is_set()
+    assert poll.wallet_refresh is local
+    assert poll.full_poll is not local
+    assert not admission_balance(connector, 'BTC').trusted
+
+
+@pytest.mark.asyncio
+async def test_wallet_poll_reuses_one_read_for_two_cash_movements(caplog):
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    base = cash('BTC', 10, 1000)
+    quote = dict(cash('USDT', 10, 1000), availBal='6', availEq='6', frozenBal='4')
+    await read_wallet(connector, 1100, base, quote)
+    poll = connector._poll_notifier
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    poll.last_full_started = time.monotonic()
+    await private_account_update(connector, dict(uTime='1200', details=[
+        dict(base, availBal='7', availEq='7', frozenBal='3'), cash('USDT', 10, 1000)]))
+    logged = [json.loads(ServiceFormatter('json', {}).format(r)) for r in caplog.records
+              if getattr(r, 'event', None) == 'okx_wallet_recheck']
+    assert {r['asset']: r['wallet_cash_change'] for r in logged} == {'BTC': 'freeze', 'USDT': 'release'}
+    assert sorted(r['wallet_refresh_action'] for r in logged) == ['coalesced', 'wallet']
+    assert len(okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')) == 2
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uTime='1300', details=[base, quote])]))
+    await connector._run_status_poll(poll)
+    connector._api_get.assert_awaited_once()
+    assert not connector.balance_faults

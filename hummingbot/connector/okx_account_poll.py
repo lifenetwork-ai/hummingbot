@@ -81,6 +81,15 @@ class OKXAccountPoll(asyncio.Event):
             self.refresh.clear()
             self.wallet_refresh = False
             self._wallet_only_refresh = False
+            if not self.full_poll:
+                super().clear()
+
+    async def wait(self):
+        # An independent signed read may have covered a wallet-only wakeup
+        # between Event.set() and the poll task resuming.
+        while not self.is_set():
+            await super().wait()
+        return True
 
     def consume_wallet_refresh(self):
         self.wallet_refresh = False

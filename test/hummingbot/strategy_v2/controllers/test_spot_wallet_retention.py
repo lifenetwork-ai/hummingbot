@@ -1190,13 +1190,13 @@ async def test_repeated_withdrawal_cannot_restore_native_send_while_stopping(mon
 @pytest.mark.parametrize('case', ['callback', 'stale', 'partial', 'foreign', 'missing', 'duplicate', 'wrong_order',
                                   'wrong_scope', 'no_venue', 'lost', 'retry', 'unconfirmed', 'empty_identity',
                                   'sell', 'sell_over_budget', 'unsent', 'exchange_rejected', 'sent', 'no_proof',
-                                  'rejected_fill', 'wrong_proof', 'owner_lost'])
+                                  'rejected_fill', 'wrong_proof', 'owner_lost', 'stale_no_stop', 'stale_no_stop_fill'])
 async def test_wallet_withdrawal_isolates_only_proven_zero_fill_terminal(monkeypatch, case):
     from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 
     state = await ladder(monkeypatch, buys=5, skew=True)
     c = state.controller
-    sell = case in ('sell', 'sell_over_budget')
+    sell = case in ('sell', 'sell_over_budget', 'stale_no_stop', 'stale_no_stop_fill')
     level = state.levels[5 if sell else 0]
     actor, order = level.executor, level.order
     active = [item.executor for item in state.levels]
@@ -1210,7 +1210,12 @@ async def test_wallet_withdrawal_isolates_only_proven_zero_fill_terminal(monkeyp
         await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[row]))
         state.sync()
 
-    if sell:
+    if case.startswith('stale_no_stop'):
+        # An executor can retire before the controller has issued any stop
+        # or seen a shutting-down report. Absence alone must never suffice.
+        assert actor.config.id not in c._stops_requested
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+    elif sell:
         order.current_state = OrderState.PENDING_CREATE
         order.exchange_order_id = None
         await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
@@ -1224,7 +1229,7 @@ async def test_wallet_withdrawal_isolates_only_proven_zero_fill_terminal(monkeyp
     actor.early_stop(keep_position=True)
     del state.connector.in_flight_orders[order.client_order_id]
     order.current_state = OrderState.CANCELED
-    if case == 'partial':
+    if case in ('partial', 'stale_no_stop_fill'):
         order.executed_amount_base = Decimal('.01')
     elif case == 'foreign':
         order.trading_pair = 'OTHER-USDT'
@@ -1264,10 +1269,10 @@ async def test_wallet_withdrawal_isolates_only_proven_zero_fill_terminal(monkeyp
         actor.process_order_canceled_event(0, state.connector, SimpleNamespace(order_id=order.client_order_id))
     if case == 'wrong_order':
         order.client_order_id = 'other'
-    if case == 'stale':
+    if case in ('stale', 'stale_no_stop'):
         await actor.control_task()
         assert actor.is_closed  # Controller still has the pre-cancel report.
-    elif case != 'wrong_scope':
+    elif case not in ('wrong_scope', 'stale_no_stop_fill'):
         c.executors_info = [item.executor.executor_info for item in state.levels]
     if sell:
         await state.dispute(frame_offset=250, availBal='998', availEq='998', frozenBal='2')
@@ -1276,6 +1281,11 @@ async def test_wallet_withdrawal_isolates_only_proven_zero_fill_terminal(monkeyp
     await c.control_task()
     actions = [] if c.actions_queue.empty() else c.actions_queue.get_nowait()
     peers = {item.executor.config.id for item in (state.levels if sell else state.levels[5:]) if item is not level}
+    if case.startswith('stale_no_stop'):
+        expected = {actor.config.id} if case == 'stale_no_stop' else peers | {actor.config.id}
+        assert {action.executor_id for action in actions} == expected
+        assert not c.create_actions_proposal()
+        return
     isolated = case in ('stale', 'callback', 'sell', 'unsent', 'exchange_rejected')
     assert {action.executor_id for action in actions} == (set() if isolated else peers)
     assert not c.create_actions_proposal()

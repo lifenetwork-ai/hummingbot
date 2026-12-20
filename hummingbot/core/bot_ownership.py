@@ -1264,19 +1264,21 @@ class BotOwnership:
             if recorder is None:
                 self.before_order(connector, order)
                 return True
+            if wallet.should_yield_writer():
+                return False
             async with timed_submission_lock(recorder.order_writes.intent_write(), 'recorder_lock_wait_ms'):
                 if active_guard() is not self:
                     raise SubmissionBlocked("Trading owner changed before durable order admission.")
                 if time.monotonic() < self._intent_admission_retry_at:
                     return False
+                # A dispute can start while queued. Leave peers unclaimed so
+                # each can resume with its own wallet deadline and authority.
+                if wallet.should_yield_writer():
+                    return False
                 peers = queue.take_work(MAX_INTENT_BATCH - 1) if intent is not None and not self.automatic_recovery.active else []
                 if peers:
                     await self._persist_intent_group(recorder, intent, peers)
                     return True
-                # A batch shares one read across peers. For a single quote
-                # release both slots before a now-redundant authority read.
-                if wallet.should_yield_writer():
-                    return False
                 authority = await self._read_order_authority(new_risk=current_cleanup_scope() is None)
                 if active_guard() is not self or MarketsRecorder.service_recorder_for(connector) is not recorder:
                     raise SubmissionBlocked("Owner or recorder changed while reading order admission authority.")
@@ -2022,13 +2024,17 @@ class BotOwnership:
                 checkpoint_ready = self.position_checkpoint_ready
                 try:
                     recorder = self._order_recorder()
+                    writer = self.submission_admission if recorder is None else recorder.order_writes
+                    queued = writer.locked()
                     if recorder is None:
-                        slot = self.submission_admission.final_send()
+                        slot = writer.final_send()
                     else:
-                        slot = recorder.order_writes.write(
+                        slot = writer.write(
                             'final_authority', final=True, observe_wait=True, respect_queued_writes=True)
                     async with timed_submission_lock(slot, 'final_slot_wait_ms'):
-                        await asyncio.sleep(0)
+                        # Queuing already yielded to tracker and cancellation callbacks.
+                        if not queued:
+                            await asyncio.sleep(0)
                         if active_guard() is not self:
                             raise SubmissionBlocked('Trading owner changed before final send authorization.')
                         if self._order_recorder() is not recorder:

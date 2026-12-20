@@ -605,7 +605,11 @@ def test_send_transition_uses_one_journal_roundtrip_and_keeps_immutable_context(
     assert owned.owner.sent_intents == {'order-1'}
 
 
-def test_native_final_send_commits_before_transport(native):
+def test_native_final_send_commits_before_transport(native, monkeypatch):
+    from hummingbot.core import engine_diagnostics
+
+    tracer = engine_diagnostics.EngineDiagnostics()
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
     transitions = []
     venue = native.transport.call.side_effect
 
@@ -639,6 +643,10 @@ def test_native_final_send_commits_before_transport(native):
     assert backend_pid != native.owner.backend_pid and autocommit
     with native.manager.get_new_session() as db:
         assert db.get(SubmissionAttempt, 'one-write').state == 'acknowledged'
+    submit, = [row for row in tracer.snapshot()['submission_recent'] if row['operation'] == 'order.submit']
+    assert submit['dispatch_state'] == 'dispatched'
+    assert submit['ready_to_dispatch_ms'] >= 0
+    assert 'blocked_resolution_ms' not in submit
 
 
 def assert_unsent_terminal(native, identity):
@@ -1431,7 +1439,12 @@ def test_drawdown_checkpoint_that_overlaps_send_marker_fences_transport(native, 
 @pytest.mark.parametrize('cancel_during_commit', [False, True])
 @pytest.mark.parametrize('spread_rejected', [False, True], ids=['readiness', 'spread'])
 @pytest.mark.usefixtures('single_sql_worker')
-def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(native, cancel_during_commit, spread_rejected, run_test_worker):
+def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(
+        native, cancel_during_commit, spread_rejected, run_test_worker, monkeypatch):
+    from hummingbot.core import engine_diagnostics
+
+    tracer = engine_diagnostics.EngineDiagnostics()
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
     identity = 'readiness-rejected'
     commit_entered, release_commit = threading.Event(), threading.Event()
     ready, advance_to_final_gate = asyncio.Event(), asyncio.Event()
@@ -1508,6 +1521,10 @@ def test_final_readiness_rejection_keeps_engine_live_until_durable_resolution(na
     native.transport.call.assert_not_awaited()
     assert_unsent_terminal(native, identity)
     assert not native.store.read()['recovery_state'].get('halt')
+    submit, = [row for row in tracer.snapshot()['submission_recent'] if row['operation'] == 'order.submit']
+    assert submit['dispatch_state'] == 'blocked'
+    assert submit['blocked_resolution_ms'] > 0
+    assert 'ready_to_dispatch_ms' not in submit
 
 
 @pytest.mark.parametrize('cause', ['expiry', 'cancel', 'runtime'])
