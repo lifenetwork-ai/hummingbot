@@ -348,7 +348,7 @@ async def resolve_order_failure(connector, order, exception=None) -> bool:
     async with AsyncExitStack() as stack:
         while _guard is guard:
             try:
-                await stack.enter_async_context(guard.order_write_scope())
+                await stack.enter_async_context(guard.order_write_scope(operation='order_failure'))
                 break
             except asyncio.CancelledError as error:
                 cancelled = error

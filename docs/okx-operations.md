@@ -652,6 +652,16 @@ that stage. The waiter releases the writer before waiting for signed proof.
 A signed read that starts after a wallet-only wakeup can satisfy it directly.
 A concurrent fill still schedules a separate confirmation.
 
+After two stale signed replies, the final wallet retry normally waits 100 ms.
+While Spot quotes are eligible for retention, the retry reserves the last
+read's duration before the earlier of the snapshot and dispute deadlines.
+It waits up to half the remaining slack, capped at 100 ms. A scheduled retry
+grants no trading permission and extends neither deadline.
+
+In submission traces, `recorder_lock_wait_evidence.writers.order_failure`
+measures time spent waiting behind another order's failure resolution.
+This includes persisting a local rejection before dispatch.
+
 For OKX order submissions, `throttle_wait_ms` measures the wait for API
 capacity separately from final authorization. A local refusal at that gate
 releases only the request's own capacity. A failure after dispatch still

@@ -55,6 +55,36 @@ def owner(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_failure_resolution_names_the_writer_blocking_admission(owner, monkeypatch):
+    from hummingbot.core import engine_diagnostics
+
+    now = [0]
+    tracer = EngineDiagnostics(clock=lambda: now[0] * 1_000_000)
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
+    recorder = SubmissionAdmission(track_writes=True)
+    owner._order_recorder = lambda: SimpleNamespace(order_writes=recorder)
+
+    async def admit():
+        with tracer.span('order.admission', order='sibling'):
+            async with recorder.intent_write():
+                pass
+
+    async def reject(*args):
+        nonlocal waiting
+        waiting = asyncio.create_task(admit())
+        await asyncio.sleep(0)
+        now[0] += 275
+        return False
+
+    waiting = None
+    owner.resolve_order_failure = reject
+    assert not await gates.resolve_order_failure(None, SimpleNamespace(client_order_id='failed'))
+    await waiting
+    span, = tracer.snapshot()['submission_recent']
+    assert span['recorder_lock_wait_evidence']['writers']['order_failure']['total_ms'] == 275
+
+
+@pytest.mark.asyncio
 async def test_shared_owner_yields_across_connectors_and_preserves_task_scopes(owner):
     recorded, probe = [], []
     loop = asyncio.get_running_loop()

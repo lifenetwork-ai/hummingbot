@@ -148,6 +148,13 @@ class _BalanceFault(NamedTuple):
     retention_failure: str | None = None
     cash_hold: _SpotCashHold | None = None
 
+    @property
+    def retention_deadline_ns(self):
+        if self.retention_read_ns is None or self.retention_started_ns is None:
+            return None
+        return min(self.retention_read_ns + MAX_RETENTION_READ_AGE_NS,
+                   self.retention_started_ns + WALLET_RECHECK_WAIT_NS)
+
     def private_supersedes(self, native_ms):
         return not self.needs_signed_read and (native_ms or 0) > max(self.currency_ms, self.account_ms)
 
@@ -547,6 +554,7 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
                and any(started_ns <= fault.received_ns for fault in faults.values())
                and all(faults[asset] is fault for asset, fault in matching_freezes.items()))
     retry = deferred = False
+    retry_deadline = None
     for asset, fault in tuple(connector.balance_faults.items()):
         decision = fault.signed_decision(asset, snapshot, started_ns, present=asset in connector.account_balance_observations,
                                          matching_freeze=matched)
@@ -554,6 +562,8 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
             connector.balance_faults[asset] = fault._replace(lagging_retries=fault.lagging_retries + 1)
             retry |= decision is _WalletDecision.RETRY
             deferred |= decision is _WalletDecision.DEFER
+            if decision is _WalletDecision.DEFER and (deadline := fault.retention_deadline_ns) is not None:
+                retry_deadline = deadline if retry_deadline is None else min(retry_deadline, deadline)
         if decision is not _WalletDecision.CONFIRM:
             continue
         conflict = fault.private_conflict
@@ -572,7 +582,15 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
         notifier = connector._poll_notifier
         notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)
     elif deferred:
-        connector._poll_notifier.defer_wallet_refresh(connector)
+        delay = .1
+        if retry_deadline is not None:
+            now = monotonic_ns()
+            if started_ns <= now < retry_deadline:
+                # Reserve the last read's duration and split any remaining
+                # slack between venue catch-up and response-time variation.
+                slack = retry_deadline - now - (now - started_ns)
+                delay = min(delay, max(0, slack) / 2e9)
+        connector._poll_notifier.defer_wallet_refresh(connector, delay=delay)
 
 
 def account_bindings(connectors):

@@ -405,7 +405,7 @@ class BalanceVerifier:
                 or _amount(self.available_cash) > cash or _amount(self.available_equity) > equity
                 or _amount(private['available_cash']) > cash or _amount(private['available_equity']) > private_equity):
             raise SpotRetentionDenied('wallet_amount_conflict')
-        return min(start + MAX_RETENTION_READ_AGE_NS, first + WALLET_RECHECK_WAIT_NS)
+        return fault.retention_deadline_ns
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
                              committed_cost, inventory_time=None):

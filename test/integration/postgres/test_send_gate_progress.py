@@ -38,6 +38,7 @@ from hummingbot.core.order_submission_guard import QuoteRefreshRequired, Submiss
 from hummingbot.core.uncertain_order_reservations import authorize_cash_sell
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.model.bot_state import BotState
+from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import SubmissionAttempt, digest
 from hummingbot.model.trade_fill import TradeFill
@@ -1754,6 +1755,54 @@ def test_cancel_during_throttle_retires_intent_before_sibling_admission(native):
 
     native.loop.run_until_complete(run())
     transport.call.assert_not_awaited()
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('checkpoint', [True, False])
+def test_prepared_rejection_bounds_reads_and_keeps_sibling_orders(owned, side, checkpoint):
+    from hummingbot.core.order_submission_guard import resolve_order_failure
+
+    sibling = intent(owned, 'keep')
+    order = intent(owned, 'reject', side=side, order_type=OrderType.LIMIT_MAKER)
+    if not checkpoint:
+        with owned.engine.begin() as db:
+            db.execute(MarketState.__table__.delete())
+    with queries(owned.engine) as statements:
+        assert not owned.loop.run_until_complete(resolve_order_failure(owned.market, order))
+    with owned.manager.get_new_session() as db:
+        assert not db.get(Order, order.client_order_id).creation_pending
+        assert db.get(SubmissionAttempt, order.client_order_id).state == 'rejected'
+        assert db.get(SubmissionAttempt, sibling.client_order_id).state == 'prepared'
+        saved = db.query(MarketState).one_or_none()
+        if checkpoint:
+            assert set(saved.saved_state) == {sibling.client_order_id}
+        else:
+            assert saved is None
+    # Lock intent, post-lock fill + checkpoint + owner proof, final owner proof.
+    reads = [sql for sql in statements if sql.startswith('SELECT')]
+    assert len(reads) == 3, [sql[:100] for sql in reads]
+    assert 'FOR UPDATE' in reads[0]
+    assert 'trade_fills' in reads[1] and 'market_states' in reads[1] and 'FOR SHARE NOWAIT' in reads[1]
+    assert 'pg_locks' in reads[-1]
+
+
+def test_prepared_rejection_checks_durable_fills_even_without_a_checkpoint(owned):
+    order = intent(owned)
+    identity = order.client_order_id
+    with owned.engine.begin() as db:
+        db.execute(MarketState.__table__.delete())
+        db.execute(insert(TradeFill).values(
+            order_id=identity, exchange_trade_id='late', timestamp=1700000000123,
+            config_file_path=owned.owner.config_file_path, strategy='test', market=owned.market.display_name,
+            symbol='BTC-USDT', base_asset='BTC', quote_asset='USDT', trade_type='BUY', order_type='LIMIT',
+            price=order.price, amount=Decimal('.01'), trade_fee={}))
+
+    with pytest.raises(ValueError, match='no durable transport attempt'):
+        owned.loop.run_until_complete(owned.recorder.reject_prepared_order(owned.market, identity))
+    with owned.manager.get_new_session() as db:
+        assert db.get(Order, identity).creation_pending
+        assert db.get(SubmissionAttempt, identity).state == 'prepared'
+        assert db.query(TradeFill).filter_by(order_id=identity).count() == 1
 
 
 @pytest.mark.parametrize('transport_marked', [False, True])

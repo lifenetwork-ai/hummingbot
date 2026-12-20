@@ -398,6 +398,52 @@ async def test_repeated_private_frame_does_not_restart_lagging_signed_retries(co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('age_ms,read_ms,delay_ms', [
+    (10, 25, 100), (10, 85, 22.5), (10, 110, 0), (10, 160, 100),
+    (800, 65, 2.5),  # The original signed snapshot expires before the dispute window.
+])
+async def test_spot_retry_leaves_room_for_one_more_signed_read(monkeypatch, age_ms, read_ms, delay_ms):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    original = cash('BTC', 10, 1000)
+    now = 1_000_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    await read_wallet(connector, 1100, original)
+    now += age_ms * 1_000_000
+    await private_account_update(connector, dict(uTime='1400', details=[dict(original, availBal='7', availEq='7')]))
+    confirmation, = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+    notifier = connector._active_poll_notifier = connector._poll_notifier
+    notifier.clear()
+    calls = []
+
+    async def request(**kwargs):
+        nonlocal now
+        calls.append(now)
+        now += read_ms * 1_000_000
+        stamp = '1200' if len(calls) <= 2 else '1500'
+        return dict(code='0', data=[dict(uTime=stamp, details=[original])])
+
+    connector._api_get = request
+    now += 1
+    schedule = Mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.get_running_loop(), 'call_later', schedule)
+        await notifier.read(connector._update_balances)
+    assert len(calls) == 2 and not confirmation.is_set()
+    assert not admission_balance(connector, 'BTC').trusted
+    schedule.assert_called_once()
+    delay, wake = schedule.call_args.args
+    assert delay == pytest.approx(delay_ms / 1000, abs=1e-6)
+    now += round(delay * 1_000_000_000)
+    wake()
+    assert notifier.refresh.is_set()
+    await notifier.read(connector._update_balances)
+    assert len(calls) == 3 and confirmation.is_set()
+    if read_ms == 85:
+        assert now - calls[0] < okx_account_observations.WALLET_RECHECK_WAIT_NS
+    assert admission_balance(connector, 'BTC').trusted
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('asset', ['BTC', 'USDT'])
 async def test_signed_recheck_must_cover_the_newer_disputed_frame(connector, asset):
     original = cash(asset, 10, 1000)

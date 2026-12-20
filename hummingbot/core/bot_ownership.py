@@ -1103,11 +1103,13 @@ class BotOwnership:
         if recorder is not None and recorder.sql_manager.engine is self.engine:
             return recorder
 
-    def order_write_scope(self, *, received_evidence=False):
+    def order_write_scope(self, *, received_evidence=False, operation=None):
         recorder = self._order_recorder()
         if recorder is None:
             return nullcontext()
-        return recorder.order_writes.receipt_write() if received_evidence else recorder.order_writes
+        if received_evidence:
+            return recorder.order_writes.receipt_write()
+        return recorder.order_writes.write(operation) if operation is not None else recorder.order_writes
 
     def notify_position_checkpoint_ready(self):
         # Waiters keep the event they observed before checking readiness.
@@ -1975,9 +1977,8 @@ class BotOwnership:
         with submission_timing('ownership_row_check_ms') if nowait else nullcontext():
             connection = session.connection()
             if evidence is not None:
-                # ACKs need existing orders and their checkpoint identity
-                # before they can stage any write. Obtain that evidence with
-                # the same NOWAIT row lock that would otherwise precede flush.
+                # ACKs and local rejections need prewrite evidence. Obtain it
+                # with the same NOWAIT row lock that would precede flush.
                 rows = session.execute(evidence.add_columns(
                     locked_owner.scalar_subquery().label('recorder_owner_generation'))).all()
                 generation = rows[0][-1] if rows else None

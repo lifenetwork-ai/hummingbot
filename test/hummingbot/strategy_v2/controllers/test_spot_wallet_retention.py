@@ -1350,9 +1350,15 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
                                       catalogue=SimpleNamespace(drawdown_policy=lambda: None))
     guard = committed_buy_guard(state, monkeypatch)
     assert host.mm_runtime_ready(controllers=[c])
+    # Keep the disputed frame and controller turn inside the retention window
+    # even when another test's garbage collection stalls the event loop.
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
     available = str(free - 10 * buys)
     locked = dict(state.rows[1], availBal=available, availEq=available, frozenBal=str(10 * buys))
     await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[locked]))
+    now += 100_000_000
     state.sync()
     c.executors_info = [item.executor.executor_info for item in state.levels]
     assert not host.mm_runtime_ready(controllers=[c])
@@ -1362,6 +1368,7 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
     assert len(guard.projection.reservations) == buys
     assert not c.create_actions_proposal()
     assert c.prepare_entry_order(state.levels[0].executor.config) is None
+    now += 50_000_000
     await read_wallet(state.wallet, state.stamp + 300, state.rows[0], locked)
     state.sync()
     assert host.mm_runtime_ready(controllers=[c])
