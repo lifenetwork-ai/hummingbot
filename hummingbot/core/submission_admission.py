@@ -41,6 +41,8 @@ class SubmissionAdmission:
         self._queued_writes = {}
         self._intent_since = {}
         self._send_write_waiters = set()
+        self._deferred_authorities = set()
+        self._owed_intent = None
         self._send_streak = 0
         self._write_streak = 0
         self._write_timing = RecorderWriteTiming() if track_writes else None
@@ -64,6 +66,11 @@ class SubmissionAdmission:
         send_write = final and operation in ('transport_receipt', 'final_authority')
         if send_write:
             self._send_write_waiters.add(future)
+        # A prepared send can be in the ordinary FIFO behind a tracker
+        # update. Remember only those that preceded the waiting intent.
+        deferred = queue is self._admissions and operation == 'final_authority' and not self._intent_writes
+        if deferred:
+            self._deferred_authorities.add(future)
         queue.append(future)
         if not self._locked:
             self._wake_next()
@@ -98,6 +105,10 @@ class SubmissionAdmission:
             self._queued_writes.pop(future, None)
             if queue is self._intent_writes:
                 self._intent_since.pop(future, None)
+                if self._owed_intent is future:
+                    self._owed_intent = None
+            if deferred:
+                self._deferred_authorities.discard(future)
             if send_write:
                 self._send_write_waiters.discard(future)
 
@@ -138,12 +149,20 @@ class SubmissionAdmission:
         burst = MAX_READY_SENDS
         if self._intent_writes and monotonic() - self._intent_since[self._intent_writes[0]] >= INTENT_PRIORITY_WAIT_SECONDS:
             burst = 1
-        if self._sends and (not (self._admissions or self._intent_writes) or self._send_streak < burst):
+        if self._intent_writes and self._intent_writes[0] is self._owed_intent:
+            queue = self._intent_writes
+        elif self._sends and (not (self._admissions or self._intent_writes) or self._send_streak < burst):
             queue = self._sends
         elif self._admissions and (not self._intent_writes or self._write_streak < burst):
             queue = self._admissions
         elif self._intent_writes:
             queue = self._intent_writes
+            # The ACK that forced this send into the FIFO may have used
+            # the last ordinary turn. Finish one earlier authority check,
+            # then repay the intent immediately, even under a receipt burst.
+            if self._admissions and self._admissions[0] in self._deferred_authorities:
+                self._owed_intent = queue[0]
+                queue = self._admissions
         else:
             self._send_streak = self._write_streak = 0
             return
@@ -184,7 +203,7 @@ class SubmissionAdmission:
     @asynccontextmanager
     async def write(self, operation, *, final=False, intent_write=False, observe_wait=False,
                     respect_queued_writes=False):
-        timing = self._write_timing if observe_wait else None
+        timing = self._write_timing if observe_wait and self._locked else None
         wait = timing.begin_wait() if timing is not None else None
         # An earlier ordinary write can retire a prepared order in the tracker.
         if respect_queued_writes and self._admissions:

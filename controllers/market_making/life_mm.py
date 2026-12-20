@@ -1382,6 +1382,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             matched, venue_ids, filled_sides, awaiting_ack = set(), set(), set(), set()
             before_send = set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
+            sell_costs_known = True
+
+            def reserve_sell(order, amount):
+                nonlocal reserved_sell, sell_costs_known
+                reserved_sell += reserved_sell_base(order, amount)
+                if getattr(order, '_cash_sell_reserved_base', None) is None:
+                    sell_costs_known = False
+
             open_buys = []
             executors = tuple(self._spot_retention_executors())
             terminals = None
@@ -1415,7 +1423,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         and not executor.is_trading and executor.filled_amount_quote == 0):
                     withdrawals[entry.id] = 'entry_not_submitted'
                     if entry.side == TradeType.SELL:
-                        reserved_sell += entry.amount
+                        reserve_sell(None, entry.amount)
                     continue
                 order = self._acknowledged_entry(connector, entry, identities, include_pending=True)
                 if (order is None and (stopping or denial == 'executor_stopping') and self._retired_spot_entries
@@ -1436,7 +1444,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                             venue_ids.add(terminal.exchange_order_id)
                         withdrawals[entry.id] = 'executor_stopping'
                         if entry.side == TradeType.SELL:
-                            reserved_sell += reserved_sell_base(terminal, entry.amount)
+                            reserve_sell(terminal, entry.amount)
                         continue
                 if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
                         or order.exchange_order_id and order.exchange_order_id in venue_ids
@@ -1468,7 +1476,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 matched.add(order.client_order_id)
                 venue_ids.add(order.exchange_order_id)
                 if entry.side == TradeType.SELL:
-                    reserved_sell += reserved_sell_base(order, order.amount)
+                    reserve_sell(order, order.amount)
                 elif order.current_state == OrderState.OPEN:
                     open_buys.append(order)
             if not resident or matched != connector.in_flight_orders.keys():
@@ -1480,7 +1488,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return retained_spot_buy_cost(connector, open_buys, cfg.mm_session_id, cfg.mm_generation, buy_notional)
 
             proof = base.spot_retention_proof(
-                connector, quote, reserved_base=reserved_sell, buy_notional=buy_notional, committed_cost=committed_cost,
+                connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known,
+                buy_notional=buy_notional, committed_cost=committed_cost,
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
             for identity, side in resident.items():
                 if side in filled_sides:
@@ -1492,6 +1501,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         withdrawals.setdefault(identity, 'pending_create')
                 elif side == TradeType.BUY and proof.withdraw_buy(awaiting_ack=identity in awaiting_ack):
                     withdrawals.setdefault(identity, 'quote_balance_unverified')
+                elif side == TradeType.SELL and not proof.sells_funded:
+                    withdrawals.setdefault(identity, 'base_balance_unverified')
                 elif identity in awaiting_ack and not proof.exact_cash_holds:
                     withdrawals.setdefault(identity, 'pending_create')
             keep = resident.keys() - withdrawals.keys()

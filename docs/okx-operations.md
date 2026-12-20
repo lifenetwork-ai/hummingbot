@@ -621,6 +621,15 @@ a return to zero requires a post-dispute signed read before new orders can use
 the wallet. A changed cash principal, missing evidence, an overstatement or an
 expired deadline still blocks retention under the corresponding safety checks.
 
+The same comparison applies to the Spot base asset. If any signed or private
+row shows a shortfall in the cash split, the lowest free cash or available
+equity seen across the dispute must cover every SELL again, including the
+original fee reservations and orders awaiting cancellation. A missing debit
+or insufficient funds withdraws the SELLs. Independently funded BUYs can stay.
+Returning to a balanced split cannot erase a prior shortfall, extend the
+300 ms wait or allow an overlapping REST read to clear the dispute. New
+orders still require signed verification and the normal admission checks.
+
 During a wallet recheck, a Spot level that reaches `executor_refresh_time`
 is withdrawn with reason `quote_refresh`. The controller keeps its full
 reservation while cancellation is pending and checks the other levels against

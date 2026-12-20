@@ -441,3 +441,107 @@ async def test_cancelled_intent_does_not_pass_its_age_to_next_writer(monkeypatch
     await asyncio.gather(*tasks)
     assert turns == [0, 1, 2, 3, 'next', 4]
     assert not recorder.locked() and not recorder._intent_since
+
+
+@pytest.mark.asyncio
+async def test_prepared_send_behind_cancel_ack_gets_one_turn_before_later_intent(monkeypatch):
+    from hummingbot.core import submission_admission
+
+    clock = SimpleNamespace(ms=0)
+    monkeypatch.setattr(submission_admission, 'monotonic', lambda: clock.ms / 1000)
+    recorder = SubmissionAdmission(track_writes=True)
+    turns = []
+
+    async def take(scope, label, cost):
+        async with scope:
+            turns.append((label, clock.ms))
+            clock.ms += cost
+
+    async with recorder.write('open_ack', final=True):
+        tasks = [asyncio.create_task(take(recorder.write('cancel_ack'), 'cancel', 110))]
+        tasks.extend(asyncio.create_task(take(recorder.write(
+            'final_authority', final=True, respect_queued_writes=True), i, 140)) for i in range(5))
+        tasks.append(asyncio.create_task(take(recorder.intent_write(), 'intent', 192)))
+        await asyncio.sleep(0)
+    await asyncio.gather(*tasks)
+    assert turns[:3] == [('cancel', 0), (0, 110), ('intent', 250)]
+    assert [label for label, _ in turns[3:]] == [1, 2, 3, 4]
+    assert not recorder.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['admission', 'place'])
+async def test_slow_submit_attributes_short_repeated_recorder_waits(monkeypatch, phase):
+    from hummingbot.core import engine_diagnostics
+
+    clock = SimpleNamespace(ms=0)
+    tracer = EngineDiagnostics(clock=lambda: clock.ms * 1_000_000)
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
+    recorder = SubmissionAdmission(track_writes=True)
+    field = 'recorder_lock_wait_evidence' if phase == 'admission' else 'final_slot_wait_evidence'
+
+    async def wait():
+        async with recorder.write('intent' if phase == 'admission' else 'final_authority', observe_wait=True):
+            pass
+
+    with tracer.span('order.submit', order='test'):
+        with tracer.span('order.' + phase, order='test'):
+            for kind, duration in [('cancel_ack', 110), ('intent', 190), ('cancel_ack', 60)]:
+                async with recorder.write(kind):
+                    task = asyncio.create_task(wait())
+                    await asyncio.sleep(0)
+                    clock.ms += duration
+                await task
+        clock.ms += 800
+    child, parent = tracer.snapshot()['submission_recent']
+    evidence = parent[field]
+    assert child[field] == evidence
+    assert evidence['wait_ms'] == 360
+    assert evidence['writers']['cancel_ack'] == dict(turns=2, total_ms=170, max_overlap_ms=110, max_hold_ms=110)
+    assert evidence['writers']['intent']['total_ms'] == 190
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['older_intent', 'cancel_ready', 'cancel_intent', 'cancel_granted'])
+async def test_deferred_authority_cannot_steal_turns_or_strand_writer(monkeypatch, case):
+    from hummingbot.core import submission_admission
+
+    now = [0.]
+    monkeypatch.setattr(submission_admission, 'monotonic', lambda: now[0])
+    recorder = SubmissionAdmission()
+    turns = []
+
+    async def take(slot, name):
+        async with slot:
+            turns.append(name)
+            if name == 'ack':
+                now[0] += .2
+                if case == 'cancel_granted':
+                    # Run after the ACK grants the writer but before the send resumes.
+                    asyncio.get_running_loop().call_soon(send.cancel)
+            if name == 'ready' and case == 'cancel_intent':
+                intent.cancel()
+
+    def ready(name):
+        return asyncio.create_task(take(recorder.write(
+            'final_authority', final=True, respect_queued_writes=True), name))
+
+    async with recorder.write('open_ack', final=True):
+        ack = asyncio.create_task(take(recorder.write('cancel_ack'), 'ack'))
+        if case == 'older_intent':
+            intent = asyncio.create_task(take(recorder.intent_write(), 'intent'))
+        send = ready('ready')
+        if case != 'older_intent':
+            intent = asyncio.create_task(take(recorder.intent_write(), 'intent'))
+        last = ready('last')
+        await asyncio.sleep(0)
+        if case == 'cancel_ready':
+            send.cancel()
+    outcomes = await asyncio.gather(ack, send, intent, last, return_exceptions=True)
+    expected = {'older_intent': ['ack', 'intent', 'ready', 'last'],
+                'cancel_ready': ['ack', 'intent', 'last'],
+                'cancel_intent': ['ack', 'ready', 'last'],
+                'cancel_granted': ['ack', 'intent', 'last']}
+    assert turns == expected[case]
+    assert all(result is None or isinstance(result, asyncio.CancelledError) for result in outcomes)
+    assert not recorder.locked() and not recorder._deferred_authorities and recorder._owed_intent is None

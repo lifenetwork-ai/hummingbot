@@ -323,6 +323,14 @@ scheduling, database work and rollback or commit. Join the spans by the
 hashed order and parent span ID, then use the probe timestamps and the Spot
 SELL replacement markers to compare latency with quote activity.
 
+When cumulative recorder contention reaches 250 ms within admission or
+placement, the stage and its matching `order.submit` carry
+`recorder_lock_wait_evidence` or `final_slot_wait_evidence`. The writer totals
+include overlapping portions of each hold across retries. Count them once.
+`final_slot_wait_ms` is part of `final_authority_ms`. A prepared send queued
+behind a tracker update must wait for that update. Once the update finishes,
+one such send can precede a later intent, which then gets the next turn.
+
 With engine diagnostics enabled, the existing `intent_admission_waiting`
 warning includes the check interval and `ownership_writer_overlap`. This field
 names any observed engine writer whose transaction overlapped the check

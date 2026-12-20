@@ -234,38 +234,40 @@ class RecorderWriteTiming:
             return
         tracer, parent, start = wait
         end = self._holder[0]
-        if tracer is not _ACTIVE or end - start < _RECORDER_WAIT_SLOW_NS:
+        if tracer is not _ACTIVE or end <= start:
             return
         try:
-            writers, attributed_ns = {}, 0
-            for began, finished, operation in reversed(self._turns):
-                if finished <= start:
-                    break
-                overlap_ns = min(end, finished) - max(start, began)
-                if overlap_ns <= 0:
-                    continue
-                stats = writers.setdefault(operation, [0, 0, 0, 0])
-                stats[0] += 1
-                stats[1] += overlap_ns
-                stats[2] = max(stats[2], overlap_ns)
-                stats[3] = max(stats[3], finished - began)
-                attributed_ns += overlap_ns
-            wait_ms = round((end - start) / 1e6, 3)
-            evidence = dict(wait_ms=wait_ms,
-                            writers={operation: dict(turns=count, total_ms=round(total / 1e6, 3),
-                                                     max_overlap_ms=round(overlap / 1e6, 3), max_hold_ms=round(hold / 1e6, 3))
-                                     for operation, (count, total, overlap, hold) in writers.items()},
-                            unattributed_ms=round((end - start - attributed_ns) / 1e6, 3),
-                            truncated=self._discarded_until is not None and self._discarded_until > start)
             with tracer.lock:
                 row = tracer.active.get(parent)
-                if row is not None and row['operation'] in ('order.place', 'order.admission'):
-                    field = 'final_slot_wait_evidence' if row['operation'] == 'order.place' else 'recorder_lock_wait_evidence'
-                    # A checkpoint retry can reacquire the slot on the same request.
-                    if wait_ms > row.get(field, {}).get('wait_ms', 0):
-                        row[field] = evidence
+                if row is None or row['operation'] not in ('order.place', 'order.admission'):
+                    return
+                # Keep bounded counters, not a list of retries. A series of short
+                # waits can exceed the threshold even if no individual wait does.
+                total, writers, truncated = tracer._recorder_waits.get(parent, (0, {}, False))
+                for began, finished, operation in reversed(self._turns):
+                    if finished <= start:
+                        break
+                    overlap = min(end, finished) - max(start, began)
+                    if overlap <= 0:
+                        continue
+                    stats = writers.setdefault(operation, [0, 0, 0, 0])
+                    stats[0] += 1
+                    stats[1] += overlap
+                    stats[2] = max(stats[2], overlap)
+                    stats[3] = max(stats[3], finished - began)
+                truncated |= self._discarded_until is not None and self._discarded_until > start
+                tracer._recorder_waits[parent] = (total + end - start, writers, truncated)
         except Exception:
             pass
+
+
+def _recorder_wait_evidence(total, writers, truncated):
+    attributed = sum(stats[1] for stats in writers.values())
+    return dict(wait_ms=round(total / 1e6, 3),
+                writers={operation: dict(turns=count, total_ms=round(duration / 1e6, 3),
+                                         max_overlap_ms=round(overlap / 1e6, 3), max_hold_ms=round(hold / 1e6, 3))
+                         for operation, (count, duration, overlap, hold) in writers.items()},
+                unattributed_ms=round((total - attributed) / 1e6, 3), truncated=truncated)
 
 
 def _identity(value):
@@ -569,6 +571,7 @@ class EngineDiagnostics:
             raise ValueError('Diagnostic retention exceeds its fixed bounds')
         self.emit = emit or self._log
         self.clock, self.max_active = clock, max_active
+        self._recorder_waits = {}
         self.recent, self.active, self.operations = deque(maxlen=capacity), {}, {}
         self._shutdown_recent = deque(maxlen=32)
         self._submission_recent = deque(maxlen=64)
@@ -657,11 +660,17 @@ class EngineDiagnostics:
                 # Short child spans can add up to a slow submit without ever
                 # crossing their own log threshold. Keep only fixed timing keys.
                 if row['operation'] in ('order.admission', 'order.place'):
+                    wait = self._recorder_waits.pop(row['id'], None)
+                    evidence = 'final_slot_wait_evidence' if row['operation'] == 'order.place' else 'recorder_lock_wait_evidence'
+                    if wait and wait[0] >= _RECORDER_WAIT_SLOW_NS:
+                        row[evidence] = _recorder_wait_evidence(*wait)
                     parent = self.active.get(row['parent'])
                     if (parent and parent['operation'] == 'order.submit' and row['order']
                             and parent['order'] == row['order']):
                         if row['operation'] == 'order.place':
                             parent['placement_ms'] = round(duration, 3)
+                        if evidence in row:
+                            parent[evidence] = row[evidence]
                         for field, operation in _SUBMISSION_TIMING_OPERATIONS.items():
                             if operation == row['operation'] and field in row:
                                 parent[field] = row[field]
@@ -675,8 +684,9 @@ class EngineDiagnostics:
                 stats['errors'] += bool(error)
                 stats['last_end_ns'] = now
                 stats['max_duration_ms'] = max(stats['max_duration_ms'], duration)
-                if (duration >= SLOW_MS[row['operation']] or 'final_slot_wait_evidence' in row
-                        or 'recorder_lock_wait_evidence' in row):
+                if duration >= SLOW_MS[row['operation']] or (
+                        row['operation'] != 'order.submit'
+                        and ('final_slot_wait_evidence' in row or 'recorder_lock_wait_evidence' in row)):
                     self._slow.append(dict(row, duration_ms=duration, end_ns=now, error=bool(error)))
                     self._unpublished_slow = min(self._unpublished_slow + 1, len(self._slow))
         except Exception:
@@ -1317,3 +1327,4 @@ class EngineDiagnostics:
                 await asyncio.sleep(.01)  # Never queue teardown behind a saturated DB executor.
         with self.lock:
             self.active.clear()
+            self._recorder_waits.clear()

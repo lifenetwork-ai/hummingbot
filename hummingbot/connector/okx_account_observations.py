@@ -49,11 +49,12 @@ class BalanceSnapshot:
     # Negative evidence only. A retained guard cannot refresh cash or confirm a fill.
     retained_guards: Mapping[str, _CurrencyGuard] = field(default_factory=dict)
     # Only for comparing holds during a dispute. Never a spendable balance.
-    spot_usdt_gap: Decimal | None = field(default=None, repr=False)
+    spot_cash_gaps: Mapping[str, Decimal] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         object.__setattr__(self, 'currencies', frozenset(self.currencies))
         object.__setattr__(self, 'confirmed_times', MappingProxyType(dict(self.confirmed_times)))
+        object.__setattr__(self, 'spot_cash_gaps', MappingProxyType(dict(self.spot_cash_gaps)))
         object.__setattr__(self, 'retained_guards', MappingProxyType(dict(self.retained_guards)))
 
     def currency_guard(self, asset):
@@ -72,7 +73,7 @@ class BalanceSnapshot:
             return guard.through_ms
         return None
 
-    def after_read(self, snapshot_ms, present, started_ns, confirmed, *, spot_usdt_gap=None):
+    def after_read(self, snapshot_ms, present, started_ns, confirmed, *, spot_cash_gaps=None):
         """A new full read confirms, retains or removes each currency's evidence.
 
         Never extend a retained interval to a later account time. Only its
@@ -85,7 +86,7 @@ class BalanceSnapshot:
             if guard is not None:
                 retained[asset] = guard
         return BalanceSnapshot(snapshot_ms or self.venue_ms, time.time() if snapshot_ms is not None else None,
-                               present, started_ns, confirmed, retained, spot_usdt_gap)
+                               present, started_ns, confirmed, retained, spot_cash_gaps or {})
 
 
 class _PrivateConflict(NamedTuple):
@@ -109,16 +110,18 @@ class _WalletDecision(Enum):
 
 
 @dataclass(frozen=True)
-class _SpotQuoteHold:
-    """Negative evidence across a single USDT dispute, never a source of funds."""
+class _SpotCashHold:
+    """Negative evidence across a single Spot currency dispute, never a source of funds."""
     free_floor: Decimal = field(repr=False)
     exact: bool
 
     def include(self, row, gap):
-        return _SpotQuoteHold(min(self.free_floor, _free_quote(row)), self.exact and gap == 0)
+        if gap is None:
+            return None
+        return _SpotCashHold(min(self.free_floor, _free_cash(row)), self.exact and gap == 0)
 
 
-def _free_quote(row):
+def _free_cash(row):
     cash, available, equity, available_equity = (row.get(key) for key in (
         'cash_balance', 'available_cash', 'equity', 'available_equity'))
     if (None in (cash, available, equity, available_equity)
@@ -143,7 +146,7 @@ class _BalanceFault(NamedTuple):
     # A replacement read can preserve the original wait, never confirm the dispute.
     retention_snapshot: BalanceSnapshot | None = None
     retention_failure: str | None = None
-    quote_hold: _SpotQuoteHold | None = None
+    cash_hold: _SpotCashHold | None = None
 
     def private_supersedes(self, native_ms):
         return not self.needs_signed_read and (native_ms or 0) > max(self.currency_ms, self.account_ms)
@@ -251,10 +254,10 @@ def _cash_split_and_gap(values):
     return ('balanced' if not gap else 'below_cash'), gap
 
 
-def _cash_gap_match(snapshot, gap):
-    if gap is None or snapshot.spot_usdt_gap is None:
+def _cash_gap_match(snapshot, asset, gap):
+    if gap is None or asset not in snapshot.spot_cash_gaps:
         return None
-    return gap == snapshot.spot_usdt_gap
+    return gap == snapshot.spot_cash_gaps[asset]
 
 
 def _cash_hold_failure(connector, asset, values):
@@ -266,11 +269,11 @@ def _cash_hold_failure(connector, asset, values):
     cash = values['cash_balance']
     if cash != signed.get('cash_balance'):
         return 'cash_changed'
-    # USDT can have cash outside the available and frozen amounts. A changing
-    # nonnegative gap neither funds a BUY nor invalidates the base held for SELLs.
+    # A nonnegative residual is never collateral. Keep its history across
+    # both retry paths so only independently funded orders can survive it.
     _, gap = _cash_split_and_gap(values)
-    if asset == 'USDT' and connector.name == 'okx':
-        if gap is None or connector.balance_snapshot.spot_usdt_gap is None:
+    if connector.name == 'okx':
+        if gap is None or asset not in connector.balance_snapshot.spot_cash_gaps:
             return 'cash_sum_mismatch'
     elif gap != 0:
         return 'cash_sum_mismatch'
@@ -407,24 +410,24 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     if private_conflict and frame_ms >= private_conflict.event_ms:
         retention_read_ns = None
         failure = 'frame_not_newer'
-    quote_hold = None
-    if retention_read_ns and asset == 'USDT':
-        if previous is None:
+    cash_hold = None
+    if retention_read_ns:
+        if previous is None and asset in snapshot.spot_cash_gaps:
             signed = connector.account_balance_observations.get(asset, {})
-            quote_hold = _SpotQuoteHold(_free_quote(signed), connector.balance_snapshot.spot_usdt_gap == 0)
-        else:
-            quote_hold = previous.quote_hold
-        if quote_hold is not None:
+            cash_hold = _SpotCashHold(_free_cash(signed), snapshot.spot_cash_gaps[asset] == 0)
+        elif previous is not None:
+            cash_hold = previous.cash_hold
+        if cash_hold is not None:
             row = dict(private_conflict.amounts)
             _, gap = _cash_split_and_gap(row)
-            quote_hold = quote_hold.include(row, gap)
+            cash_hold = cash_hold.include(row, gap)
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0, frame_ms),
                                   received_ns, needs_signed_read,
                                   bounded_private and (previous is None or previous.bounded_private), private_conflict,
                                   confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns,
                                   retention_snapshot=connector.balance_snapshot if retention_read_ns else None,
-                                  retention_failure=failure, quote_hold=quote_hold)
+                                  retention_failure=failure, cash_hold=cash_hold)
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
@@ -445,8 +448,8 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     split = gap_match = None
     if private_conflict and connector.name == 'okx':
         split, gap = _cash_split_and_gap(dict(private_conflict.amounts))
-        if asset == 'USDT' and signed_dispute:
-            gap_match = _cash_gap_match(connector.balance_snapshot, gap)
+        if signed_dispute:
+            gap_match = _cash_gap_match(connector.balance_snapshot, asset, gap)
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
                                extra=dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
                                           currency_ms=currency_ms, account_ms=account_ms,
@@ -476,7 +479,7 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms):
     conflict = fault.private_conflict
     # Carried holds are withdrawal evidence only. The shortcut for matching
     # in-flight reads still requires the original disputed snapshot.
-    if asset == 'USDT' and (fault.quote_hold is None or not fault.quote_hold.exact):
+    if fault.cash_hold is None or not fault.cash_hold.exact:
         return False  # A retained difference cannot confirm admission on an overlapping read.
     if (fault.retention_read_ns != connector.balance_snapshot.read_started_ns
             or conflict.signed_through != connector.balance_snapshot.venue_ms
@@ -771,7 +774,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     if len(present) != len(details) or None in present:
         raise ValueError('Invalid currencies in OKX account balance snapshot')
     confirmed = {}
-    spot_usdt_gap = None
+    spot_cash_gaps = {}
     matching_freezes = {}
     hold_checks = {}
     conflicts = {}
@@ -807,10 +810,10 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             _, native_ms = connector.balance_observation_times[asset]
             if native_ms is not None and snapshot_ms is not None and native_ms <= snapshot_ms:
                 confirmed[asset] = native_ms
-                if live.name == 'okx' and asset == 'USDT':
-                    frozen = connector.frozen_quote_observation
-                    if frozen is not None:
-                        _, spot_usdt_gap = _cash_split_and_gap(dict(observations[asset], frozenBal=frozen[0]))
+                if live.name == 'okx':
+                    _, gap = _cash_split_and_gap(dict(observations[asset], frozenBal=_wallet_amount(detail.get('frozenBal'))))
+                    if gap is not None:
+                        spot_cash_gaps[asset] = gap
                 if fault and before.get(asset) is live.account_balance_observations.get(asset):
                     if _confirms_inflight_freeze(live, detail, snapshot_ms, native_ms):
                         matching_freezes[asset] = fault
@@ -847,7 +850,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         if asset == 'USDT':
             connector.frozen_quote_observation = None
     connector.balance_snapshot = connector.balance_snapshot.after_read(
-        snapshot_ms, present, started_ns, confirmed, spot_usdt_gap=spot_usdt_gap)
+        snapshot_ms, present, started_ns, confirmed, spot_cash_gaps=spot_cash_gaps)
     # No await or notification until every balance and confirmation is ready.
     # Controllers can hold references to these maps across refreshes.
     for current, updated in ((live._account_balances, connector._account_balances),
@@ -869,12 +872,12 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
     for asset, (conflict, failure) in hold_checks.items():
         fault = live.balance_faults.get(asset)
         if fault is not None and fault.private_conflict is conflict:
-            quote_hold = fault.quote_hold
-            if quote_hold is not None and failure is None:
-                quote_hold = quote_hold.include(observations[asset], spot_usdt_gap)
+            cash_hold = fault.cash_hold
+            if cash_hold is not None and failure is None:
+                cash_hold = cash_hold.include(observations[asset], spot_cash_gaps.get(asset))
             live.balance_faults[asset] = fault._replace(
                 retention_snapshot=live.balance_snapshot if failure is None else None,
-                retention_failure=failure, quote_hold=quote_hold)
+                retention_failure=failure, cash_hold=cash_hold)
     if snapshot_ms and live._wallet_frame_ms:
         live._wallet_frame_ms = {asset: stamp for asset, stamp in live._wallet_frame_ms.items() if stamp > snapshot_ms}
     _observe_wallet(live)

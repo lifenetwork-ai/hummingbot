@@ -46,6 +46,8 @@ async def ladder(monkeypatch, *, buys=0, skew=False):
         order = level.order
         order.client_order_id = f'{config.side.name.lower()}-{i}'
         order.exchange_order_id = f'venue-{i}'
+        if not buy:
+            order._cash_sell_reserved_base = order.amount  # Original debit with fees charged in quote.
         level.executor._open_order = TrackedOrder(order.client_order_id)
         level.executor._open_order.order = order
         connector.in_flight_orders[order.client_order_id] = order
@@ -108,7 +110,11 @@ async def test_mixed_ladder_checks_all_buy_exposure_before_waiting_for_base_cash
                                                         details=[dict(state.rows[1], availBal='9000')]))
     await state.dispute(frame_offset=150)
     actions = await state.run(report=case != 'pending_report')
-    if case in ('ready', 'pending_report'):
+    if case == 'dual_fault':
+        # No committed BUY proof. Base cash independently covers all SELLs.
+        assert [a.executor_id for a in actions] == [state.levels[0].executor.config.id]
+        assert not c.create_actions_proposal()
+    elif case in ('ready', 'pending_report'):
         assert actions == []
         assert not c.exposure_within_caps()
         assert not c.create_actions_proposal()
@@ -144,7 +150,7 @@ async def test_free_cash_dispute_keeps_ten_sells_but_cannot_admit_an_order(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['fee', 'all_below_fee', 'outside_depth', 'usdt', 'next_frame'])
+@pytest.mark.parametrize('change', ['fee', 'all_below_fee', 'outside_depth', 'usdt', 'next_frame', 'next_frame_short'])
 async def test_skew_wait_rechecks_live_price_fee_and_wallet_evidence(monkeypatch, change):
     state = await ladder(monkeypatch, skew=True)
     c = state.controller
@@ -169,9 +175,10 @@ async def test_skew_wait_rechecks_live_price_fee_and_wallet_evidence(monkeypatch
     elif change == 'usdt':
         state.wallet.account_balance_observations['USDT']['observed_at'] = 0
     else:
-        await state.dispute(frame_offset=250, availBal='900', availEq='900')
+        free = '900' if change == 'next_frame' else '.99'
+        await state.dispute(frame_offset=250, availBal=free, availEq=free)
     actions = await state.run()
-    expected = state.levels
+    expected = [] if change == 'next_frame' else state.levels
     if change in ('fee', 'all_below_fee'):
         # A SELL must still cover its fee at the live reference.
         expected = [level for level in state.levels if level.order.price - 100 < fee * level.order.price]
@@ -1679,3 +1686,98 @@ async def test_local_quote_survives_only_a_bounded_wallet_wait(monkeypatch, side
         assert pending.is_set()
         await controller.update_processed_data()
         assert denial() == (None if outcome == 'confirmed' else 'executor_stopping')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['ws_gap', 'ws_balanced', 'rest_lag', 'rest_gap', 'rest_then_ws', 'ws_then_rest'])
+@pytest.mark.parametrize('age_ms', [90, 850])
+async def test_base_gap_keeps_only_funded_quotes_until_original_deadline(monkeypatch, path, age_ms):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    committed_buy_guard(state, monkeypatch)
+    c = state.controller
+    start = state.wallet.balance_snapshot.read_started_ns
+    now = start + age_ms * 1_000_000
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    deadline = min(now + 300_000_000, start + 1_000_000_000)
+    await state.dispute(frame_offset=200, availBal='998.99999999', availEq='998.99999999', frozenBal='1')
+    assert not await state.run()
+
+    async def lagging():
+        row = state.rows[0]
+        if path == 'rest_gap':
+            row = dict(row, availBal='997', availEq='997', frozenBal='2')
+        await read_wallet(state.wallet, state.stamp + 150, row, state.rows[1])
+        state.sync()
+
+    now += 40_000_000
+    if path.startswith('rest'):
+        await lagging()
+    if 'ws' in path:
+        free = '997.99999999' if path == 'ws_gap' else '998'
+        await state.dispute(frame_offset=250, availBal=free, availEq=free, frozenBal='2')
+    if path == 'ws_then_rest':
+        await lagging()
+    assert not await state.run()
+    assert c._quote_retention_deadline_ns == deadline
+    assert not c.exposure_within_caps() and not c.create_actions_proposal()
+    assert c.prepare_entry_order(state.levels[5].executor.config) is None
+    now = deadline
+    assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['private', 'lagging', 'fee', 'equity'])
+async def test_base_gap_never_uses_unexplained_cash_or_forgets_a_shortfall(monkeypatch, source):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    committed_buy_guard(state, monkeypatch)
+    if source == 'fee':
+        state.levels[5].order._cash_sell_reserved_base = Decimal('.11')
+    short = dict(availBal='.5' if source == 'fee' else '.49', availEq='.49', frozenBal='1')
+    if source == 'equity':
+        short['availBal'] = '998'
+    if source == 'fee':
+        short['availEq'] = '.5'
+    if source == 'lagging':
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+        await read_wallet(state.wallet, state.stamp + 150, dict(state.rows[0], **short), state.rows[1])
+    else:
+        await state.dispute(frame_offset=200, **short)
+    await state.dispute(frame_offset=250, availBal='998', availEq='998', frozenBal='2')
+    actions = await state.run()
+    assert {a.executor_id for a in actions} == {level.executor.config.id for level in state.levels[5:]}
+    assert not state.controller.create_actions_proposal()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['unknown_fee', 'signed_gap', 'rest_short', 'stale_ack'])
+async def test_incomplete_base_evidence_cannot_fund_a_sell_on_retry(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    if case == 'unknown_fee':
+        state.levels[5].order._cash_sell_reserved_base = None
+    if case == 'signed_gap':
+        row = dict(state.rows[0], availBal='.49', availEq='.49', frozenBal='1')
+        await read_wallet(state.wallet, state.stamp + 120, row, state.rows[1])
+    if case == 'stale_ack':
+        state.levels[5].order.exchange_order_id = None
+    await state.dispute(frame_offset=200, availBal='998.99', availEq='998.99', frozenBal='1')
+    if case == 'rest_short':
+        row = dict(state.rows[0], availBal='.49', availEq='.49', frozenBal='999.51')
+        await read_wallet(state.wallet, state.stamp + 150, row, state.rows[1])
+    await state.dispute(frame_offset=250, availBal='998', availEq='998', frozenBal='2')
+    actions = await state.run()
+    stopped = state.levels if case == 'stale_ack' else state.levels[5:]
+    assert {a.executor_id for a in actions} == {level.executor.config.id for level in stopped}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['signed', 'private'])
+async def test_overstated_base_cannot_back_sell_at_first_dispute(monkeypatch, source):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    if source == 'signed':
+        row = dict(state.rows[0], frozenBal='.01')
+        await read_wallet(state.wallet, state.stamp + 120, row, state.rows[1])
+    await state.dispute(frame_offset=200, availBal='999', availEq='999',
+                        frozenBal='1.01' if source == 'private' else '1')
+    actions = await state.run()
+    assert {a.executor_id for a in actions} == {level.executor.config.id for level in state.levels[5:]}

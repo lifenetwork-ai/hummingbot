@@ -41,6 +41,7 @@ class SpotRetentionProof(NamedTuple):
     exact_cash_holds: bool
     quote_disputed: bool
     committed_buys_funded: bool
+    sells_funded: bool
 
     def withdraw_buy(self, *, awaiting_ack):
         return self.quote_disputed and (awaiting_ack or not self.committed_buys_funded)
@@ -406,8 +407,8 @@ class BalanceVerifier:
             raise SpotRetentionDenied('wallet_amount_conflict')
         return min(start + MAX_RETENTION_READ_AGE_NS, first + WALLET_RECHECK_WAIT_NS)
 
-    def spot_retention_proof(self, connector, quote, *, reserved_base, buy_notional, inventory_cap, committed_cost,
-                             inventory_time=None):
+    def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
+                             committed_cost, inventory_time=None):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -430,7 +431,13 @@ class BalanceVerifier:
         if not 0 <= reserved_base <= min(cash, equity):
             raise SpotRetentionDenied('base_reservation')
         funded = False
-        hold = None if quote.trusted else faults['USDT'].quote_hold
+        base_hold = None if self.trusted else faults[self.asset].cash_hold
+        base_exact = self.trusted or (base_hold is not None and base_hold.exact)
+        # A residual cannot prove a freeze. Require the free balance alone
+        # to cover every SELL again, including fees and pending cancellations.
+        sells_funded = base_exact or (sell_costs_known and base_hold is not None and reserved_base <= min(
+            _amount(self.engine_limit), base_hold.free_floor))
+        hold = None if quote.trusted else faults['USDT'].cash_hold
         if quote.trusted:
             if inventory_time is not None:
                 quote.shared(inventory_time, tolerance=1)
@@ -443,9 +450,10 @@ class BalanceVerifier:
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
             funded = 0 < buy_notional <= cost <= free
-        exact = failure is None and (quote.trusted or (hold is not None and hold.exact))
-        return SpotRetentionProof(min(deadlines), can_wait_before_send=failure is None, exact_cash_holds=exact,
-                                  quote_disputed=not quote.trusted, committed_buys_funded=funded)
+        can_wait = failure is None and base_exact
+        exact = can_wait and (quote.trusted or (hold is not None and hold.exact))
+        return SpotRetentionProof(min(deadlines), can_wait_before_send=can_wait, exact_cash_holds=exact,
+                                  quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin
