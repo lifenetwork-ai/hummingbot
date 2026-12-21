@@ -91,6 +91,45 @@ def test_rejected_prepared_order_without_transport_has_local_reason(history):
     assert history.order("order")["order"]["exchange_error_code"] is None
 
 
+@pytest.mark.parametrize("conflict", [
+    "BuyOrderCreated", "SellOrderCreated", "OrderFilled", "ACK", "unknown_status",
+    "BuyOrderCompleted", "SellOrderCompleted", "OrderExpired", "OrderCancelled",
+])
+@pytest.mark.parametrize("transport", [True, False])
+def test_conflicting_history_suppresses_failure_reason_even_outside_timeline_page(history, conflict, transport):
+    seed(history, "conflict", receipt=receipt("conflict") if transport else None, transport=transport)
+    seed(history, "unrelated", receipt=receipt("unrelated"))
+    with Session(history.engine) as session, session.begin():
+        session.add_all([
+            OrderStatus(order_id="conflict", timestamp=1700000000001, status=conflict),
+            OrderStatus(order_id="conflict", timestamp=1700000000100, status="OrderFailure"),
+        ])
+
+    rows = {item["id"]: item for item in history.orders()["items"]}
+    assert rows["conflict"]["failure_reason"] is None
+    assert rows["conflict"]["exchange_error_code"] is None
+    assert rows["unrelated"]["failure_reason"] == "exchange_insufficient_funds"
+    detail = history.order("conflict", timeline_limit=1)
+    assert detail["timeline_truncated"]
+    assert [item["status"] for item in detail["timeline"]] == ["OrderFailure"]
+    assert detail["order"] == rows["conflict"]
+
+
+@pytest.mark.parametrize("transport", [True, False])
+def test_pending_and_failure_history_allow_consistent_rejection_evidence(history, transport):
+    seed(history, "order", receipt=receipt("order") if transport else None, transport=transport)
+    with Session(history.engine) as session, session.begin():
+        session.add_all([
+            OrderStatus(order_id="order", timestamp=1700000000001, status="PendingBuy"),
+            OrderStatus(order_id="order", timestamp=1700000000100, status="OrderFailure"),
+        ])
+    item, = history.orders()["items"]
+    assert item["side"] == "BUY"
+    assert item["failure_reason"] == ("exchange_insufficient_funds" if transport else "prepared_no_transport")
+    assert item["exchange_error_code"] == ("51008" if transport else None)
+    assert history.order("order", timeline_limit=1)["order"] == item
+
+
 def test_order_page_query_count_is_bounded(history):
     for index in range(5):
         identity = f"order-{index}"

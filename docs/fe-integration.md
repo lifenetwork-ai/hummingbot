@@ -1149,7 +1149,9 @@ The default timeline requests `?exclude_event_type=guard_changed&limit=10`.
 Showing all technical logs, selecting guard changes or selecting the observer
 source removes the exclusion. Start a new cursor chain when filters change.
 Existing requests without exclusion retain their original cursor scope.
-Deploy the API filter before enabling this dashboard version.
+Migration 031 adds a partial index on (bot_id, session_id, id) for events other
+than guard_changed. Apply the migration and deploy the API filter before
+enabling this dashboard version.
 
 Events include immutable resolved configuration at creation, profile/step transitions,
 stop/expiry and observed guard changes. Control transitions share their original
@@ -1263,7 +1265,10 @@ Other verified reasons include `exchange_expired_request` and `exchange_price_li
 A rejected prepared attempt without transport evidence has `prepared_no_transport`
 and no exchange code. Missing, ambiguous or inconsistent evidence leaves both
 fields null. Do not infer rejection from a timeout, a missing code or a partial fill.
-The read uses the stored attempt and does not request exchange history.
+The read checks the entire stored order status history, even when the returned
+timeline is truncated. Only PendingBuy, PendingSell and OrderFailure are
+consistent with a pre-admission rejection. Any other recorded status suppresses
+both diagnostics. The read does not request exchange history.
 
 Managed order history preserves BUY/SELL intent before submission. A private
 cancel with an exchange ID can resolve a fully recorded intent before a Created
@@ -1310,6 +1315,10 @@ The optional value `mark_price` is a decimal string from the same position row
 and shares its `observed_at`. Missing or invalid marks are null. For a fresh
 LONG with mark 82 and liquidation price 80 the signed distance is +2.44%
 (`(mark - liquidation) / mark * 100`). Reverse the numerator for SHORT.
+Show positive distances below 0.01% as `<0.01%` and reserve zero for the threshold.
+For the same position update and trade ID, a newer WS push time orders mark
+updates. A REST read overtaken by a WS update cannot overwrite that mark.
+A subsequent REST read without push time preserves the previous push watermark.
 Show no current distance when the observation is stale or either price is
 unavailable. Distance from entry is a separate historical reference. Spot
 positions are `not_applicable`. `/performance` reuses the existing V2 controller

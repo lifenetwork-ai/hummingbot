@@ -313,9 +313,12 @@ def test_large_page_has_constant_query_count(history):
     store, _, _ = history
     receipt, _, _ = start(history)
     with store.engine.begin() as connection:
+        # Include non-guard transitions so session_created is selective even
+        # within the partial index. An all-guard fixture leaves just one row.
         connection.execute(text("""INSERT INTO mm_events
             (bot_id,session_id,event_key,event_type,source,generation,control_version,payload,created_at)
-            SELECT :bot,:session,'bulk-'||n,'guard_changed','observer',0,1,'{}'::jsonb,clock_timestamp()
+            SELECT :bot,:session,'bulk-'||n,CASE WHEN n%2=0 THEN 'guard_changed' ELSE 'step_changed' END,
+                   'observer',0,1,'{}'::jsonb,clock_timestamp()
             FROM generate_series(1,1000) n"""), {'bot': store.bot_id, 'session': receipt['session_id']})
     counts = []
 
@@ -336,6 +339,68 @@ def test_large_page_has_constant_query_count(history):
     def indexed(node):
         return 'event_type' in node.get('Index Cond', '') or any(indexed(child) for child in node.get('Plans', []))
     assert indexed(plan)
+
+
+def test_excluded_guard_history_uses_partial_index_under_generic_plan(history):
+    import re
+    import time
+    from test.integration.postgres.test_admin_load_plans import nodes
+
+    from sqlalchemy import text
+
+    from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
+
+    store, _, _ = history
+    receipt, _, _ = start(history)
+    session_id = receipt['session_id']
+    with store.engine.begin() as connection:
+        with bootstrap_io_budget(connection, time.monotonic() + 60):
+            connection.execute(text("SELECT set_config('statement_timeout','60s',true)"))
+            connection.execute(text("""INSERT INTO mm_events
+                (bot_id,session_id,event_key,event_type,source,generation,control_version,payload,created_at)
+                SELECT :bot,:session,'guard-plan-'||n,
+                    CASE WHEN n<=11 THEN 'step_changed' ELSE 'guard_changed' END,
+                    'observer',0,1,'{}'::jsonb,clock_timestamp()
+                FROM generate_series(1,100011) n"""), {'bot': store.bot_id, 'session': session_id})
+            connection.execute(text("ANALYZE mm_events"))
+
+    statements = []
+
+    def capture(_db, _cursor, statement, parameters, _context, _many):
+        if 'ORDER BY mm_events.id DESC' in statement:
+            statements.append((statement, parameters))
+
+    event.listen(store.engine, 'before_cursor_execute', capture)
+    try:
+        first = session_events(store, session_id, limit=10, exclude_event_type='guard_changed')
+        second = session_events(store, session_id, limit=10, exclude_event_type='guard_changed',
+                                cursor=first['next_cursor'])
+    finally:
+        event.remove(store.engine, 'before_cursor_execute', capture)
+    assert len(first['items']) == 10 and len(second['items']) == 2 and second['next_cursor'] is None
+    assert all(item['event_type'] != 'guard_changed' for page in (first, second) for item in page['items'])
+
+    # Explain the real page SQL, including its bound predicates and limit.
+    # Convert psycopg2 named placeholders into PostgreSQL PREPARE parameters
+    # so we exercise the generic plan rather than only a literalized query.
+    assert len(statements) == 2
+    for statement, parameters in statements:
+        names = list(dict.fromkeys(re.findall(r'%\(([^)]+)\)s', statement)))
+        prepared = re.sub(r'%\(([^)]+)\)s', lambda match: '$' + str(names.index(match[1]) + 1), statement)
+        arguments = ','.join('%(' + name + ')s' for name in names)
+        with store.engine.begin() as connection:
+            connection.execute(text("SET LOCAL plan_cache_mode = force_generic_plan"))
+            connection.exec_driver_sql("PREPARE guard_history_page AS " + prepared)
+            try:
+                plan = connection.exec_driver_sql(
+                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE guard_history_page(" + arguments + ")",
+                    parameters,
+                ).scalar_one()[0]['Plan']
+            finally:
+                connection.exec_driver_sql("DEALLOCATE guard_history_page")
+        assert any(node.get('Index Name') == 'idx_mm_events_session_without_guards' for node in nodes(plan)), plan
+        assert not {'Sort', 'Seq Scan'} & {node['Node Type'] for node in nodes(plan)}, plan
+        assert sum(node.get('Rows Removed by Filter', 0) for node in nodes(plan)) <= 2, plan
 
 
 @pytest.mark.parametrize('aged_during_startup', [False, True])

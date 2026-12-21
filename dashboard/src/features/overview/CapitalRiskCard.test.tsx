@@ -150,6 +150,9 @@ describe('current liquidation distance', () => {
     { side: 'SHORT' as const, markPrice: '98', liqPrice: '100', expected: '2.04% from mark', crossed: false },
     { side: 'LONG' as const, markPrice: '79', liqPrice: '80', expected: '-1.27% from mark', crossed: true },
     { side: 'SHORT' as const, markPrice: '101', liqPrice: '100', expected: '-0.99% from mark', crossed: true },
+    { side: 'LONG' as const, markPrice: '100', liqPrice: '99.999', expected: '<0.01% from mark', crossed: false },
+    { side: 'SHORT' as const, markPrice: '100', liqPrice: '100.009', expected: '<0.01% from mark', crossed: false },
+    { side: 'LONG' as const, markPrice: '100', liqPrice: '99.99', expected: '0.01% from mark', crossed: false },
     { side: 'LONG' as const, markPrice: '80', liqPrice: '80', expected: '0.00% from mark', crossed: true },
   ])('shows signed $side distance from a fresh mark $markPrice', ({ side, markPrice, liqPrice, expected, crossed }) => {
     const view = baseView()

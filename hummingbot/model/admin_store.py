@@ -251,10 +251,17 @@ class AdminStore:
     def _order_read_rows(query):
         # The attempt has a unique order ID. Joining it preserves keyset paging
         # and avoids fetching a receipt for every order in a separate query.
+        # A late ACK or fill can leave contradictory timeline evidence even
+        # when the latest status and attempt still indicate rejection.
+        conflicting_history = select(OrderStatus.id).where(
+            OrderStatus.order_id == Order.id,
+            OrderStatus.status.notin_(("PendingBuy", "PendingSell", "OrderFailure"))
+        ).correlate(Order).exists()
         return query.outerjoin(SubmissionAttempt, and_(
             SubmissionAttempt.order_id == Order.id,
             SubmissionAttempt.state == "rejected",
             Order.last_status == "OrderFailure",
+            ~conflicting_history,
         )).with_entities(*Order.__table__.c,
                          SubmissionAttempt.order_id.label("rejected_attempt_id"),
                          SubmissionAttempt.receipt.label("rejection_receipt"),
@@ -317,7 +324,10 @@ class AdminStore:
                 query = query.filter(tuple_(Order.creation_timestamp, Order.id) < tuple(point))
             # These pages only need scalar values. Entity hydration creates an
             # identity-map/attribute graph for every row without using relations.
-            rows = self._order_read_rows(query).order_by(
+            # Open orders cannot have rejection diagnostics. Avoid joining the
+            # attempt table so the open-order index can serve the page directly.
+            query = query.with_entities(*Order.__table__.c) if state == "open" else self._order_read_rows(query)
+            rows = query.order_by(
                 Order.creation_timestamp.desc(), Order.id.desc()).limit(limit + 1).all()
             selected = rows[:limit]
             stats = self._fill_stats(session, selected)

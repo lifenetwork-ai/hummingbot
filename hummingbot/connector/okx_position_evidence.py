@@ -128,6 +128,11 @@ def position_trade_id(row):
     return (int(identity) or None) if identity.isascii() and identity.isdecimal() else None
 
 
+def position_push_ms(row):
+    stamp = venue_update_ms(row, 'pTime')
+    return stamp if stamp is not None and valid_account_time(row, stamp) else None
+
+
 class HedgeQuantityConflict(NamedTuple):
     amount: Decimal
     trade_id: int | None
@@ -146,17 +151,23 @@ class PositionEvidence:
     pending: bool = False
     side: PositionSide | None = None
     amount: Decimal | None = None
+    push_ms: int | None = None
 
     def staged(self, row):
         stamp = venue_update_ms(row)
         changed = stamp is not None and stamp != self.venue_ms
         trade_id = position_trade_id(row) or (None if changed else self.trade_id)
+        # A later REST read can refresh the same execution without pTime.
+        # Retain its last push watermark so delayed WS frames stay fenced.
+        push_ms = position_push_ms(row)
+        if push_ms is None and not changed and trade_id == self.trade_id:
+            push_ms = self.push_ms
         return PositionEvidence(self.pair, stamp or self.venue_ms, trade_id,
-                                None if changed else self.conflict, pending=True)
+                                None if changed else self.conflict, pending=True, push_ms=push_ms)
 
     def accepts(self, row, *, raced, complete, matches_current):
         stamp = venue_update_ms(row)
-        if self.venue_ms is None:
+        if self.venue_ms is None and (stamp is not None or self.push_ms is None):
             return not raced
         if stamp != self.venue_ms:
             return stamp is not None and stamp > self.venue_ms
@@ -174,6 +185,15 @@ class PositionEvidence:
                 conflict.trade_id is None or identity is not None and identity >= conflict.trade_id)
         if ordered and identity > self.trade_id:
             return True
+        # Push time only orders observations of the same execution. It must
+        # never override a quantity conflict or authorize a racing REST read.
+        if self.push_ms is not None:
+            pushed = position_push_ms(row)
+            if complete:
+                if pushed is not None and pushed < self.push_ms:
+                    return False
+            elif pushed is None or pushed <= self.push_ms:
+                return False
         return not raced and (complete or matches_current())
 
 
@@ -336,7 +356,7 @@ class PositionState:
                            margin=optional_decimal(row.get('margin')), liquidation_price=optional_decimal(row.get('liqPx')),
                            mark_price=mark_price if mark_price is not None and mark_price > 0 else None)
         proof = PositionEvidence(
-            pair, leg.venue_ms, leg.trade_id, observation=observation, side=position.position_side,
+            pair, leg.venue_ms, leg.trade_id, push_ms=leg.push_ms, observation=observation, side=position.position_side,
             amount=position.amount, confirmation=PositionConfirmation(stamp, identity, read_started_ns))
         self.trading.set_position(key, position)
         if row.get('mgnMode') != 'isolated':

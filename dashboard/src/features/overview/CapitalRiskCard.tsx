@@ -730,7 +730,7 @@ export function CapitalRiskCard({
                         </span>
                         <span className={cn('font-mono font-bold tabular-nums', markDistPct !== null && markDistPct <= 0 ? 'text-app-danger' : 'text-app-text')}>
                           {markDistPct !== null
-                            ? `${markDistPct.toFixed(2)}% from mark`
+                            ? `${markDistPct > 0 && markDistPct < 0.01 ? '<0.01' : markDistPct.toFixed(2)}% from mark`
                             : entryDistPct !== null ? `${entryDistPct.toFixed(1)}% from entry` : '—'}
                         </span>
                       </div>

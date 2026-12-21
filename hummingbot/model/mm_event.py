@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    literal,
     select,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
@@ -229,7 +230,10 @@ def session_events(store, session_id, *, limit=100, cursor=None, event_type=None
         if event_type is not None:
             query = query.where(MMEvent.event_type == event_type)
         if exclude_event_type is not None:
-            query = query.where(MMEvent.event_type != exclude_event_type)
+            # Keep the common exclusion identical to the partial index predicate
+            # even when PostgreSQL selects a generic parameterized plan.
+            excluded = literal("guard_changed", literal_execute=True) if exclude_event_type == "guard_changed" else exclude_event_type
+            query = query.where(MMEvent.event_type != excluded)
         if source is not None:
             query = query.where(MMEvent.source == source)
         if point:
