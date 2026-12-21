@@ -142,3 +142,51 @@ it('preserves a Perp violation without a utilization ratio in a Spot-only sessio
   expect(tile).toHaveClass('border-app-danger')
   expect(tile).not.toHaveTextContent('Inactive market')
 })
+
+describe('current liquidation distance', () => {
+  it.each([
+    { side: 'LONG' as const, markPrice: '8.2E-7', liqPrice: '8E-7', expected: '2.44% from mark', crossed: false },
+    { side: 'LONG' as const, markPrice: '82', liqPrice: '80', expected: '2.44% from mark', crossed: false },
+    { side: 'SHORT' as const, markPrice: '98', liqPrice: '100', expected: '2.04% from mark', crossed: false },
+    { side: 'LONG' as const, markPrice: '79', liqPrice: '80', expected: '-1.27% from mark', crossed: true },
+    { side: 'SHORT' as const, markPrice: '101', liqPrice: '100', expected: '-0.99% from mark', crossed: true },
+    { side: 'LONG' as const, markPrice: '80', liqPrice: '80', expected: '0.00% from mark', crossed: true },
+  ])('shows signed $side distance from a fresh mark $markPrice', ({ side, markPrice, liqPrice, expected, crossed }) => {
+    const view = baseView()
+    view.positions[0] = { ...view.positions[0], side, entry: '100', markPrice, liqPrice, stale: false }
+    render(<CapitalRiskCard view={view} mode="foundation" riskLimits={sampleLimits} />)
+    expect(screen.getByText(expected)).toBeInTheDocument()
+    expect(screen.getByText('Liquidation distance from mark')).toBeInTheDocument()
+    const thresholdWarning = screen.queryByText(/at or beyond the reported liquidation threshold/)
+    if (crossed) {
+      expect(thresholdWarning).toBeInTheDocument()
+      expect(screen.getByText(expected)).toHaveClass('text-app-danger')
+    } else {
+      expect(thresholdWarning).not.toBeInTheDocument()
+    }
+  })
+
+  it.each([
+    { markPrice: null, stale: false, warning: 'Current distance unavailable without mark price.' },
+    { markPrice: '82invalid', stale: false, warning: 'Current distance unavailable without mark price.' },
+    { markPrice: 'NaN', stale: false, warning: 'Current distance unavailable without mark price.' },
+    { markPrice: '0', stale: false, warning: 'Current distance unavailable without mark price.' },
+    { markPrice: '-82', stale: false, warning: 'Current distance unavailable without mark price.' },
+    { markPrice: '82', stale: true, warning: 'Current distance unavailable while position data is stale.' },
+  ])('keeps the entry reference neutral with mark $markPrice and stale=$stale', ({ markPrice, stale, warning }) => {
+    const view = baseView()
+    view.positions[0] = { ...view.positions[0], entry: '100', liqPrice: '80', markPrice, stale }
+    render(<CapitalRiskCard view={view} mode="foundation" riskLimits={sampleLimits} />)
+    expect(screen.getByText('20.0% from entry')).toHaveClass('text-app-text')
+    expect(screen.queryByText('Liquidation distance from mark')).not.toBeInTheDocument()
+    expect(screen.getByText(warning)).toBeInTheDocument()
+  })
+
+  it('requires a valid liquidation price even when the mark is fresh', () => {
+    const view = baseView()
+    view.positions[0] = { ...view.positions[0], markPrice: '82', liqPrice: null, stale: false }
+    render(<CapitalRiskCard view={view} mode="foundation" riskLimits={sampleLimits} />)
+    expect(screen.getByText('Current distance unavailable without a valid liquidation price.')).toBeInTheDocument()
+    expect(screen.queryByText('Liquidation distance from mark')).not.toBeInTheDocument()
+  })
+})

@@ -53,10 +53,10 @@ FE dùng bộ lọc ở chế độ xem các mốc chính. Khi xem toàn bộ ho
 
 **Kết quả và nghiệm thu.** Với 30 guard event mới nhất và 12 sự kiện khác cũ hơn, hai trang trả lần lượt 10 và 2 dòng đúng thứ tự, không thiếu hay trùng. Cursor không dùng chéo giữa các bộ lọc. Request cũ giữ nguyên hành vi và ý nghĩa của `history_complete`.
 
-## Câu hỏi cho Backend trước khi triển khai
+## Câu hỏi cho Backend khi review
 
-1. BE-01 có thể phục vụ những nguyên nhân nào từ receipt hiện tại? Phần còn thiếu có đáng để thay đổi lưu trữ không?
-2. BE-04 có lấy được mark price từ cùng snapshot cho cả LONG và SHORT mà không thêm request không?
-3. BE-03 có đáng ưu tiên theo mức sử dụng thực tế? Nếu có, cách lọc trên có giữ được hiệu năng phân trang khi một phiên có nhiều guard event không?
+1. BE-01 trả mã từ receipt đã xác minh hoặc trạng thái từ chối trước khi gửi. Có trường hợp thiếu bằng chứng nào cần ưu tiên lưu thêm không?
+2. BE-04 dùng markPx từ bản ghi hiện tại. Có luồng cập nhật vị thế nào cần lưu ý khi OKX bỏ trống trường này không?
+3. BE-03 có cần đo thêm thời gian truy vấn trên các phiên có nhiều guard event liên tiếp không?
 
-Khi triển khai từng mục, cập nhật OpenAPI, type FE được sinh tự động, [hướng dẫn tích hợp](fe-integration.md) và test tương thích. Backend cần hỗ trợ tham số lọc trước khi FE gửi tham số mới. Giữ nguyên logic giao dịch, risk limits, Stop và Disconnect.
+Xem [hướng dẫn tích hợp](fe-integration.md) để đối chiếu contract và hành vi dashboard. Backend cần hỗ trợ tham số lọc trước khi FE gửi tham số mới. Giữ nguyên logic giao dịch, risk limits, Stop và Disconnect.

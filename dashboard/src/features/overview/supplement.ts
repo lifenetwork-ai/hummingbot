@@ -117,6 +117,7 @@ export interface CapitalPositionView {
   pnlUsdt: string | null
   marginUsdt: string | null
   liqPrice: string | null
+  markPrice?: string | null
   inventoryLimit: string | null
   stale?: boolean
   observedAt?: string | null
@@ -312,6 +313,7 @@ export function deriveCapitalRisk(model: OverviewModel, supp: Supplement | null)
         pnlUsdt: p.unrealized_pnl ?? null,
         marginUsdt: p.margin ?? null,
         liqPrice: p.liquidation_price ?? null,
+        markPrice: p.mark_price ?? null,
         inventoryLimit: perpLimitFor(p.side),
         stale: p.observation === 'stale' || Boolean(p.stale) || Boolean(m.stale),
         observedAt: p.observed_at ?? m.observed_at ?? null,

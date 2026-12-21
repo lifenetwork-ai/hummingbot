@@ -5466,6 +5466,19 @@
             "title": "Creation Pending",
             "type": "boolean"
           },
+          "exchange_error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Correlated exchange rejection code, or null when unavailable.",
+            "title": "Exchange Error Code"
+          },
           "exchange_order_id": {
             "anyOf": [
               {
@@ -5476,6 +5489,19 @@
               }
             ],
             "title": "Exchange Order Id"
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Verified order rejection reason, or null when evidence is unavailable.",
+            "title": "Failure Reason"
           },
           "id": {
             "title": "Id",
@@ -8398,6 +8424,18 @@
             ],
             "default": null,
             "title": "Margin Mode"
+          },
+          "mark_price": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mark Price"
           },
           "observed_at": {
             "anyOf": [
@@ -23448,6 +23486,26 @@
               ],
               "default": null,
               "title": "Source"
+            }
+          },
+          {
+            "in": "query",
+            "name": "exclude_event_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Exclude this event type before pagination.",
+              "title": "Exclude Event Type"
             }
           }
         ],

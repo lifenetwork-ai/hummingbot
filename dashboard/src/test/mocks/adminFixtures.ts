@@ -14,6 +14,8 @@ export const recordedOrders = {
     leverage: 1, order_type: 'LIMIT', position: null, side: 'BUY', status: 'CANCELED',
     progress_basis: 'recorded_fills_only', recorded_filled_amount: '0',
     recorded_remaining_amount: '9007199254740993.00000001',
+    failure_reason: null,
+    exchange_error_code: null,
   }], next_cursor: null,
 } satisfies components['schemas']['OrdersPageOutput']
 

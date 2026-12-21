@@ -43,6 +43,42 @@ describe('history completion controller', () => {
     expect(result.current.pinned.data?.catalogue_hash).toBe('historical-catalogue')
     expect(paths).toContain('events:current-session')
   })
+  it('requests server exclusion by default and resets the cursor when toggling or selecting guard events', async () => {
+    const calls: URL[] = []
+    server.use(http.get(`${pageApiUrl}/sessions/:id/events`, ({ request }) => {
+      const url = new URL(request.url)
+      calls.push(url)
+      return HttpResponse.json({ items: [], next_cursor: url.searchParams.has('cursor') ? null : 'opaque-2' })
+    }),
+    http.get(`${pageApiUrl}/sessions/:id/configuration`, () => HttpResponse.json({})))
+    const { result } = renderHook(() => useHistoryController({ active: 'events', currentSessionId: 's1' }), { wrapper: pageWrapper() })
+    await waitFor(() => expect(result.current.events.isSuccess).toBe(true))
+    expect(calls.at(-1)?.searchParams.get('exclude_event_type')).toBe('guard_changed')
+    await act(async () => { await result.current.loadMoreEvents() })
+    expect(calls.at(-1)?.searchParams.get('cursor')).toBe('opaque-2')
+    expect(calls.at(-1)?.searchParams.get('exclude_event_type')).toBe('guard_changed')
+
+    act(() => result.current.toggleTechnicalLogs())
+    await waitFor(() => expect(calls.at(-1)?.searchParams.get('exclude_event_type')).toBeNull())
+    await waitFor(() => expect(result.current.events.isSuccess).toBe(true))
+    expect(calls.at(-1)?.searchParams.get('cursor')).toBeNull()
+
+    act(() => result.current.toggleTechnicalLogs())
+    await waitFor(() => expect(calls.at(-1)?.searchParams.get('exclude_event_type')).toBe('guard_changed'))
+    await waitFor(() => expect(result.current.events.data?.pages).toHaveLength(1))
+    expect(calls.at(-1)?.searchParams.get('cursor')).toBeNull()
+
+    act(() => result.current.changeEvents({ limit: 10, event_type: 'guard_changed' }))
+    await waitFor(() => expect(calls.at(-1)?.searchParams.get('event_type')).toBe('guard_changed'))
+    expect(calls.at(-1)?.searchParams.get('exclude_event_type')).toBeNull()
+    expect(calls.at(-1)?.searchParams.get('cursor')).toBeNull()
+
+    act(() => result.current.changeEvents({ limit: 10, source: 'observer' }))
+    await waitFor(() => expect(calls.at(-1)?.searchParams.get('source')).toBe('observer'))
+    expect(calls.at(-1)?.searchParams.get('exclude_event_type')).toBeNull()
+    expect(calls.at(-1)?.searchParams.get('cursor')).toBeNull()
+  })
+
   it('keeps reads and inspection disabled without the read permission', async () => {
     const { result } = renderHook(() => useHistoryController({ active: 'commands' }), { wrapper: pageWrapper({}) })
     expect(result.current.commands.fetchStatus).toBe('idle')

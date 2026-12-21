@@ -331,8 +331,10 @@ class PositionState:
                 and (position.position_side, position.amount) == (current.position_side, current.amount)
                 and (stamp, identity) == (previous.venue_ms, previous.trade_id)):
             read_started_ns = previous.read_started_ns
+        mark_price = optional_decimal(row.get('markPx'))
         observation = dict(observed_at=time.time(), margin_mode=row.get('mgnMode') or None,
-                           margin=optional_decimal(row.get('margin')), liquidation_price=optional_decimal(row.get('liqPx')))
+                           margin=optional_decimal(row.get('margin')), liquidation_price=optional_decimal(row.get('liqPx')),
+                           mark_price=mark_price if mark_price is not None and mark_price > 0 else None)
         proof = PositionEvidence(
             pair, leg.venue_ms, leg.trade_id, observation=observation, side=position.position_side,
             amount=position.amount, confirmation=PositionConfirmation(stamp, identity, read_started_ns))

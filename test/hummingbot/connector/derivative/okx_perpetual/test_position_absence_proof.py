@@ -38,6 +38,33 @@ async def read_positions(connector, *rows):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mark_price', ['101.20', '', '0', '-1', 'NaN', 'Infinity', 'invalid', None])
+async def test_position_report_mark_price_comes_from_the_same_account_read(mark_price):
+    _, connector = configured()
+    rows = [dict(position(side), liqPx='80' if side == 'long' else '120') for side in ('long', 'short')]
+    if mark_price is not None:
+        for row in rows:
+            row['markPx'] = mark_price
+
+    await read_positions(connector, *rows)
+
+    expected = Decimal('101.20') if mark_price == '101.20' else None
+    assert connector._api_get.await_count == 1
+    assert len(connector.account_positions) == 2
+    for key, position_record in connector.account_positions.items():
+        observation = connector.position_observations[key]
+        assert observation['mark_price'] == expected
+        assert observation['liquidation_price'] == Decimal(
+            '80' if position_record.position_side == PositionSide.LONG else '120')
+        assert observation['observed_at'] > 0
+
+    # The previous price must not carry into a new snapshot that omits it.
+    await read_positions(connector, *[dict(position(side), liqPx='80' if side == 'long' else '120')
+                                      for side in ('long', 'short')])
+    assert all(record['mark_price'] is None for record in connector.position_observations.values())
+
+
+@pytest.mark.asyncio
 async def test_reconciliation_loads_multiple_position_pairs_in_one_account_read():
     _, connector = configured()
     connector.trading_pairs.append('ETH-USDT')

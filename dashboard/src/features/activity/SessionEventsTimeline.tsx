@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import { Activity, ChevronRight, Clock, Eye, EyeOff } from 'lucide-react'
 import type { components } from '../../core/api/schema'
 import type { EventFilters } from '../history/filters'
@@ -17,6 +16,8 @@ export interface SessionEventsTimelineProps {
   filters?: EventFilters
   validationErrors?: Record<string, string>
   onFilterChange?: (filters: EventFilters) => void
+  showTechnicalLogs?: boolean
+  onToggleTechnicalLogs?: () => void
   hasMore?: boolean
   onLoadMore?: () => void
 }
@@ -34,10 +35,6 @@ function summarizeGuardSide(value: unknown): string | null {
     if (ready !== null) return ready ? 'Ready' : 'Unverified'
   }
   return null
-}
-
-function isObserverGuardEvent(ev: SessionEvent): boolean {
-  return ev.event_type === 'guard_changed' && ev.source === 'observer'
 }
 
 function renderEventSummary(ev: SessionEvent) {
@@ -133,20 +130,14 @@ export function SessionEventsTimeline({
   filters,
   onFilterChange,
   validationErrors,
+  showTechnicalLogs = false,
+  onToggleTechnicalLogs,
   hasMore,
   onLoadMore,
 }: SessionEventsTimelineProps) {
-  const [showTechnicalLogs, setShowTechnicalLogs] = useState(false)
   const explicitlyRequestingObserver =
     filters?.event_type === 'guard_changed' || filters?.source === 'observer'
   const effectiveShowTechnical = showTechnicalLogs || explicitlyRequestingObserver
-
-  const hiddenObserverCount = effectiveShowTechnical
-    ? 0
-    : events.filter(isObserverGuardEvent).length
-  const visibleEvents = effectiveShowTechnical
-    ? events
-    : events.filter((ev) => !isObserverGuardEvent(ev))
 
   return (
     <Surface className="space-y-4 p-5 md:p-6">
@@ -159,27 +150,27 @@ export function SessionEventsTimeline({
             </h3>
           </div>
           <p className="mt-1 text-xs text-app-muted">
-            Key session lifecycle changes (starts, switches, stops, steps). Observer guard state changes are hidden by default.
+            Key session lifecycle changes (starts, switches, stops, steps). Guard state changes are excluded by default.
           </p>
         </div>
 
-        {!explicitlyRequestingObserver && (
+        {!explicitlyRequestingObserver && onToggleTechnicalLogs && (
           <Button
             size="sm"
             variant="secondary"
-            onClick={() => setShowTechnicalLogs((prev) => !prev)}
+            onClick={onToggleTechnicalLogs}
             className="gap-1.5"
           >
             {effectiveShowTechnical ? (
               <>
                 <EyeOff size={13} aria-hidden="true" />
-                <span>Hide observer guard changes</span>
+                <span>Hide guard changes</span>
               </>
             ) : (
               <>
                 <Eye size={13} aria-hidden="true" />
                 <span>
-                  Show all technical logs{hiddenObserverCount > 0 ? ` (+${hiddenObserverCount})` : ''}
+                  Show all technical logs
                 </span>
               </>
             )}
@@ -196,26 +187,6 @@ export function SessionEventsTimeline({
         />
       )}
 
-      {hiddenObserverCount > 0 && (
-        <div
-          role="status"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-button border border-app-border/70 bg-app-surface-muted/40 px-3 py-2 text-xs text-app-muted"
-        >
-          <span>
-            Hiding <strong className="font-mono text-app-text">{hiddenObserverCount}</strong>{' '}
-            <code className="font-mono">guard_changed</code> observer{' '}
-            {hiddenObserverCount === 1 ? 'event' : 'events'} on this page.
-          </span>
-          <button
-            type="button"
-            onClick={() => setShowTechnicalLogs(true)}
-            className="font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
-          >
-            Show all technical logs
-          </button>
-        </div>
-      )}
-
       <div className="mt-2">
         {isLoading ? (
           <div className="p-8 text-center text-xs text-app-muted">
@@ -223,25 +194,13 @@ export function SessionEventsTimeline({
           </div>
         ) : events.length === 0 ? (
           <div className="p-8 text-center text-xs text-app-muted">
-            No session events recorded yet.
-          </div>
-        ) : visibleEvents.length === 0 ? (
-          <div className="space-y-2 p-8 text-center text-xs text-app-muted">
-            <p>All {hiddenObserverCount} loaded events on this page are observer guard state changes.</p>
-            <div className="flex flex-wrap justify-center gap-2">
-              <Button size="sm" variant="secondary" onClick={() => setShowTechnicalLogs(true)}>
-                Show technical logs
-              </Button>
-              {hasMore && onLoadMore && (
-                <Button size="sm" variant="ghost" onClick={onLoadMore}>
-                  Load older events
-                </Button>
-              )}
-            </div>
+            {effectiveShowTechnical && !filters?.event_type && !filters?.source
+              ? 'No session events recorded yet.'
+              : 'No session events match the current filters.'}
           </div>
         ) : (
           <ol className="relative ml-3 space-y-4 border-l border-app-border/80 text-xs">
-            {visibleEvents.map((ev, idx) => (
+            {events.map((ev, idx) => (
               <li key={ev.id || idx} className="ml-4">
                 <div className="absolute -left-1.5 mt-1.5 h-3 w-3 rounded-full border border-app-surface bg-app-action" />
                 <div className="flex flex-wrap items-center gap-2">

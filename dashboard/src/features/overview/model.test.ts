@@ -15,7 +15,7 @@ const balances: Balances = {
 }
 const positions: Positions = {
   markets: [{ connector: 'okx_perpetual', coverage: 'observed', items: [{
-    amount: '0.001', entry_price: '20', leverage: '1', liquidation_price: null, margin: '0.020', margin_mode: 'cross',
+    amount: '0.001', entry_price: '20', leverage: '1', mark_price: null, liquidation_price: null, margin: '0.020', margin_mode: 'cross',
     observed_at: '2026-11-11T00:00:00Z', pair: 'LIFE-USDT', side: 'SHORT', stale: false, unrealized_pnl: '0.0001',
   }], market: 'perpetual', observed_at: '2026-11-11T00:00:00Z', source: 'okx_account_positions', stale: true }],
   owner_available: true, server_time: '2026-11-11T00:00:00Z',

@@ -120,6 +120,7 @@ describe('supplement display formatting', () => {
               pair: 'BTC-USDT',
               unrealized_pnl: '-398.14',
               entry_price: '72900',
+              mark_price: '72500',
               leverage: '1',
               liquidation_price: null,
               margin: null,
@@ -133,6 +134,7 @@ describe('supplement display formatting', () => {
         refreshing: false,
       },
     })
+    expect(deriveCapitalRisk(withPositions, null).positions[0]).toMatchObject({ markPrice: '72500', stale: false })
     expect(deriveCapitalRisk(withPositions, null).netPosition).toMatchObject({ side: 'LONG', amount: '0.04980000 BTC', inventoryLimit: null, pnlUsdt: '-398.14' })
   })
 
@@ -162,12 +164,12 @@ describe('supplement display formatting', () => {
             items: [
               {
                 side: 'LONG', amount: '0.0498', pair: 'BTC-USDT', unrealized_pnl: '-398.14',
-                entry_price: '72900', leverage: '1', liquidation_price: null,
+                entry_price: '72900', leverage: '1', mark_price: null, liquidation_price: null,
                 margin: null, margin_mode: null, observed_at: '2026-11-13T00:00:00Z', stale: false,
               },
               {
                 side: 'SHORT', amount: '0.02', pair: 'BTC-USDT', unrealized_pnl: '50',
-                entry_price: '73000', leverage: '1', liquidation_price: null,
+                entry_price: '73000', leverage: '1', mark_price: null, liquidation_price: null,
                 margin: null, margin_mode: null, observed_at: '2026-11-13T00:00:00Z', stale: false,
               },
             ],
@@ -178,7 +180,7 @@ describe('supplement display formatting', () => {
       },
     })
     const capital = deriveCapitalRisk(withPositions, data)
-    expect(capital.positions[0]).toMatchObject({ side: 'LONG', inventoryLimit: '0.08' })
+    expect(capital.positions[0]).toMatchObject({ side: 'LONG', inventoryLimit: '0.08', markPrice: null })
     expect(capital.positions[1]).toMatchObject({ side: 'SHORT', inventoryLimit: '0.06' })
     // net = 0.0498 - 0.02 = 0.0298 LONG → dùng long_limit
     expect(capital.netPosition).toMatchObject({ side: 'LONG', amount: '0.02980000 BTC', inventoryLimit: '0.08' })

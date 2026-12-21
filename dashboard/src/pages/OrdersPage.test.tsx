@@ -23,6 +23,8 @@ describe('OrdersPage', () => {
       amount: '1000',
       recorded_filled_amount: '0',
       recorded_remaining_amount: '1000',
+      failure_reason: null,
+      exchange_error_code: null,
       status: 'BuyOrderCreated',
       creation_pending: false,
       leverage: 1,

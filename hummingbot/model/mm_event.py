@@ -209,13 +209,18 @@ def record_guards(connection, bot_id, session, previous, status, version):
     status["mm_guard_observation"] = dict(identity=key, sequence=sequence, markets=signature)
 
 
-def session_events(store, session_id, *, limit=100, cursor=None, event_type=None, source=None):
+def session_events(store, session_id, *, limit=100, cursor=None, event_type=None, source=None, exclude_event_type=None):
     from hummingbot.model.admin_store import _cursor, _cursor_values
     if (not isinstance(session_id, str) or not 1 <= len(session_id) <= 128 or type(limit) is not int or not 1 <= limit <= 500
             or event_type is not None and (not isinstance(event_type, str) or len(event_type) > 64)
+            or exclude_event_type is not None and (not isinstance(exclude_event_type, str)
+                                                   or not 1 <= len(exclude_event_type) <= 64
+                                                   or exclude_event_type == event_type)
             or source is not None and source not in get_args(MMEventSource)):
         raise ValueError("Invalid session event filters")
     scope = dict(bot_id=store.bot_id, session_id=session_id, event_type=event_type, source=source)
+    if exclude_event_type is not None:
+        scope["exclude_event_type"] = exclude_event_type
     point = _cursor_values(cursor, "mm_events", scope, 1)
     conditions = [MMEvent.bot_id == store.bot_id, MMEvent.session_id == session_id]
     with store.engine.connect() as connection:
@@ -223,6 +228,8 @@ def session_events(store, session_id, *, limit=100, cursor=None, event_type=None
         query = select(MMEvent).where(*conditions)
         if event_type is not None:
             query = query.where(MMEvent.event_type == event_type)
+        if exclude_event_type is not None:
+            query = query.where(MMEvent.event_type != exclude_event_type)
         if source is not None:
             query = query.where(MMEvent.source == source)
         if point:

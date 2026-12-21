@@ -23,6 +23,7 @@ export function HistoryUnit({ active, sessionId, onAuditForOperation }: {
         <>
           <SessionEventsTimeline events={events} isLoading={history.events.isLoading}
             filters={history.filters.events} onFilterChange={history.changeEvents}
+            showTechnicalLogs={history.showTechnicalLogs} onToggleTechnicalLogs={history.toggleTechnicalLogs}
             validationErrors={history.validation.events.errors} hasMore={history.events.hasNextPage}
             onLoadMore={() => { void history.loadMoreEvents() }} />
           <PinnedSessionDetailView className="mt-6" sessionId={history.sessionId} pinnedConfig={history.pinned.data}
