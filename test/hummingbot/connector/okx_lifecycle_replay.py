@@ -94,15 +94,27 @@ async def replay_conflicts(path, spot):
                     changed['frozenBal' if spot else 'ordFrozen'] = '3'
                 else:
                     changed[FIELDS[field]] = '9' if field in ('cash_balance', 'equity') else '7'
-        apply_private_account_update(connector, dict(uTime=str(frame), details=[changed]))
+        message = dict(uTime=str(frame), details=[changed])
+        apply_private_account_update(connector, message)
         assert not admission_balance(connector, asset).trusted, case
-        conflict = connector.balance_faults[asset].private_conflict
+        fault = connector.balance_faults[asset]
+        conflict = fault.private_conflict
         assert (conflict.event_ms, conflict.native_ms) == (frame, change), case
+        # Model a duplicate before the scheduled read. It must not move the
+        # fence or reset the bounded retention period.
+        apply_private_account_update(connector, message)
+        assert connector.balance_faults[asset] is fault, case
         if frame > read:
             await signed(connector, frame - 1, original)
             assert not admission_balance(connector, asset).trusted, case
         await signed(connector, max(frame, read) + 1, original if projection else changed)
         assert admission_balance(connector, asset).trusted, case
+        # An exact replay after the covering read must not disturb the
+        # signed observation or start a second verification cycle.
+        confirmed = connector.account_balance_observations[asset]
+        apply_private_account_update(connector, message)
+        assert not connector.balance_faults and admission_balance(connector, asset).trusted, case
+        assert connector.account_balance_observations[asset] is confirmed, case
         count += 1
     if not count:
         raise ValueError('No supported wallet conflicts in Cloud Logging export')

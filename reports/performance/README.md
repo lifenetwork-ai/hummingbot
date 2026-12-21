@@ -4,6 +4,7 @@
 
 | Report | Scope |
 | --- | --- |
+| [OKX position and wallet evidence](mm-okx-runtime-evidence.md) | Demo warning sample and local ordering tests. Paired latency and coverage measurements remain open |
 | [Automatic order recovery](mm-automatic-recovery.md) | Durable attempt/fill/held journal, bounded positive-proof reconciliation and automatic resume; offline qualification and explicit rollout limits |
 | [Quiet-feed / unsent-quote recovery](mm-feed-quote-recovery.md) | Bounded per-book REST recovery, final-consumer WS race protection, first-entry repricing and operational summaries; targeted offline qualification, separate from Cloud/full release |
 | [Managed local quote activity](mm-managed-local-quote-activity.md), [evidence](mm-managed-local-quote-activity-evidence.json) | Two 180-second diagnostics, independent venue samples and actual tick/order timings; explicit refresh gaps and pre-window probe scope; separate from the approved 30-minute operating target |

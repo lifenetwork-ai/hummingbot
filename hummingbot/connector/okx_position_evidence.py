@@ -128,6 +128,14 @@ def position_trade_id(row):
     return (int(identity) or None) if identity.isascii() and identity.isdecimal() else None
 
 
+def position_push_ms(row, stamp):
+    """pTime orders observations of an unchanged position, never executions."""
+    push = venue_update_ms(row, 'pTime')
+    if push is not None and (stamp is None or push >= stamp) and valid_account_time(row, push):
+        return push
+    return None
+
+
 class HedgeQuantityConflict(NamedTuple):
     amount: Decimal
     trade_id: int | None
@@ -146,6 +154,7 @@ class PositionEvidence:
     pending: bool = False
     side: PositionSide | None = None
     amount: Decimal | None = None
+    push_ms: int | None = None
 
     def staged(self, row):
         stamp = venue_update_ms(row)
@@ -244,6 +253,41 @@ class PositionState:
                 and position.trading_pair == record.pair and position.position_side == record.side
                 and position.amount == record.amount)
 
+    def skip_private_replay(self, key, row, push_ms, *, request_refresh, matches_current):
+        """Run after quantity validation, before advancing the in-flight REST fence."""
+        leg = self.legs.get(key)
+        if (leg is None or leg.observation is None or not self.current(key, leg)
+                or venue_update_ms(row) != leg.venue_ms):
+            return False
+        identity = position_trade_id(row)
+        if identity is not None and leg.trade_id is not None and identity > leg.trade_id:
+            return False
+        if leg.venue_ms is None:
+            try:
+                if not matches_current():
+                    return False
+            except (KeyError, ValueError, ArithmeticError):
+                # Defer malformed or cold legs to the normal staging path,
+                # which fences this leg without erasing its peer's absence.
+                return False
+        observation = leg.observation
+        if push_ms is not None and leg.push_ms is None:
+            # Do not displace a signed observation with a queued push
+            # from before the read completed. Both values are Unix time.
+            return push_ms <= observation['observed_at'] * 1000
+        if push_ms is not None and push_ms != leg.push_ms:
+            return push_ms < leg.push_ms
+
+        # Equal or missing clocks cannot renew authority. If the optional
+        # fields disagree, withdraw them together until a new observation.
+        if ((observation['liquidation_price'] is not None or observation['margin'] is not None)
+                and (optional_decimal(row.get('liqPx')) != observation['liquidation_price']
+                     or optional_decimal(row.get('margin')) != observation['margin'])):
+            self.advance(leg.pair)
+            self.legs[key] = replace(leg, observation=dict(observation, liquidation_price=None, margin=None))
+            request_refresh()
+        return True
+
     def outside_pairs(self, configured):
         """Account risk also includes updates that never reached the position cache."""
         pairs = set(self.rechecks)
@@ -312,7 +356,14 @@ class PositionState:
         self.trading.remove_position(key)
         self.legs[key] = PositionEvidence(pair, previous.venue_ms, previous.trade_id, conflict)
 
-    def publish(self, pair, key, row, position, read_started_ns=0, previous=None):
+    def publish_private(self, pair, key, row, position, *, previous, push_ms, request_refresh):
+        # Execution ordering can establish a new size even without a price clock.
+        if position is not None and push_ms is None and (row.get('liqPx') or row.get('margin')):
+            row = dict(row, liqPx=None, margin=None)
+            request_refresh()
+        self.publish(pair, key, row, position, previous=previous, push_ms=push_ms)
+
+    def publish(self, pair, key, row, position, read_started_ns=0, previous=None, *, push_ms=None):
         """Commit quantity and evidence together, without yielding to other writers."""
         leg = (self.legs.get(key) or PositionEvidence(pair)).staged(row)
         if position is None:
@@ -331,11 +382,14 @@ class PositionState:
                 and (position.position_side, position.amount) == (current.position_side, current.amount)
                 and (stamp, identity) == (previous.venue_ms, previous.trade_id)):
             read_started_ns = previous.read_started_ns
-        observation = dict(observed_at=time.time(), margin_mode=row.get('mgnMode') or None,
+        now = time.time()
+        observed_at = min(now, push_ms / 1000) if push_ms is not None else now
+        observation = dict(observed_at=observed_at, margin_mode=row.get('mgnMode') or None,
                            margin=optional_decimal(row.get('margin')), liquidation_price=optional_decimal(row.get('liqPx')))
         proof = PositionEvidence(
             pair, leg.venue_ms, leg.trade_id, observation=observation, side=position.position_side,
-            amount=position.amount, confirmation=PositionConfirmation(stamp, identity, read_started_ns))
+            amount=position.amount, confirmation=PositionConfirmation(stamp, identity, read_started_ns),
+            push_ms=push_ms)
         self.trading.set_position(key, position)
         if row.get('mgnMode') != 'isolated':
             self.absence.pop((pair, position.position_side), None)

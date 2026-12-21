@@ -58,6 +58,7 @@ from hummingbot.connector.okx_position_evidence import (
     PositionState,
     position_contracts,
     position_identity,
+    position_push_ms,
     position_trade_id,
     swap_position_rows,
 )
@@ -980,13 +981,14 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
             return f"{key}:isolated:{row['posId']}"
         return key
 
-    def _accept_position_time(self, key, row, *, raced=False, complete=False):
-        def matches_current():
-            current = self.account_positions.get(key)
-            return (current is not None and current.position_side == self.get_position_side(row)
-                    and abs(current.amount) == self.get_position_amount(row, current.trading_pair))
+    def _matches_position(self, key, row):
+        current = self.account_positions.get(key)
+        return (current is not None and current.position_side == self.get_position_side(row)
+                and abs(current.amount) == self.get_position_amount(row, current.trading_pair))
 
-        return self._position_state.accepts(key, row, raced=raced, complete=complete, matches_current=matches_current)
+    def _accept_position_time(self, key, row, *, raced=False, complete=False):
+        return self._position_state.accepts(key, row, raced=raced, complete=complete,
+                                            matches_current=lambda: self._matches_position(key, row))
 
     def _recheck_unordered_hedge_quantity(self, pair, leg, key, row, *, from_read=False):
         stamp = venue_update_ms(row)
@@ -1131,6 +1133,18 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                         if self.position_mode == PositionMode.HEDGE:
                             self._recheck_unordered_hedge_quantity(trading_pair, leg, key, position_msg)
                         return
+                push_ms = position_push_ms(position_msg, stamp)
+                # Both sides of a net position share a key. Undated updates
+                # bypass the native tie check and need a quantity comparison.
+                key = keys[changed[0]]
+                if self._position_state.skip_private_replay(
+                        key, position_msg, push_ms, request_refresh=self.request_position_refresh,
+                        matches_current=lambda: self._matches_position(key, position_msg)):
+                    return
+                if push_ms is None and position_msg.get('pTime') not in (None, ''):
+                    self._position_state.invalidate(trading_pair)
+                    self._retain_pending_position(trading_pair, keys.values(), position_msg)
+                    return
             except (KeyError, TypeError, ValueError, ArithmeticError):
                 self._position_state.invalidate(trading_pair)
                 self.request_position_refresh()
@@ -1161,7 +1175,9 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
                 self.request_position_refresh()
                 raise
             key = keys[position_side]
-            self._position_state.publish(trading_pair, key, position_msg, position, previous=previous[key])
+            self._position_state.publish_private(
+                trading_pair, key, position_msg, position, previous=previous[key],
+                push_ms=push_ms, request_refresh=self.request_position_refresh)
 
     async def _process_trade_event_message(self, trade_msg: Dict[str, Any], *, batches=None):
         """Group by acknowledged order, preserving venue order within each page."""
