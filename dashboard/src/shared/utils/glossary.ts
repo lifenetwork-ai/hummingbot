@@ -127,7 +127,7 @@ export const GLOSSARY = {
   close_type_failed: {
     title: 'Failed Executor',
     summary:
-      'An executor ended with FAILED. The count does not explain why or indicate how many orders the exchange rejected.',
+      'This total counts failed executors across sessions for this controller. Startup errors, exhausted retries and forced shutdowns without retained fills can all count, even during a normal session switch. The total does not measure exchange rejections. Check working orders and two-sided coverage to assess current quoting.',
   },
 } as const satisfies Record<string, GlossaryEntry>
 

@@ -19,8 +19,12 @@ export interface ControllerPerformanceViewProps {
 
 /** Close types in a fixed display order so segment colors never repaint between renders. */
 const CLOSE_TYPE_ORDER = ['TAKE_PROFIT', 'TRAILING_STOP', 'TIME_LIMIT', 'EXPIRED', 'EARLY_STOP', 'COMPLETED', 'POSITION_HOLD', 'STOP_LOSS', 'INSUFFICIENT_BALANCE', 'FAILED']
-const PROFIT_CLOSE_TYPES = new Set(['TAKE_PROFIT'])
-const LOSS_CLOSE_TYPES = new Set(['STOP_LOSS', 'INSUFFICIENT_BALANCE', 'FAILED'])
+const CLOSE_TYPE_COLORS: Partial<Record<string, string>> = {
+  TAKE_PROFIT: 'bg-app-success',
+  STOP_LOSS: 'bg-app-danger',
+  INSUFFICIENT_BALANCE: 'bg-app-warning',
+  FAILED: 'bg-app-warning',
+}
 /** Human-readable labels; the enum name stays available in the chip tooltip. */
 const CLOSE_TYPE_LABELS: Record<string, string> = {
   TAKE_PROFIT: 'Take profit',
@@ -107,8 +111,7 @@ function PnlSplitBar({ realized, unrealized, scale }: { realized: number; unreal
 
 /**
  * Stacked share bar of executor close outcomes (share of total closes).
- * Identity is carried by the text chips below it, so it is aria-hidden;
- * green = profit closes, red = loss closes, gray = neutral closes.
+ * The chips below carry the labels and counts. A warning does not imply a realized loss.
  */
 function CloseTypeBar({ counts }: { counts: [string, number][] }) {
   const total = counts.reduce((acc, [, count]) => acc + count, 0)
@@ -124,7 +127,7 @@ function CloseTypeBar({ counts }: { counts: [string, number][] }) {
           key={type}
           className={cn(
             'h-full rounded-pill',
-            PROFIT_CLOSE_TYPES.has(type) ? 'bg-app-success' : LOSS_CLOSE_TYPES.has(type) ? 'bg-app-danger' : 'bg-app-muted/70',
+            CLOSE_TYPE_COLORS[type] ?? 'bg-app-muted/70',
           )}
           style={{ width: `${(count / total) * 100}%` }}
         />
@@ -295,12 +298,12 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                       entry={{
                         title: 'Executor Close Types',
                         summary:
-                          'Each count records how many executors ended with that close type. Counts alone cannot identify the cause of a failure. Check Orders and Activity for supporting evidence.',
+                          'Counts include executors closed across sessions for this controller. Starting a new session does not reset them. Counts alone cannot identify the cause of a failure.',
                       }}
                       iconSize={12}
                     />
                   </div>
-                  <div className="mt-1 font-normal text-2xs">executor closes by exit reason (count)</div>
+                  <div className="mt-1 font-normal text-2xs">Cumulative across sessions per controller</div>
                 </th>
               </tr>
             </thead>

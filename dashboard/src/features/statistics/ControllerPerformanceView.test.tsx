@@ -72,6 +72,28 @@ describe('ControllerPerformanceView', () => {
       'Controller lifetime and active exposure, not whole-account profit or an investment benchmark. Controller/position reports are not double-counted.',
   }
 
+  it('distinguishes cumulative executor failures from stop losses and exchange rejections', () => {
+    const row = readyModel.rows[0]
+    const closeTypes = { TAKE_PROFIT: 4, EARLY_STOP: 3, STOP_LOSS: 1, INSUFFICIENT_BALANCE: 2, FAILED: 10 }
+    const model = { ...readyModel, rows: [{ ...row, report: { ...row.report, close_type_counts: closeTypes } }] }
+    render(<ControllerPerformanceView model={model} />)
+
+    expect(screen.getByText('Cumulative across sessions per controller')).toBeInTheDocument()
+    expect(screen.getByText('Failed: 10')).toBeInTheDocument()
+    const bar = screen.getByTitle(/TAKE_PROFIT: 4 .*FAILED: 10/)
+    const [profit, earlyStop, stopLoss, insufficient, failed] = Array.from(bar.children)
+    expect(profit).toHaveClass('bg-app-success')
+    expect(earlyStop).toHaveClass('bg-app-muted/70')
+    expect(stopLoss).toHaveClass('bg-app-danger')
+    expect(insufficient).toHaveClass('bg-app-warning')
+    expect(failed).toHaveClass('bg-app-warning')
+    expect(failed).toHaveStyle({ width: '50%' })
+
+    fireEvent.focus(screen.getByRole('button', { name: 'Explain Failed Executor' }))
+    expect(screen.getByText(/forced shutdowns without retained fills/i)).toHaveTextContent(/exchange rejections/i)
+    expect(screen.getByText(/working orders.*two-sided coverage/i)).toBeInTheDocument()
+  })
+
   it('renders ready rows with controller details, metrics, and disclaimers', () => {
     render(<ControllerPerformanceView model={readyModel} />)
     fireEvent.focus(screen.getByRole('button', { name: 'Explain Executor Close Types' }))
