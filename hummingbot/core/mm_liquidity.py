@@ -18,6 +18,7 @@ from hummingbot.core.overview_coverage import (
     eligibility_fields,
     project_buckets,
 )
+from hummingbot.core.overview_recovery import copy_recovery_checkpoint
 
 COVERAGE_WINDOW_SECONDS = 1800
 COVERAGE_HISTORY_LIMIT = 1800
@@ -28,7 +29,10 @@ def copy_liquidity_checkpoint(frame):
     """Detach the maps, sharing validated immutable rows across snapshots."""
     if not isinstance(frame, dict) or not isinstance(frame.get('_coverage_buckets'), dict):
         return deepcopy(frame)
-    result = deepcopy({key: value for key, value in frame.items() if key != '_coverage_buckets'})
+    result = deepcopy({key: value for key, value in frame.items()
+                       if key not in ('_coverage_buckets', '_overview_recovery')})
+    if '_overview_recovery' in frame:
+        result['_overview_recovery'] = copy_recovery_checkpoint(frame['_overview_recovery'])
     result['_coverage_buckets'] = {
         market: {second: row if type(row) is CoverageBucket else (
             row.copy() if type(row) is list and set(map(type, row)) <= _BUCKET_NUMBER_TYPES else deepcopy(row))

@@ -147,6 +147,23 @@ def test_checkpoint_copy_detaches_unrecognized_legacy_rows():
     assert copied['_coverage_buckets']['spot']['1000'] == [1000, {'old_evidence': [1]}]
 
 
+def test_projection_validates_numeric_evidence_once_but_always_checks_bucket_identity(monkeypatch):
+    from hummingbot.core import overview_coverage as coverage
+
+    buckets = {}
+    coverage.add_interval(buckets, start=1000, end=2800, state='eligible', two_sided=True)
+    raw = {key: list(row) for key, row in buckets.items()}
+    expected = coverage.project_buckets(raw, start=1000.5, end=2799.5)
+    with monkeypatch.context() as patch:
+        patch.setattr(coverage, '_valid_row', lambda _: pytest.fail('revalidated immutable numeric row'))
+        assert coverage.project_buckets(buckets, start=1000.5, end=2799.5) == expected
+    assert coverage.project_buckets({'999': buckets['1000']}, start=999, end=2800) is None
+    raw['1000'][2] = float('nan')
+    assert coverage.project_buckets(raw, start=1000, end=2800) is None
+    with pytest.raises(ValueError):
+        coverage.CoverageBucket(raw['1000'])
+
+
 def test_rolling_checkpoint_shares_unchanged_immutable_rows_across_publication():
     import json
 

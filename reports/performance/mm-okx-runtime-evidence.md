@@ -283,5 +283,108 @@ HBOT_PERFORMANCE_REPORT=build/okx-work.json python scripts/test_postgres.py \
   test/integration/postgres/test_submission_send_priority.py
 ```
 
-The local checks do not qualify a release. Matched image probes, complete
-CI, packaged E2E and a post-deployment comparison remain open.
+## Phase 5 — Local verification
+
+2026-12-21. The local baseline is `557d68a5a`. Its relationship to the
+serving Demo digest is unverified. The candidate is `c15e6203d`, including
+the fixes found by the complete backend suites. The preceding commits cover
+positions (`d78fea672`), wallets (`7573f4a4f`), recovery (`6b66f418e`) and
+quote replacement and preparation (`fff234fcb`).
+
+### Failures found before qualification
+
+- The rolling SELL credit expiry replay admitted no BUYs. Its fee stub
+  rejected the positional arguments used by the connector. After matching
+  the calling convention, the replay admitted 12 BUYs and measured a peak
+  of 60.292 after credits expired. All 20 economics tests passed.
+- The synchronous pre-insert failure in `test_pre_intent_cleanup.py` retained
+  10.10 USDT and halted. The resolution now requires a matching failed
+  first write and a fenced, healthy recorder transaction proving absence
+  across order, attempt, fill, journal and tracking state. Conflicting
+  evidence still blocks release. All 13 cleanup cases passed.
+- Running PostgreSQL alongside three emulated E2E shards hit the 30-minute
+  deadline on shards 1 and 2 in the initial attempt. The candidate reruns
+  without concurrent E2E took 758 and 754 seconds. The timeout was unchanged.
+
+### Local backend and packaged checks
+
+| Check | Result |
+| --- | --- |
+| Stable on macOS, Python 3.13.15 | 5,935 core, 327 strategy, 2,237 strategy v2, 8,695 connector. 17,194 total, zero skips, 76.01% combined coverage |
+| PostgreSQL | 689 + 689 + 688 + 688 passed. 2,754 distinct test IDs |
+| Cloud Run regression | 238 + 11 + 4,415 + 3,995 passed, overlapping the stable suite |
+| Other checks | 2,048 replay sequences from seed 0, OpenAPI and offline deployment validation passed |
+| Offline E2E | 15 + 15 + 15 passed. The merged report verified all 45 scenarios with upgrade required |
+
+The packaged scenarios include scoped OOM, automatic recovery, pending
+terminal WS, shutdown proof, Spot outflow and both reduction directions.
+The upgrade scenario started the previous image, the candidate and the
+previous image again against the same disposable database. Local manifests
+were pinned to the following digests.
+
+| Commit | Manifest |
+| --- | --- |
+| `557d68a5a` | `sha256:2ef34a24fb8bf34e75f0c3b24d9dba6f7117a9f2d24c334cafd0710780d705ab` |
+| `c15e6203d` | `sha256:aa154b9066da499dfb2f808679c1e08da8ef5bb698e88798879e6b19a8b5ef48` |
+
+### Paired probes
+
+The arm64 host ran amd64 images under emulation. The application had
+2 CPUs and 2 GiB, with three engine and two API database slots. PostgreSQL
+had 2 CPUs and 512 MiB. The simulator and client each had 1 CPU and 512 MiB.
+The daily cache TTL was 15 seconds. The same effective profile file
+(`f7a289fb631dd504`, SHA-256 prefix) and generated history rows 1–100,000
+for each of orders and fills were used throughout. Probes used the local
+image IDs corresponding to the manifests above.
+
+Run `python scripts/test_mm_load.py --image "$IMAGE" --profile probe --cpus 2 --daily-cache-ttl-seconds 15 --keep-going --incident-diagnostics`
+once per row in the order below. Each 60-second probe began with eight
+working quotes on both markets combined under `follow_market`. All passed
+with 1,200 primary reads, zero unexpected errors, 100 offered book updates/s
+and 60 matched partial fills, 15 per market and side. Each ledger check
+confirmed positions. The timing columns are milliseconds.
+
+| Image and run | Read p50 | Read p95 | Read p99 | Engine SQL p95 | Engine checkout p95 | Engine lag p95 | Exchange account reads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline 1 | 12.63 | 97.99 | 116.55 | 2.37 | 3.14 | 8.96 | 15 |
+| Candidate 1 | 12.21 | 98.32 | 115.76 | 2.48 | 2.79 | 8.46 | 15 |
+| Candidate 2 | 12.57 | 99.42 | 116.85 | 2.31 | 3.06 | 6.89 | 15 |
+| Baseline 2 | 11.72 | 97.50 | 120.65 | 2.33 | 3.17 | 9.58 | 12 |
+| Baseline 3 | 12.44 | 100.37 | 318.05 | 2.46 | 3.12 | 9.04 | 13 |
+| Candidate 3 | 11.78 | 97.73 | 117.99 | 2.36 | 2.87 | 6.58 | 12 |
+
+Median engine lag p95 fell from 9.04 to 6.89 ms across these three pairs.
+Median read p95 was essentially flat at 97.99 and 98.32 ms. Account reads
+totalled 40 and 42. Neither a general API speedup nor a reduction in REST
+traffic is established. Engine columns are per-role runtime snapshots.
+Partial fills do not measure complete fill to durable replacement OPEN.
+
+### First full load attempt
+
+The `c15e6203d` run failed. Its 300 s warmup, 900 s mixed load and 90 s
+burst passed. The hour produced 72,000 reads, zero unexpected errors and
+3,595 partial fills. All 4,885 cumulative fills matched across the simulator
+and recorder. The five-sample median of checkout p95 rose from 8.40 to
+20.93 ms, above the 20 ms limit. Queue p95 went from 0.05 to 0.04 ms and
+ping p95 from 12.01 to 24.25 ms. Pool saturation was not established.
+
+The watchdog sampled nine distinct stalled engine heartbeats. Five stack
+samples included recovery checkpoint copying and three included coverage
+projection. Samples can share a heartbeat and do not attribute all delay.
+Two failing tests reproduced recursive copying and repeated numeric checks
+on immutable rows. Detach the mutable lists, maps and samples, retain deep
+copy for nested extensions, and validate numeric rows on construction or
+JSON input. Check the second key on every projection. In five batches of
+five local iterations the median fell from 20.32 to 5.12 ms per iteration.
+Each iteration projected two 1,800-second markets and took two recovery
+and two liquidity snapshots with 900 recovered samples and 2,000 seen keys
+per market. This isolates reporting work from database and exchange waits.
+
+Feed, owner restart and queued expiry passed. After the database lock the
+successor retained HALT, so database loss was not exercised in that run.
+The default fixture seeded 100,000 historical fills before the first
+Start. An independent read on the original baseline confirmed zero runtime
+checkpoints while running. Startup intentionally refuses to certify legacy
+fills. The fixture now runs the normal Start and Stop before seeding and
+requires the empty-ledger checkpoint. It never inserts a checkpoint or
+clears a HALT. The simulator still checks the original fault deadlines.

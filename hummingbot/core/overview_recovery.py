@@ -16,6 +16,31 @@ WINDOW_SECONDS = 1800
 MAX_EVENTS = 1000
 DEFAULT_MAX_SAMPLES = 2000
 BASIS = 'fill_to_acknowledged_two_sided_quotes'
+_SCALAR_TYPES = frozenset((str, bool, int, float, type(None)))
+
+
+def copy_recovery_checkpoint(frame):
+    """Detach sample containers without recursively walking thousands of scalars."""
+    if type(frame) is not dict or frame.keys() != {'markets'} or type(frame['markets']) is not dict:
+        return deepcopy(frame)
+    markets = {}
+    for market, state in frame['markets'].items():
+        if type(state) is not dict:
+            return deepcopy(frame)
+        snapshot = state.copy()
+        for key, value in state.items():
+            if key == 'seen' and type(value) is list and set(map(type, value)) <= {str}:
+                snapshot[key] = value.copy()
+            elif key in ('pending', 'recovered') and type(value) is list:
+                # Old or extended checkpoints may contain nested mutable values.
+                snapshot[key] = [
+                    row.copy() if type(row) is dict and set(map(type, row.values())) <= _SCALAR_TYPES
+                    else deepcopy(row) for row in value
+                ]
+            elif type(value) not in _SCALAR_TYPES:
+                snapshot[key] = deepcopy(value)
+        markets[market] = snapshot
+    return {'markets': markets}
 
 
 def _number(value):
@@ -109,7 +134,7 @@ class PostFillRecoveryObserver:
     @property
     def checkpoint(self):
         """Return a detached JSON-safe frame for the existing status checkpoint."""
-        return deepcopy(self.frame)
+        return copy_recovery_checkpoint(self.frame)
 
     def _unavailable(self, now, reason):
         try:

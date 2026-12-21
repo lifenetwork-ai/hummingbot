@@ -29,10 +29,27 @@ _UNVERIFIED_REASONS = ('account_balance_unavailable', 'spot_outflow_reconciling'
                        'session_not_admitted', 'order_size_rejected')
 
 
+def _valid_row(row):
+    if (len(row) != 6 + len(GROUPS)
+            or any(type(value) not in (int, float) or not math.isfinite(value) for value in row)):
+        return False
+    first, last, observed, two, eligible, eligible_two, *restricted = row
+    return (first < last <= math.floor(first) + 1 and min(row[2:]) >= 0
+            and observed <= last - first + 1e-7 and two <= observed + 1e-7
+            and eligible_two <= min(two, eligible) + 1e-7
+            and eligible + sum(restricted) <= observed + 1e-7)
+
+
 class CoverageBucket(tuple):
     """Immutable numeric row built from a sample or a validated checkpoint."""
 
     __slots__ = ()
+
+    def __new__(cls, values):
+        row = super().__new__(cls, values)
+        if not _valid_row(row):
+            raise ValueError('invalid_coverage_bucket')
+        return row
 
 
 def eligibility(observation, *, now, running):
@@ -115,25 +132,20 @@ def project_buckets(buckets, *, start, end):
     totals = [0.] * (4 + len(GROUPS))
     minutes = {}
     for key, row in buckets.items():
-        if (not isinstance(key, str) or not key.lstrip('-').isdigit() or not isinstance(row, (list, CoverageBucket))
-                or len(row) != 6 + len(GROUPS)
-                or any(type(value) not in (int, float) or not math.isfinite(value) for value in row)):
+        # Only an immutable local row has already passed the numeric checks.
+        # The containing map is mutable, so its key always needs verification.
+        if type(row) is not CoverageBucket and (not isinstance(row, list) or not _valid_row(row)):
             return None
-        second = int(key)
-        if str(second) != key:
+        second = math.floor(row[0])
+        if not isinstance(key, str) or str(second) != key:
             return None
-        first, last, observed, two, eligible, eligible_two, *restricted = row
-        if (not second <= first < last <= second + 1 or any(value < 0 for value in row[2:])
-                or observed > last - first + 1e-7 or two > observed + 1e-7
-                or eligible_two > min(two, eligible) + 1e-7
-                or eligible + sum(restricted) > observed + 1e-7):
-            return None
-        if first < start or last > end:
+        if row[0] < start or row[1] > end:
             continue
-        values = [observed, two, eligible, eligible_two, *restricted]
         minute = second // 60 * 60
-        target = minutes.setdefault(minute, [0.] * len(totals))
-        for index, value in enumerate(values):
+        target = minutes.get(minute)
+        if target is None:
+            target = minutes[minute] = [0.] * len(totals)
+        for index, value in enumerate(row[2:]):
             totals[index] += value
             target[index] += value
     return totals, minutes

@@ -1,6 +1,6 @@
 # OKX market making runtime optimization — implementation plan and checklist
 
-2026-12-21 · Starting point `dev` at `557d68a5a` · Phases 1–4 tested locally, soak and release checks open
+2026-12-21 · Starting point `dev` at `557d68a5a` · Candidate `c15e6203d` passed local backend CI and packaged E2E
 
 Branch `fix/okx-runtime-evidence-latency` · [Demo observations and local verification](../../reports/performance/mm-okx-runtime-evidence.md)
 
@@ -32,7 +32,7 @@ orders during development. Connected verification is read-only on Demo.
 
 - [x] Record a fixed 30-minute Demo log window for revision `00566-tht`.
   Count warning events and slow spans separately. Keep unobserved outcomes open.
-- [ ] Pin baseline and candidate commits, compiled images, CPU, memory, pool
+- [x] Pin baseline and candidate commits, compiled images, CPU, memory, pool
   settings, fixture seed, history size, profiles, order counts and offered
   rates. Run the same workload on each. Separate cold start, steady state,
   rollover and injected faults. Compare three paired probes, alternating
@@ -257,7 +257,12 @@ make test-mm-load MM_LOAD_PROFILE=probe
 make test-mm-load MM_LOAD_PROFILE=all
 ```
 
-- [ ] Record the red test, passing test, commit and remaining uncertainty
+See [Phase 5 evidence](../../reports/performance/mm-okx-runtime-evidence.md#phase-5--local-verification).
+
+- [x] Run the four stable partitions, combine coverage and confirm zero
+  skipped cases. Verify OpenAPI, Cloud Run configuration and regression tests.
+- [x] Check all four PostgreSQL shards for complete, disjoint coverage.
+- [x] Record the red test, passing test, commit and remaining uncertainty
   for each item. Confirm packaged `scoped-oom`, `automatic-recovery`,
   `pending-terminal-ws`, `shutdown-proof`, `spot-outflow` and both reduction
   scenarios. Verify upgrade and rollback with a distinct compatible previous

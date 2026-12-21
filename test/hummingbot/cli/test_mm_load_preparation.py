@@ -169,6 +169,32 @@ def test_restarted_halt_stops_workload_without_reset(fixture):
     assert fixture.row['recovery_state']['halt'] is True
 
 
+@pytest.mark.parametrize('history,outflow', [(100000, False), (100000, True), (0, True), (0, False)])
+def test_load_verifies_empty_checkpoint_before_synthetic_history(history, outflow):
+    from scripts.test_mm_load import establish_load_origin
+
+    actions = []
+
+    def read(sql):
+        assert actions == ['start', 'stop']
+        assert sql.startswith('SELECT') and 'runtime_checkpoints' in sql and 'empty_ledger' in sql
+        actions.append('verified')
+        return '1'
+
+    harness = SimpleNamespace(mm_command=lambda port, action, **kw: actions.append(action),
+                              state=lambda: {'recovery_state': {'spot_outflow': {'binding': 'verified'}}}, sql=read)
+    establish_load_origin(harness, 123, history_rows=history, spot_outflow=outflow)
+    assert actions == (['start', 'stop', 'verified'] if history or outflow else [])
+
+
+def test_load_rejects_missing_durable_checkpoint_before_seeding():
+    from scripts.test_mm_load import establish_load_origin
+
+    harness = SimpleNamespace(mm_command=lambda *args, **kw: None, sql=lambda sql: '0')
+    with pytest.raises(AssertionError, match='checkpoint'):
+        establish_load_origin(harness, 123, history_rows=100000, spot_outflow=False)
+
+
 def test_zero_history_needs_no_bounce_or_writes(fixture):
     evidence = {}
     preparation.prepare_history(fixture, 'bot', 0, active_outflow=True, seed=fixture.seed, evidence=evidence)
