@@ -48,7 +48,8 @@ class BalanceSnapshot:
     confirmed_times: Mapping[str, int] = field(default_factory=dict)
     # Negative evidence only. A retained guard cannot refresh cash or confirm a fill.
     retained_guards: Mapping[str, _CurrencyGuard] = field(default_factory=dict)
-    # Only for comparing holds during a dispute. Never a spendable balance.
+    # Cash minus available and frozen. Only a sub-lot base excess can be
+    # retained as a negative gap. Never a spendable balance.
     spot_cash_gaps: Mapping[str, Decimal] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
@@ -114,11 +115,29 @@ class _SpotCashHold:
     """Negative evidence across a single Spot currency dispute, never a source of funds."""
     free_floor: Decimal = field(repr=False)
     exact: bool
+    max_excess: Decimal = field(default=Decimal(0), repr=False)
 
-    def include(self, row, gap):
+    @classmethod
+    def from_row(cls, row, gap, *, previous=None):
         if gap is None:
             return None
-        return _SpotCashHold(min(self.free_floor, _free_cash(row)), self.exact and gap == 0)
+        excess = max(Decimal(0), gap.copy_negate())
+        free = _free_cash(row)
+        if excess:
+            # Never spend the discrepancy. Discount it even from the lower
+            # of available cash and equity, including on lagging REST reads.
+            try:
+                with localcontext() as context:
+                    context.traps[Inexact] = True
+                    free = max(Decimal(0), free - excess)
+            except ArithmeticError:
+                return None
+        if previous is None:
+            return cls(free, gap == 0, excess)
+        return cls(min(previous.free_floor, free), previous.exact and gap == 0, max(previous.max_excess, excess))
+
+    def covers_sells(self, connector, asset, debit):
+        return debit <= self.free_floor and (not self.max_excess or _below_base_lot(connector, asset, self.max_excess))
 
 
 def _free_cash(row):
@@ -243,7 +262,27 @@ def _freeze_failure(connector, asset, conflict):
     return _cash_hold_failure(connector, asset, dict(conflict.amounts))
 
 
-def _cash_split_and_gap(values):
+def _below_base_lot(connector, asset, excess):
+    """Only a known OKX Spot base increment can bound an excess for retention."""
+    if connector.name != 'okx' or asset == 'USDT':
+        return False
+    pair = f'{asset}-USDT'
+    rules = getattr(connector, 'trading_rules', None)
+    rule = rules.get(pair) if isinstance(rules, dict) else None
+    lot = getattr(rule, 'min_base_amount_increment', None)
+    return (isinstance(lot, Decimal) and lot.is_finite() and 0 < excess < lot
+            and getattr(rule, 'trading_pair', None) == pair)
+
+
+def _retained_split(gap):
+    if gap is None:
+        return 'unverified'
+    if gap < 0:
+        return 'above_cash_sub_lot'
+    return 'balanced' if not gap else 'below_cash'
+
+
+def _cash_split_and_gap(connector, asset, values):
     """Classify the Spot cash equation without disclosing private amounts."""
     cash, available, frozen = values['cash_balance'], values['available_cash'], values['frozenBal']
     if None in (cash, available, frozen):
@@ -256,13 +295,13 @@ def _cash_split_and_gap(values):
             gap = cash - (available + frozen)
     except ArithmeticError:
         return 'invalid', None
-    if gap < 0:
+    if gap < 0 and not _below_base_lot(connector, asset, gap.copy_negate()):
         return 'above_cash', None
-    return ('balanced' if not gap else 'below_cash'), gap
+    return _retained_split(gap), gap
 
 
 def _cash_gap_match(snapshot, asset, gap):
-    if gap is None or asset not in snapshot.spot_cash_gaps:
+    if gap is None or gap < 0 or asset not in snapshot.spot_cash_gaps or snapshot.spot_cash_gaps[asset] < 0:
         return None
     return gap == snapshot.spot_cash_gaps[asset]
 
@@ -276,9 +315,9 @@ def _cash_hold_failure(connector, asset, values):
     cash = values['cash_balance']
     if cash != signed.get('cash_balance'):
         return 'cash_changed'
-    # A nonnegative residual is never collateral. Keep its history across
+    # A discrepancy is never collateral. Keep its history across
     # both retry paths so only independently funded orders can survive it.
-    _, gap = _cash_split_and_gap(values)
+    _, gap = _cash_split_and_gap(connector, asset, values)
     if connector.name == 'okx':
         if gap is None or asset not in connector.balance_snapshot.spot_cash_gaps:
             return 'cash_sum_mismatch'
@@ -421,13 +460,13 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     if retention_read_ns:
         if previous is None and asset in snapshot.spot_cash_gaps:
             signed = connector.account_balance_observations.get(asset, {})
-            cash_hold = _SpotCashHold(_free_cash(signed), snapshot.spot_cash_gaps[asset] == 0)
+            cash_hold = _SpotCashHold.from_row(signed, snapshot.spot_cash_gaps[asset])
         elif previous is not None:
             cash_hold = previous.cash_hold
         if cash_hold is not None:
             row = dict(private_conflict.amounts)
-            _, gap = _cash_split_and_gap(row)
-            cash_hold = cash_hold.include(row, gap)
+            _, gap = _cash_split_and_gap(connector, asset, row)
+            cash_hold = _SpotCashHold.from_row(row, gap, previous=cash_hold)
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0, frame_ms),
                                   received_ns, needs_signed_read,
@@ -469,11 +508,12 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     else:
         action = 'coalesced' if notifier.full_poll else 'full'
         notifier.set()
-    split = gap_match = change = None
+    split = signed_split = gap_match = change = None
     if private_conflict and connector.name == 'okx':
         amounts = dict(private_conflict.amounts)
-        split, gap = _cash_split_and_gap(amounts)
+        split, gap = _cash_split_and_gap(connector, asset, amounts)
         if signed_dispute:
+            signed_split = _retained_split(connector.balance_snapshot.spot_cash_gaps.get(asset))
             gap_match = _cash_gap_match(connector.balance_snapshot, asset, gap)
             change = _cash_change(connector.account_balance_observations.get(asset, {}), amounts, gap_match)
     connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
@@ -483,7 +523,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                                           wallet_row_ms=private_conflict.native_ms if private_conflict else None,
                                           wallet_refresh_action=action, wallet_cash_change=change,
                                           wallet_changed_fields=changed_fields, wallet_cash_split=split,
-                                          wallet_cash_gap_match=gap_match))
+                                          wallet_signed_cash_split=signed_split, wallet_cash_gap_match=gap_match))
 
 
 def _conflict_amounts(connector, details):
@@ -847,7 +887,8 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
             if native_ms is not None and snapshot_ms is not None and native_ms <= snapshot_ms:
                 confirmed[asset] = native_ms
                 if live.name == 'okx':
-                    _, gap = _cash_split_and_gap(dict(observations[asset], frozenBal=_wallet_amount(detail.get('frozenBal'))))
+                    _, gap = _cash_split_and_gap(live, asset, dict(
+                        observations[asset], frozenBal=_wallet_amount(detail.get('frozenBal'))))
                     if gap is not None:
                         spot_cash_gaps[asset] = gap
                 if fault and before.get(asset) is live.account_balance_observations.get(asset):
@@ -910,7 +951,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         if fault is not None and fault.private_conflict is conflict:
             cash_hold = fault.cash_hold
             if cash_hold is not None and failure is None:
-                cash_hold = cash_hold.include(observations[asset], spot_cash_gaps.get(asset))
+                cash_hold = _SpotCashHold.from_row(observations[asset], spot_cash_gaps.get(asset), previous=cash_hold)
             live.balance_faults[asset] = fault._replace(
                 retention_snapshot=live.balance_snapshot if failure is None else None,
                 retention_failure=failure, cash_hold=cash_hold)

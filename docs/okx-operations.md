@@ -657,6 +657,19 @@ Returning to a balanced split cannot erase a prior shortfall, extend the
 300 ms wait or allow an overlapping REST read to clear the dispute. New
 orders still require signed verification and the normal admission checks.
 
+For the Spot base asset, `above_cash_sub_lot` means that available plus frozen
+exceeds cash by less than the pair's quantity increment. Compare
+`wallet_cash_split` (private update) with `wallet_signed_cash_split` (REST).
+The signed classification is `unverified` when no usable split was recorded.
+The classification describes the size of the discrepancy, not its cause.
+
+During this recheck, an acknowledged, unfilled SELL can stay only if the
+lowest free balance still covers all SELL debits and fees after subtracting
+the entire excess from each affected sample. A later balanced row cannot
+erase a shortfall. The original 300 ms deadline applies. A missing lot size
+or an excess of one lot or more blocks this exception. It cannot preserve
+a pending SELL, confirm a concurrent read, or authorize a new order.
+
 A cash SELL already in flight can wait for its ACK during a USDT gap
 when the signed base row remains verified, its cash split is exact, and
 free base alone covers all SELL debits including fees. The original

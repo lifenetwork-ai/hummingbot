@@ -13,6 +13,7 @@ from hummingbot.cli.admin_observations import capture_reporting, reporting_view
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.balance_verifier import BalanceVerifier, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot
@@ -2768,7 +2769,7 @@ async def test_signed_read_covers_only_preexisting_wallet_wakeup(case):
 @pytest.mark.parametrize('case', ['match', 'fill_first', 'fill_after', 'tie', 'stale', 'amount', 'frozen',
                                   'currency', 'cash', 'prior_fault', 'older_frame', 'second_frame', 'full_poll',
                                   'missing_frozen', 'negative', 'excess_cash', 'excess_equity', 'perpetual', 'sibling_fault',
-                                  'stable_gap', 'gap_opens', 'gap_returns_to_zero'])
+                                  'stable_gap', 'gap_opens', 'gap_returns_to_zero', 'sub_lot_excess'])
 async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, case):
     connector = (OkxPerpetualDerivative(trading_pairs=[], trading_required=False) if case == 'perpetual'
                  else OkxExchange('', '', '', trading_pairs=[], trading_required=False))
@@ -2781,6 +2782,9 @@ async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, c
     private = dict(row, availBal='7', availEq='7', frozenBal='3')
     if case in ('stable_gap', 'gap_opens'):
         private['frozenBal'] = '2'
+    if case == 'sub_lot_excess':
+        connector.trading_rules['BTC-USDT'] = TradingRule('BTC-USDT', min_base_amount_increment=Decimal('1e-8'))
+        private['frozenBal'] = '3.000000000001'
     if case == 'cash':
         private['cashBal'] = '9'
     elif case == 'missing_frozen':

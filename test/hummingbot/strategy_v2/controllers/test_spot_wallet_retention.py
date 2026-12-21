@@ -13,6 +13,7 @@ import pytest
 
 from hummingbot.connector import okx_account_observations, okx_account_poll
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -1794,6 +1795,87 @@ async def test_incomplete_base_evidence_cannot_fund_a_sell_on_retry(monkeypatch,
     actions = await state.run()
     stopped = state.levels if case == 'stale_ack' else state.levels[5:]
     assert {a.executor_id for a in actions} == {level.executor.config.id for level in stopped}
+
+
+def set_base_lot(state, lot='1e-8'):
+    rule = TradingRule('BTC-USDT', min_base_amount_increment=Decimal(lot))
+    for connector in (state.wallet, state.connector):
+        connector.trading_rules['BTC-USDT'] = rule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['private', 'signed', 'lagging'])
+async def test_sub_lot_excess_keeps_only_independently_funded_sells(monkeypatch, caplog, source):
+    state = await ladder(monkeypatch, skew=True)
+    set_base_lot(state)
+    start = state.wallet.balance_snapshot.read_started_ns
+    now = start + 100_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    excess = dict(state.rows[0], availBal='998.000000000001', availEq='998.000000000001', frozenBal='2')
+    if source == 'signed':
+        await read_wallet(state.wallet, state.stamp + 120, excess, state.rows[1])
+    if source == 'private':
+        await state.dispute(frame_offset=200, **excess)
+    else:
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+    if source == 'lagging':
+        await read_wallet(state.wallet, state.stamp + 150, excess, state.rows[1])
+        state.sync()
+    assert not await state.run()
+    c = state.controller
+    assert not c.create_actions_proposal() and c.prepare_entry_order(state.levels[0].executor.config) is None
+    assert not state.wallet.balance_faults['BTC'].cash_hold.exact
+    if source != 'lagging':
+        record, = [r for r in caplog.records if getattr(r, 'event', None) == 'okx_wallet_recheck']
+        line = ServiceFormatter('json', {}).format(record)
+        key = 'wallet_signed_cash_split' if source == 'signed' else 'wallet_cash_split'
+        assert json.loads(line)[key] == 'above_cash_sub_lot'
+        assert '998.000000000001' not in line
+    now += 100_000_000
+    await state.dispute(frame_offset=300, availBal='997', availEq='997', frozenBal='3')
+    assert not await state.run()
+    assert not state.wallet.balance_faults['BTC'].cash_hold.exact
+    now = start + 400_000_000
+    assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['discount', 'signed_discount', 'lagging_discount', 'fee', 'missing_debit',
+                                  'whole_lot', 'no_rule', 'smaller_lot', 'partial', 'pending', 'local'])
+async def test_sub_lot_excess_cannot_fund_a_shortfall_or_pending_sell(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    if case != 'no_rule':
+        set_base_lot(state)
+    guard = committed_buy_guard(state, monkeypatch)
+    sell = state.levels[5].order
+    if case in ('pending', 'local'):
+        pending_wallet_order(state, guard, 5, local=case == 'local')
+    if case == 'fee':
+        sell._cash_sell_reserved_base = Decimal('.1001')
+    if case == 'missing_debit':
+        del sell._cash_sell_reserved_base
+    if case == 'partial':
+        sell.current_state = OrderState.PARTIALLY_FILLED
+        sell.executed_amount_base = Decimal('.01')
+    free = '.5' if 'discount' in case else '.50001'
+    frozen = Decimal(1000) - Decimal(free) + Decimal('1e-8' if case == 'whole_lot' else '1e-12')
+    row = dict(state.rows[0], availBal=free, availEq=free, frozenBal=str(frozen))
+    if case == 'signed_discount':
+        await read_wallet(state.wallet, state.stamp + 125, row, state.rows[1])
+    if case in ('signed_discount', 'lagging_discount'):
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+    else:
+        await state.dispute(frame_offset=200, **row)
+    if case == 'lagging_discount':
+        await read_wallet(state.wallet, state.stamp + 150, row, state.rows[1])
+        state.sync()
+    if case == 'smaller_lot':
+        set_base_lot(state, '1e-12')
+    if 'discount' in case:
+        await state.dispute(frame_offset=300, availBal='997', availEq='997', frozenBal='3')
+    expected = state.levels[5:6] if case in ('pending', 'local') else state.levels[5:]
+    assert {a.executor_id for a in await state.run()} == {level.executor.config.id for level in expected}
+    assert not state.controller.create_actions_proposal()
 
 
 @pytest.mark.asyncio

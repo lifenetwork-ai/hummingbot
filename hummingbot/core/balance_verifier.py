@@ -436,8 +436,9 @@ class BalanceVerifier:
         base_exact = self.trusted or (base_hold is not None and base_hold.exact)
         # A residual cannot prove a freeze. Require the free balance alone
         # to cover every SELL again, including fees and pending cancellations.
-        sells_funded = base_exact or (sell_costs_known and base_hold is not None and reserved_base <= min(
-            _amount(self.engine_limit), base_hold.free_floor))
+        sells_funded = base_exact or (sell_costs_known and base_hold is not None
+                                      and reserved_base <= _amount(self.engine_limit)
+                                      and base_hold.covers_sells(connector, self.asset, reserved_base))
         hold = None if quote.trusted else faults['USDT'].cash_hold
         if quote.trusted:
             if inventory_time is not None:
@@ -451,7 +452,7 @@ class BalanceVerifier:
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
             funded = 0 < buy_notional <= cost <= free
-        can_wait = failure is None and sells_funded
+        can_wait = failure is None and sells_funded and not (base_hold and base_hold.max_excess)
         exact = can_wait and base_exact and (quote.trusted or (hold is not None and hold.exact))
         # A USDT residual alone need not revoke a sent cash SELL. Require
         # the same signed base row and enough free base to cover every
