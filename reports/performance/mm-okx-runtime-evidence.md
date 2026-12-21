@@ -189,5 +189,99 @@ python scripts/test_postgres.py test/integration/postgres/test_segmented_recover
   -k test_retry_work_per_order_after_last_page_timeout --log-cli-level=INFO
 ```
 
-The local checks do not qualify a release. Paired latency probes, complete CI,
-packaged E2E and a post-deployment comparison remain open.
+## Phase 4 — Quote publication and worker waits
+
+### Two report timers delayed eligible Spot replacements
+
+With the report timer held at 60 s, the [controller replay](../../test/hummingbot/strategy_v2/controllers/test_quote_progress_replay.py)
+could not replace a fully filled BUY or SELL in either wallet arrival order.
+One timer delayed publication of the full fill or its covering cash. A second
+timer delayed the position hold checkpoint. The strategy now queues each
+ready step on the next loop turn. A burst of 100 immediate notifications
+retains one callback. The controller rechecks the session and wallet, and
+a failed checkpoint keeps the level reserved. Partial fills and Perpetual
+entries retain their previous schedule.
+
+The [wallet replay](../../test/hummingbot/strategy_v2/executors/test_entry_account_progress.py)
+observed 4 balance reads at one level per side and 40 at ten. A synchronous
+snapshot now needs two reads in both cases. A subsequent wallet event reads
+both assets again. A delayed reference book also used to miss a 250 ms guard
+poll. Preparation now samples missing guards as the feeds become usable.
+Early readiness and preparation completion wake the observer once. The
+regular sampler, qualification delay and fresh book check at handoff remain.
+
+Three local pairs alternated baseline first, candidate first, baseline first.
+The baseline loaded the strategy and position executor from `6b66f418e`.
+Each run used the same [native ACK replay](../../test/hummingbot/strategy_v2/controllers/test_quote_native_ack_replay.py)
+with LIFE BUY, LIFE SELL and BTC SELL, each in both wallet arrival orders.
+The six runs completed all 36 cases without duplicate sends. Persistence,
+balances, the book and HTTP responses were simulated. Ready means the later
+of the full fill and covering wallet update. Send means transport entry.
+
+| Spot side | Cases per version | Ready to send p50 ms, before → after | Ready to send p95/p99/max ms | Fill to simulated OPEN p50 ms | Fill to simulated OPEN p95/p99/max ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BUY | 6 | 119.12 → 6.17 | 126.00 → 12.04 | 147.44 → 7.68 | 180.67 → 14.51 |
+| SELL | 12 | 115.78 → 5.11 | 123.08 → 11.38 | 145.58 → 7.08 | 182.06 → 13.54 |
+| Combined | 18 | 116.07 → 5.11 | 126.00 → 12.04 | 145.58 → 7.08 | 182.06 → 14.51 |
+
+Nearest-rank p95 and p99 both equal the maximum with these small samples.
+Median ready to checkpoint callback fell from 108.14 to 2.31 ms. In the
+late-wallet cases the fixture releases cash after a controller cycle.
+The simulated OPEN measurements include that dependency and the ACK barrier.
+They cannot establish durable OPEN latency or production coverage.
+
+### Disposable PostgreSQL and engine probes
+
+The [history probe](../../test/integration/postgres/test_quote_runtime_work.py)
+seeded closed orders and terminal submission attempts, submitted one native
+order, then submitted four more during a partial fill and a status read.
+Replaying the fill left exactly one trade. Recovery found no pending intent.
+Each run took 16 pool checkouts, 53 statements and 19 commits. The probe
+replayed seven distinct unlocked order and attempt reads with
+`EXPLAIN (ANALYZE, BUFFERS)` after the workload. Visits sum actual and
+filtered rows times loops across plan nodes. The table shows the largest
+visit count per plan and total milliseconds per stage. Concurrent waits
+overlap. Recorder lock time measures application contention.
+
+| Closed orders | Max visits | Checkout | Admission queue | Recorder lock | Final queue | Execute | Commit |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 65 | 11.59 | 87.06 | 28.12 | 33.17 | 58.77 | 3.88 |
+| 100,000 | 72 | 11.66 | 97.60 | 31.72 | 30.73 | 60.94 | 4.29 |
+| 200,000 | 73 | 11.59 | 90.78 | 29.50 | 26.48 | 62.58 | 3.60 |
+
+One run per size showed bounded active-order reads. The pool, indexes
+and full history verification are unchanged. A separate ten-level-per-side
+test with 3 ms added per SQL statement dispatched the first order at
+71.78 ms and the last at 353.88 ms. All 20 OPEN events committed by
+434.40 ms in 70 statements. This burst has no paired baseline.
+
+While an intent worker was paused, 100 private wallet frames, an owner
+refresh and a status read completed. Stop prevented dispatch after release.
+Over 349.39 ms the loop thread used 7.61 ms CPU and the watchdog reported
+zero stalls. The longest sample gap was 30.39 ms, including the initial
+burst and reads before the 10 ms sampling interval. Separate reconnect
+tests restored retained feeds. A sustained hourly comparison is still due.
+
+### Local verification
+
+The focused Python run passed 6,981 tests and 33 subtests with 37 warnings.
+The lifecycle replay passed 2,048 sequences starting at seed 0. Both Spot
+and Perpetual passed all 982 wallet timing cases each. Two disjoint runs
+on disposable PostgreSQL passed 573 admission, checkpoint, authority and
+engine tests plus 123 recovery and scoped fault tests, with six warnings
+per run.
+
+To repeat, run the ACK replay three times per version with distinct XML
+paths, alternating which version runs first. Collect the timing properties
+from each test case. Run the database probes on a disposable instance.
+
+```sh
+python -m pytest -q test/hummingbot/strategy_v2/controllers/test_quote_native_ack_replay.py \
+  -o junit_family=legacy --junitxml=build/okx-ack.xml
+HBOT_PERFORMANCE_REPORT=build/okx-work.json python scripts/test_postgres.py \
+  test/integration/postgres/test_quote_runtime_work.py \
+  test/integration/postgres/test_submission_send_priority.py
+```
+
+The local checks do not qualify a release. Matched image probes, complete
+CI, packaged E2E and a post-deployment comparison remain open.

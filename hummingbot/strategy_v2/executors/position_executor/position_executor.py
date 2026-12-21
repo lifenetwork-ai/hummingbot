@@ -391,7 +391,10 @@ class PositionExecutor(ExecutorBase):
                 self._held_position_orders = self._collect_held_position_orders()
                 if len(self._held_position_orders) == 0:
                     self.close_type = CloseType.EARLY_STOP
-                self.stop()
+                # Bring the financial checkpoint forward once the full Spot
+                # entry is ready. The report still has to commit before reuse.
+                self.stop(immediate_report=bool(self._held_position_orders) and self._is_managed_maker_entry
+                          and self.config.connector_name == 'okx' and self._completed_entry_fill() is not None)
             elif self.open_and_close_volume_match():
                 self.stop()
             else:

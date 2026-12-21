@@ -172,6 +172,23 @@ async def test_full_loop_replaces_filled_quote_after_both_cash_assets_cover_fill
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('account_first', [False, True])
+async def test_native_full_fill_and_hold_do_not_wait_for_periodic_report(monkeypatch, side, account_first):
+    async with replay(monkeypatch, side) as state:
+        state.strategy.MANAGED_REPORT_COALESCE_SECONDS = 60
+        if account_first:
+            account_observed(state, side, initial=(2000, 0))
+        complete(state)
+        if not account_first:
+            account_observed(state, side, initial=(2000, 0))
+            state.account_event.set()
+        await eventually(lambda: state.executor.is_closed)
+        await asyncio.wait_for(state.created.wait(), 1)
+        assert_replaced(state, side)
+
+
+@pytest.mark.asyncio
 async def test_outflow_terminal_proof_wakes_spot_replacement_before_the_next_report_tick(monkeypatch):
     from test.hummingbot.cli.test_service_availability import host
 

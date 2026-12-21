@@ -869,6 +869,53 @@ async def test_profile_candle_upgrade_waits_for_cutover_and_reuses_the_prepared_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('delayed', [False, True])
+async def test_reference_book_completion_starts_missing_guard_without_waiting_for_poll(monkeypatch, delayed):
+    host, _, provider = await setup_host()
+    configs = host.mm_effective_config(host.mm_session)['controller_config_overrides']
+    for config in configs:
+        config['quote_guards'] = dict(enabled=True, mode='strict', max_deviation_bps='200', resume_deviation_bps='100')
+    ready, first_sample = asyncio.Event(), asyncio.Event()
+    samples, notifications = [], []
+
+    async def load(name, pairs, consumer):
+        await ready.wait()
+        return dict.fromkeys(pairs, True)
+
+    def observe(controller):
+        samples.append((controller.config.id, ready.is_set()))
+        first_sample.set()
+        if ready.is_set():
+            return ProfileGuardSample(time.monotonic(), object(), object(), True)
+
+    async def hold_periodic_tick(delay):
+        assert delay == .25
+        await asyncio.Event().wait()
+
+    provider.acquire_order_books = AsyncMock(side_effect=load)
+    provider.release_order_books = AsyncMock()
+    monkeypatch.setattr(LifeMMController, 'sample_profile_guard', observe)
+    monkeypatch.setattr(profile_switch, 'asyncio', SimpleNamespace(**{**vars(asyncio), 'sleep': hold_periodic_tick}))
+    if not delayed:
+        ready.set()
+    preparation = profile_switch.ProfileSwitchPreparation(
+        host.mm_session, provider, configs, automatic=True,
+        wake_observer=lambda: notifications.append((preparation.ready, preparation.guards_ready)))
+    try:
+        await asyncio.wait_for(first_sample.wait(), 1)
+        ready.set()
+        await asyncio.wait_for(preparation.task, 2)
+        await asyncio.sleep(0)
+        assert preparation.guards_ready
+        assert notifications == [(True, True)]
+        assert len(samples) == len(configs) * (2 if delayed else 1)
+        provider.acquire_order_books.assert_awaited_once()
+    finally:
+        await preparation.close()
+    provider.release_order_books.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('stop_while_preparing', [False, True])
 async def test_profile_preparation_overlaps_reference_books_volatility_and_guard_sampling(monkeypatch, stop_while_preparing):
     host, _, provider = await setup_host()

@@ -1,6 +1,6 @@
 # OKX market making runtime optimization — implementation plan and checklist
 
-2026-12-21 · Starting point `dev` at `557d68a5a` · Phases 1–3 verified locally, release checks open
+2026-12-21 · Starting point `dev` at `557d68a5a` · Phases 1–4 tested locally, soak and release checks open
 
 Branch `fix/okx-runtime-evidence-latency` · [Demo observations and local verification](../../reports/performance/mm-okx-runtime-evidence.md)
 
@@ -173,12 +173,12 @@ Pick the largest measured contributor first. For each change retain the
 failing replay, the before/after trace and the safety tests. Skip a proposed
 optimization if there is no reproducible cost and record the evidence.
 
-- [ ] **Quote and switch.** Replay one and ten levels per side, late fills,
+- [x] **Quote and switch.** Replay one and ten levels per side, late fills,
   ACK loss, a delayed book and a Random rollover. Inspect `life_mm.py`,
   `SpotRequotePacing` and `profile_switch.py`. Remove duplicate waits after
   proof arrives, coalesce wakes and reuse compatible prepared feeds. Verify
   no double quoting or old-generation sends after Stop, expiry or handoff.
-- [ ] **PostgreSQL.** Use a disposable DB with 0, 100k and 200k historical
+- [x] **PostgreSQL.** Use a disposable DB with 0, 100k and 200k historical
   rows and fixed active orders. Capture real SQL and `EXPLAIN (ANALYZE, BUFFERS)`
   for read paths. Separate checkout, queue, lock, execute and commit time.
   Check [write admission](../../hummingbot/core/submission_admission.py),
@@ -186,11 +186,18 @@ optimization if there is no reproducible cost and record the evidence.
   Bound repeated work to the active scope where safe. Preserve complete
   historical verification when required. Justify any index or pool change
   with a paired plan and a write-cost measurement.
-- [ ] **Engine.** Correlate loop lag with slow stages, worker queues and
+- [x] **Engine replay.** Correlate loop lag with slow stages, worker queues and
   thread CPU. Replay a blocked DB worker, burst of WS messages and reconnect.
   Move or split only proven blocking work. Bound outstanding tasks, retain
   cancellation and verify financial writes, ownership heartbeat, Stop and
-  admin reads still progress. Compare stall count and longest stall per hour.
+  admin reads still progress.
+- [ ] **Engine soak.** Compare stall count and longest stall per hour under
+  matched sustained load. The short blocked-worker test covers progress only.
+
+See [Phase 4 measurements](../../reports/performance/mm-okx-runtime-evidence.md#phase-4--quote-publication-and-worker-waits).
+The Spot replay isolates two report timers. The PostgreSQL probe found no
+increase in read scope that warranted an index or pool change. End-to-end
+profile handoff, durable OPEN and eligible coverage remain release checks.
 
 ## 5. Verification and release checklist
 

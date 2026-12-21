@@ -1,0 +1,161 @@
+"""Measure native admission, ACK and recovery with a fixed active set."""
+import asyncio
+import time
+from collections import defaultdict
+from decimal import Decimal
+from test.integration.postgres.test_ownership import owned as _owned
+from test.integration.postgres.test_performance import report, seed_orders
+from test.integration.postgres.test_submission_admission_fairness import _pause_intent_sql, native as _native
+from test.integration.postgres.test_tracking_snapshot_work import plan_visits
+
+import pytest
+from sqlalchemy import event, text
+
+from hummingbot.connector.okx_account_observations import apply_private_account_update
+from hummingbot.core import engine_diagnostics
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import TradeUpdate
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.order_submission_guard import session_order_scope
+from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
+from hummingbot.model.order import Order
+from hummingbot.model.trade_fill import TradeFill
+
+owned = _owned
+native = _native
+
+
+def seed_closed(engine, count):
+    if count:
+        seed_orders(engine, count)
+    with engine.begin() as db, bootstrap_io_budget(db, time.monotonic() + 30):
+        db.execute(text("SET LOCAL statement_timeout = '30s'"))
+        db.execute(text("UPDATE orders SET creation_pending=false WHERE creation_pending"))
+        db.execute(text("INSERT INTO submission_attempts(order_id,state,context) SELECT id,'terminal','{}' FROM orders"))
+        db.execute(text("ANALYZE orders"))
+        db.execute(text("ANALYZE submission_attempts"))
+
+
+@pytest.mark.parametrize('history', [0, 100000, 200000])
+def test_closed_history_does_not_expand_native_order_work(native, monkeypatch, history):
+    engine = native.engine
+    seed_closed(engine, history)
+    diagnostics = engine_diagnostics.EngineDiagnostics()
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', diagnostics)
+    spans = defaultdict(list)
+    reads = {}
+
+    def timed(patches, target, method, name):
+        real = getattr(target, method)
+
+        def measure(*args, **kwargs):
+            start = time.perf_counter()
+            try:
+                return real(*args, **kwargs)
+            finally:
+                spans[name].append((time.perf_counter() - start) * 1000)
+
+        patches.setattr(target, method, measure)
+
+    def start_sql(connection, cursor, statement, parameters, context, executemany):
+        context.started = time.perf_counter()
+
+    def end_sql(connection, cursor, statement, parameters, context, executemany):
+        spans['execute'].append((time.perf_counter() - context.started) * 1000)
+        if (statement.startswith('SELECT') and 'FOR UPDATE' not in statement and 'pg_advisory' not in statement
+                and ('FROM orders' in statement or 'FROM submission_attempts' in statement)):
+            reads[statement] = dict(parameters)
+
+    async def submit(identity, side):
+        with session_order_scope(native.session.id, native.session.generation, executor={'id': identity}):
+            await native.market._create_order(side, identity, 'LIFE-USDT', Decimal('4'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+
+    async def exercise():
+        await submit('original', TradeType.BUY)
+        trade = TradeUpdate('partial', 'original', 'venue-original', 'LIFE-USDT', time.time(),
+                            Decimal('10'), Decimal('1'), Decimal('10'), AddedToCostTradeFee())
+        tracker = native.market._order_tracker
+        await asyncio.gather(*(submit(f'burst-{i}', TradeType.BUY if i % 2 else TradeType.SELL) for i in range(4)),
+                             tracker.apply_trade_update(trade), asyncio.to_thread(native.store.read))
+        assert await tracker.apply_trade_update(trade)
+        assert tracker.fetch_fillable_order('original').executed_amount_base == Decimal('1')
+        assert not await asyncio.to_thread(native.owner.automatic_recovery._pending)
+
+    event.listen(engine, 'before_cursor_execute', start_sql)
+    event.listen(engine, 'after_cursor_execute', end_sql)
+    try:
+        with monkeypatch.context() as patches:
+            timed(patches, engine.pool, 'connect', 'checkout')
+            timed(patches, engine.dialect, 'do_commit', 'commit')
+            native.loop.run_until_complete(exercise())
+    finally:
+        event.remove(engine, 'before_cursor_execute', start_sql)
+        event.remove(engine, 'after_cursor_execute', end_sql)
+    assert native.transport.call.await_count == 5
+    with native.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == 1
+        assert db.query(Order).filter(Order.creation_pending.is_(True)).count() == 0
+    for table in ('orders', 'submission_attempts'):
+        assert any(f'FROM {table}' in sql for sql in reads)
+    plans = []
+    with engine.connect() as db:
+        for sql, params in reads.items():
+            plan = db.exec_driver_sql('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql, params).scalar()[0]['Plan']
+            plans.append(dict(plan=plan, visits=plan_visits(plan)))
+    submits = [row for row in diagnostics.snapshot()['submission_recent'] if row['operation'] == 'order.submit']
+    assert len(submits) == 5
+    for key in ('admission_slot_wait_ms', 'recorder_lock_wait_ms', 'final_slot_wait_ms', 'tracker_recorder_wait_ms'):
+        spans[key] = [row[key] for row in submits if key in row]
+    metrics = {name: dict(count=len(values), total_ms=sum(values), max_ms=max(values, default=0))
+               for name, values in spans.items()}
+    report(f'native-history-{history}', dict(spans=metrics, plans=plans))
+    assert plans and max(p['visits'] for p in plans) < 1000
+
+
+def test_wallet_burst_during_blocked_intent_preserves_heartbeat_and_stop(native):
+    events = []
+    diagnostics = engine_diagnostics.EngineDiagnostics(emit=events.append)
+
+    async def exercise():
+        assert await diagnostics.start()
+        try:
+            with _pause_intent_sql(native, lambda sql: 'AS pending_intents' in sql) as (wait, release):
+                with session_order_scope(native.session.id, native.session.generation):
+                    order = asyncio.create_task(native.market._create_order(
+                        TradeType.BUY, 'held', 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
+                try:
+                    await wait(order)
+                    beat = diagnostics._beat_ns
+                    started = time.perf_counter()
+                    cpu = time.thread_time()
+                    first = int(time.time() * 1000) - 99
+                    for stamp in range(first, first + 100):
+                        details = [dict(ccy=asset, uTime=str(stamp), eq='1000', availEq='1000', availBal='1000',
+                                        cashBal='1000', frozenBal='0') for asset in ('LIFE', 'USDT')]
+                        apply_private_account_update(native.market, dict(uTime=str(stamp), details=details))
+                    assert native.market.get_available_balance('LIFE') == Decimal('1000')
+                    native.owner._owner_last_read_at = 0
+                    owner, admin = await asyncio.gather(native.owner.observe_state(), asyncio.to_thread(native.store.read))
+                    assert owner['owner_generation'] == admin['owner_generation'] == native.owner.generation
+                    assert native.owner._owner_last_read_at > 0
+                    # Hold across multiple watchdog ticks, without a wall-clock pass threshold.
+                    samples = [started]
+                    for _ in range(30):
+                        await asyncio.sleep(.01)
+                        samples.append(time.perf_counter())
+                    cpu_ms = (time.thread_time() - cpu) * 1000
+                    assert diagnostics._beat_ns > beat and not order.done()
+                    native.owner.begin_shutdown()
+                finally:
+                    release.set()
+                    await order
+        finally:
+            await diagnostics.close()
+        native.transport.call.assert_not_awaited()
+        report('wallet-burst-blocked-intent', dict(
+            elapsed_ms=(samples[-1] - started) * 1000, thread_cpu_ms=cpu_ms,
+            max_gap_ms=max(b - a for a, b in zip(samples, samples[1:])) * 1000,
+            stalls=sum(e['event'] == 'engine_loop_stall' for e in events)))
+
+    native.loop.run_until_complete(exercise())

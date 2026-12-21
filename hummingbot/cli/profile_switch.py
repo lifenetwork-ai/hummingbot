@@ -31,6 +31,7 @@ class ProfileSwitchPreparation:
         self.candles_activated = False
         self.guard_samples = {}
         self.wake_observer = wake_observer
+        self._preparation_reported = False
         self.guard_task = asyncio.create_task(self.sample_guards()) if self.strict_guards else None
         self.task = asyncio.create_task(self.prepare())
         if wake_observer is not None:
@@ -39,6 +40,7 @@ class ProfileSwitchPreparation:
 
     def _preparation_finished(self, task):
         if not task.cancelled():
+            self._preparation_reported = True
             self.wake_observer()
 
     def start_history(self, recorder):
@@ -106,6 +108,11 @@ class ProfileSwitchPreparation:
                         for reference in config.references:
                             controller._fresh_price(config.reference_connector, reference.pair)
                     if self.candles_ready():
+                        # A slow reference snapshot may have missed the last
+                        # guard poll. Start qualification on the first usable
+                        # book, keeping existing samples and recovery timers.
+                        if self.strict_guards:
+                            self._sample_guards(missing_only=True)
                         return
                 except (ValueError, EnvironmentError):
                     pass
@@ -153,12 +160,22 @@ class ProfileSwitchPreparation:
         while not self.candles_ready():
             await asyncio.sleep(.1)
 
+    def _sample_guards(self, *, missing_only=False):
+        samples = {}
+        for controller in self.strict_guards:
+            identity = controller.config.id
+            previous = self.guard_samples.get(identity)
+            samples[identity] = (previous if missing_only and previous is not None
+                                 else controller.sample_profile_guard())
+        self.guard_samples = samples
+
     async def sample_guards(self):
         while True:
             was_ready = self.guards_ready
-            self.guard_samples = {controller.config.id: controller.sample_profile_guard()
-                                  for controller in self.strict_guards}
-            if self.wake_observer is not None and not was_ready and self.guards_ready:
+            self._sample_guards()
+            # The preparation completion callback already reports the latest
+            # samples. Only subsequent recoveries need another observer turn.
+            if self._preparation_reported and not was_ready and self.guards_ready:
                 self.wake_observer()
             await asyncio.sleep(.25)
 
