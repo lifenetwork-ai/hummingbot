@@ -29,11 +29,16 @@ _quote_level_scope = ContextVar("mm_order_quote_level", default=None)
 _executor_scope = ContextVar("mm_order_executor", default=None)
 
 
-def admission_balance(connector, asset, *, connectors=None):
-    """Never reuse a pre-commit wallet sample for the final dispatch check."""
+def admission_connectors(connector, connectors):
+    """Use the full owner wallet even when a controller only exposes its own market."""
     owned = getattr(_guard, 'connectors', None)
     if isinstance(owned, dict) and owned.get(getattr(connector, 'name', None)) is connector:
-        connectors = owned
+        return owned
+    return connectors
+
+
+def admission_balance(connector, asset, *, connectors=None):
+    """Never reuse a pre-commit wallet sample for the final dispatch check."""
     return BalanceVerifier.for_account(connector, asset, connectors)
 
 

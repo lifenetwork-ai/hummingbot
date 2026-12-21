@@ -1,6 +1,6 @@
 # OKX market making runtime optimization — implementation plan and checklist
 
-2026-12-21 · Starting point `dev` at `557d68a5a` · Phase 1 verified locally, release checks open
+2026-12-21 · Starting point `dev` at `557d68a5a` · Phases 1 and 2 verified locally, release checks open
 
 Branch `fix/okx-runtime-evidence-latency` · [Demo observations and local verification](../../reports/performance/mm-okx-runtime-evidence.md)
 
@@ -110,23 +110,25 @@ and the [Perpetual connector](../../hummingbot/connector/derivative/okx_perpetua
   with duplicate frames before and after a covering signed read. Verify that
   duplicates preserve the pending fault and the resolved observation. Replay
   982 observed clock patterns separately on Spot and Perpetual with synthetic amounts.
-- [ ] **Red.** Extend [wallet observations](../../test/hummingbot/connector/test_okx_account_observations.py)
+- [x] **Red.** Extend [wallet observations](../../test/hummingbot/connector/test_okx_account_observations.py)
   and [quote retention](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py).
   Interleave Spot and Perpetual updates for a shared account, a distinct
   account, omitted currency, partial fill, delayed freeze, sub-lot difference
   and genuine deficit. Change owner, session or balance between proposal and send.
-- [ ] **Green.** Trace `okx_account_observations.py` → `balance_verifier.py` →
+- [x] **Green.** Trace `okx_account_observations.py` → `balance_verifier.py` →
   `admission_snapshot.py` → `order_submission_guard.py`. Reuse observations
   inside a synchronous decision. Revalidate on each dispatch, including
   siblings in a burst. Never reuse an authorization across an await or retry.
-- [ ] Compare controller budget, inventory skew, final admission and recovery
+- [x] Compare controller budget, inventory skew, final admission and recovery
   against the same fixture. Count each local, sent, venue-frozen or uncertain
   debit once, including fees and remaining quantity. Keep independently
   funded Spot SELLs only when existing policy permits. Reject stale proof.
-- [ ] **Verify.** Measure signed reads per conflict, duplicate withdrawals,
+- [x] **Verify.** Measure signed reads per conflict, duplicate withdrawals,
   retention expiry and time to resume. Coalesce redundant reads only if
   reproduced. A change during an in-flight read must still get a fresh check
   within the original deadline. Preserve evidence for genuine deficits.
+
+See [Phase 2 measurements and test scope](../../reports/performance/mm-okx-runtime-evidence.md#phase-2--wallet-evidence-and-cash-reservations).
 
 ## 3. P1 — Use consistent order proof through retry and restart
 

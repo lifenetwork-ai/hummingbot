@@ -40,7 +40,7 @@ Spans can overlap. A reported hold does not explain the whole gap. The warning
 sample cannot establish coverage, percentiles, missed admissions, request
 counts or how often a delayed Perpetual position actually affected Demo.
 
-## Local checks
+## Phase 1 local checks
 
 - The focused connector, wallet, admission, reporting, controller and
   diagnostics suites passed 3,840 tests and 18 subtests with six warnings.
@@ -66,6 +66,57 @@ Cloud access.
 ```sh
 python -m test.hummingbot.connector.okx_lifecycle_replay --cloud-log build/okx-runtime-00566-wallet-clocks.json
 python -m test.hummingbot.connector.okx_lifecycle_replay --cloud-log build/okx-runtime-00566-wallet-clocks.json --perpetual
+```
+
+## Phase 2 — Wallet evidence and cash reservations
+
+The original Spot-only provider could give inventory skew and fill checks a
+different wallet from the one used for dispatch. With 10 BTC reported locally
+and a newer 4 BTC on the same account's Perpetual connector, the fixture now
+uses 4 BTC throughout. A newer complete read omitting BTC gives zero. An
+invalid row or mismatched account blocks admission. Each sibling order checks
+its own snapshot and account binding again.
+
+The [shared wallet tests](../../test/hummingbot/connector/test_okx_account_observations.py)
+and [quote retention tests](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py)
+measure the following with simulated orders and wallets.
+
+| Case | Local result |
+| --- | --- |
+| Inventory, balance, entry funds and fill checks in one decision | Shared wallet resolutions fell from 7 to 2, one per currency. These are in-process comparisons. |
+| Dispatch and recovery cost for identical order terms within one gate | 1 maker fee lookup. A change after the durable send marker blocks an underfunded BUY or SELL before transport. |
+| BTC freeze and USDT release in one private update | 1 signed wallet read for both disputes. Two lagging replies in a separate test required 3 reads. |
+| Duplicate dispute with a covering read at 50 or 250 ms | 0 withdrawals of 10 funded SELLs. The first controller pass after confirmation proposed the missing BUY. Both delays were injected. |
+| Repeated conflicts through expiry | 10 withdrawals for 10 orders. Signed read ages of 50, 450 and 900 ms allowed waits of 300, 300 and 100 ms respectively. |
+
+The Spot cash budget now includes fees payable in the spending currency.
+Only eligible proposals can shrink to fit. Native orders retain their original
+terms. The outflow cap separately uses its configured allowance and flat fee
+before and after intent persistence. A committed hold offsets only its own
+principal. A cash shortfall of `1e-10` still blocks full-size admission.
+Unsupported durable fee evidence such as a flat BUY fee remains ineligible
+for relaxed recovery.
+
+Before the fix, the retention helper accepted an uncommitted BUY with only
+principal covered. It also returned a cost for a mismatched pair, side or
+order type when called directly. The helper now checks those terms before
+counting a local order. The tests do not establish any incorrect live send.
+
+The focused run passed 4,969 tests and 18 subtests with eight warnings.
+Both 982-case wallet replays and the 2,048-sequence replay passed again.
+The five PostgreSQL suites below passed 615 cases with six warnings in
+526.31 s after the mock market was given an explicit fee. The run began
+before the last changes to pre-intent retention. The 58 cases covering
+outflow, gate reuse and dispatch cash checks passed again after those
+changes and are included in the 615.
+
+```sh
+python scripts/test_postgres.py \
+  test/integration/postgres/test_mm_order_authority.py \
+  test/integration/postgres/test_scoped_uncertain_recovery.py \
+  test/integration/postgres/test_spot_outflow.py \
+  test/integration/postgres/test_send_gate_progress.py \
+  test/integration/postgres/test_mm_joint_send_readiness.py
 ```
 
 The local checks do not qualify a release. Paired latency probes, complete CI,

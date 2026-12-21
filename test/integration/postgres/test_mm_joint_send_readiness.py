@@ -59,6 +59,7 @@ def jointly_ready(context, gross_case):
         connector = provider.get_connector_with_fallback.return_value
         if name == 'okx':
             context.market.trading_rules = connector.trading_rules
+            context.market.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('0'))
             provider.get_connector_with_fallback.return_value = context.market
             connector = context.market
         connector.name = name

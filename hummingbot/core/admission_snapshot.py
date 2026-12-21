@@ -14,6 +14,7 @@ class AdmissionSnapshot:
     reductions: dict = field(default_factory=dict)
     dispatch: bool = False
     balances: dict | None = field(default_factory=dict)
+    spot_fees: dict | None = field(default_factory=dict)
 
     def controllers_for(self, load):
         if self.controllers is None:
@@ -49,6 +50,7 @@ def admission_snapshot(order=None, *, dispatch=False):
         scope.controllers = None
         scope.reductions.clear()
         scope.balances = None
+        scope.spot_fees = None
         _admission.reset(token)
 
 
@@ -66,3 +68,16 @@ def admission_observations(order):
 def current_balance_samples():
     scope = _admission.get()
     return scope.balances if scope is not None else None
+
+
+def spot_maker_fee(connector, base, quote, order_type, side, amount, price):
+    """Reuse only an exact fee observation within one synchronous gate."""
+    scope = _admission.get()
+    samples = scope.spot_fees if scope is not None else None
+    key = (id(connector), base, quote, order_type, side, amount, price)
+    if samples is not None and key in samples:
+        return samples[key]
+    fee = connector.get_fee(base, quote, order_type, side, amount, price, is_maker=True)
+    if samples is not None:
+        samples[key] = fee
+    return fee

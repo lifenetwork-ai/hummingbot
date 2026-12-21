@@ -241,11 +241,15 @@ class SpotOutflowProjection:
             return "spot_outflow_legacy_window_uncovered"
         return None
 
+    def required_quote(self, amount, price, flat_fee):
+        """Use the same allowance for proposed, local and committed BUYs."""
+        return amount * price * (1 + self.config.fee_allowance_rate) + flat_fee
+
     def reserved(self):
-        return self.future_risk + sum((max(ZERO,
-                                           max(ZERO, item.amount - item.committed) * item.price * (1 + self.config.fee_allowance_rate)
-                                           + item.flat_fee - self.future_costs.get(identity, ZERO))
-                                       for identity, item in self.reservations.items()), ZERO)
+        return self.future_risk + sum((
+            max(ZERO, self.required_quote(max(ZERO, item.amount - item.committed), item.price, item.flat_fee)
+                - self.future_costs.get(identity, ZERO))
+            for identity, item in self.reservations.items()), ZERO)
 
     def covered_reservation(self, additional=ZERO):
         """Check the cap and return the cost from the same pass over the holds."""
@@ -267,7 +271,7 @@ class SpotOutflowProjection:
         if existing is not None:
             return ((existing.amount, existing.price, existing.flat_fee) == (amount, price, flat_fee)
                     and self.within_limit())
-        cost = amount * price * (1 + self.config.fee_allowance_rate) + flat_fee
+        cost = self.required_quote(amount, price, flat_fee)
         if len(self.reservations) >= MAX_RESERVATIONS or not self.within_limit(cost):
             return False
         self.reservations[order.client_order_id] = Reservation(amount, price, flat_fee)
