@@ -5,7 +5,9 @@ import { Badge } from '../../shared/components/Badge'
 import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
+import { GlossaryTooltip } from '../../shared/components/GlossaryTooltip'
 import { Surface } from '../../shared/components/Surface'
+import type { GlossaryKey } from '../../shared/utils/glossary'
 import { formatPercentage, formatUsdt } from '../../shared/utils/formatters'
 import { cn } from '../../shared/utils/cn'
 
@@ -31,6 +33,12 @@ const CLOSE_TYPE_LABELS: Record<string, string> = {
   FAILED: 'Failed',
   COMPLETED: 'Completed',
   POSITION_HOLD: 'Position hold',
+}
+
+const CLOSE_TYPE_GLOSSARY: Partial<Record<string, GlossaryKey>> = {
+  EARLY_STOP: 'close_type_early_stop',
+  POSITION_HOLD: 'close_type_position_hold',
+  FAILED: 'close_type_failed',
 }
 
 function sortCloseTypes(counts: [string, number][]): [string, number][] {
@@ -281,7 +289,17 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                 <th className="py-2.5 px-3 text-right">Realized PnL</th>
                 <th className="py-2.5 px-3 text-right">Unrealized PnL</th>
                 <th className="py-2.5 px-3">
-                  <div>Close Types</div>
+                  <div className="inline-flex items-center gap-1">
+                    <span>Close Types</span>
+                    <GlossaryTooltip
+                      entry={{
+                        title: 'Executor Close Types',
+                        summary:
+                          'Each count records how many executors ended with that close type. Counts alone cannot identify the cause of a failure. Check Orders and Activity for supporting evidence.',
+                      }}
+                      iconSize={12}
+                    />
+                  </div>
                   <div className="mt-1 font-normal text-2xs">executor closes by exit reason (count)</div>
                 </th>
               </tr>
@@ -391,15 +409,19 @@ export function ControllerPerformanceView({ model, onRefresh, className }: Contr
                         <>
                           <CloseTypeBar counts={closeTypes} />
                           <div className="flex flex-wrap gap-1">
-                          {closeTypes.map(([type, count]) => (
-                            <span
-                              key={type}
-                              title={`Executor closes by ${CLOSE_TYPE_LABELS[type] ?? type} (${type})`}
-                              className="inline-flex items-center rounded bg-app-surface-muted px-1.5 py-0.5 text-2xs font-mono text-app-muted border border-app-border/50"
-                            >
-                              {CLOSE_TYPE_LABELS[type] ?? type}: {count}
-                            </span>
-                          ))}
+                          {closeTypes.map(([type, count]) => {
+                            const glossaryKey = CLOSE_TYPE_GLOSSARY[type]
+                            return (
+                              <span
+                                key={type}
+                                title={`Executor closes by ${CLOSE_TYPE_LABELS[type] ?? type} (${type})`}
+                                className="inline-flex items-center gap-1 rounded border border-app-border/50 bg-app-surface-muted px-1.5 py-0.5 font-mono text-2xs text-app-muted"
+                              >
+                                <span>{CLOSE_TYPE_LABELS[type] ?? type}: {count}</span>
+                                {glossaryKey && <GlossaryTooltip term={glossaryKey} iconSize={11} />}
+                              </span>
+                            )
+                          })}
                           </div>
                         </>
                       )}

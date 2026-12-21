@@ -86,4 +86,37 @@ describe('SessionEventsTimeline', () => {
     fireEvent.click(loadMoreBtn)
     expect(onLoadMore).toHaveBeenCalledTimes(1)
   })
+
+  it('hides observer guard_changed transitions by default and never labels them "Switched to Profile"', () => {
+    const mixedEvents = [
+      ...sampleEvents,
+      {
+        id: 2,
+        session_id: 'sess-123',
+        event_type: 'guard_changed',
+        source: 'observer',
+        old_profile: null,
+        new_profile: 'follow_market',
+        payload: {
+          market: 'spot',
+          previous: { reason_code: 'guard_recovering' },
+          current: { ready: true },
+        },
+        created_at: '2026-11-10T12:01:00Z',
+      },
+    ] as unknown as components['schemas']['MMEventViewOutput'][]
+
+    render(<SessionEventsTimeline events={mixedEvents} />)
+
+    // Hidden by default with a clear count notice
+    expect(screen.queryByText(/Guard state updated/i)).not.toBeInTheDocument()
+    expect(screen.getByText(/Hiding/i)).toBeInTheDocument()
+    expect(screen.getByText('Observer guard state changes are hidden by default.', { exact: false })).toBeInTheDocument()
+    expect(screen.queryByText(/heartbeat/i)).not.toBeInTheDocument()
+
+    // Expand technical logs
+    fireEvent.click(screen.getByRole('button', { name: /Show all technical logs \(\+1\)/i }))
+    expect(screen.getByText(/Guard state updated \(SPOT\):/i)).toBeInTheDocument()
+    expect(screen.queryByText(/Switched to Profile:/i)).not.toBeInTheDocument()
+  })
 })

@@ -545,7 +545,7 @@ describe('AdminRecoveryView', () => {
     )
 
     // Clear review button is visible and enabled even though selectionLocked is true
-    const clearBtn = screen.getByRole('button', { name: 'Xóa review' })
+    const clearBtn = screen.getByRole('button', { name: 'Clear review' })
     expect(clearBtn).not.toBeDisabled()
     fireEvent.click(clearBtn)
     expect(onScopeChange).toHaveBeenCalledWith([])
@@ -579,7 +579,7 @@ describe('AdminRecoveryView', () => {
     expect(screen.getByText('Order IDs must contain 1–32 letters or numbers.')).toBeInTheDocument()
   })
 
-  it('locks both scope apply and "Xóa review" when operation is pending', () => {
+  it('locks both scope apply and "Clear review" when operation is pending', () => {
     const onScopeChange = vi.fn()
     render(
       <AdminRecoveryView
@@ -604,7 +604,7 @@ describe('AdminRecoveryView', () => {
       />,
     )
 
-    const clearBtn = screen.getByRole('button', { name: 'Xóa review' })
+    const clearBtn = screen.getByRole('button', { name: 'Clear review' })
     expect(clearBtn).toBeDisabled()
     expect(clearBtn).toHaveAttribute('title', expect.stringContaining('Wait for the current recovery operation to finish'))
 
@@ -860,9 +860,9 @@ describe('AdminRecoveryView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Review uncertain orders' }))
     const checkBtn = screen.getByRole('button', { name: 'Check recovery' })
     expect(checkBtn).toBeDisabled()
-    expect(checkBtn).toHaveAttribute('title', 'Nhập và Apply ID lệnh trước khi Check')
+    expect(checkBtn).toHaveAttribute('title', 'Enter and apply at least one order ID before checking')
     expect(checkBtn).toHaveAttribute('aria-describedby', 'check-recovery-guidance')
-    expect(screen.getByText('Nhập và Apply ID lệnh trước khi Check')).toBeInTheDocument()
+    expect(screen.getByText('Enter and apply at least one order ID before checking')).toBeInTheDocument()
   })
 
   it('does NOT display Recovery Unverified when check succeeds with stage review_required', () => {

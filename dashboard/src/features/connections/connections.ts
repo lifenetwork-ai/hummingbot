@@ -39,7 +39,9 @@ export function deriveCredentialSlot(identity: Identity | null, catalogue: Sourc
   const stopAcknowledged = Boolean(runtimeFresh && currentRuntime && currentRuntime.desired_state === 'stopped' &&
     currentRuntime.acknowledged_version >= currentRuntime.control_version)
   const runtimeGuidance = runtimeFresh
-    ? (currentRuntime?.operator?.state !== 'stopped' ? currentRuntime?.operator?.detail : currentRuntime?.recovery?.detail) || currentRuntime?.recovery?.detail || null
+    ? (currentRuntime?.operator?.state !== 'stopped' && currentRuntime?.operator?.state !== 'running'
+        ? currentRuntime?.operator?.detail
+        : currentRuntime?.recovery?.detail) || currentRuntime?.recovery?.detail || null
     : null
   const managed = catalogue.data?.source === 'postgres_kms' && status.data?.source === 'postgres_kms'
   const action = (name: CredentialAction) => actionDecision(identity, slot?.actions, name)

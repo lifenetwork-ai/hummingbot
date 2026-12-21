@@ -154,3 +154,67 @@ export function formatTechnicalNumber(val: number | string | null | undefined): 
   }
   return str
 }
+
+/**
+ * Formats float seconds concisely for tooltips and diagnostics (e.g. 55.897... -> "55.9s",
+ * 0.0465... -> "0.05s", 60 -> "60s").
+ */
+export function formatSeconds(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '—'
+  const abs = Math.abs(seconds)
+  if (abs === 0) return '0s'
+  if (abs < 0.01) return seconds < 0 ? '>-0.01s' : '<0.01s'
+  if (abs < 1) {
+    return `${Number(seconds.toFixed(2))}s`
+  }
+  const rounded = Number(seconds.toFixed(1))
+  return `${rounded}s`
+}
+
+/**
+ * Formats trade fees as plain decimal strings (never scientific notation such as 3.68232E-7)
+ * with fee-appropriate precision (up to 6dp for USDT/USD, up to 8dp for BTC/other assets).
+ */
+export function formatFeeAmount(value: string | number | null | undefined, currency?: string): string {
+  const parsed = decimal(value)
+  if (!parsed) return '—'
+  const curr = currency?.toUpperCase()
+  const isQuote = curr === 'USDT' || curr === 'USD'
+  const maxPlaces = isQuote ? 6 : 8
+  const rawFixed = fixed(parsed, maxPlaces)
+  let output = rawFixed
+  if (!rawFixed.startsWith('<') && !rawFixed.startsWith('>') && rawFixed.includes('.')) {
+    const minPlaces = isQuote ? 2 : 0
+    const [intPart, fracPart] = rawFixed.split('.')
+    let trimmed = fracPart.replace(/0+$/, '')
+    if (trimmed.length < minPlaces) {
+      trimmed = trimmed.padEnd(minPlaces, '0')
+    }
+    output = trimmed.length > 0 ? `${intPart}.${trimmed}` : intPart
+  }
+  return curr ? `${output} ${curr}` : output
+}
+
+/** Formats a policy rolling window duration in seconds (e.g. 3600 -> "1 hour", 86400 -> "24 hours"). */
+export function formatWindowDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return '—'
+  if (seconds % 86400 === 0) {
+    const days = seconds / 86400
+    return days === 1 ? '24 hours' : `${days} days`
+  }
+  if (seconds % 3600 === 0) {
+    const hours = seconds / 3600
+    return hours === 1 ? '1 hour' : `${hours} hours`
+  }
+  if (seconds % 60 === 0) {
+    const mins = seconds / 60
+    return mins === 1 ? '1 minute' : `${mins} minutes`
+  }
+  return `${Math.round(seconds)} seconds`
+}
+
+/** Strips trailing periods so composed sentences never render double dots (".."). */
+export function stripTrailingPeriod(text: string | null | undefined): string {
+  if (!text) return ''
+  return text.trim().replace(/\.+$/, '')
+}

@@ -1,6 +1,6 @@
 type GoogleIdentity = {
   initialize(options: { client_id: string; callback: (response: { credential: string }) => void; auto_select: boolean }): void
-  renderButton(element: HTMLElement, options: { theme: string; size: string; text: string; width: number }): void
+  renderButton(element: HTMLElement, options: { theme: string; size: string; text: string; width: number; locale?: string }): void
 }
 declare global { interface Window { google?: { accounts: { id: GoogleIdentity } } } }
 

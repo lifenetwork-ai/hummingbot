@@ -33,6 +33,13 @@ export function StopConfirmationDialog({
 
   const sessionId = context?.status.data?.observed_session?.id || context?.status.data?.session?.id || '—'
   const controlVersion = context?.controlVersion ?? '—'
+  const rawMarketMode = context?.status.data?.observed_session?.request?.market_mode
+    ?? context?.status.data?.session?.request?.market_mode
+  const applicableMarketsLabel = rawMarketMode === 'spot'
+    ? 'Spot only (active session)'
+    : rawMarketMode === 'perpetual'
+      ? 'Perpetual only (active session)'
+      : 'All (Spot & Perpetual)'
 
   useEffect(() => {
     if (open) {
@@ -70,7 +77,7 @@ export function StopConfirmationDialog({
         }
       }}
       title="Stop market making; positions remain open"
-      description="Confirm emergency stop for all market-making quoting operations."
+      description="Confirm stopping active market-making quoting operations."
       className="max-w-lg"
     >
       <div className="space-y-4 text-sm text-app-text">
@@ -78,18 +85,26 @@ export function StopConfirmationDialog({
         <div className="rounded-card border border-app-danger/30 bg-app-danger/10 p-4">
           <div className="flex items-start gap-3">
             <OctagonAlert className="mt-0.5 shrink-0 text-app-danger" size={20} />
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <h4 className="font-heavy text-sm font-bold text-app-danger">
                 Stop MM; positions remain open
               </h4>
-              <p className="text-xs leading-5 text-app-text">
-                When executing this Stop command:
-              </p>
-              <ul className="list-disc pl-4 text-xs space-y-1 text-app-text">
-                <li>Bot receives request to <strong>stop quoting and cancel active MM orders</strong>. Track receipt and exchange observations to verify outcome.</li>
-                <li><strong>Perpetual contract positions REMAIN OPEN</strong> and will not be force-closed to the market to protect against slippage and high fees.</li>
-                <li>Stop does not actively liquidate Spot holdings; balances must still be reconciled against exchange observations.</li>
-              </ul>
+              <div className="space-y-1.5 text-xs leading-5 text-app-text">
+                <p className="font-semibold">What this action WILL do:</p>
+                <ul className="list-disc space-y-1 pl-4">
+                  <li>Stops placing new market-making quotes and <strong>cancels active MM orders</strong>. Track receipt and exchange observations to verify cancellation.</li>
+                </ul>
+                <p className="pt-1 font-semibold">What this action will NOT do:</p>
+                <ul className="list-disc space-y-1 pl-4">
+                  <li><strong>Perpetual positions REMAIN OPEN</strong> — they are not force-closed to the market.</li>
+                  <li><strong>Spot holdings are NOT sold</strong>; balances stay in your exchange wallet.</li>
+                </ul>
+                <p className="pt-1 font-semibold">When to use vs DO NOT use:</p>
+                <ul className="list-disc space-y-1 pl-4">
+                  <li><strong>Use</strong> when you want to pause all bot quoting cleanly or before maintenance/incident escalation.</li>
+                  <li><strong>Do NOT use</strong> just because Spot Outflow paused BUY orders or because a retained Perpetual position is marked <strong>STALE</strong> — check Capital Protection and Exchange Reconciliation first.</li>
+                </ul>
+              </div>
             </div>
           </div>
         </div>
@@ -110,7 +125,7 @@ export function StopConfirmationDialog({
           </div>
           <div className="flex justify-between items-center">
             <span className="text-app-muted">Applicable markets:</span>
-            <span className="font-medium text-app-text">All (Spot & Perpetual)</span>
+            <span className="font-medium text-app-text">{applicableMarketsLabel}</span>
           </div>
         </div>
 

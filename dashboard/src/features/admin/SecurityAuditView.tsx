@@ -83,8 +83,8 @@ export function SecurityAuditView({
         />
       )}
 
-      <div className="overflow-hidden rounded-card border border-app-border">
-        <table className="w-full text-left text-xs">
+      <div className="overflow-x-auto rounded-card border border-app-border">
+        <table className="w-full min-w-[780px] text-left text-xs">
           <thead>
             <tr className="border-b border-app-border bg-app-surface-muted/60 text-app-muted font-semibold">
               <th className="p-3">Timestamp</th>
@@ -132,7 +132,15 @@ export function SecurityAuditView({
                   </td>
                   <td className="p-3">
                     <Badge size="sm"
-                      tone={['success', 'succeeded'].includes(entry.outcome) ? 'success' : ['denied', 'failure', 'failed'].includes(entry.outcome) ? 'danger' : 'neutral'}
+                      tone={
+                        ['success', 'succeeded'].includes(entry.outcome)
+                          ? 'success'
+                          : ['denied', 'failure', 'failed'].includes(entry.outcome)
+                            ? 'danger'
+                            : entry.outcome === 'blocked'
+                              ? 'warning'
+                              : 'neutral'
+                      }
                       className="font-mono capitalize"
                     >
                       {entry.outcome ?? '—'}

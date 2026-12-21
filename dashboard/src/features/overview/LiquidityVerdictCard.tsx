@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import { ArrowUpRight, Info, X } from 'lucide-react'
 import { Badge } from '../../shared/components/Badge'
+import { GlossaryTooltip } from '../../shared/components/GlossaryTooltip'
 import { Surface } from '../../shared/components/Surface'
 import { cn } from '../../shared/utils/cn'
-import { formatAmount, formatDuration, formatPrice, formatUsdt } from '../../shared/utils/formatters'
+import { formatAmount, formatDuration, formatPrice, formatSeconds, formatUsdt } from '../../shared/utils/formatters'
 import { BackendGapChip } from './BackendGapChip'
 import { formatPriceForDisplay, formatUsdtForDisplay } from './formatNumbers'
 import type { OverviewModel } from './model'
@@ -30,16 +31,16 @@ function buildMinuteSlots(w: LiquidityMarketView['why'], slotCount = 30): Minute
 
       if (m.eligible_seconds >= 30) {
         status = 'eligible'
-        desc = `Eligible (${m.eligible_seconds}s)`
+        desc = `Eligible (${formatSeconds(m.eligible_seconds)})`
       } else if (m.restricted_seconds > 0) {
         status = 'not_eligible'
-        desc = `Not eligible (${m.restricted_seconds}s restricted)`
+        desc = `Not eligible (${formatSeconds(m.restricted_seconds)} restricted)`
       } else if (m.eligibility_unknown_seconds > 0) {
         status = 'unverified'
-        desc = `Unverified (${m.eligibility_unknown_seconds}s unknown)`
+        desc = `Unverified (${formatSeconds(m.eligibility_unknown_seconds)} unknown)`
       } else if (m.observed_seconds > 0) {
         status = m.eligible_seconds > 0 ? 'eligible' : 'not_eligible'
-        desc = `Observed (${m.observed_seconds}s)`
+        desc = `Observed (${formatSeconds(m.observed_seconds)})`
       }
 
       return {
@@ -117,15 +118,13 @@ function isMet(market: LiquidityMarketView) {
 }
 
 function resolveReferenceMid(market: LiquidityMarketView): number | null {
-  if (market.depth.available) {
+  if (market.depth.available && !market.depth.stale) {
     const mid = parseAmount(market.depth.value.reference_mid)
     if (mid !== null && mid > 0) return mid
   }
   const bid = parseAmount(market.bestBid)
   const ask = parseAmount(market.bestAsk)
-  if (bid !== null && ask !== null && bid > 0 && ask > 0) return (bid + ask) / 2
-  if (ask !== null && ask > 0) return ask
-  if (bid !== null && bid > 0) return bid
+  if (bid !== null && ask !== null && bid > 0 && ask > bid) return (bid + ask) / 2
   return null
 }
 
@@ -330,22 +329,43 @@ function MarketVerdict({
   const actualBarPct = actualBps !== null ? Math.min(100, (actualBps / spreadScale) * 100) : 0
 
   // Depth Butterfly rows (incremental deltas)
-  const depthLevels = market.depth.available ? market.depth.value.levels : null
+  // Prefer deriving bands from fresh 2s working_orders when available so Order Strip and Depth Ladder stay 100% in sync.
+  const referenceMid = resolveReferenceMid(market)
+  const depthLevels = market.depth.available && referenceMid !== null ? market.depth.value.levels : null
+  const useLiveOrderDepth = Boolean(depthLevels && Array.isArray(orders) && referenceMid !== null && referenceMid > 0)
   const depthRows = depthLevels
     ? depthLevels.map((level, i) => {
       const prevLevel = i > 0 ? depthLevels[i - 1] : null
       const prevOffset = prevLevel ? prevLevel.offset_bps : 0
       const bandLabel = i === 0 ? `0–${level.offset_bps} bps` : `${prevOffset}–${level.offset_bps} bps`
 
-      const cumBid = hasConfirmedNoBuyOrders ? 0 : parseAmount(level.bid_usdt) ?? 0
-      const cumAsk = parseAmount(level.ask_usdt) ?? 0
-      const prevBid = prevLevel && !hasConfirmedNoBuyOrders ? parseAmount(prevLevel.bid_usdt) ?? 0 : 0
-      const prevAsk = prevLevel ? parseAmount(prevLevel.ask_usdt) ?? 0 : 0
+      let deltaBid = 0
+      let deltaAsk = 0
 
-      const rawDeltaBid = cumBid - prevBid
-      const rawDeltaAsk = cumAsk - prevAsk
-      const deltaBid = Math.abs(rawDeltaBid) < 1e-6 ? 0 : Math.max(0, rawDeltaBid)
-      const deltaAsk = Math.abs(rawDeltaAsk) < 1e-6 ? 0 : Math.max(0, rawDeltaAsk)
+      if (useLiveOrderDepth && orders && referenceMid) {
+        for (const order of orders) {
+          const price = parseAmount(order.price)
+          const notional = parseAmount(order.remaining_notional) ?? 0
+          if (price === null || price <= 0 || notional <= 0) continue
+          const distBps = Math.abs(((price - referenceMid) / referenceMid) * 10000)
+          const inBand = i === 0
+            ? distBps <= level.offset_bps
+            : distBps > prevOffset && distBps <= level.offset_bps
+          if (!inBand) continue
+          if (order.side === 'BUY' && !hasConfirmedNoBuyOrders) deltaBid += notional
+          else if (order.side === 'SELL') deltaAsk += notional
+        }
+      } else {
+        const cumBid = hasConfirmedNoBuyOrders ? 0 : parseAmount(level.bid_usdt) ?? 0
+        const cumAsk = parseAmount(level.ask_usdt) ?? 0
+        const prevBid = prevLevel && !hasConfirmedNoBuyOrders ? parseAmount(prevLevel.bid_usdt) ?? 0 : 0
+        const prevAsk = prevLevel ? parseAmount(prevLevel.ask_usdt) ?? 0 : 0
+
+        const rawDeltaBid = cumBid - prevBid
+        const rawDeltaAsk = cumAsk - prevAsk
+        deltaBid = Math.abs(rawDeltaBid) < 1e-6 ? 0 : Math.max(0, rawDeltaBid)
+        deltaAsk = Math.abs(rawDeltaAsk) < 1e-6 ? 0 : Math.max(0, rawDeltaAsk)
+      }
 
       return {
         offsetBps: level.offset_bps,
@@ -419,10 +439,10 @@ function MarketVerdict({
 
             <div className="text-center">
               <div
-                className="text-2xs text-app-muted cursor-help"
-                title="Bot's own quotes spread on the exchange compared to session policy target (1 bps = 0.01%)"
+                className="inline-flex items-center justify-center gap-1 text-2xs text-app-muted"
               >
-                Own spread / target
+                <span>Own spread / target</span>
+                <GlossaryTooltip term="own_spread" iconSize={12} />
               </div>
               <div className="flex items-baseline justify-center gap-1 font-mono tabular-nums">
                 <span
@@ -473,6 +493,9 @@ function MarketVerdict({
             )}
           </div>
 
+          {referenceMid === null && (
+            <p className="mt-2 text-xs text-app-muted">Reference mid unavailable. Order distances cannot be calculated.</p>
+          )}
           <OrderTickStrip
             market={market}
             orders={orders}
@@ -486,14 +509,12 @@ function MarketVerdict({
         {depthRows && depthRows.length > 0 && (
           <div
             className="rounded-card border border-app-border/60 bg-app-surface-muted/20 p-3"
-            title={`Incremental own-order depth by band from mid (basis: ${market.depth.available ? market.depth.value.reference_mid : ''})`}
+            title={`Incremental own-order depth by band from mid (basis: ${referenceMid})`}
           >
             <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-              <span
-                className="text-2xs font-bold uppercase tracking-wider text-app-muted cursor-help"
-                title="Own order depth allocated across distance bands from mid price."
-              >
-                Depth Ladder
+              <span className="inline-flex items-center gap-1 text-2xs font-bold uppercase tracking-wider text-app-muted">
+                <span>Depth Ladder</span>
+                <GlossaryTooltip term="depth_ladder" iconSize={12} />
               </span>
               <span className="text-2xs text-app-muted">Value of the bot’s working orders by distance from mid price.</span>
             </div>
@@ -569,6 +590,7 @@ function MarketVerdict({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <span className="text-xs font-bold text-app-text">30m eligible coverage</span>
+            <GlossaryTooltip term="eligible_coverage" iconSize={13} />
             <button
               type="button"
               onClick={() => setShowSlaHelp((v) => !v)}
@@ -715,7 +737,7 @@ function MarketVerdict({
                 <span className="truncate">
                   {hoveredMinute
                     ?? (pinnedMinuteIdx !== null ? minuteSlots[pinnedMinuteIdx]?.tooltip : null)
-                    ?? `Target ${targetPctLabel} · Gap ${w.quotingAbsentSeconds === null ? '—' : `${w.quotingAbsentSeconds}s`}`}
+                    ?? `Target ${targetPctLabel} · Gap ${w.quotingAbsentSeconds === null ? '—' : formatSeconds(w.quotingAbsentSeconds)}`}
                 </span>
                 {pinnedMinuteIdx !== null && !hoveredMinute && (
                   <button
@@ -751,7 +773,7 @@ function MarketVerdict({
                 )}
                 title="Thresholds: >20s warning (replacement delay after fill), >60s danger (quoting disruption)."
               >
-                {w.quotingAbsentSeconds === null ? '—' : `${w.quotingAbsentSeconds}s`}
+                {w.quotingAbsentSeconds === null ? '—' : formatSeconds(w.quotingAbsentSeconds)}
               </span>
             </div>
             {w.diagnosis && <p className="text-app-text">{w.diagnosis}</p>}

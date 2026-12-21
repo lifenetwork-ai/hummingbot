@@ -8,6 +8,7 @@ import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
 import { Input } from '../../shared/components/Input'
 import { Surface } from '../../shared/components/Surface'
+import { stripTrailingPeriod } from '../../shared/utils/formatters'
 import { FeedbackDetailsView } from '../session/FeedbackDetailsView'
 
 type ValuesBySlot = Record<string, CredentialFormValues>
@@ -248,7 +249,11 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
             </div>}
             {canManage && blocked === undefined && !openForms[key] && lockedActionHints.length > 0 && (
               <div role="status" className="mt-2 space-y-1 text-xs text-app-warning">
-                {lockedActionHints.map((hint) => <p key={hint.name}>{hint.name} is locked: {hint.reason}. You can still review the flow; the confirm action stays disabled until the condition is cleared.</p>)}
+                {lockedActionHints.map((hint) => (
+                  <p key={hint.name}>
+                    {hint.name} is locked: {stripTrailingPeriod(hint.reason)}. You can still review the flow; the confirm action stays disabled until the condition is cleared.
+                  </p>
+                ))}
                 {!slot.decisions.set.allowed && slot.runtimeGuidance && <p>{slot.runtimeGuidance}</p>}
               </div>
             )}
@@ -257,7 +262,7 @@ export function ManagedCredentialsView({ catalogue: _catalogue, slots, locks, ca
               <div><h4 className="text-xs font-bold text-app-text">{formAction === 'repair' ? 'Repair cleanup credentials' : 'Set credential bundle'}</h4>
                 {!formDecision.allowed ? (
                   <p role="status" className="mt-1 rounded-card border border-app-warning/30 bg-app-warning/10 p-2 text-xs text-app-text">
-                    Submitting is locked: {formDecision.detail || formDecision.reasonCode || 'refresh status to see the reason'}.
+                    Submitting is locked: {stripTrailingPeriod(formDecision.detail || formDecision.reasonCode || 'refresh status to see the reason')}.
                     {slot.runtimeGuidance ? <> {slot.runtimeGuidance}</> : <> Refresh status after the condition is resolved.</>}
                   </p>
                 ) : formDecision.detail && <p className="mt-1 text-xs text-app-muted">{formDecision.detail}</p>}

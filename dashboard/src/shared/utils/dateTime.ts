@@ -17,3 +17,18 @@ export function fromDateTimeLocalString(localStr?: string | null): string | unde
   if (isNaN(date.getTime())) return undefined
   return date.toISOString()
 }
+
+export function formatUtcDateTime(iso?: string | null): string {
+  if (!iso) return '—'
+  const parsed = Date.parse(iso)
+  if (!Number.isFinite(parsed)) return iso
+  return new Date(parsed).toLocaleString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
+}

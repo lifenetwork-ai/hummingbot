@@ -5,15 +5,19 @@ import {
   pairAssets,
   sumDecimalAmounts,
   formatDuration,
+  formatFeeAmount,
   formatLife,
   formatPercentage,
   formatPrice,
+  formatSeconds,
   formatSpread,
   formatSpreadValue,
   formatSpreadList,
   formatUsdt,
+  formatWindowDuration,
   localizePhase,
   localizeSystemMessage,
+  stripTrailingPeriod,
 } from './formatters'
 
 describe('formatters', () => {
@@ -102,6 +106,34 @@ describe('formatters', () => {
     expect(formatDuration(NaN)).toBe('—')
     expect(formatPrice('-0.0001')).toBe('-0.0001')
     expect(formatPercentage('0.0000001')).toBe('<0.1%')
+  })
+
+  it('formats float seconds cleanly without raw IEEE precision noise', () => {
+    expect(formatSeconds(55.897008419036865)).toBe('55.9s')
+    expect(formatSeconds(0.046502608000082546)).toBe('0.05s')
+    expect(formatSeconds(60)).toBe('60s')
+    expect(formatSeconds(0)).toBe('0s')
+    expect(formatSeconds(0.001)).toBe('<0.01s')
+    expect(formatSeconds(null)).toBe('—')
+  })
+
+  it('formats trade fees without scientific notation and with fee-appropriate precision', () => {
+    expect(formatFeeAmount('3.68232E-7', 'BTC')).toBe('0.00000037 BTC')
+    expect(formatFeeAmount('4.9944E-8', 'BTC')).toBe('0.00000005 BTC')
+    expect(formatFeeAmount('0.0027439977136', 'USDT')).toBe('0.002744 USDT')
+    expect(formatFeeAmount('1.5', 'USDT')).toBe('1.50 USDT')
+    expect(formatFeeAmount('0', 'USDT')).toBe('0.00 USDT')
+    expect(formatFeeAmount(null, 'BTC')).toBe('—')
+  })
+
+  it('formats rolling window durations and strips trailing periods cleanly', () => {
+    expect(formatWindowDuration(3600)).toBe('1 hour')
+    expect(formatWindowDuration(86400)).toBe('24 hours')
+    expect(formatWindowDuration(1800)).toBe('30 minutes')
+    expect(formatWindowDuration(45)).toBe('45 seconds')
+    expect(formatWindowDuration(0)).toBe('—')
+    expect(stripTrailingPeriod('Already ends with period..')).toBe('Already ends with period')
+    expect(stripTrailingPeriod(null)).toBe('')
   })
 
 })

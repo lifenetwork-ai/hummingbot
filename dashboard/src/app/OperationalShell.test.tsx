@@ -47,7 +47,7 @@ describe('OperationalShell receipt lifecycle', () => {
     </ApiProvider>)
     const refresh = screen.getByRole('button', { name: 'Refresh status' })
     expect(await screen.findByText(/Automatic order recovery in progress/)).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Emergency stop' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Stop session' })).toBeEnabled()
     response = 'unavailable'
     fireEvent.click(refresh)
     expect(await screen.findByText(/Automatic order recovery was last reported at/)).toBeVisible()
@@ -141,7 +141,7 @@ describe('OperationalShell receipt lifecycle', () => {
       http.get(`${baseUrl}/commands/:id`, ({ params }) => HttpResponse.json({ ...commandReceipt, id: params.id, status: 'succeeded', session_id: 'current-session' })))
     render(<ApiProvider session={{ baseUrl, principalId: contextPrincipal.id, cacheIdentity: 'shell:stop' }}><OperationalProvider><OperationalShell /></OperationalProvider></ApiProvider>)
     await screen.findByText('bot-a')
-    fireEvent.click(screen.getByRole('button', { name: 'Emergency stop' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Stop session' }))
     const confirm = await screen.findByRole('button', { name: 'Confirm stop bot now' })
     await waitFor(() => expect(confirm).toBeEnabled())
     fireEvent.click(confirm)

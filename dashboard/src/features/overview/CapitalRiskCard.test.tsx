@@ -114,7 +114,8 @@ describe('CapitalRiskCard visual bento', () => {
 
     // Card 2: Bipolar inventory skew + liquidation buffer
     expect(screen.getByRole('img', { name: /Inventory skew: LONG 92% of cap/i })).toBeInTheDocument()
-    expect(screen.getByText(/16\.5% from entry/)).toBeInTheDocument()
+    expect(screen.getByText(/16\.5% from entry/)).toHaveClass('text-app-text')
+    expect(screen.getByText('Current distance unavailable without mark price.')).toBeInTheDocument()
 
     // Card 3: Progressive 6-level heatmap matrix with distinct Spot vs Perp drawdown labels
     expect(screen.getByRole('list', { name: 'Risk rule utilization matrix' })).toBeInTheDocument()
@@ -129,4 +130,15 @@ describe('CapitalRiskCard visual bento', () => {
     fireEvent.click(screen.getByRole('button', { name: /Rule & policy details/i }))
     expect(openRisk).toHaveBeenCalledTimes(2)
   })
+})
+
+it('preserves a Perp violation without a utilization ratio in a Spot-only session', () => {
+  const riskLimits = sampleLimits.map((limit) =>
+    limit.ruleId === 'inventory_long' ? { ...limit, current: null } : limit,
+  )
+  render(<CapitalRiskCard view={baseView()} mode="foundation" riskLimits={riskLimits} activeMarketMode="spot" />)
+  const tile = screen.getByRole('button', { name: /Perp Long Cap.*Violated/i })
+  expect(tile).toHaveAttribute('data-risk-level', 'l5')
+  expect(tile).toHaveClass('border-app-danger')
+  expect(tile).not.toHaveTextContent('Inactive market')
 })

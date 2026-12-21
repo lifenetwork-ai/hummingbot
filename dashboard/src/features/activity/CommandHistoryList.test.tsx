@@ -28,7 +28,7 @@ describe('CommandHistoryList', () => {
     expect(screen.getByRole('button', { name: /Copy command ID/ })).toBeInTheDocument()
   })
 
-  it('handles actor ID: displays actor if present, otherwise displays "No audit link" without guessing', () => {
+  it('handles actor ID: displays actor if present, otherwise indicates attribution is in Audit log', () => {
     const { rerender } = render(
       <CommandHistoryList
         commands={[sampleCommand]}
@@ -61,7 +61,7 @@ describe('CommandHistoryList', () => {
         ]}
       />,
     )
-    expect(screen.getByText('No audit link')).toBeInTheDocument()
+    expect(screen.getByText('In Audit log')).toBeInTheDocument()
   })
 
   it('triggers onInspectCommand and onAuditForOperation callbacks', () => {
@@ -79,7 +79,7 @@ describe('CommandHistoryList', () => {
     fireEvent.click(inspectBtn)
     expect(onInspect).toHaveBeenCalledWith('cmd-1234567890abcdef')
 
-    const auditBtn = screen.getByRole('button', { name: /Audit/i })
+    const auditBtn = screen.getByRole('button', { name: /^Audit$/i })
     fireEvent.click(auditBtn)
     expect(onAudit).toHaveBeenCalledWith('cmd-1234567890abcdef')
   })

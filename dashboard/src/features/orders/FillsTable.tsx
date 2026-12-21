@@ -2,7 +2,7 @@ import { ArrowDownRight, ArrowUpRight } from 'lucide-react'
 import type { components } from '../../core/api/schema'
 import { Badge } from '../../shared/components/Badge'
 import { CopyableId } from '../../shared/components/CopyableId'
-import { formatPairAmount, formatPrice } from '../../shared/utils/formatters'
+import { formatFeeAmount, formatPairAmount, formatPrice } from '../../shared/utils/formatters'
 
 export interface FillsTableProps {
   fills: components['schemas']['FillViewOutput'][]
@@ -49,8 +49,15 @@ export function FillsTable({ fills, isLoading, nextCursor, isFetchingNextPage, e
               const isBuy = f.side === 'BUY'
               const flatFees = f.fee?.flat_fees ?? []
               const feeText = flatFees.length > 0
+                ? flatFees.map((fee) => formatFeeAmount(fee.amount, fee.token)).join(', ')
+                : f.fee_in_quote !== null
+                  ? `${formatFeeAmount(f.fee_in_quote, f.quote_currency ?? undefined)}${f.conversion_status === 'legacy_ambiguous' ? ' (legacy)' : ''}`
+                  : '—'
+              const rawFeeTitle = flatFees.length > 0
                 ? flatFees.map((fee) => `${fee.amount} ${fee.token}`).join(', ')
-                : f.fee_in_quote !== null ? `${f.fee_in_quote} ${f.quote_currency}${f.conversion_status === 'legacy_ambiguous' ? ' (legacy)' : ''}` : '—'
+                : f.fee_in_quote !== null
+                  ? `${f.fee_in_quote} ${f.quote_currency ?? ''}`.trim()
+                  : undefined
 
               return (
                 <tr key={f.id} className="hover:bg-app-surface-muted/30 transition-colors">
@@ -67,7 +74,7 @@ export function FillsTable({ fills, isLoading, nextCursor, isFetchingNextPage, e
                   </td>
                   <td className="p-3 font-mono font-bold text-app-text">{formatPrice(f.price)}</td>
                   <td className="p-3 font-mono text-app-text">{formatPairAmount(f.amount, f.pair)}</td>
-                  <td className="p-3 font-mono text-app-muted">{feeText}</td>
+                  <td className="p-3 font-mono tabular-nums text-app-muted" title={rawFeeTitle}>{feeText}</td>
                   <td className="p-3">
                     {f.order_id ? (
                       <CopyableId

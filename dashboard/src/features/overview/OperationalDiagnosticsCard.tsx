@@ -10,6 +10,7 @@ import {
 } from './diagnostics'
 import { Badge } from '../../shared/components/Badge'
 import { Surface } from '../../shared/components/Surface'
+import { formatSeconds } from '../../shared/utils/formatters'
 import { useObservationTime } from '../../shared/utils/useObservationTime'
 
 const OBSERVATION_LABELS: Record<string, string> = {
@@ -67,9 +68,10 @@ function ServicePhaseLabel({ phase, reasonCode }: { phase: string | null; reason
  */
 export type ProcessDiagnostics = ReturnType<typeof deriveProcessDiagnostics>
 
-export function OperationalDiagnosticsCard({ diagnostics, processDiagnostics, className }: {
+export function OperationalDiagnosticsCard({ diagnostics, processDiagnostics, marketMode, className }: {
   diagnostics: OperationalDiagnostics
   processDiagnostics?: ProcessDiagnostics
+  marketMode?: string | null
   className?: string
 }) {
   const { reductions, outflow, service, terminalIncidents } = diagnostics
@@ -130,7 +132,7 @@ export function OperationalDiagnosticsCard({ diagnostics, processDiagnostics, cl
               <p><ServicePhaseLabel phase={service.evidence.phase} reasonCode={service.evidence.reason_code} /></p>
               <p className="font-mono text-2xs">
                 observed {formatTimestamp(service.evidence.observed_at)}
-                {service.evidence.observer_age_seconds !== null && <> · observer age {service.evidence.observer_age_seconds}s</>}
+                {service.evidence.observer_age_seconds !== null && <> · observer age {formatSeconds(service.evidence.observer_age_seconds)}</>}
               </p>
               {service.evidence.state_source === 'process' && (
                 <p className="font-medium text-app-warning">
@@ -182,11 +184,17 @@ export function OperationalDiagnosticsCard({ diagnostics, processDiagnostics, cl
           <h4 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-app-muted">
             <ArrowDownUp size={13} aria-hidden="true" /> Perpetual inventory reduction
           </h4>
-          {reductions.length === 0 && <Badge size="sm" tone="neutral">Not reported</Badge>}
+          {reductions.length === 0 && (
+            <Badge size="sm" tone="neutral">
+              {marketMode === 'spot' ? 'Not applicable (Spot-only)' : 'Not reported'}
+            </Badge>
+          )}
         </div>
         {reductions.length === 0 && (
           <p className="mt-1.5 text-xs text-app-muted">
-            Inventory reduction is not reported for any market. The policy state cannot be determined from this observation.
+            {marketMode === 'spot'
+              ? 'Perpetual inventory reduction does not apply while the active session is running in Spot-only mode.'
+              : 'Inventory reduction is not reported for any market. The policy state cannot be determined from this observation.'}
           </p>
         )}
         {reductions.map((reduction) => (
@@ -288,10 +296,12 @@ export function LiveOperationalDiagnosticsCard({
 }) {
   const now = useObservationTime(diagnosticsNeedClock(status, fresh, Date.now()))
   const diagnostics = deriveOperationalDiagnostics(status, fresh, now)
+  const marketMode = status?.observed_session?.request?.market_mode ?? status?.session?.request?.market_mode ?? null
   return (
     <OperationalDiagnosticsCard
       diagnostics={diagnostics}
       processDiagnostics={processDiagnostics}
+      marketMode={marketMode}
       className={className}
     />
   )

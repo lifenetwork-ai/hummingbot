@@ -93,7 +93,7 @@ export function AdminRecoveryView({
     (isScoped && Boolean(uncertainOrders?.validationError)),
   )
   const checkLockReason = isScopedMissingIds
-    ? 'Nhập và Apply ID lệnh trước khi Check'
+    ? 'Enter and apply at least one order ID before checking'
     : uncertainOrders?.validationError ?? checkDecision.reason ?? (checkDecision.allowed ? undefined : 'Check unavailable')
 
   // 1. Permission Denied Entry (T-22)
@@ -190,6 +190,32 @@ export function AdminRecoveryView({
           )}
         </div>
       </div>
+
+      {/* Compact collapsible guardrail: click to read when to use vs NOT use */}
+      <details className="group mt-4 rounded-card border border-app-border/70 bg-app-surface-muted/30 px-3.5 py-2.5 text-xs">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-semibold text-app-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action [&::-webkit-details-marker]:hidden">
+          <span className="flex items-center gap-2">
+            <Info size={14} className="shrink-0 text-app-action" aria-hidden="true" />
+            <span>Safety guide: Only use for HALT or uncertain orders — not to bypass risk limits</span>
+          </span>
+          <span className="shrink-0 text-2xs font-medium text-app-action group-open:hidden">Read guide</span>
+          <span className="hidden shrink-0 text-2xs font-medium text-app-muted group-open:inline">Hide</span>
+        </summary>
+        <div className="mt-2.5 grid grid-cols-1 gap-2.5 border-t border-app-border/50 pt-2.5 md:grid-cols-2">
+          <div>
+            <p className="font-semibold text-app-text">When to use Incident Recovery</p>
+            <p className="mt-1 leading-relaxed text-app-muted">
+              Use <strong>Generic Checkpoint</strong> only when the bot is <strong>HALTED</strong> and requires a verified exchange checkpoint, or use <strong>Uncertain Orders</strong> when specific order IDs have unverified status on the venue. Recovery repairs local ledger state only and leaves trading stopped.
+            </p>
+          </div>
+          <div className="border-t border-app-border/50 pt-2 md:border-l md:border-t-0 md:pl-3 md:pt-0">
+            <p className="font-semibold text-app-danger">When NOT to use Incident Recovery</p>
+            <p className="mt-1 leading-relaxed text-app-muted">
+              <strong>Do NOT</strong> run Incident Recovery to bypass active risk limits (such as Spot Outflow pausing BUY orders) or normal one-sided quoting. Instead, inspect <strong>Capital Protection</strong> or run <strong>Exchange Reconciliation</strong> first.
+            </p>
+          </div>
+        </div>
+      </details>
 
       {/* Scope Selector: Generic vs Scoped Uncertain Orders */}
       <RecoveryScopeSelector
@@ -498,7 +524,7 @@ export function AdminRecoveryView({
           </Button>
           {isScopedMissingIds && (
             <span id="check-recovery-guidance" role="note" className="text-xs text-app-warning font-medium">
-              Nhập và Apply ID lệnh trước khi Check
+              Enter and apply at least one order ID before checking
             </span>
           )}
         </div>

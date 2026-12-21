@@ -78,10 +78,9 @@ const AUDIT_ACTION_OPTIONS = [
 const AUDIT_OUTCOME_OPTIONS = [
   { value: '', label: 'All outcomes' },
   { value: 'succeeded', label: 'Succeeded' },
-  { value: 'success', label: 'Success' },
   { value: 'failed', label: 'Failed' },
-  { value: 'failure', label: 'Failure' },
   { value: 'denied', label: 'Denied' },
+  { value: 'blocked', label: 'Blocked' },
   { value: 'accepted', label: 'Accepted' },
   { value: 'applying', label: 'Applying' },
 ]

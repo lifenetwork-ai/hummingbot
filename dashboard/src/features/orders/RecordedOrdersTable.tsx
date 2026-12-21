@@ -81,8 +81,15 @@ export function RecordedOrdersTable({
                   <td className="p-3 font-mono text-app-text">{formatPairAmount(o.recorded_remaining_amount, o.pair)}</td>
                   <td className="p-3">
                     <Badge size="sm"
-                      tone={o.status === 'FILLED' ? 'success' : o.status === 'CANCELED' ? 'neutral' : 'warning'}
-
+                      tone={
+                        o.status === 'FILLED'
+                          ? 'success'
+                          : o.status === 'CANCELED'
+                            ? 'neutral'
+                            : o.status.toLowerCase().includes('fail')
+                              ? 'danger'
+                              : 'warning'
+                      }
                     >
                       {o.status}
                     </Badge>
