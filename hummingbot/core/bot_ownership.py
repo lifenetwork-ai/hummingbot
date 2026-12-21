@@ -1365,11 +1365,19 @@ class BotOwnership:
             raise leader_error
 
     def before_order(self, connector, order):
+        existing = order.client_order_id in self.active_intents
+        order._failed_intent_write = None
         recorder = self._prepare_order_intent(connector, order)
         try:
             recorder.record_order_intent(connector, order)
         except IntentAdmissionBusy:
             self._release_busy_intent(order)
+            raise
+        except Exception:
+            # Only this synchronous create can have failed before its first
+            # durable write. The recorder must still prove absence under lock.
+            if not existing:
+                order._failed_intent_write = (self.owner_uuid, self.generation, order.client_order_id)
             raise
         self._intent_admission_retry_index = 0
         self._track_submission_task()
@@ -1607,7 +1615,9 @@ class BotOwnership:
                 self.check_owner()
                 from hummingbot.connector.markets_recorder import MarketsRecorder
                 recorder = MarketsRecorder._shared_instance
-                recorder.reject_unsent_order(connector, order.client_order_id)
+                failed_write = getattr(order, '_failed_intent_write', None) == (
+                    self.owner_uuid, self.generation, order.client_order_id)
+                recorder.reject_unsent_order(connector, order.client_order_id, require_existing=not failed_write)
                 self._release_unsent_admission(order.client_order_id)
             except Exception as error:
                 self._log_unsent_rejection_failure(order.client_order_id, error)

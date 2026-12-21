@@ -1446,7 +1446,7 @@ class MarketsRecorder:
                 return order.config_file_path, order.strategy
         raise ValueError("Order identity conflicts with its recorded configuration")
 
-    def reject_unsent_order(self, market: ConnectorBase, order_id: str, *, require_existing: bool = False,
+    def reject_unsent_order(self, market: ConnectorBase, order_id: str, *, require_existing: bool = True,
                             rejection_receipt=None, rejection_reason=None) -> None:
         with self._sql_manager.get_new_session() as session, session.begin():
             self._stage_unsent_rejection(session, market.display_name, order_id, require_existing=require_existing,
@@ -1490,6 +1490,24 @@ class MarketsRecorder:
             (evidence,) = owner.fence_recorder_session(session, nowait=True, evidence=statement)
         return evidence.filled, evidence[1]
 
+    def _verify_absent_intent(self, session, guard, market_name, order_id):
+        from hummingbot.model.runtime_journal import RuntimeJournal, SubmissionAttempt
+
+        # A missing inner join can also mean one half survived. Serialize
+        # with the intent writer, then take a fresh snapshot of both sides.
+        self._sql_manager.assert_persistence_healthy()
+        guard.fence_recorder_session(session, nowait=True)
+        evidence = session.scalar(select(or_(
+            select(Order.id).where(Order.id == order_id).exists(),
+            select(SubmissionAttempt.order_id).where(SubmissionAttempt.order_id == order_id).exists(),
+            select(TradeFill.order_id).where(TradeFill.order_id == order_id).exists(),
+            select(RuntimeJournal.order_id).where(RuntimeJournal.order_id == order_id).exists(),
+        )))
+        saved = self._get_market_states(session, self._config_file_path, market_name)
+        if evidence is not False or (saved is not None and (
+                not isinstance(saved.saved_state, dict) or order_id in saved.saved_state)):
+            raise ValueError('Local rejection conflicts with partial durable order evidence.')
+
     def _stage_unsent_rejection(self, session, market_name, order_id, *, require_existing, prepared_only=False,
                                 rejection_receipt=None, rejection_reason=None, undispatched_marker=None):
         from hummingbot.connector.okx_order_status import order_rejection_reason
@@ -1516,7 +1534,9 @@ class MarketsRecorder:
                 SubmissionAttempt, SubmissionAttempt.order_id == Order.id
             ).where(Order.id == order_id).with_for_update()).one_or_none()
             if proof is None:
-                raise ValueError("Local rejection requires a durable submission intent.")
+                if require_existing or undispatched_marker is not None:
+                    raise ValueError("Local rejection requires a durable submission intent.")
+                return self._verify_absent_intent(session, guard, market_name, order_id)
             order, attempt = proof
             filled, saved = self._prepared_rejection_evidence(session, guard, market_name, order_id)
             if undispatched_marker is not None:
