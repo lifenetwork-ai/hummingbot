@@ -15,6 +15,11 @@ import { LiveOperationalDiagnosticsCard } from '../features/overview/Operational
 import { ProfileExplorerDialog } from '../features/overview/ProfileExplorerDialog'
 import { RiskGuardsCard } from '../features/overview/RiskGuardsCard'
 import { TriageActionCenter } from '../features/overview/TriageActionCenter'
+import {
+  applyQuoteRecoveryConfirmation,
+  createQuoteRecoveryState,
+  deriveTriageFinding,
+} from '../features/overview/triage'
 import { deriveDecision } from '../features/overview/deriveDecision'
 import { deriveCapitalRisk, deriveLiquidity, deriveMandate } from '../features/overview/supplement'
 import {
@@ -84,6 +89,55 @@ export function HomePage() {
   const mandate = deriveMandate(model, supplement)
   const liquidityMarkets = deriveLiquidity(model, supplement)
   const capital = deriveCapitalRisk(model, supplement)
+  const reconciliationSummary = reconciliationQuick.hasLoaded ? reconciliationQuick.summary : null
+  const rawTriageFinding = deriveTriageFinding({
+    statusData,
+    model,
+    mandate,
+    liquidityMarkets,
+    capital,
+    reconciliation: reconciliationSummary,
+  })
+  const marketsKey = liquidityMarkets.map((m) => `${m.market}:${m.pair ?? ''}`).sort().join(',')
+  const recoveryMeta = useMemo(
+    () => ({
+      botId: statusData?.bot_id ?? null,
+      ownerId: statusData?.owner_identity?.revision ?? statusData?.owner_identity?.trading_environment ?? null,
+      sessionId: statusData?.observed_session?.id ?? statusData?.session?.id ?? null,
+      generation: statusData?.observed_session?.generation ?? statusData?.session?.generation ?? null,
+      marketsKey,
+      observedAt: model.observation.liquidityObservedAt ?? model.observation.observedAt ?? null,
+    }),
+    [
+      statusData?.bot_id,
+      statusData?.owner_identity?.revision,
+      statusData?.owner_identity?.trading_environment,
+      statusData?.observed_session?.id,
+      statusData?.session?.id,
+      statusData?.observed_session?.generation,
+      statusData?.session?.generation,
+      marketsKey,
+      model.observation.liquidityObservedAt,
+      model.observation.observedAt,
+    ],
+  )
+  const [recoveryState, setRecoveryState] = useState(createQuoteRecoveryState)
+  const stabilizedTriage = useMemo(
+    () => applyQuoteRecoveryConfirmation(recoveryState, rawTriageFinding, recoveryMeta),
+    [recoveryState, rawTriageFinding, recoveryMeta],
+  )
+  useEffect(() => {
+    const next = stabilizedTriage.state
+    if (
+      next.scopeKey !== recoveryState.scopeKey ||
+      next.hadQuoteDeficit !== recoveryState.hadQuoteDeficit ||
+      next.verifyingSinceObservedAtMs !== recoveryState.verifyingSinceObservedAtMs ||
+      next.lastObservedAtMs !== recoveryState.lastObservedAtMs
+    ) {
+      setRecoveryState(next)
+    }
+  }, [stabilizedTriage.state, recoveryState])
+  const triageFinding = stabilizedTriage.finding
   const inventoryIssue = deriveDecision(liquidityMarkets, capital).issues.find((issue) => issue.area === 'Inventory')
   const selectedMarket = liquidityMarkets.find((market) => market.market === quoteMarket) ?? null
   const selectedSnapshot = model.markets.find((market) => market.market === quoteMarket)
@@ -137,6 +191,7 @@ export function HomePage() {
       marketMode: mandate.marketMode,
       controlVersion: statusData?.control_version ?? null,
       operationalStatus: mandate.operationalStatus,
+      blockers: triageFinding.blockers,
       reconciliation: reconciliationQuick.hasLoaded
         ? {
             state: reconciliationQuick.summary.state,
@@ -166,10 +221,11 @@ export function HomePage() {
           mandate={mandate}
           liquidityMarkets={liquidityMarkets}
           capital={capital}
+          finding={triageFinding}
           botId={statusData?.bot_id ?? null}
           environment={balanceAccount?.environment ?? null}
           exchangeAccountId={balanceAccount?.account_ids?.[0] ?? null}
-          reconciliation={reconciliationQuick.hasLoaded ? reconciliationQuick.summary : null}
+          reconciliation={reconciliationSummary}
           onOpenRiskGuards={() => openRiskGuards()}
           reconciliationAction={
             reconciliationQuick.available && reconciliationQuick.summary.needsAttention ? (

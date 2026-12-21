@@ -36,6 +36,14 @@ export type OverviewInput = {
 export type CoverageAssessment = 'insufficient_window' | 'no_eligible_time' | 'eligible_fraction_unavailable' | 'unknown'
 export type WarningThresholdStatus = 'aligned' | 'deployment_threshold_differs' | 'unavailable'
 export type ObservationState = 'fresh' | 'stale' | 'unknown' | 'session_mismatch'
+export type ActivitySource = 'liquidity' | 'status' | null
+
+function expectedMarketsForMode(mode: 'spot' | 'perpetual' | 'both' | null | undefined): ('spot' | 'perpetual')[] {
+  if (mode === 'spot') return ['spot']
+  if (mode === 'perpetual') return ['perpetual']
+  if (mode === 'both') return ['spot', 'perpetual']
+  return []
+}
 
 /** Keep backend values and each source lifecycle intact for views to render independently. */
 export function deriveOverview({ status, liquidity, balances, positions }: OverviewInput) {
@@ -46,11 +54,21 @@ export function deriveOverview({ status, liquidity, balances, positions }: Overv
   const liquiditySessionMismatch = statusCurrent && (liquidity.data?.session_id !== (status.data?.observed_session?.id ?? null) || liquidity.data?.generation !== status.data?.observed_session?.generation)
   const liquidityCurrent = liquidity.phase === 'ready' && liquidity.data?.state === 'observed' && liquidity.data.observed_at !== null && statusCurrent && !liquiditySessionMismatch
 
+  const expectedMarkets = statusCurrent && status.data?.observed_session?.status === 'running'
+    ? expectedMarketsForMode(status.data.observed_session.request?.market_mode)
+    : []
+
   const markets = Object.entries(liquidity.data?.markets ?? {}).map(([market, sample]) => {
     const marketCurrent = liquidityCurrent && sample.valid
-    const activity = marketCurrent
-      ? sample.quote_activity ?? status.data?.quote_activity?.[market] ?? null
-      : statusCurrent ? status.data?.quote_activity?.[market] ?? null : null
+    const liquidityActivity = marketCurrent ? sample.quote_activity ?? null : null
+    const statusActivity = statusCurrent ? status.data?.quote_activity?.[market] ?? null : null
+    const activitySource: ActivitySource = liquidityActivity ? 'liquidity' : statusActivity ? 'status' : null
+    const activity = liquidityActivity ?? statusActivity
+    const activityObservedAt = activitySource === 'liquidity'
+      ? liquidity.data?.observed_at ?? null
+      : activitySource === 'status'
+        ? status.data?.observation?.observed_at ?? null
+        : null
     const elapsedSeconds = sample.elapsed_seconds
     const eligibleSeconds = sample.eligible_seconds
     const coverageAssessment: CoverageAssessment = !liquidityCurrent || !sample.valid
@@ -64,6 +82,8 @@ export function deriveOverview({ status, liquidity, balances, positions }: Overv
       market,
       sample,
       activity,
+      activitySource,
+      activityObservedAt,
       observation: liquiditySessionMismatch ? 'session_mismatch' as const : !liquidityCurrent || !sample.valid ? 'unknown' as const : 'fresh' as const,
       twoSidedElapsedFraction: sample.two_sided_fraction_of_elapsed,
       ownSpreadBps: marketCurrent && sample.two_sided ? sample.spread_bps : null,
@@ -82,10 +102,10 @@ export function deriveOverview({ status, liquidity, balances, positions }: Overv
         rollingWindowAvailable: false as const,
       },
       noQuoteSeconds: activity?.no_quote_seconds ?? null,
+      warningActive: activity?.warning_active ?? false,
       workingOrders: marketCurrent ? sample.working_orders ?? null : null,
       warningAfterSeconds: activity?.warning_after_seconds ?? null,
       warningThresholdStatus: !activity ? 'unavailable' as const : activity.warning_after_seconds === 20 ? 'aligned' as const : 'deployment_threshold_differs' as const,
-      escalationAfterSeconds: 60,
       sides: (['buy', 'sell'] as const).map((side) => {
         const sideActivity = quoteSideActivity(activity?.sides, side)
         return {
@@ -136,6 +156,7 @@ export function deriveOverview({ status, liquidity, balances, positions }: Overv
     task: {
       requested: status.data?.session ?? null,
       observed: status.data?.observed_session ?? null,
+      expectedMarkets,
       operator: status.data?.operator ?? null,
       timeRemainingSeconds: status.data?.time_remaining_seconds ?? null,
       randomCycle: status.data?.session?.request.selection === 'random' ? {

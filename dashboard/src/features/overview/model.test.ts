@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { deriveLiquidity } from './supplement'
 import type { ReadResponse } from '../../core/api/admin'
 import { deriveOverview, type OverviewInput } from './model'
 
@@ -152,5 +153,48 @@ describe('liquidity identity and validity', () => {
     const model = deriveOverview(input({ liquidity: source({ ...liquidity, markets: { spot: { ...liquidity.markets.spot!, valid: false } } }) }))
     expect(model.markets[0].workingOrders).toBeNull()
     expect(model.markets[0].sides[0].price).toBeNull()
+  })
+
+  it('tracks expected session markets, activity source, and warningActive without mixing stale status diagnosis', () => {
+    const statusWithActivity: Status = {
+      ...status,
+      observation: { ...status.observation!, observed_at: '2026-11-11T00:00:00Z' },
+      quote_activity: {
+        spot: {
+          ...liquidity.markets.spot!.quote_activity!,
+          warning_active: false,
+        },
+      },
+    }
+    const liquidityWithoutActivity: Liquidity = {
+      ...liquidity,
+      observed_at: '2026-11-11T00:00:04Z',
+      markets: {
+        spot: {
+          ...liquidity.markets.spot!,
+          buy_order_count: 3,
+          sell_order_count: 3,
+          two_sided: true,
+          quote_activity: null,
+        },
+      },
+    }
+
+    const fromLiquidity = deriveOverview(input())
+    expect(fromLiquidity.markets[0].activitySource).toBe('liquidity')
+    expect(fromLiquidity.markets[0].activityObservedAt).toBe('2026-11-11T00:00:00Z')
+    expect(fromLiquidity.markets[0].warningActive).toBe(true)
+    expect(fromLiquidity.task.expectedMarkets).toEqual(['spot'])
+
+    const fromStatusFallback = deriveOverview(input({
+      status: source(statusWithActivity),
+      liquidity: source(liquidityWithoutActivity),
+    }))
+    expect(deriveLiquidity(fromLiquidity, null)[0].why.quotingAbsentSeconds).toBe(23)
+    expect(deriveLiquidity(fromStatusFallback, null)[0].why.quotingAbsentSeconds).toBeNull()
+    expect(fromStatusFallback.markets[0].activitySource).toBe('status')
+    expect(fromStatusFallback.markets[0].activityObservedAt).toBe('2026-11-11T00:00:00Z')
+    expect(fromStatusFallback.markets[0].sides[0].orderCount).toBe(3)
+    expect(fromStatusFallback.markets[0].sides[1].orderCount).toBe(3)
   })
 })

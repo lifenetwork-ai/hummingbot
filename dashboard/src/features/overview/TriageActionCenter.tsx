@@ -21,6 +21,7 @@ import type { OverviewModel } from './model'
 import type { CapitalRiskView, LiquidityMarketView, MandateView } from './supplement'
 import {
   deriveTriageFinding,
+  type TriageFinding,
   type TriageReconciliationSummary,
   type TriageSeverity,
 } from './triage'
@@ -31,6 +32,7 @@ export interface TriageActionCenterProps {
   mandate: MandateView
   liquidityMarkets: LiquidityMarketView[]
   capital: CapitalRiskView
+  finding?: TriageFinding
   botId?: string | null
   environment?: string | null
   exchangeAccountId?: string | null
@@ -90,6 +92,7 @@ export function TriageActionCenter({
   mandate,
   liquidityMarkets,
   capital,
+  finding: providedFinding,
   botId,
   environment,
   exchangeAccountId,
@@ -99,14 +102,16 @@ export function TriageActionCenter({
 }: TriageActionCenterProps) {
   const [detailsOpen, setDetailsOpen] = useState(false)
 
-  const finding = deriveTriageFinding({
-    statusData,
-    model,
-    mandate,
-    liquidityMarkets,
-    capital,
-    reconciliation,
-  })
+  const finding =
+    providedFinding ??
+    deriveTriageFinding({
+      statusData,
+      model,
+      mandate,
+      liquidityMarkets,
+      capital,
+      reconciliation,
+    })
   const cfg = SEVERITY_CONFIG[finding.severity]
   const SeverityIcon = cfg.Icon
 
@@ -176,62 +181,62 @@ export function TriageActionCenter({
       staleSignals,
     })
 
-  // Healthy state: ultra-compact single line
-  if (finding.severity === 'normal') {
-    return (
-      <Surface className={cn('border px-3.5 py-2.5', cfg.borderClass)}>
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex min-w-0 items-center gap-2">
-            <SeverityIcon size={15} className="shrink-0 text-app-success" aria-hidden="true" />
-            <Badge tone={cfg.badgeTone} size="sm">{cfg.label}</Badge>
-            <p className="truncate text-xs text-app-muted">{finding.what}</p>
-          </div>
-          <CopyTextButton getText={getBundleText} label="Copy Snapshot" toastMessage="Status snapshot copied" />
-        </div>
-      </Surface>
-    )
-  }
+  const isNormal = finding.severity === 'normal'
 
   return (
     <>
-      {/* Collapsed 1-row alert bar — click to open full guidance drawer */}
+      {/* Stable 1-row summary bar — keeps DOM/focus stable across poll severity changes */}
       <Surface
         aria-label="Operational alerts summary"
         className={cn('border px-3.5 py-2.5 transition-colors', cfg.borderClass)}
       >
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <button
-            type="button"
-            onClick={() => setDetailsOpen(true)}
-            className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action rounded-sm"
-          >
-            <span className={cn('flex h-6 w-6 shrink-0 items-center justify-center rounded-full', cfg.iconBgClass)}>
-              <SeverityIcon size={14} aria-hidden="true" />
-            </span>
-            <Badge tone={cfg.badgeTone} size="sm">
-              {cfg.label}
-              {uniqueChips.length > 0 ? ` · ${uniqueChips.length}` : ''}
-            </Badge>
-            <span className="min-w-0 truncate text-xs font-medium text-app-text">
-              {uniqueChips.length > 0 ? uniqueChips.join(' · ') : finding.what}
-            </span>
-          </button>
-
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            {reconciliationAction}
+          {isNormal ? (
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <SeverityIcon size={15} className="shrink-0 text-app-success" aria-hidden="true" />
+              <Badge tone={cfg.badgeTone} size="sm">{cfg.label}</Badge>
+              <p className="truncate text-xs text-app-muted">{finding.what}</p>
+            </div>
+          ) : (
             <button
               type="button"
               onClick={() => setDetailsOpen(true)}
-              className="inline-flex h-8 items-center gap-1 rounded-button border border-app-border bg-app-surface px-3 text-xs font-semibold text-app-text shadow-sm transition-colors hover:bg-app-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+              className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action rounded-sm"
             >
-              <span>View details</span>
-              <ChevronRight size={13} aria-hidden="true" />
+              <span className={cn('flex h-6 w-6 shrink-0 items-center justify-center rounded-full', cfg.iconBgClass)}>
+                <SeverityIcon size={14} aria-hidden="true" />
+              </span>
+              <Badge tone={cfg.badgeTone} size="sm">
+                {cfg.label}
+                {uniqueChips.length > 0 ? ` · ${uniqueChips.length}` : ''}
+              </Badge>
+              <span className="min-w-0 truncate text-xs font-medium text-app-text">
+                {uniqueChips.length > 0 ? uniqueChips.join(' · ') : finding.what}
+              </span>
             </button>
+          )}
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {isNormal ? (
+              <CopyTextButton getText={getBundleText} label="Copy Snapshot" toastMessage="Status snapshot copied" />
+            ) : (
+              <>
+                {reconciliationAction}
+                <button
+                  type="button"
+                  onClick={() => setDetailsOpen(true)}
+                  className="inline-flex h-8 items-center gap-1 rounded-button border border-app-border bg-app-surface px-3 text-xs font-semibold text-app-text shadow-sm transition-colors hover:bg-app-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+                >
+                  <span>View details</span>
+                  <ChevronRight size={13} aria-hidden="true" />
+                </button>
+              </>
+            )}
           </div>
         </div>
       </Surface>
 
-      {/* Slide-over details drawer with Layer 1 guidance + Layer 2 Technical details */}
+      {/* Slide-over details drawer stays mounted across poll severity transitions so it never auto-closes */}
       <Dialog
         open={detailsOpen}
         onClose={() => setDetailsOpen(false)}
@@ -297,14 +302,16 @@ export function TriageActionCenter({
               </ol>
             </div>
 
-            <div className="rounded-button border border-app-danger/30 bg-app-danger/5 p-3">
-              <p className="text-2xs font-bold uppercase tracking-wider text-app-danger">Do NOT do</p>
-              <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs leading-relaxed text-app-text">
-                {finding.doNot.map((item, idx) => (
-                  <li key={idx}>{item}</li>
-                ))}
-              </ul>
-            </div>
+            {finding.doNot.length > 0 && (
+              <div className="rounded-button border border-app-danger/30 bg-app-danger/5 p-3">
+                <p className="text-2xs font-bold uppercase tracking-wider text-app-danger">Do NOT do</p>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs leading-relaxed text-app-text">
+                  {finding.doNot.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
 
           {/* Layer 2: Collapsed Technical Details for Engineering / Admin */}
