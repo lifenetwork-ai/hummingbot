@@ -159,7 +159,7 @@ export function AccountsManagementView({
         <Shield size={16} className="text-app-action mt-0.5 shrink-0" />
         <div>
           <strong className="text-app-text">Last Bound Admin Protection: </strong>
-          The system currently has <span className="font-bold text-app-action">{bootstrap?.active_google_admins ?? adminCount} (bootstrap count or loaded page count)</span> active Administrator account(s). Deleting or demoting the last Administrator is blocked to prevent lockouts.
+          The system currently has <span className="font-bold text-app-action">{bootstrap?.active_google_admins ?? adminCount}</span> active Administrator account(s). Deleting or demoting the last Administrator is blocked to prevent lockouts.
         </div>
       </div>
 
@@ -232,8 +232,8 @@ export function AccountsManagementView({
 
       {error && !Object.keys(feedbackModel?.inlineErrors ?? changeFeedback?.model.inlineErrors ?? {}).length && <p role="alert" className="mt-3 text-xs text-app-danger">{error}</p>}
       {/* Accounts Table */}
-      <div className="mt-5 overflow-hidden rounded-card border border-app-border">
-        <table className="w-full text-left text-xs">
+      <div className="mt-5 overflow-x-auto rounded-card border border-app-border">
+        <table className="w-full min-w-[680px] text-left text-xs">
           <thead>
             <tr className="border-b border-app-border bg-app-surface-muted/60 text-app-muted font-semibold">
               <th className="p-3">Email Account</th>

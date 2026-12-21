@@ -20,6 +20,9 @@ const loginRoute = createRoute({ getParentRoute: () => rootRoute, path: '/login'
 const homeRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/',
+  validateSearch: (search: Record<string, unknown>): { panel?: 'risk' } => ({
+    panel: search.panel === 'risk' ? 'risk' : undefined,
+  }),
   component: HomePage,
 })
 
@@ -93,6 +96,12 @@ export const router = createRouter({
   defaultPreload: 'intent',
   defaultNotFoundComponent: NotFoundPage,
 })
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('lifeai:navigate-capital-protection', () => {
+    void router.navigate({ to: '/', search: { panel: 'risk' } })
+  })
+}
 
 declare module '@tanstack/react-router' {
   interface Register {

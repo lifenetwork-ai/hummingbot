@@ -16,8 +16,12 @@ import { CommandReceiptTracker } from '../features/session/CommandReceiptTracker
 import { usePreviousSessionCommand } from '../features/session/usePreviousSessionCommand'
 import { SessionConfigForm, type SessionDraftConfig } from '../features/session/SessionConfigForm'
 import { SessionDiffReview } from '../features/session/SessionDiffReview'
+import { StopConfirmationDialog } from '../features/session/StopConfirmationDialog'
 import { Button } from '../shared/components/Button'
+import { CopyTextButton } from '../shared/components/CopyTextButton'
+import { GlossaryTooltip } from '../shared/components/GlossaryTooltip'
 import { cn } from '../shared/utils/cn'
+import { buildIncidentBundle } from '../shared/utils/incidentBundle'
 import { MotionPage } from '../shared/motion/MotionPage'
 
 const sessionSteps = [
@@ -106,6 +110,38 @@ export function SessionPage() {
   const configurationReview = buildConfigurationReview(profilesQuery.data, pinned.data)
   const refreshReview = () => { void control.refreshStatus(); void control.refreshProfiles(); if (currentSessionId) void pinned.refetch(); setStep('form') }
   const [configurationOpen, setConfigurationOpen] = useState(false)
+  const [stopDialogOpen, setStopDialogOpen] = useState(false)
+  const [stopError, setStopError] = useState<string | null>(null)
+
+  const handleStopConfirm = async () => {
+    setStopError(null)
+    notify.loading('Submitting stop command...', { id: 'session-stop' })
+    try {
+      await control.stop()
+      notify.info('Stop receipt received — completion not yet verified', {
+        id: 'session-stop',
+        description: 'Positions remain open; track receipt and exchange observations to verify order cancellation.',
+      })
+    } catch (error) {
+      const msg = reportError(error)
+      setStopError(msg)
+      notify.error('Stop command incomplete', { id: 'session-stop', description: msg })
+      throw error
+    }
+  }
+
+  const getYamlRequestBundle = () =>
+    buildIncidentBundle({
+      screenContext: 'Session — Managed YAML Risk/Budget Change Request',
+      botId: context.status.data?.bot_id ?? null,
+      sessionId: currentSessionId ?? null,
+      profileId: context.status.data?.observed_session?.profile_id ?? pinnedRequest?.profile_id ?? null,
+      marketMode: pinnedRequest?.market_mode ?? null,
+      controlVersion: currentControlVersion ?? null,
+      operationalStatus: context.status.data?.phase ?? null,
+      operatorNote:
+        'Requesting Engineering review/update of Managed YAML risk limits (e.g., Spot Outflow cap, Budget, or Drawdown). Please confirm the deployed revision and compatibility with existing policy bindings before the session switch.',
+    })
 
   return (
     <MotionPage>
@@ -160,6 +196,11 @@ export function SessionPage() {
                 defaultDurationMode={defaultSessionDurationMode(profilesQuery.data)}
                 initialAction={context.actions.start.allowed ? 'start' : 'switch'}
                 actionAvailability={{ start: context.actions.start, switch: context.actions.switch }}
+                stopAvailability={context.actions.stop}
+                onRequestStop={() => {
+                  setStopError(null)
+                  setStopDialogOpen(true)
+                }}
                 activeSessionId={currentSessionId}
                 validationErrors={validationErrors}
                 feedbackModel={control.formFeedback}
@@ -223,12 +264,34 @@ export function SessionPage() {
               Pinned configuration and catalogue
             </summary>
             {configurationOpen && (
-              <div className="border-t border-app-border p-3 sm:p-4">
+              <div className="space-y-3 border-t border-app-border p-3 sm:p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-button border border-app-border/70 bg-app-surface-muted/40 px-3 py-2.5 text-xs">
+                  <div className="flex min-w-0 items-center gap-1.5 text-app-muted">
+                    <span>
+                      <strong className="text-app-text">Managed YAML (read-only):</strong> Risk limits (Spot Outflow, Budget, Drawdown) are controlled in backend YAML files. To request a change, send Engineering a snapshot, then verify the deployed revision and confirm policy compatibility before using <strong>Switch session</strong>.
+                    </span>
+                    <GlossaryTooltip term="managed_yaml" />
+                  </div>
+                  <CopyTextButton
+                    getText={getYamlRequestBundle}
+                    label="Copy YAML Request Bundle"
+                    toastMessage="YAML change request bundle copied"
+                  />
+                </div>
                 <ConfigurationReadOnlyView model={configurationReview} />
               </div>
             )}
           </details>
         )}
+
+        <StopConfirmationDialog
+          open={stopDialogOpen}
+          onOpenChange={setStopDialogOpen}
+          context={context}
+          onConfirm={handleStopConfirm}
+          isSubmitting={control.stopping}
+          error={stopError}
+        />
       </div>
     </MotionPage>
   )

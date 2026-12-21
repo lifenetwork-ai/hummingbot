@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
-import { ArrowUpRight, Info } from 'lucide-react'
+import { AlertTriangle, ArrowUpRight, Info } from 'lucide-react'
 import { Badge } from '../../shared/components/Badge'
+import { GlossaryTooltip } from '../../shared/components/GlossaryTooltip'
 import { Surface } from '../../shared/components/Surface'
 import { cn } from '../../shared/utils/cn'
+import { formatUtcDateTime } from '../../shared/utils/dateTime'
 import { formatAmount, formatAssetAmount } from '../../shared/utils/formatters'
 import { BackendGapChip } from './BackendGapChip'
 import { formatPriceForDisplay, formatRiskValueForDisplay, formatUsdtForDisplay } from './formatNumbers'
@@ -192,6 +194,16 @@ interface RiskIntensityStyle {
  * Colors deepen smoothly as utilization climbs while preserving legible contrast in both light and dark themes.
  */
 function riskIntensity(ratio: number | null, status: MandateLimitRow['status']): RiskIntensityStyle {
+  if (status === 'violated' || (status !== 'unknown' && ratio !== null && ratio >= 0.95)) {
+    return {
+      level: 'l5',
+      tile: 'border-app-danger bg-app-danger/35 text-app-text ring-1 ring-app-danger/30',
+      card: 'border-app-danger/70 bg-app-danger/20',
+      badge: 'bg-app-danger/30 text-app-danger',
+      bar: 'bg-app-danger',
+      value: 'text-app-danger',
+    }
+  }
   if (status === 'unknown' || ratio === null) {
     return {
       level: 'unknown',
@@ -200,16 +212,6 @@ function riskIntensity(ratio: number | null, status: MandateLimitRow['status']):
       badge: 'bg-app-surface-muted text-app-muted',
       bar: 'bg-app-border',
       value: 'text-app-muted',
-    }
-  }
-  if (status === 'violated' || ratio >= 0.95) {
-    return {
-      level: 'l5',
-      tile: 'border-app-danger bg-app-danger/35 text-app-text ring-1 ring-app-danger/30',
-      card: 'border-app-danger/70 bg-app-danger/20',
-      badge: 'bg-app-danger/30 text-app-danger',
-      bar: 'bg-app-danger',
-      value: 'text-app-danger',
     }
   }
   if (ratio >= 0.85) {
@@ -266,8 +268,27 @@ function riskRuleKey(limit: Pick<MandateLimitRow, 'ruleId' | 'market' | 'control
   return `${limit.ruleId}::${limit.market ?? limit.controllerId ?? 'global'}`
 }
 
+function isInactiveMarketRule(
+  limit: Pick<MandateLimitRow, 'market' | 'status'>,
+  activeMarketMode?: 'spot' | 'perpetual' | 'both',
+): boolean {
+  if (limit.status === 'violated' || !activeMarketMode || activeMarketMode === 'both' || !limit.market) return false
+  const normalized = limit.market.toLowerCase()
+  if (activeMarketMode === 'spot') return normalized === 'perpetual' || normalized === 'perp'
+  if (activeMarketMode === 'perpetual') return normalized === 'spot'
+  return false
+}
+
 /** Danh sách rule limit → current — dùng trong dialog Capital Protection (nguồn duy nhất sau khi gộp nút). */
-export function RiskLimitsList({ limits, focusedRuleKey }: { limits: MandateLimitRow[]; focusedRuleKey?: string | null }) {
+export function RiskLimitsList({
+  limits,
+  focusedRuleKey,
+  activeMarketMode,
+}: {
+  limits: MandateLimitRow[]
+  focusedRuleKey?: string | null
+  activeMarketMode?: 'spot' | 'perpetual' | 'both'
+}) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
 
@@ -282,9 +303,14 @@ export function RiskLimitsList({ limits, focusedRuleKey }: { limits: MandateLimi
   }, [focusedRuleKey])
 
   if (limits.length === 0) return <p className="text-xs text-app-muted">No risk rules data</p>
+  const orderedLimits = [...limits].sort((a, b) => {
+    const aInactive = isInactiveMarketRule(a, activeMarketMode) ? 1 : 0
+    const bInactive = isInactiveMarketRule(b, activeMarketMode) ? 1 : 0
+    return aInactive - bInactive
+  })
   return (
     <div ref={containerRef} className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-      {limits.map((limit, idx) => {
+      {orderedLimits.map((limit, idx) => {
         const curNum = parseAmount(limit.current)
         const limNum = parseAmount(limit.limit)
         const hasRatio = curNum !== null && limNum !== null && limNum > 0
@@ -294,6 +320,7 @@ export function RiskLimitsList({ limits, focusedRuleKey }: { limits: MandateLimi
         const fullLabel = formatRuleFullLabel(limit)
         const ruleKey = riskRuleKey(limit)
         const isHighlighted = highlightedKey === ruleKey
+        const inactive = isInactiveMarketRule(limit, activeMarketMode)
 
         return (
           <div
@@ -302,18 +329,26 @@ export function RiskLimitsList({ limits, focusedRuleKey }: { limits: MandateLimi
             data-risk-level={intensity.level}
             title={`${fullLabel} (${limit.ruleId}${limit.market ? ` · ${limit.market}` : ''})`}
             className={cn(
-              'rounded-card border p-3 transition-all duration-300',
-              intensity.card,
+              'rounded-card border p-3 transition-colors duration-200',
+              inactive ? 'border-dashed border-app-border/70 bg-app-surface-muted/30 opacity-85' : intensity.card,
               isHighlighted && 'ring-2 ring-app-action ring-offset-1 ring-offset-app-surface',
             )}
           >
-            <div className="flex items-center justify-between gap-2">
-              <p className="min-w-0 truncate text-xs font-semibold text-app-text">
-                {fullLabel}
-              </p>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <p className="break-words text-xs font-semibold leading-snug text-app-text">
+                  {fullLabel}
+                </p>
+                {limit.status === 'violated' && <p className="text-2xs font-semibold text-app-danger">Violated</p>}
+                {inactive && (
+                  <p className="text-2xs text-app-muted">
+                    Inactive market ({activeMarketMode === 'spot' ? 'Spot-only' : 'Perp-only'} session)
+                  </p>
+                )}
+              </div>
               <div className="shrink-0 text-right">
                 {pct !== null ? (
-                  <span className={cn('inline-block rounded-pill px-2 py-0.5 font-mono text-2xs font-bold tabular-nums', intensity.badge)}>
+                  <span className={cn('inline-block rounded-pill px-2 py-0.5 font-mono text-2xs font-bold tabular-nums', inactive ? 'bg-app-surface-muted text-app-muted' : intensity.badge)}>
                     {pct}%
                   </span>
                 ) : (
@@ -323,7 +358,7 @@ export function RiskLimitsList({ limits, focusedRuleKey }: { limits: MandateLimi
             </div>
 
             <div className="mt-2 flex items-baseline justify-between gap-2 font-mono text-xs tabular-nums">
-              <span className={cn('font-bold', intensity.value)}>
+              <span className={cn('font-bold', inactive ? 'text-app-muted' : intensity.value)}>
                 {formatRiskValueForDisplay(limit.current, limit.unit)}
               </span>
               <span className="text-2xs text-app-muted">
@@ -334,7 +369,7 @@ export function RiskLimitsList({ limits, focusedRuleKey }: { limits: MandateLimi
             {/* Mini Progress Bar */}
             <div className="mt-2 h-1.5 w-full overflow-hidden rounded-pill bg-app-border/30">
               <div
-                className={cn('h-full rounded-pill transition-all duration-300', ratio !== null ? intensity.bar : 'bg-transparent')}
+                className={cn('h-full rounded-pill transition-[width] duration-300', ratio !== null ? (inactive ? 'bg-app-muted/50' : intensity.bar) : 'bg-transparent')}
                 style={{ width: ratio !== null ? `${Math.max(2, ratio * 100)}%` : '0%' }}
               />
             </div>
@@ -356,6 +391,7 @@ export function CapitalRiskCard({
   mode,
   accounts,
   riskLimits = [],
+  activeMarketMode,
   onOpenRiskGuards,
   onViewBalances,
 }: {
@@ -363,6 +399,7 @@ export function CapitalRiskCard({
   mode: DetailMode
   accounts?: OverviewModel['accounts']
   riskLimits?: MandateLimitRow[]
+  activeMarketMode?: 'spot' | 'perpetual' | 'both'
   onOpenRiskGuards?: (focusedRuleKey?: string) => void
   onViewBalances?: () => void
 }) {
@@ -374,18 +411,28 @@ export function CapitalRiskCard({
     ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(accountEquityObs.observedAt))
     : null
   const allocation = buildAllocationSegments(c, accounts)
+  const staleBalances = (accounts ?? [])
+    .flatMap((a) => a.balances)
+    .filter((b) => b.observation === 'stale' || b.stale || b.present_in_latest_snapshot === false)
+  const staleBalanceAssets = Array.from(new Set(staleBalances.map((b) => b.currency.toUpperCase())))
+  const hasStalePosition = c.positions.some((p) => p.stale)
 
   const activeRules = riskLimits.filter((r) => r.status !== 'disabled')
-  const scoredRules = activeRules.map((limit, index) => {
-    const curNum = parseAmount(limit.current)
-    const limNum = parseAmount(limit.limit)
-    const hasRatio = curNum !== null && limNum !== null && limNum > 0
-    const ratio = hasRatio ? Math.min(1, Math.max(0, curNum / limNum)) : null
-    const intensity = riskIntensity(ratio, limit.status)
-    return { limit, index, ratio, intensity }
-  })
+  const scoredRules = activeRules
+    .map((limit, index) => {
+      const curNum = parseAmount(limit.current)
+      const limNum = parseAmount(limit.limit)
+      const hasRatio = curNum !== null && limNum !== null && limNum > 0
+      const ratio = hasRatio ? Math.min(1, Math.max(0, curNum / limNum)) : null
+      const intensity = riskIntensity(ratio, limit.status)
+      const inactive = isInactiveMarketRule(limit, activeMarketMode)
+      return { limit, index, ratio, intensity, inactive }
+    })
+    .sort((a, b) => Number(a.inactive) - Number(b.inactive))
   const topClosestRules = [...scoredRules]
     .sort((a, b) => {
+      if (a.inactive !== b.inactive) return a.inactive ? 1 : -1
+      if ((a.limit.status === 'violated') !== (b.limit.status === 'violated')) return a.limit.status === 'violated' ? -1 : 1
       if ((a.intensity.level === 'l5') !== (b.intensity.level === 'l5')) return a.intensity.level === 'l5' ? -1 : 1
       return (b.ratio ?? -1) - (a.ratio ?? -1)
     })
@@ -452,6 +499,25 @@ export function CapitalRiskCard({
               aria-label={allocation.caption}
             />
           )}
+
+          {staleBalanceAssets.length > 0 && (
+            <div
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-button border border-app-warning/35 bg-app-warning/10 px-2.5 py-1.5 text-2xs text-app-text"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                <AlertTriangle size={12} className="shrink-0 text-app-warning" aria-hidden="true" />
+                <span className="truncate font-medium">Stale balance: <span className="font-mono font-semibold">{staleBalanceAssets.join(', ')}</span></span>
+              </span>
+              <GlossaryTooltip
+                entry={{
+                  title: 'Stale / Unverified Balance',
+                  summary: `${staleBalanceAssets.join(', ')} was missing from the latest exchange snapshot or has an outdated timestamp. Click "View balances" to inspect observation timestamps before acting.`,
+                }}
+                iconSize={12}
+              />
+            </div>
+          )}
         </div>
 
         <div className="space-y-2 border-t border-app-border/50 pt-3 text-xs">
@@ -460,7 +526,18 @@ export function CapitalRiskCard({
               {c.fees.available
                 ? `Session fees${c.fees.stale ? ' · stale' : ''}${c.fees.value.processing_state === 'catching_up' ? ' · catching up' : ''}${!c.fees.value.history_complete ? ' · history incomplete' : ''}`
                 : 'Session fees'}
-              {!c.fees.available && <BackendGapChip detail={c.fees.reason ?? 'Aggregate session fees are currently unavailable.'} />}
+              {!c.fees.available && (
+                <>
+                  <BackendGapChip detail={c.fees.reason ?? 'Aggregate session fees are not yet reported for this session.'} />
+                  <GlossaryTooltip
+                    entry={{
+                      title: 'Session Fees Unavailable',
+                      summary: 'Aggregate session fee calculation is either still catching up or not yet reported by the backend for this session. Individual fill fees remain visible on the Orders page.',
+                      technicalNote: c.fees.reason ? `Reason: ${c.fees.reason}` : undefined,
+                    }}
+                  />
+                </>
+              )}
             </span>
             <span className="font-mono font-bold tabular-nums text-app-text">
               {c.fees.available ? `${formatUsdtForDisplay(c.fees.value.total_usdt) ?? '—'} USDT` : '—'}
@@ -485,7 +562,12 @@ export function CapitalRiskCard({
       <Surface className="flex flex-col justify-between space-y-4 p-4 sm:p-5">
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-app-muted">Positions &amp; inventory</h3>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-app-muted">Positions &amp; inventory</h3>
+              {hasStalePosition && (
+                <Badge tone="warning" size="sm">STALE</Badge>
+              )}
+            </div>
             <Link
               to="/statistics"
               className="inline-flex items-center gap-1 rounded-xs text-2xs font-semibold text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
@@ -525,7 +607,7 @@ export function CapitalRiskCard({
               {c.positions.map((p) => {
                 const entryNum = parseAmount(p.entry)
                 const liqNum = parseAmount(p.liqPrice)
-                const liqDistPct = entryNum !== null && liqNum !== null && entryNum > 0
+                const liqDistPct = entryNum !== null && liqNum !== null && entryNum > 0 && liqNum > 0
                   ? (Math.abs(entryNum - liqNum) / entryNum) * 100
                   : null
                 const entryDisplay = formatPriceForDisplay(p.entry)
@@ -541,16 +623,45 @@ export function CapitalRiskCard({
                 const skewBarColor = inventoryPct !== null && inventoryPct >= 85
                   ? 'bg-app-warning'
                   : isLong ? 'bg-app-success' : 'bg-app-danger'
-                const bufBarColor = liqDistPct !== null
-                  ? (liqDistPct >= 30 ? 'bg-app-success' : liqDistPct >= 15 ? 'bg-app-warning' : 'bg-app-danger')
-                  : 'bg-app-border'
-                const bufFillPct = liqDistPct !== null ? Math.min(100, (liqDistPct / 60) * 100) : 0
+
 
                 return (
-                  <div key={`${p.market}-${p.pair}-${p.side}`} className="space-y-3 text-xs">
+                  <div
+                    key={`${p.market}-${p.pair}-${p.side}`}
+                    className={cn(
+                      'space-y-3 text-xs',
+                      p.stale && 'rounded-card border border-app-warning/40 bg-app-warning/5 p-3',
+                    )}
+                  >
+                    {p.stale && (
+                      <div
+                        role="status"
+                        className="flex items-center justify-between gap-2 rounded-button border border-app-warning/35 bg-app-surface px-2.5 py-1.5 text-2xs text-app-text"
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                          <AlertTriangle size={12} className="shrink-0 text-app-warning" aria-hidden="true" />
+                          <span className="truncate font-semibold text-app-warning">
+                            Stale{p.observedAt ? ` · ${formatUtcDateTime(p.observedAt)}` : ''}
+                          </span>
+                        </span>
+                        <GlossaryTooltip
+                          entry={{
+                            title: 'Stale Position Data — Do Not Act On This',
+                            summary: 'Verify the current exposure on the exchange or run Reconciliation before acting on this outdated position observation. Stop session keeps positions open.',
+                            technicalNote: p.observedAt ? `Last observed: ${formatUtcDateTime(p.observedAt)}` : undefined,
+                          }}
+                          iconSize={12}
+                        />
+                      </div>
+                    )}
+
+                    <div className={cn('space-y-3', p.stale && 'opacity-75')}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold text-app-text">{p.pair}</span>
-                      <Badge tone={isLong ? 'success' : 'danger'} size="sm" className="font-mono tabular-nums">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-app-text">{p.pair}</span>
+                        {p.stale && <Badge tone="warning" size="sm">STALE</Badge>}
+                      </div>
+                      <Badge tone={p.stale ? 'neutral' : isLong ? 'success' : 'danger'} size="sm" className="font-mono tabular-nums">
                         {p.side} {amountDisplay ?? '—'}
                       </Badge>
                     </div>
@@ -558,7 +669,10 @@ export function CapitalRiskCard({
                     {/* Bipolar Inventory Skew Gauge (Short Cap <- 0 -> Long Cap) */}
                     <div className="space-y-1">
                       <div className="flex items-baseline justify-between gap-2 text-2xs">
-                        <span className="text-app-muted">Position / side cap</span>
+                        <span className="inline-flex items-center gap-1 text-app-muted">
+                          Position / side cap
+                          <GlossaryTooltip term={isLong ? 'long_cap' : 'short_cap'} />
+                        </span>
                         <span className="font-mono font-semibold tabular-nums text-app-text">
                           {amountDisplay ?? '—'} / {limitDisplay ?? '—'}
                           {inventoryPct !== null ? ` (${Math.round(inventoryPct)}%)` : ''}
@@ -587,23 +701,24 @@ export function CapitalRiskCard({
                         <div className="absolute bottom-0 left-1/2 top-0 w-0.5 -translate-x-1/2 bg-app-text/75" aria-hidden="true" />
                       </div>
                       <div className="flex justify-between font-mono text-2xs text-app-muted">
-                        <span>Short cap</span>
+                        <span className="inline-flex items-center gap-0.5">Short cap <GlossaryTooltip term="short_cap" iconSize={11} /></span>
                         <span>0</span>
-                        <span>Long cap</span>
+                        <span className="inline-flex items-center gap-0.5">Long cap <GlossaryTooltip term="long_cap" iconSize={11} /></span>
                       </div>
                     </div>
 
-                    {/* Liquidation Safety Buffer Ruler */}
+                    {/* Entry-based liquidation reference */}
                     <div className="space-y-1.5 rounded-button border border-app-border/60 bg-app-bg p-2.5">
                       <div className="flex items-center justify-between gap-2 text-2xs">
-                        <span className="text-app-muted">Liquidation buffer</span>
-                        <span className={cn('font-mono font-bold tabular-nums', liqDistPct !== null && liqDistPct < 20 ? 'text-app-warning' : 'text-app-text')}>
+                        <span className="inline-flex items-center gap-1 text-app-muted">
+                          Liquidation distance from entry
+                          <GlossaryTooltip term="liquidation_buffer" />
+                        </span>
+                        <span className="font-mono font-bold tabular-nums text-app-text">
                           {liqDistPct !== null ? `${liqDistPct.toFixed(1)}% from entry` : '—'}
                         </span>
                       </div>
-                      <div className="h-2 w-full overflow-hidden rounded-pill bg-app-surface-muted" aria-hidden="true">
-                        <div className={cn('h-full rounded-pill transition-[width] duration-300', bufBarColor)} style={{ width: `${bufFillPct}%` }} />
-                      </div>
+                      <p className="text-2xs text-app-muted">Current distance unavailable without mark price.</p>
                       <div className="flex justify-between font-mono text-2xs tabular-nums text-app-muted">
                         <span>Liq {liqDisplay !== null ? `~${liqDisplay}` : '—'}</span>
                         <span>Entry {entryDisplay ?? '—'}</span>
@@ -622,6 +737,7 @@ export function CapitalRiskCard({
                         Margin <span className="text-app-text">{marginDisplay ?? '—'}</span>
                       </span>
                     </div>
+                    </div>
                   </div>
                 )
               })}
@@ -629,16 +745,18 @@ export function CapitalRiskCard({
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-app-border/50 pt-3 text-2xs text-app-muted">
+        <div className="flex items-center justify-between gap-2 border-t border-app-border/50 pt-3 text-2xs text-app-muted">
           <span>
             Net PnL:{' '}
             <strong className={cn('font-mono tabular-nums', (parseAmount(c.netPosition.pnlUsdt) ?? 0) >= 0 ? 'text-app-success' : 'text-app-danger')}>
               {c.netPosition.pnlUsdt !== null ? `${c.netPosition.pnlUsdt} USDT` : '—'}
             </strong>
           </span>
-          {mode === 'operator' && c.positions.length === 0 && (
+          {hasStalePosition ? (
+            <span className="text-right text-app-warning">Omitted while position is stale</span>
+          ) : mode === 'operator' && c.positions.length === 0 ? (
             <span>Mark/liq appear with open positions</span>
-          )}
+          ) : null}
         </div>
       </Surface>
 
@@ -657,13 +775,13 @@ export function CapitalRiskCard({
 
           {scoredRules.length > 0 ? (
             <>
-              {/* Progressive Heatmap Risk Matrix (2-column readable labels with market scope) */}
-              <ul className="grid grid-cols-2 gap-1.5" aria-label="Risk rule utilization matrix">
-                {scoredRules.map(({ limit, index, ratio, intensity }) => {
+              {/* Progressive Heatmap Risk Matrix (full readable labels without clipping) */}
+              <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2" aria-label="Risk rule utilization matrix">
+                {scoredRules.map(({ limit, index, ratio, intensity, inactive }) => {
                   const pctText = ratio !== null ? `${Math.round(ratio * 100)}%` : '—'
                   const fullLabel = formatRuleFullLabel(limit)
                   const tileLabel = formatRuleTileLabel(limit)
-                  const titleText = `${fullLabel}: ${formatRiskValueForDisplay(limit.current, limit.unit)} / ${formatRiskValueForDisplay(limit.limit, limit.unit)} ${limit.unit}`
+                  const titleText = `${fullLabel}${inactive ? ' (Inactive market)' : ''}: ${formatRiskValueForDisplay(limit.current, limit.unit)} / ${formatRiskValueForDisplay(limit.limit, limit.unit)} ${limit.unit}`
                   return (
                     <li key={`${limit.ruleId}-${limit.market ?? limit.controllerId ?? index}`} className="min-w-0">
                       <button
@@ -673,11 +791,15 @@ export function CapitalRiskCard({
                         disabled={!onOpenRiskGuards}
                         title={titleText}
                         className={cn(
-                          'relative flex w-full min-w-0 items-center justify-between gap-1.5 overflow-hidden rounded-button border px-2 pb-2 pt-1.5 text-left transition-transform hover:scale-[1.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action disabled:hover:scale-100',
-                          intensity.tile,
+                          'relative flex w-full min-w-0 items-start justify-between gap-1.5 overflow-hidden rounded-button border px-2.5 pb-2 pt-1.5 text-left transition-colors hover:border-app-action/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action',
+                          inactive ? 'border-dashed border-app-border/70 bg-app-surface-muted/30 text-app-muted' : intensity.tile,
                         )}
                       >
-                        <span className="min-w-0 truncate text-2xs font-medium">{tileLabel}</span>
+                        <span className="min-w-0 break-words text-2xs font-medium leading-tight">
+                          {tileLabel}
+                          {limit.status === 'violated' && <span className="block text-2xs font-semibold text-app-danger">Violated</span>}
+                          {inactive && <span className="block text-[10px] font-normal text-app-muted">Inactive market</span>}
+                        </span>
                         <span className="shrink-0 font-mono text-2xs font-bold tabular-nums">{pctText}</span>
                         {ratio !== null && (
                           <span
@@ -685,7 +807,7 @@ export function CapitalRiskCard({
                             aria-hidden="true"
                           >
                             <span
-                              className={cn('block h-full transition-[width] duration-300', intensity.bar)}
+                              className={cn('block h-full transition-[width] duration-300', inactive ? 'bg-app-muted/50' : intensity.bar)}
                               style={{ width: `${Math.max(ratio > 0 ? 6 : 0, ratio * 100)}%` }}
                             />
                           </span>
@@ -711,12 +833,16 @@ export function CapitalRiskCard({
               {/* Top 3 Closest-to-Limit Bullet Bars */}
               <div className="space-y-2">
                 <p className="text-2xs font-semibold text-app-muted">Closest to threshold</p>
-                {topClosestRules.map(({ limit, index, ratio, intensity }) => (
+                {topClosestRules.map(({ limit, index, ratio, intensity, inactive }) => (
                   <div key={`top-${limit.ruleId}-${index}`} className="space-y-1">
                     <div className="flex items-baseline justify-between gap-2 text-2xs">
-                      <span className="truncate font-medium text-app-text">{formatRuleFullLabel(limit)}</span>
+                      <span className="break-words font-medium text-app-text">
+                        {formatRuleFullLabel(limit)}
+                        {limit.status === 'violated' && <span className="ml-1 font-semibold text-app-danger">(violated)</span>}
+                        {inactive && <span className="ml-1 font-normal text-app-muted">(inactive)</span>}
+                      </span>
                       <span className="shrink-0 font-mono tabular-nums text-app-muted">
-                        <strong className={intensity.value}>
+                        <strong className={inactive ? 'text-app-muted' : intensity.value}>
                           {formatRiskValueForDisplay(limit.current, limit.unit)}
                         </strong>
                         {' / '}
@@ -725,7 +851,7 @@ export function CapitalRiskCard({
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-pill bg-app-surface-muted" aria-hidden="true">
                       <div
-                        className={cn('h-full rounded-pill transition-[width] duration-300', intensity.bar)}
+                        className={cn('h-full rounded-pill transition-[width] duration-300', inactive ? 'bg-app-muted/50' : intensity.bar)}
                         style={{ width: ratio !== null ? `${Math.max(3, ratio * 100)}%` : '0%' }}
                       />
                     </div>

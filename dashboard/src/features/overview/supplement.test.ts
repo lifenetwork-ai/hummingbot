@@ -184,3 +184,26 @@ describe('supplement display formatting', () => {
     expect(capital.netPosition).toMatchObject({ side: 'LONG', amount: '0.02980000 BTC', inventoryLimit: '0.08' })
   })
 })
+
+it('uses the running observed market mode only with current session evidence', () => {
+  const observed: NonNullable<typeof model.task.observed> = {
+    id: 'session', generation: 1, profile_id: 'follow_market', status: 'running',
+    started_at: '2026-11-13T00:00:00Z', expires_at: null, step_index: 0,
+    step_expires_at: null, config_hash: 'config', anchors: {},
+    request: { duration_mode: 'until_stopped', duration_seconds: null, market_mode: 'perpetual', profile_id: 'follow_market',
+      profile_ids: null, references: null, selection: 'fixed', step_duration_seconds: null },
+  }
+  const pendingSwitch: typeof model = {
+    ...model,
+    task: { ...model.task, observed, requested: { ...observed, generation: 2, request: { ...observed.request, market_mode: 'spot' } },
+      runtime: { ...model.task.runtime, phase: 'running', running: true } },
+    observation: { ...model.observation, status: 'session_mismatch' },
+  }
+  expect(deriveMandate(pendingSwitch, null).activeMarketMode).toBeUndefined()
+  const current: typeof model = {
+    ...pendingSwitch,
+    task: { ...pendingSwitch.task, requested: observed },
+    observation: { ...pendingSwitch.observation, status: 'fresh' },
+  }
+  expect(deriveMandate(current, null).activeMarketMode).toBe('perpetual')
+})

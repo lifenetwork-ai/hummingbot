@@ -79,8 +79,8 @@ export function CommandHistoryList({
         />
       )}
 
-      <div className="overflow-hidden rounded-card border border-app-border">
-        <table className="w-full text-left text-xs">
+      <div className="overflow-x-auto rounded-card border border-app-border">
+        <table className="w-full min-w-[760px] text-left text-xs">
           <thead>
             <tr className="border-b border-app-border bg-app-surface-muted/60 text-app-muted font-semibold">
               <th className="p-3">Timestamp</th>
@@ -151,8 +151,17 @@ export function CommandHistoryList({
                     <td className="p-3 font-mono text-app-muted">
                       {actorId ? (
                         <CopyableId id={actorId} truncateLength={8} copyLabel="Copy actor ID" />
+                      ) : onAuditForOperation ? (
+                        <button
+                          type="button"
+                          onClick={() => onAuditForOperation(cmd.id)}
+                          className="font-sans text-xs font-medium text-app-action hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+                          title="Actor attribution is stored in the Security Audit log under this operation_id"
+                        >
+                          View in Audit
+                        </button>
                       ) : (
-                        <span>No audit link</span>
+                        <span title="Actor attribution is recorded in the Security Audit log">In Audit log</span>
                       )}
                     </td>
                     <td className="p-3 text-right">

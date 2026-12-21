@@ -3,6 +3,7 @@ import { useRef } from 'react'
 import { Banner } from '../../shared/components/Banner'
 import { Button } from '../../shared/components/Button'
 import { Dialog } from '../../shared/components/Dialog'
+import { stripTrailingPeriod } from '../../shared/utils/formatters'
 
 export interface DisconnectConfirmationDialogProps {
   open: boolean
@@ -68,13 +69,16 @@ export function DisconnectConfirmationDialog({
                   <strong>Exchange API keys are not revoked:</strong> The API key on the exchange remains valid. You must still log in to the exchange console to delete it separately if you wish to revoke it permanently.
                 </li>
               </ul>
+              <div className="mt-2 rounded-button border border-app-border/60 bg-app-surface/80 px-2.5 py-2 text-2xs leading-relaxed text-app-text">
+                <strong>When to use vs DO NOT use:</strong> Use <strong>Disconnect</strong> only when rotating or removing exchange credentials and you intentionally accept closing managed Perpetual positions at market price. <strong>Do NOT use Disconnect</strong> just to pause quoting or respond to a risk limit — use <strong>Stop session</strong> instead.
+              </div>
             </div>
           </div>
         </div>
 
         {lockReason && (
           <Banner variant="warning" size="sm">
-            <strong>Disconnect is currently locked:</strong> {lockReason}. Resolve this condition, then refresh status.
+            <strong>Disconnect is currently locked:</strong> {stripTrailingPeriod(lockReason)}. Resolve this condition, then refresh status.
           </Banner>
         )}
 

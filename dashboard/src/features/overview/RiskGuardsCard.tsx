@@ -5,8 +5,11 @@ import { quoteSideActivity, type ObservationState, type OverviewModel } from './
 import { assessRiskRules, type RiskRuleState } from './risk-assessment'
 import { ThresholdBar } from './visuals/ThresholdBar'
 import { Badge } from '../../shared/components/Badge'
+import { GlossaryTooltip } from '../../shared/components/GlossaryTooltip'
 import { cn } from '../../shared/utils/cn'
-import { formatSpread, formatUsdt } from '../../shared/utils/formatters'
+import { formatUtcDateTime } from '../../shared/utils/dateTime'
+import { formatSpread, formatUsdt, formatWindowDuration, stripTrailingPeriod } from '../../shared/utils/formatters'
+import { humanizeReasonCode } from '../../shared/utils/glossary'
 
 export interface RiskGuardsCardProps {
   status?: components['schemas']['StatusResponseOutput'] | null
@@ -18,6 +21,16 @@ export interface RiskGuardsCardProps {
   positions?: OverviewModel['positionMarkets']
   /** Limit → current list từ OverviewSupplement.risk_rules, render ở đầu dialog. */
   ruleLimits?: React.ReactNode
+  /** Optional Incident Bundle copy button rendered inside the Capital Protection drawer. */
+  incidentBundleAction?: React.ReactNode
+}
+
+function formatDiagnosisAction(rawAction: string): string {
+  const cleaned = stripTrailingPeriod(rawAction)
+  return cleaned.replace(
+    /;\s*contact support if unresolved$/i,
+    '; check Exchange Reconciliation and copy an Incident Bundle for Engineering if unresolved',
+  )
 }
 
 function parseOrNull(value: string | null | undefined): number | null {
@@ -52,6 +65,7 @@ export function RiskGuardsCard({
   risk,
   positions,
   ruleLimits,
+  incidentBundleAction,
 }: RiskGuardsCardProps) {
   const [sectionView, setSectionView] = useState<'all' | 'limits' | 'policies'>('all')
   const assessment = assessRiskRules(status, observation, {
@@ -64,6 +78,11 @@ export function RiskGuardsCard({
   const outflowRule = assessment.rules.find((rule) => rule.kind === 'spot_outflow')!
   const drawdown = risk?.drawdown ?? status?.drawdown
   const outflow = risk?.spotOutflow ?? status?.spot_outflow
+  const quoteDeviationLimitByMarket = new Map(
+    (status?.overview?.risk_rules?.value ?? [])
+      .filter((r) => r.rule_id === 'quote_deviation' && r.market && r.upper_limit)
+      .map((r) => [r.market!, r.upper_limit!]),
+  )
 
   const policies = marketPolicies !== undefined
     ? marketPolicies
@@ -163,11 +182,14 @@ export function RiskGuardsCard({
             </div>
           </div>
 
-          {warningLabel && (
-            <Badge tone="warning" size="sm">
-              {warningLabel}
-            </Badge>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {warningLabel && (
+              <Badge tone="warning" size="sm">
+                {warningLabel}
+              </Badge>
+            )}
+            {incidentBundleAction}
+          </div>
         </div>
       </div>
 
@@ -218,6 +240,9 @@ export function RiskGuardsCard({
             const guardCurrent = rule.state !== 'unverified'
             const blocked = rule.state === 'blocked'
             const deviation = guard?.deviation_bps ?? null
+            const maxDeviationBps = quoteDeviationLimitByMarket.get(market.market) ?? null
+            const humanizedReason = rule.reasonCode ? humanizeReasonCode(rule.reasonCode) : null
+            const isConservativeBound = guard?.detail?.toLowerCase().includes('conservative_own_quantity_bound')
             return (
               <section
                 key={rule.id}
@@ -230,8 +255,9 @@ export function RiskGuardsCard({
                 )}
               >
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                  <h3 id={`risk-rule-${rule.id}`} className="min-w-0 break-words text-sm font-bold text-app-text">
-                    Rule {index + 1} · {rule.label}
+                  <h3 id={`risk-rule-${rule.id}`} className="inline-flex min-w-0 flex-wrap items-center gap-1.5 break-words text-sm font-bold text-app-text">
+                    <span>Rule {index + 1} · {rule.label}</span>
+                    <GlossaryTooltip term="quote_guard" />
                   </h3>
                   <Badge tone={statusBadgeTone(guardCurrent, blocked)} size="sm" className="gap-1.5">
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
@@ -246,6 +272,11 @@ export function RiskGuardsCard({
                         <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">Deviation</span>
                         <p className="mt-1 font-mono text-sm font-bold tabular-nums text-app-text">
                           {deviation !== null ? formatSpread(deviation) : '—'}
+                          {maxDeviationBps && (
+                            <span className="block text-2xs font-normal text-app-muted">
+                              Max limit: {formatSpread(maxDeviationBps)}
+                            </span>
+                          )}
                         </p>
                       </div>
                       <div className="rounded-button border border-app-border/50 bg-app-surface p-2.5">
@@ -256,9 +287,12 @@ export function RiskGuardsCard({
                       </div>
                       {guard?.detail && (
                         <div className="col-span-2 rounded-button border border-app-border/50 bg-app-surface p-2.5 sm:col-span-1">
-                          <span className="text-2xs font-medium uppercase tracking-wider text-app-muted">Boundary</span>
-                          <p className="mt-1 truncate font-mono text-xs text-app-muted" title={guard.detail}>
-                            {guard.detail}
+                          <span className="inline-flex items-center gap-1 text-2xs font-medium uppercase tracking-wider text-app-muted">
+                            Boundary
+                            {isConservativeBound && <GlossaryTooltip term="conservative_own_quantity_bound" iconSize={11} />}
+                          </span>
+                          <p className="mt-1 break-words font-mono text-xs text-app-muted" title={guard.detail}>
+                            {isConservativeBound ? 'Conservative size bound' : guard.detail}
                           </p>
                         </div>
                       )}
@@ -266,17 +300,29 @@ export function RiskGuardsCard({
 
                     <p className="flex items-start gap-2 text-xs leading-5 text-app-muted">
                       <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
-                      <span>Maximum deviation threshold is not reported; status reflects active blockers only.</span>
+                      <span>
+                        {maxDeviationBps
+                          ? `Configured maximum deviation threshold is ${formatSpread(maxDeviationBps)} (from active session risk limits).`
+                          : 'Maximum deviation threshold is not reported; status reflects active blockers only.'}
+                      </span>
                     </p>
                   </div>
                 ) : (
                   <p className="mt-2.5 text-xs text-app-muted">No quote guard observation for this market.</p>
                 )}
 
-                {rule.reasonCode && (
-                  <p className="mt-2.5 rounded-button bg-app-danger/10 px-2.5 py-1.5 font-mono text-xs font-semibold text-app-danger">
-                    Reported reason: {rule.reasonCode}
-                  </p>
+                {humanizedReason && (
+                  <div className="mt-2.5 space-y-1 rounded-button border border-app-danger/30 bg-app-danger/10 px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5 font-semibold text-app-danger">
+                      <span>{humanizedReason.label}</span>
+                      {rule.reasonCode === 'guard_recovering' && <GlossaryTooltip term="guard_recovering" />}
+                    </div>
+                    <p className="text-app-text">{humanizedReason.summary}</p>
+                    <p className="font-mono text-2xs text-app-muted">
+                      Reported reason: {humanizedReason.rawCode}
+                      {guard?.detail ? ` · detail: ${guard.detail}` : ''}
+                    </p>
+                  </div>
                 )}
               </section>
             )
@@ -295,8 +341,9 @@ export function RiskGuardsCard({
             )}
           >
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-              <h3 id="risk-drawdown-heading" className="text-sm font-bold text-app-text">
-                Rule {markets.length + 1} · Drawdown
+              <h3 id="risk-drawdown-heading" className="inline-flex items-center gap-1.5 text-sm font-bold text-app-text">
+                <span>Rule {markets.length + 1} · Drawdown</span>
+                <GlossaryTooltip term="global_drawdown" />
               </h3>
               <Badge tone={statusBadgeTone(drawdownCurrent, drawdownBlocked, isDrawdownWarn)} size="sm" className="gap-1.5">
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
@@ -356,9 +403,15 @@ export function RiskGuardsCard({
           >
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 id="risk-outflow-heading" className="text-sm font-bold text-app-text">
-                  Rule {markets.length + 2} · Spot Outflow
+                <h3 id="risk-outflow-heading" className="inline-flex items-center gap-1.5 text-sm font-bold text-app-text">
+                  <span>Rule {markets.length + 2} · Spot Outflow</span>
+                  <GlossaryTooltip term="spot_outflow" />
                 </h3>
+                {outflow?.policy?.window_seconds && (
+                  <Badge tone="neutral" size="sm">
+                    Rolling {formatWindowDuration(outflow.policy.window_seconds)}
+                  </Badge>
+                )}
                 {isOutflowWarn && (
                   <Badge tone="warning" size="sm">
                     Near Limit ({Math.round(outflowRatio * 100)}%)
@@ -372,9 +425,14 @@ export function RiskGuardsCard({
             </div>
 
             {outflowBlocked && (
-              <p className="mt-2.5 break-words text-xs font-semibold text-app-danger">
-                Buy restricted: {outflow?.reason_code ?? 'per policy'}
-              </p>
+              <div className="mt-2.5 space-y-1.5 rounded-button border border-app-danger/30 bg-app-danger/10 px-3 py-2 text-xs">
+                <p className="break-words font-semibold text-app-danger">
+                  New Spot BUY orders blocked by policy ({outflow?.reason_code ?? 'outflow cap reached'}).
+                </p>
+                <p className="text-app-text">
+                  SELL admission remains subject to its own checks. Monitor remaining allowance as fills expire and reservations change. Review bound policy compatibility with Engineering when changing Managed YAML limits.
+                </p>
+              </div>
             )}
 
             <ThresholdBar
@@ -385,9 +443,38 @@ export function RiskGuardsCard({
               className="mt-3"
             />
 
+            {outflowCurrent && (
+              <dl className="mt-3 grid grid-cols-2 gap-2 rounded-button border border-app-border/50 bg-app-surface p-2.5 text-2xs sm:grid-cols-3">
+                <div>
+                  <dt className="text-app-muted">Rolling window</dt>
+                  <dd className="font-mono font-semibold text-app-text">
+                    {outflow?.policy?.window_seconds ? formatWindowDuration(outflow.policy.window_seconds) : '—'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-app-muted">Remaining allowance</dt>
+                  <dd className="font-mono font-semibold tabular-nums text-app-text">
+                    {outflow?.remaining_quote ? formatUsdt(outflow.remaining_quote) : '—'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-app-muted">Reserved by open orders</dt>
+                  <dd className="font-mono font-semibold tabular-nums text-app-text">
+                    {outflow?.reserved_quote ? formatUsdt(outflow.reserved_quote) : '—'}
+                  </dd>
+                </div>
+                {outflow?.window_start_ms != null && outflow?.window_end_ms != null && (
+                  <div className="col-span-2 sm:col-span-3 border-t border-app-border/40 pt-1.5 font-mono text-[10px] text-app-muted">
+                    Window: {formatUtcDateTime(new Date(outflow.window_start_ms).toISOString())} → {formatUtcDateTime(new Date(outflow.window_end_ms).toISOString())}
+                    {typeof outflow.fill_count === 'number' ? ` · ${outflow.fill_count} fills counted` : ''}
+                  </div>
+                )}
+              </dl>
+            )}
+
             <p className="mt-3 flex items-start gap-2 text-xs leading-5 text-app-muted">
               <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
-              <span>Recorded net outflow within the policy window; this is not the remaining allowance.</span>
+              <span>Recorded net outflow within the rolling policy window; limit changes are managed in backend YAML.</span>
             </p>
 
             {!outflowBlocked && (
@@ -422,7 +509,12 @@ export function RiskGuardsCard({
                           <Badge size="sm" tone={policy.observation !== 'fresh' ? 'neutral' : policy.ready ? 'success' : policy.admitted ? 'brand' : 'warning'}>
                             {policy.observation !== 'fresh' ? 'NO DATA' : policy.ready ? 'Ready' : policy.admitted ? 'Admitted' : 'Not admitted'}
                           </Badge>
-                          {policy.reason && <Badge size="sm" tone="warning">blocker</Badge>}
+                          {policy.reason && (
+                            <span className="inline-flex items-center gap-1">
+                              <Badge size="sm" tone="warning">blocker</Badge>
+                              <GlossaryTooltip term="not_admitted_blocker" iconSize={12} />
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -474,8 +566,12 @@ export function RiskGuardsCard({
                       {(buyEvidence?.diagnosis || sellEvidence?.diagnosis) && (
                         <div className="break-words rounded-button bg-app-action/5 px-3 py-2 text-xs leading-5 text-app-muted">
                           <span className="font-semibold text-app-action">Recommended action: </span>
-                          {buyEvidence?.diagnosis?.next_action && <span>Buy: {buyEvidence.diagnosis.next_action}. </span>}
-                          {sellEvidence?.diagnosis?.next_action && <span>Sell: {sellEvidence.diagnosis.next_action}.</span>}
+                          {buyEvidence?.diagnosis?.next_action && (
+                            <span>Buy: {formatDiagnosisAction(buyEvidence.diagnosis.next_action)}. </span>
+                          )}
+                          {sellEvidence?.diagnosis?.next_action && (
+                            <span>Sell: {formatDiagnosisAction(sellEvidence.diagnosis.next_action)}.</span>
+                          )}
                         </div>
                       )}
                     </div>

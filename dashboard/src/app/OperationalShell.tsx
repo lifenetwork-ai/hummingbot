@@ -70,7 +70,7 @@ export function OperationalShell() {
         <div className="mx-auto w-full max-w-[1536px] px-4 pt-3 sm:px-6 md:px-8 lg:px-10">
           <Banner
             variant="warning"
-            title="Emergency Stop pending retry"
+            title="Stop session pending retry"
             description={
               <span>
                 Stop outcome unknown. {stopError && <span className="font-mono text-app-danger">{stopError}</span>}
@@ -105,8 +105,8 @@ export function OperationalShell() {
             }
             title={
               stopControl.stopReceipt.status === 'succeeded'
-                ? 'Emergency Stop completed'
-                : 'Emergency Stop status'
+                ? 'Stop session completed'
+                : 'Stop session status'
             }
             description={
               <span>
@@ -119,19 +119,20 @@ export function OperationalShell() {
       )}
       <Outlet />
 
-      {/* Single global emergency stop — floating above the ContextBar, visible from any page.
+      {/* Single global stop — floating above the ContextBar, visible from any page.
           Label the control on desktop and keep it compact on mobile.
           Luôn bấm được (CTA availability, UX_MOTION): lock reason và trạng thái submitting
           hiển thị bên trong StopConfirmationDialog, không giấu sau nút disabled. */}
       <button
         type="button"
         onClick={() => setStopDialogOpen(true)}
-        aria-label="Emergency stop"
+        aria-label="Stop session"
         aria-haspopup="dialog"
+        title="Opens confirmation dialog — stops market-making quotes and cancels open MM orders. Keeps Perpetual positions open and Spot holdings untouched."
         className="fixed bottom-14 right-4 z-40 inline-flex h-12 w-12 items-center justify-center gap-2 rounded-full bg-app-danger text-white shadow-lg transition-colors hover:bg-app-danger/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-danger focus-visible:ring-offset-2 sm:right-6 sm:h-11 sm:w-auto sm:rounded-button sm:px-4"
       >
         <Power size={20} strokeWidth={2.5} className="shrink-0" aria-hidden="true" />
-        <span className="hidden text-sm font-semibold sm:inline">Emergency stop</span>
+        <span className="hidden text-sm font-semibold sm:inline">Stop session</span>
       </button>
 
       {/* Operational Context persistent footer bar */}

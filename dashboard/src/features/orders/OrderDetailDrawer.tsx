@@ -4,8 +4,9 @@ import { Badge } from '../../shared/components/Badge'
 import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
 import { Dialog } from '../../shared/components/Dialog'
+import { GlossaryTooltip } from '../../shared/components/GlossaryTooltip'
 import { cn } from '../../shared/utils/cn'
-import { formatPairAmount, formatPrice } from '../../shared/utils/formatters'
+import { formatFeeAmount, formatPairAmount, formatPrice } from '../../shared/utils/formatters'
 import { parseAmount } from '../overview/parseAmount'
 
 export interface OrderDetailDrawerProps {
@@ -73,7 +74,18 @@ export function OrderDetailDrawer({
           <Badge size="sm" tone="neutral" className="uppercase">
             {actual.market}
           </Badge>
-          <Badge size="sm" tone={actual.status === 'FILLED' ? 'success' : actual.status === 'CANCELED' ? 'neutral' : 'warning'}>
+          <Badge
+            size="sm"
+            tone={
+              actual.status === 'FILLED'
+                ? 'success'
+                : actual.status === 'CANCELED'
+                  ? 'neutral'
+                  : actual.status.toLowerCase().includes('fail')
+                    ? 'danger'
+                    : 'warning'
+            }
+          >
             {actual.status}
           </Badge>
           <span className="ml-auto font-mono text-sm font-bold tabular-nums text-app-text">
@@ -157,8 +169,11 @@ export function OrderDetailDrawer({
         <div className="flex items-start gap-2 rounded-button bg-app-surface-muted/40 p-3 text-xs leading-5 text-app-muted">
           <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
           <div>
-            <span className="font-semibold text-app-text">Progress basis: </span>
-            <span className="font-mono">{actual.progress_basis || 'recorded_fills_only'}</span>
+            <span className="inline-flex items-center gap-1">
+              <span className="font-semibold text-app-text">Progress basis: </span>
+              <span className="font-mono">{actual.progress_basis || 'recorded_fills_only'}</span>
+              <GlossaryTooltip term="recorded_fills_only" iconSize={12} />
+            </span>
             <p className="mt-0.5">
               Remaining amount is original amount minus bot-recorded fills; this does not confirm open amount on the exchange and may remain positive after cancellation.
             </p>
@@ -223,8 +238,18 @@ export function OrderDetailDrawer({
                       {new Date(fill.timestamp).toLocaleString('en-US')}
                     </time>
                   </div>
-                  <span className="font-mono text-2xs tabular-nums text-app-muted">
-                    {(fill.fee?.flat_fees ?? []).map((fee) => `${fee.amount} ${fee.token}`).join(', ') || (fill.fee_in_quote ?? '—')}
+                  <span
+                    className="font-mono text-2xs tabular-nums text-app-muted"
+                    title={
+                      (fill.fee?.flat_fees ?? []).map((fee) => `${fee.amount} ${fee.token}`).join(', ') ||
+                      (fill.fee_in_quote ? `${fill.fee_in_quote} ${fill.quote_currency ?? ''}`.trim() : undefined)
+                    }
+                  >
+                    {(fill.fee?.flat_fees ?? []).length > 0
+                      ? (fill.fee?.flat_fees ?? []).map((fee) => formatFeeAmount(fee.amount, fee.token)).join(', ')
+                      : fill.fee_in_quote !== null
+                        ? formatFeeAmount(fill.fee_in_quote, fill.quote_currency ?? undefined)
+                        : '—'}
                   </span>
                 </li>
               ))}

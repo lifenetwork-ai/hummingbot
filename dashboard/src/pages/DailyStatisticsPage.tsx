@@ -26,6 +26,7 @@ export function DailyStatisticsPage() {
   }
   const data = report.daily.data
   const balances = data?.balances ?? []
+  const isLoading = report.presentation === 'loading'
   const isStale = report.presentation === 'updating'
   const isFresh = report.presentation === 'available'
   const formattedObserved = report.observedAt && Number.isFinite(Date.parse(report.observedAt))
@@ -49,18 +50,22 @@ export function DailyStatisticsPage() {
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
                 <span>
-                  {isFresh && formattedObserved
-                    ? `Live · ${formattedObserved}`
-                    : isStale
-                      ? `Updating${report.retryAfterSeconds !== null ? ` · retry after ${report.retryAfterSeconds} seconds` : ''}`
-                      : formattedObserved
-                        ? `Observed · ${formattedObserved}`
-                        : 'Awaiting data'}
+                  {isLoading
+                    ? 'Loading statistics…'
+                    : isFresh && formattedObserved
+                      ? `Live · ${formattedObserved}`
+                      : isStale
+                        ? `Updating${report.retryAfterSeconds !== null ? ` · retry after ${report.retryAfterSeconds} seconds` : ''}`
+                        : formattedObserved
+                          ? `Observed · ${formattedObserved}`
+                          : 'Awaiting data'}
                 </span>
               </Badge>
               <Badge tone="neutral" size="sm" className="gap-1">
                 <Globe size={12} aria-hidden="true" />
-                <span>Reporting timezone: {report.reportingTimezone ?? 'Unverified'}</span>
+                <span>
+                  Reporting timezone: {report.reportingTimezone ?? (isLoading ? 'Loading…' : 'Unverified')}
+                </span>
               </Badge>
             </div>
           </div>

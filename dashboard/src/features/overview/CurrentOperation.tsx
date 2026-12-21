@@ -30,6 +30,9 @@ function sideDotColor(fresh: boolean, orderCount: number | null) {
   return orderCount > 0 ? 'bg-app-success' : 'bg-app-warning'
 }
 
+const LIVE_FRESH_THRESHOLD_SECONDS = 5
+const MAX_CLOCK_SKEW_SECONDS = 60
+
 function formatObservedTime(iso: string | null): string | null {
   if (!iso) return null
   const ms = Date.parse(iso)
@@ -41,7 +44,10 @@ function formatObservedAge(iso: string | null, nowMs: number): string | null {
   const ms = Date.parse(iso)
   if (!Number.isFinite(ms)) return null
   const diffSec = Math.floor((nowMs - ms) / 1000)
-  if (diffSec >= 0 && diffSec < 60) return `${diffSec}s ago`
+  // Stay quiet within normal polling cadence and small client/server clock skew;
+  // only show elapsed age once data actually starts lagging.
+  if (diffSec >= -MAX_CLOCK_SKEW_SECONDS && diffSec < LIVE_FRESH_THRESHOLD_SECONDS) return null
+  if (diffSec >= LIVE_FRESH_THRESHOLD_SECONDS && diffSec < 60) return `${diffSec}s ago`
   if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`
   return new Date(ms).toLocaleTimeString('en-GB')
 }
@@ -60,8 +66,15 @@ function FreshnessRefreshPill({
   onRefresh?: () => void
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const [prevObservedAt, setPrevObservedAt] = useState(observedAt)
+  if (observedAt !== prevObservedAt) {
+    setPrevObservedAt(observedAt)
+    setNowMs(Date.now())
+  }
+
   const observedMs = observedAt ? Date.parse(observedAt) : NaN
-  const shouldTick = Number.isFinite(observedMs) && Math.abs(nowMs - observedMs) < 3_600_000
+  const hasObservedAt = Number.isFinite(observedMs)
+  const shouldTick = hasObservedAt && Math.abs(nowMs - observedMs) < 3_600_000
 
   useEffect(() => {
     if (!shouldTick) return
@@ -71,7 +84,7 @@ function FreshnessRefreshPill({
 
   const ageLabel = formatObservedAge(observedAt, nowMs)
   const tone = isFresh ? 'success' : isStale ? 'warning' : 'neutral'
-  const prefix = isFresh ? 'Live' : isStale ? 'Stale' : ageLabel ? 'Snapshot' : 'Unverified'
+  const prefix = isFresh ? 'Live' : isStale ? 'Stale' : hasObservedAt ? 'Snapshot' : 'Unverified'
   const text = refreshing ? 'Refreshing…' : ageLabel ? `${prefix} · ${ageLabel}` : prefix
   const exactTime = formatObservedTime(observedAt)
   const tooltip = exactTime
@@ -105,7 +118,7 @@ function FreshnessRefreshPill({
   return (
     <Badge tone={tone} size="sm" className="gap-1.5 font-mono tabular-nums" title={tooltip}>
       <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
-      {ageLabel ? (
+      {hasObservedAt ? (
         <time dateTime={observedAt ?? undefined}>{text}</time>
       ) : (
         <span>{text}</span>
@@ -224,13 +237,14 @@ export function CurrentOperation({
                     <button
                       type="button"
                       onClick={onOpenProfileExplorer}
-                      className="inline-flex min-h-[28px] items-center gap-1 rounded font-mono text-sm font-bold text-app-text underline decoration-app-border decoration-dotted underline-offset-4 hover:text-app-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
-                      title="Open: how this profile prices the traded pair"
+                      className="inline-flex min-h-[28px] items-center gap-1.5 rounded-button border border-app-border/80 bg-app-surface-muted/40 px-2 py-0.5 font-mono text-sm font-bold text-app-text transition-colors hover:border-app-action hover:text-app-action focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action"
+                      title="Click to inspect how this profile prices the traded pair"
                     >
-                      {mandate.profileId}
+                      <span>{mandate.profileId}</span>
                       <span className="font-sans text-xs font-normal text-app-muted">
                         ({mandate.selection}{mandate.randomStep ? <> · step <span className="font-mono">{mandate.randomStep}</span></> : null})
                       </span>
+                      <span className="font-sans text-[10px] font-semibold text-app-action">Details</span>
                     </button>
                   ) : (
                     <span className="font-mono text-sm font-bold text-app-text">

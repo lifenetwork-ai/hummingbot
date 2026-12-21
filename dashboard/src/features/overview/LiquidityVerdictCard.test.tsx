@@ -55,6 +55,30 @@ describe('LiquidityVerdictCard eligible coverage', () => {
     expect(screen.getByText('/ 8.00 bps')).toBeInTheDocument()
   })
 
+  it.each([
+    { bestBid: null, bestAsk: '0.041', side: 'SELL' as const },
+    { bestBid: '0.04', bestAsk: null, side: 'BUY' as const },
+  ])('keeps $side orders visible without inventing a midpoint', ({ bestBid, bestAsk, side }) => {
+    const order = {
+      side, price: bestBid ?? bestAsk, order_type: 'LIMIT_MAKER', state: 'OPEN' as const,
+      remaining_quantity: '1', remaining_notional: bestBid ?? bestAsk,
+    }
+    render(<LiquidityVerdictCard
+      markets={[market({
+        bestBid, bestAsk, twoSided: false, buyOrderCount: bestBid ? 1 : 0, sellOrderCount: bestAsk ? 1 : 0,
+        depth: { available: true, stale: false, observedAt: '2026-11-18T00:00:00Z', value: {
+          basis: 'own_working_orders', reference_mid: '0', levels: [{ offset_bps: 25, bid_usdt: '1', ask_usdt: '1' }],
+        } },
+      })]}
+      ordersByMarket={{ spot: [order] }}
+      mode="operator"
+    />)
+    expect(screen.getByText(/Reference mid unavailable/)).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: /Ladder LIFE-USDT/ })).toBeInTheDocument()
+    expect(screen.queryByRole('table', { name: /Incremental depth/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('group', { name: /Working order positions/ })).not.toBeInTheDocument()
+  })
+
   it('does not infer ONE-SIDED from an unknown or stale order-count sample', () => {
     render(<LiquidityVerdictCard markets={[market({ twoSided: false, buyOrderCount: null, sellOrderCount: null })]} mode="operator" />)
     expect(screen.queryByText('ONE-SIDED')).not.toBeInTheDocument()

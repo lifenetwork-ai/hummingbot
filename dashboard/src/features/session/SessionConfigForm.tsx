@@ -86,6 +86,8 @@ export interface SessionConfigFormProps {
   defaultDurationMode?: SessionDraftConfig['durationMode'] | null
   initialAction: 'start' | 'switch'
   actionAvailability: Record<'start' | 'switch', { allowed: boolean; detail: string }>
+  stopAvailability?: { allowed: boolean; detail: string }
+  onRequestStop?: () => void
   activeSessionId?: string | null
   validationErrors?: Record<string, string>
   operationBlockedReason?: string | null
@@ -104,6 +106,8 @@ export function SessionConfigForm({
   defaultDurationMode,
   initialAction,
   actionAvailability,
+  stopAvailability,
+  onRequestStop,
   activeSessionId,
   validationErrors = {},
   operationBlockedReason,
@@ -198,11 +202,29 @@ export function SessionConfigForm({
             ))}
           </SegmentedTrack>
           {(!actionAvailability.start.allowed || !actionAvailability.switch.allowed) && (
-            <p className="mt-1 text-xs text-app-muted">
-              {!actionAvailability.start.allowed && actionAvailability.start.detail}
-              {!actionAvailability.start.allowed && !actionAvailability.switch.allowed ? ' · ' : ''}
-              {!actionAvailability.switch.allowed && actionAvailability.switch.detail}
-            </p>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-app-muted">
+                {!actionAvailability.start.allowed && actionAvailability.start.detail}
+                {!actionAvailability.start.allowed && !actionAvailability.switch.allowed ? ' · ' : ''}
+                {!actionAvailability.switch.allowed && actionAvailability.switch.detail}
+              </p>
+              {activeSessionId && onRequestStop && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="danger"
+                  disabled={stopAvailability ? !stopAvailability.allowed : false}
+                  title={
+                    stopAvailability && !stopAvailability.allowed
+                      ? stopAvailability.detail
+                      : 'Stops active quoting and cancels MM orders while keeping existing positions open.'
+                  }
+                  onClick={onRequestStop}
+                >
+                  Stop session
+                </Button>
+              )}
+            </div>
           )}
           {(fieldErrors.action || validationErrors.action || operationBlockedReason || feedbackModel?.inlineErrors.action?.length) && (
             <p className="mt-1 text-xs text-app-danger">{operationBlockedReason || validationErrors.action || fieldErrors.action || feedbackModel?.inlineErrors.action?.join(', ')}</p>

@@ -191,7 +191,7 @@ export function RecoveryScopeSelector({
                   className="gap-1"
                 >
                   <RotateCcw size={12} />
-                  <span>Xóa review</span>
+                  <span>Clear review</span>
                 </Button>
               )}
             </div>

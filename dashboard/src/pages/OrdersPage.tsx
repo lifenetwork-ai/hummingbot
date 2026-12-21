@@ -6,6 +6,8 @@ import { OrderDetailDrawer } from '../features/orders/OrderDetailDrawer'
 import { OrderFiltersBar, type OrderFilters } from '../features/orders/OrderFiltersBar'
 import { RecordedOrdersTable } from '../features/orders/RecordedOrdersTable'
 import { WorkingOrdersTable } from '../features/orders/WorkingOrdersTable'
+import { ReconciliationAlertStrip } from '../features/reconciliation/ReconciliationAlertStrip'
+import { GlossaryTooltip } from '../shared/components/GlossaryTooltip'
 import { MotionPage } from '../shared/motion/MotionPage'
 import { cn } from '../shared/utils/cn'
 
@@ -98,8 +100,13 @@ export function OrdersPage() {
           </div>
 
           <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
-            <p className="max-w-prose text-app-muted">
-              {activeTab === 'fills' ? 'Source: fills recorded by the bot.' : 'Source: bot order records. An open record can differ from the exchange’s current state.'}
+            <p className="inline-flex max-w-prose flex-wrap items-center gap-1.5 text-app-muted">
+              <span>
+                {activeTab === 'fills'
+                  ? 'Source: fills recorded by the bot.'
+                  : 'Source: bot order records (recorded_fills_only). An open record can differ from the exchange’s current state.'}
+              </span>
+              <GlossaryTooltip term="recorded_fills_only" />
             </p>
             {activeTab === 'working' && (
               <Link to="/" hash="working-orders" className="rounded-sm font-semibold text-app-action underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action">
@@ -107,6 +114,8 @@ export function OrdersPage() {
               </Link>
             )}
           </div>
+
+          <ReconciliationAlertStrip active alwaysShowOnOrders />
 
           <OrderFiltersBar
             filters={filters}

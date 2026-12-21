@@ -34,7 +34,7 @@ export function GoogleSignIn({ onCredential, disabled }: GoogleSignInProps) {
       })
       const containerWidth = target.clientWidth || 320
       const width = Math.min(Math.max(containerWidth, 200), 320)
-      identity.renderButton(target, { theme: 'outline', size: 'large', text: 'signin_with', width })
+      identity.renderButton(target, { theme: 'outline', size: 'large', text: 'signin_with', width, locale: 'en' })
       setState('ready')
     }).catch(() => { if (active) setState('error') })
     return () => { active = false; target?.replaceChildren() }

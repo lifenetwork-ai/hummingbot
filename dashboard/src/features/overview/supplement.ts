@@ -51,6 +51,7 @@ export interface MandateView {
   /** Random cycle: "#2" — bước hiện tại của chu kỳ random (null khi fixed) */
   randomStep: string | null
   marketMode: string
+  activeMarketMode?: 'spot' | 'perpetual' | 'both'
   durationMode: 'timed' | 'until_stopped'
   timeRemainingSeconds: number | null
   totalSessionSeconds: number | null
@@ -117,6 +118,8 @@ export interface CapitalPositionView {
   marginUsdt: string | null
   liqPrice: string | null
   inventoryLimit: string | null
+  stale?: boolean
+  observedAt?: string | null
 }
 
 export interface CapitalBalanceRow {
@@ -220,6 +223,9 @@ export function deriveMandate(model: OverviewModel, supp: Supplement | null): Ma
       ? `#${model.task.randomCycle.stepIndex}`
       : null,
     marketMode: modeLabels[requested?.request.market_mode ?? 'both'] ?? 'Spot + Perp',
+    activeMarketMode: operationalStatus(model) === 'RUNNING' && observed?.status === 'running'
+      ? observed.request?.market_mode
+      : undefined,
     durationMode: requested?.request.duration_mode ?? 'timed',
     timeRemainingSeconds: model.task.timeRemainingSeconds,
     totalSessionSeconds: requested?.request.duration_seconds ?? null,
@@ -307,6 +313,8 @@ export function deriveCapitalRisk(model: OverviewModel, supp: Supplement | null)
         marginUsdt: p.margin ?? null,
         liqPrice: p.liquidation_price ?? null,
         inventoryLimit: perpLimitFor(p.side),
+        stale: p.observation === 'stale' || Boolean(p.stale) || Boolean(m.stale),
+        observedAt: p.observed_at ?? m.observed_at ?? null,
       })),
     )
 
