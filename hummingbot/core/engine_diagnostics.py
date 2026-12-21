@@ -360,7 +360,7 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
                 'position_checkpoint_pending', 'position_checkpoint_waiting', 'quote_refresh', 'spread_policy_rejected'}:
             reason = 'readiness_unavailable'
         selected = {action.executor_id for action in actions}
-        refs = []
+        refs = {}
         causes = []
         for executor in executors:
             if executor.id not in selected:
@@ -368,14 +368,23 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
             ids = (executor.custom_info or {}).get('order_ids')
             orders = [_identity(key) for key in ids[:3]] if isinstance(ids, (tuple, list)) else []
             side = getattr(getattr(executor.config, 'side', None), 'name', None)
-            refs.append((side if side in ('BUY', 'SELL') else None, _identity(executor.id), orders))
+            # Duplicate reports can themselves trigger a full stop. Keep one
+            # reason per action and preserve the bounded set of order references.
+            if executor.id in refs:
+                prior_side, identity, prior_orders = refs[executor.id]
+                refs[executor.id] = (side if side == prior_side else None, identity,
+                                     list(dict.fromkeys(prior_orders + orders))[:3])
+                continue
+            refs[executor.id] = (side if side in ('BUY', 'SELL') else None, _identity(executor.id), orders)
             if withdrawals is not None:
                 causes.append(withdrawals.get(executor.id, 'unverified_executor'))
+            elif retention_denial:
+                causes.append(retention_denial)
         level = logging.INFO if reason == 'quote_refresh' else logging.WARNING
         logging.getLogger(__name__).log(
-            level, 'Spot withdrawal requested %s', json.dumps(refs, separators=(',', ':')),
+            level, 'Spot withdrawal requested %s', json.dumps(list(refs.values()), separators=(',', ':')),
             extra=dict(event='mm_spot_withdrawal', reason_code=reason, order_count=len(selected),
-                       scope='selected_executors' if withdrawals is not None else 'controller',
+                       scope='selected_executors' if withdrawals is not None and not retention_denial else 'controller',
                        retention_denial=retention_denial, retention_detail=retention_detail, wallet_fault_cause=wallet_fault_cause,
                        withdrawal_reasons=','.join(causes) or None))
     except Exception:

@@ -400,6 +400,8 @@ class ServiceHost:
                         return waiting("account_balance_unavailable")
                     if withdrawals is not None:
                         withdrawals.append((controller, plan))
+                    if not plan.keep:
+                        return waiting("account_balance_unavailable")
                     return True
                 elif not controller.exposure_within_caps():
                     return waiting("exposure_limit")
@@ -456,7 +458,11 @@ class ServiceHost:
         if halted or not self._retain_quotes_during_admission_wait(controllers, withdrawals):
             for controller in controllers:
                 controller.revoke_session(self.mm_readiness_reason)
-                await controller.send_actions(controller.stop_quote_actions())
+                # A full withdrawal still revokes admission. Carry only a
+                # complete stop plan so the log can explain each level.
+                plan = next((p for c, p in withdrawals if c is controller and not p.keep), None)
+                actions = controller.stop_quote_actions() if plan is None else controller.stop_quote_actions(retention=plan)
+                await controller.send_actions(actions)
             return
         for controller, plan in withdrawals:
             actions = controller.apply_spot_retention(plan)

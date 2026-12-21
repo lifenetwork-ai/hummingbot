@@ -23,6 +23,7 @@ from hummingbot.core.order_submission_guard import (
     SpotOutflowPending,
     SubmissionBlocked,
     spot_create_awaiting_ack,
+    spot_create_before_send,
 )
 from hummingbot.core.spot_outflow import (
     ADVANCE_BATCH,
@@ -434,7 +435,7 @@ class SpotOutflowGuard:
                 and terms == (order.exchange_order_id, order.trading_pair, order.order_type,
                               order.amount, order.price, order.creation_timestamp))
 
-    def retained_buy_cost(self, connector, orders, scope, buy_notional):
+    def retained_buy_cost(self, connector, orders, scope, buy_notional, *, local_entries=None):
         """Read-only upper bound for existing ACKs. This never admits or reserves an order."""
         projection = self.projection
         if (not orders or projection is None or self.reason_code or self.initializing or self.terminal_pending
@@ -446,9 +447,22 @@ class SpotOutflowGuard:
         acknowledged = False
         for order in orders:
             key = order.client_order_id
+            if key in seen:
+                return None
+            seen.add(key)
             registered, original = self.orders.get(key, (None, None))
             hold = projection.reservations.get(key)
-            if (key in seen or registered is not connector or original is not order
+            entry = local_entries.get(key) if local_entries else None
+            if entry is not None:
+                if ((entry.mm_session_id, entry.mm_generation) != scope
+                        or not spot_create_before_send(connector, order, entry)):
+                    return None
+                if key not in self.owner.active_intents:
+                    # No intent yet. Leave the full proposal in the unmatched budget.
+                    if hold is not None or registered is not None:
+                        return None
+                    continue
+            if (registered is not connector or original is not order
                     or order.trading_pair != self.policy['trading_pair'] or order.trade_type != TradeType.BUY
                     or order.order_type != OrderType.LIMIT_MAKER or order.order_fills
                     or order.executed_amount_base or order.executed_amount_quote
@@ -462,9 +476,8 @@ class SpotOutflowGuard:
                     return None
                 acknowledged = True
             elif (order.current_state != OrderState.PENDING_CREATE or key in self._recorded_creations
-                  or not spot_create_awaiting_ack(connector, order, *scope)):
+                  or (entry is None and not spot_create_awaiting_ack(connector, order, *scope))):
                 return None
-            seen.add(key)
             remaining -= hold.amount * hold.price
         # The projection already charges fees and all live BUY reservations.
         # Also charge any unmatched proposal budget while it drains.

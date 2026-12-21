@@ -98,6 +98,36 @@ def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
 
 
 @pytest.mark.parametrize('native', ['101'], indirect=True)
+def test_wallet_recheck_between_native_intent_and_transport(native, monkeypatch):
+    scope = native.session.id, native.session.generation
+    place = native.market._place_order_and_process_update
+    costs = []
+    entry = SimpleNamespace(mm_session_id=scope[0], mm_generation=scope[1], controller_id='c', id='e', level_id='buy_1')
+
+    async def before_transport(order, **kwargs):
+        if order.client_order_id == 'local':
+            orders = list(native.market.in_flight_orders.values())
+            assert 'local' in native.owner.active_intents and 'local' not in native.owner.sent_intents
+            costs.append(retained_spot_buy_cost(native.market, orders, *scope, Decimal('100'),
+                                                local_entries={'local': entry}))
+        return await place(order=order, **kwargs)
+
+    monkeypatch.setattr(native.market, '_place_order_and_process_update', before_transport)
+
+    async def submit():
+        for key in ('open', 'local'):
+            executor = dict(controller_id='c', id='e', level_id='buy_1') if key == 'local' else None
+            with session_order_scope(*scope, level_id='buy_1' if executor else None, executor=executor):
+                await native.market._create_order(TradeType.BUY, key, 'LIFE-USDT', Decimal('5'),
+                                                  OrderType.LIMIT_MAKER, Decimal('10'))
+
+    native.loop.run_until_complete(submit())
+    assert costs == [Decimal('101')]
+    assert native.owner.spot_outflow.projection.reserved() == Decimal('101')
+    assert native.transport.call.await_count == 2
+
+
+@pytest.mark.parametrize('native', ['101'], indirect=True)
 def test_wallet_recheck_counts_native_buy_once_between_dispatch_and_ack(native):
     scope = native.session.id, native.session.generation
     during_transport = []

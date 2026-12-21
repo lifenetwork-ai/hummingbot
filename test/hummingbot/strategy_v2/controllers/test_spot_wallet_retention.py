@@ -703,7 +703,13 @@ async def test_empty_id_needs_positive_unsent_evidence_and_complete_reservations
     record = next(r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal')
     assert record.scope == 'controller'
     expected = {'orphan': 'unmatched_orders', 'cap': 'collateral_unverified', 'duplicate': 'duplicate_executor'}
-    assert json.loads(ServiceFormatter('json', {}).format(record))['retention_denial'] == expected.get(case, 'order_identity')
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    assert payload['retention_denial'] == expected.get(case, 'order_identity')
+    assert payload['withdrawal_reasons'].split(',') == [payload['retention_denial']] * len(actions)
+    refs = json.loads(payload['message'].removeprefix('Spot withdrawal requested '))
+    assert len(refs) == len(actions)
+    if case == 'duplicate':
+        assert refs[0][2]  # The second report supplied the order reference.
 
 
 @pytest.mark.asyncio
@@ -1809,16 +1815,8 @@ async def test_inflight_buy_hold_is_counted_once_without_retaining_the_pending_o
     state = await ladder(monkeypatch, buys=5, skew=True)
     guard = committed_buy_guard(state, monkeypatch)
     owner = guard.owner
-    order = state.levels[0].order
+    order = pending_wallet_order(state, guard, 0)
     key = order.client_order_id
-    guard._recorded_creations.pop(key)
-    order.current_state = OrderState.PENDING_CREATE
-    order.exchange_order_id = None
-    order._local_submission_in_progress = True
-    task = asyncio.current_task()
-    owner.transport_tasks = {task: 1}
-    owner.submission_tasks = {task}
-    owner._submission_order_tasks[id(order)] = task
     reserved = guard.projection.reserved()
     guard.projection.net = Decimal(500) - reserved
     if case == 'fee_short':
@@ -1844,6 +1842,148 @@ async def test_inflight_buy_hold_is_counted_once_without_retaining_the_pending_o
     assert {a.executor_id for a in actions} == {level.executor.config.id for level in expected}
     assert guard.projection.reserved() == before
     assert not state.controller.create_actions_proposal()
+
+
+def pending_wallet_order(state, guard, index, *, local=False):
+    level = state.levels[index]
+    order, config = level.order, level.executor.config
+    owner, task = guard.owner, asyncio.current_task()
+    key = order.client_order_id
+    guard._recorded_creations.pop(key, None)
+    order.current_state = OrderState.PENDING_CREATE
+    order.exchange_order_id = None
+    order._local_submission_in_progress = True
+    owner._submission_order_tasks[id(order)] = task
+    owner.submission_tasks = {task}
+    owner.transport_tasks = {} if local else {task: 1}
+    owner.active_intents.add(key)
+    owner.intent_scopes[key] = ('session', 3)
+    if local:
+        order._managed_before_transport = True
+        order._local_quote_scope = (('session', 3), config.controller_id, config.id, config.level_id)
+        owner.sent_intents.discard(key)
+    else:
+        owner.sent_intents.add(key)
+    return order
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['covered', 'over_cap', 'terms', 'before_intent', 'before_intent_funded',
+                                  'wrong_session', 'lost_task', 'fill', 'lost_hold', 'fee_short'])
+async def test_local_buy_only_offsets_its_own_verified_hold(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    order = pending_wallet_order(state, guard, 0, local=True)
+    key = order.client_order_id
+    projection = guard.projection
+    projection.net = Decimal(500) - projection.reserved()
+    if case == 'over_cap':
+        projection.net += Decimal('.01')
+    elif case == 'terms':
+        projection.reservations[key].price -= Decimal('.01')
+    elif case in ('before_intent', 'before_intent_funded'):
+        guard.owner.active_intents.remove(key)
+        guard.orders.pop(key)
+        projection.reservations.pop(key)
+        projection.net = Decimal(500) - projection.reserved()
+        if case == 'before_intent_funded':
+            projection.net -= order.amount * order.price
+    elif case == 'lost_hold':
+        projection.reservations.pop(key)
+    elif case == 'wrong_session':
+        guard.owner.intent_scopes[key] = ('other', 3)
+    elif case == 'lost_task':
+        guard.owner._submission_order_tasks.clear()
+    elif case == 'fill':
+        projection.reservations[key].seen.add(('okx', key, 'late'))
+    reserved = projection.reserved()
+    row = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='9')
+    if case == 'fee_short':
+        row.update(availBal=str(reserved - Decimal('.01')), availEq=str(reserved - Decimal('.01')))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    stops = {action.executor_id for action in await state.run()}
+    peers = {level.executor.config.id for level in state.levels[1:5]}
+    if case in ('covered', 'before_intent_funded'):
+        assert not stops
+    else:
+        assert peers <= stops
+    assert projection.reserved() == reserved
+    assert not state.controller.create_actions_proposal()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['gap', 'equity_only', 'fee_missing', 'short', 'changed_cash', 'late_fill',
+                                  'lost_ack', 'expired', 'base_gap', 'base_unverified', 'peer_fee_missing'])
+async def test_sell_awaiting_ack_during_usdt_gap_needs_independent_base_proof(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    order = pending_wallet_order(state, guard, 5)
+    if case == 'fee_missing':
+        del order._cash_sell_reserved_base
+    elif case == 'peer_fee_missing':
+        del state.levels[6].order._cash_sell_reserved_base
+    elif case == 'base_gap':
+        state.rows[0] = dict(state.rows[0], availBal='999', availEq='999', frozenBal='.9')
+    elif case == 'short':
+        order._cash_sell_reserved_base = Decimal('.1001')
+        state.rows[0] = dict(state.rows[0], availBal='.5', availEq='.5', frozenBal='999.5')
+    signed = dict(state.rows[1], availBal='9999', availEq='9999')
+    await read_wallet(state.wallet, state.stamp + 125, state.rows[0], signed)
+    row = dict(signed, availBal='9990', availEq='9990', frozenBal='9.5')
+    if case == 'equity_only':
+        row = dict(signed, eq='10000.1', frozenBal='.1')
+    elif case == 'changed_cash':
+        row['cashBal'] = '9999.8'
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    if case in ('late_fill', 'expired', 'lost_ack', 'base_unverified'):
+        start = state.wallet.balance_faults['USDT'].received_ns
+        now = start + 299_000_000
+        use_wallet_clock(monkeypatch, lambda: now)
+        assert not await state.run()
+        assert not state.controller.create_actions_proposal()
+        if case == 'late_fill':
+            order.executed_amount_base = Decimal('.01')
+        elif case == 'lost_ack':
+            guard.owner.transport_tasks.clear()
+        elif case == 'base_unverified':
+            await state.dispute(frame_offset=250, availBal='999', availEq='999', frozenBal='.9')
+        else:
+            now = start + 300_000_000
+    stops = {a.executor_id for a in await state.run()}
+    if case in ('gap', 'equity_only'):
+        assert not stops
+    else:
+        assert state.levels[5].executor.config.id in stops
+    assert not state.controller.create_actions_proposal()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('service_first', [False, True])
+async def test_full_wallet_withdrawal_preserves_level_reasons(monkeypatch, caplog, service_first):
+    state = await ladder(monkeypatch, buys=10, skew=True)
+    c = state.controller
+    state.levels[0].executor.config.timestamp -= c.config.executor_refresh_time + 1
+    row = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='9')
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    if service_first:
+        host, _, _ = await setup_host()
+        host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                          request=SimpleNamespace(market_mode='spot'),
+                                          catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+        c.executors_info = [level.executor.executor_info for level in state.levels]
+        assert not host.mm_runtime_ready(controllers=[c])
+        await host._withdraw_unverified_quotes([c], halted=False)
+        assert not c.session_admitted
+    assert len(await state.run()) == 10
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    assert payload['scope'] == 'controller'
+    assert payload['retention_denial'] == 'no_verified_quotes'
+    assert payload['withdrawal_reasons'].split(',') == ['quote_refresh'] + ['quote_balance_unverified'] * 9
+    assert not c.create_actions_proposal()
 
 
 @pytest.mark.asyncio

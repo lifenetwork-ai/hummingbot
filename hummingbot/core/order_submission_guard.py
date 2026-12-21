@@ -213,13 +213,14 @@ def _spot_retention_owner(connector, session_id, generation):
     return owner
 
 
-def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notional):
+def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notional, *, local_entries=None):
     """Only the current owner can attest to the original funded Spot entries."""
     owner = _spot_retention_owner(connector, session_id, generation) if orders else None
     if owner is None or owner.spot_outflow is None:
         return None
     try:
-        return owner.spot_outflow.retained_buy_cost(connector, orders, (session_id, generation), buy_notional)
+        return owner.spot_outflow.retained_buy_cost(connector, orders, (session_id, generation), buy_notional,
+                                                    local_entries=local_entries)
     except (ValueError, ArithmeticError, TypeError, LookupError, AttributeError):
         return None
 

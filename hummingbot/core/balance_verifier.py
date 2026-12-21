@@ -39,6 +39,7 @@ class SpotRetentionProof(NamedTuple):
     deadline_ns: int
     can_wait_before_send: bool
     exact_cash_holds: bool
+    independent_sell_cover: bool
     quote_disputed: bool
     committed_buys_funded: bool
     sells_funded: bool
@@ -450,11 +451,18 @@ class BalanceVerifier:
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
             funded = 0 < buy_notional <= cost <= free
-        # Only proven local, unsent tasks may wait on the free-balance
-        # fallback. In-flight ACKs still require exact splits on both assets.
         can_wait = failure is None and sells_funded
         exact = can_wait and base_exact and (quote.trusted or (hold is not None and hold.exact))
+        # A USDT residual alone need not revoke a sent cash SELL. Require
+        # the same signed base row and enough free base to cover every
+        # outstanding debit again without counting frozen funds.
+        independent_sell_cover = (
+            can_wait and not exact and self.trusted and hold is not None and sell_costs_known and reserved_base > 0
+            and self.venue_ms is not None and self.snapshot.confirmed_times.get(self.asset) == self.venue_ms
+            and self.snapshot.spot_cash_gaps.get(self.asset) == 0
+            and reserved_base <= min(self.spendable(spot=True, require_cash=True), _amount(self.available_equity)))
         return SpotRetentionProof(min(deadlines), can_wait_before_send=can_wait, exact_cash_holds=exact,
+                                  independent_sell_cover=independent_sell_cover,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):

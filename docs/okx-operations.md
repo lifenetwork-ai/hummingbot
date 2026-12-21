@@ -623,11 +623,14 @@ signed reads must cover the entire BUY ladder again, including fees. A pending
 BUY cannot use this exception. A shortfall withdraws BUYs while independently
 funded Spot SELLs can remain within the original wait.
 
-When a BUY is awaiting its exchange ACK, the outflow projection already
-includes its reservation and fees. To assess the other, acknowledged BUYs,
-the controller counts this amount once if the active transport, session,
-native order and outstanding hold all match. This check cannot turn a
-pending BUY into a working order or release its reservation.
+The outflow projection includes a BUY reservation and fees as soon as
+intent admission reserves them. To assess the other, acknowledged BUYs,
+the controller counts that hold once, both before dispatch and while
+waiting for the exchange ACK. The active task, session, native order and
+hold must match. Before dispatch the task must also own the exact executor
+and level. A proposal without an intent still consumes its full budget.
+This check cannot turn a pending BUY into a working order or release its
+reservation.
 
 After a wallet withdrawal, managed OKX Spot controllers restore at most one
 level per side every 200 ms for two seconds from the first replacement batch.
@@ -653,6 +656,18 @@ or insufficient funds withdraws the SELLs. Independently funded BUYs can stay.
 Returning to a balanced split cannot erase a prior shortfall, extend the
 300 ms wait or allow an overlapping REST read to clear the dispute. New
 orders still require signed verification and the normal admission checks.
+
+A cash SELL already in flight can wait for its ACK during a USDT gap
+when the signed base row remains verified, its cash split is exact, and
+free base alone covers all SELL debits including fees. The original
+deadline still applies. This exception grants no permission to send.
+
+In `mm_spot_withdrawal`, `reason_code` identifies the trigger for the
+evaluation. Read `withdrawal_reasons` in the same order as the executor
+references in the message. A controller-wide withdrawal can include
+levels that already require refresh or violate the price policy. If
+verification fails before individual decisions are available, the log
+uses the controller's denial reason for every affected level.
 
 During a wallet recheck, a Spot level that reaches `executor_refresh_time`
 is withdrawn with reason `quote_refresh`. The controller keeps its full

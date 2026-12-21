@@ -1000,7 +1000,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             _, exposure_reason = self._checked_exposure()
         if unavailable or (exposure_reason and not (self.reduction_enabled and self.reduction_ready())):
             if not unavailable or self.processed_data.get('inventory_wait'):
-                actions = self._wallet_wait_actions()
+                actions = self._wallet_wait_actions(wait_for_account=not unavailable)
                 if actions is not None:
                     return actions
             self._reset_quote_diagnostics()
@@ -1142,7 +1142,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if denial:
             basis_unavailable = exposure is None and denial != 'readiness_unavailable'
             if basis_unavailable or self.processed_data.get('inventory_wait'):
-                actions = self._wallet_wait_actions()
+                actions = self._wallet_wait_actions(wait_for_account=basis_unavailable)
                 if actions is not None:
                     return actions
             self._reset_quote_diagnostics()
@@ -1370,7 +1370,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return result
 
     def spot_quote_retention(self):
-        """Plan withdrawals only. No disputed balance grants admission or offsets risk."""
+        """Return a complete plan (possibly keeping nothing), or None if proof failed."""
         self.processed_data.pop('retention_denial', None)
         self.processed_data.pop('retention_detail', None)
         self.processed_data.pop('wallet_fault_cause', None)
@@ -1411,6 +1411,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 reserved_sell += amount if debit is None else debit
 
             reserved_buys = []
+            local_buys = {}
             executors = tuple(self._spot_retention_executors())
             terminals = None
             retired = set()
@@ -1499,17 +1500,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 venue_ids.add(order.exchange_order_id)
                 if entry.side == TradeType.SELL:
                     reserve_sell(order, order.amount, local=entry.id in before_send)
-                elif order.current_state == OrderState.OPEN or entry.id in awaiting_ack:
-                    # A sent BUY already has a hold. Include it in the cost
-                    # reconciliation without treating it as an acknowledged quote.
+                elif order.current_state == OrderState.OPEN or entry.id in awaiting_ack or entry.id in before_send:
+                    # The intent can already hold funds before transport starts.
                     reserved_buys.append(order)
+                    if entry.id in before_send:
+                        local_buys[order.client_order_id] = entry
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
 
             def committed_cost():
                 if TradeType.BUY in filled_sides or not any(order.current_state == OrderState.OPEN for order in reserved_buys):
                     return None
-                return retained_spot_buy_cost(connector, reserved_buys, cfg.mm_session_id, cfg.mm_generation, buy_notional)
+                return retained_spot_buy_cost(connector, reserved_buys, cfg.mm_session_id, cfg.mm_generation,
+                                              buy_notional, local_entries=local_buys)
 
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known,
@@ -1527,16 +1530,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     withdrawals.setdefault(identity, 'quote_balance_unverified')
                 elif side == TradeType.SELL and not proof.sells_funded:
                     withdrawals.setdefault(identity, 'base_balance_unverified')
-                elif identity in awaiting_ack and not proof.exact_cash_holds:
+                elif (identity in awaiting_ack and not proof.exact_cash_holds
+                      and not (side == TradeType.SELL and proof.independent_sell_cover)):
                     withdrawals.setdefault(identity, 'pending_create')
             keep = resident.keys() - withdrawals.keys()
             if not keep:
+                # Preserve the per-level decision even on a full withdrawal.
                 causes = set(withdrawals.values())
+                denial = 'no_verified_quotes'
                 if causes == {'quote_policy'}:
-                    return reject('quote_policy')
-                if causes == {'quote_refresh'}:
-                    return reject('quote_refresh')
-                return reject('no_verified_quotes')
+                    denial = 'quote_policy'
+                elif causes == {'quote_refresh'}:
+                    denial = 'quote_refresh'
+                self.processed_data['retention_denial'] = denial
             return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
@@ -1556,7 +1562,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._executor_progress.set()
         return self.stop_quote_actions(retention=plan, reason='account_balance_unavailable')
 
-    def _wallet_wait_actions(self):
+    def _wallet_wait_actions(self, *, wait_for_account):
         # A signed read should wake the controller even if existing orders
         # must be withdrawn. Retention still needs independent funding proof.
         if self.config.connector_name == 'okx' and self._executor_progress is not None:
@@ -1564,9 +1570,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         plan = self.spot_quote_retention()
         if plan is None:
             return None
-        self._quote_retention_deadline_ns = plan.deadline_ns
         self._reset_quote_diagnostics()
         self._quote_reason('account_balance_unavailable')
+        if not plan.keep:
+            return self.stop_quote_actions(wait_for_account=wait_for_account, retention=plan,
+                                           reason='account_balance_unavailable')
+        self._quote_retention_deadline_ns = plan.deadline_ns
         return self.apply_spot_retention(plan)
 
     @admission_snapshot()
