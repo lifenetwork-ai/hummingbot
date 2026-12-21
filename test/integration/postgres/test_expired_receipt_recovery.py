@@ -72,6 +72,48 @@ def test_cold_recovery_consumes_only_correlated_rejection_receipt_atomically(man
     assert not context.store.read()['recovery_state'].get('halt')
 
 
+@pytest.mark.parametrize('prepared', [False, True], ids=['rejection', 'prepared'])
+@pytest.mark.parametrize('source', ['live', 'checkpoint', 'intent'])
+def test_cold_recovery_cannot_erase_unapplied_venue_proof(managed_native, prepared, source):
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+    from hummingbot.core.okx_fill_proof import order_evidence
+    from hummingbot.core.order_submission_guard import SubmissionBlocked
+    from hummingbot.model.market_state import MarketState
+
+    context, exchange, recorder, transport = managed_native
+    identity = 'auto-order'
+    live = exchange.in_flight_orders[identity]
+    order = live if source == 'live' else InFlightOrder.from_json(live.to_json())
+    # The status was read, but verification was interrupted before applying it.
+    order_evidence(order).observe(dict(ordId='venue', uTime='1700000001000'), OrderState.OPEN, Decimal(0))
+    assert not order.exchange_order_id and not order.order_fills
+    with context.manager.get_new_session() as db, db.begin():
+        attempt = db.get(SubmissionAttempt, identity)
+        if prepared:
+            attempt.state = 'prepared'
+            attempt.payload_hash = attempt.deadline_ms = attempt.receipt = None
+        else:
+            attempt.receipt = receipt()
+        if source == 'intent':
+            attempt.context = dict(attempt.context, order=order.to_json())
+        if source == 'checkpoint':
+            saved = db.query(MarketState).filter_by(market=exchange.display_name).one()
+            saved.saved_state = {**saved.saved_state, identity: order.to_json()}
+        before = deepcopy((attempt.state, attempt.receipt, attempt.context))
+    core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
+    with pytest.raises((SubmissionBlocked, ValueError), match='recovery_order_identity_mismatch|conflicts with'):
+        context.loop.run_until_complete(context.owner.automatic_recovery.restore(core))
+    with context.manager.get_new_session() as db:
+        attempt = db.get(SubmissionAttempt, identity)
+        assert (attempt.state, attempt.receipt, attempt.context) == before
+        assert db.get(Order, identity).creation_pending
+        if source == 'checkpoint':
+            saved = db.query(MarketState).filter_by(market=exchange.display_name).one()
+            assert saved.saved_state[identity] == order.to_json()
+    assert live is exchange.in_flight_orders[identity]
+    assert transport.call.await_count == 1
+
+
 def test_cold_recovery_reads_one_binding_cohort_then_rechecks_each_rejection(managed_native):
     context, exchange, recorder, _ = managed_native
     with context.engine.begin() as db:

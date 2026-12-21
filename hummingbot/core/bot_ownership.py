@@ -1585,11 +1585,6 @@ class BotOwnership:
             except Exception:
                 self.require_recovery('Automatic order reconciliation could not be recorded durably.')
                 return True
-        if order.client_order_id not in self.sent_intents and not order.exchange_order_id:
-            # This hook runs only in this process's create coroutine. Retain
-            # positive no-transport evidence even if a later cancel-not-found
-            # acknowledgement changes FAILED to CANCELED in the tracker.
-            self.unsent_rejections[order.client_order_id] = order
         if order.client_order_id in self.sent_intents:
             try:
                 if self.automatic_recovery.pause(order.client_order_id):
@@ -1602,7 +1597,10 @@ class BotOwnership:
             # tracker able to consume a late create/fill instead of emitting a
             # false failure event (and prompting an executor retry).
             return True
-        elif order.client_order_id in self.active_intents:
+        if not no_ack_or_fill(order):
+            self.require_recovery(UNSENT_INTENT_HALT)
+            return True
+        if order.client_order_id in self.active_intents:
             # No transport attempt passed the final gate in this process. It is
             # safe to reject that local intent, if this process still owns the DB.
             try:
@@ -1614,6 +1612,10 @@ class BotOwnership:
             except Exception as error:
                 self._log_unsent_rejection_failure(order.client_order_id, error)
                 self.require_recovery(UNSENT_INTENT_HALT)
+                return True
+        # Retain proof only after a durable intent, if any, was retired.
+        # A later cancel-not-found can change FAILED to CANCELED.
+        self.unsent_rejections[order.client_order_id] = order
         return False
 
     @staticmethod

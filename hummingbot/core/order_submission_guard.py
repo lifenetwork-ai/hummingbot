@@ -19,6 +19,7 @@ from hummingbot.core.admission_snapshot import (  # noqa: F401
     current_dispatch_order,
 )
 from hummingbot.core.balance_verifier import BalanceVerifier
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import trace_runtime
 
 _guard = None
@@ -205,7 +206,13 @@ def recovery_polls_order(connector, order):
 
 
 def no_ack_or_fill(order):
-    return (not order.exchange_order_id and not order.order_fills
+    """Include proof received before tracker application, without creating evidence."""
+    evidence = getattr(order, '_recovery_evidence', None)
+    return (getattr(order, 'current_state', None) not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED, OrderState.FILLED)
+            and order.exchange_order_id is None and not order.order_fills
+            and not getattr(order, 'last_venue_update_ms', None)
+            and not getattr(order, '_managed_terminal_proved', False)
+            and (evidence is None or not evidence.has_observation)
             and order.executed_amount_base == 0 and order.executed_amount_quote == 0)
 
 

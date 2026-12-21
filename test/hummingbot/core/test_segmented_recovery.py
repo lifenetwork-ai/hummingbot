@@ -193,7 +193,8 @@ async def test_next_venue_page_overlaps_local_verification_without_advancing_pro
 
 
 @pytest.mark.asyncio
-async def test_uncommitted_recovery_pages_replay_after_interruption(monkeypatch):
+@pytest.mark.parametrize('failure', [TimeoutError, asyncio.CancelledError, ValueError])
+async def test_transient_page_loss_saves_only_checked_prefix_and_cancellation_replays(monkeypatch, failure):
     from hummingbot.core.segmented_recovery import verify_segment
 
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
@@ -203,13 +204,15 @@ async def test_uncommitted_recovery_pages_replay_after_interruption(monkeypatch)
 
     async def interrupt(**kwargs):
         if kwargs.get('params', {}).get('after') == '102':
-            raise TimeoutError('second page reply lost')
+            raise failure('second page reply lost')
         return await original(**kwargs)
 
     monkeypatch.setattr(venue, '_api_get', interrupt)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(failure):
         await verify_segment(data, {'okx': venue}, venue.lookup, None, evidence.save, write_pages=4)
-    assert evidence.progress['pages'] == 0 and not evidence.identities
+    saved = int(failure is TimeoutError)
+    assert evidence.progress['pages'] == saved and len(evidence.identities) == 100 * saved
+    assert evidence.progress['verified'] is False
     monkeypatch.setattr(venue, '_api_get', original)
     result = await verify_segment(data, {'okx': venue}, venue.lookup, evidence.progress, evidence.save, write_pages=4)
     assert result['verified'] and len(evidence.identities) == 402

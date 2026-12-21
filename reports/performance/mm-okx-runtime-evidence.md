@@ -1,4 +1,4 @@
-# OKX position freshness and wallet replay
+# OKX positions, wallet evidence and order recovery
 
 2026-12-21 · [Implementation checklist](../../docs/plans/MM_OKX_RUNTIME_OPTIMIZATION_TDD_PLAN.md)
 
@@ -117,6 +117,76 @@ python scripts/test_postgres.py \
   test/integration/postgres/test_spot_outflow.py \
   test/integration/postgres/test_send_gate_progress.py \
   test/integration/postgres/test_mm_joint_send_readiness.py
+```
+
+## Phase 3 — Order evidence through retry and restart
+
+Before the change, six cold recovery cases could retire a prepared order or
+accept a rejection even though a signed status was waiting for application.
+The contradictory status could be in memory, the original intent or the
+saved tracker. Three synchronous failure cases also exposed premature release,
+including a durable send marker missing from memory.
+
+The rejection path now checks the live order and serialized proof before
+removing a reservation. A pending local cancel is allowed only in the saved
+tracker. A signed observation, unresolved conflict, venue ID, ACK or fill
+prevents a local rejection. A prepared order also needs a fenced check of
+the persisted send marker and fills. Operator confirmation, Stop and
+drawdown still have their own authority checks.
+
+The [interrupted proof replay](../../test/hummingbot/connector/okx_lifecycle_replay.py)
+and [order history tests](../../test/hummingbot/cli/test_automatic_recovery_proof.py)
+cover Spot BUY and SELL and opening and closing LONG and SHORT. They simulate
+OKX replies and round-trip the tracker through JSON. After a status timeout,
+an incomplete fill list keeps the order unresolved. Restoring the missing
+execution applies it once, even with a duplicate after restart.
+PostgreSQL tests exercise the shared send, receipt, fill and terminal
+boundaries, including process death and lost commit replies. Those physical
+faults run on representative orders. The six-way matrix runs at the proof
+and tracker layers.
+
+### Work repeated after interruption
+
+The [PostgreSQL retry test](../../test/integration/postgres/test_segmented_recovery.py)
+uses 301 orders with one fill each, 100 rows per page and two mandatory
+history scans. A timeout on page four used to discard three verified pages.
+On a transient GET error the worker now saves the verified prefix and cursor
+in one fenced transaction before propagating the error. Cancellation and
+invalid data do not trigger this write. A partial result cannot authorize
+recovery. The next attempt rechecks the account, checkpoint and venue
+boundaries. Ledger hash and positions must still match after publication.
+
+| Fault | Fills retained | Page attempts | SQL lookup rows | Rows/order | Mock GET ms | Lookup ms | Proof writes ms | Publish ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Page four timeout, before | 0 | 12 | 902 | 3.00 | 1.27 | 115.66 | 56.71 | 30.36 |
+| Page four timeout, after | 300 | 9 | 602 | 2.00 | 0.89 | 76.65 | 60.77 | 29.40 |
+| Storage timeout before commit | 0 | 12 | 903 | 3.00 | 2.10 | 129.60 | 56.94 | 28.12 |
+| Storage timeout after commit | 301 | 8 | 602 | 2.00 | 1.05 | 84.73 | 60.11 | 25.18 |
+
+Page attempts include the failed request. SQL rows count matched fills
+returned to the verifier. Each run scheduled the same 2 s backoff and the
+fixture advanced the retry clock. Times are sums per operation in one local
+run and can overlap. The regression checks assert work counts and outcomes.
+Network latency and end-to-end Demo recovery time remain unmeasured.
+
+### Local verification
+
+The focused Python run passed 6,092 tests and 23 subtests with eight
+warnings. All 2,048 lifecycle sequences passed from seed 0. Each connector
+passed all 982 wallet timing cases. Four disjoint groups on disposable
+PostgreSQL databases passed 873 tests, with six warnings per run.
+
+| PostgreSQL group | Passed |
+| --- | ---: |
+| Supervised recovery, checkpoint and segmented proof | 318 |
+| Ownership, expired receipts and send gate | 347 |
+| Automatic recovery, scoped faults, reductions and startup visibility | 186 |
+| Process death and unknown commit outcomes | 22 |
+
+```sh
+make test-okx-replay
+python scripts/test_postgres.py test/integration/postgres/test_segmented_recovery.py \
+  -k test_retry_work_per_order_after_last_page_timeout --log-cli-level=INFO
 ```
 
 The local checks do not qualify a release. Paired latency probes, complete CI,

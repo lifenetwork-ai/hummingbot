@@ -1,6 +1,6 @@
 # OKX market making runtime optimization — implementation plan and checklist
 
-2026-12-21 · Starting point `dev` at `557d68a5a` · Phases 1 and 2 verified locally, release checks open
+2026-12-21 · Starting point `dev` at `557d68a5a` · Phases 1–3 verified locally, release checks open
 
 Branch `fix/okx-runtime-evidence-latency` · [Demo observations and local verification](../../reports/performance/mm-okx-runtime-evidence.md)
 
@@ -132,7 +132,7 @@ See [Phase 2 measurements and test scope](../../reports/performance/mm-okx-runti
 
 ## 3. P1 — Use consistent order proof through retry and restart
 
-- [ ] **Red.** Extend the [lifecycle replay](../../test/hummingbot/connector/okx_lifecycle_replay.py)
+- [x] **Red.** Extend the [lifecycle replay](../../test/hummingbot/connector/okx_lifecycle_replay.py)
   and persist failing seeds. Run Spot BUY/SELL and Perpetual LONG/SHORT
   OPEN/CLOSE through each applicable case below. Interrupt before and after
   the send marker, HTTP write, receipt, fill commit and terminal commit.
@@ -146,21 +146,26 @@ See [Phase 2 measurements and test scope](../../reports/performance/mm-okx-runti
 | DB commit reply lost, process killed or ownership changed | Read durable state under the new authority before any further effect |
 | Multiple unresolved orders, stale evidence on one | Keep that reservation and enforce existing account and batch restrictions |
 
-- [ ] **Green.** Compare the decisions in [automatic recovery](../../hummingbot/core/automatic_recovery.py),
+- [x] **Green.** Compare the decisions in [automatic recovery](../../hummingbot/core/automatic_recovery.py),
   [startup](../../hummingbot/core/startup_order_reconciliation.py) and
   [supervised checks](../../hummingbot/core/recovery_uncertain.py).
   Reuse the existing order terms, receipt and fill validators for common
   facts. Keep permission to resume, operator confirmation and risk latches
   explicit at each boundary. Preserve prior proof when a retry returns less data.
-- [ ] **Verify.** Assert ledger and DB equality after retry, restart and
+- [x] **Verify.** Assert ledger and DB equality after retry, restart and
   handoff. Missing evidence keeps new risk blocked. Complete proof must
   restore eligible quoting without duplicate effects. Test Stop during
   recovery and a drawdown HALT that technical recovery cannot clear.
-- [ ] **Measure.** Time signed reads, retry backoff, durable proof and
+- [x] **Measure.** Time signed reads, retry backoff, durable proof and
   publication separately. On a failed page or DB timeout, verify which
   completed checks can be reused under the same account and checkpoint.
   Invalidate reuse on changed bindings, fills or verification boundaries.
   Count repeated pages and SQL rows read per resolved order.
+
+See [Phase 3 measurements and test scope](../../reports/performance/mm-okx-runtime-evidence.md#phase-3--order-evidence-through-retry-and-restart).
+All six order directions run through simulated proof and tracker replay.
+The PostgreSQL fault tests exercise the shared persistence boundaries on
+representative orders. Packaged E2E and live latency checks remain open.
 
 ## 4. P2 — Shorten measured quote, SQL and engine waits
 

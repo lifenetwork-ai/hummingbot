@@ -1,5 +1,7 @@
 """Durable paged evidence is never authority until both scans commit fully."""
 import asyncio
+import logging
+import time
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -227,6 +229,92 @@ async def test_partial_proof_cannot_be_promoted_by_forged_verified_result(recove
     with pytest.raises(ControlConflict):
         store.finish_check(owner, row, data, [], dict(verified=True, scope='verified_checkpoint'), blockers=[])
     assert owner.check_owner()['recovery_state']['halt'] and evidence_count(store) == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['venue', 'before_commit', 'after_commit'])
+async def test_retry_work_per_order_after_last_page_timeout(recovering, monkeypatch, fault):
+    """Measure work at the production batch size. Only a committed prefix survives."""
+    from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    store, owner = recovering
+    size = 301
+    row, data, venue = begin(store, owner, size)
+    before = data['ledger_hash'], data['positions']
+    read, lookup, save = venue._api_get, store.checkpoint_fill_rows, store.save_proof_progress
+    pages, rows = [], []
+    elapsed = dict(venue=0., lookup=0., commit=0.)
+    interrupted = False
+
+    async def measured_read(**kwargs):
+        nonlocal interrupted
+        started = time.perf_counter()
+        try:
+            params = kwargs['params']
+            if params.get('limit') == '100' and 'end' in params:
+                pages.append(params.get('after'))
+                if fault == 'venue' and len(pages) == 4:
+                    interrupted = True
+                    raise TimeoutError('last page unavailable')
+            return await read(**kwargs)
+        finally:
+            elapsed['venue'] += time.perf_counter() - started
+
+    def measured_lookup(keys, watermark):
+        started = time.perf_counter()
+        result = lookup(keys, watermark)
+        elapsed['lookup'] += time.perf_counter() - started
+        rows.append(len(result))
+        return result
+
+    def measured_save(owner, row, data, previous, current, entries):
+        nonlocal interrupted
+        started = time.perf_counter()
+        try:
+            if entries and not interrupted and fault != 'venue':
+                interrupted = True
+                if fault == 'after_commit':
+                    save(owner, row, data, previous, current, entries)
+                raise PoolTimeout('storage interrupted')
+            return save(owner, row, data, previous, current, entries)
+        finally:
+            elapsed['commit'] += time.perf_counter() - started
+
+    monkeypatch.setattr(venue, '_api_get', measured_read)
+    monkeypatch.setattr(store, 'checkpoint_fill_rows', measured_lookup)
+    monkeypatch.setattr(store, 'save_proof_progress', measured_save)
+    with pytest.raises(TimeoutError if fault == 'venue' else PoolTimeout):
+        await segment(store, owner, row, data, venue, write_pages=PROOF_WRITE_PAGES)
+    assert interrupted and owner.check_owner()['recovery_state']['halt']
+    checkpoint = store.get(row['id'])
+    assert not checkpoint['result']['can_recover']
+    retained = evidence_count(store)
+    store.defer_proof(owner, row, 'recovery_check_unavailable',
+                      stage='waiting_for_exchange' if fault == 'venue' else 'waiting_for_storage')
+    waiting = store.get(row['id'])
+    elapsed['backoff'] = (datetime.fromisoformat(waiting['result']['verification']['next_retry_at'])
+                          - waiting['updated_at']).total_seconds()
+    assert elapsed['backoff'] == 2
+    # Advance only the disposable receipt's retry time, as in the contention tests.
+    report = waiting['result']
+    report['_private']['retry_at'] = datetime.fromtimestamp(0, timezone.utc).isoformat()
+    with store.engine.begin() as db:
+        db.execute(update(AdminCommand).where(AdminCommand.id == row['id']).values(result=report))
+    retry = store.claim(owner)
+    assert retry['id'] == row['id']
+    proof = await segment(store, owner, retry, store.snapshot(), venue, write_pages=PROOF_WRITE_PAGES)
+    assert proof['verified'] and evidence_count(store) == 2 * size
+    started = time.perf_counter()
+    store.finish_check(owner, retry, data, [], proof, blockers=[])
+    elapsed['publish'] = time.perf_counter() - started
+    after = store.snapshot()
+    assert (after['ledger_hash'], after['positions']) == before
+    assert store.get(row['id'])['status'] == 'succeeded' and evidence_count(store) == 0
+    logging.info('Recovery retry %s orders=%s pages=%s rows=%s seconds=%s', fault, size, len(pages), sum(rows), elapsed)
+    assert retained == {'venue': 300, 'before_commit': 0, 'after_commit': size}[fault]
+    assert len(pages) == {'venue': 9, 'before_commit': 12, 'after_commit': 8}[fault]
+    assert sum(rows) == size * (3 if fault == 'before_commit' else 2)
 
 
 @pytest.mark.asyncio
