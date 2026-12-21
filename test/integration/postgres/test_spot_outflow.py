@@ -436,8 +436,12 @@ def test_slow_terminal_proof_does_not_delay_sibling_commit(owned, terminal_buys)
 
 
 def historical_fill(context, identity="old", timestamp=None, fee=".1"):
-    stamp = int(time.time() * 1000) - 1 if timestamp is None else timestamp
     with context.manager.get_new_session() as session, session.begin():
+        # Reconstruction uses the database clock. Host clock skew can
+        # otherwise put this historical fill in the future-risk bucket.
+        stamp = timestamp
+        if stamp is None:
+            stamp = int(session.scalar(text("SELECT EXTRACT(EPOCH FROM clock_timestamp()) * 1000"))) - 1
         session.add(Order(id=identity, config_file_path="life_mm_profiles.yaml", strategy="v2", market="okx", symbol="LIFE-USDT",
                           base_asset="LIFE", quote_asset="USDT", creation_timestamp=stamp, order_type="LIMIT_MAKER",
                           amount=Decimal("1"), price=Decimal("10"), last_status="BuyOrderCompleted", last_update_timestamp=stamp,

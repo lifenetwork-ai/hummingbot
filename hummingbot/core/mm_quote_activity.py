@@ -2,7 +2,7 @@
 import math
 import re
 
-from hummingbot.core.mm_readiness import MM_READINESS_REASONS
+from hummingbot.core.mm_readiness import MM_READINESS_REASONS, PENDING_QUOTE_REASONS
 
 REASONS = {
     'insufficient_quote_balance': 'Available USDT does not cover the proposed order. Check balances and open-order reservations.',
@@ -33,6 +33,7 @@ REASONS = {
     'candles_unavailable': 'Recent completed candles are unavailable. The configured fallback or wait policy applies.',
     'active_executor': 'An existing order task is handling this price level.',
     'cooldown': 'The configured cooldown is still active.',
+    'wallet_requote_wait': 'The controller is restoring price levels gradually after a balance recheck.',
     'account_balance_unavailable': 'Available account balances cannot be confirmed.',
     'proposal_evaluation_unavailable': 'The latest proposal could not be evaluated.',
     'session_not_admitted': 'The session is waiting for trading admission.',
@@ -76,11 +77,11 @@ def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta
         stage, source = 'cancel_confirmation', 'order_tracker'
     elif pending.get('submission_pending', 0) > 0:
         stage, source = 'submission_pending', 'order_tracker'
-    elif set(codes) - {'active_executor', 'cooldown', 'quote_reason_unavailable', 'proposal_pending_confirmation'}:
+    elif set(codes) - PENDING_QUOTE_REASONS - {'quote_reason_unavailable'}:
         stage, source = 'trading_conditions', 'controller_observation'
     elif observation.get('awaiting_executor_report') is True:
         stage, source = 'executor_report', 'executor_event'
-    elif 'cooldown' in codes:
+    elif 'cooldown' in codes or 'wallet_requote_wait' in codes:
         stage, source = 'cooldown', 'controller_observation'
     elif 'active_executor' in codes:
         stage, source = 'executor_activity', 'controller_observation'
@@ -108,7 +109,7 @@ def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta
         else:
             action = 'Check the reported trading condition and service incidents; contact support if unresolved.'
     else:
-        action = guidance[stage]
+        action = REASONS['wallet_requote_wait'] if stage == 'cooldown' and 'wallet_requote_wait' in codes else guidance[stage]
     if stage not in ('trading_conditions', 'cooldown') and warning_seconds > 0 and seconds >= warning_seconds:
         action = 'Contact support with service incidents and order details; this observed wait exceeded the warning interval.'
     error = proposal.get('error_type') if fresh and 'proposal_evaluation_unavailable' in codes else None
@@ -153,7 +154,7 @@ def quote_activity(observation, *, now, previous, delta, continuous, monitoring,
         else:
             if not codes:
                 codes = ['proposal_pending_confirmation' if proposed else 'quote_reason_unavailable']
-            state = 'pending' if set(codes) <= {'active_executor', 'cooldown', 'proposal_pending_confirmation'} else 'blocked'
+            state = 'pending' if set(codes) <= PENDING_QUOTE_REASONS else 'blocked'
             detail = ' '.join(REASONS.get(code, 'Waiting for required market data or guard conditions.') for code in codes)
         diagnosis = None
         if monitoring and not count:

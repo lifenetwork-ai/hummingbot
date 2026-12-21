@@ -623,6 +623,21 @@ signed reads must cover the entire BUY ladder again, including fees. A pending
 BUY cannot use this exception. A shortfall withdraws BUYs while independently
 funded Spot SELLs can remain within the original wait.
 
+When a BUY is awaiting its exchange ACK, the outflow projection already
+includes its reservation and fees. To assess the other, acknowledged BUYs,
+the controller counts this amount once if the active transport, session,
+native order and outstanding hold all match. This check cannot turn a
+pending BUY into a working order or release its reservation.
+
+After a wallet withdrawal, managed OKX Spot controllers restore at most one
+level per side every 200 ms for two seconds from the first replacement batch.
+This gives both sides a chance to quote before rebuilding depth. Repeated
+withdrawals of the same level at the same price within five seconds delay
+that price by 0.5 s, then 1 s, then at most 2 s. A new price can still use
+the next available turn. The dashboard reports `wallet_requote_wait` during
+these delays. Each turn recomputes the quote and runs the normal admission
+checks. Cancellations and fill processing continue throughout.
+
 Available plus frozen USDT may fall short of total cash by a varying amount.
 `wallet_cash_gap_match` reports whether this difference matches the signed row.
 The difference contributes nothing to spendable funds. If a gap occurred, even

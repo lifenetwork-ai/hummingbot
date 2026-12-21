@@ -1801,3 +1801,186 @@ async def test_overstated_base_cannot_back_sell_at_first_dispute(monkeypatch, so
                         frozenBal='1.01' if source == 'private' else '1')
     actions = await state.run()
     assert {a.executor_id for a in actions} == {level.executor.config.id for level in state.levels[5:]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['covered', 'fee_short', 'changed_terms', 'wrong_session', 'lost_ack', 'late_fill', 'over_cap'])
+async def test_inflight_buy_hold_is_counted_once_without_retaining_the_pending_order(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    owner = guard.owner
+    order = state.levels[0].order
+    key = order.client_order_id
+    guard._recorded_creations.pop(key)
+    order.current_state = OrderState.PENDING_CREATE
+    order.exchange_order_id = None
+    order._local_submission_in_progress = True
+    task = asyncio.current_task()
+    owner.transport_tasks = {task: 1}
+    owner.submission_tasks = {task}
+    owner._submission_order_tasks[id(order)] = task
+    reserved = guard.projection.reserved()
+    guard.projection.net = Decimal(500) - reserved
+    if case == 'fee_short':
+        free = reserved - Decimal('.01')
+    else:
+        free = reserved
+    if case == 'wrong_session':
+        owner.intent_scopes[key] = ('old', 3)
+    elif case == 'changed_terms':
+        guard.projection.reservations[key].price -= Decimal('.01')
+    elif case == 'lost_ack':
+        owner.transport_tasks.clear()
+    elif case == 'late_fill':
+        guard.projection.reservations[key].seen.add(('okx', key, 'late'))
+    elif case == 'over_cap':
+        guard.projection.net += Decimal('.01')
+    before = guard.projection.reserved()
+    row = dict(state.rows[1], availBal=str(free), availEq=str(free), frozenBal=str(10000 - free))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    actions = await state.run()
+    expected = state.levels[:1 if case == 'covered' else 5]
+    assert {a.executor_id for a in actions} == {level.executor.config.id for level in expected}
+    assert guard.projection.reserved() == before
+    assert not state.controller.create_actions_proposal()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('read_delay_ns', [10_000_000, 3_000_000_000])
+async def test_wallet_rebuild_stages_depth_across_publications_and_resumes_after_quiet_period(monkeypatch, read_delay_ns):
+    state = await ladder(monkeypatch, buys=5)
+    now = time.monotonic_ns()
+    use_wallet_clock(monkeypatch, lambda: now)
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 190),
+                                                    details=[dict(state.rows[1], availBal='9900', availEq='9900')]))
+    await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='2')
+    assert len(await state.run()) == 10
+    state.connector.in_flight_orders.clear()
+    state.levels.clear()
+    assert not await state.run()
+    now += read_delay_ns
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+    state.sync()
+    actions = await state.run()
+    assert sorted(a.executor_config.side.name for a in actions) == ['BUY', 'SELL']
+    assert state.controller._requote.wake_ns == now + 200_000_000
+    assert not await state.run()
+    now += 200_000_000
+    assert len(await state.run()) == 2
+    now += 2_000_000_000
+    await read_wallet(state.wallet, state.stamp + 400, *state.rows)
+    state.sync()
+    assert len(await state.run()) > 2
+
+
+@pytest.mark.asyncio
+async def test_repeated_wallet_withdrawal_delays_identical_buy_but_still_checks_fresh_funds(monkeypatch):
+    state = await ladder(monkeypatch, buys=1)
+    c = state.controller
+    first = state.levels[0]
+    first.order.price = first.executor.config.entry_price = c.get_price_and_amount('buy_0')[0]
+    now = time.monotonic_ns()
+    use_wallet_clock(monkeypatch, lambda: now)
+    locked = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10')
+    for attempt in range(2):
+        level = state.levels[0]
+        offset = 200 + 200 * attempt
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[locked]))
+        state.sync()
+        assert [a.executor_id for a in await state.run()] == [level.executor.config.id]
+        level.order.current_state = OrderState.CANCELED
+        del state.connector.in_flight_orders[level.order.client_order_id]
+        state.levels.pop(0)
+        now += 10_000_000
+        await read_wallet(state.wallet, state.stamp + offset + 50, *state.rows)
+        state.sync()
+        buys = [a.executor_config for a in await state.run() if a.executor_config.side == TradeType.BUY]
+        if not attempt:
+            config, = buys
+            assert config.entry_price == first.order.price
+            config.controller_id = c.config.id
+            replacement = seed_lifecycle(monkeypatch, c, config)
+            state.connector.in_flight_orders[replacement.order.client_order_id] = replacement.order
+            state.levels.insert(0, replacement)
+            now += 250_000_000
+    assert not buys
+    assert 'wallet_requote_wait' in c.quote_diagnostics['reasons']['BUY']
+    now += 600_000_000
+    await read_wallet(state.wallet, state.stamp + 500, state.rows[0], cash('USDT', 0, state.stamp + 500))
+    state.sync()
+    assert not any(isinstance(a, CreateExecutorAction) and a.executor_config.side == TradeType.BUY for a in await state.run())
+    await read_wallet(state.wallet, state.stamp + 600, state.rows[0], cash('USDT', 10000, state.stamp + 600))
+    state.sync()
+    assert any(a.executor_config.side == TradeType.BUY for a in await state.run())
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_repeated_wallet_withdrawal_backoff_is_bounded_and_specific_to_the_same_tick(side):
+    from hummingbot.strategy_v2.utils.mm_admission import SpotRequotePacing
+
+    pacing = SpotRequotePacing()
+    config = SimpleNamespace(side=side, level_id=f'{side.name.lower()}_0', entry_price=Decimal('101'))
+    now = 0
+    for delay_ms in (0, 500, 1000, 2000, 2000):
+        pacing.withdrawn(config, now)
+        deadline = now + delay_ms * 1_000_000
+        if delay_ms:
+            assert pacing.waiting(config, deadline - 1)
+            changed = SimpleNamespace(**{**vars(config), 'entry_price': Decimal('102')})
+            assert not pacing.waiting(changed, now)
+        assert not pacing.waiting(config, deadline)
+        now = deadline + 1
+    now += 5_000_000_000
+    pacing.withdrawn(config, now)
+    assert not pacing.waiting(config, now)
+
+
+@pytest.mark.asyncio
+async def test_wallet_withdrawal_still_stops_an_executor_without_level_metadata(monkeypatch):
+    state = await ladder(monkeypatch)
+    c = state.controller
+    row = c.executors_info[0].model_copy(update={'config': SimpleNamespace(side=TradeType.SELL)})
+    c.executors_info = [row]
+    actions = c.stop_quote_actions(reason='account_balance_unavailable')
+    assert [a.executor_id for a in actions] == [row.id]
+
+
+@pytest.mark.asyncio
+async def test_wallet_rebuild_restores_all_twenty_levels_without_duplicates(monkeypatch):
+    state = await ladder(monkeypatch, buys=10)
+    now = time.monotonic_ns()
+    started_ns = now
+    wall = time.time()
+    monkeypatch.setattr(time, 'time', lambda: wall + (now - started_ns) / 1e9)
+    use_wallet_clock(monkeypatch, lambda: now)
+    row = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='10')
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    assert len(await state.run()) == 10
+    state.connector.in_flight_orders.clear()
+    state.levels.clear()
+    placed = set()
+    for tick in range(10):
+        now += 200_000_000
+        await read_wallet(state.wallet, state.stamp + 300 + tick * 200, *state.rows)
+        state.sync()
+        actions = await state.run()
+        assert len(actions) == 2
+        assert {a.executor_config.side for a in actions} == {TradeType.BUY, TradeType.SELL}
+        for action in actions:
+            config = action.executor_config
+            assert config.level_id not in placed
+            placed.add(config.level_id)
+            config.controller_id = state.controller.config.id
+            level = seed_lifecycle(monkeypatch, state.controller, config)
+            order = level.order
+            order.client_order_id = config.level_id
+            order.exchange_order_id = 'venue-' + config.level_id
+            level.executor._open_order = TrackedOrder(order.client_order_id)
+            level.executor._open_order.order = order
+            state.connector.in_flight_orders[order.client_order_id] = order
+            state.levels.append(level)
+        # An immediate executor publication must not start the next batch.
+        assert not await state.run()
+    assert len(placed) == 20

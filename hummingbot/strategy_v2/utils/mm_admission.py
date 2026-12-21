@@ -9,6 +9,61 @@ from hummingbot.core.order_submission_guard import admission_balance
 ZERO = Decimal(0)
 
 
+class SpotRequotePacing:
+    """Slow down replenishment after wallet withdrawals, never stops or final checks."""
+
+    INTERVAL_NS = 200_000_000
+    REBUILD_NS = 2_000_000_000
+    REPEAT_WINDOW_NS = 5_000_000_000
+
+    def __init__(self):
+        self._history = {}
+        self._next_side = {}
+        self._until = 0
+        self.wake_ns = None
+
+    def withdrawn(self, config, now):
+        # Missing quote metadata must never prevent a stop.
+        level = getattr(config, 'level_id', None)
+        price = getattr(config, 'entry_price', None)
+        if not isinstance(level, str) or not level or not isinstance(price, Decimal) or not price.is_finite():
+            return
+        # One record per ladder level. Small inventory changes must not
+        # turn the same price into an immediately eligible replacement.
+        last = self._history.get(level)
+        delay = 0
+        if last and last[0] == price and now - last[1] < self.REPEAT_WINDOW_NS:
+            delay = min(self.REBUILD_NS, max(500_000_000, last[2] * 2))
+        self._history[level] = (price, now, delay)
+        # A slow signed read or cancellation must not use up the pacing
+        # window before the first replacement can even be queued.
+        self._until = None
+
+    def rebuilding(self, now):
+        return self._until is None or now < self._until
+
+    def _wake_at(self, deadline):
+        if self.wake_ns is None or deadline < self.wake_ns:
+            self.wake_ns = deadline
+
+    def waiting(self, config, now):
+        deadline = self._next_side.get(config.side, 0)
+        last = self._history.get(config.level_id)
+        if last and last[0] == config.entry_price:
+            deadline = max(deadline, last[1] + last[2])
+        if deadline <= now:
+            return False
+        self._wake_at(deadline)
+        return True
+
+    def queued(self, side, now):
+        # Only a successful queue handoff consumes a turn.
+        if self._until is None:
+            self._until = now + self.REBUILD_NS
+        self._next_side[side] = now + self.INTERVAL_NS
+        self._wake_at(self._next_side[side])
+
+
 def available_quote(connector, *, spot=None, connectors=None):
     if spot is None:
         spot = getattr(connector, 'name', None) == 'okx'

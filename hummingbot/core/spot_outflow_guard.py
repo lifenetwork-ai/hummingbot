@@ -18,7 +18,12 @@ from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.engine_diagnostics import observe_spot_buy_outflow
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent
 from hummingbot.core.okx_fill_proof import FillProofError, ProofRegressed, order_evidence
-from hummingbot.core.order_submission_guard import SpotOutflowBlocked, SpotOutflowPending, SubmissionBlocked
+from hummingbot.core.order_submission_guard import (
+    SpotOutflowBlocked,
+    SpotOutflowPending,
+    SubmissionBlocked,
+    spot_create_awaiting_ack,
+)
 from hummingbot.core.spot_outflow import (
     ADVANCE_BATCH,
     MAX_FILLS,
@@ -437,24 +442,33 @@ class SpotOutflowGuard:
                 or self.binding is None or self.identity() != self.binding):
             return None
         remaining = buy_notional
+        seen = set()
+        acknowledged = False
         for order in orders:
             key = order.client_order_id
             registered, original = self.orders.get(key, (None, None))
             hold = projection.reservations.get(key)
-            if (registered is not connector or original is not order or not self._creation_matches(order, scope)
+            if (key in seen or registered is not connector or original is not order
                     or order.trading_pair != self.policy['trading_pair'] or order.trade_type != TradeType.BUY
-                    or order.order_type != OrderType.LIMIT_MAKER
-                    or not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
-                    or order.current_state != OrderState.OPEN or order.order_fills
+                    or order.order_type != OrderType.LIMIT_MAKER or order.order_fills
                     or order.executed_amount_base or order.executed_amount_quote
                     or hold is None or hold.committed or hold.seen or hold.terminal_amount is not None
                     or key in projection.future_costs
                     or (hold.amount, hold.price, hold.flat_fee) != (order.amount, order.price, self._flat_fee(connector, order))):
                 return None
+            if order.current_state == OrderState.OPEN:
+                if (not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
+                        or not self._creation_matches(order, scope)):
+                    return None
+                acknowledged = True
+            elif (order.current_state != OrderState.PENDING_CREATE or key in self._recorded_creations
+                  or not spot_create_awaiting_ack(connector, order, *scope)):
+                return None
+            seen.add(key)
             remaining -= hold.amount * hold.price
         # The projection already charges fees and all live BUY reservations.
         # Also charge any unmatched proposal budget while it drains.
-        return projection.covered_reservation(remaining) if remaining >= ZERO else None
+        return projection.covered_reservation(remaining) if acknowledged and remaining >= ZERO else None
 
     def mark_terminal_pending(self, client_id):
         first = not self.terminal_pending

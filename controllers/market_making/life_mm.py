@@ -38,12 +38,12 @@ from hummingbot.core.uncertain_order_reservations import retained_sell_debit
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
-from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
+from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 from hummingbot.strategy_v2.utils.inventory_skew import InventorySkewConfig, inventory_skew_ratios
 from hummingbot.strategy_v2.utils.listing_bootstrap import ListingBootstrap
-from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, entry_funds
+from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, SpotRequotePacing, entry_funds
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig, prepare_natr
 from hummingbot.strategy_v2.utils.perpetual_reduction import InventoryReductionConfig, PerpetualExposureBudget
 from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import PerpetualReductionMixin, quote_effect, quote_price
@@ -287,6 +287,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         super().__init__(config, *args, **kwargs)
         self._executor_progress = asyncio.Event() if config.runtime_config_managed and config.mm_session_id else None
         self._wallet_confirmations = ()
+        self._requote: Optional[SpotRequotePacing] = None
         self._spot_entries = None
         self._retired_spot_entries = None
         self._quote_retention_deadline_ns = None
@@ -969,6 +970,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     @trace_runtime('controller.cycle')
     async def control_task(self):
         self._wallet_confirmations = ()
+        if self._requote is not None:
+            self._requote.wake_ns = None
         self._quote_retention_deadline_ns = None
         if self._executor_progress is not None:
             self._executor_progress.clear()
@@ -1016,6 +1019,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self._executor_progress is None:
             return await super()._wait_for_control_tick()
         delay = self.update_interval
+        if self._requote is not None and self._requote.wake_ns is not None:
+            delay = min(delay, max(0, (self._requote.wake_ns - time.monotonic_ns()) / 1e9))
         guard = self._quote_guard
         if guard.recovering_own_depth and time.monotonic() < self._own_depth_recheck_until:
             delay = min(delay, self.OWN_DEPTH_RECHECK_INTERVAL)
@@ -1058,6 +1063,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         event = self.executors_update_event
         revision = event.revision if isinstance(event, _ExecutorUpdateEvent) else None
         await super().send_actions(executor_actions)
+        if executor_actions and self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns()):
+            for action in executor_actions:
+                if isinstance(action, CreateExecutorAction):
+                    self._requote.queued(action.executor_config.side, now)
         # The generic sender consumes readiness after put(). A publication
         # arriving during a blocked handoff belongs to the next iteration.
         if revision is not None and event.revision != revision:
@@ -1091,6 +1100,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._stops_requested.update(active)
         if not self._session_admitted:
             reason = self._session_admission_reason or 'session_not_admitted'
+        if (actions and reason == 'account_balance_unavailable' and self._executor_progress is not None
+                and self.config.connector_name == 'okx'):
+            stopped = {action.executor_id for action in actions}
+            now = time.monotonic_ns()
+            for row in executors:
+                if row.id in stopped and (retention is None or retention.withdrawals.get(row.id) in (
+                        'pending_create', 'quote_balance_unverified', 'base_balance_unverified')):
+                    if self._requote is None:
+                        self._requote = SpotRequotePacing()
+                    self._requote.withdrawn(row.config, now)
         observe_spot_withdrawals(
             self.config, executors, actions, reason,
             withdrawals=retention.withdrawals if retention is not None else None,
@@ -1391,7 +1410,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     sell_costs_known = False
                 reserved_sell += amount if debit is None else debit
 
-            open_buys = []
+            reserved_buys = []
             executors = tuple(self._spot_retention_executors())
             terminals = None
             retired = set()
@@ -1480,15 +1499,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 venue_ids.add(order.exchange_order_id)
                 if entry.side == TradeType.SELL:
                     reserve_sell(order, order.amount, local=entry.id in before_send)
-                elif order.current_state == OrderState.OPEN:
-                    open_buys.append(order)
+                elif order.current_state == OrderState.OPEN or entry.id in awaiting_ack:
+                    # A sent BUY already has a hold. Include it in the cost
+                    # reconciliation without treating it as an acknowledged quote.
+                    reserved_buys.append(order)
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
 
             def committed_cost():
-                if TradeType.BUY in filled_sides:
+                if TradeType.BUY in filled_sides or not any(order.current_state == OrderState.OPEN for order in reserved_buys):
                     return None
-                return retained_spot_buy_cost(connector, open_buys, cfg.mm_session_id, cfg.mm_generation, buy_notional)
+                return retained_spot_buy_cost(connector, reserved_buys, cfg.mm_session_id, cfg.mm_generation, buy_notional)
 
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known,
@@ -1729,13 +1750,30 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             actions = super().create_actions_proposal()
             if self._inventory_floor is not None:
                 actions.sort(key=lambda action: action.executor_config.level_id != self._inventory_floor.level_id)
+            rebuilding = self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns())
+            if rebuilding:
+                staged = set()
+                ready = []
+                for action in actions:
+                    config = action.executor_config
+                    if self._requote.waiting(config, now):
+                        self._quote_reason('wallet_requote_wait', config.side, level_id=config.level_id)
+                    else:
+                        ready.append(action)
+                actions = ready
             first_limit = self._prioritize_missing_sides(connector, actions, budget.allocation) if budget.fit_spot else None
             accepted = []
             for index, action in enumerate(actions):
-                config = self._admit_candidate(connector, budget, action.executor_config,
+                candidate = action.executor_config
+                if rebuilding and candidate.side in staged:
+                    self._quote_reason('wallet_requote_wait', candidate.side, level_id=candidate.level_id)
+                    continue
+                config = self._admit_candidate(connector, budget, candidate,
                                                first_limit=first_limit if index == 0 else None)
                 if config is None:
                     continue
+                if rebuilding:
+                    staged.add(config.side)
                 if config is not action.executor_config:
                     action = action.model_copy(update={'executor_config': config})
                 accepted.append(action)

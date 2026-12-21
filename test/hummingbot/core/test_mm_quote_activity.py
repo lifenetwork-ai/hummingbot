@@ -38,6 +38,14 @@ def sample(observer, at, value, *, generation=1, owner=1, status='running', thre
                             warning_seconds=threshold)['markets']['spot']['quote_activity']
 
 
+def test_wallet_requote_wait_is_a_pending_cooldown():
+    value = observation(empty=True, reasons={'BUY': ['wallet_requote_wait']})
+    side = sample(LiquidityObserver(), 1000, value)['sides']['BUY']
+    assert side['state'] == 'pending'
+    assert side['reason_codes'] == ['wallet_requote_wait']
+    assert side['diagnosis']['stage'] == 'cooldown'
+
+
 def test_working_order_fill_scope_does_not_claim_session_fill_history():
     market = connector()
     value = own_quotes(market, 'LIFE-USDT', max_orders=20)

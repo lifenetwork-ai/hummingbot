@@ -66,10 +66,11 @@ def test_missing_evidence_never_becomes_successful_eligible_time():
     assert value['measurement_ready'] is True
 
 
-def test_pending_ack_is_missing_eligible_quotes_rather_than_a_guard_exception():
+@pytest.mark.parametrize('reason', [None, 'wallet_requote_wait'])
+def test_pending_ack_is_missing_eligible_quotes_rather_than_a_guard_exception(reason):
     observer = LiquidityObserver()
-    sample(observer, 1000, quotes=False, pending=True)
-    frame = sample(observer, 1002, quotes=False, pending=True)
+    sample(observer, 1000, restriction=reason, quotes=False, pending=True)
+    frame = sample(observer, 1002, restriction=reason, quotes=False, pending=True)
     value = rolling_coverage(frame, 'spot', now=1002)
     assert value['eligible_seconds'] == 2
     assert value['two_sided_eligible_seconds'] == 0

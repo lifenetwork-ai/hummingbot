@@ -97,6 +97,30 @@ def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
         assert db.get(SubmissionAttempt, 'requested').state in ('possibly_sent', 'uncertain')
 
 
+@pytest.mark.parametrize('native', ['101'], indirect=True)
+def test_wallet_recheck_counts_native_buy_once_between_dispatch_and_ack(native):
+    scope = native.session.id, native.session.generation
+    during_transport = []
+
+    async def inspect_hold(request):
+        orders = list(native.market.in_flight_orders.values())
+        during_transport.append(retained_spot_buy_cost(native.market, orders, *scope, Decimal(50 * len(orders))))
+        return await accept_native_order(request)
+
+    native.transport.call.side_effect = inspect_hold
+
+    async def submit():
+        for key in ('open', 'pending'):
+            with session_order_scope(*scope):
+                await native.market._create_order(TradeType.BUY, key, 'LIFE-USDT', Decimal('5'),
+                                                  OrderType.LIMIT_MAKER, Decimal('10'))
+
+    native.loop.run_until_complete(submit())
+    assert during_transport == [None, Decimal('101')]
+    assert native.owner.spot_outflow.projection.reserved() == Decimal('101')
+    assert all(order.current_state == OrderState.OPEN for order in native.market.in_flight_orders.values())
+
+
 def test_committed_spot_hold_keeps_original_scope_after_pending_intents_drain(native):
     scope = native.session.id, native.session.generation
 

@@ -1,6 +1,8 @@
 """Bounded second buckets for reporting only; no order admission calls."""
 import math
 
+from hummingbot.core.mm_readiness import PENDING_QUOTE_REASONS
+
 WINDOW = 1800
 GROUPS = ('balance', 'inventory', 'bootstrap', 'guard', 'policy')
 RESTRICTIONS = {
@@ -17,8 +19,9 @@ RESTRICTIONS = {
     'bootstrap_band': 'bootstrap', 'bootstrap_range': 'bootstrap',
     'bootstrap_quote_crossing': 'bootstrap',
 }
-NORMAL_WAITS = {'active_executor', 'cooldown', 'proposal_pending_confirmation', 'allocation_limit', 'reduction_reserved',
-                'inventory_skew_sell_below_minimum', 'level_price_occupied'}
+NORMAL_WAITS = PENDING_QUOTE_REASONS | {
+    'allocation_limit', 'reduction_reserved', 'inventory_skew_sell_below_minimum', 'level_price_occupied',
+}
 
 # Only bounded local codes may enter the per-minute diagnostic.
 _UNVERIFIED_REASONS = ('account_balance_unavailable', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up',
