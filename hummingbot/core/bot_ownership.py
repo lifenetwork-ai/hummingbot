@@ -54,6 +54,7 @@ from hummingbot.core.order_submission_guard import (
     PositionCheckpointOrderWait,
     QuoteRefreshRequired,
     SessionSubmissionBlocked,
+    SpotOutflowPending,
     SubmissionBlocked,
     current_executor_scope,
     current_quote_level,
@@ -171,7 +172,7 @@ class _SendConnection:
 
 
 class _WalletWait:
-    """One deadline per admission stage, including time spent requeueing."""
+    """Wallet and terminal proofs share one deadline per stage, including requeueing."""
 
     def __init__(self, timing, pending):
         self.timing = timing
@@ -184,16 +185,23 @@ class _WalletWait:
     def should_yield_writer(self):
         return self.available() and bool(self.pending())
 
-    async def wait(self, confirmations):
+    async def wait_after_block(self, error):
+        if isinstance(error, SpotOutflowPending) and error.terminal_recheck is not None:
+            return await self.wait((), terminal=error.terminal_recheck)
+        return await self.wait(error.wallet_rechecks)
+
+    async def wait(self, confirmations, *, terminal=None):
         # A wakeup never authorizes a send. Reacquire the writer and repeat
         # owner, session, funds, expiry and quote checks on fresh evidence.
-        if not confirmations or not self.available():
+        if (not confirmations and terminal is None) or not self.available():
             return False
         if self.deadline is None:
             self.deadline = asyncio.get_running_loop().time() + WALLET_RECHECK_WAIT_SECONDS
         try:
-            with submission_timing(self.timing):
+            with submission_timing(self.timing.replace('wallet', 'outflow') if terminal is not None else self.timing):
                 async with asyncio.timeout_at(self.deadline):
+                    if terminal is not None:
+                        await terminal.wait()  # The next turn checks the wallet again.
                     while confirmations:
                         await wait_wallet_confirmations(confirmations)
                         confirmations = tuple(event for event in self.pending() if not event.is_set())
@@ -1223,7 +1231,7 @@ class BotOwnership:
                 checkpoint_deadline = await self._wait_for_position_checkpoint(checkpoint_deadline, error, checkpoint_ready)
                 continue
             except MarketReadinessBlocked as error:
-                if not await wallet.wait(error.wallet_rechecks):
+                if not await wallet.wait_after_block(error):
                     raise
                 continue
             observe_spot_intent(order)
@@ -2066,7 +2074,7 @@ class BotOwnership:
                     # There is a prepared intent, but no durable send yet.
                     checkpoint_deadline = await self._wait_for_position_checkpoint(checkpoint_deadline, error, checkpoint_ready)
                 except MarketReadinessBlocked as error:
-                    if not await wallet.wait(error.wallet_rechecks):
+                    if not await wallet.wait_after_block(error):
                         raise
         finally:
             # Native create tasks retain their original lifetime tracking.

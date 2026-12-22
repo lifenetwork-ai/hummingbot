@@ -98,6 +98,52 @@ def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
 
 
 @pytest.mark.parametrize('native', ['101'], indirect=True)
+@pytest.mark.parametrize('stage', ['intent', 'final', 'dispatch'])
+@pytest.mark.parametrize('outcome', ['drained', 'revoked', 'timeout'])
+def test_native_buy_rechecks_terminal_backlog_only_before_send_marker(native, monkeypatch, stage, outcome):
+    guard = native.owner.spot_outflow
+    original = guard._check_order
+    checks = []
+    held = []
+    key = 'waiting-buy'
+
+    def check(connector, order, row, *, reserve=False, dispatch=False):
+        current = 'dispatch' if dispatch else 'intent' if reserve else 'final'
+        if current == stage and stage not in checks:
+            guard.mark_terminal_pending('previous')
+            held.append(guard.projection.reserved())
+            if outcome != 'timeout':
+                asyncio.get_running_loop().call_soon(finish)
+        checks.append(current)
+        return original(connector, order, row, reserve=reserve, dispatch=dispatch)
+
+    def finish():
+        if outcome == 'revoked':
+            native.owner.mm_ready_check = lambda: False
+        guard._forget_terminal_order('previous')
+
+    monkeypatch.setattr(guard, '_check_order', check)
+
+    async def submit():
+        with session_order_scope(native.session.id, native.session.generation):
+            await native.market._create_order(TradeType.BUY, key, 'LIFE-USDT', Decimal('5'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+
+    native.loop.run_until_complete(submit())
+    assert held == [Decimal(0) if stage == 'intent' else Decimal('50.5')]
+    if outcome == 'drained' and stage != 'dispatch':
+        native.transport.call.assert_awaited_once()
+        assert checks.count(stage) == 2 and checks.count('dispatch') == 1
+        assert guard.projection.reserved() == Decimal('50.5')
+        assert native.market.in_flight_orders[key].current_state == OrderState.OPEN
+    else:
+        native.transport.call.assert_not_awaited()
+        assert checks.count(stage) == 1
+        assert guard.projection.reserved() == 0
+    assert bool(guard.terminal_pending) == (outcome == 'timeout')
+
+
+@pytest.mark.parametrize('native', ['101'], indirect=True)
 def test_wallet_recheck_between_native_intent_and_transport(native, monkeypatch):
     scope = native.session.id, native.session.generation
     place = native.market._place_order_and_process_update

@@ -111,6 +111,8 @@ class SpotOutflowBlocked(MarketReadinessBlocked):
 class SpotOutflowPending(MarketReadinessBlocked):
     """Cash BUY waits for clock catch-up or proof of a prior order's outcome."""
 
+    terminal_recheck: asyncio.Event | None = None
+
 
 class QuoteRefreshRequired(SubmissionBlocked):
     """The fresh pre-transport spread check rejected a configured entry quote."""

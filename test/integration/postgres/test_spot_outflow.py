@@ -382,6 +382,43 @@ def canceled_without_fills(order):
     return {'code': '0', 'data': [venue]}
 
 
+@pytest.mark.parametrize('outcome', ['drain', 'failure'])
+def test_terminal_proof_wakeup_requires_a_fresh_gate_for_each_waiter(owned, terminal_buys, outcome):
+    guard = terminal_buys
+
+    def blocked(identity):
+        order = InFlightOrder(identity, 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
+                              Decimal('1'), time.time(), Decimal('10'))
+        order._managed_before_transport = True
+        with pytest.raises(SpotOutflowPending, match='spot_outflow_reconciling') as error:
+            guard.before_order(owned.market, order, {'database_now': guard.projection.now_ms / 1000})
+        return error.value.terminal_recheck
+
+    async def exercise():
+        signal = blocked('first')
+        assert signal is not None and blocked('second') is signal
+        cancelled = asyncio.create_task(signal.wait())
+        survivor = asyncio.create_task(signal.wait())
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        guard._forget_terminal_order('a')
+        assert not signal.is_set()
+        if outcome == 'failure':
+            guard._terminal_failure('b', 'not_terminal')
+            assert blocked('third') is None
+        else:
+            guard._forget_terminal_order('b')
+            guard.mark_terminal_pending('next')
+            fresh = blocked('third')
+            assert fresh is not None and not fresh.is_set()
+        assert await asyncio.wait_for(survivor, 1)
+        assert guard.projection.reserved() == Decimal('40.40')
+
+    owned.loop.run_until_complete(exercise())
+
+
 def test_truncated_terminal_proof_only_defers_the_affected_buy(owned, terminal_buys):
     guard = terminal_buys
 

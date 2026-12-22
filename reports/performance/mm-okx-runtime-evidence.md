@@ -126,6 +126,29 @@ those spans. The spaced control waits between scenarios in the harness.
 | Continuous `20261222-162338-4b62de` | 433.25 ms | 1,036.27 ms | 6.07 ms |
 | Spaced `20261222-175227-12712a` | 252.59 ms | 0.21 ms | 6.61 ms |
 
+### Demo follow-up and terminal reconciliation
+
+The 2026-12-22 11:45:11–12:15:11 UTC sample on `00570-phb` included
+3,220 Spot orders. Of 544 `OrderFailure` records (16.89%), 78 matched
+`executor_stopping`, 129 matched `spot_outflow_reconciling` and 124
+matched a final `account_balance_unavailable` entry denial. Joins use the
+client order ID. The earlier sample had 1,362 failures in 5,248 orders
+(25.95%). Profile mix, market activity and eligibility differed.
+
+Two-sided quotes covered 1,114.1 of 1,169.5 eligible seconds (95.26%).
+Eligibility was unknown for 630.5 seconds. Total two-sided time across
+the entire 1,800-second window was 1,314.7 seconds (73.04%).
+
+The local regression injects a terminal verification during intent or
+final admission. Both used to reject a BUY even when proof completed on
+the next event-loop turn. The original order now waits outside the writer,
+sharing the existing 300 ms deadline per stage with wallet verification.
+Only fresh authorization can send it. A timeout, revoked authority or a
+conflict at dispatch still produces zero sends. Compare
+`admission_outflow_wait_ms` and `final_outflow_wait_ms` on the next
+deployment. These local tests cannot predict how many live proofs will
+complete within the deadline.
+
 The Spot cash budget now includes fees payable in the spending currency.
 Only eligible proposals can shrink to fit. Native orders retain their original
 terms. The outflow cap separately uses its configured allowance and flat fee

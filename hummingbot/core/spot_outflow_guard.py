@@ -67,6 +67,7 @@ class SpotOutflowGuard:
         # Insertion order is retry order. Failed proofs rotate behind orders
         # that have not had a turn; repeated observations do not reset it.
         self.terminal_pending = {}
+        self._terminal_recheck: asyncio.Event | None = None
         self.terminal_stages = {}
         self.terminal_failures = {}
         self._on_terminal_pending = on_terminal_pending
@@ -327,7 +328,15 @@ class SpotOutflowGuard:
                 raise SpotOutflowPending(self.last_buy_denial)
             if self.terminal_pending:
                 self.last_buy_denial = 'spot_outflow_reconciling'
-                raise SpotOutflowPending(self.last_buy_denial)
+                error = SpotOutflowPending(self.last_buy_denial)
+                # Never wait on our own proof, a failed reconciliation, or
+                # an identity that has reached the durable send boundary.
+                if (not dispatch and not self.terminal_failures and order.client_order_id not in self.terminal_pending
+                        and getattr(order, '_managed_before_transport', False) is True):
+                    if self._terminal_recheck is None:
+                        self._terminal_recheck = asyncio.Event()
+                    error.terminal_recheck = self._terminal_recheck
+                raise error
             flat = self._flat_fee(connector, order)
             amount, price = Decimal(order.amount), Decimal(order.price)
             if any(not value.is_finite() or value <= ZERO for value in (amount, price)):
@@ -600,6 +609,15 @@ class SpotOutflowGuard:
         self._recorded_creations.pop(client_id, None)
         self.terminal_stages.pop(client_id, None)
         self.terminal_failures.pop(client_id, None)
+        if not self.terminal_pending:
+            self._wake_terminal_waiters()
+
+    def _wake_terminal_waiters(self):
+        # A later batch gets a new event, even if an earlier waiter is
+        # still releasing the writer slot. Only the next gate can authorize.
+        if self._terminal_recheck is not None:
+            self._terminal_recheck.set()
+            self._terminal_recheck = None
 
     def _terminal_failure(self, client_id, error_type):
         if client_id not in self.terminal_pending:
@@ -614,6 +632,7 @@ class SpotOutflowGuard:
                 extra={'event': 'spot_terminal_proof_wait', 'reason_code': 'spot_outflow_terminal_' + stage,
                        'error_type': error_type, 'scope': 'spot_outflow'})
         self.terminal_failures[client_id] = failure
+        self._wake_terminal_waiters()
 
     def terminal_reason_code(self):
         """Return an actual proof failure, not merely unattempted bounded work."""

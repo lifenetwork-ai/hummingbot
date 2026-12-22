@@ -66,6 +66,34 @@ async def test_wallet_wait_is_measured_separately_and_cancellation_propagates(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('operation,stage', [('order.admission', 'admission'), ('order.place', 'final')])
+async def test_terminal_wait_shares_wallet_deadline_and_records_separate_timing(monkeypatch, operation, stage):
+    now = [1_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    wait = _WalletWait(f'{stage}_wallet_wait_ms', lambda: ())
+    error = gates.SpotOutflowPending('spot_outflow_reconciling')
+    error.terminal_recheck = asyncio.Event()
+    wallet = asyncio.Event()
+    wallet.set()
+    with tracer.span(operation, order='fixture'):
+        assert await wait.wait((wallet,))
+        deadline = wait.deadline
+        task = asyncio.create_task(wait.wait_after_block(error))
+        await asyncio.sleep(0)
+        assert not task.done()
+        now[0] += 45_000_000
+        error.terminal_recheck.set()
+        assert await task
+        assert wait.deadline == deadline
+        wait.deadline = asyncio.get_running_loop().time() - 1
+        assert not await wait.wait_after_block(error)
+    phase, = tracer.snapshot()['submission_recent']
+    assert phase[f'{stage}_outflow_wait_ms'] == 45
+    assert phase[f'{stage}_wallet_wait_ms'] == 0
+
+
+@pytest.mark.asyncio
 async def test_wallet_disputes_share_one_wait_budget(monkeypatch):
     first, second = asyncio.Event(), asyncio.Event()
     first.set()
