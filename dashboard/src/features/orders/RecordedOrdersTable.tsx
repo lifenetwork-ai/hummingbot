@@ -4,6 +4,7 @@ import { Badge } from '../../shared/components/Badge'
 import { Button } from '../../shared/components/Button'
 import { CopyableId } from '../../shared/components/CopyableId'
 import { formatPairAmount, formatPrice } from '../../shared/utils/formatters'
+import { orderFailureLabel } from './failureReason'
 
 export interface RecordedOrdersTableProps {
   orders: components['schemas']['OrderViewOutput'][]
@@ -93,6 +94,13 @@ export function RecordedOrdersTable({
                     >
                       {o.status}
                     </Badge>
+                    {(o.failure_reason || o.exchange_error_code) && (
+                      <p className="mt-1 break-words text-2xs text-app-muted">
+                        {o.failure_reason
+                          ? orderFailureLabel(o.failure_reason)
+                          : `Exchange error ${o.exchange_error_code}`}
+                      </p>
+                    )}
                   </td>
                   <td className="p-3 text-right">
                     <button

@@ -1142,8 +1142,16 @@ while `current_session_id` remains available. These reads do not contact OKX.
 Transition history begins at migration 016; older sessions can have incomplete
 creation/event coverage. Missing history is not replaced with current YAML.
 
-- `GET /api/v1/admin/sessions/{session_id}/events`: newest-first keyset pagination, `limit` 1–500, optional `event_type` and `source`. Cursors bind all filters and bot/session identity. `history_complete` indicates that a session-start configuration was recorded; it does not imply exact historical market coverage. History begins at migration 016.
+- `GET /api/v1/admin/sessions/{session_id}/events`: newest-first keyset pagination, `limit` 1–500, optional `event_type`, `source` and `exclude_event_type`. Exclusion runs before pagination. Including and excluding the same event type is invalid. Cursors bind all filters and bot/session identity. `history_complete` indicates that a session-start configuration was recorded; it does not imply exact historical market coverage. History begins at migration 016.
 - `GET /api/v1/admin/statistics/liquidity`: current session observations, optional `session_id` and `market=all|spot|perpetual`. Historical sessions without a current checkpoint return unavailable. Use existing fills/fees/daily endpoints for financial history.
+
+The default timeline requests `?exclude_event_type=guard_changed&limit=10`.
+Showing all technical logs, selecting guard changes or selecting the observer
+source removes the exclusion. Start a new cursor chain when filters change.
+Existing requests without exclusion retain their original cursor scope.
+Migration 031 adds a partial index on (bot_id, session_id, id) for events other
+than guard_changed. Apply the migration and deploy the API filter before
+enabling this dashboard version.
 
 Events include immutable resolved configuration at creation, profile/step transitions,
 stop/expiry and observed guard changes. Control transitions share their original
@@ -1250,6 +1258,18 @@ quantity: cancelled orders can have a positive recorded remainder. Provisional
 or inconsistent recordings have null remainder. Do not infer exchange completion
 from zero recorded fills or build a live order book from recorder history.
 
+Both the list and the detail response's `order` expose nullable `failure_reason`
+and `exchange_error_code`. For example, a confirmed OKX insufficient-funds rejection
+has `"failure_reason": "exchange_insufficient_funds"` and `"exchange_error_code": "51008"`.
+Other verified reasons include `exchange_expired_request` and `exchange_price_limit`.
+A rejected prepared attempt without transport evidence has `prepared_no_transport`
+and no exchange code. Missing, ambiguous or inconsistent evidence leaves both
+fields null. Do not infer rejection from a timeout, a missing code or a partial fill.
+The read checks the entire stored order status history, even when the returned
+timeline is truncated. Only PendingBuy, PendingSell and OrderFailure are
+consistent with a pre-admission rejection. Any other recorded status suppresses
+both diagnostics. The read does not request exchange history.
+
 Managed order history preserves BUY/SELL intent before submission. A private
 cancel with an exchange ID can resolve a fully recorded intent before a Created
 callback, while retaining its canceled status. A row built only from a partial
@@ -1290,7 +1310,17 @@ reports `flow_history: "unverified"`. The observed cash change includes any
 deposits, withdrawals or account resets within the interval.
 
 `/positions` reports actual perpetual quantities, sides, leverage and available
-margin/liquidation fields from the connector's existing REST/WS loop. Spot
+margin/liquidation fields from the connector's existing REST/WS loop.
+The optional value `mark_price` is a decimal string from the same position row
+and shares its `observed_at`. Missing or invalid marks are null. For a fresh
+LONG with mark 82 and liquidation price 80 the signed distance is +2.44%
+(`(mark - liquidation) / mark * 100`). Reverse the numerator for SHORT.
+Show positive distances below 0.01% as `<0.01%` and reserve zero for the threshold.
+For the same position update and trade ID, a newer WS push time orders mark
+updates. A REST read overtaken by a WS update cannot overwrite that mark.
+A subsequent REST read without push time preserves the previous push watermark.
+Show no current distance when the observation is stale or either price is
+unavailable. Distance from entry is a separate historical reference. Spot
 positions are `not_applicable`. `/performance` reuses the existing V2 controller
 report cache: realized/unrealized PnL and volume cover its stored history and
 active exposure, not an exact daily PnL or an exchange-wide accounting statement.

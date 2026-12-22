@@ -6,6 +6,12 @@ export const EVENT_TYPES = ['session_created', 'session_switched', 'session_repl
 export type CommandFilters = Omit<NonNullable<ReadInput<'listCommands'>['query']>, 'cursor'>
 export type EventFilters = Omit<NonNullable<ReadInput<'getSessionEvents'>['query']>, 'cursor'>
 export type AuditFilters = Omit<NonNullable<ReadInput<'getAdminAudit'>['query']>, 'cursor'>
+export function sessionEventQuery(filters: EventFilters, showTechnicalLogs: boolean): EventFilters {
+  return showTechnicalLogs || filters.event_type === 'guard_changed' || filters.source === 'observer'
+    ? filters
+    : { ...filters, exclude_event_type: 'guard_changed' }
+}
+
 export type HistoryFilters = { commands: CommandFilters; events: EventFilters; audit: AuditFilters }
 
 /** API time filters are UTC instants, not date-only values with an assumed browser timezone. */

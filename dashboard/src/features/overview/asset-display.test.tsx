@@ -17,7 +17,7 @@ import { OverviewKpiStripV2 } from './OverviewKpiStripV2'
 
 function positions(pair = 'BTC-USDT', amount = '0.0498', stale = false): OverviewModel['positionMarkets'] {
   return [{ market: 'perpetual', connector: 'okx_perpetual', coverage: 'observed', source: 'okx_account_positions', observed_at: '2026-11-18T00:00:00Z', stale,
-    observation: stale ? 'stale' : 'fresh', positions: [{ pair, side: 'LONG', amount, unrealized_pnl: '-1.2', entry_price: '70000', leverage: '1', margin: null, margin_mode: 'cross', liquidation_price: null, observed_at: '2026-11-18T00:00:00Z', stale, observation: stale ? 'stale' : 'fresh' }] }]
+    observation: stale ? 'stale' : 'fresh', positions: [{ pair, side: 'LONG', amount, unrealized_pnl: '-1.2', entry_price: '70000', leverage: '1', margin: null, margin_mode: 'cross', mark_price: null, liquidation_price: null, observed_at: '2026-11-18T00:00:00Z', stale, observation: stale ? 'stale' : 'fresh' }] }]
 }
 
 describe('asset-aware overview', () => {

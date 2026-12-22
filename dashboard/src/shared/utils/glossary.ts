@@ -105,9 +105,9 @@ export const GLOSSARY = {
       'Maximum allowed Perpetual SHORT position size configured for the controller. Shows "—" when Perpetual trading is not active in the current session.',
   },
   liquidation_buffer: {
-    title: 'Liquidation distance from entry',
+    title: 'Liquidation distance',
     summary:
-      'Distance from entry to the reported liquidation price. Current liquidation risk depends on the mark price.',
+      'Percentage distance from the observed mark price to the exchange-reported liquidation price, accounting for position side. Zero or negative indicates the reported threshold is reached or exceeded. Entry-based distance is a historical reference when current data is unavailable.',
   },
   managed_yaml: {
     title: 'Managed YAML',

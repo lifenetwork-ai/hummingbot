@@ -4,16 +4,18 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useReceiptInspection } from '../../core/api/hooks'
 import type { ReceiptReference } from '../../core/api/receipt-tracking'
 import { useCommands, useSessionEvents, useSessionConfiguration } from './useHistoryQueries'
-import { validateHistoryFilters, DEFAULT_HISTORY_PAGE_SIZE, type AuditFilters, type CommandFilters, type EventFilters } from './filters'
+import { validateHistoryFilters, sessionEventQuery, DEFAULT_HISTORY_PAGE_SIZE, type AuditFilters, type CommandFilters, type EventFilters } from './filters'
 
 export function useHistoryController(options: { active: 'events' | 'commands' | 'audit' | 'none'; currentSessionId?: string }) {
   const client = useQueryClient()
   const { identity } = useAuth()
   const canRead = identity?.permissions.read === true
   const [filters, setFilters] = useState({ commands: { limit: DEFAULT_HISTORY_PAGE_SIZE } as CommandFilters, events: { limit: DEFAULT_HISTORY_PAGE_SIZE } as EventFilters })
+  const [showTechnicalLogs, setShowTechnicalLogs] = useState(false)
   const sessionId = options.currentSessionId
+  const eventQuery = sessionEventQuery(filters.events, showTechnicalLogs)
   const validation = { commands: validateHistoryFilters(filters.commands), events: validateHistoryFilters(filters.events) }
-  const events = useSessionEvents(sessionId, filters.events, { enabled: canRead && options.active === 'events' && validation.events.valid })
+  const events = useSessionEvents(sessionId, eventQuery, { enabled: canRead && options.active === 'events' && validation.events.valid })
   const pinned = useSessionConfiguration(canRead && options.active === 'events' ? sessionId : undefined)
   const commands = useCommands({ query: filters.commands }, canRead && options.active === 'commands' && validation.commands.valid)
   const [selectedReceipt, setSelectedReceipt] = useState<ReceiptReference | null>(null)
@@ -27,12 +29,22 @@ export function useHistoryController(options: { active: 'events' | 'commands' | 
     if (JSON.stringify(next) !== JSON.stringify(filters.commands)) void client.resetQueries({ queryKey: ['admin', 'listCommands', 'infinite', { query: next }], exact: true })
     setFilters((current) => ({ ...current, commands: { ...next } }))
   }
+  function resetEventQuery(next: EventFilters, showTechnical: boolean) {
+    const query = sessionEventQuery(next, showTechnical)
+    if (sessionId && JSON.stringify(query) !== JSON.stringify(eventQuery)) {
+      void client.resetQueries({ queryKey: ['admin', 'getSessionEvents', 'infinite', { path: { session_id: sessionId }, query }], exact: true })
+    }
+  }
   function changeEvents(next: EventFilters) {
-    if (sessionId && JSON.stringify(next) !== JSON.stringify(filters.events)) void client.resetQueries({ queryKey: ['admin', 'getSessionEvents', 'infinite', { path: { session_id: sessionId }, query: next }], exact: true })
+    resetEventQuery(next, showTechnicalLogs)
     setFilters((current) => ({ ...current, events: { ...next } }))
   }
+  function toggleTechnicalLogs() {
+    resetEventQuery(filters.events, !showTechnicalLogs)
+    setShowTechnicalLogs(!showTechnicalLogs)
+  }
   return { filters, validation, sessionId, events, pinned, commands, selectedReceipt, inspection,
-    changeCommands, changeEvents,
+    changeCommands, changeEvents, showTechnicalLogs, toggleTechnicalLogs,
     inspectCommand: (id: string) => { if (!canRead) throw new Error('permission_required'); if (id.trim()) setSelectedReceipt({ kind: 'command', id }) },
     loadMoreCommands: () => canRead && validation.commands.valid && commands.hasNextPage ? commands.fetchNextPage() : Promise.resolve(null),
     loadMoreEvents: () => canRead && validation.events.valid && events.hasNextPage ? events.fetchNextPage() : Promise.resolve(null),

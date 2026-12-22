@@ -284,7 +284,7 @@ class PositionState:
                 and (optional_decimal(row.get('liqPx')) != observation['liquidation_price']
                      or optional_decimal(row.get('margin')) != observation['margin'])):
             self.advance(leg.pair)
-            self.legs[key] = replace(leg, observation=dict(observation, liquidation_price=None, margin=None))
+            self.legs[key] = replace(leg, observation=dict(observation, liquidation_price=None, margin=None, mark_price=None))
             request_refresh()
         return True
 
@@ -358,8 +358,8 @@ class PositionState:
 
     def publish_private(self, pair, key, row, position, *, previous, push_ms, request_refresh):
         # Execution ordering can establish a new size even without a price clock.
-        if position is not None and push_ms is None and (row.get('liqPx') or row.get('margin')):
-            row = dict(row, liqPx=None, margin=None)
+        if position is not None and push_ms is None and (row.get('liqPx') or row.get('margin') or row.get('markPx')):
+            row = dict(row, liqPx=None, margin=None, markPx=None)
             request_refresh()
         self.publish(pair, key, row, position, previous=previous, push_ms=push_ms)
 
@@ -384,8 +384,10 @@ class PositionState:
             read_started_ns = previous.read_started_ns
         now = time.time()
         observed_at = min(now, push_ms / 1000) if push_ms is not None else now
+        mark_price = optional_decimal(row.get('markPx'))
         observation = dict(observed_at=observed_at, margin_mode=row.get('mgnMode') or None,
-                           margin=optional_decimal(row.get('margin')), liquidation_price=optional_decimal(row.get('liqPx')))
+                           margin=optional_decimal(row.get('margin')), liquidation_price=optional_decimal(row.get('liqPx')),
+                           mark_price=mark_price if mark_price is not None and mark_price > 0 else None)
         proof = PositionEvidence(
             pair, leg.venue_ms, leg.trade_id, observation=observation, side=position.position_side,
             amount=position.amount, confirmation=PositionConfirmation(stamp, identity, read_started_ns),

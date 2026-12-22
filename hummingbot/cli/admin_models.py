@@ -646,6 +646,8 @@ class OrderView(APIModel):
     recorded_filled_amount: Optional[Decimal] = None
     recorded_remaining_amount: Optional[Decimal] = Field(default=None, description="Original amount minus recorded fills, not exchange resting quantity. Can remain positive after cancellation; null for provisional/inconsistent orders.")
     progress_basis: Optional[Literal["recorded_fills_only", "provisional_order", "inconsistent_recording"]] = None
+    failure_reason: Optional[str] = Field(default=None, description="Verified order rejection reason, or null when evidence is unavailable.")
+    exchange_error_code: Optional[str] = Field(default=None, description="Correlated exchange rejection code, or null when unavailable.")
 
 
 class OrdersPage(APIModel):
@@ -794,6 +796,7 @@ class PositionObservation(APIModel):
     margin_mode: Optional[str] = None
     margin: Optional[Decimal] = None
     liquidation_price: Optional[Decimal] = None
+    mark_price: Optional[Decimal] = None
     observed_at: Optional[UTCDateTime] = None
     stale: bool
 
@@ -978,6 +981,14 @@ class MMEventsQuery(APIModel):
     cursor: Optional[str] = Field(default=None, max_length=2048)
     event_type: Optional[str] = Field(default=None, min_length=1, max_length=64)
     source: Optional[MMEventSource] = None
+    exclude_event_type: Optional[str] = Field(default=None, min_length=1, max_length=64,
+                                              description="Exclude this event type before pagination.")
+
+    @model_validator(mode="after")
+    def validate_event_filters(self):
+        if self.exclude_event_type is not None and self.exclude_event_type == self.event_type:
+            raise ValueError("Cannot include and exclude the same event type")
+        return self
 
 
 class MMEventView(APIModel):

@@ -34,7 +34,7 @@ describe('SessionEventsTimeline', () => {
   })
 
   it('renders empty message when no events exist', () => {
-    render(<SessionEventsTimeline events={[]} />)
+    render(<SessionEventsTimeline events={[]} showTechnicalLogs />)
     expect(screen.getByText('No session events recorded yet.')).toBeInTheDocument()
   })
 
@@ -87,7 +87,7 @@ describe('SessionEventsTimeline', () => {
     expect(onLoadMore).toHaveBeenCalledTimes(1)
   })
 
-  it('hides observer guard_changed transitions by default and never labels them "Switched to Profile"', () => {
+  it('requests server guard transitions and never labels them "Switched to Profile"', () => {
     const mixedEvents = [
       ...sampleEvents,
       {
@@ -106,17 +106,30 @@ describe('SessionEventsTimeline', () => {
       },
     ] as unknown as components['schemas']['MMEventViewOutput'][]
 
-    render(<SessionEventsTimeline events={mixedEvents} />)
+    const onToggleTechnicalLogs = vi.fn()
+    const { rerender } = render(<SessionEventsTimeline events={sampleEvents} onToggleTechnicalLogs={onToggleTechnicalLogs} />)
 
-    // Hidden by default with a clear count notice
     expect(screen.queryByText(/Guard state updated/i)).not.toBeInTheDocument()
-    expect(screen.getByText(/Hiding/i)).toBeInTheDocument()
-    expect(screen.getByText('Observer guard state changes are hidden by default.', { exact: false })).toBeInTheDocument()
-    expect(screen.queryByText(/heartbeat/i)).not.toBeInTheDocument()
+    expect(screen.getByText('Guard state changes are excluded by default.', { exact: false })).toBeInTheDocument()
+    expect(screen.queryByText(/Hiding/i)).not.toBeInTheDocument()
 
-    // Expand technical logs
-    fireEvent.click(screen.getByRole('button', { name: /Show all technical logs \(\+1\)/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'Show all technical logs' }))
+    expect(onToggleTechnicalLogs).toHaveBeenCalledTimes(1)
+
+    rerender(<SessionEventsTimeline events={mixedEvents} showTechnicalLogs onToggleTechnicalLogs={onToggleTechnicalLogs} />)
     expect(screen.getByText(/Guard state updated \(SPOT\):/i)).toBeInTheDocument()
     expect(screen.queryByText(/Switched to Profile:/i)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Hide guard changes' }))
+    expect(onToggleTechnicalLogs).toHaveBeenCalledTimes(2)
+
+    rerender(<SessionEventsTimeline events={mixedEvents} filters={{ event_type: 'guard_changed' }} onToggleTechnicalLogs={onToggleTechnicalLogs} />)
+    expect(screen.getByText(/Guard state updated \(SPOT\):/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Show all technical logs' })).not.toBeInTheDocument()
+  })
+
+  it('reports a filtered empty page without asserting that session history is empty', () => {
+    render(<SessionEventsTimeline events={[]} filters={{ limit: 10 }} onToggleTechnicalLogs={vi.fn()} />)
+    expect(screen.getByText('No session events match the current filters.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Show all technical logs' })).toBeInTheDocument()
   })
 })

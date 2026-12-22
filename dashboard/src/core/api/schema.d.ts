@@ -2888,8 +2888,20 @@ export interface components {
             created_at: string;
             /** Creation Pending */
             creation_pending: boolean;
+            /**
+             * Exchange Error Code
+             * @description Correlated exchange rejection code, or null when unavailable.
+             * @default null
+             */
+            exchange_error_code: string | null;
             /** Exchange Order Id */
             exchange_order_id: string | null;
+            /**
+             * Failure Reason
+             * @description Verified order rejection reason, or null when evidence is unavailable.
+             * @default null
+             */
+            failure_reason: string | null;
             /** Id */
             id: string;
             /** Leverage */
@@ -3995,6 +4007,11 @@ export interface components {
              * @default null
              */
             margin_mode: string | null;
+            /**
+             * Mark Price
+             * @default null
+             */
+            mark_price: string | null;
             /**
              * Observed At
              * @default null
@@ -11932,6 +11949,7 @@ export interface operations {
                 cursor?: string | null;
                 event_type?: string | null;
                 source?: ("admin_api" | "scheduler" | "observer" | "cli" | "control" | "order_recovery_supervisor") | null;
+                exclude_event_type?: string | null;
             };
             header?: never;
             path: {

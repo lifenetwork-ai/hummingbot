@@ -8,6 +8,7 @@ import { GlossaryTooltip } from '../../shared/components/GlossaryTooltip'
 import { cn } from '../../shared/utils/cn'
 import { formatFeeAmount, formatPairAmount, formatPrice } from '../../shared/utils/formatters'
 import { parseAmount } from '../overview/parseAmount'
+import { orderFailureLabel } from './failureReason'
 
 export interface OrderDetailDrawerProps {
   open: boolean
@@ -92,6 +93,25 @@ export function OrderDetailDrawer({
             @ {formatPrice(actual.price)}
           </span>
         </div>
+
+        {(actual.failure_reason || actual.exchange_error_code) && (
+          <dl className="space-y-2 rounded-card border border-app-border/70 bg-app-surface-muted/25 p-3.5 text-xs">
+            {actual.failure_reason && (
+              <div>
+                <dt className="text-app-muted">Failure reason</dt>
+                <dd className="mt-0.5 break-words font-semibold text-app-text">
+                  {orderFailureLabel(actual.failure_reason)}
+                </dd>
+              </div>
+            )}
+            {actual.exchange_error_code && (
+              <div>
+                <dt className="text-app-muted">Exchange error code</dt>
+                <dd className="mt-0.5 break-words font-mono text-app-text">{actual.exchange_error_code}</dd>
+              </div>
+            )}
+          </dl>
+        )}
 
         {/* Visual Fill Progress Card */}
         <div className="rounded-card border border-app-border/70 bg-app-bg p-4 space-y-3">

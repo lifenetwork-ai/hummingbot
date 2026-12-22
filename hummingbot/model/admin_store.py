@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from sqlalchemy import case, func, literal, select, tuple_, update
+from sqlalchemy import and_, case, func, literal, select, tuple_, update
 from sqlalchemy.orm import Session
 
 from hummingbot.model.admin_command import AdminCommand
@@ -16,6 +16,7 @@ from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.mm_event import MMEvent
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
+from hummingbot.model.runtime_journal import SubmissionAttempt
 from hummingbot.model.trade_fill import TradeFill
 
 MARKETS = {"spot": "okx", "perpetual": "okx_perpetual"}
@@ -247,12 +248,46 @@ class AdminStore:
         return sides
 
     @staticmethod
+    def _order_read_rows(query):
+        # The attempt has a unique order ID. Joining it preserves keyset paging
+        # and avoids fetching a receipt for every order in a separate query.
+        # A late ACK or fill can leave contradictory timeline evidence even
+        # when the latest status and attempt still indicate rejection.
+        conflicting_history = select(OrderStatus.id).where(
+            OrderStatus.order_id == Order.id,
+            OrderStatus.status.notin_(("PendingBuy", "PendingSell", "OrderFailure"))
+        ).correlate(Order).exists()
+        return query.outerjoin(SubmissionAttempt, and_(
+            SubmissionAttempt.order_id == Order.id,
+            SubmissionAttempt.state == "rejected",
+            Order.last_status == "OrderFailure",
+            ~conflicting_history,
+        )).with_entities(*Order.__table__.c,
+                         SubmissionAttempt.order_id.label("rejected_attempt_id"),
+                         SubmissionAttempt.receipt.label("rejection_receipt"),
+                         SubmissionAttempt.payload_hash.label("rejection_payload_hash"),
+                         SubmissionAttempt.deadline_ms.label("rejection_deadline_ms"))
+
+    @staticmethod
     def _order_view(row, sides, fill_stats=None):
         result = dict(id=row.id, connector=row.market, market="spot" if row.market == "okx" else "perpetual",
                       pair=row.symbol, side=sides.get(row.id), amount=row.amount, price=row.price,
                       order_type=row.order_type, position=row.position, leverage=row.leverage, status=row.last_status,
                       creation_pending=row.creation_pending, exchange_order_id=row.exchange_order_id,
-                      created_at=_timestamp(row.creation_timestamp), updated_at=_timestamp(row.last_update_timestamp))
+                      created_at=_timestamp(row.creation_timestamp), updated_at=_timestamp(row.last_update_timestamp),
+                      failure_reason=None, exchange_error_code=None)
+        # Only describe a pre-admission rejection when the durable evidence
+        # is consistent with a settled, unfilled order.
+        if (getattr(row, "rejected_attempt_id", None) is not None and not row.creation_pending
+                and not row.exchange_order_id and fill_stats is not None and row.id not in fill_stats):
+            from hummingbot.connector.okx_order_status import order_rejection_reason
+
+            receipt = row.rejection_receipt
+            reason = order_rejection_reason(receipt, row.id)
+            if reason is not None:
+                result.update(failure_reason=reason, exchange_error_code=str(receipt["order"]["sCode"]))
+            elif receipt is None and row.rejection_payload_hash is None and row.rejection_deadline_ms is None:
+                result["failure_reason"] = "prepared_no_transport"
         if fill_stats is not None:
             stats = fill_stats.get(row.id, {})
             filled = stats.get("amount", Decimal("0"))
@@ -289,7 +324,10 @@ class AdminStore:
                 query = query.filter(tuple_(Order.creation_timestamp, Order.id) < tuple(point))
             # These pages only need scalar values. Entity hydration creates an
             # identity-map/attribute graph for every row without using relations.
-            rows = query.with_entities(*Order.__table__.c).order_by(
+            # Open orders cannot have rejection diagnostics. Avoid joining the
+            # attempt table so the open-order index can serve the page directly.
+            query = query.with_entities(*Order.__table__.c) if state == "open" else self._order_read_rows(query)
+            rows = query.order_by(
                 Order.creation_timestamp.desc(), Order.id.desc()).limit(limit + 1).all()
             selected = rows[:limit]
             stats = self._fill_stats(session, selected)
@@ -303,7 +341,8 @@ class AdminStore:
         if type(timeline_limit) is not int or not 1 <= timeline_limit <= 500:
             raise ValueError("Invalid timeline size")
         with Session(self.engine) as session:
-            row = session.query(Order).filter(Order.id == order_id, Order.market.in_(tuple(MARKETS.values()))).one_or_none()
+            row = self._order_read_rows(session.query(Order).filter(
+                Order.id == order_id, Order.market.in_(tuple(MARKETS.values())))).one_or_none()
             if row is None:
                 return None
             events = session.query(OrderStatus).filter(OrderStatus.order_id == order_id).order_by(

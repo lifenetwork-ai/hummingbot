@@ -8,12 +8,20 @@ import { cn } from '../../shared/utils/cn'
 import { formatUtcDateTime } from '../../shared/utils/dateTime'
 import { formatAmount, formatAssetAmount } from '../../shared/utils/formatters'
 import { BackendGapChip } from './BackendGapChip'
-import { formatPriceForDisplay, formatRiskValueForDisplay, formatUsdtForDisplay } from './formatNumbers'
+import { formatRiskValueForDisplay, formatUsdtForDisplay } from './formatNumbers'
 import type { DetailMode } from './LiquidityVerdictCard'
 import type { OverviewModel } from './model'
 import { parseAmount } from './parseAmount'
 import type { CapitalRiskView, MandateLimitRow } from './supplement'
 import { AllocationBar, type AllocationSegment } from './visuals/AllocationBar'
+
+// Position prices are raw decimal strings. Preserve exponents and reject partial numbers.
+function positionPrice(value: string | null | undefined) {
+  const price = Number(value)
+  return Number.isFinite(price) && price > 0 ? price : null
+}
+
+const priceFormat = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 5 })
 
 function formatMarketPrefix(market?: string | null): string | null {
   if (!market) return null
@@ -605,13 +613,19 @@ export function CapitalRiskCard({
           ) : (
             <div className="space-y-4">
               {c.positions.map((p) => {
-                const entryNum = parseAmount(p.entry)
-                const liqNum = parseAmount(p.liqPrice)
-                const liqDistPct = entryNum !== null && liqNum !== null && entryNum > 0 && liqNum > 0
+                const entryNum = positionPrice(p.entry)
+                const liqNum = positionPrice(p.liqPrice)
+                const markNum = positionPrice(p.markPrice)
+                const entryDistPct = entryNum !== null && liqNum !== null
                   ? (Math.abs(entryNum - liqNum) / entryNum) * 100
                   : null
-                const entryDisplay = formatPriceForDisplay(p.entry)
-                const liqDisplay = formatPriceForDisplay(p.liqPrice)
+                const signedDistance = !p.stale && markNum !== null && liqNum !== null
+                  ? (p.side === 'LONG' ? (markNum - liqNum) / markNum : (liqNum - markNum) / markNum) * 100
+                  : null
+                const markDistPct = signedDistance !== null && Number.isFinite(signedDistance) ? signedDistance : null
+                const markDisplay = markNum === null ? null : priceFormat.format(markNum)
+                const entryDisplay = entryNum === null ? null : priceFormat.format(entryNum)
+                const liqDisplay = liqNum === null ? null : priceFormat.format(liqNum)
                 const pnlDisplay = formatUsdtForDisplay(p.pnlUsdt, true)
                 const marginDisplay = formatUsdtForDisplay(p.marginUsdt)
                 const amountDisplay = formatAssetAmount(p.amount, p.pair.split('-')[0])
@@ -707,20 +721,34 @@ export function CapitalRiskCard({
                       </div>
                     </div>
 
-                    {/* Entry-based liquidation reference */}
+                    {/* Liquidation distance from the position snapshot */}
                     <div className="space-y-1.5 rounded-button border border-app-border/60 bg-app-bg p-2.5">
                       <div className="flex items-center justify-between gap-2 text-2xs">
                         <span className="inline-flex items-center gap-1 text-app-muted">
-                          Liquidation distance from entry
+                          {markDistPct !== null ? 'Liquidation distance from mark' : 'Liquidation distance from entry'}
                           <GlossaryTooltip term="liquidation_buffer" />
                         </span>
-                        <span className="font-mono font-bold tabular-nums text-app-text">
-                          {liqDistPct !== null ? `${liqDistPct.toFixed(1)}% from entry` : '—'}
+                        <span className={cn('font-mono font-bold tabular-nums', markDistPct !== null && markDistPct <= 0 ? 'text-app-danger' : 'text-app-text')}>
+                          {markDistPct !== null
+                            ? `${markDistPct > 0 && markDistPct < 0.01 ? '<0.01' : markDistPct.toFixed(2)}% from mark`
+                            : entryDistPct !== null ? `${entryDistPct.toFixed(1)}% from entry` : '—'}
                         </span>
                       </div>
-                      <p className="text-2xs text-app-muted">Current distance unavailable without mark price.</p>
+                      {markDistPct !== null && markDistPct <= 0 && (
+                        <p className="text-2xs text-app-danger">Mark price is at or beyond the reported liquidation threshold.</p>
+                      )}
+                      {markDistPct === null && (
+                        <p className="text-2xs text-app-muted">
+                          {p.stale
+                            ? 'Current distance unavailable while position data is stale.'
+                            : markDisplay === null
+                              ? 'Current distance unavailable without mark price.'
+                              : 'Current distance unavailable without a valid liquidation price.'}
+                        </p>
+                      )}
                       <div className="flex justify-between font-mono text-2xs tabular-nums text-app-muted">
                         <span>Liq {liqDisplay !== null ? `~${liqDisplay}` : '—'}</span>
+                        {markDisplay !== null && <span>Mark {markDisplay}</span>}
                         <span>Entry {entryDisplay ?? '—'}</span>
                       </div>
                     </div>

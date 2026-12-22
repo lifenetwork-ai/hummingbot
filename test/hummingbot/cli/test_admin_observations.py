@@ -28,6 +28,27 @@ async def test_reporting_endpoints_keep_account_cash_separate_and_return_stale_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('stale', [False, True])
+async def test_position_report_returns_mark_price_and_nullable_legacy_field(stale):
+    async with client() as (http, storage):
+        common = dict(pair='LIFE-USDT', amount='1', entry_price='100', unrealized_pnl='-18',
+                      leverage='2', observed_at=1699999999, stale=stale)
+        items = [
+            dict(common, side='LONG', liquidation_price='80', mark_price='82.10'),
+            dict(common, side='SHORT', liquidation_price='120'),
+        ]
+        market = dict(market='perpetual', connector='okx_perpetual', observed_at=1699999999, stale=stale, items=items)
+        storage.observations.return_value = dict(server_time=1700000000, owner_available=not stale, positions=[market])
+        response = await http.get('/api/v1/admin/positions?market=perpetual')
+        assert response.status == 200, await response.text()
+        long_position, short_position = (await response.json())['markets'][0]['items']
+        assert long_position['mark_price'] == '82.10'
+        assert short_position['mark_price'] is None
+        assert all(item['stale'] is stale and item['observed_at'] == '2023-11-14T22:13:19Z'
+                   for item in (long_position, short_position))
+
+
+@pytest.mark.asyncio
 async def test_performance_http_round_trips_a_populated_upstream_close_type_report():
     from hummingbot.strategy_v2.models.executors import CloseType
     from hummingbot.strategy_v2.models.executors_info import PerformanceReport
