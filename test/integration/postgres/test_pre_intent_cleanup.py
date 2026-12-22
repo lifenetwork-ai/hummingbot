@@ -69,13 +69,57 @@ def test_intent_write_error_still_gets_durable_unsent_resolution(owned, commit_f
     with patch.object(owned.recorder, 'record_order_intent', side_effect=failing_write):
         with pytest.raises(OSError):
             buy(owned, session, 'write-failed', amount='1')
-    owned.owner.order_failed(owned.market, owned.market.in_flight_orders['write-failed'])
+    item = owned.market.in_flight_orders['write-failed']
+    assert not owned.owner.order_failed(owned.market, item)
+    assert owned.owner.unsent_rejections['write-failed'] is item
     assert owned.owner.spot_outflow.status()['reserved_quote'] == 0
     assert not bootstrap.deadlines
     assert 'write-failed' not in owned.owner.active_intents
     with owned.engine.connect() as connection:
         assert connection.execute(text('SELECT count(*) FROM orders WHERE creation_pending')).scalar() == 0
+        assert connection.execute(text('SELECT state FROM submission_attempts')).scalar() == (
+            'rejected' if commit_first else None)
     assert not owned.store.read()['recovery_state'].get('halt')
+
+
+@pytest.mark.parametrize('conflict', ['tracker', 'journal', 'attempt', 'order', 'unhealthy', 'reported_success'])
+def test_missing_intent_pair_is_not_proof_of_a_prewrite_failure(owned, conflict):
+    from hummingbot.model.market_state import MarketState
+    from hummingbot.model.runtime_journal import RuntimeJournal, SubmissionAttempt
+
+    session, _ = setup(owned)
+    identity = 'incomplete'
+    real_write = owned.recorder.record_order_intent
+
+    def failing_write(*args):
+        if conflict == 'order':
+            real_write(*args)
+        raise OSError('Unknown intent outcome')
+
+    if conflict == 'reported_success':
+        with patch.object(owned.recorder, 'record_order_intent', return_value=None):
+            buy(owned, session, identity, amount='1')
+    else:
+        with patch.object(owned.recorder, 'record_order_intent', side_effect=failing_write):
+            with pytest.raises(OSError):
+                buy(owned, session, identity, amount='1')
+    item = owned.market.in_flight_orders[identity]
+    with owned.manager.get_new_session() as db, db.begin():
+        if conflict == 'tracker':
+            db.add(MarketState(config_file_path=owned.owner.config_file_path, market=owned.market.display_name,
+                               timestamp=1, saved_state={identity: dict(item.to_json(), exchange_order_id='venue')}))
+        elif conflict == 'attempt':
+            db.add(SubmissionAttempt(order_id=identity, state='possibly_sent', context={}))
+        elif conflict == 'journal':
+            db.add(RuntimeJournal(event_key='late-fill', kind='fill', order_id=identity, applied=False, payload={}))
+        elif conflict == 'order':
+            db.delete(db.get(SubmissionAttempt, identity))
+    if conflict == 'unhealthy':
+        owned.manager.persistence_healthy = False
+    assert owned.owner.order_failed(owned.market, item)
+    assert identity in owned.owner.active_intents and identity not in owned.owner.unsent_rejections
+    assert owned.owner.spot_outflow.status()['reserved_quote'] == Decimal('10.10')
+    assert owned.store.read()['recovery_state']['halt']
 
 
 def test_failed_durable_rejection_keeps_reservation_and_requires_recovery(owned):

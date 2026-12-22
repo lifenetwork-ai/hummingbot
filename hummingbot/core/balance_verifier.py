@@ -176,6 +176,9 @@ class BalanceVerifier:
     @classmethod
     def for_account(cls, connector, asset, connectors, *, admission=True):
         """Bind the local execution limits to evidence from the same OKX wallet."""
+        from hummingbot.core.order_submission_guard import admission_connectors
+
+        connectors = admission_connectors(connector, connectors)
         local = cls.capture(connector, asset, admission=admission)
         name = getattr(connector, 'name', None)
         if (not isinstance(connectors, dict) or name not in OKX_CONNECTORS
@@ -184,14 +187,21 @@ class BalanceVerifier:
         peer = connectors.get('okx_perpetual' if name == 'okx' else 'okx')
         if peer is None:
             return local
-        live_account_identity(connectors)
+        identity = live_account_identity(connectors)
+        # Only the selected observation is reusable. Check the binding each
+        # time and keep the two adapters' engine limits and fill fences distinct.
+        samples = current_balance_samples()
+        if samples is not None:
+            key = (id(connector), id(peer), asset, identity)
+            if key in samples:
+                return samples[key]
         other = cls.capture(peer, asset, admission=admission)
         decision = local._check_conflict(other, connector, peer)
-        # Freeze the decision once. Keep local engine limits and fill fences
-        # even when the selected wallet amounts come from the other adapter.
-        if not decision.conflict and decision.sample is local:
-            return local
-        return replace(local, selected_peer=other if not decision.conflict else None, trusted=not decision.conflict)
+        if decision.conflict or decision.sample is not local:
+            local = replace(local, selected_peer=other if not decision.conflict else None, trusted=not decision.conflict)
+        if samples is not None:
+            samples[key] = local
+        return local
 
     def _check_conflict(self, other, connector, peer, *, observing=False):
         decision = self.resolve(other)
@@ -436,8 +446,9 @@ class BalanceVerifier:
         base_exact = self.trusted or (base_hold is not None and base_hold.exact)
         # A residual cannot prove a freeze. Require the free balance alone
         # to cover every SELL again, including fees and pending cancellations.
-        sells_funded = base_exact or (sell_costs_known and base_hold is not None and reserved_base <= min(
-            _amount(self.engine_limit), base_hold.free_floor))
+        sells_funded = base_exact or (sell_costs_known and base_hold is not None
+                                      and reserved_base <= _amount(self.engine_limit)
+                                      and base_hold.covers_sells(connector, self.asset, reserved_base))
         hold = None if quote.trusted else faults['USDT'].cash_hold
         if quote.trusted:
             if inventory_time is not None:
@@ -451,7 +462,7 @@ class BalanceVerifier:
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
             funded = 0 < buy_notional <= cost <= free
-        can_wait = failure is None and sells_funded
+        can_wait = failure is None and sells_funded and not (base_hold and base_hold.max_excess)
         exact = can_wait and base_exact and (quote.trusted or (hold is not None and hold.exact))
         # A USDT residual alone need not revoke a sent cash SELL. Require
         # the same signed base row and enough free base to cover every

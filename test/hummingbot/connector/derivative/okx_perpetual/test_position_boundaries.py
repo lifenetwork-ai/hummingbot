@@ -5,13 +5,18 @@ from pathlib import Path
 import pytest
 
 FIELDS = {'account_positions', 'position_observations', 'position_fill_confirmations',
-          'position_update_ms', 'position_absence_times', 'position_snapshot_times'}
+          'position_update_ms', 'position_absence_times', 'position_snapshot_times', 'pTime'}
 
 
 def raw_reads(tree):
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in FIELDS:
             yield node.lineno, node.attr
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value == 'pTime':
+            yield node.lineno, 'pTime'
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'get'
+              and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == 'pTime'):
+            yield node.lineno, 'pTime'
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
               and node.func.id == 'getattr' and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
               and node.args[1].value in FIELDS):
@@ -19,6 +24,8 @@ def raw_reads(tree):
 
 
 @pytest.mark.parametrize('source', ['total = connector.account_positions.values()',
+                                    'push = position["pTime"]',
+                                    'push = row.get("pTime")',
                                     'observations = getattr(venue, "position_observations", {})'])
 def test_position_boundary_detects_direct_and_dynamic_reads(source):
     assert list(raw_reads(ast.parse(source)))

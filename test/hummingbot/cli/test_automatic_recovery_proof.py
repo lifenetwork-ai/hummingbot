@@ -42,6 +42,21 @@ def venue(perpetual):
     return connector, order, status, fill
 
 
+ORDER_EFFECTS = [
+    (PositionAction.NIL, TradeType.BUY, 'net'), (PositionAction.NIL, TradeType.SELL, 'net'),
+    (PositionAction.OPEN, TradeType.BUY, 'long'), (PositionAction.OPEN, TradeType.SELL, 'short'),
+    (PositionAction.CLOSE, TradeType.SELL, 'long'), (PositionAction.CLOSE, TradeType.BUY, 'short'),
+]
+
+
+def order_effect(position, side, leg):
+    connector, order, status, fill = venue(position != PositionAction.NIL)
+    order.trade_type, order.position = side, position
+    status['side'] = fill['side'] = side.name.lower()
+    status['posSide'] = fill['posSide'] = leg
+    return connector, order, status, fill
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('perpetual', [False, True])
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
@@ -112,13 +127,14 @@ async def test_resume_keeps_recovery_active_until_fenced_commit(interruption):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
+@pytest.mark.parametrize('position,side,leg', ORDER_EFFECTS)
 @pytest.mark.parametrize('case', ['filled', 'canceled', 'absent', 'duplicate', 'wrong_price', 'missing_time',
                                   'wrong_mode', 'unavailable', 'incomplete_fills', 'changed'])
-async def test_unknown_send_requires_positive_terminal_history_and_fills(perpetual, case):
+async def test_unknown_send_requires_positive_terminal_history_and_fills(position, side, leg, case):
     from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
 
-    connector, order, status, fill = venue(perpetual)
+    perpetual = position != PositionAction.NIL
+    connector, order, status, fill = order_effect(position, side, leg)
     row = dict(status, cTime='1700000000000', tdMode='cross' if perpetual else 'cash')
     second = dict(row)
     if case == 'canceled':
@@ -618,20 +634,36 @@ async def test_full_page_with_more_fills_than_first_snapshot_checks_final_status
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('perpetual', [False, True])
-@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-@pytest.mark.parametrize('change', ['trade_id', 'fee', 'price', 'timestamp'])
-async def test_retry_keeps_signed_fills_after_final_status_timeout(perpetual, side, change):
-    connector, order, status, fill = venue(perpetual)
-    order.trade_type = side
-    status['side'] = fill['side'] = side.name.lower()
-    if perpetual and side == TradeType.SELL:
-        status['posSide'] = fill['posSide'] = 'short'
+@pytest.mark.parametrize('position,side,leg', ORDER_EFFECTS)
+@pytest.mark.parametrize('restart', [False, True])
+@pytest.mark.parametrize('change', ['trade_id', 'fee', 'price', 'timestamp', 'missing'])
+async def test_retry_keeps_signed_fills_after_final_status_timeout(position, side, leg, restart, change):
+    connector, order, status, fill = order_effect(position, side, leg)
     response = dict(code='0', data=[status])
     connector._request_order_update.side_effect = [response, TimeoutError(), response, response]
     with pytest.raises(TimeoutError):
         await read_order_proof(connector, order)
     assert not order.order_fills
+    if restart:
+        order = InFlightOrder.from_json(json.loads(json.dumps(order.to_json())))
+    assert order.client_order_id == 'client' and order.exchange_order_id == 'venue'
+    assert order.position == position and order._recovery_evidence.minimum == order.amount
+    if change == 'missing':
+        # The status is still present but the previously seen fill disappears.
+        connector._request_order_fills.side_effect = [dict(code='0', data=[])]
+        with pytest.raises(IOError, match='recovery_fill_coverage_incomplete'):
+            await read_order_proof(connector, order)
+        assert not order.order_fills and order.executed_amount_base == 0
+        connector._request_order_update.side_effect = [response, response]
+        connector._request_order_fills.side_effect = [dict(code='0', data=[fill])]
+        update, trades = await read_order_proof(connector, order)
+        proof_covers_local(order, update, trades)
+        trade, = trades
+        assert order.update_with_trade_update(trade)
+        restored = InFlightOrder.from_json(json.loads(json.dumps(order.to_json())))
+        assert not restored.update_with_trade_update(trade)
+        assert restored.executed_amount_base == order.amount and len(restored.order_fills) == 1
+        return
     changes = {'trade_id': dict(tradeId='other'), 'fee': dict(fee='-.02'),
                'price': dict(fillPx='99' if side == TradeType.BUY else '101'), 'timestamp': dict(ts='1700000000999')}
     fill.update(changes[change])

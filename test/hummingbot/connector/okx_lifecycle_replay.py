@@ -11,10 +11,13 @@ from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_account_observations import apply_private_account_update, refresh_account_balances
+from hummingbot.connector.okx_order_status import order_rejection_reason
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
-from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot
+from hummingbot.core.okx_fill_proof import order_evidence
+from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot, no_ack_or_fill
+from hummingbot.core.recovery import is_unacknowledged_order
 
 PAIR = 'BTC-USDT'
 FIELDS = {'available_cash': 'availBal', 'available_equity': 'availEq', 'cash_balance': 'cashBal', 'equity': 'eq'}
@@ -94,19 +97,64 @@ async def replay_conflicts(path, spot):
                     changed['frozenBal' if spot else 'ordFrozen'] = '3'
                 else:
                     changed[FIELDS[field]] = '9' if field in ('cash_balance', 'equity') else '7'
-        apply_private_account_update(connector, dict(uTime=str(frame), details=[changed]))
+        message = dict(uTime=str(frame), details=[changed])
+        apply_private_account_update(connector, message)
         assert not admission_balance(connector, asset).trusted, case
-        conflict = connector.balance_faults[asset].private_conflict
+        fault = connector.balance_faults[asset]
+        conflict = fault.private_conflict
         assert (conflict.event_ms, conflict.native_ms) == (frame, change), case
+        # Model a duplicate before the scheduled read. It must not move the
+        # fence or reset the bounded retention period.
+        apply_private_account_update(connector, message)
+        assert connector.balance_faults[asset] is fault, case
         if frame > read:
             await signed(connector, frame - 1, original)
             assert not admission_balance(connector, asset).trusted, case
         await signed(connector, max(frame, read) + 1, original if projection else changed)
         assert admission_balance(connector, asset).trusted, case
+        # An exact replay after the covering read must not disturb the
+        # signed observation or start a second verification cycle.
+        confirmed = connector.account_balance_observations[asset]
+        apply_private_account_update(connector, message)
+        assert not connector.balance_faults and admission_balance(connector, asset).trusted, case
+        assert connector.account_balance_observations[asset] is confirmed, case
         count += 1
     if not count:
         raise ValueError('No supported wallet conflicts in Cloud Logging export')
     return count, skipped
+
+
+def replay_interrupted_proof(seed):
+    """A saved rejection cannot erase venue evidence waiting for tracker application."""
+    side = TradeType.SELL if seed % 2 else TradeType.BUY
+    position = (PositionAction.NIL, PositionAction.OPEN, PositionAction.CLOSE)[seed // 2 % 3]
+    order = InFlightOrder('client', PAIR, OrderType.LIMIT_MAKER, side, Decimal(1), 1,
+                          price=Decimal(100), position=position)
+    # Instantiating an empty verifier during a read is not evidence.
+    history = order_evidence(order)
+    assert no_ack_or_fill(order) and is_unacknowledged_order(order.to_json())
+    for http, code, rejected in ((200, '50037', True), (504, '50037', False), (200, '50013', False)):
+        receipt = dict(http_status=http, code='1', order=dict(clOrdId='client', ordId='', sCode=code))
+        assert bool(order_rejection_reason(receipt, 'client')) == rejected
+    events = ('live', 'partial', 'cancel', 'clock', 'native_id', 'conflict', 'ack')
+    event = events[seed // 6 % len(events)]
+    if event == 'clock':
+        order.last_venue_update_ms = 2000
+    elif event == 'native_id':
+        order.update_exchange_order_id('venue')
+    elif event == 'ack':
+        order.current_state = OrderState.OPEN
+    elif event == 'conflict':
+        history.conflicts = 1
+        history.unresolved_ids.add('trade')
+    else:
+        state = {'live': OrderState.OPEN, 'partial': OrderState.PARTIALLY_FILLED, 'cancel': OrderState.CANCELED}[event]
+        history.observe(dict(ordId='venue', uTime='2000'), state, Decimal('.4' if event == 'partial' else '0'))
+    for restart in range(2):
+        raw = order.to_json()
+        assert not is_unacknowledged_order(raw), (seed, event, restart)
+        assert not no_ack_or_fill(order), (seed, event, restart)
+        order = InFlightOrder.from_json(raw)
 
 
 async def replay(connector, seed, stamp):
@@ -123,8 +171,9 @@ async def replay(connector, seed, stamp):
               ('cancel', 'bind', 'restart'), ('restart', 'cancel', 'bind')]
     events[:0] = starts[seed // 8 % len(starts)]
     events.extend(('read', 'terminal', 'ack', 'duplicate'))
+    position = PositionAction.CLOSE if seed // (8 * len(starts)) % 2 else PositionAction.OPEN
     order = InFlightOrder('client', PAIR, OrderType.LIMIT_MAKER, side, Decimal(1), 1, price=Decimal(100),
-                          position=PositionAction.NIL if spot else PositionAction.OPEN)
+                          position=PositionAction.NIL if spot else position)
     tracker = ClientOrderTracker(connector)
     tracker.start_tracking_order(order)
     rows = {asset: cash(asset, stamp) for asset in PAIR.split('-')}
@@ -172,6 +221,7 @@ async def replay(connector, seed, stamp):
             await tracker.process_order_update(OrderUpdate(PAIR, at, state, 'client', 'venue', dict(venue_order=row)))
             settled |= event == 'terminal' and sum(fills.values()) == expected
         prefix = (seed, events[:index + 1])
+        assert order.position == (PositionAction.NIL if spot else position), prefix
         assert order.exchange_order_id == ('venue' if bound else None), prefix
         assert order.executed_amount_base == sum(fills.values()) and order.order_fills.keys() == fills.keys(), prefix
         assert order.executed_amount_quote == order.executed_amount_base * 100, prefix
@@ -201,6 +251,7 @@ async def exercise(seed, cases, seconds=0):
     while count < cases or loop.time() - start < seconds:
         current = seed + count
         try:
+            replay_interrupted_proof(current)
             await replay(connectors[current // 2 % 2], current, 10000 + count * 10)
         except Exception as error:
             error.add_note(f'Replay with --seed {current} --cases 1')

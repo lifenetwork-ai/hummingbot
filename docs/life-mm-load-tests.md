@@ -3,8 +3,12 @@
 Workload, commands and acceptance budgets for offline verification. Historical
 results and measured fixes are in [the load report](../reports/performance/life-mm-load-tests.md).
 
-For nonzero history, preparation now performs a planned **full service stop and
-start before measurement**. It preserves the verified empty-DB outflow origin,
+For nonzero history, the main load runner first uses MM Start and Stop on
+the empty fixture and verifies its runtime checkpoint. Without that proof
+the first startup after seeding treats the synthetic fills as legacy history
+and a database fault cannot exercise automatic recovery. Preparation then
+performs a planned **full service stop and start before measurement**.
+It preserves the verified empty-DB outflow origin when enabled,
 requires acknowledged MM Stop, clean process exit, released ownership, no app DB
 connections and no pending orders, then seeds the original history and runs
 CHECKPOINT while the service is offline. Normal startup/migrations must acquire
@@ -255,9 +259,9 @@ the actual inventory/exposure limits without requiring unrealistic virtual capit
 - Separate 20-read/s fault windows interrupt a basket source, restart the owner,
   expire a session while book events queue, block DB reads with a real table
   lock and stop PostgreSQL. Fault errors are retained separately from healthy
-  latency/error acceptance. After DB loss the service must fail closed and
-  retain HALT on restart. Only the existing explicit test-only exposure-review
-  helper can clear a test HALT between independent fault cases.
+  latency/error acceptance. After DB loss the service must fail closed.
+  With a verified checkpoint the successor must reconcile previous orders
+  before resuming. A retained HALT fails this recovery scenario.
 
 An observational reconciliation runs once per healthy window while fills may
 continue. A concurrent-state `incomplete` report is valid; it must finish within

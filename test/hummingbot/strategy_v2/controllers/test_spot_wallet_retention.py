@@ -13,6 +13,7 @@ import pytest
 
 from hummingbot.connector import okx_account_observations, okx_account_poll
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -309,6 +310,29 @@ async def test_wallet_wait_from_first_dispute_is_bounded_by_signed_read_age(monk
     now += 50_000_000
     await state.dispute(frame_offset=200)
     assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('delay_ms', [50, 250])
+async def test_duplicate_dispute_resumes_buy_on_first_covering_read(monkeypatch, delay_ms):
+    state = await ladder(monkeypatch)
+    start = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    now = start
+    use_wallet_clock(monkeypatch, lambda: now)
+    for _ in range(2):
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+        assert not await state.run()
+        assert state.controller._quote_retention_deadline_ns == start + 300_000_000
+        now += 10_000_000
+    confirmation, = okx_account_observations.pending_wallet_rechecks(state.connector, 'BTC-USDT')
+    assert not confirmation.is_set()
+    now = start + delay_ms * 1_000_000
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+    state.sync()
+    assert state.wallet._api_get.await_count == 1
+    assert confirmation.is_set()
+    action, = await state.run()
+    assert isinstance(action, CreateExecutorAction) and action.executor_config.side == TradeType.BUY
 
 
 @pytest.mark.asyncio
@@ -1355,6 +1379,75 @@ def committed_buy_guard(state, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('fee_kind', ['percent', 'flat', 'rebate', 'returns', 'invalid'])
+async def test_spot_cash_debit_agrees_at_proposal_dispatch_and_recovery(monkeypatch, side, fee_kind):
+    from hummingbot.core.data_type.trade_fee import DeductedFromReturnsTradeFee, TokenAmount
+    from hummingbot.core.order_submission_guard import MarketReadinessBlocked, admission_snapshot
+    from hummingbot.core.uncertain_order_reservations import authorize_cash_sell, buy_fee_envelope
+
+    state = await ladder(monkeypatch, buys=1, skew=True)
+    controller, connector = state.controller, state.connector
+    level = state.levels[0 if side == TradeType.BUY else 1]
+    order, config = level.order, level.executor.config
+    scope = config.model_dump(mode='json')
+    controller.executors_info = []
+    connector.in_flight_orders.clear()
+    connector._order_tracker = None
+    asset = 'USDT' if side == TradeType.BUY else 'BTC'
+    principal = order.amount * order.price if side == TradeType.BUY else order.amount
+    extra = principal * Decimal('.01')
+    fee = {
+        'percent': AddedToCostTradeFee(percent=Decimal('.01')),
+        'flat': AddedToCostTradeFee(flat_fees=[TokenAmount(asset, extra)]),
+        'rebate': AddedToCostTradeFee(percent=Decimal('-.01')),
+        'returns': DeductedFromReturnsTradeFee(percent=Decimal('.01')),
+        'invalid': AddedToCostTradeFee(percent=Decimal('NaN')),
+    }[fee_kind]
+    connector.get_fee.return_value = fee
+    required = principal + extra if fee_kind in ('percent', 'flat') else principal
+    for step, free in enumerate((required, required - Decimal('1e-10'))):
+        tick = state.stamp + 200 + step
+        rows = [dict(row, uTime=str(tick), availBal=str(free), availEq=str(free),
+                     frozenBal=str(Decimal(row['cashBal']) - free)) if row['ccy'] == asset else row for row in state.rows]
+        await read_wallet(state.wallet, tick, *rows)
+        state.sync()
+        allowed = step == 0 and fee_kind != 'invalid'
+        with admission_snapshot():
+            controller._update_inventory_skew(dict(ready=True, market_mid=Decimal(100)))
+            assert controller._inventory_status['base_cash'] == 1000
+            budget = controller._entry_budget(connector)
+            before = budget.quote if side == TradeType.BUY else budget.base
+            entry = controller._admit_candidate(connector, budget, config)
+            assert (entry is not None and entry.amount == order.amount) is allowed
+            if entry is None or entry.amount == order.amount:
+                assert (budget.quote if side == TradeType.BUY else budget.base) == before - (required if allowed else 0)
+            else:
+                assert 0 < entry.amount < order.amount
+                resized = entry.amount * order.price if side == TradeType.BUY else entry.amount
+                charge = resized + {'percent': resized * Decimal('.01'), 'flat': extra}.get(fee_kind, 0)
+                assert charge <= free
+                assert (budget.quote if side == TradeType.BUY else budget.base) == before - charge
+        connector.get_fee.reset_mock()
+        with admission_snapshot(order, dispatch=True):
+            denial = controller.native_entry_denial(connector, order, config.level_id, scope)
+            assert (denial is None) is allowed
+            if side == TradeType.SELL:
+                if allowed:
+                    authorize_cash_sell(connector, order, {}, now=time.time(), max_age=5)
+                else:
+                    with pytest.raises(MarketReadinessBlocked):
+                        authorize_cash_sell(connector, order, {}, now=time.time(), max_age=5)
+            else:
+                envelope = buy_fee_envelope(connector, order)
+                if fee_kind in ('invalid', 'flat'):
+                    assert envelope is None
+                else:
+                    assert Decimal(envelope['quote_hold']) == required
+        assert connector.get_fee.call_count == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('buys,gap', [(5, '0'), (10, '1234.56789012345')])
 async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirmation(monkeypatch, buys, gap):
     host, _, _ = await setup_host()
@@ -1796,6 +1889,87 @@ async def test_incomplete_base_evidence_cannot_fund_a_sell_on_retry(monkeypatch,
     assert {a.executor_id for a in actions} == {level.executor.config.id for level in stopped}
 
 
+def set_base_lot(state, lot='1e-8'):
+    rule = TradingRule('BTC-USDT', min_base_amount_increment=Decimal(lot))
+    for connector in (state.wallet, state.connector):
+        connector.trading_rules['BTC-USDT'] = rule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['private', 'signed', 'lagging'])
+async def test_sub_lot_excess_keeps_only_independently_funded_sells(monkeypatch, caplog, source):
+    state = await ladder(monkeypatch, skew=True)
+    set_base_lot(state)
+    start = state.wallet.balance_snapshot.read_started_ns
+    now = start + 100_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    excess = dict(state.rows[0], availBal='998.000000000001', availEq='998.000000000001', frozenBal='2')
+    if source == 'signed':
+        await read_wallet(state.wallet, state.stamp + 120, excess, state.rows[1])
+    if source == 'private':
+        await state.dispute(frame_offset=200, **excess)
+    else:
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+    if source == 'lagging':
+        await read_wallet(state.wallet, state.stamp + 150, excess, state.rows[1])
+        state.sync()
+    assert not await state.run()
+    c = state.controller
+    assert not c.create_actions_proposal() and c.prepare_entry_order(state.levels[0].executor.config) is None
+    assert not state.wallet.balance_faults['BTC'].cash_hold.exact
+    if source != 'lagging':
+        record, = [r for r in caplog.records if getattr(r, 'event', None) == 'okx_wallet_recheck']
+        line = ServiceFormatter('json', {}).format(record)
+        key = 'wallet_signed_cash_split' if source == 'signed' else 'wallet_cash_split'
+        assert json.loads(line)[key] == 'above_cash_sub_lot'
+        assert '998.000000000001' not in line
+    now += 100_000_000
+    await state.dispute(frame_offset=300, availBal='997', availEq='997', frozenBal='3')
+    assert not await state.run()
+    assert not state.wallet.balance_faults['BTC'].cash_hold.exact
+    now = start + 400_000_000
+    assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['discount', 'signed_discount', 'lagging_discount', 'fee', 'missing_debit',
+                                  'whole_lot', 'no_rule', 'smaller_lot', 'partial', 'pending', 'local'])
+async def test_sub_lot_excess_cannot_fund_a_shortfall_or_pending_sell(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    if case != 'no_rule':
+        set_base_lot(state)
+    guard = committed_buy_guard(state, monkeypatch)
+    sell = state.levels[5].order
+    if case in ('pending', 'local'):
+        pending_wallet_order(state, guard, 5, local=case == 'local')
+    if case == 'fee':
+        sell._cash_sell_reserved_base = Decimal('.1001')
+    if case == 'missing_debit':
+        del sell._cash_sell_reserved_base
+    if case == 'partial':
+        sell.current_state = OrderState.PARTIALLY_FILLED
+        sell.executed_amount_base = Decimal('.01')
+    free = '.5' if 'discount' in case else '.50001'
+    frozen = Decimal(1000) - Decimal(free) + Decimal('1e-8' if case == 'whole_lot' else '1e-12')
+    row = dict(state.rows[0], availBal=free, availEq=free, frozenBal=str(frozen))
+    if case == 'signed_discount':
+        await read_wallet(state.wallet, state.stamp + 125, row, state.rows[1])
+    if case in ('signed_discount', 'lagging_discount'):
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+    else:
+        await state.dispute(frame_offset=200, **row)
+    if case == 'lagging_discount':
+        await read_wallet(state.wallet, state.stamp + 150, row, state.rows[1])
+        state.sync()
+    if case == 'smaller_lot':
+        set_base_lot(state, '1e-12')
+    if 'discount' in case:
+        await state.dispute(frame_offset=300, availBal='997', availEq='997', frozenBal='3')
+    expected = state.levels[5:6] if case in ('pending', 'local') else state.levels[5:]
+    assert {a.executor_id for a in await state.run()} == {level.executor.config.id for level in expected}
+    assert not state.controller.create_actions_proposal()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', ['signed', 'private'])
 async def test_overstated_base_cannot_back_sell_at_first_dispute(monkeypatch, source):
@@ -1868,7 +2042,48 @@ def pending_wallet_order(state, guard, index, *, local=False):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['exact', 'short', 'pair', 'side', 'type'])
+async def test_uncommitted_buy_charges_its_flat_fee_only_for_matching_spot_terms(monkeypatch, change):
+    from hummingbot.core.data_type.common import OrderType
+    from hummingbot.core.data_type.trade_fee import TokenAmount
+
+    state = await ladder(monkeypatch, buys=2, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    order = pending_wallet_order(state, guard, 0, local=True)
+    other = state.levels[1].order
+    key = order.client_order_id
+    guard.owner.active_intents.remove(key)
+    guard.orders.pop(key)
+    projection = guard.projection
+    projection.reservations.pop(key)
+    saved = projection.reserved()
+    flat = Decimal('.05')
+
+    def fee(base, quote, order_type, side, amount, price, **kwargs):
+        return AddedToCostTradeFee(flat_fees=[TokenAmount(quote, flat)] if price == order.price else [])
+
+    state.connector.get_fee.side_effect = fee
+    principal = order.amount * order.price
+    required = saved + principal * (1 + guard.config.fee_allowance_rate) + flat
+    projection.net = guard.config.max_net_outflow_quote - required
+    if change == 'short':
+        projection.net += Decimal('1e-10')
+    elif change == 'pair':
+        order.trading_pair = 'ETH-USDT'
+    elif change == 'side':
+        order.trade_type = TradeType.SELL
+    elif change == 'type':
+        order.order_type = OrderType.LIMIT
+    cost = guard.retained_buy_cost(state.connector, [other, order], ('session', 3),
+                                   principal + other.amount * other.price,
+                                   local_entries={key: state.levels[0].executor.config})
+    assert cost == (required if change == 'exact' else None)
+    assert projection.reserved() == saved
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['covered', 'over_cap', 'terms', 'before_intent', 'before_intent_funded',
+                                  'before_intent_principal_only', 'before_intent_fee_short',
                                   'wrong_session', 'lost_task', 'fill', 'lost_hold', 'fee_short'])
 async def test_local_buy_only_offsets_its_own_verified_hold(monkeypatch, case):
     state = await ladder(monkeypatch, buys=5, skew=True)
@@ -1881,13 +2096,18 @@ async def test_local_buy_only_offsets_its_own_verified_hold(monkeypatch, case):
         projection.net += Decimal('.01')
     elif case == 'terms':
         projection.reservations[key].price -= Decimal('.01')
-    elif case in ('before_intent', 'before_intent_funded'):
+    elif case.startswith('before_intent'):
         guard.owner.active_intents.remove(key)
         guard.orders.pop(key)
         projection.reservations.pop(key)
         projection.net = Decimal(500) - projection.reserved()
-        if case == 'before_intent_funded':
-            projection.net -= order.amount * order.price
+        principal = order.amount * order.price
+        if case == 'before_intent_principal_only':
+            projection.net -= principal
+        elif case in ('before_intent_funded', 'before_intent_fee_short'):
+            projection.net -= principal * (1 + guard.config.fee_allowance_rate)
+            if case == 'before_intent_fee_short':
+                projection.net += Decimal('1e-10')
     elif case == 'lost_hold':
         projection.reservations.pop(key)
     elif case == 'wrong_session':

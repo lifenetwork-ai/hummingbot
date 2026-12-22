@@ -23,6 +23,48 @@ def value(result):
     return result['value']
 
 
+def test_recovery_publication_detaches_history_without_recursive_copy(monkeypatch):
+    from hummingbot.core import mm_liquidity, overview_recovery
+
+    observer = PostFillRecoveryObserver()
+    sample(observer, now=100, mono=0)
+    sample(observer, now=101, mono=1, events=[fill('order-1', str(i)) for i in range(900)])
+    sample(observer, now=102, mono=2, two_sided=True)
+    sample(observer, now=103, mono=3, events=[fill('order-1', 'new', 103)])
+    original = deepcopy(observer.frame)
+
+    def bounded_copy(data):
+        assert not isinstance(data, dict) or not {'markets', '_overview_recovery'}.intersection(data)
+        return deepcopy(data)
+
+    monkeypatch.setattr(overview_recovery, 'deepcopy', bounded_copy)
+    monkeypatch.setattr(mm_liquidity, 'deepcopy', bounded_copy)
+    frame = dict(_coverage_buckets={}, _overview_recovery=observer.checkpoint)
+    published = mm_liquidity.copy_liquidity_checkpoint(frame)['_overview_recovery']
+    assert published == original
+    for checkpoint in (published, frame['_overview_recovery']):
+        assert checkpoint == original
+        spot = checkpoint['markets']['spot']
+        assert len(spot['recovered']) == 900
+        spot['recovered'][0]['seconds'] = -1
+        spot['pending'][0]['recoverable'] = False
+        spot['seen'].clear()
+        assert observer.frame == original
+        assert checkpoint != original
+
+
+def test_unknown_recovery_payload_remains_detached():
+    from hummingbot.core.mm_liquidity import copy_liquidity_checkpoint
+
+    nested = {'key': 'old', 'extension': {'events': [1]}}
+    frame = dict(_coverage_buckets={}, _overview_recovery={'markets': {'spot': {
+        'recovered': [nested], 'pending': [], 'seen': ['old']}}})
+    before = deepcopy(frame)
+    published = copy_liquidity_checkpoint(frame)
+    nested['extension']['events'].append(2)
+    assert published == before
+
+
 def test_fill_is_recovered_only_on_next_continuous_confirmed_two_sided_sample():
     observer = PostFillRecoveryObserver()
     first = sample(observer, now=100, mono=0, two_sided=True)

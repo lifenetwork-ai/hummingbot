@@ -44,6 +44,7 @@ from hummingbot.core.order_submission_guard import (
     MarketReadinessBlocked,
     SessionSubmissionBlocked,
     SubmissionBlocked,
+    no_ack_or_fill,
 )
 from hummingbot.core.utils.read_retry import retry_after, transient_read
 from hummingbot.model.db_migration.postgres.errors import retryable_postgres_error
@@ -754,10 +755,8 @@ class AutomaticOrderRecovery:
                 or context.get('config_file_path') != self.owner.config_file_path
                 or sorted(context['bindings'], key=digest) != sorted(await self._read_recovery_storage(self._bindings), key=digest)):
             raise SubmissionBlocked('recovery_account_binding_changed')
-        if order.exchange_order_id or order.executed_amount_base or order.order_fills:
-            raise SubmissionBlocked('recovery_order_identity_mismatch')
         async with self.owner.order_write_scope():
-            if order.exchange_order_id or order.executed_amount_base or order.order_fills:
+            if not no_ack_or_fill(order):
                 raise SubmissionBlocked('recovery_order_identity_mismatch')
             self._require_terminal_recorder(core.markets_recorder)
             cancelled = await core.markets_recorder.reject_exchange_order(connector, order.client_order_id, rejection_receipt=receipt)
@@ -1008,6 +1007,8 @@ class AutomaticOrderRecovery:
                 async with self.owner.order_write_scope():
                     if binding_identity != sorted(await self._read_recovery_storage(self._bindings), key=digest):
                         raise SubmissionBlocked('recovery_account_binding_changed')
+                    if not no_ack_or_fill(order):
+                        raise SubmissionBlocked('recovery_order_identity_mismatch')
                     self._require_terminal_recorder(core.markets_recorder)
                     cancelled = await core.markets_recorder.reject_prepared_order(connector, attempt['order_id'])
                 await connector._order_tracker.process_order_update(OrderUpdate(

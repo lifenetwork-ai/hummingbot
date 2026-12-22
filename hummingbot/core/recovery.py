@@ -40,20 +40,23 @@ class RecoveryBlocked(RuntimeError):
         super().__init__(code)
 
 
-async def gather_venue_proof_reads(*reads):
-    """Let temporary GET failures wait for definitive proof from the same batch."""
+def retryable_venue_read(error):
+    """Only temporary failures of a read-only venue request allow a retry."""
     from hummingbot.connector.credential_adapters import CredentialAdapterError
 
-    def retryable(error):
-        return (transient_read(error)
-                or isinstance(error, CredentialAdapterError) and error.status == 503
-                or isinstance(error, RecoveryBlocked) and error.code == 'recovery_exchange_unavailable')
+    return (transient_read(error)
+            or isinstance(error, CredentialAdapterError) and error.status == 503
+            or isinstance(error, RecoveryBlocked) and error.code == 'recovery_exchange_unavailable')
+
+
+async def gather_venue_proof_reads(*reads):
+    """Let temporary GET failures wait for definitive proof from the same batch."""
 
     async def read_or_retryable_error(read):
         try:
             return await read
         except Exception as error:
-            if not retryable(error):
+            if not retryable_venue_read(error):
                 raise
             return error
 
@@ -100,7 +103,7 @@ def decimal(value):
     raise RecoveryBlocked('recovery_financial_data_invalid')
 
 
-def is_unacknowledged_order(raw, *, allow_pending_cancel=False):
+def is_unacknowledged_order(raw, *, allow_pending_cancel=False, identity=None):
     """Only the tracker may contain a local cancel after the original intent.
 
     Check the serialized fields before restoring or binding an exchange ID.
@@ -108,6 +111,8 @@ def is_unacknowledged_order(raw, *, allow_pending_cancel=False):
     """
     from hummingbot.core.data_type.in_flight_order import OrderState
 
+    if not isinstance(raw, dict) or (identity is not None and raw.get('client_order_id') != identity):
+        return False
     state = str(raw['last_state'])
     return ((state == str(OrderState.PENDING_CREATE.value)
              or allow_pending_cancel and state == str(OrderState.PENDING_CANCEL.value))

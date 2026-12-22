@@ -7,7 +7,7 @@
  * Quy ước: thiếu dữ liệu → null/unavailable, không bao giờ biến thành 0 (UI-STRUCTURE-PLAN 5.3).
  */
 import type { OverviewSupplementSchemas } from './supplement-contract'
-import { quoteSideActivity, type OverviewModel } from './model'
+import { quoteSideActivity, type ActivitySource, type ObservationState, type OverviewModel } from './model'
 import { parseAmount } from './parseAmount'
 import { formatAmount, formatPairAmount, sumDecimalAmounts } from '../../shared/utils/formatters'
 import { summarizePositions } from './position-summary'
@@ -76,10 +76,38 @@ export interface LiquidityWhy {
   perMinute?: OverviewSupplementSchemas['OverviewCoverageMinuteOutput'][] | null
 }
 
+export interface LiquiditySideDiagnosis {
+  stage: 'cancel_confirmation' | 'submission_pending' | 'executor_report' | 'executor_activity' | 'cooldown' | 'proposal_confirmation' | 'trading_conditions' | 'unknown'
+  source: 'order_tracker' | 'executor_event' | 'controller_observation' | 'unavailable'
+  observed_seconds: number
+  next_action: string
+  error_type: string | null
+}
+
+export interface LiquiditySideEvidence {
+  orderCount: number | null
+  state: 'working' | 'blocked' | 'pending' | 'unavailable' | 'idle' | null
+  pending: boolean
+  pendingCreateCount: number | null
+  pendingCancelCount: number | null
+  reasonCodes: string[]
+  diagnosis: LiquiditySideDiagnosis | null
+}
+
 export interface LiquidityMarketView {
   market: string
   pair: string | null
   twoSided: boolean
+  observation?: ObservationState
+  observedAt?: string | null
+  activitySource?: ActivitySource
+  activityObservedAt?: string | null
+  warningActive?: boolean
+  warningAfterSeconds?: number | null
+  sides?: {
+    buy: LiquiditySideEvidence
+    sell: LiquiditySideEvidence
+  }
   spreadActualBps: number | null
   spreadTargetBps: number | null
   bestBid: string | null
@@ -257,12 +285,32 @@ export function deriveLiquidity(model: OverviewModel, supp: Supplement | null): 
     const buy = market.sides.find((s) => s.side === 'buy')
     const sell = market.sides.find((s) => s.side === 'sell')
     const quotesCurrent = market.observation === 'fresh'
-    const diagnosisSide = quotesCurrent ? [buy, sell].find((s) => s?.diagnosis?.next_action) : undefined
+    const diagnosisFromLiquidity = market.activitySource === 'liquidity'
+    const diagnosisSide = quotesCurrent && diagnosisFromLiquidity ? [buy, sell].find((s) => s?.diagnosis?.next_action) : undefined
     const spreadPlan = suppMarket?.spread_target ? observe(suppMarket.spread_target) : { available: false as const, reason: null }
+    const toSideEvidence = (s: typeof buy): LiquiditySideEvidence => ({
+      orderCount: quotesCurrent ? s?.orderCount ?? null : null,
+      state: s?.activity?.state ?? null,
+      pending: Boolean(s?.pending),
+      pendingCreateCount: s?.pendingCreateCount ?? null,
+      pendingCancelCount: s?.pendingCancelCount ?? null,
+      reasonCodes: s?.reasonCodes ?? [],
+      diagnosis: s?.diagnosis ?? null,
+    })
     return {
       market: market.market,
       pair: market.sample.pair,
       twoSided: quotesCurrent && market.sample.two_sided,
+      observation: market.observation,
+      observedAt: quotesCurrent ? model.observation.liquidityObservedAt : null,
+      activitySource: market.activitySource,
+      activityObservedAt: market.activityObservedAt,
+      warningActive: quotesCurrent && diagnosisFromLiquidity ? market.warningActive : false,
+      warningAfterSeconds: market.warningAfterSeconds,
+      sides: {
+        buy: toSideEvidence(buy),
+        sell: toSideEvidence(sell),
+      },
       spreadActualBps: parseAmount(market.ownSpreadBps ?? null),
       spreadTargetBps: spreadPlan.available ? parseAmount(spreadPlan.value.target_bps) : null,
       bestBid: buy?.price ?? null,
@@ -286,7 +334,7 @@ export function deriveLiquidity(model: OverviewModel, supp: Supplement | null): 
         eligibleSeconds: rollingValue?.eligible_seconds ?? market.coverageWindow.eligibleSeconds,
         notEligibleSeconds: rollingValue?.restricted_seconds ?? market.coverageWindow.readinessIneligibleObservedSeconds,
         unknownSeconds: rollingValue?.eligibility_unknown_seconds ?? market.coverageWindow.unknownSeconds,
-        quotingAbsentSeconds: quotesCurrent ? market.noQuoteSeconds : null,
+        quotingAbsentSeconds: quotesCurrent && diagnosisFromLiquidity ? market.noQuoteSeconds : null,
         diagnosis: diagnosisSide?.diagnosis?.next_action ?? null,
         perMinute: rollingValue?.per_minute ?? null,
       },

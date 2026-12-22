@@ -66,28 +66,37 @@ async def test_position_report_mark_price_comes_from_the_same_account_read(mark_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('delayed', ['1200', '1300', None, '', 'invalid', '9999999999999999999'])
-async def test_mark_push_order_preserves_the_whole_observation_on_replay(delayed):
+async def test_mark_push_order_ignores_older_frames_and_withdraws_conflicting_prices(delayed):
     _, connector = configured()
     row = dict(position(), uTime='1100', tradeId='7', pTime='1300', markPx='79', liqPx='80')
     await connector._process_account_position_event(row)
     key, = connector.account_positions
     latest = connector.position_observations[key]
     await connector._process_account_position_event(dict(row, pTime=delayed, markPx='101', liqPx='75'))
-    assert connector.position_observations[key] is latest
-    assert latest['mark_price'] == Decimal('79')
-    assert latest['liquidation_price'] == Decimal('80')
+    current = connector.position_observations[key]
+    assert current['observed_at'] == latest['observed_at'] == 1.3
+    if delayed == '1200':
+        assert current is latest
+        assert current['mark_price'] == Decimal('79')
+        assert current['liquidation_price'] == Decimal('80')
+    else:
+        assert current['mark_price'] is None
+        assert current['liquidation_price'] is None
+        assert connector._poll_notifier.refresh.is_set()
     await connector._process_account_position_event(dict(row, pTime='1400', markPx='81'))
     assert connector.position_observations[key]['mark_price'] == Decimal('81')
 
 
 @pytest.mark.asyncio
-async def test_mark_push_supersedes_racing_rest_but_later_rest_can_refresh_without_losing_push_order():
+async def test_mark_push_supersedes_racing_rest_but_later_rest_can_refresh_without_losing_push_order(monkeypatch):
+    monkeypatch.setattr(time, 'time', lambda: 1.2)
     _, connector = configured()
     row = dict(position(), uTime='1100', tradeId='7', liqPx='80', markPx='99')
     await read_positions(connector, row)
     key, = connector.account_positions
 
     async def read(**kwargs):
+        monkeypatch.setattr(time, 'time', lambda: 1.4)
         await connector._process_account_position_event(dict(row, pTime='1300', markPx='79'))
         return {'code': '0', 'data': [row]}
 
@@ -101,9 +110,14 @@ async def test_mark_push_supersedes_racing_rest_but_later_rest_can_refresh_witho
     assert connector.position_observations[key] is refreshed
 
     # A new execution takes precedence over the previous mark's push time.
-    await connector._process_account_position_event(dict(row, pos='3', tradeId='8', markPx='82'))
+    await connector._process_account_position_event(dict(row, pos='3', tradeId='8', pTime='1350', markPx='82'))
     assert connector.account_positions[key].amount == Decimal('.3')
     assert connector.position_observations[key]['mark_price'] == Decimal('82')
+
+    # Without a price clock only the new execution quantity is authoritative.
+    await connector._process_account_position_event(dict(row, pos='4', tradeId='9', markPx='83'))
+    assert connector.account_positions[key].amount == Decimal('.4')
+    assert connector.position_observations[key]['mark_price'] is None
 
 
 @pytest.mark.asyncio

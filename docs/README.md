@@ -21,10 +21,11 @@ under the ignored `build/` directory.
 ## Plans and API contract
 
 - [Current delivery and remaining verification](plans/README.md)
+- [OKX runtime correctness and latency checklist](plans/MM_OKX_RUNTIME_OPTIMIZATION_TDD_PLAN.md)
 - [PostgreSQL / Cloud Run](plans/POSTGRES_CLOUD_RUN_PORT_PLAN.md)
 - [Admin access / credentials](plans/ADMIN_ACCESS_OKX_CREDENTIALS_TDD_PLAN.md)
 - [Actual Demo versus current offline image](plans/OKX_DEMO_CURRENT_IMAGE_ACCEPTANCE.md)
-- [Latest runtime TDD checklist](plans/MM_RUNTIME_FOLLOWUP_REMEDIATION_TDD_PLAN.md)
+- [Earlier runtime remediation checklist](plans/MM_RUNTIME_FOLLOWUP_REMEDIATION_TDD_PLAN.md)
 - [Historical plans/reports in Git](../reports/README.md#historical-records)
 - [OpenAPI contract](api/openapi.json), generated with `make swagger` and checked
   with `make swagger-check`; this remains API documentation, not a result artifact.

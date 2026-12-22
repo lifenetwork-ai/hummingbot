@@ -24,6 +24,7 @@ from hummingbot.connector.okx_order_status import remember_rejected_price
 from hummingbot.core.admission_snapshot import admission_observations
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.order_submission_guard import (
     SessionSubmissionBlocked,
     SubmissionBlocked,
@@ -243,7 +244,7 @@ def test_native_creator_retires_only_its_own_confirmed_marker_on_handoff(owned, 
 
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-@pytest.mark.parametrize('change', ['frozen', 'expired', 'invalid'])
+@pytest.mark.parametrize('change', ['frozen', 'expired', 'invalid', 'fee_increased'])
 def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(owned, monkeypatch, side, change):
     _, _, connector, entry, order, data = prepare_opening(owned, 'okx', side)
     rest, transport = assistant()
@@ -256,6 +257,9 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
     connector.account_balance_observations = {
         token: dict(cash_balance=connector.get_balance(token), available_cash=connector.get_available_balance(token),
                     observed_at=time.time()) for token in order.trading_pair.split('-')}
+    if change == 'fee_increased':
+        principal = order.amount * order.price if side == TradeType.BUY else order.amount
+        connector.account_balance_observations[asset]['available_cash'] = principal
     initial = connector.account_balance_observations[asset]['available_cash']
     commit = owned.owner._record_send_attempt
 
@@ -263,6 +267,8 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
         await commit(*args, **kwargs)
         if change == 'frozen':
             connector.account_balance_observations[asset]['available_cash'] = Decimal(0)
+        elif change == 'fee_increased':
+            connector.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.001'))
         elif change == 'expired':
             connector.account_balance_observations[asset]['observed_at'] -= 3600
         else:
@@ -275,7 +281,7 @@ def test_spot_dispatch_rechecks_free_cash_after_marker_without_scoped_recovery(o
         with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed gate=dispatch wallet_pending=0') as rejected:
             owned.loop.run_until_complete(send(rest, data))
         reason = 'account_balance_unavailable'
-        if change == 'frozen':
+        if change in ('frozen', 'fee_increased'):
             reason = 'insufficient_quote_balance' if side == TradeType.BUY else 'insufficient_base_balance'
         assert f'entry_denial={reason}' in str(rejected.value)
     transport.call.assert_not_awaited()

@@ -34,7 +34,7 @@ from hummingbot.core.order_submission_guard import (
     spot_create_before_send,
 )
 from hummingbot.core.position_scope import validate_initial_positions
-from hummingbot.core.uncertain_order_reservations import retained_sell_debit
+from hummingbot.core.uncertain_order_reservations import retained_sell_debit, spot_cash_debit
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -1628,6 +1628,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     and bool(self.config.mm_session_id) and (self._bootstrap is None or self._bootstrap.market_qualified))
         return QuoteBudget(*exposure, quote, base, allocation, fit_spot)
 
+    def _spot_entry_debit(self, connector, side, level_id, price, amount, reject):
+        try:
+            return spot_cash_debit(connector, self.config.trading_pair, side, amount, price)
+        except (MarketReadinessBlocked, ArithmeticError, AttributeError, LookupError, TypeError, ValueError):
+            reject('fee_basis_unavailable', side, level_id=level_id)
+            return None
+
     def _admit_entry(self, connector, budget, side, level_id, price, amount, *, candidate=None, first_limit=None, reject=None):
         """Consume the budget only on acceptance. Native orders have immutable terms."""
         from hummingbot.core.order_submission_guard import recovery_side_permitted, spot_buy_preview
@@ -1646,8 +1653,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         buy = side == TradeType.BUY
         available = first_limit if first_limit is not None else budget.allocation
         reason = 'allocation_limit'
+        debit = None
+        if spot and self.config.runtime_config_managed:
+            debit = self._spot_entry_debit(connector, side, level_id, price, amount, reject)
+            if debit is None:
+                return None
         if budget.fit_spot:
-            funded = budget.quote if buy else budget.base * price
+            free = budget.quote if buy else budget.base
+            funded = free if buy else free * price
+            if debit is not None and debit.total > free:
+                funded = debit.funded_notional(free, side, price)
             if funded < available:
                 available = funded
                 reason = 'insufficient_quote_balance' if buy else 'insufficient_base_balance'
@@ -1663,6 +1678,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return None
             amount = fitted.amount
             candidate = fitted
+            # A size-dependent fee can change at a lot boundary. Never resize a native order.
+            debit = self._spot_entry_debit(connector, side, level_id, price, amount, reject)
+            if debit is None:
+                return None
         cost = Decimal(0)
         # At transport the durable outflow guard already owns this reservation.
         if candidate is not None and self.config.runtime_config_managed and spot and buy:
@@ -1673,7 +1692,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                           else 'spot_outflow_unavailable')
                 reject(reason, side, level_id=level_id)
                 return None
-        denial = budget.reserve(side, amount, price, spot=spot, leverage=self.config.leverage, within_caps=self._within_caps)
+        denial = budget.reserve(side, amount, price, spot=spot, leverage=self.config.leverage,
+                                within_caps=self._within_caps, spot_debit=debit.total if debit else None)
         if denial:
             reject(denial, side, level_id=level_id)
             return None

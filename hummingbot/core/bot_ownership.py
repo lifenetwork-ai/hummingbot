@@ -1365,11 +1365,19 @@ class BotOwnership:
             raise leader_error
 
     def before_order(self, connector, order):
+        existing = order.client_order_id in self.active_intents
+        order._failed_intent_write = None
         recorder = self._prepare_order_intent(connector, order)
         try:
             recorder.record_order_intent(connector, order)
         except IntentAdmissionBusy:
             self._release_busy_intent(order)
+            raise
+        except Exception:
+            # Only this synchronous create can have failed before its first
+            # durable write. The recorder must still prove absence under lock.
+            if not existing:
+                order._failed_intent_write = (self.owner_uuid, self.generation, order.client_order_id)
             raise
         self._intent_admission_retry_index = 0
         self._track_submission_task()
@@ -1585,11 +1593,6 @@ class BotOwnership:
             except Exception:
                 self.require_recovery('Automatic order reconciliation could not be recorded durably.')
                 return True
-        if order.client_order_id not in self.sent_intents and not order.exchange_order_id:
-            # This hook runs only in this process's create coroutine. Retain
-            # positive no-transport evidence even if a later cancel-not-found
-            # acknowledgement changes FAILED to CANCELED in the tracker.
-            self.unsent_rejections[order.client_order_id] = order
         if order.client_order_id in self.sent_intents:
             try:
                 if self.automatic_recovery.pause(order.client_order_id):
@@ -1602,18 +1605,27 @@ class BotOwnership:
             # tracker able to consume a late create/fill instead of emitting a
             # false failure event (and prompting an executor retry).
             return True
-        elif order.client_order_id in self.active_intents:
+        if not no_ack_or_fill(order):
+            self.require_recovery(UNSENT_INTENT_HALT)
+            return True
+        if order.client_order_id in self.active_intents:
             # No transport attempt passed the final gate in this process. It is
             # safe to reject that local intent, if this process still owns the DB.
             try:
                 self.check_owner()
                 from hummingbot.connector.markets_recorder import MarketsRecorder
                 recorder = MarketsRecorder._shared_instance
-                recorder.reject_unsent_order(connector, order.client_order_id)
+                failed_write = getattr(order, '_failed_intent_write', None) == (
+                    self.owner_uuid, self.generation, order.client_order_id)
+                recorder.reject_unsent_order(connector, order.client_order_id, require_existing=not failed_write)
                 self._release_unsent_admission(order.client_order_id)
             except Exception as error:
                 self._log_unsent_rejection_failure(order.client_order_id, error)
                 self.require_recovery(UNSENT_INTENT_HALT)
+                return True
+        # Retain proof only after a durable intent, if any, was retired.
+        # A later cancel-not-found can change FAILED to CANCELED.
+        self.unsent_rejections[order.client_order_id] = order
         return False
 
     @staticmethod

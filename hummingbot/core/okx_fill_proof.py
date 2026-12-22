@@ -187,6 +187,11 @@ class OrderEvidence:
     unresolved_ids: set[str] = field(default_factory=set)
 
     @property
+    def has_observation(self):
+        """A signed observation vetoes rejection even before the tracker applies it."""
+        return bool(self.latest or self.minimum or self.trades or self.conflicts or self.unresolved_ids)
+
+    @property
     def snapshot(self):
         # Entries are append-only. Compare without copying history under the recorder lock.
         return self.latest, self.minimum, len(self.trades), self.conflicts

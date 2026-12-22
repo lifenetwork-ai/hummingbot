@@ -13,6 +13,7 @@ from hummingbot.cli.admin_observations import capture_reporting, reporting_view
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
+from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.balance_verifier import BalanceVerifier, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot
@@ -1474,6 +1475,75 @@ def linked_wallets():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('peer', ['newer', 'fault', 'omitted', 'different_account'])
+async def test_owner_wallet_scope_agrees_across_skew_fill_and_sibling_dispatch(monkeypatch, peer):
+    from hummingbot.core import order_submission_guard
+
+    spot, swap = linked_wallets()
+    owner = SimpleNamespace(connectors={spot.name: spot, swap.name: swap})
+    monkeypatch.setattr(order_submission_guard, '_guard', owner)
+    # A profile provider can expose only its trading connector.
+    provider = {spot.name: spot}
+    for adapter in (spot, swap):
+        await read_wallet(adapter, 1100, cash('BTC', 10, 1100), cash('USDT', 20, 1100))
+    with admission_snapshot():
+        assert entry_funds(spot, 'BTC-USDT', spot=True, connectors=provider) == (20, 10)
+    if peer == 'different_account':
+        swap.account_uid = 'B'
+    if peer == 'omitted':
+        await read_wallet(swap, 1200, cash('USDT', 20, 1100))
+    else:
+        await private_account_update(swap, dict(uTime='1200', details=[
+            cash('BTC', 'bad' if peer == 'fault' else 4, 1200)]))
+    with admission_snapshot(object(), dispatch=True):
+        if peer in ('fault', 'different_account'):
+            with pytest.raises(ValueError):
+                inventory_cash(spot, ('BTC', 'USDT'), time.time(), connectors=provider)
+            assert not BalanceVerifier.spot_covers_fill(
+                spot, 'BTC-USDT', TradeType.SELL, 1, 1, time.time(), 60, connectors=provider)
+            with pytest.raises(ValueError):
+                entry_funds(spot, 'BTC-USDT', spot=True, connectors=provider)
+        else:
+            expected = 0 if peer == 'omitted' else 4
+            assert inventory_cash(spot, ('BTC', 'USDT'), time.time(), connectors=provider)[0] == (expected, 20)
+            assert entry_funds(spot, 'BTC-USDT', spot=True, connectors=provider) == (20, expected)
+    # Each sibling must sample again even if the previous dispatch passed.
+    swap.account_uid = 'A'
+    await read_wallet(swap, 1400, cash('BTC', 2, 1400), cash('USDT', 20, 1100))
+    with admission_snapshot(object(), dispatch=True):
+        assert entry_funds(spot, 'BTC-USDT', spot=True, connectors=provider) == (20, 2)
+
+
+@pytest.mark.asyncio
+async def test_shared_wallet_resolves_once_per_asset_and_gate_but_rechecks_binding(monkeypatch):
+    spot, swap = linked_wallets()
+    markets = {spot.name: spot, swap.name: swap}
+    for adapter, tick in ((spot, 1100), (swap, 1200)):
+        await read_wallet(adapter, tick, cash('BTC', 10, tick), cash('USDT', 20, tick))
+    calls = []
+    resolve = BalanceVerifier.resolve
+
+    def count(sample, other):
+        calls.append(sample.asset)
+        return resolve(sample, other)
+
+    monkeypatch.setattr(BalanceVerifier, 'resolve', count)
+    for dispatch in (False, True):
+        calls.clear()
+        with admission_snapshot(object(), dispatch=dispatch):
+            assert inventory_cash(spot, ('BTC', 'USDT'), time.time(), connectors=markets)[0] == (10, 20)
+            assert admission_balance(spot, 'BTC', connectors=markets).spot_inventory() == 10
+            assert entry_funds(spot, 'BTC-USDT', spot=True, connectors=markets) == (20, 10)
+            assert BalanceVerifier.spot_covers_fill(
+                spot, 'BTC-USDT', TradeType.SELL, 1, 1, time.time(), 60, connectors=markets)
+            assert calls == ['BTC', 'USDT']
+            swap.account_uid = 'B'
+            with pytest.raises(ValueError, match='binding_mismatch'):
+                admission_balance(spot, 'BTC', connectors=markets)
+            swap.account_uid = 'A'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('asset', ['BTC', 'USDT'])
 @pytest.mark.parametrize('reverse', [True, False])
 async def test_peer_fault_wins_over_last_good_timestamp_in_all_views(asset, reverse):
@@ -2768,7 +2838,7 @@ async def test_signed_read_covers_only_preexisting_wallet_wakeup(case):
 @pytest.mark.parametrize('case', ['match', 'fill_first', 'fill_after', 'tie', 'stale', 'amount', 'frozen',
                                   'currency', 'cash', 'prior_fault', 'older_frame', 'second_frame', 'full_poll',
                                   'missing_frozen', 'negative', 'excess_cash', 'excess_equity', 'perpetual', 'sibling_fault',
-                                  'stable_gap', 'gap_opens', 'gap_returns_to_zero'])
+                                  'stable_gap', 'gap_opens', 'gap_returns_to_zero', 'sub_lot_excess'])
 async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, case):
     connector = (OkxPerpetualDerivative(trading_pairs=[], trading_required=False) if case == 'perpetual'
                  else OkxExchange('', '', '', trading_pairs=[], trading_required=False))
@@ -2781,6 +2851,9 @@ async def test_inflight_spot_read_confirms_only_a_matching_newer_freeze(asset, c
     private = dict(row, availBal='7', availEq='7', frozenBal='3')
     if case in ('stable_gap', 'gap_opens'):
         private['frozenBal'] = '2'
+    if case == 'sub_lot_excess':
+        connector.trading_rules['BTC-USDT'] = TradingRule('BTC-USDT', min_base_amount_increment=Decimal('1e-8'))
+        private['frozenBal'] = '3.000000000001'
     if case == 'cash':
         private['cashBal'] = '9'
     elif case == 'missing_frozen':

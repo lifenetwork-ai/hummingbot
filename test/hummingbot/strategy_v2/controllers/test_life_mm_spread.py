@@ -451,7 +451,8 @@ async def test_sell_replacement_trace_distinguishes_controller_wait_and_level_ba
     clock[0] += 100_000_000
     await controller.control_task()
     assert controller.actions_queue.empty()
-    connector.get_available_balance.side_effect = lambda asset: fills['sell_0'].amount if asset == 'LIFE' else Decimal(1000)
+    first_debit = fills['sell_0'].amount * (1 + connector.get_fee.return_value.percent)
+    connector.get_available_balance.side_effect = lambda asset: first_debit if asset == 'LIFE' else Decimal(1000)
     controller.executors_update_event.set()
     clock[0] = 4_000_000_000
     await controller.control_task()
