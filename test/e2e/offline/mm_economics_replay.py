@@ -95,7 +95,10 @@ class LocalConnector:
     def get_order_price_quantum(self, *_):
         return QUANTUM
 
-    def get_fee(self, **_):
+    def get_fee(self, base_currency, quote_currency, order_type, order_side, amount, price=D('NaN'),
+                is_maker=None, *, position_action=None):
+        # Spot admission passes positional terms. Spread policy names them
+        # and supplies position_action for Perpetual orders.
         return AddedToCostTradeFee(percent=self.provider.assumptions.maker_fee_rate)
 
 

@@ -88,6 +88,20 @@ def command(harness, port, action, **values):
     return time.perf_counter() - started, receipt
 
 
+def establish_load_origin(harness, port, *, history_rows, spot_outflow):
+    """Let normal Start certify the empty fixture before it contains historical fills."""
+    if not history_rows and not spot_outflow:
+        return
+    command(harness, port, "start", market_mode="spot", selection="fixed", profile_id="sideways", duration_seconds=600)
+    if spot_outflow:
+        poll(lambda: bool((harness.state()["recovery_state"].get("spot_outflow") or {}).get("binding")),
+             description="verified empty-DB outflow binding before historical fixture insertion")
+    command(harness, port, "stop")
+    # Once the synthetic fills exist, startup must refuse to invent this proof.
+    assert harness.sql("SELECT count(*) FROM runtime_checkpoints c JOIN bot_state b USING (config_file_path) "
+                       "WHERE c.payload->>'baseline' = 'empty_ledger'") == '1', "Missing empty-ledger runtime checkpoint"
+
+
 def read_metrics(harness, bot):
     raw = docker("exec", bot, "cat", "/tmp/load-metrics.json", check=False)
     if raw.returncode:
@@ -456,13 +470,7 @@ def main():
                         assert role_metrics.get('incident_capture', {}).get('max_incidents') == args.incident_max_captures, 'Incident capacity not applied to runtime role'
                 poll(lambda: bool(harness.state().get("status")), description="load owner status")
                 print(f"Local load evidence: {report}", flush=True)
-                if args.spot_outflow:
-                    # Establish the verified empty-DB origin, not a relabelled
-                    # legacy history or a test-only bypass of warmup.
-                    command(harness, port, "start", market_mode="spot", selection="fixed", profile_id="sideways", duration_seconds=600)
-                    poll(lambda: bool((harness.state()["recovery_state"].get("spot_outflow") or {}).get("binding")),
-                         description="verified empty-DB outflow binding before historical fixture insertion")
-                    command(harness, port, "stop")
+                establish_load_origin(harness, port, history_rows=args.history_rows, spot_outflow=args.spot_outflow)
                 evidence['history_preparation'] = {}
                 prepare_history(harness, bot, args.history_rows, active_outflow=args.enhancements,
                                 seed=seed_history, evidence=evidence['history_preparation'])

@@ -93,7 +93,7 @@ class QuoteBudget:
     fit_spot: bool = False
     planned_buy: Decimal = ZERO
 
-    def reserve(self, side, amount, price, *, spot, leverage, within_caps, limits=None, closing_fee=None):
+    def reserve(self, side, amount, price, *, spot, leverage, within_caps, limits=None, closing_fee=None, spot_debit=None):
         """Consume only accepted quotes. A close reserves fees but never releases exposure."""
         if (side not in (TradeType.BUY, TradeType.SELL) or not price.is_finite() or price <= 0
                 or not amount.is_finite() or amount <= 0):
@@ -109,12 +109,18 @@ class QuoteBudget:
                 short += amount
             if not within_caps(long, short, limits=limits):
                 return 'inventory_limit'
-        if spot and side == TradeType.SELL:
-            if amount > self.base:
-                return 'insufficient_base_balance'
-            self.base -= amount
+        if spot:
+            principal = amount if side == TradeType.SELL else notional
+            required = principal if spot_debit is None else spot_debit
+            if not required.is_finite() or required < principal:
+                return 'fee_basis_unavailable'
         else:
             required = quote_collateral(notional, leverage, closing_fee=closing_fee)
+        if spot and side == TradeType.SELL:
+            if required > self.base:
+                return 'insufficient_base_balance'
+            self.base -= required
+        else:
             if not required.is_finite() or required < 0 or required > self.quote:
                 return 'insufficient_quote_balance'
             self.quote -= required

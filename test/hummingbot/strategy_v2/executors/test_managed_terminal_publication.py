@@ -177,6 +177,26 @@ async def test_failed_commit_does_not_publish_or_release_and_periodic_retry_rema
 
 
 @pytest.mark.asyncio
+async def test_immediate_burst_promotes_one_timer_without_requeueing_or_delaying_it(native_publication):
+    strategy, _, executor, _, _, controller = native_publication()
+    strategy.update_executors_info = MagicMock()
+    strategy._queue_managed_executor_report(executor)
+    delayed = strategy._managed_report_handle
+    strategy._queue_managed_executor_report(executor, immediate=True)
+    first = strategy._managed_report_handle
+    assert delayed.cancelled()
+    for _ in range(100):
+        strategy._queue_managed_executor_report(executor, immediate=True)
+    assert strategy._managed_report_handle is first and not first.cancelled()
+    await asyncio.sleep(0)
+    strategy.update_executors_info.assert_called_once()
+    strategy._queue_managed_executor_report(executor, immediate=True)
+    controller.config = controller.config.model_copy(update={'mm_generation': 2})
+    await asyncio.sleep(0)
+    strategy.update_executors_info.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_burst_coalesces_and_foreign_generation_does_not_publish(native_publication):
     strategy, _, executor, _, _, controller = native_publication()
     strategy.update_executors_info = MagicMock()

@@ -1,5 +1,10 @@
 # Plans and remaining verification
 
+The [OKX runtime correctness and latency plan](MM_OKX_RUNTIME_OPTIMIZATION_TDD_PLAN.md)
+starts with a reproduced out-of-order position update. It tracks wallet and
+order verification, recovery, quote gaps and PostgreSQL latency through local
+replay, packaged tests and a separate Demo comparison.
+
 The [account balance changes TDD plan](ACCOUNT_BALANCE_CHANGES_TDD_PLAN.md) covers
 per-asset cash changes by reporting date and session in the Balances panel.
 

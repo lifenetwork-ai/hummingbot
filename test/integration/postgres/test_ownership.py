@@ -984,6 +984,31 @@ def test_stale_process_cannot_write_tracking_state(owned):
         successor.release()
 
 
+@pytest.mark.parametrize('conflict', ['observed', 'checkpoint', 'send_marker'])
+def test_synchronous_failure_never_discards_contradictory_submission_evidence(owned, conflict):
+    from hummingbot.core.okx_fill_proof import order_evidence
+    from hummingbot.model.runtime_journal import SubmissionAttempt
+
+    order = intent(owned)
+    identity = order.client_order_id
+    if conflict == 'send_marker':
+        seed_sent_attempt(owned, identity)
+        owned.owner.sent_intents.discard(identity)  # Simulate losing the local marker.
+    elif conflict == 'observed':
+        order_evidence(order).observe(dict(ordId='venue', uTime='1700000001000'), OrderState.OPEN, Decimal(0))
+    else:
+        with owned.manager.get_new_session() as db, db.begin():
+            saved = db.query(MarketState).one()
+            saved.saved_state = {identity: dict(order.to_json(), last_venue_update_ms=1700000001000)}
+    assert owned.owner.order_failed(owned.market, order)
+    assert identity in owned.owner.active_intents and identity not in owned.owner.unsent_rejections
+    assert owned.store.read()['recovery_state']['halt']
+    with owned.manager.get_new_session() as db:
+        assert db.get(Order, identity).creation_pending
+        assert db.get(SubmissionAttempt, identity).state == ('possibly_sent' if conflict == 'send_marker' else 'prepared')
+        assert identity in db.query(MarketState).one().saved_state
+
+
 def test_control_change_after_intent_blocks_wire_and_unsent_identity_can_be_rejected(owned):
     order = intent(owned)
     owned.store.control(expected_version=1, desired_state="stopped")

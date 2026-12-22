@@ -12,6 +12,7 @@ from controllers.market_making.life_mm import LifeMMController
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.okx_account_observations import apply_private_account_update
 from hummingbot.core import engine_diagnostics
+from hummingbot.core.balance_verifier import BalanceVerifier
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base, StrategyV2ConfigBase
@@ -199,6 +200,43 @@ async def test_spot_sell_trace_distinguishes_late_cash_from_report_publication(e
     assert replacement['handoff_requested_at_ns'] == replacement['account_ready_at_ns']
     assert replacement['base_wait_at_ns'] == replacement['account_wait_at_ns']
     assert replacement['quote_wait_at_ns'] < replacement['account_ready_at_ns']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('depth', [1, 10])
+async def test_one_wallet_observation_wakes_all_funded_levels_on_next_turn(entry_account, depth):
+    state = entry_account
+    strategy = state.strategy
+    # Keep the ordinary completion timer pending until both assets catch up.
+    strategy.MANAGED_REPORT_COALESCE_SECONDS = 60
+    strategy.update_executors_info = MagicMock()
+    entries = []
+    for side in (TradeType.BUY, TradeType.SELL):
+        for i in range(depth):
+            config = state.executor.config.model_copy(update={'id': f'{side.name}-{i}', 'side': side})
+            entry = MagicMock(config=config, is_active=True, _is_managed_maker_entry=True, _open_order=None)
+            entry._completed_entry_fill.return_value = (2, 0, None)
+            entries.append(entry)
+    strategy.executor_orchestrator.active_executors['maker'] = entries
+    strategy._queue_managed_executor_report(entries[0])
+    initial = strategy._managed_report_handle
+    with patch.object(BalanceVerifier, '_read', wraps=BalanceVerifier._read) as read:
+        for _ in range(100):
+            state.observe('LIFE')
+            state.observe('USDT')
+        await asyncio.sleep(0)  # Observe the coalesced wallet event.
+        assert read.call_count == 2
+        assert all(entry._completed_entry_fill.call_count == 1 for entry in entries)
+        assert initial.cancelled()
+        strategy.update_executors_info.assert_not_called()
+        await asyncio.sleep(0)  # Publish outside the account callback.
+        strategy.update_executors_info.assert_called_once()
+        state.observe('LIFE', updated_ms='3100')
+        await asyncio.sleep(0)
+        assert read.call_count == 4
+        assert strategy._managed_report_handle is None
+        strategy.update_executors_info.assert_called_once()
+    state.recorder.checkpoint_held_positions.assert_not_called()
 
 
 @pytest.mark.asyncio

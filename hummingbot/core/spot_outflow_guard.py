@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from hummingbot.connector.okx_order_status import FILL_PAGE_SIZE, fill_pages, order_status_data
 from hummingbot.connector.okx_order_terms import OrderTerms
+from hummingbot.core.admission_snapshot import spot_maker_fee
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -282,7 +283,7 @@ class SpotOutflowGuard:
 
     def _flat_fee(self, connector, order):
         base, quote = order.trading_pair.split("-")
-        fee = connector.get_fee(base, quote, order.order_type, order.trade_type, order.amount, order.price, is_maker=True)
+        fee = spot_maker_fee(connector, base, quote, order.order_type, order.trade_type, order.amount, order.price)
         percent = Decimal(fee.percent)
         if not percent.is_finite() or abs(percent) > 1:
             raise ValueError("spot_outflow_fee_unavailable")
@@ -379,7 +380,7 @@ class SpotOutflowGuard:
         order = SimpleNamespace(trading_pair=self.policy["trading_pair"], amount=amount, price=price,
                                 order_type=OrderType.LIMIT_MAKER, trade_type=TradeType.BUY)
         try:
-            required = amount * price * (1 + self.config.fee_allowance_rate) + self._flat_fee(connector, order)
+            required = self.projection.required_quote(amount, price, self._flat_fee(connector, order))
             used = max(ZERO, self.projection.net) + self.projection.reserved() + planned_quote
             allowed = used + required <= self.config.max_net_outflow_quote
         except (ValueError, TypeError, ArithmeticError):
@@ -443,11 +444,14 @@ class SpotOutflowGuard:
                 or self.binding is None or self.identity() != self.binding):
             return None
         remaining = buy_notional
+        local_cost = ZERO
         seen = set()
         acknowledged = False
         for order in orders:
             key = order.client_order_id
-            if key in seen:
+            if (key in seen or order.trading_pair != self.policy['trading_pair'] or order.trade_type != TradeType.BUY
+                    or order.order_type != OrderType.LIMIT_MAKER or order.order_fills
+                    or order.executed_amount_base or order.executed_amount_quote):
                 return None
             seen.add(key)
             registered, original = self.orders.get(key, (None, None))
@@ -458,14 +462,14 @@ class SpotOutflowGuard:
                         or not spot_create_before_send(connector, order, entry)):
                     return None
                 if key not in self.owner.active_intents:
-                    # No intent yet. Leave the full proposal in the unmatched budget.
+                    # No durable hold yet. Replace only this local principal
+                    # with its fee-inclusive cost, without mutating the projection.
                     if hold is not None or registered is not None:
                         return None
+                    remaining -= order.amount * order.price
+                    local_cost += projection.required_quote(order.amount, order.price, self._flat_fee(connector, order))
                     continue
             if (registered is not connector or original is not order
-                    or order.trading_pair != self.policy['trading_pair'] or order.trade_type != TradeType.BUY
-                    or order.order_type != OrderType.LIMIT_MAKER or order.order_fills
-                    or order.executed_amount_base or order.executed_amount_quote
                     or hold is None or hold.committed or hold.seen or hold.terminal_amount is not None
                     or key in projection.future_costs
                     or (hold.amount, hold.price, hold.flat_fee) != (order.amount, order.price, self._flat_fee(connector, order))):
@@ -481,7 +485,7 @@ class SpotOutflowGuard:
             remaining -= hold.amount * hold.price
         # The projection already charges fees and all live BUY reservations.
         # Also charge any unmatched proposal budget while it drains.
-        return projection.covered_reservation(remaining) if acknowledged and remaining >= ZERO else None
+        return projection.covered_reservation(remaining + local_cost) if acknowledged and remaining >= ZERO else None
 
     def mark_terminal_pending(self, client_id):
         first = not self.terminal_pending

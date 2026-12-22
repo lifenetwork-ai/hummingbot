@@ -3,8 +3,10 @@
 This module supplies no ownership, session or financial authority. It never
 credits unproved executions, cash proceeds or rebates, and never resolves an ID.
 """
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation, localcontext
+from typing import NamedTuple
 
+from hummingbot.core.admission_snapshot import spot_maker_fee
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, DeductedFromReturnsTradeFee
 from hummingbot.core.order_submission_guard import (
@@ -26,23 +28,73 @@ SELL_RECHECK_SECONDS = {
 ZERO = Decimal(0)
 
 
+def _buy_holds(amount, price, percent, token, base, quote):
+    return (amount * (1 + max(ZERO, -percent) if token == base else 1),
+            amount * price * (1 + max(ZERO, percent) if token == quote else 1))
+
+
+def _fee_terms(fee, base, quote, side):
+    if not isinstance(fee, (AddedToCostTradeFee, DeductedFromReturnsTradeFee)):
+        raise MarketReadinessBlocked('uncertain_fee_unavailable')
+    percent = Decimal(str(fee.percent))
+    spend, receive = (quote, base) if side == TradeType.BUY else (base, quote)
+    token = fee.percent_token or (spend if isinstance(fee, AddedToCostTradeFee) else receive)
+    if not percent.is_finite() or abs(percent) >= 1 or token not in (base, quote):
+        raise MarketReadinessBlocked('uncertain_fee_unavailable')
+    return percent, token
+
+
+class SpotCashDebit(NamedTuple):
+    total: Decimal
+    rate: Decimal
+    flat: Decimal
+
+    def funded_notional(self, free, side, price):
+        """Translate free spending units into the pre-fee quote sizing limit."""
+        with localcontext() as context:
+            context.rounding = ROUND_DOWN
+            principal = max(ZERO, free - self.flat) / (1 + self.rate)
+            return principal if side == TradeType.BUY else principal * price
+
+
+def spot_cash_debit(connector, pair, side, amount, price, *, order_type=OrderType.LIMIT_MAKER):
+    """Charge the spending currency once. Never fund an order with future rebates."""
+    base, quote = pair.split('-')
+    fee = spot_maker_fee(connector, base, quote, order_type, side, amount, price)
+    percent, token = _fee_terms(fee, base, quote, side)
+    base_rate = max(ZERO, percent) if token == base else ZERO
+    quote_rate = max(ZERO, percent) if token == quote else ZERO
+    base_flat = quote_flat = ZERO
+    for flat in fee.flat_fees:
+        value = Decimal(str(flat.amount))
+        if not value.is_finite() or flat.token not in (base, quote):
+            raise MarketReadinessBlocked('uncertain_fee_unavailable')
+        if flat.token == base:
+            base_flat += max(ZERO, value)
+        else:
+            quote_flat += max(ZERO, value)
+    if side == TradeType.BUY and amount * base_rate + base_flat < amount:
+        _, quote_hold = _buy_holds(amount, price, percent, token, base, quote)
+        return SpotCashDebit(quote_hold + quote_flat, quote_rate, quote_flat)
+    if side == TradeType.SELL and amount * price * quote_rate + quote_flat < amount * price:
+        return SpotCashDebit(amount + amount * base_rate + base_flat, base_rate, base_flat)
+    raise MarketReadinessBlocked('uncertain_fee_unavailable')
+
+
 def buy_fee_envelope(connector, order):
     """Persist supported fee assumptions before transport, never reconstruct them later."""
     try:
         if connector.name != 'okx' or order.trade_type != TradeType.BUY or order.order_type != OrderType.LIMIT_MAKER:
             return None
         base, quote = order.trading_pair.split('-')
-        fee = connector.get_fee(base, quote, order.order_type, order.trade_type, order.amount, order.price, is_maker=True)
-        if not isinstance(fee, (AddedToCostTradeFee, DeductedFromReturnsTradeFee)) or fee.flat_fees:
+        fee = spot_maker_fee(connector, base, quote, order.order_type, order.trade_type, order.amount, order.price)
+        percent, token = _fee_terms(fee, base, quote, order.trade_type)
+        if fee.flat_fees:
             return None
-        percent = Decimal(str(fee.percent))
-        token = fee.percent_token or (quote if isinstance(fee, AddedToCostTradeFee) else base)
-        if not percent.is_finite() or abs(percent) >= 1 or token not in (base, quote):
-            return None
+        base_hold, quote_hold = _buy_holds(order.amount, order.price, percent, token, base, quote)
         return {'version': 1, 'percent': str(percent), 'percent_token': token,
-                'base_hold': str(order.amount * (1 + max(ZERO, -percent) if token == base else 1)),
-                'quote_hold': str(order.amount * order.price * (1 + max(ZERO, percent) if token == quote else 1))}
-    except (ArithmeticError, ValueError, TypeError, AttributeError):
+                'base_hold': str(base_hold), 'quote_hold': str(quote_hold)}
+    except (MarketReadinessBlocked, ArithmeticError, ValueError, TypeError, AttributeError):
         return None
 
 
@@ -94,8 +146,7 @@ def cohort(attempts, *, bindings, environment, config_file_path, max_quote):
         try:
             percent = Decimal(str(fee['percent']))
             token = fee['percent_token']
-            expected_base = amount * (1 + max(ZERO, -percent) if token == base else 1)
-            expected_quote = amount * price * (1 + max(ZERO, percent) if token == 'USDT' else 1)
+            expected_base, expected_quote = _buy_holds(amount, price, percent, token, base, 'USDT')
             if (type(fee['version']) is not int or fee['version'] != 1 or not percent.is_finite()
                     or abs(percent) >= 1 or token not in (base, 'USDT')
                     or number(fee['base_hold'], positive=True) != expected_base
@@ -112,30 +163,9 @@ def cohort(attempts, *, bindings, environment, config_file_path, max_quote):
 
 
 def sell_cost(connector, order):
-    base, quote = order.trading_pair.split('-')
     amount, price = number(order.amount, positive=True), number(order.price, positive=True)
-    fee = connector.get_fee(base, quote, order.order_type, order.trade_type, amount, price, is_maker=True)
-    if not isinstance(fee, (AddedToCostTradeFee, DeductedFromReturnsTradeFee)):
-        raise MarketReadinessBlocked('uncertain_fee_unavailable')
-    percent = Decimal(str(fee.percent))
-    if not percent.is_finite() or abs(percent) >= 1:
-        raise MarketReadinessBlocked('uncertain_fee_unavailable')
-    token = fee.percent_token or (base if isinstance(fee, AddedToCostTradeFee) else quote)
-    if token not in (base, quote):
-        raise MarketReadinessBlocked('uncertain_fee_unavailable')
-    cost = amount + (amount * max(ZERO, percent) if token == base else ZERO)
-    quote_cost = amount * price * max(ZERO, percent) if token == quote else ZERO
-    for flat in fee.flat_fees:
-        value = Decimal(str(flat.amount))
-        if not value.is_finite() or flat.token not in (base, quote):
-            raise MarketReadinessBlocked('uncertain_fee_unavailable')
-        if flat.token == base:
-            cost += max(ZERO, value)
-        else:
-            quote_cost += max(ZERO, value)
-    if quote_cost >= amount * price:
-        raise MarketReadinessBlocked('uncertain_fee_unavailable')
-    return reserved_sell_base(order, cost)
+    cost = spot_cash_debit(connector, order.trading_pair, TradeType.SELL, amount, price, order_type=order.order_type)
+    return reserved_sell_base(order, cost.total)
 
 
 def reserved_sell_base(order, cost):

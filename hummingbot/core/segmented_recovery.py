@@ -5,7 +5,7 @@ import time
 from copy import deepcopy
 
 from hummingbot.core.checkpoint_recovery import checked_trades, checkpoint_history_route, position_scope
-from hummingbot.core.recovery import RecoveryBlocked, fingerprint, gather_venue_proof_reads
+from hummingbot.core.recovery import RecoveryBlocked, fingerprint, gather_venue_proof_reads, retryable_venue_read
 from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id
 
 PAGE_SIZE = 100
@@ -142,7 +142,15 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
                 params['begin'] = str(since)
             if progress['cursor'] is not None:
                 params['after'] = progress['cursor']
-            page = await (venue.get(name, route, params) if prefetched is None else prefetched)
+            try:
+                page = await (venue.get(name, route, params) if prefetched is None else prefetched)
+            except Exception as error:
+                # Only the previous pages passed ledger verification. Persist
+                # their cursor under the same fence, then propagate the GET
+                # failure so normal backoff and boundary checks still apply.
+                if retryable_venue_read(error):
+                    await flush_progress()
+                raise
             prefetched = None
             if len(page) > PAGE_SIZE:
                 raise RecoveryBlocked('recovery_exchange_scope_incomplete')

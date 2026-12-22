@@ -18,6 +18,7 @@ from hummingbot.client.ui.interface_utils import format_df_for_printout
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.utils import split_hb_trading_pair
+from hummingbot.core.admission_snapshot import admission_snapshot
 from hummingbot.core.clock import Clock
 from hummingbot.core.data_type.common import MarketDict, PositionMode
 from hummingbot.core.data_type.limit_order import LimitOrder
@@ -289,6 +290,7 @@ class StrategyV2Base(StrategyPyBase):
         self.controller_reports: Dict[str, Dict] = {}
         self.controller_reports_error = None
         self._managed_report_handle = None
+        self._managed_report_immediate = False
         self._managed_report_pending = {}
         self._spot_account_progress_task = None
         self.market_data_provider = market_data_provider if market_data_provider is not None else MarketDataProvider(connectors)
@@ -832,7 +834,8 @@ class StrategyV2Base(StrategyPyBase):
         """Expose a proven full entry promptly; the controller still owns handoff."""
         if (executor.is_active and getattr(executor, '_is_managed_maker_entry', False)
                 and executor._completed_entry_fill_timestamp() is not None):
-            self._queue_managed_executor_report(executor)
+            # The wallet can precede the fill, with no later event to wake us.
+            self._queue_managed_executor_report(executor, immediate=executor.config.connector_name == 'okx')
 
     async def _watch_spot_account_progress(self, connector, event):
         """A later cash update may cover a full fill after its first report.
@@ -849,36 +852,41 @@ class StrategyV2Base(StrategyPyBase):
             if self.controller_reports_error is not None:
                 continue  # A failed report retains its ordinary clock retry.
             covered_entries = {}
-            for identity, controller in self.controllers.items():
-                config = controller.config
-                covers = getattr(controller, '_entry_account_covers_fill', None)
-                if (getattr(config, 'connector_name', None) != 'okx' or not callable(covers)
-                        or getattr(controller, '_session_admitted', False) is not True
-                        or getattr(controller, '_control_error', None) is not None):
-                    continue
-                scope = (getattr(config, 'mm_session_id', None), getattr(config, 'mm_generation', None))
-                queued = False
-                for executor in self.executor_orchestrator.active_executors.get(identity, []):
-                    if (getattr(executor, '_waiting_for_entry_balance', False) is True
-                            and (executor.config.mm_session_id, executor.config.mm_generation) == scope):
-                        executor._shutdown_orders_changed.set()
-                    if (not executor.is_active or getattr(executor, '_is_managed_maker_entry', False) is not True
-                            or (executor.config.mm_session_id, executor.config.mm_generation) != scope
-                            or executor.config.id in getattr(controller, '_stops_requested', ())):
+            # No await inside this observation. A later wallet publication
+            # and each controller or dispatch decision take fresh samples.
+            with admission_snapshot():
+                for identity, controller in self.controllers.items():
+                    config = controller.config
+                    covers = getattr(controller, '_entry_account_covers_fill', None)
+                    if (getattr(config, 'connector_name', None) != 'okx' or not callable(covers)
+                            or getattr(controller, '_session_admitted', False) is not True
+                            or getattr(controller, '_control_error', None) is not None):
                         continue
-                    fill = executor._completed_entry_fill()
-                    try:
-                        covered = fill is not None and covers(executor, *fill)
-                    except (ValueError, ArithmeticError, AttributeError, TypeError):
-                        covered = False
-                    if covered:
-                        native = getattr(executor, '_open_order', None)
-                        if native is not None:
-                            observe_spot_quote_handoff(executor.config, 'account_ready_at_ns', native.order_id)
-                        covered_entries[executor] = fill
-                        if not queued and reported.get(executor) != fill:
-                            self.notify_executor_entry_filled(executor)
-                            queued = True  # One report publishes the whole current controller.
+                    scope = (getattr(config, 'mm_session_id', None), getattr(config, 'mm_generation', None))
+                    queued = False
+                    for executor in self.executor_orchestrator.active_executors.get(identity, []):
+                        if (getattr(executor, '_waiting_for_entry_balance', False) is True
+                                and (executor.config.mm_session_id, executor.config.mm_generation) == scope):
+                            executor._shutdown_orders_changed.set()
+                        if (not executor.is_active or getattr(executor, '_is_managed_maker_entry', False) is not True
+                                or (executor.config.mm_session_id, executor.config.mm_generation) != scope
+                                or executor.config.id in getattr(controller, '_stops_requested', ())):
+                            continue
+                        fill = executor._completed_entry_fill()
+                        try:
+                            covered = fill is not None and covers(executor, *fill)
+                        except (ValueError, ArithmeticError, AttributeError, TypeError):
+                            covered = False
+                        if covered:
+                            native = getattr(executor, '_open_order', None)
+                            if native is not None:
+                                observe_spot_quote_handoff(executor.config, 'account_ready_at_ns', native.order_id)
+                            covered_entries[executor] = fill
+                            if not queued and reported.get(executor) != fill:
+                                # A full entry and covering cash are already proved.
+                                # Promote a pending report without waiting another window.
+                                self._queue_managed_executor_report(executor, immediate=True)
+                                queued = True  # One report publishes the whole current controller.
             # Retain only current covered entries: bounded by native residents,
             # without adding a report on every subsequent account update.
             reported = covered_entries
@@ -900,14 +908,15 @@ class StrategyV2Base(StrategyPyBase):
         if config.controller_id not in self._managed_report_pending and len(self._managed_report_pending) >= 64:
             return  # Bounded notifications; the regular clock remains the fallback.
         self._managed_report_pending[config.controller_id] = scope
+        if self._managed_report_handle is not None:
+            if not immediate or self._managed_report_immediate:
+                return
+            self._managed_report_handle.cancel()
+        self._managed_report_immediate = immediate
         if immediate:
-            # A proved zero-fill rejection can be repriced on the next turn.
-            # Publish the usual report after the recorder callback has returned.
-            if self._managed_report_handle is not None:
-                self._managed_report_handle.cancel()
+            # Preserve the first queued turn across a burst of notifications.
             self._managed_report_handle = loop.call_soon(self._publish_managed_terminal_reports, context=Context())
-            return
-        if self._managed_report_handle is None:
+        else:
             # A one-shot window also batches ACKs arriving on adjacent loop turns;
             # it does not add another periodic reporter or accelerate the clock.
             self._managed_report_handle = loop.call_later(

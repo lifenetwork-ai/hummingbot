@@ -11,6 +11,13 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState,
 from hummingbot.core.okx_fill_proof import ProofRegressed, order_evidence
 
 
+@pytest.mark.parametrize('seed', [0, 1, 2, 3, 4, 5, 6, 12, 18, 24, 30, 36])
+def test_interrupted_proof_regression_seeds(seed):
+    from test.hummingbot.connector.okx_lifecycle_replay import replay_interrupted_proof
+
+    replay_interrupted_proof(seed)
+
+
 def working_order():
     return InFlightOrder('client', 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.BUY, Decimal(1), 1,
                          price=Decimal(100), exchange_order_id='venue', initial_state=OrderState.OPEN)
@@ -112,7 +119,7 @@ async def test_generated_order_and_wallet_sequences(caplog):
     caplog.set_level(logging.ERROR)
     # Cover every side, venue and terminal outcome here. CI also runs the
     # larger permutation set without tracing every repeated Python call.
-    assert await exercise(0, 64) == 64
+    assert await exercise(0, 96) == 96
 
 
 @pytest.mark.asyncio
