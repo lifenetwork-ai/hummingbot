@@ -13,6 +13,7 @@ class AdmissionSnapshot:
     controllers: tuple | None = None
     reductions: dict = field(default_factory=dict)
     dispatch: bool = False
+    pending_handoffs: set[str] | None = None
     balances: dict | None = field(default_factory=dict)
     spot_fees: dict | None = field(default_factory=dict)
 
@@ -49,6 +50,7 @@ def admission_snapshot(order=None, *, dispatch=False):
         scope.order = None
         scope.controllers = None
         scope.reductions.clear()
+        scope.pending_handoffs = None
         scope.balances = None
         scope.spot_fees = None
         _admission.reset(token)

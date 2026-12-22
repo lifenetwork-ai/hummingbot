@@ -148,6 +148,7 @@ class OkxPerpetualDerivative(OKXAccountPolling, PerpetualDerivativePyBase):
         self._position_event_versions = self._position_state.versions
         self.position_update_ms = self._position_state.update_ms
         self.position_fill_confirmations = self._position_state.confirmations
+        self.position_update_event = self._position_state.update_event
 
     @property
     def authenticator(self) -> OkxPerpetualAuth:

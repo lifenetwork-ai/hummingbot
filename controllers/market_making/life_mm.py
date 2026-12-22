@@ -24,11 +24,12 @@ from hummingbot.core.engine_diagnostics import (
     observe_spot_withdrawals,
     trace_runtime,
 )
-from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait
+from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait, refresh_entry_fills
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
 from hummingbot.core.order_submission_guard import (
     MarketReadinessBlocked,
     admission_balance,
+    admission_observations,
     admission_snapshot,
     retained_spot_buy_cost,
     spot_create_stage,
@@ -1184,6 +1185,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if not self._entry_account_covers_fill(executor, stamp, info.get('entry_fill_received_ns', 0),
                                                    info.get('entry_fill_trade_id')):
                 observe_spot_quote_entry_stage(executor, 'account_wait_at_ns')
+                # Keep this observation only for this proposal. Reporting it must
+                # not rerun the account check or request another signed read.
+                snapshot = admission_observations(None)
+                if snapshot.pending_handoffs is None:
+                    snapshot.pending_handoffs = set()
+                snapshot.pending_handoffs.add(executor.id)
                 continue
             observe_spot_quote_entry_stage(executor, 'account_ready_at_ns')
             observe_spot_quote_entry_stage(executor, 'handoff_requested_at_ns')
@@ -1219,12 +1226,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def notify_entry_account_progress(self, connector):
         # Once the executor retires there may be no more reports to wake a
         # blocked level. Only wake on release, not on every private update.
-        pending = getattr(connector, '_mm_entry_fills', None)
-        if not isinstance(pending, dict) or not pending or self._executor_progress is None:
-            return
-        for side in (TradeType.BUY, TradeType.SELL):
-            if (self.config.trading_pair, side) in pending and not self.entry_fill_pending(connector, side):
-                self._executor_progress.set()
+        cfg = self.config
+        if self._executor_progress is not None and refresh_entry_fills(
+                connector, cfg.connector_name, cfg.trading_pair, self.market_data_provider.time(),
+                cfg.max_data_age_seconds, getattr(self.market_data_provider, 'connectors', None)):
+            self._executor_progress.set()
 
     def _resting_quote_amount(self, executor):
         # Only quote validity uses the acknowledged remainder. Account exposure
@@ -1264,6 +1270,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         observe_spot_withdrawals(self.config, self.executors_info, actions, 'spread_policy_rejected')
         return actions
 
+    @staticmethod
+    def _active_quote_reason(config):
+        pending = admission_observations(None).pending_handoffs
+        return 'entry_fill_pending' if pending and config.id in pending else 'active_executor'
+
     def get_levels_to_execute(self):
         if self.reduction_enabled:
             return self._reduction_levels()
@@ -1277,7 +1288,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 pending_levels.add(executor.config.level_id)
             if executor.is_active or retiring:
                 level = executor.config.level_id if retiring else executor.custom_info.get('level_id')
-                self._quote_reason('active_executor', executor.config.side, level_id=level,
+                self._quote_reason(self._active_quote_reason(executor.config), executor.config.side, level_id=level,
                                    trace_reason='executor_retiring' if retiring else None)
             elif (executor.close_type == CloseType.STOP_LOSS
                   and self.market_data_provider.time() - executor.close_timestamp < self.config.cooldown_time):

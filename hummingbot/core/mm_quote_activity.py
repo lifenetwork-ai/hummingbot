@@ -62,6 +62,10 @@ REASONS = {
 }
 
 
+# A fill awaiting account proof is operationally pending. Coverage remains unverified.
+_PENDING_ACTIVITY = PENDING_QUOTE_REASONS | {'entry_fill_pending'}
+
+
 def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta, continuous, warning_seconds):
     """Describe local evidence, never transport admission or a guessed root cause."""
     pending = (observation.get('pending_orders') or {}).get(side, {})
@@ -99,7 +103,9 @@ def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta
     if not math.isfinite(seconds):
         seconds = 0
     if stage == 'trading_conditions':
-        if set(codes) & {'insufficient_quote_balance', 'insufficient_base_balance', 'account_balance_unavailable'}:
+        if 'entry_fill_pending' in codes:
+            action = REASONS['entry_fill_pending']
+        elif set(codes) & {'insufficient_quote_balance', 'insufficient_base_balance', 'account_balance_unavailable'}:
             action = 'Check available balances and open-order reservations.'
         elif 'inventory_skew_sell_suppressed' in codes:
             action = REASONS['inventory_skew_sell_suppressed']
@@ -155,7 +161,7 @@ def quote_activity(observation, *, now, previous, delta, continuous, monitoring,
         else:
             if not codes:
                 codes = ['proposal_pending_confirmation' if proposed else 'quote_reason_unavailable']
-            state = 'pending' if set(codes) <= PENDING_QUOTE_REASONS else 'blocked'
+            state = 'pending' if set(codes) <= _PENDING_ACTIVITY else 'blocked'
             detail = ' '.join(REASONS.get(code, 'Waiting for required market data or guard conditions.') for code in codes)
         diagnosis = None
         if monitoring and not count:

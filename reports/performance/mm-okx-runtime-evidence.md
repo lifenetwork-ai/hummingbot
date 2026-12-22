@@ -958,3 +958,30 @@ continues to reconcile signed positions against restored holdings.
 
 This local evidence does not measure deployed replacement latency or
 qualify the 30-minute two-sided coverage target.
+
+
+### Entry rechecks before dispatch
+
+A new fill can invalidate a queued maker entry after proposal. The
+[PostgreSQL replay](../../test/integration/postgres/test_submission_admission_fairness.py)
+injects the fill at intent admission, final authorization and dispatch.
+Before the fix, the unsent order retired even when account proof arrived
+on the next turn. The first two gates now share each stage's existing
+300 ms budget across wallet, outflow and fill waits. They release the
+writer before waiting, keep the same order ID and repeat admission on
+wake. The 18 BUY and SELL cases cover proof arrival, revocation and timeout.
+The mock venue observes one send only on a successful pre-marker recheck.
+After the send marker, a failed gate cannot enter this wait.
+
+A newer fill advances the evidence required by all waiters. Spot checks
+the affected side. Perpetual requires both outstanding hedge legs before
+the controller resumes opening risk. [REST and WebSocket replay](../../test/hummingbot/connector/derivative/okx_perpetual/test_position_absence_proof.py)
+verifies that an older position update cannot release a retired entry.
+
+The controller reports `entry_fill_pending` during the handoff and after
+retirement. Coverage treats missing evidence as unverified. Submission
+spans record `admission_fill_wait_ms` and `final_fill_wait_ms` separately.
+The first-write metric requires a single proposal, a single submission
+and no observed rejection or retry. Older rows without a submission count
+remain in the overall replacement sample only. These checks use local
+fixtures and do not measure deployed latency.

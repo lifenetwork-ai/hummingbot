@@ -90,6 +90,8 @@ class MarketReadinessBlocked(SubmissionBlocked):
 class MarketDataOrderWait(MarketReadinessBlocked):
     """An unsent managed maker quote needs fresh controller admission."""
 
+    fill_recheck: asyncio.Event | None = None
+
 
 class PositionCheckpointOrderWait(MarketReadinessBlocked):
     """An unsent Spot maker SELL is waiting for a fresh position checkpoint."""

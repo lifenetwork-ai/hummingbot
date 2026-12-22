@@ -831,3 +831,31 @@ def test_durable_terminal_recovers_missing_executor_notification_once(monkeypatc
     [row] = tracer.snapshot()['submission_recent']
     assert row['operation'] == 'quote.buy_fill' and row['fill_committed_at_ns'] == 100
     assert row['lane'] == diagnostic._quote_level_key(('session', 'ctrl', 'BTC-USDT', 3), 'buy_0')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation,stage', [('order.admission', 'admission'), ('order.place', 'final')])
+async def test_fill_recheck_shares_proof_deadline_and_has_its_own_timing(monkeypatch, operation, stage):
+    now = [1_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    wait = _WalletWait(f'{stage}_wallet_wait_ms', lambda: ())
+    error = gates.MarketDataOrderWait('entry_fill_pending')
+    error.fill_recheck = asyncio.Event()
+    terminal = gates.SpotOutflowPending('spot_outflow_reconciling')
+    terminal.terminal_recheck = asyncio.Event()
+    terminal.terminal_recheck.set()
+    with tracer.span(operation, order='fixture'):
+        assert await wait.wait_after_block(terminal)
+        deadline = wait.deadline
+        task = asyncio.create_task(wait.wait_after_block(error))
+        await asyncio.sleep(0)
+        assert not task.done()
+        now[0] += 35_000_000
+        error.fill_recheck.set()
+        assert await task and wait.deadline == deadline
+        wait.deadline = asyncio.get_running_loop().time() - 1
+        assert not await wait.wait_after_block(error)
+    phase, = tracer.snapshot()['submission_recent']
+    assert phase[f'{stage}_fill_wait_ms'] == 35
+    assert phase[f'{stage}_outflow_wait_ms'] == 0

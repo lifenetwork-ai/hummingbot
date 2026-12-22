@@ -155,7 +155,7 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
         from test.integration.postgres.test_ownership import Throttler
         rest = RESTAssistant(SimpleNamespace(call=transport), Throttler(), auth=native.authenticator)
         monkeypatch.setattr(native._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest))
-        account_task = asyncio.create_task(state.strategy._watch_spot_account_progress(native, native.account_balance_update_event))
+        account_task = asyncio.create_task(state.strategy._watch_entry_account_progress('okx', native, native.account_balance_update_event))
         try:
             starting_quotes = own_quotes(native, pair, max_orders=16)
             if account_first:
@@ -170,7 +170,11 @@ async def test_native_replacement_waits_for_account_and_commit_then_ack_without_
                 observation = dict(valid=True, eligible=True, proposal=state.controller.quote_diagnostics, **before)
                 activity = quote_activity(observation, now=1003, previous=None, delta=0, continuous=False,
                                           monitoring=True, warning_seconds=20)
-                assert activity['sides'][side.name]['diagnosis']['stage'] == 'executor_activity'
+                waiting = activity['sides'][side.name]
+                assert waiting['state'] == 'pending'
+                assert 'entry_fill_pending' in waiting['reason_codes']
+                assert waiting['diagnosis']['stage'] == 'trading_conditions'
+                assert 'fill' in waiting['diagnosis']['next_action']
                 observe_cash()
             try:
                 await asyncio.wait_for(entered.wait(), REPLAY_TIMEOUT)

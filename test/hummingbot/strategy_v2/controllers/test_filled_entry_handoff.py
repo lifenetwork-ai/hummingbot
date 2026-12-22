@@ -113,6 +113,9 @@ async def test_incomplete_fill_or_unconfirmed_account_keeps_the_old_level(monkey
     assert not any(isinstance(a, StopExecutorAction) and a.executor_id == executor.config.id for a in actions)
     assert not any(isinstance(a, CreateExecutorAction) and a.executor_config.side == TradeType.BUY for a in actions)
     assert executor.status == RunnableStatus.RUNNING
+    if case in ('account_before_fill', 'unfilled', 'partial'):
+        codes = controller.quote_diagnostics['reasons']['BUY']
+        assert ('entry_fill_pending' in codes) == (case == 'account_before_fill')
 
 
 @pytest.mark.asyncio

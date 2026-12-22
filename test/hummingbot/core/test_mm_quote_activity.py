@@ -176,3 +176,16 @@ async def test_capture_connects_actual_controller_reasons_to_fresh_liquidity_wit
     assert 'session_admitted' not in result['markets']['spot']
     assert not owner.store.mock_calls
     source._api_request.assert_not_called()
+
+
+def test_pending_fill_explains_missing_quote_without_claiming_a_balance_deficit():
+    from hummingbot.core.overview_coverage import eligibility_evidence
+
+    value = observation(empty=True, reasons={'BUY': ['entry_fill_pending'], 'SELL': ['active_executor']})
+    value.update(slo_scope_valid=True, session_admitted=True)
+    side = sample(LiquidityObserver(), 1000, value)['sides']['BUY']
+    assert side['state'] == 'pending'
+    assert 'fill' in side['diagnosis']['next_action']
+    assert eligibility_evidence(value, now=1000, running=True) == ('unknown', 'entry_fill_pending')
+    value['proposal']['reasons']['SELL'].append('spot_outflow_limit')
+    assert eligibility_evidence(value, now=1000, running=True) == ('unknown', 'entry_fill_pending')

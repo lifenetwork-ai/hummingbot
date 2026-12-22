@@ -146,6 +146,12 @@ and the [Perpetual connector](../../hummingbot/connector/derivative/okx_perpetua
   hedge legs and keep independently verified CLOSE orders available.
   Check that PostgreSQL restores Spot venue times with a single checkpoint
   update. [Test scope](../../reports/performance/mm-okx-runtime-evidence.md#account-evidence-after-executor-retirement)
+- [x] **Local regression.** Recheck an unsent entry when a newer fill arrives
+  during intent admission or final authorization. Share the existing wait
+  deadline, release the database writer, and repeat admission on wake.
+  Verify that dispatch cannot retry after the send marker. Track missing
+  fill evidence across handoff and exclude retries from first-write timing.
+  [Test scope](../../reports/performance/mm-okx-runtime-evidence.md#entry-rechecks-before-dispatch)
 
 See [Phase 2 measurements and test scope](../../reports/performance/mm-okx-runtime-evidence.md#phase-2--wallet-evidence-and-cash-reservations).
 

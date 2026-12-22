@@ -127,9 +127,11 @@ def test_wait_for_evidence_requires_both_observations_and_keeps_unexplained_time
 
 def test_release_to_first_dispatch_does_not_use_a_later_retry():
     row = opened(fill_at_ns=1, fill_to_open_ms=20, replaces='old', release_report_at_ns=2_000_000,
-                 first_proposal_at_ns=5_000_000, proposal_count=1)
+                 first_proposal_at_ns=5_000_000, proposal_count=1, submit_count=1)
     assert summarize([event(row)])['buy']['release_report_to_first_write_ms']['p95'] == 8
-    for changed in (dict(proposal_count=2), dict(release_report_at_ns=6_000_000), dict(headers_sent_at_ns=None)):
+    for changed in (dict(proposal_count=2), dict(submit_count=2), dict(submit_count=None),
+                    dict(last_rejection={'reason_code': 'order_failure'}), dict(retry_waits=[{'at_ns': 8_000_000, 'reason_code': 'rejected'}]),
+                    dict(release_report_at_ns=6_000_000), dict(headers_sent_at_ns=None)):
         assert 'release_report_to_first_write_ms' not in summarize([event({**row, **changed})])['buy']
 
 

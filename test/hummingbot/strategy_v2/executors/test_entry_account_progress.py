@@ -64,12 +64,10 @@ async def entry_account(monkeypatch):
     finally:
         if strategy._managed_report_handle is not None:
             strategy._managed_report_handle.cancel()
-        task = getattr(strategy, '_spot_account_progress_task', None)
-        if task is not None:
+        tasks = [strategy.listen_to_executor_actions_task, *strategy._entry_account_progress_tasks]
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        strategy.listen_to_executor_actions_task.cancel()
-        await asyncio.gather(strategy.listen_to_executor_actions_task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def completed_report(state):
@@ -354,7 +352,7 @@ async def test_stop_drains_progress_listener_and_ignores_late_account_update(ent
     state.observe('USDT')
     await asyncio.sleep(.07)
     state.strategy.update_executors_info.assert_not_called()
-    assert state.strategy._spot_account_progress_task is None
+    assert not state.strategy._entry_account_progress_tasks
 
 
 @pytest.mark.asyncio

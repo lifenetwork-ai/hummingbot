@@ -172,7 +172,7 @@ class _SendConnection:
 
 
 class _WalletWait:
-    """Wallet and terminal proofs share one deadline per stage, including requeueing."""
+    """Wallet, fill and terminal proofs share one deadline per stage, including requeueing."""
 
     def __init__(self, timing, pending):
         self.timing = timing
@@ -187,21 +187,23 @@ class _WalletWait:
 
     async def wait_after_block(self, error):
         if isinstance(error, SpotOutflowPending) and error.terminal_recheck is not None:
-            return await self.wait((), terminal=error.terminal_recheck)
+            return await self.wait((), progress=error.terminal_recheck, proof='outflow')
+        if isinstance(error, MarketDataOrderWait) and error.fill_recheck is not None:
+            return await self.wait((), progress=error.fill_recheck, proof='fill')
         return await self.wait(error.wallet_rechecks)
 
-    async def wait(self, confirmations, *, terminal=None):
+    async def wait(self, confirmations, *, progress=None, proof='wallet'):
         # A wakeup never authorizes a send. Reacquire the writer and repeat
         # owner, session, funds, expiry and quote checks on fresh evidence.
-        if (not confirmations and terminal is None) or not self.available():
+        if (not confirmations and progress is None) or not self.available():
             return False
         if self.deadline is None:
             self.deadline = asyncio.get_running_loop().time() + WALLET_RECHECK_WAIT_SECONDS
         try:
-            with submission_timing(self.timing.replace('wallet', 'outflow') if terminal is not None else self.timing):
+            with submission_timing(self.timing.replace('wallet', proof)):
                 async with asyncio.timeout_at(self.deadline):
-                    if terminal is not None:
-                        await terminal.wait()  # The next turn checks the wallet again.
+                    if progress is not None:
+                        await progress.wait()  # The next turn checks the wallet again.
                     while confirmations:
                         await wait_wallet_confirmations(confirmations)
                         confirmations = tuple(event for event in self.pending() if not event.is_set())
@@ -2365,12 +2367,16 @@ class BotOwnership:
             if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
                 raise MarketDataOrderWait(message)
             if unsent_maker and reason in ('entry_admission_changed', 'account_balance_unavailable'):
-                # The old executor cannot repair revoked authority or immutable
-                # terms by resubmitting. Only an actual balance dispute gets
-                # the existing bounded wait on the same unsent identity.
+                # Only a concrete outstanding proof can wake this unsent
+                # identity. A stale denial string alone cannot grant a retry.
                 error = MarketDataOrderWait(message)
                 if denial in (None, 'account_balance_unavailable'):
                     error.wallet_rechecks = self._quote_wallet_rechecks(connector, order)
+                elif (reason == 'entry_admission_changed' and denial == 'entry_fill_pending'
+                      and gate in ('intent', 'final') and order.position != PositionAction.CLOSE):
+                    from hummingbot.core.entry_fill_guard import entry_fill_recheck
+
+                    error.fill_recheck = entry_fill_recheck(connector, connector.name, order.trading_pair, order.trade_type)
                 raise error
             raise MarketReadinessBlocked(message)
         if pending_maker and price_recently_rejected(connector, order.trading_pair, order.trade_type, order.price):

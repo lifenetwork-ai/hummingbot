@@ -1166,3 +1166,75 @@ def test_eight_native_waiters_share_cooldown_without_failures_or_duplicate_sends
         admission_p95_ms=max(row['duration_ms'] for row in admissions),
         buy_quote_gap_ms=(min(accepted.values()) - started) * 1000,
         scope='Real PostgreSQL, native connector, simulated venue acknowledgement'))
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('gate', ['intent', 'final', 'dispatch'])
+@pytest.mark.parametrize('outcome', ['covered', 'revoked', 'timeout'])
+def test_native_entry_fill_recheck_before_send_only(native, monkeypatch, side, gate, outcome):
+    from hummingbot.core.entry_fill_guard import (
+        EntryFillEvidence,
+        entry_fill_recheck,
+        entry_fill_wait,
+        retain_entry_fill,
+    )
+
+    owner, exchange = native.owner, native.market
+    authority = owner._check_mm_authority
+    key, pair = 'waiting-fill', 'LIFE-USDT'
+    checks, writer_held = [], []
+    evidence = EntryFillEvidence(1001, 1, 45)
+
+    def publish():
+        writer_held.append(native.recorder.order_writes.locked())
+        exchange.account_balance_observations = {
+            asset: dict(observed_at=1002, cash_balance=Decimal('100')) for asset in ('LIFE', 'USDT')}
+        exchange.balance_observation_times = {asset: (1002000, 1002000) for asset in ('LIFE', 'USDT')}
+        if outcome == 'revoked':
+            owner.mm_order_ready_check = lambda *_: False
+        assert not entry_fill_wait(exchange, 'okx', pair, side, 1002, 5, owner.connectors)
+
+    def check(*args, **kwargs):
+        stage = kwargs.get('gate')
+        if stage == gate and stage not in checks:
+            retain_entry_fill(exchange, pair, side, evidence)
+            signal = entry_fill_recheck(exchange, 'okx', pair, side)
+            wait = signal.wait
+
+            async def wait_for_account():
+                # Publish only once the submitter actually starts waiting.
+                if outcome != 'timeout':
+                    asyncio.get_running_loop().call_soon(publish)
+                await wait()
+
+            monkeypatch.setattr(signal, 'wait', wait_for_account)
+        checks.append(stage)
+        return authority(*args, **kwargs)
+
+    def ready(connector, order):
+        if entry_fill_wait(connector, 'okx', pair, side, 1002, 5, owner.connectors):
+            owner.mm_order_readiness_reason = 'entry_admission_changed'
+            owner.mm_entry_denial = 'entry_fill_pending'
+            return False
+        return True
+
+    monkeypatch.setattr(owner, '_check_mm_authority', check)
+    owner.mm_order_ready_check = ready
+
+    async def submit():
+        with session_order_scope(native.session.id, native.session.generation):
+            await exchange._create_order(side, key, pair, Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10'))
+
+    native.loop.run_until_complete(submit())
+    if outcome == 'covered' and gate != 'dispatch':
+        native.transport.call.assert_awaited_once()
+        assert exchange.in_flight_orders[key].current_state == OrderState.OPEN
+        assert owner.spot_outflow.projection.reserved() == (Decimal('50.5') if side == TradeType.BUY else 0)
+    else:
+        native.transport.call.assert_not_awaited()
+        assert owner.spot_outflow.projection.reserved() == 0
+    if outcome != 'timeout' and gate != 'dispatch':
+        assert checks.count(gate) == 2
+        assert writer_held == [False]
+    else:
+        assert checks.count(gate) == 1

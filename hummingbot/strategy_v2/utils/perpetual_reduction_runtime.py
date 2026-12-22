@@ -276,7 +276,7 @@ class PerpetualReductionMixin:
                     and self.market_data_provider.time() - info.close_timestamp < self.config.cooldown_time):
                 working.add(info.config.level_id)
         for config in configs:
-            self._quote_reason('active_executor', config.side)
+            self._quote_reason(self._active_quote_reason(config), config.side)
         return self.get_not_active_levels_ids(working)
 
     def _reduction_maker_price(self, connector, side, price):

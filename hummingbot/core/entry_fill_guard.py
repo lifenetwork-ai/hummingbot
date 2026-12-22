@@ -1,5 +1,7 @@
 """Keep account evidence independent of the lifetime of an OKX entry executor."""
+import asyncio
 import math
+from dataclasses import dataclass
 from typing import NamedTuple
 
 from hummingbot.core.balance_verifier import BalanceVerifier, _venue_ms
@@ -51,17 +53,17 @@ class EntryFillEvidence(NamedTuple):
         except (ValueError, ArithmeticError, AttributeError, TypeError):
             return 'account'
         if reason is None:
-            pending = getattr(connector, '_mm_entry_fills', None)
-            if isinstance(pending, dict):
-                if pending.get((pair, side)) == self:
-                    del pending[pair, side]
-                # A later SELL can leave a signed zero in place of the
-                # earlier BUY's base row (and conversely for quote cash).
-                if name == 'okx':
-                    opposite = TradeType.SELL if side == TradeType.BUY else TradeType.BUY
-                    older = pending.get((pair, opposite))
-                    if older is not None and older.precedes(self):
-                        del pending[pair, opposite]
+            pending = _pending(connector)
+            current = pending.get((pair, side))
+            if current and current.evidence == self:
+                _release(pending, pair, side)
+            # A later SELL can leave a signed zero in place of the
+            # earlier BUY's base row (and conversely for quote cash).
+            if name == 'okx':
+                opposite = TradeType.SELL if side == TradeType.BUY else TradeType.BUY
+                older = pending.get((pair, opposite))
+                if older and older.evidence.precedes(self):
+                    _release(pending, pair, opposite)
         return reason
 
     def precedes(self, other):
@@ -84,6 +86,23 @@ class EntryFillEvidence(NamedTuple):
         return 'position'
 
 
+@dataclass(slots=True)
+class _PendingEntry:
+    evidence: EntryFillEvidence
+    released: asyncio.Event | None = None
+
+
+def _pending(connector):
+    pending = getattr(connector, '_mm_entry_fills', None)
+    return pending if isinstance(pending, dict) else {}
+
+
+def _release(pending, pair, side):
+    current = pending.pop((pair, side))
+    if current.released is not None:
+        current.released.set()
+
+
 def retain_entry_fill(connector, pair, side, evidence):
     """One high-water mark per market/side, including across controller replacement."""
     pending = getattr(connector, '_mm_entry_fills', None)
@@ -91,25 +110,53 @@ def retain_entry_fill(connector, pair, side, evidence):
         pending = connector._mm_entry_fills = {}
     key = pair, side
     old = pending.get(key)
-    pending[key] = evidence if old is None else old.merge(evidence)
+    if old is None:
+        pending[key] = _PendingEntry(evidence)
+    else:
+        old.evidence = old.evidence.merge(evidence)
+
+
+def _directions(name, side):
+    return (side,) if name == 'okx' and side is not None else (TradeType.BUY, TradeType.SELL)
+
+
+def entry_fill_recheck(connector, name, pair, side):
+    """Share one notification until the latest evidence is covered. Never grant permission."""
+    pending = _pending(connector)
+    for direction in _directions(name, side):
+        current = pending.get((pair, direction))
+        if current:
+            if current.released is None:
+                current.released = asyncio.Event()
+            return current.released
+
+
+def refresh_entry_fills(connector, name, pair, now, max_age, connectors):
+    """Return whether account progress unblocked an entry on this pair."""
+    pending = _pending(connector)
+    if not pending:
+        return False
+    before = len(pending)
+    waiting = entry_fill_wait(connector, name, pair, None, now, max_age, connectors)
+    return len(pending) < before and (name == 'okx' or not waiting)
 
 
 def entry_fill_wait(connector, name, pair, side, now, max_age, connectors):
     """Block only new risk. Spot spends on the filled side, hedge legs share a gross cap."""
-    pending = getattr(connector, '_mm_entry_fills', None)
-    if not isinstance(pending, dict) or not pending:
+    pending = _pending(connector)
+    if not pending:
         return False
     directions = (TradeType.BUY, TradeType.SELL)
     if name == 'okx':
         if side is not None and (pair, side) not in pending:
             return False
         buy, sell = (pending.get((pair, direction)) for direction in directions)
-        if buy and sell and buy.precedes(sell):
+        if buy and sell and buy.evidence.precedes(sell.evidence):
             directions = directions[::-1]
     for direction in directions:
-        evidence = pending.get((pair, direction))
-        if evidence is not None:
-            evidence.wait(connector, name, pair, direction, now, max_age, connectors)
+        current = pending.get((pair, direction))
+        if current is not None:
+            current.evidence.wait(connector, name, pair, direction, now, max_age, connectors)
         if name == 'okx' and side == direction:
             return (pair, side) in pending
-    return any((pair, direction) in pending for direction in directions)
+    return any((pair, direction) in pending for direction in _directions(name, side))

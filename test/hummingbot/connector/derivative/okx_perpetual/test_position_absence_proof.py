@@ -1335,3 +1335,46 @@ async def test_close_during_hedge_revalidation_fences_stale_signed_and_replayed_
     assert controller._reduction_venue() == (0, 0)
     await connector._process_account_position_event(dict(position('short', '3'), uTime='1900'))
     assert controller._reduction_venue() == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('source', ['rest', 'ws'])
+async def test_managed_position_progress_wakes_only_after_covering_retired_fill(monkeypatch, side, source):
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_recheck, retain_entry_fill
+    from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+
+    monkeypatch.setattr(time, 'time', lambda: 1082.)
+    controller, connector = configured()
+    controller._session_admitted = True
+    controller.market_data_provider.connectors = {'okx_perpetual': connector}
+    strategy = SimpleNamespace(connectors=controller.market_data_provider.connectors,
+                               controllers={'maker': controller}, _is_stop_triggered=False, _entry_account_progress_tasks=[],
+                               controller_reports_error=None, executor_orchestrator=SimpleNamespace(active_executors={}),
+                               listen_to_executor_actions=asyncio.Event().wait)
+    strategy._watch_entry_account_progress = StrategyV2Base._watch_entry_account_progress.__get__(strategy)
+    StrategyV2Base._start_controller_tasks(strategy)
+    retain_entry_fill(connector, 'BTC-USDT', side, EntryFillEvidence(1081, time.monotonic_ns(), 21))
+    signal = entry_fill_recheck(connector, 'okx_perpetual', 'BTC-USDT', side)
+    leg = 'long' if side == TradeType.BUY else 'short'
+
+    async def update(stamp, identity):
+        row = dict(position(leg), uTime=stamp, tradeId=identity, pTime=stamp)
+        if source == 'rest':
+            await read_positions(connector, row)
+        else:
+            await connector._process_account_position_event(row)
+        await asyncio.sleep(0)
+
+    try:
+        await update('1080000', '20')
+        assert not signal.is_set() and not controller._executor_progress.is_set()
+        await update('1081000', '21')
+        await asyncio.wait_for(signal.wait(), 1)
+        assert controller._executor_progress.is_set()
+        assert not controller.entry_fill_pending(connector, side)
+    finally:
+        tasks = [strategy.listen_to_executor_actions_task, *strategy._entry_account_progress_tasks]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

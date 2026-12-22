@@ -168,7 +168,10 @@ def summarize(logs, *, orders=None, fills=None):
         if 'fill_to_open_ms' not in row:
             continue
         release = row.get('release_report_at_ns')
-        if (row.get('proposal_count') == 1 and proposal == row.get('first_proposal_at_ns')
+        # The same executor may resubmit without a second controller proposal.
+        if (row.get('proposal_count') == 1 and row.get('submit_count') == 1
+                and not row.get('last_rejection') and not row.get('retry_waits')
+                and proposal == row.get('first_proposal_at_ns')
                 and release and proposal and write and row['fill_at_ns'] <= release <= proposal <= write <= row['at_ns']):
             metric[side]['release_report_to_first_write_ms'].append((write - release) / 1e6)
         pending.discard((scope, lane, row['replaces'], row['fill_at_ns']))

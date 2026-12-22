@@ -3,6 +3,7 @@
 An ordering watermark can advance without authorizing trading. Only publication
 of a parsed position supplies both an observation and a fill confirmation.
 """
+import asyncio
 import math
 import time
 from collections.abc import Mapping
@@ -219,6 +220,7 @@ class PositionState:
 
     def __init__(self, trading):
         self.trading = trading
+        self.update_event = asyncio.Event()
         self.legs: dict[str, PositionEvidence] = {}
         self.observations = _FieldView(self, 'observation')
         self.confirmations = _FieldView(self, 'confirmation')
@@ -399,3 +401,4 @@ class PositionState:
         if row.get('mgnMode') != 'isolated':
             self.absence.pop((pair, position.position_side), None)
         self.legs[key] = proof
+        self.update_event.set()

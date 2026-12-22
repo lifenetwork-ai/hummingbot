@@ -58,7 +58,7 @@ async def replay(monkeypatch, side, *, state=None, peers=None):
     for name in ('notify_executor_terminated', 'notify_executor_entry_filled',
                  '_queue_managed_executor_report', '_publish_managed_terminal_reports',
                  'update_executors_info', 'get_executors_by_controller',
-                 'listen_to_executor_actions', '_watch_spot_account_progress'):
+                 'listen_to_executor_actions', '_watch_entry_account_progress'):
         setattr(strategy, name, MethodType(getattr(StrategyV2Base, name), strategy))
     recorder = MarketsRecorder.get_instance()
     recorder.durable_position_checkpoints = True
@@ -114,7 +114,7 @@ async def replay(monkeypatch, side, *, state=None, peers=None):
     strategy.update_executors_info()
     tasks = [asyncio.create_task(controller.control_loop()), asyncio.create_task(executor.control_loop()),
              asyncio.create_task(strategy.listen_to_executor_actions()),
-             asyncio.create_task(strategy._watch_spot_account_progress(state.connector, state.account_event))]
+             asyncio.create_task(strategy._watch_entry_account_progress('okx', state.connector, state.account_event))]
     state.recorder = recorder
     try:
         await asyncio.wait_for(controller_waiting.wait(), timeout=5)

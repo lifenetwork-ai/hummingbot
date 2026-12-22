@@ -25,7 +25,7 @@ NORMAL_WAITS = PENDING_QUOTE_REASONS | {
 }
 
 # Only bounded local codes may enter the per-minute diagnostic.
-_UNVERIFIED_REASONS = ('account_balance_unavailable', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up',
+_UNVERIFIED_REASONS = ('entry_fill_pending', 'account_balance_unavailable', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up',
                        'spot_outflow_unavailable', 'uncertain_order_risk_paused', 'market_data_unavailable',
                        'session_not_admitted', 'order_size_rejected')
 

@@ -174,3 +174,57 @@ async def test_newer_verified_sell_to_zero_supersedes_older_buy_after_restart(mo
     retain_entry_fill(spot, 'LIFE-USDT', TradeType.SELL, EntryFillEvidence(1001, 20, None))
     assert not controller.entry_fill_pending(spot, TradeType.BUY)
     assert not controller.entry_fill_pending(spot, TradeType.SELL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_waiter_follows_latest_evidence_without_reusing_a_previous_release(monkeypatch, name, side):
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_recheck, retain_entry_fill
+
+    state = await setup_lifecycle(monkeypatch, name, side, mm_session_id='first', mm_generation=1,
+                                  runtime_config_managed=True)
+    controller, connector = state.controller, state.connector
+    controller.market_data_provider.time.return_value = 1004
+    pair = controller.config.trading_pair
+    opposite = TradeType.SELL if side == TradeType.BUY else TradeType.BUY
+    retain_entry_fill(connector, pair, side, EntryFillEvidence(1001, 1, 11))
+    waiter = entry_fill_recheck(connector, name, pair, side)
+    assert waiter and not waiter.is_set()
+    assert (entry_fill_recheck(connector, name, pair, opposite) is waiter) == (name == 'okx_perpetual')
+    assert entry_fill_recheck(connector, name, 'OTHER-USDT', side) is None
+    retain_entry_fill(connector, pair, side, EntryFillEvidence(1003, 2, 12))
+    account_observed(state, side, at=1002, initial=(1000, 1000))
+    controller.notify_entry_account_progress(connector)
+    assert not waiter.is_set()
+    account_observed(state, side, at=1004, initial=(1000, 1000))
+    controller.notify_entry_account_progress(connector)
+    assert waiter.is_set()
+    assert entry_fill_recheck(connector, name, pair, side) is None
+    retain_entry_fill(connector, pair, side, EntryFillEvidence(1005, 3, 13))
+    assert not entry_fill_recheck(connector, name, pair, side).is_set()
+
+
+@pytest.mark.asyncio
+async def test_perpetual_partial_progress_rechecks_both_legs_before_waking_controller(monkeypatch):
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_recheck, retain_entry_fill
+
+    name = 'okx_perpetual'
+    state = await setup_lifecycle(monkeypatch, name, TradeType.BUY, mm_session_id='first', mm_generation=1,
+                                  runtime_config_managed=True)
+    controller, connector = state.controller, state.connector
+    controller.market_data_provider.time.return_value = 1004
+    pair = controller.config.trading_pair
+    retain_entry_fill(connector, pair, TradeType.BUY, EntryFillEvidence(1001, 1, 11))
+    retain_entry_fill(connector, pair, TradeType.SELL, EntryFillEvidence(1003, 2, 12))
+    first = entry_fill_recheck(connector, name, pair, TradeType.BUY)
+    account_observed(state, TradeType.BUY, at=1002, initial=(1000, 1000))
+    controller.notify_entry_account_progress(connector)
+    assert first.is_set() and not controller._executor_progress.is_set()
+    assert controller.entry_fill_pending(connector, TradeType.BUY)
+    remaining = entry_fill_recheck(connector, name, pair, TradeType.BUY)
+    assert remaining is not first and not remaining.is_set()
+    account_observed(state, TradeType.SELL, at=1004, initial=(1000, 1000))
+    controller.notify_entry_account_progress(connector)
+    assert remaining.is_set() and controller._executor_progress.is_set()
+    assert not controller.entry_fill_pending(connector, TradeType.BUY)
