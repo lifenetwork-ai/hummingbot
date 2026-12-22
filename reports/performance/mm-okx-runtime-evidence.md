@@ -935,3 +935,26 @@ report followed its proposal, so no release-to-first-write duration was
 inferred for it. These results meet the local dispatch target with fresh
 rate capacity. They do not qualify back-to-back bursts or Demo. There is
 no reason to introduce a fixed sleep into the runtime.
+
+### Account evidence after executor retirement
+
+Local replay reproduced a temporary withdrawal followed by admission with a
+pre-fill account snapshot. Once the executor had transferred its position,
+another level could pass the final order check using the old amount.
+The connector now retains the latest fill evidence per pair and side.
+Spot rechecks both currencies before reusing the affected side. Perpetual
+entries share the gross position limit, so either unconfirmed leg blocks
+new exposure. Existing checks still govern reductions.
+
+The [admission tests](../../test/hummingbot/strategy_v2/controllers/test_entry_fill_admission.py)
+exercise partial fills, a profile switch and equal venue timestamps. The
+[controller replay](../../test/hummingbot/strategy_v2/controllers/test_quote_progress_replay.py)
+delays the wallet until after the executor retires and verifies that a
+wallet update wakes the controller. The [PostgreSQL tests](../../test/integration/postgres/test_filled_entry_handoff.py)
+restore native Spot fill times from a committed hold. The new process starts
+its own receipt clock for equal-millisecond signed reads. Older checkpoints
+without these times keep their existing startup checks. Perpetual startup
+continues to reconcile signed positions against restored holdings.
+
+This local evidence does not measure deployed replacement latency or
+qualify the 30-minute two-sided coverage target.

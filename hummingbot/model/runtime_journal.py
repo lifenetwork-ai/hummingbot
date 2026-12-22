@@ -5,6 +5,7 @@ rows remain the baseline accepted by the normal, fenced startup reconciliation.
 """
 import hashlib
 import json
+import math
 from decimal import Decimal
 
 from sqlalchemy import (
@@ -224,6 +225,20 @@ def held_order_snapshot(order):
         raise ValueError('Held position fee valuation is unavailable')
     value['cumulative_fee_paid_quote'] = str(fee)
     return value
+
+
+def record_spot_entry_fill(fills, pair, order):
+    # The recorder timestamp can be local. Only the native TradeUpdate
+    # timestamps in the verified held order fence the next wallet read.
+    trades = order.get('order_fills')
+    if not trades:
+        return  # Legacy holds have no native timestamp.
+    stamps = [trade.get('fill_timestamp') if isinstance(trade, dict) else None for trade in trades.values()]
+    if any(type(t) not in (int, float) or not math.isfinite(t) or t <= 0 for t in stamps):
+        raise ValueError('Invalid held Spot fill timestamp')
+    sides = fills.setdefault(pair, {})
+    side = order['trade_type']
+    sides[side] = max(sides.get(side, 0), max(stamps))
 
 
 def journal_fill(session, fill):

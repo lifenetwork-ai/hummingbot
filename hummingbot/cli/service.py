@@ -328,8 +328,16 @@ class ServiceHost:
                 self.mm_readiness_reason = getattr(controller, '_reduction_rejection', None) or 'reduction_quote_rejected'
                 self.owner.mm_order_readiness_reason = self.mm_readiness_reason
                 return False
-        return self.mm_runtime_ready(opening=order.position != PositionAction.CLOSE, controllers=snapshot.controllers,
-                                     snapshot=snapshot)
+        opening = order.position != PositionAction.CLOSE
+        if not self.mm_runtime_ready(opening=opening, controllers=snapshot.controllers, snapshot=snapshot):
+            return False
+        # An older queued intent can lack executor metadata. The account
+        # boundary still applies to it, including at the post-commit gate.
+        if opening and controller.entry_fill_pending(connector, getattr(order, 'trade_type', None)):
+            self.owner.mm_order_readiness_reason = 'entry_admission_changed'
+            self.owner.mm_entry_denial = 'entry_fill_pending'
+            return False
+        return True
 
     @admission_snapshot()
     def mm_runtime_ready(self, *, allow_bootstrap_start=False, opening=False, controllers=None, retaining_quotes=False,

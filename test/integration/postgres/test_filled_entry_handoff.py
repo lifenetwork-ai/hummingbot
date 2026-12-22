@@ -64,3 +64,40 @@ def test_early_handoff_checkpoint_restores_exact_hold_or_keeps_it_resident_on_fe
     assert len(holds) == 1
     assert holds[0].net_amount_base == state.order.amount * (1 if side == TradeType.BUY else -1)
     assert holds[0].cum_fees_quote == Decimal('.000001')
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_cold_start_reloads_spot_fill_boundary_from_committed_hold(owned, side):
+    from test.integration.postgres.test_held_checkpoint_probe import pending_checkpoint
+    from test.integration.postgres.test_performance import queries
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from hummingbot.core.entry_fill_guard import entry_fill_wait
+
+    assert owned.recorder.ensure_runtime_checkpoint()
+    runtime = pending_checkpoint(owned, side)
+    info = runtime.active_executors['maker'][0].executor_info
+    # Venue time differs from the recorder's clock. The hold contains the
+    # original TradeUpdate and a new process cannot reuse a receipt clock.
+    info.custom_info['held_position_orders'][0]['order_fills'] = {'fill-1': {'fill_timestamp': 1001.0}}
+    with queries(owned.engine) as statements:
+        runtime._update_positions_from_done_executors()
+    assert sum(sql.startswith('UPDATE runtime_checkpoints') for sql in statements) == 1
+    assert owned.recorder.get_all_positions()
+    fresh = MagicMock(name='fresh-connector')
+    fresh.name = 'okx'
+    owned.owner.connectors = {'okx': fresh}
+    core = SimpleNamespace(markets_recorder=owned.recorder)
+    saved = owned.loop.run_until_complete(owned.owner._publish_startup_checkpoint(core, 1, 'test.yml', True, False))
+    assert saved['cold_recovery_supported']
+    fresh.account_balance_observations = {asset: dict(observed_at=1002, cash_balance=Decimal(1))
+                                          for asset in ('BTC', 'USDT')}
+
+    def waiting(stamp):
+        fresh.balance_observation_times = {asset: (stamp, stamp) for asset in ('BTC', 'USDT')}
+        return entry_fill_wait(fresh, 'okx', 'BTC-USDT', side, 1002, 5, {'okx': fresh})
+
+    assert waiting(1000000)
+    assert waiting(1001000)
+    assert not waiting(1002000)

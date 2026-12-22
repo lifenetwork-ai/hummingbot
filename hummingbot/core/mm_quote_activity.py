@@ -34,6 +34,7 @@ REASONS = {
     'active_executor': 'An existing order task is handling this price level.',
     'cooldown': 'The configured cooldown is still active.',
     'wallet_requote_wait': 'The controller is restoring price levels gradually after a balance recheck.',
+    'entry_fill_pending': 'Waiting for the account balance or position to reflect a recent fill.',
     'account_balance_unavailable': 'Available account balances cannot be confirmed.',
     'proposal_evaluation_unavailable': 'The latest proposal could not be evaluated.',
     'session_not_admitted': 'The session is waiting for trading admission.',

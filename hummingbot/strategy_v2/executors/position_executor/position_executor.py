@@ -1,14 +1,14 @@
 import asyncio
 import logging
-import math
 from decimal import Decimal
-from typing import Dict, List, NamedTuple, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.engine_diagnostics import observe_spot_quote_executor, observe_spot_quote_fill
+from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
@@ -24,12 +24,6 @@ from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
-
-
-class EntryFillEvidence(NamedTuple):
-    timestamp: float
-    received_ns: int
-    trade_id: Optional[int]
 
 
 class PositionExecutor(ExecutorBase):
@@ -421,12 +415,17 @@ class PositionExecutor(ExecutorBase):
             return True
         if not entries:
             return True
+        evidence = EntryFillEvidence.from_orders(entries)
+        if evidence is None:
+            return False
+        # A temporary withdrawal may be followed by admission of the same
+        # session. Transfer the fence before letting Stop drain the executor.
+        retain_entry_fill(self.connectors[self.config.connector_name], self.config.trading_pair, self.config.side, evidence)
         controller = getattr(self._strategy, 'controllers', {}).get(self.config.controller_id)
         if restored is None and getattr(controller, '_session_admitted', False) is not True:
-            return True  # The revoked controller cannot grant another entry.
+            return True
         covers = getattr(controller, '_entry_account_covers_fill', None)
-        evidence = self._entry_fill_evidence(entries)
-        return callable(covers) and evidence is not None and covers(self, *evidence) is True
+        return callable(covers) and covers(self, *evidence) is True
 
     async def _wait_for_shutdown_orders(self):
         """Keep the existing retry deadline; terminal callbacks can end idle waiting.
@@ -835,6 +834,15 @@ class PositionExecutor(ExecutorBase):
         is not available.
         """
         self.update_tracked_orders_with_order_id(event.order_id)
+        if (self.config.mm_session_id and self.config.connector_name in ('okx', 'okx_perpetual')
+                and self._open_order and self._open_order.order_id == event.order_id and self._open_order.order):
+            # The tracker has applied this trade before publishing the event.
+            # Other levels can reach dispatch before this order becomes terminal.
+            order = self._open_order.order
+            trade = order.order_fills.get(getattr(event, 'exchange_trade_id', None))
+            if trade is not None:
+                retain_entry_fill(self.connectors[self.config.connector_name], order.trading_pair, order.trade_type,
+                                  EntryFillEvidence.from_trade(trade, order.last_fill_received_ns))
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
         """
@@ -980,22 +988,6 @@ class PositionExecutor(ExecutorBase):
                    "scope": "executor", "error_type": event.error_type},
         )
 
-    @staticmethod
-    def _entry_fill_evidence(orders):
-        stamps, ids = [], []
-        for order in orders:
-            if not order.order_fills:
-                return None
-            for trade in order.order_fills.values():
-                stamp = trade.fill_timestamp
-                if type(stamp) not in (float, int) or not math.isfinite(stamp) or stamp <= 0:
-                    return None
-                stamps.append(stamp)
-                identity = str(trade.trade_id)
-                ids.append(int(identity) if identity.isascii() and identity.isdecimal() else 0)
-        return EntryFillEvidence(max(stamps), max(order.last_fill_received_ns for order in orders),
-                                 max(ids) if all(ids) else None)
-
     def _completed_entry_fill(self):
         order = self._open_order.order if self._open_order else None
         if (order is None or not order.exchange_order_id
@@ -1003,7 +995,7 @@ class PositionExecutor(ExecutorBase):
                 or not order.amount.is_finite() or not order.executed_amount_base.is_finite()
                 or not 0 < order.amount == order.executed_amount_base or not order.is_filled):
             return None
-        return self._entry_fill_evidence((order,))
+        return EntryFillEvidence.from_orders((order,))
 
     def _completed_entry_fill_timestamp(self):
         fill = self._completed_entry_fill()

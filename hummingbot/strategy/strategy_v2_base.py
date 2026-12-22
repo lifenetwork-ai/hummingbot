@@ -862,6 +862,9 @@ class StrategyV2Base(StrategyPyBase):
                             or getattr(controller, '_session_admitted', False) is not True
                             or getattr(controller, '_control_error', None) is not None):
                         continue
+                    progress = getattr(controller, 'notify_entry_account_progress', None)
+                    if callable(progress):
+                        progress(connector)
                     scope = (getattr(config, 'mm_session_id', None), getattr(config, 'mm_generation', None))
                     queued = False
                     for executor in self.executor_orchestrator.active_executors.get(identity, []):

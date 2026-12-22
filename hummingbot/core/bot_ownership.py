@@ -2770,7 +2770,10 @@ class BotOwnership:
         self.allow_new_orders = not self.has_pending_halt
 
     async def _publish_startup_checkpoint(self, core, version, config_path, managed, automatic_bootstrap):
+        from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
+
         status = dict(self.automatic_recovery.status)
+        spot_fills = {}
         if automatic_bootstrap and self.automatic_recovery.isolated:
             status.update(phase='reconciling', reason_code='order_outcome_unknown',
                           operator_required=time.time() - status.get('started_at', time.time()) >= 300)
@@ -2783,7 +2786,8 @@ class BotOwnership:
             if state.get('halt') or state.get('pending_mutations'):
                 raise SubmissionBlocked('Reconciliation has unresolved durable effects.')
             if managed:
-                status['cold_recovery_supported'] = core.markets_recorder.checkpoint_for_startup(connection, self)
+                status['cold_recovery_supported'] = core.markets_recorder.checkpoint_for_startup(
+                    connection, self, spot_fills=spot_fills)
             if automatic_bootstrap:
                 state.pop('shutdown_incomplete', None)
             state['automatic_recovery'] = status
@@ -2792,6 +2796,14 @@ class BotOwnership:
         while not self.shutdown_requested and not self.stopping():
             saved = await self._retry_recovery_write(publish)
             if saved is not None:
+                # Restore only on the event loop after commit. A same-ms
+                # signed read must start after this process has seen the hold.
+                spot = self.connectors.get('okx')
+                if saved and spot is not None and spot_fills:
+                    received = time.monotonic_ns()
+                    for pair, sides in spot_fills.items():
+                        for side, stamp in sides.items():
+                            retain_entry_fill(spot, pair, TradeType[side], EntryFillEvidence(stamp, received, None))
                 return saved
             # A pool/row lock miss precedes every write. Keep waiting while the
             # observer owns this startup instead of latching an incident.

@@ -1,6 +1,7 @@
 """Protective withdrawal and data recovery cannot undo explicit session revocation."""
 import asyncio
 from decimal import Decimal
+from test.hummingbot.strategy_v2.controllers.test_filled_entry_handoff import account_observed
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import (
     controller_actions,
     fill,
@@ -141,8 +142,17 @@ async def test_withdrawal_then_data_recovery_does_not_reopen_a_revoked_session(
         controller.admit_session('session', 2)
     assert not controller.session_admitted
     controller.admit_session('session', 3)  # Explicit valid host admission, not automatic data recovery.
+    if Decimal(initial_fill):
+        # Even the correct amounts cannot establish that the late trade
+        # was included until the venue clocks cover it.
+        proposals = controller.create_actions_proposal()
+        assert all(a.executor_config.side != side for a in proposals)
+        scope = (1000, 200 if connector_name == 'okx_perpetual' else 0)
+        provider.time.return_value = 1002
+        account_observed(state, side, at=1002, initial=scope)
     actions = await controller_actions(controller, executor)
     assert actions and all(isinstance(action, CreateExecutorAction) for action in actions)
+    assert any(action.executor_config.side == side for action in actions)
     assert controller._exposure() == tuple(balances)
     state.strategy.buy.assert_not_called()
     state.strategy.sell.assert_not_called()

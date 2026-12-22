@@ -700,3 +700,14 @@ def test_stale_position_withdraws_working_peer_but_retains_completed_entry(side)
     stops = controller.determine_executor_actions()
     assert {a.executor_id for a in stops} == {c.id for c in configs if c.side != side}
     assert controller._stops_requested == {c.id for c in configs if c.side != side}
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_unconfirmed_opening_fill_never_blocks_a_verified_close(side):
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
+
+    controller, connector, _ = maker('1', '0') if side == TradeType.BUY else maker('0', '1')
+    retain_entry_fill(connector, 'BTC-USDT', side, EntryFillEvidence(1001, 42, 21))
+    configs = [a.executor_config for a in controller.create_actions_proposal()]
+    assert [effect(config) for config in configs] == [PositionAction.CLOSE]
+    assert 'entry_fill_pending' in controller.quote_diagnostics['reasons'][side.name]

@@ -407,3 +407,24 @@ async def test_slow_synchronous_checkpoint_reproduces_watchdog_stall_then_native
         finally:
             await tracer.close()
         assert not tracer.worker.is_alive() and tracer.heartbeat_task.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_readmit_after_committed_full_hold_waits_for_wallet(monkeypatch, side):
+    async with replay(monkeypatch, side) as state:
+        controller = state.controller
+        account_observed(state, side, at=1000, initial=(2000, 0))
+        controller.revoke_session()
+        complete(state)
+        state.strategy.update_executors_info()
+        await eventually(lambda: state.executor.config.id in state.orchestrator.executors_ids_position_held, timeout=5)
+        state.recorder.checkpoint_held_positions.assert_called_once()
+        controller.admit_session('offline-replay', 1)
+        await eventually(lambda: not controller._executor_progress.is_set() and
+                         'entry_fill_pending' in controller.quote_diagnostics['reasons'][side.name], timeout=5)
+        assert not state.creates
+        account_observed(state, side, initial=(2000, 0))
+        state.account_event.set()
+        await asyncio.wait_for(state.created.wait(), 5)
+        assert_replaced(state, side)

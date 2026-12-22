@@ -26,11 +26,11 @@ owned = _owned
 def group(context, count=6, *, prefix='batch-held-'):
     assert context.recorder.ensure_runtime_checkpoint()
     infos = [executor_info(prefix + str(i)) for i in range(count)]
-    for info in infos:
+    for index, info in enumerate(infos):
         info.config.mm_session_id, info.config.mm_generation = 'batch-session', 0
         identity = info.custom_info['held_position_orders'][0]['client_order_id']
         trade_id = 'fill-' + identity
-        info.custom_info['held_position_orders'][0]['order_fills'] = {trade_id: {}}
+        info.custom_info['held_position_orders'][0]['order_fills'] = {trade_id: {'fill_timestamp': 1700000000 - index}}
         context.recorder._did_fill_order(MarketEvent.OrderFilled.value, context.market, fill(
             order_id=identity, exchange_trade_id=trade_id, amount=Decimal('.1'), price=Decimal('100'),
             trade_fee=AddedToCostTradeFee(flat_fees=[TokenAmount('USDT', Decimal('.01'))])))
@@ -52,6 +52,7 @@ def unchanged(context, count, *, with_checkpoint=True):
         checkpoint = session.get(RuntimeCheckpoint, 'test.yml')
         if with_checkpoint:
             assert checkpoint.financial_hash == financial_hash(session)
+            assert 'spot_entry_fills' not in checkpoint.payload
         else:
             assert checkpoint is None
 
@@ -73,6 +74,7 @@ def test_held_checkpoint_batches_metadata_reads_and_fill_journal_update(owned, c
     finally:
         event.remove(owned.manager._session_cls, 'after_commit', committed)
     assert len(commits) == 1
+    assert sum(sql.startswith('UPDATE runtime_checkpoints') for sql in statements) == 1
     selects = [sql for sql in statements if sql.lstrip().upper().startswith('SELECT')]
     chunks = (count + 99) // 100
     assert sum('FROM executors' in sql for sql in selects) == chunks
@@ -92,12 +94,14 @@ def test_held_checkpoint_batches_metadata_reads_and_fill_journal_update(owned, c
         assert [row.event_key for row in session.query(RuntimeJournal).filter_by(kind='hold').order_by(RuntimeJournal.id)] == [
             'hold:' + info.id for info in infos]
         assert session.query(RuntimeJournal).filter_by(kind='fill', applied=True).count() == count
-        assert session.get(RuntimeCheckpoint, 'test.yml').financial_hash == financial_hash(session)
+        checkpoint = session.get(RuntimeCheckpoint, 'test.yml')
+        assert checkpoint.financial_hash == financial_hash(session)
+        assert checkpoint.payload['spot_entry_fills'] == {'BTC-USDT': {'BUY': 1700000000}}
     with pytest.raises(ValueError, match='application changed'):
         owned.recorder.checkpoint_held_positions(positions, infos)
 
 
-@pytest.mark.parametrize('corruption', ['fees', 'fill_identity', 'missing_order', 'duplicate_order'])
+@pytest.mark.parametrize('corruption', ['fees', 'fill_identity', 'missing_order', 'duplicate_order', 'missing_timestamp'])
 def test_held_checkpoint_bad_last_member_cannot_commit_a_prefix(owned, corruption):
     infos, positions = group(owned)
     order = infos[-1].custom_info['held_position_orders'][0]
@@ -107,6 +111,8 @@ def test_held_checkpoint_bad_last_member_cannot_commit_a_prefix(owned, corruptio
         order['order_fills'] = {'another-fill': {}}
     elif corruption == 'missing_order':
         order['client_order_id'] = 'no-durable-order'
+    elif corruption == 'missing_timestamp':
+        next(iter(order['order_fills'].values())).pop('fill_timestamp')
     else:
         order['client_order_id'] = infos[0].custom_info['held_position_orders'][0]['client_order_id']
     with pytest.raises(ValueError, match='[Ff]ill|[Dd]urable order'):
@@ -304,7 +310,7 @@ def test_held_checkpoint_accepts_exactly_one_thousand_fills_without_starving_nex
         connection.execute(update(TradeFill).where(TradeFill.order_id == identity).values(**values))
         extra = [dict(original, **values, exchange_trade_id='boundary-' + str(i)) for i in range(999)]
         connection.execute(TradeFill.__table__.insert(), extra)
-    order['order_fills'].update({row['exchange_trade_id']: {} for row in extra})
+    order['order_fills'].update({row['exchange_trade_id']: {'fill_timestamp': 1700000000} for row in extra})
     with queries(owned.engine) as statements:
         owned.recorder.checkpoint_held_positions(positions, infos)
     assert sum('FROM trade_fills' in sql and 'LIMIT' in sql for sql in statements) == 1

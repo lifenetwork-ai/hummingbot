@@ -421,8 +421,12 @@ class PerpetualReductionMixin:
 
     def _reserve_reduction(self, budget, config, caps, *, amount=None):
         closing = quote_effect(config) == PositionAction.CLOSE
-        if not closing and caps is None:
-            return 'perpetual_mark_price_unavailable'
+        if not closing:
+            if caps is None:
+                return 'perpetual_mark_price_unavailable'
+            connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
+            if self.entry_fill_pending(connector, config.side):
+                return 'entry_fill_pending'
         return budget.reserve(config.side, config.amount if amount is None else amount, quote_price(config),
                               spot=False, leverage=config.leverage, within_caps=self._within_caps, limits=caps,
                               closing_fee=self._closing_fee() if closing else None)

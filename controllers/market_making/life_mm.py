@@ -14,8 +14,8 @@ from controllers.market_making import pmm_simple
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.okx_order_status import price_recently_rejected
 from hummingbot.connector.okx_position_evidence import PositionEvidenceUnavailable
-from hummingbot.core.balance_verifier import BalanceVerifier, SpotRetentionDenied, inventory_cash
-from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, PriceType, TradeType
+from hummingbot.core.balance_verifier import SpotRetentionDenied, inventory_cash
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
     observe_spot_quote_controller,
@@ -24,6 +24,7 @@ from hummingbot.core.engine_diagnostics import (
     observe_spot_withdrawals,
     trace_runtime,
 )
+from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
 from hummingbot.core.order_submission_guard import (
     MarketReadinessBlocked,
@@ -1201,27 +1202,29 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if type(received_ns) is not int:
             received_ns = 0
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
-        pair, max_age = self.config.trading_pair, self.config.max_data_age_seconds
-        if self.config.connector_name == 'okx':
-            side = getattr(getattr(executor, 'config', None), 'side', None)
-            waiting = BalanceVerifier.spot_fill_wait(connector, pair, side, fill_at, received_ns, now, max_age,
-                                                     connectors=getattr(self.market_data_provider, 'connectors', None))
-            covered = waiting is None
-            if waiting:
-                observe_spot_quote_entry_stage(executor, f'{waiting}_wait_at_ns')
-            if received_ns > 0:
-                update = getattr(connector, 'resolve_fill_confirmation' if covered else 'request_fill_confirmation', None)
-                if callable(update):
-                    update(received_ns, scope=(pair, side, fill_at))
-            return covered
-        else:
-            side = PositionSide.LONG if executor.config.side == TradeType.BUY else PositionSide.SHORT
-            covered = BalanceVerifier.position_covers_fill(connector, pair, side, fill_at, received_ns, trade_id, now, max_age)
-        if not covered and received_ns > 0:
-            request = getattr(connector, 'request_fill_confirmation', None)
-            if callable(request):
-                request(received_ns)
-        return covered
+        cfg = self.config
+        waiting = EntryFillEvidence(fill_at, received_ns, trade_id).wait(
+            connector, cfg.connector_name, cfg.trading_pair, executor.config.side, now, cfg.max_data_age_seconds,
+            getattr(self.market_data_provider, 'connectors', None))
+        if waiting and cfg.connector_name == 'okx':
+            observe_spot_quote_entry_stage(executor, f'{waiting}_wait_at_ns')
+        return waiting is None
+
+    def entry_fill_pending(self, connector, side):
+        cfg = self.config
+        return bool(cfg.mm_session_id) and entry_fill_wait(
+            connector, cfg.connector_name, cfg.trading_pair, side, self.market_data_provider.time(),
+            cfg.max_data_age_seconds, getattr(self.market_data_provider, 'connectors', None))
+
+    def notify_entry_account_progress(self, connector):
+        # Once the executor retires there may be no more reports to wake a
+        # blocked level. Only wake on release, not on every private update.
+        pending = getattr(connector, '_mm_entry_fills', None)
+        if not isinstance(pending, dict) or not pending or self._executor_progress is None:
+            return
+        for side in (TradeType.BUY, TradeType.SELL):
+            if (self.config.trading_pair, side) in pending and not self.entry_fill_pending(connector, side):
+                self._executor_progress.set()
 
     def _resting_quote_amount(self, executor):
         # Only quote validity uses the acknowledged remainder. Account exposure
@@ -1652,6 +1655,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         if not recovery_side_permitted(self.config.connector_name, side):
             reject('uncertain_order_risk_paused', side, level_id=level_id)
+            return None
+        if self.entry_fill_pending(connector, side):
+            reject('entry_fill_pending', side, level_id=level_id)
             return None
         if (side not in (TradeType.BUY, TradeType.SELL) or not price.is_finite() or price <= 0
                 or not amount.is_finite() or amount <= 0):

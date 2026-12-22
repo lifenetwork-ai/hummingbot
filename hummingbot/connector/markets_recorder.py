@@ -764,16 +764,16 @@ class MarketsRecorder:
         with self._sql_manager.get_new_session() as session, session.begin():
             return self._ensure_runtime_checkpoint(session, active_guard())
 
-    def checkpoint_for_startup(self, connection, owner):
+    def checkpoint_for_startup(self, connection, owner, *, spot_fills=None):
         # The caller already holds the owner row and commits this checkpoint
         # together with the runtime recovery state.
         self._sql_manager.assert_persistence_healthy()
         with Session(connection, join_transaction_mode='rollback_only') as session:
-            supported = self._ensure_runtime_checkpoint(session, owner)
+            supported = self._ensure_runtime_checkpoint(session, owner, spot_fills=spot_fills)
             session.flush()
             return supported
 
-    def _ensure_runtime_checkpoint(self, session, owner):
+    def _ensure_runtime_checkpoint(self, session, owner, *, spot_fills=None):
         from hummingbot.model.runtime_journal import (
             RuntimeCheckpoint,
             binding_hash,
@@ -799,6 +799,8 @@ class MarketsRecorder:
             same_version = sorted(previous_bindings, key=digest) == sorted(current_bindings, key=digest)
             if same_version and any(name in old_anchors and old_anchors[name] != value for name, value in anchors.items()):
                 return False
+            if spot_fills is not None:
+                spot_fills.update(existing.payload.get('spot_entry_fills', {}))
             existing.bindings_hash = binding_hash(session, owner.store.bot_id)
             existing.payload = {**existing.payload, 'bindings': current_bindings,
                                 'credential_fingerprints': {**old_anchors, **anchors}}
@@ -880,12 +882,16 @@ class MarketsRecorder:
             advance_checkpoints,
             applied_executors,
             financial_hash,
+            record_spot_entry_fill,
         )
         if applied_executors(session, [info.id for info in infos]):
             raise ValueError('Position application changed; reload its durable checkpoint')
         checkpoint = session.get(RuntimeCheckpoint, self._config_file_path)
         if checkpoint is not None and checkpoint.financial_hash != financial_hash(session):
             raise ValueError('Position checkpoint changed outside its application journal')
+        # Stage this batch separately. Mutating the ORM checkpoint before
+        # advance_checkpoints flushes the holds would add a second UPDATE.
+        spot_fills = None
         previous_bases = {}
         if checkpoint is not None and reduction_bases is not None and 'reduction_basis' in checkpoint.payload:
             from hummingbot.strategy_v2.utils.perpetual_reduction import restore_basis_checkpoint
@@ -956,6 +962,11 @@ class MarketsRecorder:
                         native_ids = order.get('order_fills')
                         if native_ids is not None and set(native_ids) != {fill.exchange_trade_id for fill in fills}:
                             raise ValueError('Fill coverage identity mismatch')
+                        if managed and checkpoint is not None and info.connector_name == 'okx':
+                            if spot_fills is None:
+                                spot_fills = {pair: dict(sides) for pair, sides in
+                                              checkpoint.payload.get('spot_entry_fills', {}).items()}
+                            record_spot_entry_fill(spot_fills, info.trading_pair, order)
                     session.add(RuntimeJournal(event_key='applied-order:' + identity, kind='applied_order', order_id=identity,
                                                applied=True, payload={'executor_id': info.id, 'order': order}))
                     if recorded_order is not None:
@@ -966,6 +977,8 @@ class MarketsRecorder:
                 {RuntimeJournal.applied: True}, synchronize_session=False)
         if checkpoint is not None:
             advance_checkpoints(session, [checkpoint])
+            if spot_fills:
+                checkpoint.payload = {**checkpoint.payload, 'spot_entry_fills': spot_fills}
             if reduction_bases is not None:
                 from hummingbot.strategy_v2.utils.perpetual_reduction import basis_checkpoint
                 scope = {(row.controller_id, row.connector_name, row.trading_pair, row.side): row.amount

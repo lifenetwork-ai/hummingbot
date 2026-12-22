@@ -140,6 +140,12 @@ and the [Perpetual connector](../../hummingbot/connector/derivative/okx_perpetua
   retention expiry and time to resume. Coalesce redundant reads only if
   reproduced. A change during an in-flight read must still get a fresh check
   within the original deadline. Preserve evidence for genuine deficits.
+- [x] **Local regression.** Preserve the account check for a filled entry
+  across executor retirement, temporary revocation and profile replacement.
+  Replay delayed wallet updates after a committed Spot hold, verify both
+  hedge legs and keep independently verified CLOSE orders available.
+  Check that PostgreSQL restores Spot venue times with a single checkpoint
+  update. [Test scope](../../reports/performance/mm-okx-runtime-evidence.md#account-evidence-after-executor-retirement)
 
 See [Phase 2 measurements and test scope](../../reports/performance/mm-okx-runtime-evidence.md#phase-2--wallet-evidence-and-cash-reservations).
 
