@@ -388,3 +388,99 @@ checkpoints while running. Startup intentionally refuses to certify legacy
 fills. The fixture now runs the normal Start and Stop before seeding and
 requires the empty-ledger checkpoint. It never inserts a checkpoint or
 clears a HALT. The simulator still checks the original fault deadlines.
+
+### Retest with a verified starting checkpoint
+
+**Release blocked.** On 2026-12-21–22 both images failed only
+`pool_wait_growth` in the full workload. No rollout or change to pool size,
+pre-ping, owner fencing, risk limits or timing budgets was made.
+
+The local backend rerun on `4ea61c821` passed 17,202 stable tests with
+zero skips and 76.02% combined coverage. The four PostgreSQL shards passed
+2,754 distinct tests. All Cloud Run regression groups passed (238, 11,
+4,423 and 3,995 tests), along with 2,048 replay sequences, OpenAPI and
+configuration validation. The E2E merger confirmed 45 scenarios across
+three shards on the candidate, including upgrade and rollback with
+`557d68a5a`. The merged E2E success flag applies only to that suite.
+
+The new candidate `4ea61c821` used manifest
+`sha256:e12e45d65fd969357d1f42734c316afea39a3d74b1b518cae358f6d968966eb5`.
+The baseline Docker reference expired before the first long comparison.
+Rebuilding from the saved checkout recovered the original image ID and
+manifest digest. That baseline also halted in the original database lock
+fixture. Keep those two failed runs separate from the comparison below.
+
+Run the probe command above with the updated harness, then substitute
+`--profile all` for each image in sequence. The standalone candidate
+`--profile faults` passed before these runs. The final full runs have
+identical fixture hashes, resource limits and offered rates. The Random
+profile choices were not pinned to an identical sequence. Each image ran
+one continuous hour, with 58 minute samples and all sampled states running.
+Compare distributions as observations of these runs only.
+
+| 60 s probe, in execution order | Read p95 ms | Read p99 ms | Engine lag p95 ms | Exchange account reads |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline 1 | 102.66 | 338.17 | 5.99 | 14 |
+| Candidate 1 | 97.20 | 120.69 | 5.77 | 15 |
+| Candidate 2 | 98.10 | 109.11 | 5.57 | 15 |
+| Baseline 2 | 97.74 | 117.29 | 5.78 | 12 |
+| Baseline 3 | 98.22 | 115.97 | 7.57 | 13 |
+| Candidate 3 | 97.43 | 110.14 | 6.87 | 13 |
+
+All six passed with 60 matched fills per run. All four healthy windows
+completed the requested primary reads on both versions with zero unexpected
+errors. Each number below is measured in its own window.
+
+| Window | Reads per run | Baseline p95 / p99 ms | Candidate p95 / p99 ms |
+| --- | ---: | ---: | ---: |
+| Warmup, 300 s | 6,000 | 99.23 / 241.58 | 96.59 / 126.18 |
+| Mixed, 900 s | 18,000 | 100.50 / 396.29 | 94.58 / 130.72 |
+| Bursts, 90 s | 1,800 | 100.08 / 313.85 | 93.49 / 112.40 |
+| Random, 3,600 s | 72,000 | 107.21 / 389.01 | 105.60 / 329.47 |
+
+| Random hour | Baseline | Candidate |
+| --- | ---: | ---: |
+| Valid partial fills, of 3,600 scheduled | 3,595 | 3,594 |
+| Matched fills cumulative through the hour | 4,885 | 4,884 |
+| Exchange account reads | 763 | 782 |
+| Retained memory growth, MiB | 34.21 | 37.25 |
+| Engine checkout p95, first → last five samples, ms | 9.01 → 20.24 | 10.68 → 23.24 |
+| Engine queue p95, ms | 0.06 → 0.04 | 0.04 → 0.04 |
+| Engine database ping p95, ms | 11.78 → 23.88 | 13.26 → 29.76 |
+| Engine SQL p95, ms | 3.26 → 8.38 | 2.68 → 8.73 |
+| Engine loop lag p95, ms | 14.01 → 43.30 | 6.96 → 20.59 |
+| Largest lag in rolling engine snapshots, ms | 1,000.13 | 1,576.76 |
+| Distinct stalled heartbeats observed | 14 | 4 |
+| Longest watchdog sample, ms | 602.78 | 347.16 |
+
+The soak gate compares the median of the last five per-sample checkout
+p95s against the larger of 20 ms and the first five median plus 5 ms.
+Both thresholds were 20 ms. The engine was the slower role. Ping and
+checkout have different sample populations, so their p95s cannot be
+subtracted to attribute time. Queue time stayed small. A larger pool is
+unsupported by these data. Profile the same ping against server time and
+worker scheduling under matched load before selecting the next fix.
+
+Count `loop_stall` rows inside each client's monotonic window by distinct
+`last_beat_ns`. Use the longest observed lag per heartbeat. The watchdog
+samples a heartbeat at least 200 ms old and can miss a pause if its own
+thread is delayed. Rolling lag measures lateness against a scheduled timer.
+The higher candidate maximum there remains unexplained. The engine sinks
+reported zero dropped records and zero suppressed incidents at the end
+of the hour. Bounded tracing omitted child spans, with cumulative counters
+of 18,300 and 18,722. No complete causal breakdown can be inferred.
+
+Ledger identities and positions matched. During Random the generator pauses
+near handover and while admission is closed. Retain the five and six missing
+fills in the denominator. All five injected fault windows passed on each
+image, including both database recoveries without manual changes. Expected
+interruptions during faults are excluded from healthy read latency.
+Burst switch completion was 2.59 and 2.65 s. This is a command timer.
+It cannot establish per-side handoff, first dispatch, last durable OPEN
+or eligible coverage. Those measurements and a matching 30-minute Demo
+window remain open.
+
+Local evidence is under `build/phase5-4ea61c821/`. Full load directories
+under `build/mm-load/` are `20261221-210728-1af7a9` (candidate) and
+`20261221-223447-60a2a3` (baseline). The first failed fixture runs are
+`20261221-175538-f4e5f6` and `20261221-192400-6d8e09`.

@@ -1,6 +1,6 @@
 # OKX market making runtime optimization — implementation plan and checklist
 
-2026-12-21 · Starting point `dev` at `557d68a5a` · Candidate `c15e6203d` passed local backend CI and packaged E2E
+2026-12-22 · Starting point `dev` at `557d68a5a` · Release blocked by `pool_wait_growth` on `4ea61c821`
 
 Branch `fix/okx-runtime-evidence-latency` · [Demo observations and local verification](../../reports/performance/mm-okx-runtime-evidence.md)
 
@@ -191,8 +191,8 @@ optimization if there is no reproducible cost and record the evidence.
   Move or split only proven blocking work. Bound outstanding tasks, retain
   cancellation and verify financial writes, ownership heartbeat, Stop and
   admin reads still progress.
-- [ ] **Engine soak.** Compare stall count and longest stall per hour under
-  matched sustained load. The short blocked-worker test covers progress only.
+- [x] **Engine soak.** Compare stall count and longest stall per hour under
+  matched sustained load. See [the measured hour and sampling limits](../../reports/performance/mm-okx-runtime-evidence.md#retest-with-a-verified-starting-checkpoint).
 
 See [Phase 4 measurements](../../reports/performance/mm-okx-runtime-evidence.md#phase-4--quote-publication-and-worker-waits).
 The Spot replay isolates two report timers. The PostgreSQL probe found no
@@ -267,10 +267,17 @@ See [Phase 5 evidence](../../reports/performance/mm-okx-runtime-evidence.md#phas
   `pending-terminal-ws`, `shutdown-proof`, `spot-outflow` and both reduction
   scenarios. Verify upgrade and rollback with a distinct compatible previous
   image via `CLOUDRUN_PREVIOUS_IMAGE` before claiming compatibility.
-- [ ] Require the full load, Random soak and fault budgets. Compare matched
-  results for dispatch, last OPEN, replacement, coverage, SQL, loop lag,
-  recovery time and REST requests. Retain raw output in `build/` and a
-  sanitized comparison with counts and exclusions in `reports/performance/`.
+- [x] Run three paired probes and the full workloads with the same fixture
+  on both images. Verify all five fault windows, including database lock
+  and database loss, both independently on the candidate and after load.
+- [ ] Pass all load budgets. Both images failed `pool_wait_growth`. Trace
+  checkout, pre-ping, worker scheduling and event loop activity together
+  before changing any database setting. Retain the original 20 ms floor.
+- [x] Compare SQL, loop lag and exchange account reads. Retain raw output
+  in `build/` and a sanitized comparison with counts and exclusions in
+  `reports/performance/`.
+- [ ] Measure dispatch, last durable OPEN, replacement, eligible coverage
+  and recovery time on matched sessions with complete fills and switches.
 - [ ] After an authorized Demo rollout, verify the serving digest and owner.
   Compare full 30-minute windows with matching profiles and activity.
   Require actual fills and switches to qualify their respective paths.
