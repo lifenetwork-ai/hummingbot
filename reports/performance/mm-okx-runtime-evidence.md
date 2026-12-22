@@ -484,3 +484,357 @@ Local evidence is under `build/phase5-4ea61c821/`. Full load directories
 under `build/mm-load/` are `20261221-210728-1af7a9` (candidate) and
 `20261221-223447-60a2a3` (baseline). The first failed fixture runs are
 `20261221-175538-f4e5f6` and `20261221-192400-6d8e09`.
+
+## Dev rollout and follow-up on 2026-12-22
+
+All times below are UTC. Verification used read-only Cloud Run, build,
+logging and admin API requests. No control commands or exchange requests
+were issued against Demo. Measurements on the two deployed commits exclude
+the local changes described later.
+
+| Serving revision | dev commit | Verified image digest | Owner generation observed |
+| --- | --- | --- | --- |
+| 00566-tht | Unverified | See previous observation | 981 |
+| 00567-bv8 | `93e1023fa` | `sha256:0b5fe13004ba9b072280aad2b5c4356f3a3870d689971fd19cee11b6ad7a19c4` | 982, then 983 |
+| 00568-bbz | `1e9a3aabb` | `sha256:ff3c4f6d7fd7a7fad9a01518bf824046cddda34bd0c708130c34674e8da14855` | 984 |
+
+Cloud Build deployment lines match the running digests. Each new revision
+served 100% of Demo traffic when checked, with 2 vCPU and 1 GiB. The
+second deployment includes PR #8. Keep the two windows separate.
+
+### Spot BTC-USDT before and after PR #9
+
+Full 30-minute exports from one session. Filters use log emission time,
+order creation time and execution time respectively. Read all pages of
+order and fill history. A completed order can have multiple executions.
+OrderFailure includes local failures and cannot establish a venue rejection.
+
+| Signal | 00566, 02:24–02:54 | 00567, 03:01:23.349535–03:31:23.349535 |
+| --- | ---: | ---: |
+| Created orders / OrderFailure | 3,340 / 619 | 4,042 / 1,070 |
+| Fills / completed orders | 107 / 103 | 138 / 135 |
+| Slow stage warnings / distinct slow spans | 34 / 97 | 41 / 221 |
+| Logged loop stalls | 0 | 0 |
+| Wallet rechecks / signed conflicts | 3,549 / 3,467 | 4,116 / 4,002 |
+| Blocked submissions / market not ready / outflow reconciling | 817 / 582 / 229 | 1,316 / 896 / 399 |
+| Slow or sampled replacement OPENs linked to both ledger legs | 24 | 29 |
+
+Six submission safety errors on 00567 clustered immediately after the
+03:17:59.692 step change. The new step started at 03:18:01.097. This
+timing establishes overlap only. An owner change around 03:30 occurred
+within the same revision and session. Never join monotonic clocks across it.
+
+At the end of the 00567 window, the API reported 836.38 s with both
+sides out of 933.98 s eligible, **89.55%**, below 99%. Conservative
+coverage was 46.47%, unconditional 59.17%. Restricted time was 0 s.
+866.02 s had unknown eligibility, including 28.37 s unobserved. Of the
+eligible time, 97.59 s lacked confirmed two-sided quotes. Unknown time is
+neither confirmed downtime nor confirmed eligibility. Per-minute warnings
+included 328.54 s of transitions involving unavailable account balances,
+188.92 s involving outflow reconciliation and 184.39 s of other transitions.
+Only one endpoint may have that reason. The warnings are thresholded and
+their boundaries differ from the rolling window. The post-fill series
+reported 23 recovered and 115 pending, p95 upper bound 4.574 s, with
+incomplete history. Pending observations do not count unresolved orders.
+
+| Sampled fill marker to OPEN, ms | n | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 00566 BUY | 7 | 1,821 | 2,138 | 2,138 | 2,138 |
+| 00566 SELL | 17 | 1,334 | 2,817 | 2,817 | 2,817 |
+| 00567 BUY | 2 | 2,151 | 2,155 | 2,155 | 2,155 |
+| 00567 SELL | 27 | 1,374 | 2,852 | 3,137 | 3,137 |
+
+These sparse samples are dominated by warnings. INFO submission batches
+were unavailable. No slow span directly overlapped a sampled OPEN for the
+same order. For 00567 the 47.94 order-seconds included 2.48 s sampled
+outflow reconciliation, 1.88 s checkpoint work, 1.38 s unavailable balance,
+0.85 s wallet wait, 0.13 s guard recovery and 41.22 s unattributed.
+Concurrent orders can overlap. These are not lost coverage seconds.
+One pending observation lacked a matching sampled OPEN. Across both
+processes the last available cumulative summaries reported 84 completions,
+one expiration, zero supersessions or evictions and 3,352 unlinked OPENs
+(including ordinary new quotes). Counts include time before the window.
+
+Restricting the comparison to Sideways at the same offset within two
+consecutive steps (02:41:30–02:53:30 vs 03:01:30–03:13:30) still gives
+31 vs 70 fills, 1,570 vs 2,895 orders and 6 vs 16 sampled replacements.
+No matched-volume improvement or regression can be claimed. The 03:48
+switch from Sideways to Follow Market had positive counts on both sides
+at 03:47:59.518 and 03:48:02.981 with unavailable counts in between.
+The 3.463 s sampling interval does not measure continuous exchange downtime.
+Both sides showed three orders by 03:48:03.715. The intermediate stop flag
+cleared as the new step started.
+
+### Latest deployed window after PR #8
+
+00568-bbz, 03:51:22.948002–04:21:22.948002, owner generation 984 in
+all 5,961 exported records. Same session as 00567. At the final observation
+the service was running with ten acknowledged BUYs, eight SELLs, recovery
+idle and no HALT. The history had 3,551 orders, 676 OrderFailure records,
+13 fills and 11 completed orders. Activity changed substantially from the
+138-fill window. Do not attribute differences to the new revision.
+
+- Two-sided coverage on eligible time was **92.67%** (992.36 of 1,070.86 s).
+  The gap to target is 6.33 percentage points. Conservative coverage was
+  55.15%, unconditional 67.65%, restricted time 0.58 s and unknown eligibility
+  728.55 s, including 2.00 s unobserved. The post-fill view had two recovered
+  observations and eleven pending, with incomplete history.
+- The 27 eligibility warnings included 255.07 s of transitions involving
+  balance evidence and 185.43 s involving outflow. Consistent outflow waits
+  accounted for 107.21 s. The 3,653 wallet rechecks included 3,639 signed
+  conflicts. Of 845 submission blocks, 582 reported market not ready, 257
+  outflow reconciling and six spread policy. These are event counts.
+- 36 slow warnings carried 109 distinct spans. No ERROR or loop stall
+  was logged. Two service incidents reported terminal fill coverage and
+  unavailable funding observations. The last 1,024 ready-to-dispatch
+  samples had p95 280.78 ms, p99 741.41 ms and maximum 2,079.11 ms.
+  This internal timing starts after proposal and ends before network I/O.
+- Both sampled slow replacements linked to a fill and new order. BUY took
+  2,663 ms with proposal at 1,512 ms, dispatch at 2,476 ms and 1,180 ms
+  sampled outflow wait. SELL took 1,703 ms with proposal at 630 ms and
+  dispatch at 1,461 ms. Both show a rejected attempt and a new proposal.
+  Across both, 2.57 of 4.37 order-seconds remain unidentified.
+- At 03:57:59.541 the session changed from Follow Market to Sideways.
+  Both sides were positive at 03:57:59.450. The first observed new BUY
+  was at 03:58:02.054, SELL at 03:58:04.024 and both at 03:58:05.335.
+  The intermediate snapshots include unavailable counts and a sample with
+  both counts zero. We cannot certify the two-second healthy handoff target.
+  The next two steps continued Sideways.
+
+### Local follow-up on 1e9a3aabb
+
+A mark-only disagreement at equal push time now withdraws all optional
+position prices until a fresh observation. While testing before #8 merged,
+an incomplete integration of the new reader exposed a schema rejection on
+the positions endpoint. The merged API, generated types and HTTP tests
+already cover that nullable field. The follow-up only changes the reader
+and adds ordering tests. The old partial run and the superseded warmup
+are excluded from the release comparison.
+
+A PostgreSQL 14 replay ran SQLAlchemy pre-ping on a persistent connection
+using the service's deadline connection under competing Python work. A
+second thread alternated 25 ms of Python arithmetic with a 2 ms sleep.
+With 250 pings per block, switch intervals of 5, 1, 1 and 5 ms gave p95
+6.976, 2.073, 2.157 and 6.569 ms respectively. At 5 ms all 55 calls over
+5 ms spent at least 75% of elapsed time on other threads' CPU. At 1 ms
+zero of 500 exceeded 5 ms. Server-side durations were below 1 ms. This
+reproduces a scheduling contribution, without establishing it as the sole
+cause on Demo. The dedicated engine process caps the interpreter switch
+interval at 1 ms. Pool size, ping, timeouts, admission and API processes
+are unchanged.
+
+The first diagnostic replay observed an OPEN without a linked fill even
+after waiting for the watchdog. A full committed execution now also links
+at terminal publication using the native order's session, controller and
+level when the executor notification is absent. A partial fill cannot create
+this link. The same order cannot create two pending observations. No extra
+database read or HTTP request is made on the trading path.
+
+In `20261222-105746-0dcfc1`, the simulated BUY replacement matched both
+ledger legs. Elapsed milliseconds from entry to the tracker were 19.60 at
+fill persistence, 74.83 at completion observation, 81.30 at the release
+report, 82.57 at proposal, 96.12 at intent completion, 102.41 after final
+permission, 102.65 at the header callback, 107.52 at ACK observation and
+116.28 at durable OPEN. The original alert clock measured 41.45 ms.
+The header callback is a client-side marker. ACK can arrive over WS and
+does not identify exchange processing time. The other eight OPENs did not
+replace a sampled fill. No slow span or stall overlapped the replacement.
+The separate profile-switch scenario observed a 430 ms BUY gap and 446 ms
+SELL gap on the simulator. These are sparse functional checks.
+
+Run `python test/e2e/offline/quote_timing.py --ledger exchange-ledger.json
+engine.log` on a saved simulator run. For Cloud Logging, supply the JSON
+export with `--orders orders.json --fills fills.json` (arrays of admin items
+from the same market and window). A verified link means both hashed IDs,
+the pair and side matched. It never proves eligibility or permission to trade.
+The report keeps process lifetimes separate, deduplicates repeated log
+snapshots and reports a burst only if every expected executor has a write
+marker and durable OPEN. Entirely missing bursts are not observable.
+
+### Additional Demo windows on 00568-bbz
+
+All times below are UTC on 2026-12-22. These are observations of deployed
+dev, before the local follow-up. Both exports contain only warnings for
+owner generation 984. No complete INFO submission stream was available.
+
+| Window | Orders / fills | Eligible / two-sided (s) | Policy (s) | Unverified eligibility (s) | Conditional / conservative |
+| --- | --- | --- | --- | --- | --- |
+| 05:01:19–05:31:19 | 324 / 20 | 107.61 / 103.86 | 1,582.19 | 110.19 | 96.51% / 47.68% |
+| 06:28:07–06:58:07 | 1,880 / 62 | 206.14 / 179.08 | 1,174.47 | 419.39 | 86.88% / 28.63% |
+
+The first window had three Follow Market continuations and only SELL fills.
+The second changed from Sideways to Follow Market, Follow Token and back
+to Sideways. Its 43 BUY and 19 SELL fills therefore cannot serve as a
+matched workload. At 06:58:07 the service was running without a HALT, with
+10 working SELL orders. The BUY side had zero orders and explicitly reported
+`spot_outflow_limit`. No limit was changed. The remaining eligible gap was
+27.05 s. Policy time is excluded from that gap.
+
+Of 3,473 warnings in the second window, the report matched 23 sampled
+replacements to both ledger legs. Two pending observations remained unmatched.
+The sampled fill-to-OPEN p50/p95/max was 1,830/2,799/2,875 ms for 21 BUYs
+and 370/14,017/14,017 ms for two SELLs. The longest SELL at 06:47:36 took
+5 ms to record a missing account prerequisite, reached account readiness
+at 13,594 ms, committed its checkpoint at 13,700 ms and proposed at
+13,706 ms. After one rejected attempt, dispatch was observed at 13,876 ms.
+The 13,589 ms between missing and ready bounds the observed wait. It does
+not isolate the time spent at OKX, reading the account or scheduling.
+
+Across those 23 observations, the two largest bounded intervals were account
+evidence (14.55 s) and outflow reconciliation (12.85 s). There were 1.06 s
+in checkpoint stages and 26.18 s without attribution. These are sums over
+orders, which may run concurrently or while restricted. They cannot be
+subtracted from eligible coverage. No engine stall was logged. The older
+marker starts at the sampled fill, so do not compare directly to the new
+tracker clock.
+
+### Full load retest on the local follow-up
+
+Two `--profile all --cpus 2 --daily-cache-ttl-seconds 15 --keep-going
+--incident-diagnostics` runs on emulated amd64 used the same load budgets.
+Artifacts are local under `build/mm-load/`. The earlier PR #9 comparisons
+above remain historical.
+
+- `20261222-105903-61560c`, image `sha256:6c21563901280115ebe5858f0acf9921971e1f6a398697d775270f8bac94896a`,
+  passed all five fault probes and failed only `pool_wait_growth`. The
+  interpreter change alone was insufficient. Of 65 sampled pre-ping stacks,
+  34 included the idle reconciliation poll and 11 a funding checkpoint read.
+  Stack samples describe where time was observed, not the number of calls.
+- `20261222-123014-c5b971`, image `sha256:05bd9e8e36444261d62aec6ed2d8013e5d24b4f5ac05911fbf0f5a5c27964b0a`,
+  passed the full load profile and all five fault windows. The initial
+  reconciliation hint and funding checkpoint SELECT now verify the connection.
+  Only an invalidated read can retry once. Claims still lock and recheck
+  the owner and receipt in a separate ordinary transaction. Tests first
+  reproduced one unnecessary ping per read, then verified a dead backend,
+  a missing state row, stale ownership and concurrent completion.
+- Minute coverage groups validated rows and sums their numeric columns
+  once per minute. The regression reproduced a fractional restriction sum
+  of 5.899999999999995 instead of 5.9. A local 1,800-bucket projection
+  took 1.382 ms before and 0.666 ms after (best of five 200-call runs).
+  No eligibility rule or window boundary changed.
+
+| Median of minute p95s, first five → last five, ms | First follow-up | Final follow-up |
+| --- | --- | --- |
+| Engine checkout | 10.03 → 21.64 | 1.56 → 1.64 |
+| Engine queue | 0.044 → 0.040 | 0.043 → 0.040 |
+| Engine pre-ping | 12.10 → 26.54 | 2.03 → 2.21 |
+| Engine SQL | 2.89 → 8.20 | 3.94 → 8.96 |
+| Engine loop lag | 9.03 → 19.81 | 10.69 → 17.42 |
+
+Each soak ran for one hour with 58 samples. The checkout floor remained
+20 ms. There are fewer ping calls in the new population. Checkout results
+do not establish faster SQL or HTTP. API checkout rose from 1.71 to
+7.76 ms. Soak HTTP read p99 increased from 442.09 to 675.09 ms on this
+pair of runs. Repetition would be needed to attribute the difference.
+
+| Final window | Completed reads | p95 / p99 ms | Fills | Exchange account reads |
+| --- | --- | --- | --- | --- |
+| Warmup | 6,000 | 102.88 / 472.55 | 300 | 62 |
+| Mixed | 18,000 | 102.71 / 386.97 | 900 | 189 |
+| Bursts | 1,800 | 104.44 / 621.82 | 90 | 26 |
+| Soak | 72,000 | 111.38 / 675.09 | 3,596 | 768 |
+
+Each window had zero unexpected errors. The soak generated four fewer
+fills than the nominal target. All 4,886 unique fills matched the recorder
+and positions matched. Retained growth was 33.90 MiB against 64 MiB.
+Feed loss, owner restart, queue expiry, database delay and database
+failure passed. This verifies the local load gate only.
+
+### Spot ladder and replacement verification
+
+Run `python scripts/test_e2e_offline.py --image hummingbot-cloudrun:okx-followup --trading-env demo --scenario quote-timing`.
+This opt-in test keeps the regular E2E shards unchanged. A first run with the
+usual bounded logs (`20261222-122540-43f9ee`) passed the simulator checks
+but dropped 602 submission rows and could not qualify eight bursts.
+The offline entrypoint now copies quote sends, OPENs and submit spans into a bounded
+queue drained on the watchdog. The ordinary production log limits stay
+unchanged. Counters spanning switches are read once per engine. Replaying
+two snapshots previously counted six unlinked OPENs instead of four.
+
+The final image ran twice, A `20261222-135751-420570` and B
+`20261222-140149-ead7e5`. Each replay starts at one level and switches
+to two through ten. Each step has distinct lanes on one process clock,
+matching simulator order IDs, pair and side, submission header markers and
+durable OPENs. Both runs delivered all 112 OPENs in 12 bursts with zero
+offline stream drops. The last step fills a BUY and a SELL, duplicates the
+notifications, restores both orders and stops with two unique stored fills
+and no working or unknown orders.
+
+| Levels per side | A last dispatch / OPEN ms | B last dispatch / OPEN ms | A BUY / SELL handoff ms | B BUY / SELL handoff ms |
+| --- | --- | --- | --- | --- |
+| 1 | 70 / 103 | 58 / 89 | start | start |
+| 2 | 84 / 110 | 58 / 89 | 265 / 284 | 238 / 255 |
+| 3 | 63 / 90 | 59 / 92 | 239 / 254 | 238 / 253 |
+| 4 | 80 / 114 | 78 / 106 | 238 / 261 | 251 / 273 |
+| 5 | 94 / 123 | 92 / 126 | 254 / 281 | 254 / 279 |
+| 6 | 208 / 232 | 403 / 428 | 395 / 446 | 261 / 313 |
+| 7 | 216 / 244 | 158 / 199 | 479 / 323 | 602 / 353 |
+| 8 | 367 / 392 | 286 / 315 | 381 / 424 | 926 / 555 |
+| 9 | 255 / 285 | 327 / 358 | 431 / 412 | 484 / 331 |
+| 10 | 279 / 309 | 335 / 361 | 480 / 431 | 438 / 497 |
+
+Step times start at the earliest matched proposal. Handoff uses the
+simulator clock from each side's final previous cancellation to its first
+new order. All 18 cutovers were below 2 s per side. The longest time from
+the last cancellation across both sides to the last new order was 722 ms.
+
+| Proposal to header callback, ms | n | p50 | p95 | p99 / max |
+| --- | --- | --- | --- | --- |
+| A BUY | 56 | 67.37 | 263.84 | 278.70 |
+| A SELL | 56 | 149.90 | 254.69 | 366.43 |
+| B BUY | 56 | 58.42 | 273.78 | 371.09 |
+| B SELL | 56 | 120.93 | 337.76 | 402.45 |
+
+All four distributions exceed the proposed 250 ms p95. None exceeds
+500 ms p99. These include all orders under instrumentation and emulation.
+They cannot certify the healthy-only latency goal. Tracker receipt to
+durable OPEN was 481.88/344.11 ms (BUY/SELL) in A and 678.95/421.18 ms
+in B. Release report to first write took 170.63/24.76 ms and
+373.68/338.50 ms respectively. Only first attempts count in this last
+metric. The report is a proxy for release, not proof of when every
+prerequisite became valid. Four replacements cannot establish tail
+latency on Demo. No process restart or unresolved outcome was forced in
+these two replays.
+
+Local follow-up checks included 1,158 focused tests, a separate 43-test
+harness and reporting run with overlapping cases, 103 PostgreSQL tests,
+2,048 replay sequences and schema/type checks. The full CI and packaged
+suite results earlier in this file belong to the original PR. The local
+follow-up has not been deployed. Qualifying a new deployment still requires
+a complete submission stream, matching 30-minute traffic and step windows,
+and real fill and recovery evidence across restarts. A warning-only export
+cannot establish a healthy percentile or prove the absence of slower paths.
+
+### Separating dispatch time from rate limiting
+
+The report splits writes above 250 ms only when the same order has ordered
+proposal, durable intent, final permission and header markers. In A, 7
+writes crossed the threshold. Their summed 2,054 ms consisted of 379 ms to
+intent, 1,673 ms from intent to permission and 2 ms to headers. In B,
+24 writes crossed it with 1,303, 5,889 and 6 ms respectively. Permission
+is the end of the middle interval. That interval includes rate limiting
+and scheduling as well as the authorization itself.
+
+The regular sampled log retained matching `order.submit` spans on 11 of
+those 31 orders. Each showed 200–315 ms of throttle wait and 5–41 ms
+of final authority work. The remaining 20 lack that span. The test-only
+watchdog now includes those spans. The local Spot connector is configured
+for 20 POSTs per 2 s with 5% safety margin. A ten-level two-sided ladder
+alone uses 20 POSTs. Previous placements can still consume capacity at
+a rapid switch. To isolate this effect, use `--scenario quote-timing-spaced`.
+This control waits 2.2 s after the ladder is working and before requesting
+each switch or injecting the fills. It changes no runtime pacing, permission,
+or exchange budget. Keep the continuous-switch results alongside it.
+
+Control `20261222-140517-264cbb` used the same image, two CPUs and the
+same 112 observed sends and durable OPENs. The 103 available submit spans
+had throttle p95 0.181 ms and max 0.201 ms. Nine submit spans were
+unavailable, so their throttle times remain unknown. Proposal-to-write
+p50/p95/p99/max fell to 59/118/131/131 ms on BUY and 121/186/199/199 ms
+on SELL (56 per side). At ten levels the last dispatch was at 199 ms
+and last OPEN at 254 ms. Maximum per-side switch gap was 374 ms.
+Tracker-to-OPEN measured 191 ms BUY and 749 ms SELL. The SELL release
+report followed its proposal, so no release-to-first-write duration was
+inferred for it. These results meet the local dispatch target with fresh
+rate capacity. They do not qualify back-to-back bursts or Demo. There is
+no reason to introduce a fixed sleep into the runtime.

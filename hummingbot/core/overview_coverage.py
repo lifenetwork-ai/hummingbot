@@ -1,5 +1,6 @@
 """Bounded second buckets for reporting only; no order admission calls."""
 import math
+from itertools import islice
 
 from hummingbot.core.mm_readiness import PENDING_QUOTE_REASONS
 
@@ -129,8 +130,7 @@ def project_buckets(buckets, *, start, end):
     """Validate private checkpoints and aggregate once, rather than once per minute."""
     if not isinstance(buckets, dict) or len(buckets) > WINDOW + 1:
         return None
-    totals = [0.] * (4 + len(GROUPS))
-    minutes = {}
+    grouped = {}
     for key, row in buckets.items():
         # Only an immutable local row has already passed the numeric checks.
         # The containing map is mutable, so its key always needs verification.
@@ -142,12 +142,15 @@ def project_buckets(buckets, *, start, end):
         if row[0] < start or row[1] > end:
             continue
         minute = second // 60 * 60
-        target = minutes.get(minute)
+        target = grouped.get(minute)
         if target is None:
-            target = minutes[minute] = [0.] * len(totals)
-        for index, value in enumerate(row[2:]):
-            totals[index] += value
-            target[index] += value
+            target = grouped[minute] = []
+        target.append(row)
+    # Sum at most 60 rows per minute in C. Keep the first two timestamp
+    # columns out of the aggregates and preserve the empty-window shape.
+    minutes = {minute: [math.fsum(column) for column in islice(zip(*rows), 2, None)]
+               for minute, rows in grouped.items()}
+    totals = [math.fsum(column) for column in zip(*minutes.values())] if minutes else [0.] * (4 + len(GROUPS))
     return totals, minutes
 
 

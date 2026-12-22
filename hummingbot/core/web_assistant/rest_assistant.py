@@ -11,6 +11,7 @@ from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBas
 from hummingbot.core.engine_diagnostics import (
     observe_spot_quote_dispatch,
     observe_spot_quote_response,
+    spot_transport_scope,
     submission_timing,
     timed_submission_lock,
 )
@@ -159,7 +160,8 @@ class RESTAssistant:
                 timeout = min(timeout, 5) if timeout is not None else 5
             dispatch = observe_spot_quote_dispatch(request)
             with submission_timing('wire_headers_ms') if trace_order else nullcontext():
-                resp = await wait_for(self._connection.call(request), timeout)
+                with spot_transport_scope(dispatch) if dispatch else nullcontext():
+                    resp = await wait_for(self._connection.call(request), timeout)
             observe_spot_quote_response(dispatch)
             resp = await self._post_process_response(resp)
             with submission_timing('transport_receipt_ms') if trace_order else nullcontext():

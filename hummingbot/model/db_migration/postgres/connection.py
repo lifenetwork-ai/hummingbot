@@ -4,7 +4,7 @@ from contextvars import ContextVar
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 from sqlalchemy.pool import QueuePool
 
 from hummingbot.client.config.runtime_config import RuntimeSettings
@@ -53,6 +53,22 @@ def connect_for_observation(engine: Engine):
     connection = checkout_for_observation(engine)
     with connection:
         yield connection
+
+
+def read_observation_scalar(engine: Engine, statement, *, required=True):
+    """Probe with a single read-only SELECT. Retry only an invalidated checkout."""
+    def read(connection):
+        result = connection.execute(statement)
+        return result.scalar_one() if required else result.scalar_one_or_none()
+
+    try:
+        with connect_for_observation(engine) as connection:
+            return read(connection)
+    except DBAPIError as error:
+        if not error.connection_invalidated:
+            raise
+    with engine.connect() as connection:
+        return read(connection)
 
 
 @contextmanager

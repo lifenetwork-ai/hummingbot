@@ -7,6 +7,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from hummingbot.model import HummingbotBase
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
+from hummingbot.model.db_migration.postgres.connection import read_observation_scalar
 from hummingbot.model.decimal_type_decorator import SqliteDecimal
 
 
@@ -29,9 +30,9 @@ class FundingBillStore:
         self.owner_backend_pid = owner_backend_pid
 
     def load(self):
-        with self.engine.connect() as c:
-            state = c.execute(select(BotState.recovery_state).where(BotState.bot_id == self.bot_id)).scalar_one()
-            return (state or {}).get("funding_sync", {})
+        statement = select(BotState.recovery_state).where(BotState.bot_id == self.bot_id)
+        state = read_observation_scalar(self.engine, statement)
+        return (state or {}).get("funding_sync", {})
 
     def scope(self):
         """Discover each historical pair with an existing-index boundary seek.

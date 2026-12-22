@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
+from hummingbot.model.db_migration.postgres.connection import read_observation_scalar
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -63,22 +64,18 @@ def request_check(store, key, payload, *, principal=None, audit_request_id=None)
 
 
 def claim_check(store, owner_uuid, generation):
+    pending = (AdminCommand.bot_id == store.bot_id, AdminCommand.action == "reconciliation_check",
+               AdminCommand.status.in_(("accepted", "applying")))
+    probe = select(AdminCommand.id).where(*pending).limit(1)
+    if read_observation_scalar(store.engine, probe, required=False) is None:
+        return None
+    # The probe is only a hint. Revalidate ownership and the receipt in lock
+    # order in a normal write transaction, outside the read retry.
     with store.engine.begin() as connection:
-        # Most polls have no work. Avoid taking the shared trading-control row's
-        # exclusive lock just to discover an empty queue. This is only a hint:
-        # claims still acquire bot_state first and re-read the eligible receipt
-        # below, so completion/owner changes between these reads cannot claim
-        # stale work or invert the existing control/receipt lock order.
-        candidate = connection.execute(select(AdminCommand.id).where(
-            AdminCommand.bot_id == store.bot_id, AdminCommand.action == "reconciliation_check",
-            AdminCommand.status.in_(("accepted", "applying"))).limit(1)).first()
-        if candidate is None:
-            return None
         state = _state(connection, store.bot_id)
         if not _owner(state, owner_uuid, generation):
             return None
-        row = connection.execute(select(AdminCommand).where(AdminCommand.bot_id == store.bot_id,
-                                                            AdminCommand.action == "reconciliation_check", AdminCommand.status.in_(("accepted", "applying")))
+        row = connection.execute(select(AdminCommand).where(*pending)
                                  .order_by(AdminCommand.created_at).limit(1)).mappings().first()
         if row is None:
             return None

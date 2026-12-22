@@ -689,3 +689,117 @@ async def test_throttle_wait_is_separate_from_final_check_on_refusal(monkeypatch
     assert phase['final_authority_ms'] == 35
     assert 'wire_headers_ms' not in phase
     assert not throttle._task_logs
+
+
+@pytest.mark.asyncio
+async def test_managed_spot_trace_links_only_the_committed_fill_and_actual_request(monkeypatch):
+    from hummingbot.core.web_assistant.connections.connections_factory import _order_trace
+
+    now = [10_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    config = dict(id='private-executor', type='position_executor', connector_name='okx',
+                  use_configured_entry_price=True, mm_session_id='private-session', mm_generation=1,
+                  controller_id='private-controller', trading_pair='BTC-USDT', level_id='buy_0')
+    executor = SimpleNamespace(config=config, _completed_entry_fill_timestamp=lambda: 1)
+    receipt = diagnostic.spot_observation_start()
+    now[0] += 20
+    diagnostic.observe_committed_spot_fill('private-filled', receipt)
+    now[0] += 12
+    diagnostic.observe_spot_quote_fill(executor, 'private-filled')
+    diagnostic.observe_spot_quote_handoff(config, 'first_proposal_at_ns')
+    order = SimpleNamespace(client_order_id='private-order', exchange_order_id='private-native',
+                            amount=1, executed_amount_base=0)
+    request = SimpleNamespace(throttler_limit_id='/api/v5/trade/order', method=RESTMethod.POST, is_auth_required=True,
+                              data=json.dumps(dict(clOrdId=order.client_order_id, side='buy', ordType='post_only')))
+    with gates.session_order_scope('private-session', 1, executor=config):
+        diagnostic.observe_spot_quote_submit(order.client_order_id)
+        now[0] += 10
+        diagnostic.observe_spot_intent(order.client_order_id)
+        now[0] += 10
+        dispatch = diagnostic.observe_spot_quote_dispatch(request)
+    trace = _order_trace()
+    headers = trace.on_request_headers_sent[0]
+    with diagnostic.spot_transport_scope(dispatch):
+        now[0] += 15
+        await asyncio.create_task(headers(None, SimpleNamespace(), None))
+    now[0] += 12
+    await headers(None, SimpleNamespace(), None)
+    ack = diagnostic.spot_observation_start()
+    now[0] += 8
+    diagnostic.observe_spot_quote_open(SimpleNamespace(name='okx'), order, acknowledged=ack)
+    opened = tracer.snapshot()['submission_recent'][-1]
+    assert 'private-' not in json.dumps(opened)
+    assert opened['fill_received_at_ns'] == 10_000_000_000
+    assert opened['fill_committed_at_ns'] == 10_000_000_020
+    assert opened['fill_at_ns'] == 10_000_000_032
+    assert opened['intent_committed_at_ns'] == 10_000_000_042
+    assert opened['sent_at_ns'] == 10_000_000_052
+    assert opened['headers_sent_at_ns'] == 10_000_000_067
+    assert opened['ack_observed_at_ns'] == 10_000_000_079
+    assert opened['durable_open_at_ns'] == 10_000_000_087
+    assert opened['fill_to_open_ms'] == 55 / 1e6  # Existing alert clock remains unchanged.
+    assert not tracer._committed_fills
+
+
+def test_fill_receipt_never_crosses_a_diagnostic_restart_or_retention_bound(monkeypatch):
+    tracer = EngineDiagnostics(clock=lambda: 1)
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    receipt = diagnostic.spot_observation_start()
+    new = EngineDiagnostics(clock=lambda: 2)
+    monkeypatch.setattr(diagnostic, '_ACTIVE', new)
+    diagnostic.observe_committed_spot_fill('private-order', receipt)
+    assert not new._committed_fills
+    for i in range(100):
+        diagnostic.observe_committed_spot_fill(str(i), diagnostic.spot_observation_start())
+    assert len(new._committed_fills) == diagnostic._QUOTE_LIMIT
+    assert diagnostic._identity('0') not in new._committed_fills
+
+
+def test_initial_ladder_measures_the_exact_attempt_without_inventing_a_replacement():
+    now = [100]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    tracer.record_quote_handoff('lane', 'first_proposal_at_ns', None, executor='executor', burst=(90, 2))
+    tracer.record_quote_attempt('executor', 'submitted', 'first')
+    tracer.record_quote_attempt('executor', 'committed', 'first')
+    now[0] += 5
+    tracer.record_quote_attempt('executor', 'submitted', 'second')
+    tracer.record_quote_attempt('executor', 'committed', 'first')
+    tracer.record_quote_marker('quote.buy_send', 'second', lane='lane', executor='executor')
+    opened = tracer.record_quote_marker('quote.buy_open', 'second', acknowledged=105)
+    assert opened['burst_at_ns'] == 90 and opened['burst_size'] == 2
+    assert opened['proposal_at_ns'] == 100 and opened['durable_open_at_ns'] == 105
+    assert 'intent_committed_at_ns' not in opened
+    assert opened['replaces'] is None
+    tracer.record_quote_marker('quote.buy_send', 'unrelated', lane='lane', executor='executor')
+    unrelated = tracer.record_quote_marker('quote.buy_open', 'unrelated')
+    assert 'burst_at_ns' not in unrelated
+    assert 'durable_open_at_ns' not in unrelated
+
+
+def test_a_later_fill_cannot_claim_an_existing_attempt_on_the_same_lane():
+    tracer = EngineDiagnostics(clock=lambda: 100)
+    tracer.record_quote_handoff('lane', 'first_proposal_at_ns', None, executor='executor', burst=(90, 1))
+    tracer.record_quote_attempt('executor', 'submitted', 'second')
+    tracer.record_quote_marker('quote.buy_fill', 'first', lane='lane')
+    tracer.record_quote_marker('quote.buy_send', 'second', lane='lane', executor='executor')
+    opened = tracer.record_quote_marker('quote.buy_open', 'second', acknowledged=100)
+    assert opened['replaces'] is None and 'fill_to_open_ms' not in opened
+
+
+def test_durable_terminal_recovers_missing_executor_notification_once(monkeypatch):
+    now = [100]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    order = SimpleNamespace(client_order_id='source', trading_pair='BTC-USDT', exchange_order_id='venue',
+                            executed_amount_base=1, amount=2, _local_quote_scope=(('session', 3), 'ctrl', 'ex', 'buy_0'))
+    diagnostic.observe_committed_spot_fill('source', diagnostic.spot_observation_start())
+    diagnostic.observe_spot_terminal_fill(order)
+    assert not tracer._quote_fills
+    now[0] += 25
+    order.executed_amount_base = 2
+    diagnostic.observe_spot_terminal_fill(order)
+    diagnostic.observe_spot_terminal_fill(order)
+    [row] = tracer.snapshot()['submission_recent']
+    assert row['operation'] == 'quote.buy_fill' and row['fill_committed_at_ns'] == 100
+    assert row['lane'] == diagnostic._quote_level_key(('session', 'ctrl', 'BTC-USDT', 3), 'buy_0')

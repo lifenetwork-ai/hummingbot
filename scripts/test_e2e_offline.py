@@ -2259,7 +2259,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", default="hummingbot-cloudrun:local")
     parser.add_argument(
-        "--scenario", choices=("all", "order-recovery-supervisor", "managed-lifecycle", "managed-cleanup-faults", "life-mm-recovery",
+        "--scenario", choices=("all", "quote-timing", "quote-timing-spaced", "order-recovery-supervisor",
+                               "managed-lifecycle", "managed-cleanup-faults", "life-mm-recovery",
                                *all_scenarios(has_previous_image=True)), default="all")
     parser.add_argument("--previous-image", help="Cached compatible prior image; required for the release upgrade gate.")
     parser.add_argument("--shard", type=parse_shard, metavar="INDEX/COUNT",
@@ -2319,6 +2320,7 @@ def main():
                   "architecture": "amd64", "config_sha256": hashlib.sha256((assets / "pmm.yml").read_bytes()).hexdigest(),
                   "fixture_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(assets.iterdir())}}
         harness_sources = [Path(__file__), ROOT / 'scripts/test_mm_oom.py',
+                           ROOT / 'test/e2e/offline/quote_timing.py', ROOT / 'test/e2e/offline/timing_entrypoint.py',
                            *sorted((ROOT / 'test/e2e/offline/scenarios').glob('*.py'))]
         result['harness_source_sha256'] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in harness_sources}
         if args.shard is not None:
@@ -2442,6 +2444,9 @@ def main():
                             scenario as rolling_refresh_scenario,
                         )
                         rolling_refresh_scenario(harness)
+                    elif scenario in ('quote-timing', 'quote-timing-spaced'):
+                        from test.e2e.offline.scenarios.mm_quote_timing import scenario as quote_timing
+                        quote_timing(harness, spaced=scenario == 'quote-timing-spaced')
                     elif scenario == 'profile-switch':
                         harness.profile_switch_scenario()
                     elif scenario == "inventory-skew":

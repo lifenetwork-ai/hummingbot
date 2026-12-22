@@ -215,3 +215,20 @@ async def test_invalid_push_clock_cannot_publish_unverified_new_size(clock):
     assert not connector.position_observations and connector._poll_notifier.refresh.is_set()
     await read_positions(connector, dict(position(amount='5'), tradeId='56', uTime=frame()['uTime']))
     assert next(iter(connector.account_positions.values())).amount == Decimal('.5')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['long', 'short'])
+@pytest.mark.parametrize('new_mark', ['102', None, 'NaN'])
+async def test_mark_only_conflict_withdraws_the_snapshot_prices(clock, side, new_mark):
+    _, connector = configured()
+    await connector._process_account_position_event(frame(side=side, markPx='101'))
+    await connector._process_account_position_event(frame(65, side, markPx='100'))
+    assert observation(connector)['mark_price'] == 101
+    await connector._process_account_position_event(frame(side=side, markPx=new_mark))
+    row = observation(connector)
+    assert row['observed_at'] == NOW - 1
+    assert all(row[key] is None for key in ('mark_price', 'liquidation_price', 'margin'))
+    assert connector._poll_notifier.refresh.is_set()
+    await read_positions(connector, dict(position(side), tradeId='55', uTime=frame()['uTime'], markPx='104'))
+    assert observation(connector)['mark_price'] == 104

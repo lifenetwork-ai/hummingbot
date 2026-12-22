@@ -9,6 +9,7 @@ def test_engine_freezes_imports_before_creating_runtime_objects():
     script = textwrap.dedent('''
         import gc
         import os
+        import sys
         import weakref
         from importlib import import_module
 
@@ -18,6 +19,7 @@ def test_engine_freezes_imports_before_creating_runtime_objects():
             def __init__(self):
                 self.link = self
 
+        original_interval = sys.getswitchinterval()
         enabled, thresholds = gc.isenabled(), gc.get_threshold()
         unreachable = Cycle()
         startup_cycle = weakref.ref(unreachable)
@@ -25,6 +27,7 @@ def test_engine_freezes_imports_before_creating_runtime_objects():
 
         async def run_service(**kwargs):
             application = import_module('hummingbot.client.hummingbot_application')
+            assert sys.getswitchinterval() <= min(.001, original_interval)
             assert gc.is_tracked(application)
             assert not any(obj is application for obj in gc.get_objects())
             assert startup_cycle() is None

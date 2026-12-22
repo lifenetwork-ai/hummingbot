@@ -38,6 +38,7 @@ from hummingbot.core.data_type.common import OrderType, PositionAction, TradeTyp
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
     active_shutdown_stages,
+    observe_spot_intent,
     submission_timing,
     timed_submission_lock,
     trace_runtime,
@@ -1225,6 +1226,7 @@ class BotOwnership:
                 if not await wallet.wait(error.wallet_rechecks):
                     raise
                 continue
+            observe_spot_intent(order.client_order_id)
             summary = self._intent_admission_warnings.recover('ownership_row')
             if summary is not None:
                 logging.getLogger(__name__).info(

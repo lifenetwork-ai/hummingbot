@@ -169,3 +169,42 @@ def test_native_submission_stages_preserve_owner_and_acknowledged_history(native
             assert any(r['event'] == 'order_submission_stages' for r in records)
     finally:
         native.loop.run_until_complete(tracer.close())
+
+
+def test_spot_proposal_uses_real_intent_and_ack_commit_boundaries(native):
+    from types import SimpleNamespace
+
+    from hummingbot.core.engine_diagnostics import observe_spot_headers, observe_spot_quote_proposals
+
+    tracer = EngineDiagnostics()
+    native.loop.run_until_complete(tracer.start())
+    transport = native.transport.call.side_effect
+    config = dict(type='position_executor', id='executor', connector_name='okx', controller_id='controller',
+                  use_configured_entry_price=True, mm_session_id=native.session.id, mm_generation=native.session.generation,
+                  trading_pair='LIFE-USDT', side='BUY', level_id='buy_0')
+
+    async def reply(request):
+        observe_spot_headers()
+        return await transport(request)
+
+    async def submit():
+        observe_spot_quote_proposals([SimpleNamespace(executor_config=config, controller_id='controller')])
+        with session_order_scope(native.session.id, native.session.generation, level_id='buy_0', executor=config):
+            await native.market._create_order(TradeType.BUY, 'quote-timing', 'LIFE-USDT', Decimal('5'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+
+    try:
+        native.transport.call.side_effect = reply
+        native.loop.run_until_complete(submit())
+        with native.manager.get_new_session() as db:
+            assert db.get(SubmissionAttempt, 'quote-timing').state == 'acknowledged'
+            assert not db.get(Order, 'quote-timing').creation_pending
+        rows = tracer.snapshot()['submission_recent']
+        [opened] = [r for r in rows if r['operation'] == 'quote.buy_open']
+        times = [opened[k] for k in ('burst_at_ns', 'proposal_at_ns', 'intent_committed_at_ns', 'sent_at_ns',
+                                     'headers_sent_at_ns', 'ack_observed_at_ns', 'durable_open_at_ns')]
+        assert times == sorted(times)
+        assert opened['burst_size'] == 1 and opened['replaces'] is None
+    finally:
+        native.transport.call.side_effect = transport
+        native.loop.run_until_complete(tracer.close())

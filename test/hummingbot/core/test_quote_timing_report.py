@@ -1,0 +1,146 @@
+import hashlib
+import json
+from test.e2e.offline.quote_timing import partition, summarize
+
+
+def event(*rows, generation=1, process=8, **fields):
+    payload = dict(event=fields.pop('event', 'order_submission_stages'), process_id=process, completed=list(rows), **fields)
+    return dict(revision='rev', session_id='private', owner_generation=generation, owner_uuid='owner',
+                message='Engine diagnostic ' + json.dumps(payload))
+
+
+def opened(executor='a', **kwargs):
+    identity = hashlib.sha256(executor.encode()).hexdigest()[:16]
+    row = dict(operation='quote.buy_open', side='buy', lane='lane', order=identity,
+               at_ns=20_000_000, burst_at_ns=1, burst_size=2, proposal_at_ns=5_000_000,
+               proposal_executor=executor, headers_sent_at_ns=10_000_000, durable_open_at_ns=20_000_000)
+    return {**row, **kwargs}
+
+
+def test_distinct_attempts_in_one_process_required_to_confirm_burst():
+    first, second = opened(), opened('b', at_ns=21_000_000, durable_open_at_ns=21_000_000)
+    partial = summarize([event(first), event(first), event(second, generation=2), event(second, process=7)])
+    assert partial['incomplete_bursts'] == 3 and not partial['bursts']
+    result = summarize([event(first, second), event(first, second)])
+    assert result['bursts']['last_open_ms']['p95'] == 21
+    assert result['bursts']['last_write_ms']['count'] == 1
+    assert result['buy']['proposal_to_write_ms']['count'] == 2
+    assert 'private' not in json.dumps(result)
+    assert summarize([event(first, opened('b', headers_sent_at_ns=None))])['incomplete_bursts'] == 1
+
+
+def test_unknown_gaps_and_overlapping_waits_are_not_charged_twice():
+    row = dict(fill_at_ns=0, at_ns=100, checkpoint_started_at_ns=10, checkpoint_committed_at_ns=30,
+               proposal_waits=[dict(at_ns=20, last_observed_at_ns=50, reason_code='account_balance_unavailable'),
+                               dict(at_ns=50, reason_code='inventory_skew_sell_below_minimum')],
+               sent_at_ns=60, headers_sent_at_ns=70, ack_observed_at_ns=90, durable_open_at_ns=100)
+    assert partition(row) == dict(checkpoint=10, overlapping=10, account_balance_unavailable=20,
+                                  permission_to_headers=10, venue_or_network=20, ack_publication=10, unknown=20)
+
+
+def test_warning_and_batch_deduplicate_and_validate_against_both_ledger_legs():
+    row = opened(replaces='filled', fill_at_ns=1, fill_to_open_ms=20)
+    warning = event(replacements=[row], pending=[dict(side='buy', order='filled', lane='lane', fill_at_ns=1)])
+    logs = [warning, event(row, dropped_since_previous=3)]
+    result = summarize(logs, orders=[dict(id='a', market='spot', pair='X-Y', side='BUY')], fills=[])
+    assert result['unverified_replacements'] == 1
+    assert result['pending'] == 0 and result['dropped'] == 3
+    row['replaces'] = hashlib.sha256(b'original').hexdigest()[:16]
+    result = summarize([event(row)], orders=[dict(id='a', market='spot', pair='X-Y', side='BUY')],
+                       fills=[dict(order_id='original', market='spot', pair='X-Y', side='BUY')])
+    assert result['verified_replacements'] == 1
+    assert 'fill_receipt_to_open_ms' not in result['buy']
+
+
+def test_slow_spans_and_stalls_only_join_inside_same_process_and_attempt():
+    row = opened(replaces='prior', fill_at_ns=1, fill_to_open_ms=20)
+    span = dict(operation='order.submit', order=row['order'], at_ns=6, end_ns=15, duration_ms=.000009, id=2)
+    other = dict(span, order='other', id=4)
+    stall = event(process=10, event='engine_loop_stall', heartbeat_ns=5, at_ns=20)
+    result = summarize([event(row), event(slow=[span, other]), event(slow=[span]), stall])
+    assert result['correlation'] == {'slow_spans': 2, 'linked_spans': 1, 'stalls': 1, 'overlapping_stalls': 0}
+    same_process = event(event='engine_loop_stall', heartbeat_ns=5, at_ns=20)
+    assert summarize([event(row), same_process])['correlation']['overlapping_stalls'] == 1
+
+
+def test_venue_ledger_keeps_spot_and_swap_separate():
+    from test.e2e.offline.quote_timing import venue_items
+
+    row = opened(replaces=hashlib.sha256(b'old').hexdigest()[:16], fill_at_ns=1, fill_to_open_ms=20)
+    ledger = dict(orders=[dict(instId='LIFE-USDT', tdMode='cash', clOrdId='a', side='buy')],
+                  fills=[dict(instType='SWAP', instId='LIFE-USDT', clOrdId='old', side='buy')])
+    assert summarize([event(row)], **venue_items(ledger))['unverified_replacements'] == 1
+    ledger['fills'][0]['instType'] = 'SPOT'
+    assert summarize([event(row)], **venue_items(ledger))['verified_replacements'] == 1
+
+
+def test_ladder_gap_requires_both_sides_and_all_prior_orders_terminal():
+    from test.e2e.offline.scenarios.mm_quote_timing import handoff
+
+    import pytest
+
+    old = [dict(side='buy', state='canceled', uTime='5'), dict(side='sell', state='canceled', uTime='7')]
+    new = [dict(side='buy', cTime='9'), dict(side='sell', cTime='10'),
+           dict(side='buy', cTime='15'), dict(side='sell', cTime='11')]
+    assert handoff(old, new) == dict(buy=4, sell=3, full_ladder=8)
+    with pytest.raises(AssertionError):
+        handoff(old, [dict(new[0], cTime='6'), *new[1:]])
+    with pytest.raises(AssertionError):
+        handoff([dict(old[0], state='live'), old[1]], new)
+
+
+def test_step_needs_exact_venue_orders_distinct_lanes_and_one_clock():
+    from test.e2e.offline.quote_timing import ladder_step
+
+    orders = [dict(clOrdId=k, instId='BTC-USDT', tdMode='cash', side=side)
+              for k, side in [('a', 'buy'), ('b', 'sell')]]
+    buy = opened()
+    sell = opened('b', lane='sell', operation='quote.sell_open', side='sell')
+    logs = [event(buy, sell)]
+    assert ladder_step(logs, orders) == dict(buy=5., sell=5., full_dispatch=5., full_open=15.)
+    assert ladder_step(logs * 2, orders) == ladder_step(logs, orders)
+    assert ladder_step([event(buy), event(sell, process=3)], orders) is None
+    assert ladder_step([event(buy, dict(sell, lane=buy['lane']))], orders) is None
+    assert ladder_step([event(buy, dict(sell, headers_sent_at_ns=None))], orders) is None
+    assert ladder_step([event(buy, dict(sell, side='buy'))], orders) is None
+    assert ladder_step(logs, [*orders, dict(orders[0], clOrdId='x')]) is None
+    assert ladder_step(logs, [orders[0], dict(orders[1], instId='ETH-USDT')]) is None
+
+
+def test_lifetime_counters_are_per_engine_across_switches():
+    counts = dict(completed=1, expired=0, superseded=0, evicted=0, unlinked_open=2)
+    first = event(at_ns=1, quote_replacement={'buy': counts})
+    second = dict(event(at_ns=2, quote_replacement={'buy': dict(counts, unlinked_open=4)}), session_id='second')
+    assert summarize([second, first])['lifetime_counters']['unlinked_open'] == 4
+
+
+def test_wait_for_evidence_requires_both_observations_and_keeps_unexplained_time():
+    row = dict(fill_at_ns=0, at_ns=100, account_wait_at_ns=5, account_ready_at_ns=65,
+               release_report_at_ns=72, first_controller_cycle_at_ns=82,
+               proposal_at_ns=85, intent_committed_at_ns=90, sent_at_ns=96, headers_sent_at_ns=99)
+    assert partition(row) == dict(account_evidence=60, release_to_cycle=10,
+                                  proposal_to_intent=5, intent_to_permission=6, permission_to_headers=3, unknown=16)
+    row.pop('account_ready_at_ns')
+    assert 'account_evidence' not in partition(row)
+    assert partition(row)['unknown'] == 76
+
+
+def test_release_to_first_dispatch_does_not_use_a_later_retry():
+    row = opened(fill_at_ns=1, fill_to_open_ms=20, replaces='old', release_report_at_ns=2_000_000,
+                 first_proposal_at_ns=5_000_000, proposal_count=1)
+    assert summarize([event(row)])['buy']['release_report_to_first_write_ms']['p95'] == 8
+    for changed in (dict(proposal_count=2), dict(release_report_at_ns=6_000_000), dict(headers_sent_at_ns=None)):
+        assert 'release_report_to_first_write_ms' not in summarize([event({**row, **changed})])['buy']
+
+
+def test_slow_dispatch_breakdown_requires_ordered_complete_markers():
+    row = opened(burst_size=1, proposal_at_ns=1, intent_committed_at_ns=50_000_001,
+                 sent_at_ns=257_000_001, headers_sent_at_ns=258_000_001, durable_open_at_ns=270_000_001,
+                 at_ns=270_000_001)
+    for changed in (dict(intent_committed_at_ns=None), dict(sent_at_ns=2)):
+        result = summarize([event({**row, **changed})])
+        assert result['slow_dispatch_unattributed'] == 1 and not result['slow_dispatch_ms']
+    result = summarize([event(row), event(row)])
+    assert {key: values['total'] for key, values in result['slow_dispatch_ms'].items()} == {
+        'proposal_to_intent': 50, 'intent_to_permission': 207, 'permission_to_headers': 1}
+    assert not summarize([event(dict(row, sent_at_ns=250_000_001, headers_sent_at_ns=250_000_001))])['slow_dispatch_ms']

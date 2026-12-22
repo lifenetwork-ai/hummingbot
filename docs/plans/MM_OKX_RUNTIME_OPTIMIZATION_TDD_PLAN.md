@@ -1,8 +1,8 @@
 # OKX market making runtime optimization — implementation plan and checklist
 
-2026-12-22 · Starting point `dev` at `557d68a5a` · Release blocked by `pool_wait_growth` on `4ea61c821`
+2026-12-22 · Starting point `dev` at `557d68a5a` · Follow-up on `dev` at `1e9a3aabb`
 
-Branch `fix/okx-runtime-evidence-latency` · [Demo observations and local verification](../../reports/performance/mm-okx-runtime-evidence.md)
+Original branch `fix/okx-runtime-evidence-latency` (merged in #9) · [Demo observations and local verification](../../reports/performance/mm-okx-runtime-evidence.md)
 
 **Goal.** Keep funded quotes working, restore eligible levels sooner after a
 fill or profile switch, and resolve uncertain orders as soon as evidence
@@ -18,8 +18,9 @@ Choose subsequent performance changes using measured time lost per cause.
 - [x] Capture the deployed Demo revision, image digest and effective Cloud Run settings.
   The local replay establishes a freshness defect. Its effect on actual
   admissions, missed quotes and HALTs is still unknown.
-- [ ] Coordinate the shared position reader with PR #8. This branch already
-  publishes `liqPx`. Apply the same freshness rule to `markPx` when present.
+- [x] Coordinate the shared position reader with merged PR #8. Apply the
+  same freshness rule to `markPx`, `liqPx` and margin. Test a mark-only
+  conflict with equal clocks on LONG and SHORT, then a fresh signed read.
   Leave Dashboard formatting, historical order labels and the session-event
   index in the separate reporting review.
 
@@ -37,16 +38,28 @@ orders during development. Connected verification is read-only on Demo.
   rates. Run the same workload on each. Separate cold start, steady state,
   rollover and injected faults. Compare three paired probes, alternating
   which image runs first. Keep failures and incomplete intervals.
-- [ ] Reuse [engine diagnostics](../../hummingbot/core/engine_diagnostics.py).
+- [x] Reuse [engine diagnostics](../../hummingbot/core/engine_diagnostics.py).
   Correlate `order_submission_stages`, Spot replacement warnings, blocked
   replacements, `engine_stage_slow` and `engine_loop_stall` with order evidence.
-  Group by revision, owner generation, session, step, market, pair, side,
-  level and order IDs. Keep raw identifiers out of metric labels.
-- [ ] Trace fill receipt → durable fill → prerequisites satisfied → proposal →
-  intent commit → final permission → first HTTP write → venue ACK → durable
-  OPEN. Use monotonic time within one process. Report bounds across restarts.
-  Count unfinished, superseded, dropped and unlinked observations. Extend
-  bounded diagnostics only for missing stages. Never add synchronous SQL here.
+  [Timing report](../../test/e2e/offline/quote_timing.py) deduplicates by
+  process, revision, owner generation and session. It matches hashed order
+  IDs, Spot pair, side and opaque controller/level lanes. Only count observed
+  overlaps. Keep raw identifiers out of metric labels.
+- [x] Qualify each simulated Spot step at 1–10 levels per side with a complete
+  stream on the offline watchdog. Verify 112 OPENs per run, both replacement
+  fills and all nine switches twice. See [ladder measurements](../../reports/performance/mm-okx-runtime-evidence.md#spot-ladder-and-replacement-verification).
+- [ ] Qualify every deployed step with a complete submission stream and matching
+  market, pair, side and level. The Demo export only contained warnings
+  and errors. Use step events to isolate comparable windows.
+- [x] Trace a full Spot fill from tracker receipt through persistence,
+  proposal, intent commit, final permission, aiohttp header callback, ACK
+  observation and durable OPEN. Keep the original slow-warning clock.
+  Count pending, superseded, dropped and unlinked observations. Never
+  add synchronous SQL here. A write callback cannot prove acceptance.
+- [ ] Verify prerequisite release and cross-restart bounds on real fills
+  with the new clocks. Do not subtract monotonic times across processes.
+- [x] Partition observed same-order waits, assign overlapping intervals
+  once and keep uncovered or point-only observations unattributed.
 - [ ] Partition each gap by the blocking prerequisite at the time. Separate
   policy holds, missing evidence, venue/network waits, SQL waits, local CPU
   and scheduling. Preserve unknown time. Count overlapping waits once on the
@@ -165,7 +178,8 @@ See [Phase 2 measurements and test scope](../../reports/performance/mm-okx-runti
 See [Phase 3 measurements and test scope](../../reports/performance/mm-okx-runtime-evidence.md#phase-3--order-evidence-through-retry-and-restart).
 All six order directions run through simulated proof and tracker replay.
 The PostgreSQL fault tests exercise the shared persistence boundaries on
-representative orders. Packaged E2E and live latency checks remain open.
+representative orders. Packaged PR #9 results are in Phase 5. Live latency
+remains unverified.
 
 ## 4. P2 — Shorten measured quote, SQL and engine waits
 
@@ -270,19 +284,34 @@ See [Phase 5 evidence](../../reports/performance/mm-okx-runtime-evidence.md#phas
 - [x] Run three paired probes and the full workloads with the same fixture
   on both images. Verify all five fault windows, including database lock
   and database loss, both independently on the candidate and after load.
-- [ ] Pass all load budgets. Both images failed `pool_wait_growth`. Trace
-  checkout, pre-ping, worker scheduling and event loop activity together
-  before changing any database setting. Retain the original 20 ms floor.
+- [x] Pass all load budgets on the local follow-up. Previous runs failed
+  `pool_wait_growth`. Reuse the first observation SELECT for idle checks
+  and funding reads. Keep the original 20 ms floor and normal write fencing.
+  The final [one-hour soak and fault probes](../../reports/performance/mm-okx-runtime-evidence.md#full-load-retest-on-the-local-follow-up)
+  passed with a 1.64 ms median checkout p95 over the last five samples.
 - [x] Compare SQL, loop lag and exchange account reads. Retain raw output
   in `build/` and a sanitized comparison with counts and exclusions in
   `reports/performance/`.
+- [x] Verify local dispatch with fresh rate capacity and retain the stress
+  results. The [control](../../reports/performance/mm-okx-runtime-evidence.md#separating-dispatch-time-from-rate-limiting)
+  met p95 ≤ 250 ms (118 ms BUY, 186 ms SELL). Both continuous-switch runs
+  exceeded 250 ms. The 11 matched slow submits spent 200–315 ms in the
+  throttle. Keep the configured rate limits. Only the simulator spaces stimuli.
 - [ ] Measure dispatch, last durable OPEN, replacement, eligible coverage
   and recovery time on matched sessions with complete fills and switches.
-- [ ] After an authorized Demo rollout, verify the serving digest and owner.
-  Compare full 30-minute windows with matching profiles and activity.
+  Verify the healthy p95 dispatch target on Demo separately from throttled
+  bursts. Report both distributions and the number of missing observations.
+- [x] Verify the deployed Demo image and owner against Cloud Build and
+  API history. See [rollout evidence](../../reports/performance/mm-okx-runtime-evidence.md#dev-rollout-and-follow-up-on-2026-12-22).
+- [ ] Compare full 30-minute windows with matching profiles and activity.
   Require actual fills and switches to qualify their respective paths.
-  Leave unobserved cases open. Demo results do not qualify Live.
-- [ ] Stop rollout for an unauthorized send, financial mismatch, stale
-  authorization, unexpected HALT or reproducible latency regression. Preserve
-  evidence, fence new risk via the supported API and verify the previous
-  image can read current state before rollback. Reconcile before resuming.
+  The [latest Demo windows](../../reports/performance/mm-okx-runtime-evidence.md#additional-demo-windows-on-00568-bbz)
+  had different steps and fill mixes. Conditional coverage was below 99%.
+  Demo results do not qualify Live.
+
+**Conditional rollback procedure**
+
+Stop rollout for an unauthorized send, financial mismatch, stale
+authorization, unexpected HALT or reproducible latency regression. Preserve
+evidence, fence new risk via the supported API and verify the previous
+image can read current state before rollback. Reconcile before resuming.

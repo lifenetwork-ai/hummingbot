@@ -19,6 +19,12 @@ from hummingbot.connector.okx_account_observations import (
 from hummingbot.core.data_type.common import PositionMode, PositionSide
 
 
+def _position_prices(row):
+    mark = optional_decimal(row.get('markPx'))
+    return dict(margin=optional_decimal(row.get('margin')), liquidation_price=optional_decimal(row.get('liqPx')),
+                mark_price=mark if mark is not None and mark > 0 else None)
+
+
 def position_identity(row):
     """A malformed close must never be routed to a cross leg by default."""
     symbol, side, margin = row.get('instId'), row.get('posSide'), row.get('mgnMode')
@@ -280,9 +286,9 @@ class PositionState:
 
         # Equal or missing clocks cannot renew authority. If the optional
         # fields disagree, withdraw them together until a new observation.
-        if ((observation['liquidation_price'] is not None or observation['margin'] is not None)
-                and (optional_decimal(row.get('liqPx')) != observation['liquidation_price']
-                     or optional_decimal(row.get('margin')) != observation['margin'])):
+        prices = _position_prices(row)
+        if (any(observation.get(key) is not None for key in prices)
+                and any(observation.get(key) != value for key, value in prices.items())):
             self.advance(leg.pair)
             self.legs[key] = replace(leg, observation=dict(observation, liquidation_price=None, margin=None, mark_price=None))
             request_refresh()
@@ -384,10 +390,7 @@ class PositionState:
             read_started_ns = previous.read_started_ns
         now = time.time()
         observed_at = min(now, push_ms / 1000) if push_ms is not None else now
-        mark_price = optional_decimal(row.get('markPx'))
-        observation = dict(observed_at=observed_at, margin_mode=row.get('mgnMode') or None,
-                           margin=optional_decimal(row.get('margin')), liquidation_price=optional_decimal(row.get('liqPx')),
-                           mark_price=mark_price if mark_price is not None and mark_price > 0 else None)
+        observation = dict(observed_at=observed_at, margin_mode=row.get('mgnMode') or None, **_position_prices(row))
         proof = PositionEvidence(
             pair, leg.venue_ms, leg.trade_id, observation=observation, side=position.position_side,
             amount=position.amount, confirmation=PositionConfirmation(stamp, identity, read_started_ns),

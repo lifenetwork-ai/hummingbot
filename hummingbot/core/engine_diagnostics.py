@@ -107,6 +107,7 @@ _HEARTBEAT_INTERVAL_NS = 50_000_000
 _CPU_STAT_FIELDS = frozenset({'usage_usec', 'nr_periods', 'nr_throttled', 'throttled_usec'})
 _ACTIVE = None
 _PARENT = ContextVar('engine_diagnostic_parent', default=None)
+_SPOT_DISPATCH = ContextVar('spot_dispatch', default=None)
 
 
 def active_shutdown_stages():
@@ -292,9 +293,12 @@ def _spot_quote_scope(config, *, controller_id=None):
     if (read('type') != 'position_executor' or read('connector_name') != 'okx'
             or read('use_configured_entry_price') is not True):
         return None
-    generation = read('mm_generation')
-    identifiers = (read('mm_session_id'), read('controller_id') if controller_id is None else controller_id,
-                   read('trading_pair'), read('level_id'))
+    return _quote_scope(read('mm_session_id'), read('controller_id') if controller_id is None else controller_id,
+                        read('trading_pair'), read('level_id'), read('mm_generation'))
+
+
+def _quote_scope(session, controller, pair, level, generation):
+    identifiers = (session, controller, pair, level)
     if (type(generation) is not int or generation < 0
             or any(not isinstance(value, str) or not 0 < len(value) <= 128 for value in identifiers)):
         return None
@@ -320,6 +324,46 @@ def _executor_identity(config):
     return _identity(config.get('id') if isinstance(config, dict) else getattr(config, 'id', None))
 
 
+def spot_observation_start():
+    tracer = _ACTIVE
+    if tracer is not None:
+        try:
+            return tracer, tracer.clock()
+        except Exception:
+            pass
+
+
+def observe_committed_spot_fill(order_id, receipt):
+    """Only the tracker that actually committed the last execution supplies this clock."""
+    if receipt is None:
+        return
+    try:
+        tracer, received = receipt
+        if tracer is _ACTIVE:
+            tracer.record_committed_fill(_identity(order_id), received)
+    except Exception:
+        pass
+
+
+def observe_spot_terminal_fill(order):
+    """A full execution can retire the executor before the completion callback."""
+    tracer = _ACTIVE
+    if tracer is None:
+        return
+    try:
+        identity = _identity(order.client_order_id)
+        if (identity not in tracer._committed_fills or not order.exchange_order_id
+                or not 0 < order.executed_amount_base == order.amount):
+            return
+        (session, generation), controller, _, level = order._local_quote_scope
+        scope = _quote_scope(session, controller, order.trading_pair, level, generation)
+        if scope:
+            key, level, side = scope
+            tracer.record_quote_marker(f'quote.{side}_fill', identity, lane=_quote_level_key(key, level), controller=key)
+    except Exception:
+        pass
+
+
 def observe_spot_quote_fill(executor, order_id):
     tracer = _ACTIVE
     if tracer is not None:
@@ -334,14 +378,26 @@ def observe_spot_quote_fill(executor, order_id):
             pass
 
 
-def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=None):
+def observe_spot_quote_proposals(actions):
+    tracer = _ACTIVE
+    if tracer is not None and actions:
+        try:
+            burst = tracer.clock(), len(actions)
+            for action in actions:
+                observe_spot_quote_handoff(action.executor_config, 'first_proposal_at_ns',
+                                           controller_id=action.controller_id, burst=burst)
+        except Exception:
+            pass
+
+
+def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=None, burst=None):
     tracer = _ACTIVE
     if tracer is not None:
         try:
             scope = _spot_quote_lane(config, controller_id=controller_id)
             if scope:
                 executor = _executor_identity(config) if field == 'first_proposal_at_ns' else None
-                tracer.record_quote_handoff(scope[0], field, _identity(order_id), executor=executor)
+                tracer.record_quote_handoff(scope[0], field, _identity(order_id), executor=executor, burst=burst)
         except Exception:
             pass
 
@@ -437,6 +493,36 @@ def observe_spot_quote_submit(order_id):
             pass
 
 
+def observe_spot_intent(order_id):
+    if _ACTIVE is not None:
+        try:
+            from hummingbot.core.order_submission_guard import current_executor_scope
+            observe_spot_quote_executor(current_executor_scope(), 'committed', order_id)
+        except Exception:
+            pass
+
+
+@contextmanager
+def spot_transport_scope(dispatch):
+    token = _SPOT_DISPATCH.set(dispatch)
+    try:
+        yield
+    finally:
+        _SPOT_DISPATCH.reset(token)
+
+
+def observe_spot_headers():
+    """aiohttp request headers callback, which can precede a lost response."""
+    dispatch = _SPOT_DISPATCH.get()
+    if dispatch is not None:
+        try:
+            tracer, sent = dispatch
+            if tracer is _ACTIVE:
+                tracer.record_headers(sent)
+        except Exception:
+            pass
+
+
 def observe_spot_quote_entry_stage(executor, field):
     if _ACTIVE is not None:
         try:
@@ -498,7 +584,7 @@ def observe_spot_quote_response(dispatch):
             pass
 
 
-def observe_spot_quote_open(connector, order):
+def observe_spot_quote_open(connector, order, *, acknowledged=None):
     tracer = _ACTIVE
     if tracer is not None:
         try:
@@ -506,7 +592,8 @@ def observe_spot_quote_open(connector, order):
                     and 0 <= order.executed_amount_base < order.amount):
                 identity = _identity(order.client_order_id)
                 if identity:
-                    tracer.record_quote_marker('quote.open', identity)
+                    ack = acknowledged[1] if acknowledged and acknowledged[0] is tracer else None
+                    tracer.record_quote_marker('quote.open', identity, acknowledged=ack)
         except Exception:
             pass
 
@@ -589,6 +676,7 @@ class EngineDiagnostics:
         self._submission_recent = deque(maxlen=64)
         self._order_dispatch_samples = deque(maxlen=_LATENCY_SAMPLE_LIMIT)
         self._quote_fills, self._quote_sends = {}, {}
+        self._committed_fills = {}
         self._quote_attempts = {}
         self._quote_samples = {side: deque(maxlen=_LATENCY_SAMPLE_LIMIT) for side in _QUOTE_SIDES}
         self._quote_counts = {side: dict(completed=0, expired=0, superseded=0, evicted=0, unlinked_open=0)
@@ -760,35 +848,53 @@ class EngineDiagnostics:
                 elif reason is not None:
                     self._record_proposal_wait(timings, now, reason)
 
-    def record_quote_handoff(self, lane, field, order, *, executor=None):
-        """Retain first observations for one already sampled, filled level."""
+    def record_quote_handoff(self, lane, field, order, *, executor=None, burst=None):
+        """Retain proposal bursts and the first handoff for each sampled fill."""
         if field not in _QUOTE_HANDOFF_TIMINGS:
             return
         now = self.clock()
         with self.lock:
             fill = self._quote_fills.get(lane)
-            if (self._closed or fill is None or not 0 <= now - fill[1] <= _QUOTE_LINK_TTL_NS
-                    or not (order == fill[0] or field == 'first_proposal_at_ns' and order is None)):
+            if self._closed:
+                return
+            proposal = field == 'first_proposal_at_ns' and order is None
+            linked = fill is not None and 0 <= now - fill[1] <= _QUOTE_LINK_TTL_NS
+            new_attempt = proposal and executor and executor not in self._quote_attempts
+            if new_attempt and (linked or burst):
+                if len(self._quote_attempts) >= _QUOTE_LIMIT:
+                    del self._quote_attempts[next(iter(self._quote_attempts))]
+                attempt = dict(lane=lane, replaces=fill[0] if linked else None, proposal_at_ns=now)
+                if burst:
+                    attempt.update(burst_at_ns=burst[0], burst_size=burst[1])
+                if linked:
+                    attempt['replacement_proposal_at_ns'] = now
+                self._quote_attempts[executor] = attempt
+            if not linked or not (order == fill[0] or proposal):
                 return
             timings = fill[2]
             if field == 'first_proposal_at_ns' and 'first_proposal_at_ns' not in timings and timings.get('proposal_waits'):
                 self._record_proposal_wait(timings, now, 'proposed')
             timings.setdefault(field, now)
-            if field == 'first_proposal_at_ns' and executor and executor not in self._quote_attempts:
+            if new_attempt:
                 timings.setdefault('first_proposal_executor', executor)
                 timings['proposal_count'] = timings.get('proposal_count', 0) + 1
                 timings.update(last_proposal_at_ns=now, last_proposal_executor=executor)
                 if timings.pop('retry_pending_at_ns', None) is not None:
                     self._record_proposal_wait(timings, now, 'proposed', field='retry_waits')
-                if len(self._quote_attempts) >= _QUOTE_LIMIT:
-                    del self._quote_attempts[next(iter(self._quote_attempts))]
-                self._quote_attempts[executor] = dict(lane=lane, replaces=fill[0], replacement_proposal_at_ns=now)
 
     def record_quote_attempt(self, executor, stage, order, *, reason=None):
         now = self.clock()
         with self.lock:
             attempt = self._quote_attempts.get(executor)
-            if self._closed or attempt is None:
+            if self._closed or attempt is None or not 0 <= now - attempt['proposal_at_ns'] <= _QUOTE_LINK_TTL_NS:
+                return
+            submitted = stage == 'submitted' and order and order != attempt.get('order')
+            if submitted:
+                attempt['order'] = order
+                attempt.pop('intent_committed_at_ns', None)
+            elif stage == 'committed' and order and order == attempt.get('order'):
+                attempt.setdefault('intent_committed_at_ns', now)
+            if attempt['replaces'] is None:
                 return
             fill = self._quote_fills.get(attempt['lane'])
             if fill is None or fill[0] != attempt['replaces'] or not 0 <= now - fill[1] <= _QUOTE_LINK_TTL_NS:
@@ -796,8 +902,8 @@ class EngineDiagnostics:
             timings = fill[2]
             if stage == 'created':
                 attempt.setdefault('replacement_created_at_ns', now)
-            elif stage == 'submitted' and order and order != attempt.get('order'):
-                attempt.update(order=order, replacement_submit_at_ns=now)
+            elif submitted:
+                attempt['replacement_submit_at_ns'] = now
                 timings['submit_count'] = timings.get('submit_count', 0) + 1
                 if timings.get('last_proposal_executor') == executor:
                     timings['last_submit_at_ns'] = now
@@ -837,7 +943,26 @@ class EngineDiagnostics:
                 timings['outflow_preview_dropped'] = timings.get('outflow_preview_dropped', 0) + 1
             timings['outflow_preview'] = (*history, row)
 
-    def record_quote_marker(self, operation, order, *, lane=None, sent=None, executor=None, controller=None):
+    def record_committed_fill(self, order, received):
+        now = self.clock()
+        with self.lock:
+            if self._closed or not order or not 0 <= now - received <= _QUOTE_LINK_TTL_NS:
+                return
+            self._committed_fills.pop(order, None)
+            if len(self._committed_fills) >= _QUOTE_LIMIT:
+                del self._committed_fills[next(iter(self._committed_fills))]
+            self._committed_fills[order] = (received, now)
+
+    def record_headers(self, sent):
+        now = self.clock()
+        with self.lock:
+            pending = self._quote_sends.get(sent['order'])
+            if (not self._closed and pending and pending['sent_at_ns'] == sent['sent_at_ns']
+                    and 0 <= now - pending['sent_at_ns'] <= _QUOTE_LINK_TTL_NS):
+                pending.setdefault('headers_sent_at_ns', now)
+
+    def record_quote_marker(self, operation, order, *, lane=None, sent=None, executor=None, controller=None,
+                            acknowledged=None):
         """Retain opaque quote milestones on the existing watchdog stream."""
         now = self.clock()
         with self.lock:
@@ -855,16 +980,27 @@ class EngineDiagnostics:
                 if lane not in self._quote_fills and len(self._quote_fills) >= _QUOTE_LIMIT:
                     evicted = self._quote_fills.pop(next(iter(self._quote_fills)))
                     self._quote_counts[evicted[2]['side']]['evicted'] += 1
-                self._quote_fills[lane] = (order, now, {'side': side}, controller)
+                receipt = self._committed_fills.pop(order, None)
+                timings = dict(side=side)
+                if receipt and 0 <= now - receipt[0] <= _QUOTE_LINK_TTL_NS:
+                    timings.update(fill_received_at_ns=receipt[0], fill_committed_at_ns=receipt[1])
+                    evidence.update(timings)
+                self._quote_fills[lane] = (order, now, timings, controller)
             elif stage == 'send':
                 fill = self._quote_fills.get(lane)
                 timings = {}
                 evidence.update(fill_at_ns=None, sent_at_ns=now, http_response_at_ns=None)
-                if fill and 0 <= now - fill[1] <= _QUOTE_LINK_TTL_NS and fill[0] != order:
+                attempt = self._quote_attempts.get(executor)
+                if (attempt and (attempt['lane'], attempt.get('order')) == (lane, order)
+                        and 0 <= now - attempt['proposal_at_ns'] <= _QUOTE_LINK_TTL_NS):
+                    evidence.update({k: attempt[k] for k in ('burst_at_ns', 'burst_size', 'proposal_at_ns',
+                                                             'intent_committed_at_ns') if k in attempt})
+                    evidence['proposal_executor'] = executor
+                if (fill and 0 <= now - fill[1] <= _QUOTE_LINK_TTL_NS and fill[0] != order
+                        and (not attempt or attempt['replaces'] == fill[0])):
                     evidence.update(replaces=fill[0], fill_at_ns=fill[1])
                     fill[2]['last_sent_at_ns'] = now
                     timings = dict(fill[2])
-                    attempt = self._quote_attempts.get(executor)
                     if attempt and (attempt['lane'], attempt['replaces'], attempt.get('order')) == (lane, fill[0], order):
                         timings['replacement_executor'] = executor
                         timings.update({key: value for key, value in attempt.items() if key.endswith('_at_ns')})
@@ -877,6 +1013,8 @@ class EngineDiagnostics:
                     return None
                 side = evidence['side']
                 operation = f'quote.{side}_open'
+                if acknowledged is not None and evidence['sent_at_ns'] <= acknowledged <= now:
+                    evidence.update(ack_observed_at_ns=acknowledged, durable_open_at_ns=now)
                 fill = self._quote_fills.get(evidence['lane'])
                 if fill and fill[0] == evidence['replaces'] and 0 <= now - fill[1] <= _QUOTE_LINK_TTL_NS:
                     del self._quote_fills[evidence['lane']]

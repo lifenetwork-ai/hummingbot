@@ -4,6 +4,7 @@ from typing import TypeVar
 
 import aiohttp
 
+from hummingbot.core.engine_diagnostics import observe_spot_headers
 from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
 from hummingbot.core.web_assistant.connections.ws_connection import WSConnection
 
@@ -23,6 +24,7 @@ def _order_trace():
 
     async def sent(session, ctx, params):
         ctx.sent = True
+        observe_spot_headers()
 
     async def failed(session, ctx, params):
         # Writing to a socket is not evidence of acceptance. Never log the

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -2377,6 +2378,10 @@ def serve_role(role):
     if role == 'engine':
         from hummingbot.cli.engine_gc import prepare_engine_gc
 
+        # Give database workers returning from libpq a chance to resume during
+        # Python-heavy quote cycles. Scope this to the dedicated engine process.
+        if sys.getswitchinterval() > .001:
+            sys.setswitchinterval(.001)
         prepare_engine_gc()
         code = asyncio.run(run_service(settings=layout.engine, bind_host='127.0.0.1',
                                        admin_settings=replace(AdminSettings.from_environment(), enabled=False)))

@@ -20,7 +20,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
     observe_spot_quote_controller,
     observe_spot_quote_entry_stage,
-    observe_spot_quote_handoff,
+    observe_spot_quote_proposals,
     observe_spot_withdrawals,
     trace_runtime,
 )
@@ -1808,8 +1808,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 accepted.append(action)
                 self._quote_diagnostics['proposed'][config.side.name] += 1
             if self.config.connector_name == "okx":
-                for action in accepted:
-                    observe_spot_quote_handoff(action.executor_config, 'first_proposal_at_ns', controller_id=action.controller_id)
+                observe_spot_quote_proposals(accepted)
             return accepted
         except (ValueError, ArithmeticError, TypeError) as error:
             self._quote_diagnostics['proposed'] = {'BUY': 0, 'SELL': 0}

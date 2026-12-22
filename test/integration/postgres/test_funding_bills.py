@@ -357,3 +357,25 @@ def test_unobserved_funding_is_not_reported_as_free(funding):
     assert result['markets'][0]['days'][0]['funding_paid'] is None
     assert result['markets'][0]['days'][0]['funding_received'] is None
     assert result['funding_sync']['covered_until_ms'] is None
+
+
+def test_funding_checkpoint_read_uses_single_query_and_requires_state(funding, monkeypatch):
+    from sqlalchemy.exc import NoResultFound
+
+    import hummingbot.core.engine_diagnostics as diagnostic
+
+    store, owner, engine = funding
+    engine.pool.dispose()
+    with engine.connect():
+        pass
+    tracer = diagnostic.EngineDiagnostics(emit=lambda _: None)
+    tracer.attach_engine(engine)
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    try:
+        assert store.load() == {}
+        operations = tracer.snapshot()['operations']
+        assert operations['db.sql']['completed'] == 1 and 'db.ping' not in operations
+        with pytest.raises(NoResultFound):
+            FundingBillStore(engine, 'missing', owner_backend_pid=owner.backend_pid).load()
+    finally:
+        tracer.detach_engine()

@@ -15,7 +15,13 @@ from hummingbot.connector.okx_scope import OKX_CONNECTORS, service_recorder_for
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
-from hummingbot.core.engine_diagnostics import observe_spot_quote_open, trace_runtime
+from hummingbot.core.engine_diagnostics import (
+    observe_committed_spot_fill,
+    observe_spot_quote_open,
+    observe_spot_terminal_fill,
+    spot_observation_start,
+    trace_runtime,
+)
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
@@ -372,6 +378,8 @@ class ClientOrderTracker:
         """Live pushes and polls share the same lock order and post-wait validation."""
         identity = order.client_order_id
 
+        observed = spot_observation_start() if getattr(self._connector, "name", None) == 'okx' else None
+
         def still_tracked():
             return self.fetch_fillable_order(identity) is order and matches_fill_order(order, page[0])
 
@@ -400,7 +408,7 @@ class ClientOrderTracker:
                         return False
                     writes = checked.unique if replay else checked.fresh
                     if writes:
-                        await self._persist_checked_trades(recorder, order, order, writes)
+                        await self._persist_checked_trades(recorder, order, order, writes, observed=observed)
                     return True
 
     def fetch_fillable_order(self, identity: str) -> Optional[InFlightOrder]:
@@ -450,9 +458,10 @@ class ClientOrderTracker:
         if not all(matches_fill_order(order, update) for update in updates):
             self._raise_fill_conflict(recorder)
         checked = self._checked_fills(recorder, native or order, updates, strict=True)
-        await self._persist_checked_trades(recorder, order, native, checked.unique)
+        observed = spot_observation_start() if getattr(self._connector, 'name', None) == 'okx' else None
+        await self._persist_checked_trades(recorder, order, native, checked.unique, observed=observed)
 
-    async def _persist_checked_trades(self, recorder, order, native, updates):
+    async def _persist_checked_trades(self, recorder, order, native, updates, *, observed=None):
         """Stage a detached tracker, commit its receipts, then publish only new executions."""
         staged = None
         if native is not None:
@@ -478,6 +487,8 @@ class ClientOrderTracker:
             committed = (receipt,)
         else:
             committed, cancelled = await recorder.persist_fill_batch(self._connector, events, tracking)
+        if observed is not None and staged is not None and any(publish) and staged.executed_amount_base >= staged.amount:
+            observe_committed_spot_fill(order.client_order_id, observed)
         for update, evt, recorded, applied in zip(updates, events, committed, publish):
             if applied:
                 native.update_with_trade_update(update)
@@ -672,6 +683,8 @@ class ClientOrderTracker:
         return tuple(order.order_fills), evidence.snapshot if evidence is not None else None
 
     async def _apply_native_order_update(self, recorder, order, update, terminal_proof):
+        ack = (spot_observation_start() if getattr(self._connector, 'name', None) == 'okx'
+               and update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED) else None)
         with recorder.native_order_activity() as owner:
             async with self._order_event_lock(order.client_order_id):
                 terminal = update.new_state in (OrderState.CANCELED, OrderState.FILLED)
@@ -712,7 +725,7 @@ class ClientOrderTracker:
                 async def apply():
                     if can_apply():
                         await self._persist_order_update(recorder, order, update, defer_ack_contention=retry_open,
-                                                         cleanup_terminal=cleanup_terminal)
+                                                         cleanup_terminal=cleanup_terminal, acknowledged=ack)
 
                 cancel_ack = (update.new_state is OrderState.CANCELED and order.is_open and not order.is_pending_create
                               and update.exchange_order_id == order.exchange_order_id)
@@ -728,7 +741,7 @@ class ClientOrderTracker:
 
                         def publish():
                             if not cancel_ack:
-                                self._finish_tracker_creation(recorder, order, event)
+                                self._finish_tracker_creation(recorder, order, event, acknowledged=ack)
                             recorder.publish_recorded_order_event(self._connector, tag, event)
                             if cancel_ack:
                                 self._finish_tracker_terminal(order, update, tag)
@@ -799,18 +812,21 @@ class ClientOrderTracker:
         staged.processed_by_exchange_event = asyncio.Event()
         return staged if staged.update_with_order_update(update) else None
 
-    def _finish_tracker_creation(self, recorder, order, event):
+    def _finish_tracker_creation(self, recorder, order, event, *, acknowledged=None):
         recorder.finish_recorded_order_creation(self._connector, event)
-        self._note_creation(order)
+        self._note_creation(order, acknowledged=acknowledged)
 
     def _finish_tracker_terminal(self, order, update, tag):
+        if tag in (MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted) and self._connector.name == 'okx':
+            observe_spot_terminal_fill(order)
         self._note_completion(order, update, tag)
         if (tag in (MarketEvent.BuyOrderCompleted, MarketEvent.OrderCancelled)
                 and self._connector.name == 'okx' and order.trade_type is TradeType.BUY):
             from hummingbot.core.order_submission_guard import spot_outflow_terminal_committed
             spot_outflow_terminal_committed(self._connector, order)
 
-    async def _persist_order_update(self, recorder, order, update, *, defer_ack_contention=False, cleanup_terminal=False):
+    async def _persist_order_update(self, recorder, order, update, *, defer_ack_contention=False, cleanup_terminal=False,
+                                    acknowledged=None):
         staged = self._stage_tracker_update(order, update)
         if staged is None:
             return
@@ -843,7 +859,7 @@ class ClientOrderTracker:
         if cleanup_terminal:
             order._managed_terminal_proved = True
         if created:
-            self._finish_tracker_creation(recorder, order, events[0][1])
+            self._finish_tracker_creation(recorder, order, events[0][1], acknowledged=acknowledged)
         for tag, payload in events:
             recorder.publish_recorded_order_event(self._connector, tag, payload)
         if not staged.is_open:
@@ -965,9 +981,9 @@ class ClientOrderTracker:
             OrderState.PENDING_CREATE, OrderState.CANCELED, OrderState.FAILED, OrderState.PENDING_CANCEL,
         )
 
-    def _note_creation(self, order):
+    def _note_creation(self, order, *, acknowledged=None):
         if order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
-            observe_spot_quote_open(self._connector, order)
+            observe_spot_quote_open(self._connector, order, acknowledged=acknowledged)
         self.logger().info(order.build_order_created_message())
 
     def _trigger_order_fills(self,

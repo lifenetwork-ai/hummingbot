@@ -148,3 +148,39 @@ def test_stale_check_worker_cannot_claim_but_current_owner_can_reclaim(checks):
     second = store.claim_check(owner.owner_uuid, owner.generation)
     assert second['id'] == receipt['id']
     assert second['result']['lease'] == {'owner_uuid': owner.owner_uuid, 'generation': owner.generation}
+
+
+def test_empty_check_queue_uses_probe_as_liveness_check(checks, monkeypatch):
+    import hummingbot.core.engine_diagnostics as diagnostic
+
+    store, owner = checks
+    store.engine.pool.dispose()
+    with store.engine.connect():
+        pass
+    tracer = diagnostic.EngineDiagnostics(emit=lambda _: None)
+    tracer.attach_engine(store.engine)
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    try:
+        assert store.claim_check(owner.owner_uuid, owner.generation) is None
+        operations = tracer.snapshot()['operations']
+        assert operations['db.sql']['completed'] == 1
+        assert 'db.ping' not in operations
+        with store.engine.connect():
+            pass
+        assert tracer.snapshot()['operations']['db.ping']['completed'] == 1
+    finally:
+        tracer.detach_engine()
+
+
+def test_check_probe_reconnects_before_claiming_on_stale_pool(checks):
+    from sqlalchemy import text
+
+    store, owner = checks
+    receipt = store.request_check('reconnect-check', {'market': 'spot'})
+    store.engine.pool.dispose()
+    with store.engine.connect() as connection:
+        pid = connection.scalar(text('SELECT pg_backend_pid()'))
+    assert owner.connection.scalar(text('SELECT pg_terminate_backend(:pid, 2000)'), {'pid': pid})
+    owner.connection.commit()
+    claim = store.claim_check(owner.owner_uuid, owner.generation)
+    assert claim['id'] == receipt['id'] and claim['status'] == 'applying'

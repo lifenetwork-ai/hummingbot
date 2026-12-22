@@ -274,3 +274,19 @@ def test_private_coverage_history_is_not_returned_by_existing_liquidity_api():
     response = liquidity_view(row)
 
     assert '_coverage_history' not in response
+
+
+def test_minute_projection_preserves_partial_edges_and_small_restrictions():
+    import math
+
+    from hummingbot.core.overview_coverage import add_interval, project_buckets
+
+    buckets = {}
+    add_interval(buckets, start=0, end=1800, state='balance', two_sided=False)
+    for second in range(1, 1799):
+        buckets[str(second)] = [second, second + 1, 1., 0., 0., 0., 0.1, 0., 0., 0., 0.]
+    totals, minutes = project_buckets(buckets, start=.25, end=1799.9)
+    assert len(minutes) == 30 and totals[0] == 1798
+    assert minutes[0][4] == minutes[1740][4] == math.fsum([.1] * 59)
+    assert minutes[60][4] == 6
+    assert math.isclose(totals[4], 179.8, abs_tol=1e-12)
