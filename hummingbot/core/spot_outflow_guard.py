@@ -24,7 +24,7 @@ from hummingbot.core.order_submission_guard import (
     SpotOutflowPending,
     SubmissionBlocked,
     spot_create_awaiting_ack,
-    spot_create_before_send,
+    spot_create_stage,
 )
 from hummingbot.core.spot_outflow import (
     ADVANCE_BATCH,
@@ -458,8 +458,7 @@ class SpotOutflowGuard:
             hold = projection.reservations.get(key)
             entry = local_entries.get(key) if local_entries else None
             if entry is not None:
-                if ((entry.mm_session_id, entry.mm_generation) != scope
-                        or not spot_create_before_send(connector, order, entry)):
+                if spot_create_stage(connector, order, *scope, entry=entry) not in ('before_send', 'recording_send'):
                     return None
                 if key not in self.owner.active_intents:
                     # No durable hold yet. Replace only this local principal

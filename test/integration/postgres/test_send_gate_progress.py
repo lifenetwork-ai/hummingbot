@@ -1343,6 +1343,7 @@ def test_send_marker_failure_never_reaches_transport_or_retries_an_uncertain_sen
     finally:
         event.remove(owned.engine, hook, lose_reply)
     assert order._managed_before_transport is False
+    assert not hasattr(order, '_send_marker_task')
     assert faults == [True] and owned.owner.sent_intents == {'order-1'}
     with owned.manager.get_new_session() as db:
         row = db.get(SubmissionAttempt, 'order-1')

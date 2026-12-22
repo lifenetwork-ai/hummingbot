@@ -3083,6 +3083,41 @@ async def test_wallet_poll_reuses_signed_read_before_poll_loop_runs(case):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('followup', ['wallet', 'fill', 'none'])
+async def test_settled_wallet_wakeup_during_history_does_not_repeat_signed_read(monkeypatch, followup):
+    poll = OkxExchange('', '', '', trading_pairs=[], trading_required=False)._poll_notifier
+    waiting, history, confirmed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    wait = poll.refresh.wait
+    calls = []
+
+    async def observe_wait():
+        waiting.set()
+        await wait()
+
+    async def confirm():
+        calls.append(True)
+        confirmed.set()
+
+    monkeypatch.setattr(poll.refresh, 'wait', observe_wait)
+    task = asyncio.create_task(poll.read(confirm, history.wait))
+    try:
+        await asyncio.wait_for(waiting.wait(), 1)
+        waiting.clear()
+        confirmed.clear()
+        poll.request_refresh(active=True, wallet=True)
+        poll.consume_wallet_refresh()
+        poll.settle_wallet_refresh(matched=True)
+        if followup != 'none':
+            poll.request_refresh(active=True, wallet=followup == 'wallet')
+            await asyncio.wait_for(confirmed.wait(), 1)
+        await asyncio.wait_for(waiting.wait(), 1)
+        assert len(calls) == (1 if followup == 'none' else 2)
+    finally:
+        history.set()
+        await asyncio.wait_for(task, 1)
+
+
+@pytest.mark.asyncio
 async def test_wallet_poll_reuses_pending_wake_without_hiding_the_next_fill():
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     poll = connector._poll_notifier

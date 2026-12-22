@@ -402,7 +402,7 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
             pass
 
 
-def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, retention_denial=None,
+def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, stages=None, retention_denial=None,
                              retention_detail=None, wallet_fault_cause=None):
     """Correlate a withdrawal decision with quote traces, never an exchange ACK."""
     if not actions or config.connector_name != 'okx' or not config.runtime_config_managed:
@@ -442,7 +442,8 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
             extra=dict(event='mm_spot_withdrawal', reason_code=reason, order_count=len(selected),
                        scope='selected_executors' if withdrawals is not None and not retention_denial else 'controller',
                        retention_denial=retention_denial, retention_detail=retention_detail, wallet_fault_cause=wallet_fault_cause,
-                       withdrawal_reasons=','.join(causes) or None))
+                       withdrawal_reasons=','.join(causes) or None,
+                       withdrawal_stages=','.join(stages.get(key, 'other') for key in refs) if stages else None))
     except Exception:
         pass  # Malformed diagnostic metadata must not prevent a withdrawal.
 
@@ -493,13 +494,15 @@ def observe_spot_quote_submit(order_id):
             pass
 
 
-def observe_spot_intent(order_id):
+def observe_spot_intent(order):
     if _ACTIVE is not None:
         try:
             from hummingbot.core.order_submission_guard import current_executor_scope
-            observe_spot_quote_executor(current_executor_scope(), 'committed', order_id)
+            order_id = getattr(order, 'client_order_id', None)
+            if isinstance(order_id, str) and order_id:
+                observe_spot_quote_executor(current_executor_scope(), 'committed', order_id)
         except Exception:
-            pass
+            pass  # Diagnostic metadata must not fail an already admitted order.
 
 
 @contextmanager

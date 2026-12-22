@@ -250,25 +250,37 @@ def _spot_create_task(connector, order, session_id, generation):
     return owner, task
 
 
-def spot_create_before_send(connector, order, entry):
-    """Keep a local waiter only. Both admission gates must still authorize the order."""
-    scope = (entry.mm_session_id, entry.mm_generation)
+def spot_create_stage(connector, order, session_id, generation, *, entry=None):
+    """Current task evidence for retention only. A durable marker alone proves no stage."""
+    scope = (session_id, generation)
     owner, task = _spot_create_task(connector, order, *scope)
+    if owner is None:
+        return None
     identity = order.client_order_id
-    return (owner is not None and task in owner.submission_tasks and task not in owner.transport_tasks
-            and getattr(order, '_managed_before_transport', False) is True
-            and getattr(order, '_local_quote_scope', None) == (scope, entry.controller_id, entry.id, entry.level_id)
-            and identity not in owner.sent_intents
-            and (identity not in owner.active_intents or owner.intent_scopes.get(identity) == scope))
+    active = identity in owner.active_intents
+    sent = identity in owner.sent_intents
+    if active and owner.intent_scopes.get(identity) != scope:
+        return None
+    if task in owner.transport_tasks:
+        return 'awaiting_ack' if active and sent else None
+    if (entry is None or task not in owner.submission_tasks
+            or (entry.mm_session_id, entry.mm_generation) != scope
+            or getattr(order, '_local_quote_scope', None) != (scope, entry.controller_id, entry.id, entry.level_id)):
+        return None
+    if getattr(order, '_managed_before_transport', False) is True:
+        return 'before_send' if not sent else None
+    if active and sent and getattr(order, '_send_marker_task', None) is task:
+        return 'recording_send'
+    return None
+
+
+def spot_create_before_send(connector, order, entry):
+    return spot_create_stage(connector, order, entry.mm_session_id, entry.mm_generation, entry=entry) == 'before_send'
 
 
 def spot_create_awaiting_ack(connector, order, session_id, generation):
     """Retention only. A send marker alone can still precede final authorization."""
-    owner, task = _spot_create_task(connector, order, session_id, generation)
-    identity = order.client_order_id
-    return (owner is not None and task in owner.transport_tasks
-            and identity in owner.active_intents and identity in owner.sent_intents
-            and owner.intent_scopes.get(identity) == (session_id, generation))
+    return spot_create_stage(connector, order, session_id, generation) == 'awaiting_ack'
 
 
 def has_rejection_proof(owner, order):

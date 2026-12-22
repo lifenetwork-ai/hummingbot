@@ -85,6 +85,28 @@ async def test_failure_resolution_names_the_writer_blocking_admission(owner, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('tracing', [False, True])
+async def test_intent_diagnostics_cannot_fail_completed_admission(owner, monkeypatch, tracing):
+    from hummingbot.core import engine_diagnostics
+
+    reads = []
+
+    class UnreadableMetadata:
+        @property
+        def client_order_id(self):
+            reads.append(True)
+            raise RuntimeError('diagnostic metadata unavailable')
+
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', EngineDiagnostics() if tracing else None)
+    owner.before_order = Mock()
+    order = UnreadableMetadata()
+    await gates.before_order('spot', order)
+    owner.before_order.assert_called_once_with('spot', order)
+    if not tracing:
+        assert not reads
+
+
+@pytest.mark.asyncio
 async def test_shared_owner_yields_across_connectors_and_preserves_task_scopes(owner):
     recorded, probe = [], []
     loop = asyncio.get_running_loop()

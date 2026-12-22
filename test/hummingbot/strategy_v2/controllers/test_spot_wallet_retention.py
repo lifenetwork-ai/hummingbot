@@ -1942,7 +1942,7 @@ async def test_sub_lot_excess_cannot_fund_a_shortfall_or_pending_sell(monkeypatc
     sell = state.levels[5].order
     if case in ('pending', 'local'):
         pending_wallet_order(state, guard, 5, local=case == 'local')
-    if case == 'fee':
+    if case in ('fee', 'local'):
         sell._cash_sell_reserved_base = Decimal('.1001')
     if case == 'missing_debit':
         del sell._cash_sell_reserved_base
@@ -1965,7 +1965,7 @@ async def test_sub_lot_excess_cannot_fund_a_shortfall_or_pending_sell(monkeypatc
         set_base_lot(state, '1e-12')
     if 'discount' in case:
         await state.dispute(frame_offset=300, availBal='997', availEq='997', frozenBal='3')
-    expected = state.levels[5:6] if case in ('pending', 'local') else state.levels[5:]
+    expected = state.levels[5:6] if case == 'pending' else state.levels[5:]
     assert {a.executor_id for a in await state.run()} == {level.executor.config.id for level in expected}
     assert not state.controller.create_actions_proposal()
 
@@ -2039,6 +2039,88 @@ def pending_wallet_order(state, guard, index, *, local=False):
     else:
         owner.sent_intents.add(key)
     return order
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('source', ['private', 'signed', 'lagging', 'both'])
+async def test_sub_lot_keeps_fully_reserved_local_waiter_until_signed_proof(monkeypatch, index, source):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    set_base_lot(state)
+    for level in state.levels:
+        level.executor.config.amount = level.order.amount = Decimal('.01')
+        if level.order.trade_type == TradeType.SELL:
+            level.order._cash_sell_reserved_base = level.order.amount
+    guard = committed_buy_guard(state, monkeypatch)
+    order = pending_wallet_order(state, guard, index, local=True)
+    before = guard.projection.reserved()
+    config = state.levels[index].executor.config
+    excess = dict(state.rows[0], availBal='998.000000000001', availEq='998.000000000001', frozenBal='2')
+    if source == 'signed':
+        await read_wallet(state.wallet, state.stamp + 120, excess, state.rows[1])
+    if source in ('private', 'both'):
+        await state.dispute(frame_offset=200, **excess)
+    else:
+        await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+    if source == 'lagging':
+        await read_wallet(state.wallet, state.stamp + 150, excess, state.rows[1])
+    if source == 'both':
+        quote = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='9.9')
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + 210), details=[quote]))
+    state.sync()
+    assert not await state.run()
+    assert not state.controller.create_actions_proposal()
+    assert not state.controller.exposure_within_caps()
+    assert guard.projection.reserved() == before
+    assert order.client_order_id not in guard.owner.sent_intents
+    await read_wallet(state.wallet, state.stamp + 400, *state.rows)
+    state.sync()
+    await state.controller.update_processed_data()
+    assert state.controller.native_entry_denial(
+        state.connector, order, config.level_id, config.model_dump(mode='json')) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['covered', 'stale_task', 'wrong_scope', 'wrong_session', 'lost_intent', 'timeout',
+                                  'marker_excess', 'transport_excess'])
+async def test_wallet_during_marker_requires_current_task_and_strict_pending_proof(monkeypatch, caplog, index, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    order = pending_wallet_order(state, guard, index, local=True)
+    key = order.client_order_id
+    order._managed_before_transport = False
+    guard.owner.sent_intents.add(key)
+    order._send_marker_task = asyncio.current_task() if case != 'stale_task' else object()
+    if case == 'transport_excess':
+        del order._send_marker_task
+        guard.owner.transport_tasks[asyncio.current_task()] = 1
+    if case == 'wrong_scope':
+        order._local_quote_scope = None
+    if case == 'wrong_session':
+        guard.owner.intent_scopes[key] = ('session', 2)
+    if case == 'lost_intent':
+        guard.owner.active_intents.remove(key)
+    before = guard.projection.reserved()
+    now = state.wallet.balance_snapshot.read_started_ns + 50_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    set_base_lot(state)
+    free = '999.000000000001' if case.endswith('_excess') else '999'
+    await state.dispute(frame_offset=200, availBal=free, availEq=free, frozenBal='1')
+    stops = [a.executor_id for a in await state.run()]
+    if case in ('covered', 'timeout'):
+        assert not stops
+        if case == 'timeout':
+            now += 300_000_000
+            assert len(await state.run()) == 10
+    else:
+        assert stops == [state.levels[index].executor.config.id]
+        record = next(r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal')
+        stage = {'marker_excess': 'recording_send', 'transport_excess': 'awaiting_ack'}.get(case, 'unverified')
+        assert json.loads(ServiceFormatter('json', {}).format(record))['withdrawal_stages'] == stage
+    assert not state.controller.create_actions_proposal()
+    assert guard.projection.reserved() == before
+    assert key in guard.owner.sent_intents
 
 
 @pytest.mark.asyncio

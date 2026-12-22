@@ -1226,7 +1226,7 @@ class BotOwnership:
                 if not await wallet.wait(error.wallet_rechecks):
                     raise
                 continue
-            observe_spot_intent(order.client_order_id)
+            observe_spot_intent(order)
             summary = self._intent_admission_warnings.recover('ownership_row')
             if summary is not None:
                 logging.getLogger(__name__).info(
@@ -2250,12 +2250,21 @@ class BotOwnership:
         request.headers = headers.copy()
         # Stop granting local-only depth evidence before the journal write.
         # A lost COMMIT reply cannot establish that this order stayed local.
-        if order is not None and getattr(order, '_managed_before_transport', False) is True:
+        local_maker = order is not None and getattr(order, '_managed_before_transport', False) is True
+        if local_maker:
             order._managed_before_transport = False
         outflow, bootstrap = self.spot_outflow, self.listing_bootstrap
         try:
             with submission_timing('final_journal_ms'):
-                await self._record_send_attempt(client_id, data, expiry, context, row, lease, cleanup)
+                # Retention may account for this reservation while the write
+                # yields. It must never infer a no-send or a venue ACK from it.
+                if local_maker:
+                    order._send_marker_task = asyncio.current_task()
+                try:
+                    await self._record_send_attempt(client_id, data, expiry, context, row, lease, cleanup)
+                finally:
+                    if local_maker:
+                        del order._send_marker_task
             if request.data != payload:
                 raise SessionSubmissionBlocked("Order payload changed while committing the send marker.")
             if cleanup is None and (self.spot_outflow is not outflow or self.listing_bootstrap is not bootstrap):

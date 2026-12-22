@@ -462,7 +462,10 @@ class BalanceVerifier:
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
             funded = 0 < buy_notional <= cost <= free
-        can_wait = failure is None and sells_funded and not (base_hold and base_hold.max_excess)
+        # A local task cannot dispatch during the dispute. covers_sells has
+        # already deducted any sub-lot excess from every free-balance floor.
+        # A pending venue ACK still needs the stronger evidence below.
+        can_wait = failure is None and sells_funded
         exact = can_wait and base_exact and (quote.trusted or (hold is not None and hold.exact))
         # A USDT residual alone need not revoke a sent cash SELL. Require
         # the same signed base row and enough free base to cover every

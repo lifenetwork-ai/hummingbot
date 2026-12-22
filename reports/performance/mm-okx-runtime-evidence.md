@@ -88,6 +88,43 @@ measure the following with simulated orders and wallets.
 | BTC freeze and USDT release in one private update | 1 signed wallet read for both disputes. Two lagging replies in a separate test required 3 reads. |
 | Duplicate dispute with a covering read at 50 or 250 ms | 0 withdrawals of 10 funded SELLs. The first controller pass after confirmation proposed the missing BUY. Both delays were injected. |
 | Repeated conflicts through expiry | 10 withdrawals for 10 orders. Signed read ages of 50, 450 and 900 ms allowed waits of 300, 300 and 100 ms respectively. |
+| Sub-lot excess on private, signed, lagging signed or dual-currency updates | 0 stops of the funded local waiter in 8 BUY/SELL cases. New proposals stayed blocked until confirmation. A fee shortfall withdrew the SELL side. |
+| Independent signed read covers the wallet wakeup during a history poll | Confirmation calls fell from 2 to 1. A subsequent wallet or fill request still triggered a second call. |
+| PostgreSQL send marker with one open BUY and one prepared BUY | The verified cost remained 101 including fees through the marker write. Previously the cost became unavailable. Both orders reached transport exactly once. |
+
+### Spot withdrawal follow-up
+
+In the 2026-12-22 08:06:12–08:36:12 UTC Demo sample on revision
+`00569-85r`, 475 failed orders matched `executor_stopping` at the final
+gate. Of these, 231 had a `pending_create` wallet withdrawal in the preceding
+second for the same hashed order ID. In 205 cases (79 BUY and 126 SELL),
+the same session logged a BTC sub-lot excess within 300 ms before withdrawal.
+Timing alone cannot establish which orders would have passed dispatch.
+
+Only a verified local waiter can use the discounted free-balance proof
+before sending. A marker write and a transport waiting for an ACK require
+the stricter pending-order proof. No stage extends the original deadline.
+The `withdrawal_stages` field follows the same order as `withdrawal_reasons`
+when pending stages are available. Compare `before_send`, `recording_send`,
+`awaiting_ack` and `unverified` separately on the next revision. Normalize
+counts by attempted orders and check two-sided coverage and actual sends.
+The local cases above do not measure a change in Demo failure rate.
+
+Local verification on image `4930ddf20c19` passed 3,246 focused tests,
+513 PostgreSQL integration cases and 2,048 replay sequences (the Python
+tests and replay ran on the host). The 2-CPU load run
+`20261222-162431-d12c98` passed warmup, mixed traffic, bursts, the
+one-hour soak and all five fault scenarios. Soak API read p95/p99 was
+103.70/176.99 ms at 20 reads/s and 100 market updates/s.
+
+Both offline ladders exercised 112 orders including two verified replacements.
+Each recorded 103 submit spans. Throttle and journal maxima below cover only
+those spans. The spaced control waits between scenarios in the harness.
+
+| Ladder run | Last OPEN at 10 levels per side | Max throttle wait | Max final journal |
+| --- | ---: | ---: | ---: |
+| Continuous `20261222-162338-4b62de` | 433.25 ms | 1,036.27 ms | 6.07 ms |
+| Spaced `20261222-175227-12712a` | 252.59 ms | 0.21 ms | 6.61 ms |
 
 The Spot cash budget now includes fees payable in the spending currency.
 Only eligible proposals can shrink to fit. Native orders retain their original

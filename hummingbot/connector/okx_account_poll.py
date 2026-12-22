@@ -153,14 +153,13 @@ class OKXAccountPoll(asyncio.Event):
                 if account.done():
                     await account
                 await confirmation
-                if self.refresh.is_set():
-                    continue
-                if account.done():
-                    return
-                requested = asyncio.create_task(self.refresh.wait())
-                await asyncio.wait((account, requested), return_when=asyncio.FIRST_COMPLETED)
-                requested.cancel()
-                await asyncio.gather(requested, return_exceptions=True)
+                # An independent signed read can settle the wallet after
+                # Event.set() wakes us. Recheck before issuing another read.
+                while not account.done() and not self.refresh.is_set():
+                    requested = asyncio.create_task(self.refresh.wait())
+                    await asyncio.wait((account, requested), return_when=asyncio.FIRST_COMPLETED)
+                    requested.cancel()
+                    await asyncio.gather(requested, return_exceptions=True)
                 if account.done():
                     await account
                     if not self.refresh.is_set():

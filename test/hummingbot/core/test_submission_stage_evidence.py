@@ -715,7 +715,7 @@ async def test_managed_spot_trace_links_only_the_committed_fill_and_actual_reque
     with gates.session_order_scope('private-session', 1, executor=config):
         diagnostic.observe_spot_quote_submit(order.client_order_id)
         now[0] += 10
-        diagnostic.observe_spot_intent(order.client_order_id)
+        diagnostic.observe_spot_intent(order)
         now[0] += 10
         dispatch = diagnostic.observe_spot_quote_dispatch(request)
     trace = _order_trace()

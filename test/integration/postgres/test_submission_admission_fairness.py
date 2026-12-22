@@ -113,6 +113,22 @@ def test_wallet_recheck_between_native_intent_and_transport(native, monkeypatch)
         return await place(order=order, **kwargs)
 
     monkeypatch.setattr(native.market, '_place_order_and_process_update', before_transport)
+    record = native.owner._record_send_attempt
+
+    async def during_marker(key, *args):
+        result = await record(key, *args)
+        if key == 'local':
+            from hummingbot.core.order_submission_guard import spot_create_before_send
+
+            order = native.market.in_flight_orders[key]
+            assert not spot_create_before_send(native.market, order, entry)
+            assert not spot_create_awaiting_ack(native.market, order, *scope)
+            assert native.transport.call.await_count == 1
+            costs.append(retained_spot_buy_cost(native.market, list(native.market.in_flight_orders.values()),
+                                                *scope, Decimal('100'), local_entries={key: entry}))
+        return result
+
+    monkeypatch.setattr(native.owner, '_record_send_attempt', during_marker)
 
     async def submit():
         for key in ('open', 'local'):
@@ -122,7 +138,8 @@ def test_wallet_recheck_between_native_intent_and_transport(native, monkeypatch)
                                                   OrderType.LIMIT_MAKER, Decimal('10'))
 
     native.loop.run_until_complete(submit())
-    assert costs == [Decimal('101')]
+    assert costs == [Decimal('101'), Decimal('101')]
+    assert not hasattr(native.market.in_flight_orders['local'], '_send_marker_task')
     assert native.owner.spot_outflow.projection.reserved() == Decimal('101')
     assert native.transport.call.await_count == 2
 

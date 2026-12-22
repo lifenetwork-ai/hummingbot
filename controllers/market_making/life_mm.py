@@ -30,8 +30,7 @@ from hummingbot.core.order_submission_guard import (
     admission_balance,
     admission_snapshot,
     retained_spot_buy_cost,
-    spot_create_awaiting_ack,
-    spot_create_before_send,
+    spot_create_stage,
 )
 from hummingbot.core.position_scope import validate_initial_positions
 from hummingbot.core.uncertain_order_reservations import retained_sell_debit, spot_cash_debit
@@ -72,6 +71,7 @@ class _SpotRetention:
     keep: frozenset[str]
     withdrawals: dict[str, str]
     executors: tuple[ExecutorInfo, ...]
+    stages: dict[str, str]
 
 
 class _ExecutorUpdateEvent(asyncio.Event):
@@ -1113,6 +1113,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         observe_spot_withdrawals(
             self.config, executors, actions, reason,
             withdrawals=retention.withdrawals if retention is not None else None,
+            stages=retention.stages if retention is not None else None,
             retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
             retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None,
             wallet_fault_cause=self.processed_data.get('wallet_fault_cause') if reason == 'account_balance_unavailable' else None)
@@ -1398,8 +1399,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             quote = admission_balance(connector, 'USDT', connectors=markets)
             levels = set(self.get_not_active_levels_ids([]))
             resident, withdrawals = {}, {}
-            matched, venue_ids, filled_sides, awaiting_ack = set(), set(), set(), set()
-            before_send = set()
+            matched, venue_ids, filled_sides = set(), set(), set()
+            stages = {}
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             sell_costs_known = True
 
@@ -1490,20 +1491,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     # while the native order can still fill during cancellation.
                     withdrawals.setdefault(entry.id, 'quote_refresh')
                 elif order.current_state != OrderState.OPEN:
-                    if spot_create_awaiting_ack(connector, order, entry.mm_session_id, entry.mm_generation):
-                        awaiting_ack.add(entry.id)
-                    elif spot_create_before_send(connector, order, entry):
-                        before_send.add(entry.id)
-                    else:
+                    stage = spot_create_stage(connector, order, entry.mm_session_id, entry.mm_generation, entry=entry)
+                    stages[entry.id] = stage or 'unverified'
+                    if stage is None:
                         withdrawals[entry.id] = order.current_state.name.lower()
                 matched.add(order.client_order_id)
                 venue_ids.add(order.exchange_order_id)
+                stage = stages.get(entry.id)
                 if entry.side == TradeType.SELL:
-                    reserve_sell(order, order.amount, local=entry.id in before_send)
-                elif order.current_state == OrderState.OPEN or entry.id in awaiting_ack or entry.id in before_send:
+                    reserve_sell(order, order.amount, local=stage == 'before_send')
+                elif order.current_state == OrderState.OPEN or stage in ('before_send', 'recording_send', 'awaiting_ack'):
                     # The intent can already hold funds before transport starts.
                     reserved_buys.append(order)
-                    if entry.id in before_send:
+                    if stage in ('before_send', 'recording_send'):
                         local_buys[order.client_order_id] = entry
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
@@ -1519,18 +1519,22 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 buy_notional=buy_notional, committed_cost=committed_cost,
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
             for identity, side in resident.items():
+                stage = stages.get(identity)
+                # Once the journal write starts, apply the same strict
+                # collateral test as a request already on the wire.
+                pending = stage in ('recording_send', 'awaiting_ack')
                 if side in filled_sides:
                     withdrawals.setdefault(identity, 'fill_pending')
-                elif identity in before_send:
+                elif stage == 'before_send':
                     # The full size is still reserved. A stop would irrevocably
                     # revoke the very executor waiting for this signed read.
                     if not proof.can_wait_before_send:
                         withdrawals.setdefault(identity, 'pending_create')
-                elif side == TradeType.BUY and proof.withdraw_buy(awaiting_ack=identity in awaiting_ack):
+                elif side == TradeType.BUY and proof.withdraw_buy(awaiting_ack=pending):
                     withdrawals.setdefault(identity, 'quote_balance_unverified')
                 elif side == TradeType.SELL and not proof.sells_funded:
                     withdrawals.setdefault(identity, 'base_balance_unverified')
-                elif (identity in awaiting_ack and not proof.exact_cash_holds
+                elif (pending and not proof.exact_cash_holds
                       and not (side == TradeType.SELL and proof.independent_sell_cover)):
                     withdrawals.setdefault(identity, 'pending_create')
             keep = resident.keys() - withdrawals.keys()
@@ -1543,7 +1547,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif causes == {'quote_refresh'}:
                     denial = 'quote_refresh'
                 self.processed_data['retention_denial'] = denial
-            return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors)
+            return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors, stages)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause
