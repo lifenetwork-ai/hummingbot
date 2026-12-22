@@ -893,6 +893,80 @@ def fully_executed_buy(owned, *, commit=True, projection_clock_behind=False):
     return item, evt
 
 
+@pytest.mark.parametrize('visible', [True, False])
+def test_recent_filled_buy_with_no_native_execution_has_one_bounded_visibility_retry(owned, visible):
+    session, _ = setup(owned, window_seconds=3600)
+    item = buy(owned, session)
+    item.update_exchange_order_id('42')
+    item.current_state = OrderState.FILLED
+    guard = owned.owner.spot_outflow
+    stamp = int(time.time() * 1000)
+    detail = dict(ordId='42', clOrdId='a', instId=item.trading_pair, side='buy', sz=str(item.amount),
+                  px=str(item.price), state='filled', accFillSz=str(item.amount), tdMode='cash',
+                  ordType='post_only', uTime=str(stamp))
+    fill = dict(tradeId='1', billId='2', ordId='42', instId=item.trading_pair, side='buy',
+                fillSz=str(item.amount), fillPx=str(item.price), fee='-.2', feeCcy='USDT', ts=str(stamp - 1000))
+    owned.market._request_order_update = AsyncMock(return_value=dict(code='0', data=[detail]))
+    owned.market._trade_update_from_fill = MethodType(OkxExchange._trade_update_from_fill, owned.market)
+    owned.market.trade_fee_schema.return_value = TradeFeeSchema()
+
+    async def lagging_page(*args, **kwargs):
+        assert 'a' in guard.terminal_pending and 'a' in guard.projection.reservations
+        return dict(code='0', data=[fill] if visible and owned.market._request_order_fills.await_count == 4 else [])
+
+    owned.market._request_order_fills = AsyncMock(side_effect=lagging_page)
+    assert owned.loop.run_until_complete(guard.reconcile_terminal()) is visible
+    assert owned.market._request_order_fills.await_count == 4
+    assert owned.market._request_order_update.await_count == 1 + int(visible)
+    if not visible:
+        assert guard.terminal_reason_code() == 'spot_outflow_terminal_fill_coverage'
+        assert not owned.loop.run_until_complete(guard.reconcile_terminal())
+        assert owned.market._request_order_fills.await_count == 7  # Normal backoff path after the first failure.
+    assert ('a' in guard.projection.reservations) is not visible
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == int(visible)
+
+
+@pytest.mark.parametrize('arrival', ['first', 'ordered', 'paused', 'late', 'missing', 'conflict'])
+def test_terminal_fill_history_lag_rechecks_concurrent_recorder_commit(owned, arrival):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    item, evt = fully_executed_buy(owned, commit=False)
+    guard = owned.owner.spot_outflow
+    detail = dict(ordId=item.exchange_order_id, clOrdId='a', instId=item.trading_pair, side='buy',
+                  sz=str(item.amount), px=str(item.price), state='filled', accFillSz=str(item.amount),
+                  tdMode='cash', ordType='post_only', uTime=str(int(evt.timestamp * 1000)))
+    owned.market._request_order_update = AsyncMock(return_value=dict(code='0', data=[detail]))
+    reads = []
+
+    def commit():
+        owned.recorder._did_fill_order(MarketEvent.OrderFilled.value, owned.market, evt)
+
+    async def lagging_page(*args, **kwargs):
+        reads.append('a')
+        assert 'a' in guard.projection.reservations
+        if len(reads) == {'first': 1, 'ordered': 2, 'late': 3, 'conflict': 1}.get(arrival):
+            commit()
+            if arrival == 'conflict':
+                order_evidence(item).unresolved_ids.add('other')
+        if arrival == 'paused' and len(reads) == 2:
+            asyncio.get_running_loop().call_soon(commit)
+        return dict(code='0', data=[])
+
+    owned.market._request_order_fills = AsyncMock(side_effect=lagging_page)
+    complete = arrival not in ('missing', 'conflict')
+    assert owned.loop.run_until_complete(guard.reconcile_terminal()) is complete
+    assert len(reads) == {'first': 1, 'ordered': 2, 'paused': 2}.get(arrival, 3)
+    assert ('a' in guard.terminal_pending) is not complete
+    assert ('a' in guard.projection.reservations) is not complete
+    if complete:
+        assert guard.projection.net == item.amount * item.price
+    else:
+        assert guard.terminal_reason_code() == 'spot_outflow_terminal_fill_coverage'
+    with owned.manager.get_new_session() as db:
+        assert db.query(TradeFill).count() == int(arrival != 'missing')
+
+
 def test_committed_full_buy_avoids_rest_while_projection_clock_catches_up(owned):
     item, evt = fully_executed_buy(owned, projection_clock_behind=True)
     guard = owned.owner.spot_outflow

@@ -42,6 +42,7 @@ from hummingbot.model.trade_fill import TradeFill
 
 OUTFLOW_AUTHORITY_REFRESH_SECONDS = .25
 TERMINAL_BATCH_SIZE = 4
+_COMMITTED_FULL_FILL = object()
 
 
 def _observe_status(connector, order, row):
@@ -445,10 +446,36 @@ class SpotOutflowGuard:
                 and terms == (order.exchange_order_id, order.trading_pair, order.order_type,
                               order.amount, order.price, order.creation_timestamp))
 
-    def retained_buy_cost(self, connector, orders, scope, buy_notional, *, local_entries=None):
+    def _reserved_cancellations(self, connector, retired_buys, inventory_headroom):
+        """Include detached BUYs in both caps while REST confirms their zero-fill cancellations."""
+        if inventory_headroom is None or not inventory_headroom.is_finite():
+            return None
+        canceled = []
+        for key in self.terminal_pending:
+            _, order = self.orders.get(key, (None, None))
+            if (order is None or order.client_order_id != key or key in connector.in_flight_orders
+                    or order.current_state != OrderState.CANCELED):
+                return None
+            evidence = getattr(order, '_recovery_evidence', None)
+            latest = evidence.latest if evidence else None
+            if (not latest or latest.state != OrderState.CANCELED or latest.exchange_id != order.exchange_order_id
+                    or latest.filled or evidence.minimum or evidence.trades or evidence.unresolved_ids or evidence.conflicts):
+                return None
+            if retired_buys and key in retired_buys:
+                if retired_buys[key] is not order:
+                    return None
+            else:
+                inventory_headroom -= order.amount
+                if inventory_headroom < 0:
+                    return None
+            canceled.append(order)
+        return canceled
+
+    def retained_buy_cost(self, connector, orders, scope, buy_notional, *, local_entries=None,
+                          retired_buys=None, inventory_headroom=None):
         """Read-only upper bound for existing ACKs. This never admits or reserves an order."""
         projection = self.projection
-        if (not orders or projection is None or self.reason_code or self.initializing or self.terminal_pending
+        if (not orders or projection is None or self.reason_code or self.initializing or self.terminal_failures
                 or self.pending or self.pending_overflow or self._clock_unverified or projection.reason()
                 or self.binding is None or self.identity() != self.binding):
             return None
@@ -456,6 +483,13 @@ class SpotOutflowGuard:
         local_cost = ZERO
         seen = set()
         acknowledged = False
+        # Preview and dispatch stay blocked. Only the existing ACKs can wait.
+        if self.terminal_pending:
+            canceled = self._reserved_cancellations(connector, retired_buys, inventory_headroom)
+            if canceled is None:
+                return None
+            orders = [*orders, *canceled]
+        venue_ids = set()
         for order in orders:
             key = order.client_order_id
             if (key in seen or order.trading_pair != self.policy['trading_pair'] or order.trade_type != TradeType.BUY
@@ -463,6 +497,10 @@ class SpotOutflowGuard:
                     or order.executed_amount_base or order.executed_amount_quote):
                 return None
             seen.add(key)
+            if order.exchange_order_id:
+                if order.exchange_order_id in venue_ids:
+                    return None
+                venue_ids.add(order.exchange_order_id)
             registered, original = self.orders.get(key, (None, None))
             hold = projection.reservations.get(key)
             entry = local_entries.get(key) if local_entries else None
@@ -482,15 +520,16 @@ class SpotOutflowGuard:
                     or key in projection.future_costs
                     or (hold.amount, hold.price, hold.flat_fee) != (order.amount, order.price, self._flat_fee(connector, order))):
                 return None
-            if order.current_state == OrderState.OPEN:
+            if order.current_state == OrderState.OPEN or key in self.terminal_pending:
                 if (not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
                         or not self._creation_matches(order, scope)):
                     return None
-                acknowledged = True
+                acknowledged |= order.current_state == OrderState.OPEN
             elif (order.current_state != OrderState.PENDING_CREATE or key in self._recorded_creations
                   or (entry is None and not spot_create_awaiting_ack(connector, order, *scope))):
                 return None
-            remaining -= hold.amount * hold.price
+            if key not in self.terminal_pending or retired_buys and key in retired_buys:
+                remaining -= hold.amount * hold.price
         # The projection already charges fees and all live BUY reservations.
         # Also charge any unmatched proposal budget while it drains.
         return projection.covered_reservation(remaining + local_cost) if acknowledged and remaining >= ZERO else None
@@ -553,6 +592,10 @@ class SpotOutflowGuard:
         if order.current_state != OrderState.FILLED:
             return False
         await self.owner._read_owner_async(identity_only=True)
+        registered, retained = self.orders.get(client_id, (None, None))
+        if (self.owner.spot_outflow is not self or registered is not connector
+                or retained is not order or order.client_order_id != client_id):
+            return False
         evidence = order_evidence(order)
         if evidence.conflicts:
             return False  # A late local commit cannot resolve contradictory signed evidence.
@@ -674,18 +717,41 @@ class SpotOutflowGuard:
             if fetch is not None:
                 fetch.cancel()
                 await asyncio.gather(fetch, return_exceptions=True)
-        if fetch is not None and len(fills) < FILL_PAGE_SIZE and total < expected_amount:
-            # Only a short, lagging page needs an ordered re-read from the start.
-            fills, total = await scan()
-        # Status can expose a terminal match before the fills endpoint does.
-        # Give a short page one fresh read, including during a profile cutover.
+        # A full native fill can commit while REST is still reading a short
+        # page. Reuse the same receipt proof as at worker entry. A cancellation
+        # or a partial execution still requires a fresh, complete REST proof.
         loop = asyncio.get_running_loop()
-        if (len(fills) < FILL_PAGE_SIZE and total < expected_amount
-                and (retry_deadline is None or loop.time() + .15 < retry_deadline)):
+        full = (not apply_terminal and progress.state == OrderState.FILLED and expected_amount == order.amount)
+
+        async def committed_during_read():
+            return (full and self.orders.get(client_id, (None, None))[1] is order
+                    and committed_full_fill(self.projection, connector, order)
+                    and await self._confirm_committed_fill(client_id))
+
+        # An ordered read follows the speculative one. Only the first live
+        # pass with a missing native execution gets one more visibility retry.
+        delays = [0, .15] if fetch is not None else [.15]
+        if (full and order.current_state == OrderState.FILLED and order.executed_amount_base < expected_amount
+                and client_id not in self.terminal_failures and retry_deadline is None and self.owner.allow_new_orders
+                and not evidence.conflicts and not evidence.unresolved_ids):
+            delays.append(.25)
+        for delay in (*delays, None):
+            if len(fills) >= FILL_PAGE_SIZE or total >= expected_amount:
+                break
             self.terminal_stages[client_id] = 'fill_coverage'
-            await asyncio.sleep(.15)
-            if retry_deadline is None or loop.time() < retry_deadline:
-                fills, total = await scan()
+            if await committed_during_read():
+                return _COMMITTED_FULL_FILL
+            if delay is None:
+                break
+            if delay:
+                if retry_deadline is not None and loop.time() + delay >= retry_deadline:
+                    break
+                await asyncio.sleep(delay)
+                if retry_deadline is not None and loop.time() >= retry_deadline:
+                    break
+                if await committed_during_read():
+                    return _COMMITTED_FULL_FILL
+            fills, total = await scan()
         self.terminal_stages[client_id] = 'fill_coverage'
         if total != expected_amount or not evidence.covered_by(fills):
             raise ValueError("Terminal cumulative fills are incomplete")
@@ -711,6 +777,8 @@ class SpotOutflowGuard:
                                                     retry_deadline=retry_deadline, limiter=limiter)
             if proof is None or client_id not in self.orders:
                 return False
+            if proof is _COMMITTED_FULL_FILL:
+                return True
             return await self._record_terminal_proof(MarketsRecorder._shared_instance, connector, order, proof, apply_terminal)
 
     async def _record_terminal_proof(self, recorder, connector, order, proof, apply_terminal):

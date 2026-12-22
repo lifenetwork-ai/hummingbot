@@ -1379,6 +1379,66 @@ def committed_buy_guard(state, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['covered', 'reported', 'inventory', 'cash', 'positive', 'conflict', 'missing', 'failed',
+                                  'wrong_scope', 'wrong_order', 'unconfirmed', 'still_tracked', 'partial'])
+async def test_signed_zero_fill_cancel_keeps_funded_peers_only_until_wallet_deadline(monkeypatch, case):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    retired = state.levels[0]
+    canceled = retired.order
+    if case == 'reported':
+        # The stale executor already charges this BUY against both limits.
+        state.controller.config.max_base_inventory = Decimal('1000.5')
+        state.controller._retired_spot_entries = lambda entries: {retired.executor.config.id: canceled}
+    else:
+        state.levels.pop(0)
+    key = canceled.client_order_id
+    canceled.current_state = OrderState.CANCELED
+    if case != 'still_tracked':
+        del state.connector.in_flight_orders[key]
+    if case != 'unconfirmed':
+        evidence = order_evidence(canceled)
+        evidence.observe(dict(ordId=canceled.exchange_order_id, uTime=str(state.stamp + 150)),
+                         OrderState.CANCELED, Decimal(0))
+    guard.mark_terminal_pending(key)
+    if case == 'inventory':
+        state.controller.config.max_base_inventory = Decimal('1000.45')
+    elif case == 'positive':
+        evidence.minimum = Decimal('.01')
+    elif case == 'conflict':
+        evidence.conflicts += 1
+    elif case == 'missing':
+        del guard.projection.reservations[key]
+    elif case == 'failed':
+        guard._terminal_failure(key, 'ValueError')
+    elif case == 'wrong_scope':
+        guard._recorded_creations[key] = (canceled, guard._recorded_creations[key][1], ('other', 3))
+    elif case == 'wrong_order':
+        canceled.exchange_order_id = 'foreign'
+    elif case == 'partial':
+        canceled.executed_amount_base = Decimal('.01')
+    free = {'cash': 45, 'reported': 51}.get(case, 9950)
+    locked = dict(state.rows[1], availBal=str(free), availEq=str(free), frozenBal=str(10000 - free))
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[locked]))
+    state.sync()
+    actions = await state.run()
+    assert key in guard.terminal_pending
+    assert guard.preview_with_reason(state.connector, Decimal(1), Decimal(10)) == (None, 'spot_outflow_reconciling')
+    if case in ('covered', 'reported'):
+        assert [a.executor_id for a in actions] == ([retired.executor.config.id] if case == 'reported' else [])
+        assert not state.controller.create_actions_proposal()
+        assert guard.projection.reserved() > Decimal(50)
+        now += 300_000_000
+        assert len(await state.run()) == 9
+    else:
+        assert {level.executor.config.id for level in state.levels[:4]} <= {a.executor_id for a in actions}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('fee_kind', ['percent', 'flat', 'rebate', 'returns', 'invalid'])
 async def test_spot_cash_debit_agrees_at_proposal_dispatch_and_recovery(monkeypatch, side, fee_kind):

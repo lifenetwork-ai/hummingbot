@@ -139,15 +139,52 @@ Two-sided quotes covered 1,114.1 of 1,169.5 eligible seconds (95.26%).
 Eligibility was unknown for 630.5 seconds. Total two-sided time across
 the entire 1,800-second window was 1,314.7 seconds (73.04%).
 
-The local regression injects a terminal verification during intent or
+The regression for `0d9b64aa9` injects a terminal verification during intent or
 final admission. Both used to reject a BUY even when proof completed on
 the next event-loop turn. The original order now waits outside the writer,
 sharing the existing 300 ms deadline per stage with wallet verification.
 Only fresh authorization can send it. A timeout, revoked authority or a
-conflict at dispatch still produces zero sends. Compare
-`admission_outflow_wait_ms` and `final_outflow_wait_ms` on the next
-deployment. These local tests cannot predict how many live proofs will
-complete within the deadline.
+conflict at dispatch still produces zero sends.
+
+#### Demo 00571-bxz and remaining waits
+
+On 2026-12-22 from 16:56:33 to 17:26:33 UTC the Demo owner ran `0d9b64aa9`.
+The window covered 18 BUY fills, two profile changes and one repeat of
+`follow_market`. The earlier 00570 sample contained 74 fills and a
+different profile mix. These observations do not isolate the patch effect.
+
+| Spot measure | 00570-phb | 00571-bxz |
+| --- | ---: | ---: |
+| OrderFailure / orders | 544 / 3,220 | 274 / 2,141 |
+| Failed BUYs matched to spot_outflow_reconciling / BUYs | 129 / 1,544 | 51 / 1,126 |
+| Two-sided eligible seconds / eligible seconds | 1,114.1 / 1,169.5 | 1,287.4 / 1,336.6 |
+| Conditional eligible coverage | 95.26% | 96.32% |
+| Unknown eligibility | 630.5 s | 463.4 s |
+| Two-sided time / 1,800 s | 73.04% | 81.03% |
+
+One dispatched order spent 63 ms in `admission_outflow_wait_ms`.
+Warnings do not provide a complete distribution for either admission
+or final checks. Five slow BUY replacements took 1.50–3.81 s from fill
+receipt to durable OPEN. The longest spent 3.21 s from checkpoint commit
+to first proposal. Samples showed pending terminal proof, unconfirmed
+balances and quote pacing. Six wait transitions were dropped for this
+order, so the exact time per cause remains unknown.
+
+Local regression cases cover a recorder commit during an incomplete REST
+read or its retry delay, and a signed zero-fill cancellation during a
+wallet recheck. Verify on the next revision whether terminal fill coverage
+incidents and withdrawals of funded peers decline. Compare matched steps,
+including failed checks, missing observations and the full coverage window.
+
+Local image `6814479d93ea` passed `spot-outflow` and `scoped-uncertainty`.
+Both spaced simulator runs below recorded 56 sends and one replacement
+per side. The first overlapped other local tests. The second ran alone.
+Four fills cannot establish replacement percentiles or a Demo improvement.
+
+| Local run | Dispatch p95 BUY / SELL | Fill receipt to OPEN BUY / SELL | Last OPEN at 10 levels per side |
+| --- | ---: | ---: | ---: |
+| `20261223-010213-a57774` | 165 / 243 ms | 599 / 261 ms | 320 ms |
+| `20261223-010444-42fabb` | 151 / 236 ms | 444 / 576 ms | 301 ms |
 
 The Spot cash budget now includes fees payable in the spending currency.
 Only eligible proposals can shrink to fit. Native orders retain their original

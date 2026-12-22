@@ -456,7 +456,7 @@ class BalanceVerifier:
                 _amount(quote.engine_total)
             if buy_notional > quote.spendable(spot=True):
                 raise SpotRetentionDenied('quote_reservation')
-        elif failure is None and hold is not None and (cost := committed_cost()) is not None:
+        elif failure is None and hold is not None and (cost := committed_cost(inventory_cap - max(cash, equity))) is not None:
             # Every signed and private view must independently cover the full
             # committed ladder again, including fees, even between controller ticks.
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),

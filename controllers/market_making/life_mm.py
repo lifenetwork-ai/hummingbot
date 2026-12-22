@@ -1413,6 +1413,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
             reserved_buys = []
             local_buys = {}
+            retired_buys = {}
             executors = tuple(self._spot_retention_executors())
             terminals = None
             retired = set()
@@ -1469,6 +1470,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         withdrawals[entry.id] = 'executor_stopping'
                         if entry.side == TradeType.SELL:
                             reserve_sell(terminal, entry.amount)
+                        else:
+                            retired_buys[terminal.client_order_id] = terminal
                         continue
                 if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
                         or order.exchange_order_id and order.exchange_order_id in venue_ids
@@ -1508,11 +1511,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
 
-            def committed_cost():
+            def committed_cost(inventory_headroom):
                 if TradeType.BUY in filled_sides or not any(order.current_state == OrderState.OPEN for order in reserved_buys):
                     return None
                 return retained_spot_buy_cost(connector, reserved_buys, cfg.mm_session_id, cfg.mm_generation,
-                                              buy_notional, local_entries=local_buys)
+                                              buy_notional, local_entries=local_buys, retired_buys=retired_buys,
+                                              inventory_headroom=inventory_headroom)
 
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known,
