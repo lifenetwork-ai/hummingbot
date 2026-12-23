@@ -73,6 +73,19 @@ def refreshed_inventory_quotes(live, original_ids):
     return False
 
 
+def wait_reversed_inventory(live, skew, original_ids):
+    def reversed_bias():
+        current = skew()
+        return current.get('state') == 'active' and Decimal(current['buy_multiplier']) < Decimal(current['sell_multiplier'])
+
+    poll(reversed_bias, description="observed spot cash inventory reverses the size bias")
+    # A BUY can be replaced between the two fills using intermediate cash.
+    # Require turnover of that generation too, then assert the sizing once.
+    prior = original_ids.union(row['clOrdId'] for row in live())
+    return poll(lambda: refreshed_inventory_quotes(live, prior), timeout=60,
+                description="ordinary refresh replaces old levels with new inventory sizing")
+
+
 def pin_manifest(reference):
     """Publish only to a temporary loopback registry, then cache immutable ref.
 
@@ -126,6 +139,17 @@ def poll(check, *, timeout=90, description):
             return value
         time.sleep(0.1)
     raise AssertionError(f"Timed out: {description}")
+
+
+def verify_cold_guard_delay(events, orders, delay):
+    # Both clocks come from containers in the same Docker VM. The simulator
+    # records integer milliseconds, so round down the boundary once.
+    starts = [event['diagnostics']['recovery_started_at'] for event in events
+              if event['current'].get('guard_reason') == 'guard_recovering'
+              and event.get('diagnostics', {}).get('recovery_started_at')]
+    assert starts and orders, 'Missing cold guard transition or resumed orders'
+    boundary = int((Decimal(str(max(starts))) + Decimal(str(delay))) * 1000)
+    assert min(int(order['cTime']) for order in orders) >= boundary, 'Order accepted before cold guard delay elapsed'
 
 
 def terminal_cancel_batch_recorded(harness, batch):
@@ -1513,11 +1537,17 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         assert json.loads(docker("inspect", first).stdout)[0]["State"]["StartedAt"] == started
         assert not self.state()["recovery_state"].get("halt")
         self.terminate(first)
-        accepted_before_restart = len(self.ledger()["accepted"])
+        previous_ids = {row["clOrdId"] for row in self.ledger()["orders"]}
+        last_event = int(self.sql("SELECT coalesce(max(id), 0) FROM mm_events"))
         _, port = self.start("guard-restart", auto_migrate=False)
-        poll(lambda: waiting("guard_recovering"), description="cold process resets guard recovery delay")
-        assert len(self.ledger()["accepted"]) == accepted_before_restart
         self.wait_running(port)
+        # The startup probe can finish after a transient readiness state.
+        # Check its durable transition against actual simulated acceptances.
+        resumed = poll(lambda: [row for row in self.ledger()["orders"] if row["clOrdId"] not in previous_ids],
+                       description="orders resume after cold guard recovery")
+        transitions = self.sql(f"SELECT payload FROM mm_events WHERE id > {last_event} AND event_type='guard_changed' ORDER BY id")
+        verify_cold_guard_delay([json.loads(row) for row in transitions.splitlines()], resumed,
+                                config["markets"]["spot"]["quote_guards"]["recovery_delay_seconds"])
         assert self.state()["mm_session"]["anchors"] == session["anchors"]
         assert self.state()["mm_session"]["expires_at"] == session["expires_at"]
         self.mm_command(port, "stop")
@@ -2013,18 +2043,16 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
             return {side: sum((Decimal(row["px"]) * Decimal(row["sz"]) for row in rows if row["side"] == side), Decimal("0"))
                     for side in ("buy", "sell")}
 
-        poll(lambda: len(live()) == 4 and skew().get("state") == "active", description="spot inventory-skew quotes")
-        before = quotes(live())
+        initial = poll(lambda: skew().get("state") == "active" and refreshed_inventory_quotes(live, set()),
+                       description="spot inventory-skew quotes")
+        before = quotes(initial)
         assert before["buy"] > before["sell"] and sum(before.values()) <= 100
         assert all(row["ordType"] == "post_only" for row in self.ledger()["accepted"])
-        original_ids = {row["clOrdId"] for row in live()}
-        for order in [row for row in live() if row["side"] == "buy"]:
+        original_ids = {row["clOrdId"] for row in initial}
+        for order in [row for row in initial if row["side"] == "buy"]:
             self.control(fill=dict(clOrdId=order["clOrdId"], amount=order["sz"], fee="0"), duplicate=True)
         poll(lambda: self.sql("SELECT count(*) FROM trade_fills") == "2", description="two normal BUY fills recorded once")
-        poll(lambda: skew().get("state") == "active" and Decimal(skew()["buy_multiplier"]) < Decimal(skew()["sell_multiplier"]),
-             description="observed spot cash inventory reverses the size bias")
-        refreshed = poll(lambda: refreshed_inventory_quotes(live, original_ids),
-                         timeout=60, description="ordinary refresh replaces old levels with new inventory sizing")
+        refreshed = wait_reversed_inventory(live, skew, original_ids)
         after = quotes(refreshed)
         assert after["sell"] > after["buy"] and sum(after.values()) <= 100
         self.mm_command(port, "switch", market_mode="both", selection="fixed", profile_id="sideways", duration_seconds=600)
@@ -2320,7 +2348,7 @@ def main():
                   "architecture": "amd64", "config_sha256": hashlib.sha256((assets / "pmm.yml").read_bytes()).hexdigest(),
                   "fixture_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(assets.iterdir())}}
         harness_sources = [Path(__file__), ROOT / 'scripts/test_mm_oom.py',
-                           ROOT / 'test/e2e/offline/quote_timing.py', ROOT / 'test/e2e/offline/timing_entrypoint.py',
+                           ROOT / 'test/e2e/offline/quote_timing.py',
                            *sorted((ROOT / 'test/e2e/offline/scenarios').glob('*.py'))]
         result['harness_source_sha256'] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in harness_sources}
         if args.shard is not None:

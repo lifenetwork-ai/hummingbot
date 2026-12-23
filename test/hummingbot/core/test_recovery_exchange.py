@@ -460,3 +460,15 @@ async def test_full_spot_order_terms_agree_across_live_admin_and_stopped_recover
             await verify_exchange(snapshot(), [], {'okx': reader})
     else:
         assert (await verify_exchange(snapshot(), [], {'okx': reader}))['verified']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+async def test_full_history_verification_keeps_native_spot_clock_for_restart(side):
+    data, reader = snapshot(), Reader()
+    data['fills'][0]['trade_type'] = data['orders'][0]['side'] = side.upper()
+    data['orders'][0]['last_status'] = side.title() + 'OrderCompleted'
+    reader.order['side'] = side
+    reader.fills[0].update(side=side, fillTime='1999')
+    proof = await verify_exchange(data, [], {'okx': reader})
+    assert proof['_spot_entry_fills'] == {'BTC-USDT': {side.upper(): 1.999}}

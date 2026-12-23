@@ -10,6 +10,33 @@ permits. Cover managed OKX Spot and Perpetual orders, including shared accounts,
 restart, and recovery. The first change protects position observations.
 Choose subsequent performance changes using measured time lost per cause.
 
+## Five-phase follow-up · 2026-12-23
+
+This checklist tracks the follow-up agreed after PR #9. The numbered sections
+below retain their original scope. See the [local evidence](../../reports/performance/mm-okx-runtime-evidence.md#five-phase-follow-up).
+
+- [x] 1. Spot and Perpetual fill handoff. Replay executor retirement,
+  newer fills, REST/WS ordering, unsent entries and restart. See
+  `b01b0cd16` and `0bab5618c`. The load retest also covers passive
+  partial fills. Signed account reads fell from 61 to 12 for 60 fills
+  with the same verification rules and request budget.
+- [x] 2. Recovery. Preserve verified venue clocks through both scans and
+  page retries. Recheck at Reset. Commit the Spot wallet boundary with
+  the repair, including transfers deferred to startup. Test rollback.
+- [x] 3. Diagnostics. Separate the snapshot ring from the delivery backlog,
+  split large batches, retry unacknowledged spans, count losses and flush
+  on shutdown. Detect gaps in unordered log exports.
+- [x] 4. Coverage and timing. Use one eligibility decision for both
+  counters. Measure proposal, first write, durable OPEN, fill replacement
+  and profile handoffs on the packaged image with the normal log stream.
+- [x] 5. Regression. Run all PostgreSQL shards, offline E2E shards, stable
+  partitions, Cloud Run regression and the OKX lifecycle replay.
+  All 2,799 PostgreSQL cases passed across the initial runs and a separate
+  completion run. The simultaneous local shards exceeded their time budget.
+
+The separate deployment checks below require a new revision and fresh
+30-minute observations. Local replay cannot certify the deployed SLO.
+
 ## Evidence and scope
 
 - [x] Reproduce the position issue on the starting commit using the real

@@ -9,6 +9,7 @@ from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.okx_fill_proof import recorded_order_state, valid_order_state
 from hummingbot.core.recovery import MAX_FILLS, RecoveryBlocked, decimal, gather_venue_proof_reads
 from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id, verify_fill_terms
+from hummingbot.model.runtime_journal import record_spot_fill_time
 
 PAGE_LIMIT = 100
 MAX_PAGES = MAX_FILLS // PAGE_LIMIT + 1
@@ -113,7 +114,7 @@ async def verify_exchange(snapshot, plan, readers):
         await gather_venue_proof_reads(*(check_order(row) for row in ordered[offset:offset + 4]))
 
     async def venue_fills():
-        observed, heads = {}, {}
+        observed, heads, spot_fills = {}, {}, {}
         for name in venue.names:
             reader = readers[name]
             params = {'instType': 'SWAP' if name == 'okx_perpetual' else 'SPOT', 'limit': str(PAGE_LIMIT)}
@@ -159,6 +160,8 @@ async def verify_exchange(snapshot, plan, readers):
                     actual_fees = {row['feeCcy']: -decimal(row['fee'])} if decimal(row['fee']) else {}
                     if decimal(fill['trade_fee'].get('percent', '0')) or recorded_fees != actual_fees:
                         raise RecoveryBlocked('recovery_original_fee_mismatch')
+                    if name == 'okx':
+                        record_spot_fill_time(spot_fills, fill['symbol'], fill['trade_type'], timestamp / 1000)
                     observed[key] = (bill, amount, decimal(row['fillPx']), str(row['feeCcy']), decimal(row['fee']), timestamp, recorded)
                 if len(page) < PAGE_LIMIT or times and min(times) < earliest:
                     break
@@ -167,7 +170,7 @@ async def verify_exchange(snapshot, plan, readers):
                 params['after'] = venue_id(page[-1], 'billId')
         if set(observed) != set(expected):
             raise RecoveryBlocked('recovery_fill_coverage_incomplete')
-        return observed, heads
+        return observed, heads, spot_fills
 
     first_fills = await venue_fills()
     proposed = {row['id']: row['after'] for row in plan}
@@ -183,7 +186,7 @@ async def verify_exchange(snapshot, plan, readers):
     if await venue_fills() != first_fills:
         raise RecoveryBlocked('recovery_exchange_changed')
     await venue.verify_boundary(positions, first_fills[1])
-    return dict(verified=True, orders_checked=len(orders), fills_checked=len(expected),
+    return dict(_spot_entry_fills=first_fills[2], verified=True, orders_checked=len(orders), fills_checked=len(expected),
                 position_legs_checked=len(positions), pending_orders=0,
                 unfilled_terminal_orders_without_local_side=sum(
                     row.get('side') is None and not fills[row['id']] and row['last_status'] in ('OrderCancelled', 'OrderExpired')

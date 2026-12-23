@@ -210,6 +210,7 @@ class LiquidityObserver:
     def __init__(self, checkpoint=None):
         self.frame = copy_liquidity_checkpoint(checkpoint) if isinstance(checkpoint, dict) else None
         self.previous = None
+        self.previous_running = False
         self.previous_monotonic = None
         self.previous_owner = None
         self.previous_wall = None
@@ -300,11 +301,8 @@ class LiquidityObserver:
             two_sided = 0.
             if continuous and before and before.get('valid') and observation.get('valid'):
                 totals['observed_seconds'] += delta
-                if before.get('eligible') and observation.get('eligible'):
-                    totals['eligible_seconds'] += delta
                 two_sided = _two_sided_duration(before, observation, now=monotonic_now, duration=delta)
                 totals['two_sided_seconds'] += two_sided
-            totals = {key: min(value, elapsed) for key, value in totals.items()}
             history = _valid_intervals(histories.get(market, []), ceiling=now)
             cutoff = now - COVERAGE_WINDOW_SECONDS
             history = [dict(start=max(item['start'], cutoff), end=item['end'], two_sided=item['two_sided'])
@@ -325,9 +323,11 @@ class LiquidityObserver:
                 interval_start = now - credited
                 if credited > 0 and (not history or history[-1]['end'] <= interval_start):
                     running = session.get('status') == 'running'
-                    old_state, old_reason = eligibility_evidence(before, now=self.previous_wall, running=running)
+                    old_state, old_reason = eligibility_evidence(before, now=self.previous_wall, running=self.previous_running)
                     new_state, new_reason = eligibility_evidence(observation, now=now, running=running)
                     state = new_state if old_state == new_state else 'unknown'
+                    if state == 'eligible':
+                        totals['eligible_seconds'] += credited
                     if state == 'unknown':
                         if old_reason == new_reason and new_reason:
                             unknown_reason = new_reason
@@ -340,6 +340,7 @@ class LiquidityObserver:
                     covered_since = max(interval_start, now - two_sided)
                     add_interval(buckets, start=interval_start, end=covered_since, state=state, two_sided=False)
                     add_interval(buckets, start=covered_since, end=now, state=state, two_sided=True)
+            totals = {key: min(value, elapsed) for key, value in totals.items()}
             self._log_eligibility(market, monotonic_now, unknown_reason, credited)
             histories[market] = history
             all_buckets[market] = buckets
@@ -359,6 +360,7 @@ class LiquidityObserver:
                           observed_at=now, ended_at=ended, markets=current, _coverage_history=histories,
                           _coverage_buckets=all_buckets,
                           measurement='sampled_owner_observations')
+        self.previous_running = session.get('status') == 'running'
         self.previous = deepcopy(observations)
         self.previous_monotonic = monotonic_now
         self.previous_owner = owner_generation

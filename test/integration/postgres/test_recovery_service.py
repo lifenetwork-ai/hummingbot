@@ -158,7 +158,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                                                sz=r['amount'], px=r['price'], accFillSz='0', uTime=str(r['last_update_timestamp'] + 1))
                                  for r in candidates if r['exchange_order_id'] is not None}
                 if pending_fills:
-                    fills_path.write_text(json.dumps(pending_native_fills(snapshot, timestamp=candidates[0]['creation_timestamp'])))
+                    native_fills = pending_native_fills(snapshot, timestamp=candidates[0]['creation_timestamp'])
                     for item in snapshot['pending_fill_transfers']:
                         native_orders[item['id']] = dict(
                             clOrdId=item['id'], ordId=item['exchange_order_id'], instId=item['pair'], side='buy',
@@ -166,6 +166,13 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                 orders_path.write_text(json.dumps(native_orders))
             else:
                 seed_checkpoint(RecoveryStore(state), fills=0, existing_binding=True)
+        if pending_fills:
+            # The recorder clock, bill timestamp and execution time need not agree.
+            for index, native in enumerate(native_fills):
+                native['ts'] = str(int(native['ts']) + 900)
+                native['fillTime'] = str(int(native['ts']) - 100 - index)
+            expected_stamp = max(int(native['fillTime']) for native in native_fills) / 1000
+            fills_path.write_text(json.dumps(native_fills))
         stopped_version = 1
         if prepared:
             import asyncio
@@ -320,6 +327,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             assert failed['blockers'][0]['code'] == 'recovery_pending_fills_unproven'
             with pg_engine.connect() as db:
                 assert db.scalar(text('SELECT count(*) FROM runtime_journal WHERE NOT applied')) == 2
+                assert not db.scalar(text("SELECT payload -> 'spot_entry_fills' FROM runtime_checkpoints"))
                 assert db.scalar(text("SELECT amount FROM positions WHERE id = 'spot'")) == 3
             assert bool(state.read()['recovery_state'].get('halt')) is (halted_review or not uncertain)
             orders_path.write_text(json.dumps(native_orders))
@@ -384,6 +392,11 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         if buy_without_response or prepared:
             status_code, status = call(port, '/status')
             assert status_code == 200 and status['actions']['start']['allowed'], status
+        if pending_fills:
+            with pg_engine.connect() as db:
+                assert db.scalar(text("SELECT payload -> 'spot_entry_fills' FROM runtime_checkpoints")) == {
+                    'BTC-USDT': {'BUY': expected_stamp}}
+            assert 'spot_entry_fills' not in reset['verification']
         if deferred_fills:
             status_code, status = call(port, '/status')
             assert status_code == 200 and status['actions']['start']['allowed'], status

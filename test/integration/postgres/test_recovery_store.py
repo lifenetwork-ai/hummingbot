@@ -333,13 +333,13 @@ def seed_stale_position(store):
                                                       breakeven_price=0, unrealized_pnl_quote=0, realized_pnl_quote=0, cum_fees_quote=0))
 
 
-def position_check(store, owner):
+def position_check(store, owner, proof):
     from hummingbot.core.recovery import replay_positions
     row = store.request('recovery_check', 'check', {'expected_version': 0}, ADMIN, 'req')
     claimed = store.claim(owner)
     snapshot = store.snapshot()
     plan = replay_positions(snapshot)
-    store.finish_check(owner, claimed, snapshot, plan, {'verified': True}, blockers=[])
+    store.finish_check(owner, claimed, snapshot, plan, proof, blockers=[])
     return store.get(row['id']), plan
 
 
@@ -348,10 +348,17 @@ def test_position_repair_and_audit_commit_together_or_rollback(recovering, monke
     from hummingbot.model.position import Position
     store, owner = recovering
     seed_stale_position(store)
-    check, plan = position_check(store, owner)
+    with store.engine.begin() as db:
+        db.execute(text("UPDATE bot_state SET config_type='mm-session', config_file_path='life_mm_profiles.yaml'"))
+    times = {'BTC-USDT': {'BUY': 2.123}}
+    proof = {'verified': True, '_spot_entry_fills': times}
+    check, plan = position_check(store, owner, proof)
+    assert '_spot_entry_fills' not in check['result']['verification']
     payload = dict(expected_version=0, check_id=check['id'], confirmation_token=check['result']['confirmation_token'])
     store.request('recovery_reset', 'reset', payload, ADMIN, 'reset')
     claimed, before = store.claim(owner), store.snapshot()
+    with pytest.raises(ControlConflict, match='recovery_exchange_changed'):
+        store.finish_reset(owner, claimed, before, plan, {'verified': True, '_spot_entry_fills': {'BTC-USDT': {'BUY': 2.124}}})
     audit = store.access.audit
 
     def guarded_audit(*args, **kwargs):
@@ -362,10 +369,11 @@ def test_position_repair_and_audit_commit_together_or_rollback(recovering, monke
     if fail_audit:
         monkeypatch.setattr(store.access, 'audit', guarded_audit)
         with pytest.raises(RuntimeError, match='injected'):
-            store.finish_reset(owner, claimed, before, plan, {'verified': True})
+            store.finish_reset(owner, claimed, before, plan, proof)
     else:
-        store.finish_reset(owner, claimed, before, plan, {'verified': True})
+        store.finish_reset(owner, claimed, before, plan, proof)
     with store.engine.connect() as db:
+        assert db.scalar(text("SELECT payload -> 'spot_entry_fills' FROM runtime_checkpoints")) == (None if fail_audit else times)
         position = db.execute(select(Position)).mappings().one()
         repairs = db.execute(select(AdminAuditEvent).where(AdminAuditEvent.action == 'recovery_position_repaired')).mappings().all()
     assert position['amount'] == (0 if fail_audit else 1)

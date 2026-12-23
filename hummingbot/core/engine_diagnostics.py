@@ -672,7 +672,9 @@ def trace_runtime(operation, *, order_parameter=None):
 
 
 class EngineDiagnostics:
-    def __init__(self, *, emit=None, capacity=96, max_active=32, clock=time.monotonic_ns):
+    # Twenty concurrent entries can each have a submit, placement and ACK
+    # active at once. Leave room for the enclosing controller and DB work.
+    def __init__(self, *, emit=None, capacity=96, max_active=64, clock=time.monotonic_ns):
         if not 1 <= capacity <= 128 or not 1 <= max_active <= 64:
             raise ValueError('Diagnostic retention exceeds its fixed bounds')
         self.emit = emit or self._log
@@ -681,6 +683,8 @@ class EngineDiagnostics:
         self.recent, self.active, self.operations = deque(maxlen=capacity), {}, {}
         self._shutdown_recent = deque(maxlen=32)
         self._submission_recent = deque(maxlen=64)
+        # Independent delivery backlog for two 10-level ladders plus late ACKs.
+        self._submission_pending = deque(maxlen=256)
         self._order_dispatch_samples = deque(maxlen=_LATENCY_SAMPLE_LIMIT)
         self._quote_fills, self._quote_sends = {}, {}
         self._committed_fills = {}
@@ -808,6 +812,7 @@ class EngineDiagnostics:
         self._submission_completed += 1
         row['completion_sequence'] = self._submission_completed
         self._submission_recent.append(row)
+        self._submission_pending.append(row)
 
     @staticmethod
     def _record_proposal_wait(timings, now, reason, *, field='proposal_waits'):
@@ -1125,10 +1130,6 @@ class EngineDiagnostics:
             if len(json.dumps(payload).encode()) > 24000:
                 payload['shutdown_recent'] = payload.get('shutdown_recent', [])[-8:]
                 payload['slow'] = payload.get('slow', [])[-4:]
-                if payload['event'] == 'order_submission_stages':
-                    completed = payload['completed']
-                    payload['completed'] = completed[-8:]
-                    payload['dropped_since_previous'] += len(completed) - len(payload['completed'])
             if len(json.dumps(payload).encode()) <= 24000:
                 self.emit(payload)
                 return True
@@ -1136,30 +1137,50 @@ class EngineDiagnostics:
             self.sink_errors += 1
         return False
 
-    def _publish_submissions(self, now):
+    def _publish_submissions(self, now, *, flush=False):
         # Only the watchdog calls the sink: never log on the native writer or
         # while holding its diagnostic lock. Completion sequence, not span ID,
         # keeps parents that finish after their children have been published.
-        if now - self._last_submission_emitted_ns < 2_000_000_000:
+        if not flush and now - self._last_submission_emitted_ns < 2_000_000_000:
             return
         with self.lock:
             first, last = self._submission_published, self._submission_completed
             if first == last:
                 return
-            completed = [dict(row) for row in self._submission_recent if row['completion_sequence'] > first]
+            completed = list(self._submission_pending)
             # Batch writes have no single order ID, so they only appear in the counters.
             operations = {name: {'completed': stats['completed'], 'errors': stats['errors']}
                           for name, stats in self.operations.items() if name in SUBMISSION_OPERATIONS}
             dispatch = self._order_dispatch_summary()
             quote_replacement = self._quote_replacement_summary()
         self._last_submission_emitted_ns = now
-        payload = dict(event='order_submission_stages', at_ns=now, wall_time_ns=time.time_ns(), process_id=os.getpid(),
-                       operations=operations, completed=completed, order_dispatch=dispatch, quote_replacement=quote_replacement,
-                       from_sequence=first + 1, to_sequence=last,
-                       dropped_since_previous=max(0, last - first - len(completed)))
-        if self._deliver(payload):
-            with self.lock:
-                self._submission_published = last
+        common = dict(event='order_submission_stages', at_ns=now, wall_time_ns=time.time_ns(), process_id=os.getpid(),
+                      operations=operations, order_dispatch=dispatch, quote_replacement=quote_replacement)
+        try:
+            self._emit_submission_batch(common, first, last, completed)
+        except Exception:
+            # A sink failure leaves only the unacknowledged suffix for retry.
+            self.sink_errors += 1
+
+    def _emit_submission_batch(self, common, first, last, completed):
+        payload = dict(common, completed=completed, from_sequence=first + 1, to_sequence=last,
+                       dropped_since_previous=last - first - len(completed))
+        if len(json.dumps(payload).encode()) > 24000:
+            if len(completed) > 1:
+                mid = len(completed) // 2
+                boundary = completed[mid - 1]['completion_sequence']
+                self._emit_submission_batch(common, first, boundary, completed[:mid])
+                self._emit_submission_batch(common, boundary, last, completed[mid:])
+                return
+            # Even an individually oversized span must leave a visible gap.
+            payload = {key: common[key] for key in ('event', 'at_ns', 'wall_time_ns', 'process_id')}
+            payload.update(completed=[], from_sequence=first + 1, to_sequence=last,
+                           dropped_since_previous=last - first, truncated=True)
+        self.emit(payload)
+        with self.lock:
+            self._submission_published = last
+            while self._submission_pending and self._submission_pending[0]['completion_sequence'] <= last:
+                self._submission_pending.popleft()
 
     @staticmethod
     def _waiting_on_spot_outflow(timings, filled_at, now):
@@ -1405,6 +1426,8 @@ class EngineDiagnostics:
                     self.watch_once()
                 except Exception:
                     self.sink_errors += 1
+
+            self._publish_submissions(self.clock(), flush=True)
 
         self.heartbeat_task = asyncio.create_task(heartbeat(), name='engine-diagnostic-heartbeat')
         self.worker = threading.Thread(target=watch, name='engine-diagnostic-watchdog', daemon=True)

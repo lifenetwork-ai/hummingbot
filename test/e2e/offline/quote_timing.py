@@ -74,6 +74,20 @@ def _events(logs):
             yield scope, body
 
 
+def _engine(scope):
+    # Service logging attaches the current session when flushing. A Switch
+    # can occur between chunks of the same burst. Never span owner or PID.
+    return scope[:3] + scope[-1:]
+
+
+def _burst(scope, row):
+    return _engine(scope), row['burst_at_ns'], row['burst_size']
+
+
+def _attempt(row):
+    return row['proposal_executor'], row['order'], row['lane'], row.get('sent_at_ns')
+
+
 def ladder_step(logs, orders):
     """Only compare a complete set of working Spot orders on one clock."""
     if not orders or len({r['instId'] for r in orders}) != 1 or any(r['tdMode'] != 'cash' for r in orders):
@@ -91,7 +105,8 @@ def ladder_step(logs, orders):
                     or not row.get('lane') or not row.get('proposal_at_ns') or not row.get('headers_sent_at_ns')
                     or not row.get('durable_open_at_ns')
                     or not row['proposal_at_ns'] <= row['headers_sent_at_ns'] <= row['durable_open_at_ns']
-                    or matched.setdefault(order, (scope, row)) != (scope, row)):
+                    or not row.get('burst_at_ns') or row.get('burst_size') != len(orders)
+                    or matched.setdefault(order, (_burst(scope, row), row)) != (_burst(scope, row), row)):
                 return None
     if (matched.keys() != expected.keys() or len({scope for scope, _ in matched.values()}) != 1
             or len({row['lane'] for _, row in matched.values()}) != len(orders)):
@@ -109,9 +124,11 @@ def summarize(logs, *, orders=None, fills=None):
     orders, fills = _index(orders or (), 'id'), _index(fills or (), 'order_id')
     opened, pending, snapshots = {}, set(), {}
     slow, stalls = {}, {}
+    submissions = defaultdict(dict)
+    sequences = defaultdict(list)
     intervals = defaultdict(list)
     bursts, totals = defaultdict(dict), Counter()
-    metric = {name: defaultdict(list) for name in ('buy', 'sell', 'bursts', 'partition_ms', 'slow_dispatch_ms')}
+    metric = {name: defaultdict(list) for name in ('buy', 'sell', 'bursts', 'partition_ms', 'slow_dispatch_ms', 'slow_submit_ms')}
     for scope, body in _events(logs):
         for span in body.get('slow', ()):
             slow[scope, span['id'], span['at_ns']] = span
@@ -120,20 +137,44 @@ def summarize(logs, *, orders=None, fills=None):
             stalls[beat] = max(body['at_ns'], stalls.get(beat, 0))
         totals['dropped'] += body.get('dropped_since_previous', 0) + body.get('dropped', 0)
         # These counters survive session switches on the same engine.
-        engine = scope[:3] + scope[-1:]
+        engine = _engine(scope)
+        if body['event'] == 'order_submission_stages' and ('from_sequence' in body or 'to_sequence' in body):
+            begin, end = body.get('from_sequence'), body.get('to_sequence')
+            rows = body.get('completed', ())
+            dropped = body.get('dropped_since_previous', 0)
+            if (type(begin) is not int or type(end) is not int or not 0 < begin <= end
+                    or type(dropped) is not int or dropped < 0 or len(rows) + dropped != end - begin + 1
+                    or any(row.get('completion_sequence') != i for i, row in enumerate(rows, begin + dropped))):
+                totals['invalid_batches'] += 1
+            else:
+                sequences[engine].append((begin, end))
         if 'quote_replacement' in body and body['at_ns'] > snapshots.get(engine, (0,))[0]:
             snapshots[engine] = body['at_ns'], body['quote_replacement']
         for row in body.get('pending', ()):
             pending.add((scope, row['lane'], row['order'], row['fill_at_ns']))
         for field in ('completed', 'replacements', 'submission_recent'):
             for row in body.get(field, ()):
+                if (row['operation'] == 'order.submit' and row.get('order') and row.get('error') is False
+                        and type(row.get('id')) is int and type(row.get('at_ns')) is int and type(row.get('end_ns')) is int):
+                    submissions[engine, row['order']][row['id'], row['at_ns']] = row
                 if row['operation'] not in ('quote.buy_open', 'quote.sell_open', 'quote.buy_send', 'quote.sell_send'):
                     continue
                 if 'burst_at_ns' in row:
-                    group = bursts[scope, row['burst_at_ns'], row['burst_size']]
-                    group.setdefault(row['proposal_executor'], None)
+                    group = bursts[_burst(scope, row)]
+                    group.setdefault(_attempt(row), None)
                 if row['operation'].endswith('_open'):
                     opened[scope, row['lane'], row['order'], row['at_ns']] = row
+
+    # Cloud logs may arrive out of order. Count gaps inside the export only.
+    for ranges in sequences.values():
+        previous = None
+        for begin, end in sorted(ranges):
+            if previous is not None:
+                totals['missing_sequences'] += max(0, begin - previous - 1)
+                if begin <= previous:
+                    totals['invalid_batches'] += 1
+            previous = max(previous or 0, end)
+        totals['submission_batches'] += len(ranges)
 
     for (scope, lane, order, _), row in opened.items():
         side = row['side']
@@ -142,11 +183,27 @@ def summarize(logs, *, orders=None, fills=None):
         if start is not None:
             intervals[scope, order].append((start, row['at_ns']))
         if 'burst_at_ns' in row:
-            group = bursts[scope, row['burst_at_ns'], row['burst_size']]
-            group[row['proposal_executor']] = row
+            group = bursts[_burst(scope, row)]
+            group[_attempt(row)] = row
         proposal = row.get('proposal_at_ns')
         write = row.get('headers_sent_at_ns')
+        if proposal is None or write is None:
+            attempts = []
+        else:
+            attempts = [s for s in submissions.get((_engine(scope), order), {}).values()
+                        if proposal <= s['at_ns'] <= write <= s['end_ns']]
+        if len(attempts) != 1:
+            totals['unverified_submit_spans'] += 1
         if proposal is not None and write is not None and write - proposal > 250_000_000:
+            # Subspans explain the write. Do not add them to the enclosing
+            # stage totals or guess which attempt sent a retried order.
+            if len(attempts) == 1:
+                for key in ('throttle_wait_ms', 'final_authority_ms'):
+                    value = attempts[0].get(key)
+                    if type(value) in (int, float) and 0 <= value <= (write - proposal) / 1e6 + .001:
+                        metric['slow_submit_ms'][key].append(value)
+            else:
+                totals['slow_submit_unverified'] += 1
             intent, permission = row.get('intent_committed_at_ns'), row.get('sent_at_ns')
             if intent is not None and permission is not None and proposal <= intent <= permission <= write:
                 stages = metric['slow_dispatch_ms']
@@ -183,7 +240,7 @@ def summarize(logs, *, orders=None, fills=None):
             metric['partition_ms'][reason].append(elapsed / 1e6)
 
     for (_, start, size), group in bursts.items():
-        if len(group) != size or not all(
+        if len(group) != size or len({key[0] for key in group}) != size or not all(
             r and r.get('headers_sent_at_ns') and r.get('durable_open_at_ns')
             and start <= r['headers_sent_at_ns'] <= r['durable_open_at_ns'] for r in group.values()
         ):

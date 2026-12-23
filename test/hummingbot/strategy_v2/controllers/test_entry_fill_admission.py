@@ -228,3 +228,49 @@ async def test_perpetual_partial_progress_rechecks_both_legs_before_waking_contr
     controller.notify_entry_account_progress(connector)
     assert remaining.is_set() and controller._executor_progress.is_set()
     assert not controller.entry_fill_pending(connector, TradeType.BUY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_passive_partial_fill_observation_only_polls_on_admission_demand(monkeypatch, name, side):
+    from unittest.mock import Mock
+
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
+
+    state = await setup_lifecycle(monkeypatch, name, side, mm_session_id='first', mm_generation=1,
+                                  runtime_config_managed=True)
+    controller, connector = state.controller, state.connector
+    connector.request_fill_confirmation = Mock()
+    controller.market_data_provider.time.return_value = 1004
+    pair = controller.config.trading_pair
+    account_observed(state, side, at=1000, initial=(1000, 1000))
+    for number in (1, 2):
+        retain_entry_fill(connector, pair, side, EntryFillEvidence(1000 + number, number, number))
+        controller.notify_entry_account_progress(connector)
+    connector.request_fill_confirmation.assert_not_called()
+    assert not controller._executor_progress.is_set()
+
+    # A queued entry must still wait for a signed read, including its retries.
+    assert controller.entry_fill_pending(connector, side)
+    assert connector.request_fill_confirmation.call_args.args == (2,)
+    connector.request_fill_confirmation.reset_mock()
+    controller.notify_entry_account_progress(connector)
+    assert connector.request_fill_confirmation.call_args.args == (2,)
+    account_observed(state, side, at=1003, initial=(1000, 1000))
+    controller.notify_entry_account_progress(connector)
+    assert controller._executor_progress.is_set()
+    assert not controller.entry_fill_pending(connector, side)
+
+    # A subsequent partial has no waiter. A newer WS observation alone
+    # should retire its fence without inheriting the prior REST demand.
+    connector.request_fill_confirmation.reset_mock()
+    controller._executor_progress.clear()
+    retain_entry_fill(connector, pair, side, EntryFillEvidence(1003, 3, 13))
+    controller.notify_entry_account_progress(connector)
+    assert not controller._executor_progress.is_set()
+    account_observed(state, side, at=1004, initial=(1000, 1000))
+    controller.notify_entry_account_progress(connector)
+    assert controller._executor_progress.is_set()
+    assert not connector._mm_entry_fills
+    connector.request_fill_confirmation.assert_not_called()

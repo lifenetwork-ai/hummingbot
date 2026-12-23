@@ -146,3 +146,58 @@ def test_slow_dispatch_breakdown_requires_ordered_complete_markers():
     assert {key: values['total'] for key, values in result['slow_dispatch_ms'].items()} == {
         'proposal_to_intent': 50, 'intent_to_permission': 207, 'permission_to_headers': 1}
     assert not summarize([event(dict(row, sent_at_ns=250_000_001, headers_sent_at_ns=250_000_001))])['slow_dispatch_ms']
+
+
+def test_sequence_gaps_exclude_out_of_window_prefix_and_separate_owner_restart():
+    first = event(opened(completion_sequence=101), from_sequence=101, to_sequence=101)
+    last = event(opened(completion_sequence=105), from_sequence=104, to_sequence=105, dropped_since_previous=1)
+    other = event(opened(completion_sequence=102), from_sequence=102, to_sequence=102, generation=2)
+    report = summarize([last, first, other, first])
+    assert report['missing_sequences'] == 2
+    assert report['dropped'] == 1
+    middle = event(opened(completion_sequence=102), opened(completion_sequence=103), from_sequence=102, to_sequence=103)
+    assert summarize([last, first, middle])['missing_sequences'] == 0
+
+
+def test_sequence_report_detects_incomplete_rows_within_batch():
+    broken = event(opened(completion_sequence=1), opened(completion_sequence=1), from_sequence=1, to_sequence=2)
+    assert summarize([broken])['invalid_batches'] == 1
+
+
+def test_slow_write_joins_only_one_submit_for_the_same_order_and_clock():
+    row = opened(burst_size=1, proposal_at_ns=1, intent_committed_at_ns=50_000_001,
+                 sent_at_ns=257_000_001, headers_sent_at_ns=258_000_001, durable_open_at_ns=270_000_001,
+                 at_ns=270_000_001)
+    submit = dict(id=1, operation='order.submit', order=row['order'], at_ns=10, end_ns=280_000_000,
+                  throttle_wait_ms=190, final_authority_ms=10, error=False)
+    logs = [event(row), event(submit), event(submit), event(submit, process=9), event(dict(submit, order='other'))]
+    report = summarize(logs)
+    assert report['slow_submit_ms']['throttle_wait_ms']['total'] == 190
+    assert report['slow_submit_ms']['final_authority_ms']['total'] == 10
+    for other in ([event(dict(submit, end_ns=200))], [event(submit, process=9)],
+                  [event(submit), event(dict(submit, id=2))]):
+        report = summarize([event(row), *other])
+        assert not report['slow_submit_ms'] and report['slow_submit_unverified'] == 1
+
+
+def test_switch_between_emissions_keeps_exact_attempt_on_one_engine_clock():
+    from test.e2e.offline.quote_timing import ladder_step
+
+    buy = opened(sent_at_ns=9_000_000)
+    sell = opened('b', lane='sell', operation='quote.sell_open', side='sell', sent_at_ns=9_100_000)
+    sent = dict(buy, operation='quote.buy_send', at_ns=buy['sent_at_ns'])
+    orders = [dict(clOrdId=k, instId='BTC-USDT', tdMode='cash', side=side)
+              for k, side in [('a', 'buy'), ('b', 'sell')]]
+    logs = [event(sent), dict(event(buy), session_id='next'), dict(event(sell), session_id='next')]
+    assert summarize(logs).get('incomplete_bursts', 0) == 0
+    assert ladder_step([event(buy), logs[2]], orders) is not None
+    for changed in (dict(order='other'), dict(lane='other'), dict(sent_at_ns=1), dict(proposal_executor='other')):
+        assert summarize([event(dict(sent, **changed)), *logs[1:]])['incomplete_bursts']
+    assert ladder_step([event(buy), dict(event(dict(sell, burst_at_ns=2)), session_id='next')], orders) is None
+
+
+def test_report_counts_missing_submit_evidence_independently_of_batch_overflow():
+    first, second = opened(), opened('b', lane='sell', side='sell', operation='quote.sell_open')
+    span = dict(id=1, operation='order.submit', order=first['order'], at_ns=6_000_000, end_ns=21_000_000, error=False)
+    report = summarize([event(first, span), event(second, span)])
+    assert report['unverified_submit_spans'] == 1 and report['dropped'] == 0

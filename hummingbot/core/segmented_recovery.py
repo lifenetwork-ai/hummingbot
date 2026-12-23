@@ -4,6 +4,7 @@ import hashlib
 import time
 from copy import deepcopy
 
+from hummingbot.connector.okx_order_status import fill_timestamp_ms
 from hummingbot.core.checkpoint_recovery import checked_trades, checkpoint_history_route, position_scope
 from hummingbot.core.recovery import RecoveryBlocked, fingerprint, gather_venue_proof_reads, retryable_venue_read
 from hummingbot.core.recovery_venue import VenueProof, active_bindings, venue_id
@@ -46,6 +47,15 @@ def validate_progress(progress, snapshot, *, names=None):
                 venue_id({'billId': value}, 'billId')
     except (KeyError, TypeError, ValueError):
         raise RecoveryBlocked('recovery_state_changed')
+    if snapshot.get('pending_fill_transfers'):
+        from hummingbot.core.recovery_pending_fills import fill_ids
+
+        times = progress.get('pending_fill_times_ms')
+        expected_ids = {str(identity) for identity in fill_ids(snapshot)}
+        if (not isinstance(times, dict) or not times.keys() <= expected_ids
+                or any(type(t) is not int or not 0 < t <= progress['now_ms'] for t in times.values())
+                or progress['scan'] and times.keys() != expected_ids):
+            raise RecoveryBlocked('recovery_pending_fills_unproven')
     if progress['scan'] >= 1:
         first = progress.get('first')
         if (not isinstance(first, dict) or first.get('count') != expected
@@ -79,6 +89,9 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
     if not 0 <= end - since < 89 * 86400000:
         raise RecoveryBlocked('recovery_history_window_exceeded')
     route = checkpoint_history_route(anchor, end)
+    # At most MAX_PENDING_FILLS clocks, independent of the history size.
+    pending_keys = {('okx', item['exchange_order_id'], fill['trade_id']): str(fill['journal_id'])
+                    for item in snapshot.get('pending_fill_transfers', ()) for fill in item['fills']}
     active = active_bindings(snapshot, readers)
     names, positions = sorted(active), position_scope(snapshot)
 
@@ -94,6 +107,8 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
             after = dict(version=1, fingerprint=scope, now_ms=end, scan=0, connector_index=0, cursor=None,
                          digest=EMPTY_DIGEST, heads={}, venue_heads=current_heads, count=0, expected=expected,
                          pages=0, seq=0, verified=False, first=None)
+            if pending_keys:
+                after['pending_fill_times_ms'] = {}
             await save(None, after, [])
             progress = after
         elif current_heads != progress['venue_heads']:
@@ -189,6 +204,18 @@ async def verify_segment(snapshot, readers, lookup, progress, save, *, page_budg
             for key, bill, encoded in checked_trades(readers[name], name, selected, local):
                 after['digest'] = hashlib.sha256(bytes.fromhex(after['digest']) + encoded).hexdigest()
                 entries.append((*key, bill))
+            if pending_keys and name == 'okx':
+                clocks = after['pending_fill_times_ms']
+                for key, raw in selected:
+                    if (identity := pending_keys.get(key)) is None:
+                        continue
+                    stamp = fill_timestamp_ms(raw, 'ts')
+                    if not 0 < stamp <= end:
+                        raise RecoveryBlocked('recovery_exchange_changed')
+                    if after['scan'] == 0:
+                        clocks[identity] = stamp
+                    elif clocks.get(identity) != stamp:
+                        raise RecoveryBlocked('recovery_exchange_changed')
             after['count'] += len(entries)
             after['pages'] += 1
             if after['count'] > expected or after['pages'] > 2 * (MAX_PROOF_FILLS // PAGE_SIZE + len(names)):

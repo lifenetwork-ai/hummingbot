@@ -453,3 +453,39 @@ async def test_completed_proof_overlaps_independent_reads_then_rechecks_heads(mo
             assert orders_started.is_set() and positions_started.is_set()
             assert sorted(path.split('/')[-1] for path, _ in venue.calls) == [
                 'config', 'fills', 'orders-pending', 'positions']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['none', 'missing', 'changed', 'future'])
+async def test_pending_fill_clocks_survive_page_retry_and_require_two_scans(monkeypatch, fault):
+    from hummingbot.core.segmented_recovery import verify_segment
+
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    venue, evidence, data = Venue(101), Evidence(), snapshot(101)
+    data['pending_fill_transfers'] = [
+        dict(exchange_order_id=str(i), fills=[dict(trade_id=str(i), journal_id=i)]) for i in (101, 1)]
+    original = venue.fill
+
+    def fill(identity):
+        row = original(identity)
+        if identity == 101:
+            row['fillTime'] = '1900'
+        return row
+
+    venue.fill = fill
+    assert await verify_segment(data, {'okx': venue}, venue.lookup, None, evidence.save, page_budget=1) is None
+    assert evidence.progress['pending_fill_times_ms'] == {'101': 1900}
+    if fault == 'missing':
+        evidence.progress['pending_fill_times_ms'].clear()
+    elif fault == 'changed':
+        evidence.progress['pending_fill_times_ms']['101'] = 1999
+    elif fault == 'future':
+        venue.fill = lambda identity: {**fill(identity), 'fillTime': '3001'}
+    if fault != 'none':
+        with pytest.raises(RecoveryBlocked):
+            await verify_segment(data, {'okx': venue}, venue.lookup, evidence.progress, evidence.save)
+        return
+    result = await verify_segment(data, {'okx': venue}, venue.lookup, evidence.progress, evidence.save)
+    assert result['verified'] and 'pending_fill_times_ms' not in result
+    assert evidence.progress['pending_fill_times_ms'] == {'101': 1900, '1': 2000}

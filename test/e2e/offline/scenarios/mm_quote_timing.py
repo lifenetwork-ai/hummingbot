@@ -2,7 +2,6 @@
 import json
 import time
 from collections import Counter
-from pathlib import Path
 from test.e2e.offline.quote_timing import ladder_step, summarize, venue_items
 
 import yaml
@@ -42,10 +41,8 @@ def scenario(harness, *, spaced=False):
 
 
 def measure(harness, pause):
-    script = 'timing_entrypoint.py'
     harness.metrics['between_stimuli_seconds'] = pause
-    (harness.assets / script).write_bytes((Path(__file__).resolve().parents[1] / script).read_bytes())
-    bot, port = harness.start('ladder', cpus=2, instrumented=True, instrumented_entrypoint=script)
+    bot, port = harness.start('ladder', cpus=2)
     gaps = harness.metrics['handoff_ms'] = {}
     steps = {}
     owner = poll(lambda: harness.state().get('owner_uuid'), description='ladder owner established')
@@ -82,12 +79,14 @@ def measure(harness, pause):
         entries = [json.loads(line) for line in (logs.stdout + logs.stderr).splitlines()
                    if line.startswith('{') and 'Engine diagnostic ' in line]
         stream = [entry for entry in entries if json.loads(
-            entry['message'].removeprefix('Engine diagnostic ')).get('offline_ladder')]
+            entry['message'].removeprefix('Engine diagnostic ')).get('event') == 'order_submission_stages']
         summary = summarize(stream, **venue_items(harness.ledger()))
         harness.metrics['spot_quote_timing'] = summary
         timing = {n: ladder_step(stream, orders) for n, orders in steps.items()}
         harness.metrics['ladder_ms'] = timing
         return (all(timing.values()) and not summary.get('dropped') and not summary.get('incomplete_bursts')
+                and summary.get('submission_batches') and not summary.get('missing_sequences') and not summary.get('invalid_batches')
+                and not summary.get('unverified_submit_spans')
                 and summary.get('verified_replacements') == 2 and not summary.get('unverified_replacements')
                 and all(summary[side].get('fill_receipt_to_open_ms', {}).get('count') == 1 for side in ('buy', 'sell')))
 

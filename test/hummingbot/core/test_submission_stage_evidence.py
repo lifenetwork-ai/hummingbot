@@ -519,13 +519,17 @@ def test_submission_batch_reports_bounded_loss_and_keeps_late_finishing_parent()
     tracer = EngineDiagnostics(clock=lambda: now[0], emit=records.append)
     tracer._started, tracer.loop_thread_id = True, threading.get_ident()
     parent = tracer.begin('order.submit', order='private-parent')
-    for _ in range(100):
+    for _ in range(270):
         with tracer.span('order.created', order='private-child'):
             pass
     tracer._beat_ns = now[0]
     tracer.watch_once()
     first = next(r for r in records if r['event'] == 'order_submission_stages')
-    assert len(first['completed']) <= 64 and first['dropped_since_previous'] > 0
+    batches = [r for r in records if r['event'] == 'order_submission_stages']
+    assert first['dropped_since_previous'] == 14
+    assert sum(row['dropped_since_previous'] for row in batches) == 14
+    assert [s['completion_sequence'] for row in batches for s in row['completed']] == list(range(15, 271))
+    assert len(tracer.snapshot()['submission_recent']) == 64
     now[0] += 2_000_000_000
     tracer.finish(parent)
     tracer._beat_ns = now[0]
@@ -859,3 +863,66 @@ async def test_fill_recheck_shares_proof_deadline_and_has_its_own_timing(monkeyp
     phase, = tracer.snapshot()['submission_recent']
     assert phase[f'{stage}_fill_wait_ms'] == 35
     assert phase[f'{stage}_outflow_wait_ms'] == 0
+
+
+def test_two_ten_level_sides_retry_only_unpublished_chunks():
+    batches = []
+    failed = False
+
+    def emit(row):
+        nonlocal failed
+        if len(batches) == 1 and not failed:
+            failed = True
+            raise IOError
+        batches.append(row)
+
+    tracer = EngineDiagnostics(emit=emit)
+    for index in range(160):
+        tracer._retain_submission(dict(operation='order.created', id=index, evidence='a' * 500))
+    tracer._publish_submissions(10_000_000_000)
+    assert failed and tracer.sink_errors == 1 and len(batches) == 1
+    tracer._publish_submissions(12_000_000_000)
+    assert [s['completion_sequence'] for row in batches for s in row['completed']] == list(range(1, 161))
+    for row in batches:
+        assert len(json.dumps(row).encode()) <= 24000
+        assert row['dropped_since_previous'] == 0
+        assert row['from_sequence'] == row['completed'][0]['completion_sequence']
+        assert row['to_sequence'] == row['completed'][-1]['completion_sequence']
+
+
+def test_oversize_submission_is_accounted_without_losing_neighbors():
+    batches = []
+    tracer = EngineDiagnostics(emit=batches.append)
+    for size in (10, 25000, 10):
+        tracer._retain_submission(dict(operation='order.created', evidence='x' * size))
+    tracer._publish_submissions(10_000_000_000)
+    assert [s['completion_sequence'] for row in batches for s in row['completed']] == [1, 3]
+    assert sum(row['dropped_since_previous'] for row in batches) == 1
+    assert all(len(json.dumps(row).encode()) <= 24000 for row in batches)
+
+
+@pytest.mark.asyncio
+async def test_close_flushes_unpublished_submission_off_loop():
+    batches = []
+    tracer = EngineDiagnostics(emit=lambda row: batches.append((threading.get_ident(), row)))
+    assert await tracer.start()
+    try:
+        tracer._last_submission_emitted_ns = tracer.clock()
+        with tracer.span('order.created', order='private-child'):
+            pass
+    finally:
+        await tracer.close()
+    assert [(identity != tracer.loop_thread_id, row['to_sequence']) for identity, row in batches
+            if row['event'] == 'order_submission_stages'] == [(True, 1)]
+
+
+def test_default_capacity_traces_nested_work_for_twenty_concurrent_orders():
+    records = []
+    tracer = EngineDiagnostics(emit=records.append)
+    active = [tracer.begin(op, order=str(order)) for order in range(20)
+              for op in ('order.submit', 'order.place', 'order.created')]
+    for token in reversed(active):
+        tracer.finish(token)
+    tracer._publish_submissions(10_000_000_000)
+    assert tracer.dropped_spans == 0
+    assert sum(len(row['completed']) for row in records) == 60

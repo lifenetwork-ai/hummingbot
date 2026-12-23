@@ -250,3 +250,37 @@ def test_sustained_unknown_eligibility_visible_at_warning_with_bounded_transitio
     assert record.elapsed_ms == 60000
     assert 'transition_account_balance_unavailable' in record.message
     assert rolling_coverage(frame, 'spot', now=1120)['eligibility_unknown_seconds'] == 62
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (None, 2), ('inventory_limit', 0), ('entry_fill_pending', 0), ('account_balance_unavailable', 0),
+])
+def test_session_and_rolling_eligibility_use_identical_evidence(reason, expected):
+    observer = LiquidityObserver()
+    sample(observer, 1000, restriction=reason)
+    frame = sample(observer, 1002, restriction=reason)
+    market = frame['markets']['spot']
+    assert market['observed_seconds'] == market['two_sided_seconds'] == 2
+    assert market['eligible_seconds'] == rolling_coverage(frame, 'spot', now=1002)['eligible_seconds'] == expected
+
+
+def test_running_transition_and_clock_drift_credit_only_common_eligible_time():
+    observer = LiquidityObserver()
+    session = dict(session_id='session', generation=0, profile_id='profile', started_at=1000)
+    for at, mono, status in [(1000, 0, 'starting'), (1001, 1, 'running'), (1002, 2.5, 'running')]:
+        market = dict(valid=True, eligible=True, slo_scope_valid=True, session_admitted=True, two_sided=True,
+                      bid_ids=['bid'], ask_ids=['ask'], proposal=dict(observed_at=at, reasons={'BUY': [], 'SELL': []}))
+        frame = observer.observe(dict(session, status=status), {'spot': market}, now=at, monotonic_now=mono, owner_generation=1)
+    assert rolling_coverage(frame, 'spot', now=1002)['eligible_seconds'] == frame['markets']['spot']['eligible_seconds'] == 1
+
+
+@pytest.mark.parametrize('ids,proposed,pending', [
+    ('bad', 0, {}), ([], True, {}), ([], 0, {'submission_pending': True}), ([''], 0, {}), ([], 0, 'bad'),
+])
+def test_invalid_funding_evidence_cannot_prove_eligibility(ids, proposed, pending):
+    from hummingbot.core.overview_coverage import eligibility
+
+    market = dict(valid=True, eligible=True, slo_scope_valid=True, session_admitted=True,
+                  bid_ids=ids, ask_ids=['ask'], pending_orders={'BUY': pending},
+                  proposal=dict(observed_at=1000, reasons={'BUY': [], 'SELL': []}, proposed={'BUY': proposed}))
+    assert eligibility(market, now=1000, running=True) == 'unknown'

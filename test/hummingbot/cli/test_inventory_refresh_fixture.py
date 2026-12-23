@@ -35,3 +35,14 @@ def test_refresh_returns_the_validated_snapshot_without_an_extra_read():
     live = Mock(side_effect=[settled, []])
     assert test_e2e_offline.refreshed_inventory_quotes(live, {'old'}) is settled
     live.assert_called_once_with()
+
+
+def test_reversed_skew_waits_for_orders_created_between_two_fills_to_refresh(monkeypatch):
+    intermediate = orders(['after-first', 'after-second'], ['old-1', 'old-2'])
+    mixed = orders(['after-first', 'after-second'], ['new-1', 'new-2'])
+    refreshed = orders(['final-1', 'final-2'], ['new-1', 'new-2'])
+    live = Mock(side_effect=[intermediate, mixed, refreshed])
+    skew = Mock(side_effect=[dict(state='active', buy_multiplier='0.8', sell_multiplier='1.2')])
+    monkeypatch.setattr(test_e2e_offline.time, 'sleep', lambda _: None)
+    assert test_e2e_offline.wait_reversed_inventory(live, skew, {'old-1', 'old-2'}) is refreshed
+    skew.assert_called_once_with()

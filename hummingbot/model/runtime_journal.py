@@ -234,11 +234,16 @@ def record_spot_entry_fill(fills, pair, order):
     if not trades:
         return  # Legacy holds have no native timestamp.
     stamps = [trade.get('fill_timestamp') if isinstance(trade, dict) else None for trade in trades.values()]
-    if any(type(t) not in (int, float) or not math.isfinite(t) or t <= 0 for t in stamps):
+    for stamp in stamps:
+        record_spot_fill_time(fills, pair, order['trade_type'], stamp)
+
+
+def record_spot_fill_time(fills, pair, side, stamp):
+    """Merge only venue execution clocks, in seconds, into the wallet boundary."""
+    if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
         raise ValueError('Invalid held Spot fill timestamp')
     sides = fills.setdefault(pair, {})
-    side = order['trade_type']
-    sides[side] = max(sides.get(side, 0), max(stamps))
+    sides[side] = max(sides.get(side, 0), stamp)
 
 
 def journal_fill(session, fill):

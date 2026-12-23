@@ -843,9 +843,9 @@ Run `python scripts/test_e2e_offline.py --image hummingbot-cloudrun:okx-followup
 This opt-in test keeps the regular E2E shards unchanged. A first run with the
 usual bounded logs (`20261222-122540-43f9ee`) passed the simulator checks
 but dropped 602 submission rows and could not qualify eight bursts.
-The offline entrypoint now copies quote sends, OPENs and submit spans into a bounded
-queue drained on the watchdog. The ordinary production log limits stay
-unchanged. Counters spanning switches are read once per engine. Replaying
+Those runs used an offline entrypoint that copied quote sends, OPENs and submit spans
+into a bounded queue drained on the watchdog. The [follow-up](#five-phase-follow-up)
+removed that separate stream. Counters spanning switches are read once per engine. Replaying
 two snapshots previously counted six unlinked OPENs instead of four.
 
 The final image ran twice, A `20261222-135751-420570` and B
@@ -985,3 +985,146 @@ The first-write metric requires a single proposal, a single submission
 and no observed rejection or retry. Older rows without a submission count
 remain in the overall replacement sample only. These checks use local
 fixtures and do not measure deployed latency.
+
+
+### Five-phase follow-up
+
+Local verification on 2026-12-23, starting at `0bab5618c`. The Spot and
+Perpetual handoff replays are described in the two sections above.
+
+**Recovery.** Before the change, the service tests could confirm a pair of
+pending Spot fills, restart and lose the wallet boundary. The tests deliberately
+use different recorder, billing and execution times. Both the immediate repair
+and deferred startup path now retain the latest verified execution time per
+pair and side. Segmented proof keeps one clock per pending journal ID in
+private progress across page retries and compares it on the second scan.
+Complete-history proof takes the maximum during its existing reads. Reset
+compares the fresh evidence with Check. An injected audit failure rolls back
+the position and clock together. No extra ledger scan or public clock field
+was added. A legacy incomplete proof missing the required clocks must be
+checked again.
+
+**Diagnostics.** A 270-span burst previously lost 206 completions to the
+64-row snapshot ring before delivery. A separate 256-row backlog retained
+256 and reported the 14 that overflowed. A 160-row burst with a failed
+second write delivered every sequence once after retry. The watchdog splits
+the stream into records up to 24,000 bytes, including sequence bounds, and
+makes a final delivery attempt at shutdown. A permanent sink failure or
+abrupt process death can still lose data. The report detects sequence gaps
+inside an export. It cannot infer an absent prefix or suffix.
+
+**Eligibility.** A two-second inventory restriction formerly added two
+eligible seconds to the session and zero to the rolling window. Both now
+use the same interval and endpoint evidence. The transition to running
+earns no eligibility credit. Missing evidence remains unknown. Pending
+orders can establish eligibility without proving a working quote. Earlier
+session totals are retained as recorded. No risk or coverage threshold
+changed.
+
+**Local regression.** All 17,373 stable cases passed across four partitions
+(6,028 / 327 / 2,295 / 8,723). Combined code coverage was 76.09%.
+OpenAPI verification, 8,759 Cloud Run regression tests and 2,048 generated
+order/wallet sequences passed. The suites overlap. Two additional harness
+tests and a report test added after the stable run passed in targeted runs.
+
+The four simultaneous PostgreSQL jobs hit the local 1,800-second limit
+while sharing Docker with the E2E suite. The logs identified 1,853
+distinct passing cases. The other 946, including the earlier failures,
+passed together on a fresh disposable PostgreSQL 14 instance. Comparing
+the exact test IDs against collection gave 2,799 unique passes, no missing
+cases and no duplicates. This run does not certify CI shard timing.
+
+All 44 offline scenarios passed on the same amd64 manifest
+`sha256:95ee687d2d753165a669deb22325442dba9052bb1dbd67e5375c02829519dfe9`.
+Local runs were `20261223-025707-e5419c`, `20261223-025722-f48757` and
+`20261223-024850-41553b`. A separate image upgrade and rollback from
+`0bab5618c` passed in `20261223-032045-7f173b`. Two initial harness
+failures prompted new assertions. The cold guard check now compares
+persisted recovery events with the first simulated acceptance after
+restart. The inventory check waits for turnover of orders placed between
+the two fills before checking budget and sizing.
+
+**Controller replay.** Five runs of six native ACK cases produced 30
+samples. Fill to send p95 was 12.61 ms, fill and cash ready to send p95
+was 11.05 ms, and fill to OPEN p95 was 13.82 ms. The venue is mocked
+and these measurements omit deployed database and network latency.
+
+**Packaged diagnostics.** The ordinary stream exposed a second problem in
+`20261223-032823-098601`. All 112 orders reached OPEN but only 103 submit
+spans were available. A flush across a profile switch also split a two-order
+burst across two session labels. Replaying the log with the new analyzer
+finds the same nine missing submit spans and correctly groups the burst.
+
+Twenty concurrent orders can have 60 active submit, placement and ACK
+spans. The default active limit is now 64, up from 32. The report joins
+the same revision, owner, generation, process, burst clock, executor, order,
+lane and send time. A session label added at log flush is insufficient to
+split a burst. Each OPEN needs a unique matching submit spanning the write.
+Only the diagnostics capacity changed in the runtime after the full suites.
+The diagnostics image `sha256:b523e7d75ff3869093cca2194935b8d5a499dac32081fb5e803266de9c9cd9c0`
+passed the diagnostics-enabled shutdown scenario (24 created orders, five
+intent batches) and the three runs below. The focused diagnostics retest included
+454 unit tests and 15 PostgreSQL tests.
+
+Each run exercised one through ten Spot levels per side in the unmodified
+service process with diagnostics enabled. B paused 2.2 seconds between
+stimuli, outside each measured interval. A and C issued consecutive
+switches. Each run had 56 dispatched orders on each side, 12 complete
+bursts, zero reported drops and zero internal sequence gaps. In each run,
+one additional BUY attempt was blocked by `market_readiness_blocked` and
+retried. It does not count as a venue dispatch or a first-attempt release.
+
+| Run | Proposal to write BUY p95 / p99 ms | SELL p95 / p99 ms | 10 levels last write / OPEN ms | Worst handoff BUY / SELL ms | Fill receipt to OPEN BUY / SELL ms |
+| --- | --- | --- | --- | --- | --- |
+| A · `20261223-033135-d98339` | 131 / 174 | 232 / 407 | 191 / 237 | 611 / 578 | 413 / 135 |
+| B · `20261223-033221-a52142` | 168 / 186 | 269 / 287 | 204 / 253 | 329 / 430 | 412 / 161 |
+| C · `20261223-033326-1f5fa0` | 515 / 717 | 579 / 660 | 260 / 286 | 698 / 761 | 1,043 / 758 |
+
+The two-second handoff target held on all 27 switches. The 250 ms p95
+and 500 ms p99 write targets were not consistently met. For writes over
+250 ms the summed throttle waits were 630 ms across two orders in A,
+1 ms across five in B and 5,527 ms across 18 in C. Final authorization
+took 20, 643 and 2,536 ms respectively, including 7, 602 and 2,192 ms
+waiting for a slot. These are overlapping per-order durations. Adding
+them together would overstate elapsed time. In C the BUY replacement
+alone waited 615 ms on throttling. The six fills do not establish a tail
+percentile. No venue limit, admission check or warning threshold changed.
+These offline tests cannot establish the deployed 30-minute coverage SLO.
+
+**Partial fill load retest.** The first 60-second probe exceeded the budget
+of 34 balance and position reads. Its ledger shows a balance request after
+each Spot fill and a position request after each Perpetual fill. All fills
+were partial. The simulated wallet and position events carry the same
+millisecond as the execution, without a matching position trade ID.
+The account progress listener requested signed evidence even when no
+level needed to open or retire. The budget assertion alone could not
+attribute these reads to Dashboard traffic.
+
+Four failing tests reproduced the extra requests across both markets and
+sides. The observer now checks incoming evidence without initiating reads
+for a resting partial. The fill still fences admission immediately. A
+handoff, new entry or waiting dispatch requests signed proof when needed.
+Further observations keep the existing retry path until proof arrives.
+
+| Local probe | Admin reads | Fills | Exchange account reads | Admin p95 / p99 ms | Unexpected errors |
+| --- | --- | --- | --- | --- | --- |
+| Before · `20261223-033539-f22cd6` | 1,200 | 60 | 61 | 103.59 / 194.54 | 0 |
+| After · `20261223-034201-b7a94f` | 1,200 | 60 | 12 | 104.69 / 232.67 | 0 |
+
+Both probes used two CPUs, the same simulator and 15 fills per market and
+side. The second passed all probe budgets on
+`sha256:47c85a894f905f626975e8408b6300ca266b3d83b8e80c05319d6dff064588b4`.
+The 80% reduction concerns exchange reads only. The pair does not show
+lower HTTP latency or establish soak performance. The final change passed
+3,604 focused tests across account observations, admission and handoff.
+
+On that last build, 56 PostgreSQL handoff, Recovery store and service
+tests passed. Packaged retests passed for initial position restart
+(`20261223-034412-3b1448`), inventory skew (`20261223-034528-a71ee1`),
+V2 Perpetual (`20261223-034700-a21947`) and spaced Spot timing
+(`20261223-034832-767804`). The latter recorded 112 dispatches, 112
+OPENs, one blocked attempt, zero drops and zero sequence gaps. BUY and
+SELL proposal-to-write p95 were 154 and 232 ms respectively. The last
+OPEN at ten levels took 301 ms. The slowest full ladder handoff took
+656 ms. This is a single spaced run. The continuous-switch results above
+remain relevant. The complete regression matrix predates this last change.

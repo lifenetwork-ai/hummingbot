@@ -52,6 +52,7 @@ from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.position import Position
 from hummingbot.model.recovery_proof import RecoveryProofFill
+from hummingbot.model.runtime_journal import RuntimeCheckpoint, record_spot_fill_time
 from hummingbot.model.trade_fill import TradeFill
 
 TECHNICAL_ACTIONS = ('recovery_check', 'recovery_reset')
@@ -639,6 +640,29 @@ class RecoveryStore:
             if set(proved) != {(scan, order_id, trade_id) for scan in (0, 1) for order_id, trade_id in keys}:
                 _conflict('recovery_pending_fills_unproven')
 
+    @staticmethod
+    def _verified_spot_times(receipt, snapshot, verification):
+        """Use the locked two-pass receipt for pending transfers, never TradeFill.timestamp."""
+        if snapshot.get('mode') != 'verified_checkpoint':
+            return verification.pop('_spot_entry_fills', {})
+        result = {}
+        for item in snapshot.get('pending_fill_transfers', ()):
+            clocks = receipt['result']['_private']['proof']['pending_fill_times_ms']
+            side = item['executor']['custom_info']['held_position_orders'][0]['trade_type']
+            for fill in item['fills']:
+                record_spot_fill_time(result, item['pair'], side, clocks[str(fill['journal_id'])] / 1000)
+        return result
+
+    @staticmethod
+    def _merge_spot_times(checkpoint, times):
+        if not times:
+            return
+        current = deepcopy(checkpoint.payload.get('spot_entry_fills', {}))
+        for pair, sides in times.items():
+            for side, stamp in sides.items():
+                record_spot_fill_time(current, pair, side, stamp)
+        checkpoint.payload = {**checkpoint.payload, 'spot_entry_fills': current}
+
     @contextmanager
     def _read_for_finalization(self, transaction, snapshot):
         # The caller keeps the transaction open after validation. Financial
@@ -682,6 +706,11 @@ class RecoveryStore:
                     validate_changes(snapshot, verification.get('terminal_order_changes', []))
                     self._verified_uncertain_change(snapshot, verification)
             private = {**row['result']['_private'], 'fingerprint': fingerprint(snapshot)}
+            verification = dict(verification)
+            if not blockers:
+                private['spot_entry_fills'] = self._verified_spot_times(receipt, snapshot, verification)
+            else:
+                verification.pop('_spot_entry_fills', None)
             if checkpoint and not blockers:
                 coverage = snapshot['checkpoint']
                 private['checked_fill_coverage'] = dict(ledger_hash=snapshot['ledger_hash'], checkpoint={
@@ -761,7 +790,18 @@ class RecoveryStore:
                         or fill_ids(snapshot) != (check['result'].get('verification') or {}).get('pending_fill_ids', [])):
                     _conflict('recovery_state_changed')
                 self._complete_segmented_proof(connection, receipt, snapshot, verification)
+                verification = dict(verification)
+                spot_times = self._verified_spot_times(receipt, snapshot, verification)
+                if spot_times != check['result']['_private'].get('spot_entry_fills', {}):
+                    _conflict('recovery_exchange_changed')
+            from sqlalchemy.orm import Session
+
             if snapshot.get('uncertain_order') or snapshot.get('uncertain_orders'):
+                if spot_times:
+                    # Preserve the fence without advancing the unapplied journal.
+                    with Session(bind=connection) as session:
+                        self._merge_spot_times(session.get(RuntimeCheckpoint, state['config_file_path']), spot_times)
+                        session.flush()
                 self._finish_uncertain_reset(connection, state, row, snapshot, verification, check, actor)
                 owner.check_owner()
                 return True
@@ -803,16 +843,15 @@ class RecoveryStore:
             # This is an operator-confirmed, complete venue/financial proof. It
             # may establish the first incremental baseline; ordinary Start may
             # never certify a pre-existing ledger in its place.
-            from sqlalchemy.orm import Session
             if state['config_type'] == 'mm-session' and state['config_file_path']:
                 with Session(bind=connection) as session:
                     if snapshot.get('mode') == 'verified_checkpoint':
                         if plan != snapshot.get('pending_fill_plan', []) or verification.get('scope') != 'verified_checkpoint':
                             _conflict('recovery_state_changed')
                         from hummingbot.model.recovery_pending_fills import apply as apply_pending_fills
-                        from hummingbot.model.runtime_journal import RuntimeCheckpoint
                         checkpoint = session.get(RuntimeCheckpoint, state['config_file_path'])
                         apply_pending_fills(session, checkpoint, snapshot, row['id'])
+                        self._merge_spot_times(checkpoint, spot_times)
                         checkpoint.payload = {**checkpoint.payload, 'recovery_anchor': dict(
                             operation_id=row['id'], journal_watermark=checkpoint.watermark,
                             prefix_unjournaled_fills=snapshot['checkpoint']['prefix_unjournaled_fills'],
@@ -821,7 +860,7 @@ class RecoveryStore:
                         session.flush()
                         anchor = checkpoint.payload['recovery_anchor']
                     else:
-                        anchor = self._bind_runtime_baseline(session, state, row, snapshot, verification=verification)
+                        anchor = self._bind_runtime_baseline(session, state, row, snapshot, verification=verification, spot_times=spot_times)
                     verification = {**verification, 'recovery_anchor': anchor}
             recovered_cause = halt_cause(state['recovery_state'])
             recovery = deepcopy(state['recovery_state'])
@@ -897,9 +936,8 @@ class RecoveryStore:
         state['recovery_state'] = recovery
         self._finish(connection, state, row, result, actor, control_version=state['control_version'] + 1)
 
-    def _bind_runtime_baseline(self, session, state, row, snapshot, *, verification=None):
+    def _bind_runtime_baseline(self, session, state, row, snapshot, *, verification=None, spot_times=None):
         from hummingbot.model.runtime_journal import (
-            RuntimeCheckpoint,
             RuntimeJournal,
             SubmissionAttempt,
             binding_hash,
@@ -924,6 +962,8 @@ class RecoveryStore:
                                                        prefix_unjournaled_fills=unjournaled,
                                                        verified_at_ms=int(snapshot['state']['database_now'].timestamp() * 1000),
                                                        venue_heads=(verification or {}).get('venue_heads'))})
+        if spot_times:
+            values['payload']['spot_entry_fills'] = spot_times
         if checkpoint is None:
             session.add(RuntimeCheckpoint(config_file_path=state['config_file_path'], **values))
         else:

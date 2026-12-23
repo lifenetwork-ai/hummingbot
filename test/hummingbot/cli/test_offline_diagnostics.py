@@ -166,3 +166,16 @@ def test_expected_guard_wait_submits_idempotent_intent_without_waiting_for_runni
     assert receipt['id'] == 'pending-start'
     assert len(calls) == 2 and calls[0] == calls[1] and 'wait' not in calls[0]
     poll.assert_not_called()
+
+
+def test_cold_guard_proof_survives_late_observer_and_checks_every_new_order():
+    event = dict(current=dict(guard_reason='guard_recovering'), diagnostics=dict(recovery_started_at=1000.123))
+    first = dict(clOrdId='first', cTime='1003123')
+    verify = test_e2e_offline.verify_cold_guard_delay
+    verify([event], [first], 3)
+    with pytest.raises(AssertionError):
+        verify([], [first], 3)
+    with pytest.raises(AssertionError):
+        verify([event], [], 3)
+    with pytest.raises(AssertionError):
+        verify([event], [first, dict(clOrdId='early', cTime='1003122')], 3)

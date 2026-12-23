@@ -59,7 +59,7 @@ def eligibility(observation, *, now, running):
 
 def eligibility_evidence(observation, *, now, running):
     """Return the coverage state and a safe reason if the evidence is incomplete."""
-    if not running or not observation.get('valid') or observation.get('slo_scope_valid') is not True:
+    if running is not True or observation.get('valid') is not True or observation.get('slo_scope_valid') is not True:
         return 'unknown', 'scope_unavailable'
     proposal = observation.get('proposal')
     if not isinstance(proposal, dict):
@@ -85,14 +85,18 @@ def eligibility_evidence(observation, *, now, running):
     for group in GROUPS:
         if any(RESTRICTIONS.get(code) == group for code in codes):
             return group, None
-    if not observation.get('eligible') or observation.get('session_admitted') is not True:
+    if observation.get('eligible') is not True or observation.get('session_admitted') is not True:
         return 'unknown', 'not_admitted'
+    counts = proposal.get('proposed')
+    pending_orders = observation.get('pending_orders')
     for side, ids in (('BUY', 'bid_ids'), ('SELL', 'ask_ids')):
-        pending = (observation.get('pending_orders') or {}).get(side) or {}
-        proposed = (proposal.get('proposed') or {}).get(side, 0)
-        funded = (bool(observation.get(ids)) or isinstance(proposed, int) and proposed > 0
-                  or any(isinstance(pending.get(key), int) and pending[key] > 0
-                         for key in ('submission_pending', 'cancel_confirmation')))
+        pending = pending_orders.get(side) if isinstance(pending_orders, dict) else None
+        proposed = counts.get(side) if isinstance(counts, dict) else None
+        working = observation.get(ids)
+        funded = (isinstance(working, (list, tuple)) and any(isinstance(item, str) and item for item in working)
+                  or type(proposed) is int and proposed > 0
+                  or isinstance(pending, dict) and any(
+                      type(pending.get(key)) is int and pending[key] > 0 for key in ('submission_pending', 'cancel_confirmation')))
         if not funded:
             return 'unknown', 'buy_evidence_missing' if side == 'BUY' else 'sell_evidence_missing'
     return 'eligible', None

@@ -45,16 +45,21 @@ class EntryFillEvidence(NamedTuple):
         trade = max(self.trade_id, other.trade_id) if self.trade_id and other.trade_id else None
         return EntryFillEvidence(max(self.timestamp, other.timestamp), max(self.received_ns, other.received_ns), trade)
 
-    def wait(self, connector, name, pair, side, now, max_age, connectors):
+    def wait(self, connector, name, pair, side, now, max_age, connectors, *, observe_only=False):
         if not self.valid_time():
             return 'timestamp'
+        pending = _pending(connector)
+        current = pending.get((pair, side))
+        if current and not observe_only:
+            current.requested = True
+        # A resting partial needs a fence immediately. Only a blocked admission,
+        # handoff or dispatch waiter needs signed I/O and its bounded retries.
+        request = not observe_only or (current and (current.requested or current.released is not None))
         try:
-            reason = self._account_wait(connector, name, pair, side, now, max_age, connectors)
+            reason = self._account_wait(connector, name, pair, side, now, max_age, connectors, request)
         except (ValueError, ArithmeticError, AttributeError, TypeError):
             return 'account'
         if reason is None:
-            pending = _pending(connector)
-            current = pending.get((pair, side))
             if current and current.evidence == self:
                 _release(pending, pair, side)
             # A later SELL can leave a signed zero in place of the
@@ -69,20 +74,20 @@ class EntryFillEvidence(NamedTuple):
     def precedes(self, other):
         return self.valid_time() and other.valid_time() and _venue_ms(self.timestamp) < _venue_ms(other.timestamp)
 
-    def _account_wait(self, connector, name, pair, side, now, max_age, connectors):
+    def _account_wait(self, connector, name, pair, side, now, max_age, connectors, request):
         if name == 'okx':
             reason = BalanceVerifier.spot_fill_wait(connector, pair, side, self.timestamp, self.received_ns,
                                                     now, max_age, connectors=connectors)
             update = getattr(connector, 'request_fill_confirmation' if reason else 'resolve_fill_confirmation', None)
-            if self.received_ns > 0 and callable(update):
+            if (not reason or request) and self.received_ns > 0 and callable(update):
                 update(self.received_ns, scope=(pair, side, self.timestamp))
             return reason
         leg = PositionSide.LONG if side == TradeType.BUY else PositionSide.SHORT
         if BalanceVerifier.position_covers_fill(connector, pair, leg, *self, now, max_age):
             return None
-        request = getattr(connector, 'request_fill_confirmation', None)
-        if self.received_ns > 0 and callable(request):
-            request(self.received_ns)
+        update = getattr(connector, 'request_fill_confirmation', None)
+        if request and self.received_ns > 0 and callable(update):
+            update(self.received_ns)
         return 'position'
 
 
@@ -90,6 +95,7 @@ class EntryFillEvidence(NamedTuple):
 class _PendingEntry:
     evidence: EntryFillEvidence
     released: asyncio.Event | None = None
+    requested: bool = False
 
 
 def _pending(connector):
@@ -137,11 +143,11 @@ def refresh_entry_fills(connector, name, pair, now, max_age, connectors):
     if not pending:
         return False
     before = len(pending)
-    waiting = entry_fill_wait(connector, name, pair, None, now, max_age, connectors)
+    waiting = entry_fill_wait(connector, name, pair, None, now, max_age, connectors, observe_only=True)
     return len(pending) < before and (name == 'okx' or not waiting)
 
 
-def entry_fill_wait(connector, name, pair, side, now, max_age, connectors):
+def entry_fill_wait(connector, name, pair, side, now, max_age, connectors, *, observe_only=False):
     """Block only new risk. Spot spends on the filled side, hedge legs share a gross cap."""
     pending = _pending(connector)
     if not pending:
@@ -156,7 +162,7 @@ def entry_fill_wait(connector, name, pair, side, now, max_age, connectors):
     for direction in directions:
         current = pending.get((pair, direction))
         if current is not None:
-            current.evidence.wait(connector, name, pair, direction, now, max_age, connectors)
+            current.evidence.wait(connector, name, pair, direction, now, max_age, connectors, observe_only=observe_only)
         if name == 'okx' and side == direction:
             return (pair, side) in pending
     return any((pair, direction) in pending for direction in _directions(name, side))
