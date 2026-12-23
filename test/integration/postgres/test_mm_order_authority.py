@@ -1,5 +1,4 @@
 """Exercise controller withdrawal and OKX order terms through the durable send gate."""
-import asyncio
 import time
 from dataclasses import replace
 from decimal import Decimal
@@ -496,11 +495,30 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
     asset = quote if side == TradeType.BUY else base
     amounts = {quote: 10000, base: 500}
     stamp = int(time.time() * 1000) - 1000
-    blocked = asyncio.Event()
+    wallet_waits = []
     turns = []
     acquire = owned.recorder.order_writes.acquire
     reads = []
     read_authority = owned.owner._read_order_authority
+
+    def reply_on_wait(event, reply):
+        # Deliver the simulated reply when admission reaches this exact proof.
+        # A separate driver task can miss the shared wallet deadline and then
+        # mask the admission result with its own timeout during teardown.
+        wait = event.wait
+
+        async def observe_wait():
+            assert not event.is_set()
+            assert not owned.owner.submission_admission.locked() and not owned.owner.order_write_scope().locked()
+            assert order.client_order_id not in owned.owner.sent_intents
+            transport.call.assert_not_awaited()
+            wallet_waits.append(event)
+            await reply()
+            if outcome != 'timeout':
+                assert event.is_set()
+            return await wait()
+
+        monkeypatch.setattr(event, 'wait', observe_wait)
 
     async def dispute_again():
         # A second conflict arrives after the first signed reply, either
@@ -508,21 +526,15 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
         await private_account_update(wallet, dict(uTime=str(stamp + 130), details=[cash(asset, 1, stamp + 100)]))
         use_wallet(connector, wallet)
         second, = okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
-        wait = second.wait
 
         async def confirm_again():
-            assert not owned.owner.submission_admission.locked()
-            assert not owned.owner.order_write_scope().locked()
             assert len(reads) == int(arrival == 'in_read')
-            assert order.client_order_id not in owned.owner.sent_intents
-            transport.call.assert_not_awaited()
             if outcome == 'queued_again_insufficient':
                 amounts[asset] = 0
             await read_wallet(wallet, stamp + 200, *(cash(k, v, stamp + 200) for k, v in amounts.items()))
             use_wallet(connector, wallet)
-            return await wait()
 
-        monkeypatch.setattr(second, 'wait', confirm_again)
+        reply_on_wait(second, confirm_again)
 
     async def count_read(*args, **kwargs):
         reads.append(kwargs.get('client_id'))
@@ -547,12 +559,8 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
         rest._auth = SimpleNamespace(rest_authenticate=expired)
 
     async def confirm():
-        await blocked.wait()
-        assert not owned.owner.submission_admission.locked() and not owned.owner.order_write_scope().locked()
-        assert order.client_order_id not in owned.owner.sent_intents
         assert (order.client_order_id in owned.owner.active_intents) == (stage == 'final')
         assert spot_create_before_send(connector, order, entry)
-        transport.call.assert_not_awaited()
         if outcome == 'timeout':
             return
         if outcome == 'stopped':
@@ -572,20 +580,14 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
             await private_account_update(wallet, dict(uTime=str(stamp + 120), details=[cash(other, 1, stamp + 100)]))
             use_wallet(connector, wallet)
             sibling, = okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
-            waiting = asyncio.Event()
-            wait = sibling.wait
 
-            async def observe_sibling():
-                waiting.set()
-                await wait()
+            async def confirm_sibling():
+                if outcome == 'sibling_insufficient':
+                    amounts[asset] = 0
+                await read_wallet(wallet, stamp + 200, *(cash(k, v, stamp + 200) for k, v in amounts.items()))
+                use_wallet(connector, wallet)
 
-            monkeypatch.setattr(sibling, 'wait', observe_sibling)
-            await asyncio.wait_for(waiting.wait(), 1)
-            assert not owned.owner.submission_admission.locked() and not owned.owner.order_write_scope().locked()
-            transport.call.assert_not_awaited()
-            if outcome == 'sibling_insufficient':
-                amounts[asset] = 0
-            await read_wallet(wallet, stamp + 200, *(cash(k, v, stamp + 200) for k, v in amounts.items()))
+            reply_on_wait(sibling, confirm_sibling)
         use_wallet(connector, wallet)
 
     async def submit():
@@ -609,20 +611,10 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
         if arrival != 'queued':
             use_wallet(connector, wallet)
         event, = okx_account_observations.pending_wallet_rechecks(wallet, order.trading_pair)
-        wait = event.wait
-
-        async def observe_wait():
-            blocked.set()
-            return await wait()
-
-        monkeypatch.setattr(event, 'wait', observe_wait)
-        confirmation = asyncio.create_task(confirm())
-        try:
-            if stage == 'intent':
-                await owned.owner.admit_order(connector, order)
-            await send(rest, data)
-        finally:
-            await asyncio.wait_for(confirmation, 1)
+        reply_on_wait(event, confirm)
+        if stage == 'intent':
+            await owned.owner.admit_order(connector, order)
+        await send(rest, data)
 
     with session_order_scope(entry.mm_session_id, entry.mm_generation, level_id=entry.level_id,
                              executor=entry.model_dump(mode='json')):
@@ -647,6 +639,8 @@ def test_unsent_spot_quote_rechecks_signed_wallet_before_admission(owned, stage,
                 assert f'gate={stage} wallet_pending={pending}' in str(rejection.value)
             transport.call.assert_not_awaited()
             assert order.client_order_id not in owned.owner.sent_intents
+        expected_waits = 2 if outcome.startswith(('sibling_', 'queued_again')) else 1
+        assert len(wallet_waits) == len(set(wallet_waits)) == expected_waits
 
 
 @pytest.mark.parametrize('venue', ['okx', 'okx_perpetual'])

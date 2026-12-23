@@ -94,6 +94,35 @@ async def test_terminal_wait_shares_wallet_deadline_and_records_separate_timing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('confirm_sibling', [True, False])
+async def test_wallet_wait_follows_a_new_currency_dispute_until_confirmation_or_deadline(monkeypatch, confirm_sibling):
+    first, sibling = asyncio.Event(), asyncio.Event()
+    pending = (first,)
+    wallet = _WalletWait('admission_wallet_wait_ms', lambda: pending)
+    # Drive expiry explicitly so a scheduler pause cannot choose the outcome.
+    timer = asyncio.Timeout(None)
+    timeout_at = Mock(return_value=timer)
+    monkeypatch.setattr(asyncio, 'timeout_at', timeout_at)
+    task = asyncio.create_task(wallet.wait(pending))
+    try:
+        await asyncio.sleep(0)
+        assert not task.done()
+        first.set()
+        pending = (sibling,)
+        await asyncio.sleep(0)
+        assert not task.done()
+        if confirm_sibling:
+            sibling.set()
+        else:
+            timer.reschedule(0)
+        assert await asyncio.wait_for(task, 2) is confirm_sibling
+        timeout_at.assert_called_once_with(wallet.deadline)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_wallet_disputes_share_one_wait_budget(monkeypatch):
     first, second = asyncio.Event(), asyncio.Event()
     first.set()
