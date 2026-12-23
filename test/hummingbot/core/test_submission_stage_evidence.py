@@ -955,3 +955,37 @@ def test_default_capacity_traces_nested_work_for_twenty_concurrent_orders():
     tracer._publish_submissions(10_000_000_000)
     assert tracer.dropped_spans == 0
     assert sum(len(row['completed']) for row in records) == 60
+
+
+def test_long_requote_wait_history_survives_warning_chunking():
+    records = []
+    tracer = EngineDiagnostics(emit=records.append)
+    timings = {}
+    for field in ('proposal_waits', 'retry_waits'):
+        for i in range(18):
+            reason = 'account_balance_unavailable' if i % 2 else 'spot_outflow_reconciling'
+            tracer._record_proposal_wait(timings, 10**15 + i * 100, reason, field=field)
+            tracer._record_proposal_wait(timings, 10**15 + i * 100 + 10, reason, field=field)
+        assert len(timings[field]) == 18
+        assert timings[field][0]['last_observed_at_ns'] == 10**15 + 10
+    rows = [dict(timings, order=str(i)) for i in range(8)]
+    assert tracer._deliver(dict(event='spot_buy_replacement_slow', replacements=rows, pending=rows,
+                                pending_count=10, dropped=3))
+    for field in ('pending', 'replacements'):
+        assert [row for record in records for row in record[field]] == rows
+    assert sum(record['dropped'] for record in records) == 3
+    assert sum(record['pending_count'] for record in records) == 10
+    assert max(len(json.dumps(record).encode()) for record in records) <= 24000
+    records.clear()
+    assert tracer._deliver(dict(event='spot_buy_replacement_blocked', pending=rows, pending_count=10))
+    assert [row for record in records for row in record['pending']] == rows
+    assert sum(record['pending_count'] for record in records) == 10
+    records.clear()
+    assert tracer._deliver(dict(event='engine_loop_stall', heartbeat_ns=123, submission_recent=rows))
+    assert records[0]['heartbeat_ns'] == 123 and records[0]['truncated']
+    assert len(json.dumps(records[0]).encode()) <= 24000
+    for i in range(80):
+        tracer._record_proposal_wait(timings, 10**16 + i, f'wait_{i}')
+    assert len(timings['proposal_waits']) + timings['proposal_waits_dropped'] == 98
+    assert timings['proposal_waits'][0]['at_ns'] == 10**15
+    assert timings['proposal_waits'][-1]['reason_code'] == 'wait_79'

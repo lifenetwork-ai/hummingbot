@@ -84,6 +84,7 @@ _RECORDER_WRITE_TYPES = frozenset({'intent', 'final_authority', 'transport_recei
                                    'tracker_update', 'outflow_terminal_proof', 'fill', 'position_checkpoint',
                                    'session_update', 'order_failure', 'other_write'})
 _QUOTE_LIMIT = 64
+_QUOTE_WAIT_LIMIT = 24
 _QUOTE_LINK_TTL_NS = 120_000_000_000
 _QUOTE_SLOW_NS = 1_000_000_000
 _QUOTE_PENDING_WARNING_NS = 5_000_000_000
@@ -407,7 +408,8 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
 
 
 def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, stages=None, retention_denial=None,
-                             retention_detail=None, wallet_fault_cause=None, policy_reasons=None):
+                             retention_detail=None, wallet_fault_cause=None, policy_reasons=None,
+                             wallet_wait_ms=None, wallet_last_frame_age_ms=None):
     """Correlate a withdrawal decision with quote traces, never an exchange ACK."""
     if not actions or config.connector_name != 'okx' or not config.runtime_config_managed:
         return
@@ -446,6 +448,7 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
             extra=dict(event='mm_spot_withdrawal', reason_code=reason, order_count=len(selected),
                        scope='selected_executors' if withdrawals is not None and not retention_denial else 'controller',
                        retention_denial=retention_denial, retention_detail=retention_detail, wallet_fault_cause=wallet_fault_cause,
+                       wallet_wait_ms=wallet_wait_ms, wallet_last_frame_age_ms=wallet_last_frame_age_ms,
                        withdrawal_reasons=','.join(causes) or None,
                        withdrawal_policy=','.join(policy_reasons.get(key, 'other') for key in refs) if policy_reasons else None,
                        withdrawal_stages=','.join(stages.get(key, 'other') for key in refs) if stages else None))
@@ -821,8 +824,8 @@ class EngineDiagnostics:
         if history and history[-1]['reason_code'] == reason:
             timings[field] = (*history[:-1], dict(history[-1], last_observed_at_ns=now))
             return
-        if len(history) == 4:
-            history = (*history[:1], *history[-2:])
+        if len(history) == _QUOTE_WAIT_LIMIT:
+            history = (*history[:1], *history[2:])
             dropped = field + '_dropped'
             timings[dropped] = timings.get(dropped, 0) + 1
         timings[field] = (*history, dict(at_ns=now, reason_code=reason))
@@ -1116,13 +1119,24 @@ class EngineDiagnostics:
             return False
         try:
             if len(json.dumps(payload).encode()) > 24000:
-                if (payload['event'] in ('spot_buy_replacement_slow', 'spot_sell_replacement_slow')
-                        and payload.get('replacements') and payload.get('pending')):
-                    # Each quote list is bounded independently. Keep both when
-                    # their combined timing evidence exceeds the log limit.
-                    replacements = self._deliver(dict(payload, pending=[], pending_count=0))
-                    pending = self._deliver(dict(payload, replacements=[], dropped=0))
-                    return replacements and pending
+                if payload['event'] in ('spot_buy_replacement_slow', 'spot_sell_replacement_slow',
+                                        'spot_buy_replacement_blocked'):
+                    if payload.get('replacements') and payload.get('pending'):
+                        replacements = self._deliver(dict(payload, pending=[], pending_count=0))
+                        pending = self._deliver(dict(payload, replacements=[], dropped=0))
+                        return replacements and pending
+                    # Longer wait histories can exceed the limit even with
+                    # only one list present. Count totals on its first part.
+                    field = 'replacements' if payload.get('replacements') else 'pending'
+                    rows = payload.get(field, ())
+                    if len(rows) > 1:
+                        mid = len(rows) // 2
+                        left = self._deliver({**payload, field: rows[:mid]})
+                        suffix = {**payload, field: rows[mid:], 'pending_count': 0}
+                        if 'dropped' in suffix:
+                            suffix['dropped'] = 0
+                        right = self._deliver(suffix)
+                        return left and right
                 payload['recent'] = payload.get('recent', [])[-16:]
                 payload['active'] = payload.get('active', [])[:8]
                 payload['stacks'] = payload.get('stacks', [])[:1]
@@ -1131,6 +1145,10 @@ class EngineDiagnostics:
             if len(json.dumps(payload).encode()) > 24000:
                 payload['shutdown_recent'] = payload.get('shutdown_recent', [])[-8:]
                 payload['slow'] = payload.get('slow', [])[-4:]
+                # Auxiliary copies of long quote histories must not displace
+                # the stall itself. The submission stream has its own batches.
+                while payload.get('submission_recent') and len(json.dumps(payload).encode()) > 24000:
+                    payload['submission_recent'] = payload['submission_recent'][1:]
             if len(json.dumps(payload).encode()) <= 24000:
                 self.emit(payload)
                 return True

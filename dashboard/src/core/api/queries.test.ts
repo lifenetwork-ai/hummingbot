@@ -41,6 +41,17 @@ describe('read and polling policies', () => {
 })
 
 describe('mutation/receipt cache dependencies', () => {
+  it('expires version-bound Spot outflow reviews after confirmation or a control change', async () => {
+    const client = createDashboardQueryClient()
+    try {
+      for (const operation of ['confirmSpotOutflowLimit', 'submitCommand'] as const) {
+        const keys = ['reviewSpotOutflowLimit', 'getRuntimeStatus', 'getAdminAudit'].map((read) => ['admin', read, {}])
+        for (const key of keys) client.setQueryData(key, {})
+        await invalidateAfterMutation(client, operation)
+        for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(true)
+      }
+    } finally { client.clear() }
+  })
   it.each<WriteOperation>(['submitCommand', 'setExchangeCredentials', 'disconnectExchangeCredentials',
     'repairCleanupCredentials', 'retryCredentialCleanup', 'requestReconciliation', 'adminLogin',
     'addAdminAccount', 'changeAdminAccount', 'checkRecovery', 'resetRecovery',

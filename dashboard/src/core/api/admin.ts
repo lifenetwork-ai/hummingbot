@@ -39,6 +39,8 @@ export const adminOperations = {
   getDrawdownRearm: ['GET', '/risk/drawdown'],
   checkDrawdownRearm: ['POST', '/risk/drawdown/check'],
   confirmDrawdownRearm: ['POST', '/risk/drawdown/rearm'],
+  reviewSpotOutflowLimit: ['GET', '/risk/spot-outflow'],
+  confirmSpotOutflowLimit: ['POST', '/risk/spot-outflow/confirm'],
   listReferencePairs: ['GET', '/reference-pairs'],
   listSessions: ['GET', '/sessions'],
   getSessionConfiguration: ['GET', '/sessions/{session_id}/configuration'],

@@ -23,6 +23,7 @@ from hummingbot.core.order_submission_guard import (
     SpotOutflowBlocked,
     SpotOutflowPending,
     SubmissionBlocked,
+    matches_quote_scope,
     spot_create_awaiting_ack,
     spot_create_stage,
 )
@@ -487,7 +488,7 @@ class SpotOutflowGuard:
 
     def retained_buy_cost(self, connector, orders, scope, buy_notional, *, local_entries=None,
                           retired_buys=None, inventory_headroom=None):
-        """Read-only upper bound for existing ACKs. This never admits or reserves an order."""
+        """Read-only cost of resident orders. Never admit, acknowledge or reserve an order here."""
         projection = self.projection
         if (not orders or projection is None or self.reason_code or self.initializing or self.terminal_failures
                 or self.pending or self.pending_overflow or self._clock_unverified or projection.reason()
@@ -496,8 +497,8 @@ class SpotOutflowGuard:
         remaining = buy_notional
         local_cost = ZERO
         seen = set()
-        acknowledged = False
-        # Preview and dispatch stay blocked. Only the existing ACKs can wait.
+        has_live_exposure = False
+        # Preview and dispatch stay blocked during reconciliation.
         if self.terminal_pending:
             canceled = self._reserved_cancellations(connector, retired_buys, inventory_headroom)
             if canceled is None:
@@ -519,7 +520,12 @@ class SpotOutflowGuard:
             hold = projection.reservations.get(key)
             entry = local_entries.get(key) if local_entries else None
             if entry is not None:
-                if spot_create_stage(connector, order, *scope, entry=entry) not in ('before_send', 'recording_send'):
+                stage = spot_create_stage(connector, order, *scope, entry=entry)
+                if stage == 'awaiting_ack' and matches_quote_scope(order, entry, scope):
+                    # The first order on a ladder need not have an OPEN peer.
+                    # It must itself have a registered, fee-inclusive hold below.
+                    has_live_exposure = True
+                elif stage not in ('before_send', 'recording_send'):
                     return None
                 if key not in self.owner.active_intents:
                     # No durable hold yet. Replace only this local principal
@@ -538,7 +544,7 @@ class SpotOutflowGuard:
                 if (not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
                         or not self._creation_matches(order, scope)):
                     return None
-                acknowledged |= order.current_state == OrderState.OPEN
+                has_live_exposure |= order.current_state == OrderState.OPEN
             elif (order.current_state != OrderState.PENDING_CREATE or key in self._recorded_creations
                   or (entry is None and not spot_create_awaiting_ack(connector, order, *scope))):
                 return None
@@ -546,7 +552,7 @@ class SpotOutflowGuard:
                 remaining -= hold.amount * hold.price
         # The projection already charges fees and all live BUY reservations.
         # Also charge any unmatched proposal budget while it drains.
-        return projection.covered_reservation(remaining + local_cost) if acknowledged and remaining >= ZERO else None
+        return projection.covered_reservation(remaining + local_cost) if has_live_exposure and remaining >= ZERO else None
 
     def mark_terminal_pending(self, client_id):
         first = not self.terminal_pending

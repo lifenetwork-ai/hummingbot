@@ -76,8 +76,9 @@ orders during development. Connected verification is read-only on Demo.
   stream on the offline watchdog. Verify 112 OPENs per run, both replacement
   fills and all nine switches twice. See [ladder measurements](../../reports/performance/mm-okx-runtime-evidence.md#spot-ladder-and-replacement-verification).
 - [ ] Qualify every deployed step with a complete submission stream and matching
-  market, pair, side and level. The Demo export only contained warnings
-  and errors. Use step events to isolate comparable windows.
+  market, pair, side and level. The [00574-dvg export](../../reports/performance/mm-okx-runtime-evidence.md#timing-evidence-and-limits)
+  contained zero submission batches. The default sink filters INFO for
+  Demo. Verify the stream before comparing steps.
 - [x] Trace a full Spot fill from tracker receipt through persistence,
   proposal, intent commit, final permission, aiohttp header callback, ACK
   observation and durable OPEN. Keep the original slow-warning clock.
@@ -167,6 +168,11 @@ and the [Perpetual connector](../../hummingbot/connector/derivative/okx_perpetua
   retention expiry and time to resume. Coalesce redundant reads only if
   reproduced. A change during an in-flight read must still get a fresh check
   within the original deadline. Preserve evidence for genuine deficits.
+- [x] **Local regression.** Retain funded, level-bound Spot orders during
+  transport without releasing reservations or authorizing new risk. Verify
+  repeated USDT frames, simultaneous BTC changes, Stop, expiry and late fills.
+  Compare the [36 local cases](../../reports/performance/mm-okx-runtime-evidence.md#local-follow-up-to-the-00574-dvg-withdrawals)
+  separately from the deployed coverage target.
 - [x] **Local regression.** Preserve the account check for a filled entry
   across executor retirement, temporary revocation and profile replacement.
   Replay delayed wallet updates after a committed Spot hold, verify both
@@ -344,8 +350,10 @@ See [Phase 5 evidence](../../reports/performance/mm-okx-runtime-evidence.md#phas
   API history. See [rollout evidence](../../reports/performance/mm-okx-runtime-evidence.md#dev-rollout-and-follow-up-on-2026-12-22).
 - [ ] Compare full 30-minute windows with matching profiles and activity.
   Require actual fills and switches to qualify their respective paths.
-  The [latest Demo windows](../../reports/performance/mm-okx-runtime-evidence.md#additional-demo-windows-on-00568-bbz)
-  had different steps and fill mixes. Conditional coverage was below 99%.
+  The [earlier Demo windows](../../reports/performance/mm-okx-runtime-evidence.md#additional-demo-windows-on-00568-bbz)
+  and [00574-dvg](../../reports/performance/mm-okx-runtime-evidence.md#demo-random-rotation-on-00574-dvg)
+  had different steps and fill mixes. The latest window had 66 fills,
+  two profile changes and 97.69% eligible coverage against a 99% target.
   Demo results do not qualify Live.
 
 **Conditional rollback procedure**

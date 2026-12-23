@@ -29,9 +29,11 @@ from hummingbot.core.admission_snapshot import current_balance_samples
 class SpotRetentionDenied(ValueError):
     """Fixed reason for rejecting the entire reservation, without wallet amounts."""
 
-    def __init__(self, reason, *, wallet_fault_cause=None):
+    def __init__(self, reason, *, wallet_fault_cause=None, fault=None, now_ns=None):
         super().__init__(reason)
         self.wallet_fault_cause = wallet_fault_cause
+        self.wait_ms = (now_ns - fault.retention_started_ns) // 1_000_000 if fault is not None else None
+        self.frame_age_ms = (now_ns - fault.received_ns) // 1_000_000 if fault is not None else None
 
 
 class SpotRetentionProof(NamedTuple):
@@ -39,6 +41,8 @@ class SpotRetentionProof(NamedTuple):
     can_wait_before_send: bool
     exact_cash_holds: bool
     independent_sell_cover: bool
+    transport_buy_cover: bool
+    transport_sell_cover: bool
     quote_disputed: bool
     committed_buys_funded: bool
     sells_funded: bool
@@ -403,8 +407,8 @@ class BalanceVerifier:
             raise SpotRetentionDenied('wallet_clock_invalid')
         deadline = fault.retention_limit_ns(independent_sells=independent_sells)
         if now >= deadline:
-            raise SpotRetentionDenied('dispute_timeout' if deadline == first + WALLET_RECHECK_WAIT_NS
-                                      else 'signed_read_expired')
+            reason = 'dispute_timeout' if deadline == first + WALLET_RECHECK_WAIT_NS else 'signed_read_expired'
+            raise SpotRetentionDenied(reason, fault=fault, now_ns=now)
         private = dict(fault.private_conflict.amounts)
         cash, equity = _amount(self.cash), _amount(self.equity)
         private_equity = _amount(private['equity'])
@@ -470,6 +474,12 @@ class BalanceVerifier:
             and self.venue_ms is not None and self.snapshot.confirmed_times.get(self.asset) == self.venue_ms
             and self.snapshot.spot_cash_gaps.get(self.asset) == 0
             and reserved_base <= min(self.spendable(spot=True, require_cash=True), _amount(self.available_equity)))
+        # An outstanding transport may bridge a simultaneous base freeze only
+        # if every BTC observation balanced exactly and the lowest free amount
+        # independently covers all SELLs with fees. Never use a sub-lot excess.
+        transport_sell_cover = (
+            can_wait and base_hold is not None and base_exact and hold is not None and sell_costs_known
+            and 0 < reserved_base <= min(_amount(self.engine_limit), base_hold.free_floor))
         independent_sells = False
         if settled_sells_only and not buy_notional and independent_sell_cover:
             dispute = faults['USDT']
@@ -483,6 +493,8 @@ class BalanceVerifier:
                      for balance in (self, quote) if balance.asset in faults]
         return SpotRetentionProof(min(deadlines), can_wait_before_send=can_wait, exact_cash_holds=exact,
                                   independent_sell_cover=independent_sell_cover,
+                                  transport_buy_cover=can_wait and base_exact and funded,
+                                  transport_sell_cover=transport_sell_cover,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):

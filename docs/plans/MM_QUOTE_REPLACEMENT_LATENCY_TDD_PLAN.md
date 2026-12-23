@@ -1283,8 +1283,10 @@ waits are not removed by read isolation; no zero-timeout guarantee is made.
   intent paths, and verify recovery using a fresh tracker or owner.
 - [x] Pass offline missing-terminal-WebSocket and shutdown-proof scenarios on
   the final local image, including Random rotation and revision handoff.
-- [ ] Measure a full Random rotation window on the qualified Cloud Run Demo
-  image.
+- [x] Measure a full Random rotation window on the qualified Cloud Run Demo
+  image. The [30-minute observation on 00574-dvg](../../reports/performance/mm-okx-runtime-evidence.md#demo-random-rotation-on-00574-dvg)
+  covered three profiles and two profile changes on one verified image.
+  The 99% coverage and probe acceptance checks remain open.
 
 Local measurements and the contention reproducer are retained under
 `build/cloudrun-balance-changes-9aa676ba9/probe-commit-investigation/`.

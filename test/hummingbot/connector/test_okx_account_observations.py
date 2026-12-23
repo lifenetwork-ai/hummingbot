@@ -3173,3 +3173,57 @@ async def test_wallet_poll_reuses_one_read_for_two_cash_movements(caplog):
     await connector._run_status_poll(poll)
     connector._api_get.assert_awaited_once()
     assert not connector.balance_faults
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['repeat', 'changed', 'rest_differs', 'tied', 'intervening', 'first_during_read',
+                                  'fill', 'sibling', 'base_during_read', 'perpetual'])
+async def test_signed_read_after_last_cash_change_can_cover_repeated_residual_frame(case):
+    connector = (OkxPerpetualDerivative(trading_pairs=[], trading_required=False) if case == 'perpetual'
+                 else OkxExchange('', '', '', trading_pairs=[], trading_required=False))
+    before = dict(cash('USDT', 10, 1000), availBal='9', availEq='9')
+    base = cash('BTC', 10, 1000)
+    await read_wallet(connector, 1100, before, base)
+    changed = dict(before, availBal='7', availEq='7', frozenBal='2.5')
+    other = dict(changed, availBal='6', availEq='6', frozenBal='3.5')
+    notifier = connector._poll_notifier
+    notifier.clear()
+    connector._active_poll_notifier = notifier
+    reads = []
+
+    async def frame(stamp, row):
+        await private_account_update(connector, dict(uTime=str(stamp), details=[row]))
+
+    async def request(**kwargs):
+        reads.append(1)
+        assert len(reads) <= 2
+        if len(reads) == 2:
+            assert admission_balance(connector, 'USDT').trusted is (case == 'fill')
+            return dict(code='0', data=[dict(uTime='1500', details=[cash('USDT', 8, 1400)])])
+        if case in ('intervening', 'first_during_read'):
+            await frame(1220, other if case == 'intervening' else changed)
+        signed_base = base
+        if case == 'base_during_read':
+            # The USDT change predates the read. Only BTC changed during I/O.
+            signed_base = dict(base, availBal='9', availEq='9', frozenBal='1')
+            await frame(1250, signed_base)
+        else:
+            await frame(1250, other if case == 'changed' else changed)
+        if case == 'sibling':
+            await frame(1260, dict(cash('BTC', 1, 1200), eq='bad'))
+        if case == 'fill':
+            connector.request_fill_confirmation(1)
+        assert not admission_balance(connector, 'USDT').trusted
+        signed = other if case in ('changed', 'rest_differs') else changed
+        return dict(code='0', data=[dict(uTime='1250' if case == 'tied' else '1300', details=[signed, signed_base])])
+
+    connector._api_get = connector._api_request = request
+    try:
+        if case != 'first_during_read':
+            await frame(1200, changed)
+        await notifier.read(connector._update_balances)
+    finally:
+        connector._active_poll_notifier = None
+    assert len(reads) == (1 if case in ('repeat', 'base_during_read') else 2)
+    assert admission_balance(connector, 'USDT').trusted
+    assert not connector.balance_faults

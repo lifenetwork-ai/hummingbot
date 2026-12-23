@@ -166,6 +166,7 @@ class _BalanceFault(NamedTuple):
     retention_snapshot: BalanceSnapshot | None = None
     retention_failure: str | None = None
     cash_hold: _SpotCashHold | None = None
+    amounts_since_ns: int | None = None
 
     @property
     def retention_deadline_ns(self):
@@ -462,7 +463,14 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
         retention_read_ns = None
         failure = 'frame_not_newer'
     cash_hold = None
+    amounts_since_ns = None
     if retention_read_ns:
+        # New envelopes always advance the venue fence. Remember when these
+        # exact amounts first appeared, without carrying across an A-B-A change.
+        amounts_since_ns = received_ns
+        if (previous and previous.private_conflict.amounts == private_conflict.amounts
+                and previous.private_conflict.native_ms == private_conflict.native_ms):
+            amounts_since_ns = previous.amounts_since_ns
         if previous is None and asset in snapshot.spot_cash_gaps:
             signed = connector.account_balance_observations.get(asset, {})
             cash_hold = _SpotCashHold.from_row(signed, snapshot.spot_cash_gaps[asset])
@@ -478,7 +486,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                                   bounded_private and (previous is None or previous.bounded_private), private_conflict,
                                   confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns,
                                   retention_snapshot=connector.balance_snapshot if retention_read_ns else None,
-                                  retention_failure=failure, cash_hold=cash_hold)
+                                  retention_failure=failure, cash_hold=cash_hold, amounts_since_ns=amounts_since_ns)
 
 
 def _cash_change(previous, current, gap_match):
@@ -539,7 +547,7 @@ def _conflict_amounts(connector, details):
     return amounts
 
 
-def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms):
+def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms, started_ns):
     """A newer signed envelope can corroborate a Spot freeze without dating a fill."""
     asset = detail['ccy']
     faults = getattr(connector, 'balance_faults', None)
@@ -551,8 +559,16 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms):
     conflict = fault.private_conflict
     # Carried holds are withdrawal evidence only. The shortcut for matching
     # in-flight reads still requires the original disputed snapshot.
-    if fault.cash_hold is None or not fault.cash_hold.exact:
-        return False  # A retained difference cannot confirm admission on an overlapping read.
+    hold = fault.cash_hold
+    if hold is None:
+        return False
+    if not hold.exact:
+        # A residual never qualifies a read already in flight when cash
+        # changed. A read started after that change can cover an echo or a
+        # sibling freeze only if it proves the latest envelope and all amounts.
+        if (asset != 'USDT' or hold.max_excess or fault.amounts_since_ns is None
+                or started_ns <= fault.amounts_since_ns):
+            return False
     if (fault.retention_read_ns != connector.balance_snapshot.read_started_ns
             or conflict.signed_through != connector.balance_snapshot.venue_ms
             or conflict.native_ms != native_ms
@@ -897,7 +913,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
                     if gap is not None:
                         spot_cash_gaps[asset] = gap
                 if fault and before.get(asset) is live.account_balance_observations.get(asset):
-                    if _confirms_inflight_freeze(live, detail, snapshot_ms, native_ms):
+                    if _confirms_inflight_freeze(live, detail, snapshot_ms, native_ms, started_ns):
                         matching_freezes[asset] = fault
                     if live.name == 'okx' and fault.private_conflict is not None:
                         hold_checks[asset] = (fault.private_conflict, _spot_hold_failure(live, detail, native_ms, started_ns))

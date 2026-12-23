@@ -233,7 +233,7 @@ def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notion
                            retired_buys=None, inventory_headroom=None):
     """Only the current owner can attest to the original funded Spot entries."""
     owner = _spot_retention_owner(connector, session_id, generation) if orders else None
-    if owner is None or owner.spot_outflow is None:
+    if owner is None or getattr(owner, 'spot_outflow', None) is None:
         return None
     try:
         return owner.spot_outflow.retained_buy_cost(connector, orders, (session_id, generation), buy_notional,
@@ -256,6 +256,12 @@ def _spot_create_task(connector, order, session_id, generation):
     return owner, task
 
 
+def matches_quote_scope(order, entry, scope):
+    """Match the controller's resident level to the original create task."""
+    return (entry is not None and (entry.mm_session_id, entry.mm_generation) == scope
+            and getattr(order, '_local_quote_scope', None) == (scope, entry.controller_id, entry.id, entry.level_id))
+
+
 def spot_create_stage(connector, order, session_id, generation, *, entry=None):
     """Current task evidence for retention only. A durable marker alone proves no stage."""
     scope = (session_id, generation)
@@ -269,9 +275,7 @@ def spot_create_stage(connector, order, session_id, generation, *, entry=None):
         return None
     if task in owner.transport_tasks:
         return 'awaiting_ack' if active and sent else None
-    if (entry is None or task not in owner.submission_tasks
-            or (entry.mm_session_id, entry.mm_generation) != scope
-            or getattr(order, '_local_quote_scope', None) != (scope, entry.controller_id, entry.id, entry.level_id)):
+    if not matches_quote_scope(order, entry, scope) or task not in owner.submission_tasks:
         return None
     if getattr(order, '_managed_before_transport', False) is True:
         return 'before_send' if not sent else None

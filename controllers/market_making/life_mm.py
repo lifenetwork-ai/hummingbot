@@ -31,6 +31,7 @@ from hummingbot.core.order_submission_guard import (
     admission_balance,
     admission_observations,
     admission_snapshot,
+    matches_quote_scope,
     retained_spot_buy_cost,
     spot_create_stage,
 )
@@ -1130,6 +1131,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             policy_reasons=retention.policy_reasons if retention is not None else None,
             retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
             retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None,
+            wallet_wait_ms=self.processed_data.get('wallet_wait_ms') if reason == 'account_balance_unavailable' else None,
+            wallet_last_frame_age_ms=self.processed_data.get('wallet_last_frame_age_ms') if reason == 'account_balance_unavailable' else None,
             wallet_fault_cause=self.processed_data.get('wallet_fault_cause') if reason == 'account_balance_unavailable' else None)
         return actions
 
@@ -1401,6 +1404,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self.processed_data.pop('retention_denial', None)
         self.processed_data.pop('retention_detail', None)
         self.processed_data.pop('wallet_fault_cause', None)
+        self.processed_data.pop('wallet_wait_ms', None)
+        self.processed_data.pop('wallet_last_frame_age_ms', None)
 
         def reject(code):
             self.processed_data['retention_denial'] = code
@@ -1427,6 +1432,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             resident, withdrawals, policy_reasons = {}, {}, {}
             matched, venue_ids, filled_sides = set(), set(), set()
             stages = {}
+            scoped_transports = set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             sell_costs_known = True
             all_open = True
@@ -1529,6 +1535,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif order.current_state != OrderState.OPEN:
                     stage = spot_create_stage(connector, order, entry.mm_session_id, entry.mm_generation, entry=entry)
                     stages[entry.id] = stage or 'unverified'
+                    if stage == 'awaiting_ack' and matches_quote_scope(order, entry, (cfg.mm_session_id, cfg.mm_generation)):
+                        scoped_transports.add(entry.id)
                     if stage is None:
                         withdrawals[entry.id] = order.current_state.name.lower()
                 matched.add(order.client_order_id)
@@ -1539,13 +1547,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif order.current_state == OrderState.OPEN or stage in ('before_send', 'recording_send', 'awaiting_ack'):
                     # The intent can already hold funds before transport starts.
                     reserved_buys.append(order)
-                    if stage in ('before_send', 'recording_send'):
+                    if stage in ('before_send', 'recording_send') or entry.id in scoped_transports:
                         local_buys[order.client_order_id] = entry
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
 
             def committed_cost(inventory_headroom):
-                if TradeType.BUY in filled_sides or not any(order.current_state == OrderState.OPEN for order in reserved_buys):
+                if TradeType.BUY in filled_sides or not reserved_buys:
                     return None
                 return retained_spot_buy_cost(connector, reserved_buys, cfg.mm_session_id, cfg.mm_generation,
                                               buy_notional, local_entries=local_buys, retired_buys=retired_buys,
@@ -1565,6 +1573,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 pending = stage in ('recording_send', 'awaiting_ack')
                 if side in filled_sides:
                     withdrawals.setdefault(identity, 'fill_pending')
+                elif identity in scoped_transports and not filled_sides and (
+                        proof.transport_buy_cover if side == TradeType.BUY else proof.transport_sell_cover):
+                    # Only wait for the existing request. Preserve all earlier
+                    # policy denials and never infer an ACK or release a hold.
+                    continue
                 elif stage == 'before_send':
                     # The full size is still reserved. A stop would irrevocably
                     # revoke the very executor waiting for this signed read.
@@ -1591,8 +1604,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause
+            self.processed_data['wallet_wait_ms'] = error.wait_ms
+            self.processed_data['wallet_last_frame_age_ms'] = error.frame_age_ms
             return reject('collateral_unverified')
-        except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError, MarketReadinessBlocked):
+        except (AttributeError, ValueError, TypeError, ArithmeticError, LookupError, MarketReadinessBlocked) as error:
+            self.processed_data['retention_detail'] = type(error).__name__
             return reject('invalid_evidence')
 
     def _watch_wallet(self, connector):

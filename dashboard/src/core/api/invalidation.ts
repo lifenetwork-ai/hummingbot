@@ -3,7 +3,8 @@ import { adminKeys } from './queries'
 import type { QueryClient } from '@tanstack/react-query'
 
 const controls: ReadOperation[] = ['getRuntimeStatus', 'listCommands', 'listSessions',
-  'getSessionConfiguration', 'getLiquidity', 'getBalances', 'getPositions', 'getPerformance', 'getExchangeCredentialStatus']
+  'getSessionConfiguration', 'getLiquidity', 'getBalances', 'getPositions', 'getPerformance', 'getExchangeCredentialStatus',
+  'reviewSpotOutflowLimit']
 const credentials: ReadOperation[] = [...controls, 'listCredentialInputs']
 const affected: Record<WriteOperation, ReadOperation[]> = {
   submitCommand: controls,
@@ -16,6 +17,7 @@ const affected: Record<WriteOperation, ReadOperation[]> = {
   resetRecovery: [...controls, 'getRecovery', 'getReconciliation'],
   checkDrawdownRearm: ['getDrawdownRearm', 'getRecovery', 'getRuntimeStatus'],
   confirmDrawdownRearm: [...controls, 'getDrawdownRearm', 'getRecovery'],
+  confirmSpotOutflowLimit: [...controls, 'getDrawdownRearm', 'getRecovery'],
   adminLogin: ['getAdminIdentity', 'getAdminBootstrap', 'listAdminAccounts'],
   addAdminAccount: ['listAdminAccounts', 'getAdminBootstrap'],
   changeAdminAccount: ['listAdminAccounts', 'getAdminIdentity'],

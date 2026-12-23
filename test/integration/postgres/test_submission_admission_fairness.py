@@ -214,6 +214,36 @@ def test_wallet_recheck_counts_native_buy_once_between_dispatch_and_ack(native):
     assert all(order.current_state == OrderState.OPEN for order in native.market.in_flight_orders.values())
 
 
+def test_first_native_buy_can_wait_only_with_its_own_transport_scope(native):
+    scope = native.session.id, native.session.generation
+    entry = SimpleNamespace(mm_session_id=scope[0], mm_generation=scope[1], controller_id='c', id='e', level_id='buy_1',
+                            type='position_executor', connector_name='okx', trading_pair='LIFE-USDT', side='BUY')
+    costs = []
+
+    async def inspect_hold(request):
+        # Exercise the production submit task and the actual recorder reservation
+        # before any peer has opened. A different level cannot borrow this hold.
+        order = native.market.in_flight_orders['first']
+        for level in ('buy_1', 'buy_2'):
+            candidate = SimpleNamespace(**{**vars(entry), 'level_id': level})
+            costs.append(retained_spot_buy_cost(native.market, [order], *scope, Decimal(50),
+                                                local_entries={'first': candidate}))
+        return await accept_native_order(request)
+
+    native.transport.call.side_effect = inspect_hold
+
+    async def submit():
+        with session_order_scope(*scope, level_id=entry.level_id, executor=vars(entry)):
+            await native.market._create_order(TradeType.BUY, 'first', 'LIFE-USDT', Decimal('5'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+
+    native.loop.run_until_complete(submit())
+    assert costs == [Decimal('50.5'), None]
+    native.transport.call.assert_awaited_once()
+    assert native.owner.spot_outflow.projection.reserved() == Decimal('50.5')
+    assert native.market.in_flight_orders['first'].current_state == OrderState.OPEN
+
+
 def test_committed_spot_hold_keeps_original_scope_after_pending_intents_drain(native):
     scope = native.session.id, native.session.generation
 

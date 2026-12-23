@@ -2581,3 +2581,127 @@ async def test_independent_sells_keep_valid_peers_without_renewing_first_deadlin
     assert not await update(250)
     now += 100_000_000
     assert len(await state.run()) == 9
+
+
+def scoped_transport(state, guard, index):
+    order = pending_wallet_order(state, guard, index)
+    config = state.levels[index].executor.config
+    order._local_quote_scope = (('session', 3), config.controller_id, config.id, config.level_id)
+    return order
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [None, 0, 5], ids=['open', 'buy_ack', 'sell_ack'])
+@pytest.mark.parametrize('joint', [False, True])
+@pytest.mark.parametrize('read', ['no_overlap', 'residual_overlap', 'exact_overlap'])
+@pytest.mark.parametrize('follow_up', [False, True])
+async def test_wallet_recheck_ladder_with_overlapping_signed_read(monkeypatch, index, joint, read, follow_up):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    if index is not None:
+        scoped_transport(state, guard, index)
+    reserved = guard.projection.reserved()
+    now = state.wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    base, quote = state.rows
+    if read != 'exact_overlap':
+        quote = dict(quote, availBal='9999', availEq='9999')
+    await read_wallet(state.wallet, state.stamp + 120, base, quote)
+    if joint:
+        base = dict(base, availBal='999', availEq='999', frozenBal='1')
+    quote = dict(quote, availBal='9990', availEq='9990', frozenBal='10' if read == 'exact_overlap' else '9.5')
+
+    async def change():
+        nonlocal now
+        now += 90_000_000
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200),
+                                                        details=[base, quote] if joint else [quote]))
+
+    async def response():
+        nonlocal now
+        await change()
+        now += 60_000_000
+        return dict(code='0', data=[dict(uTime=str(state.stamp + 250), details=[base, quote])])
+
+    deadline = now + 390_000_000
+    if read == 'no_overlap':
+        await change()
+    else:
+        await okx_account_observations.refresh_account_balances(state.wallet, response())
+    state.sync()
+    assert bool(state.wallet.balance_faults) == (read != 'exact_overlap')
+    assert not any(isinstance(a, StopExecutorAction) for a in await state.run())
+    if follow_up:
+        now = deadline - 100_000_000
+        await read_wallet(state.wallet, state.stamp + 360, base, quote)
+        state.sync()
+        assert not state.wallet.balance_faults
+    now = deadline
+    stops = [a for a in await state.run() if isinstance(a, StopExecutorAction)]
+    assert len(stops) == (10 if not follow_up and read != 'exact_overlap' else 0)
+    assert guard.projection.reserved() == reserved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['funded', 'only_buy', 'timeout', 'wrong_level', 'lost_task', 'late_fill',
+                                  'short', 'stop', 'confirmed', 'new_low', 'owner_lost'])
+async def test_scoped_transport_survives_joint_wallet_recheck_only_while_funded(monkeypatch, index, case, caplog):
+    state = await ladder(monkeypatch, buys=1 if case == 'only_buy' else 5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    order = scoped_transport(state, guard, index)
+    config = state.levels[index].executor.config
+    reserved = guard.projection.reserved()
+    now = state.wallet.balance_snapshot.read_started_ns + 50_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    signed = dict(state.rows[1], availBal='9999', availEq='9999')
+    await read_wallet(state.wallet, state.stamp + 120, state.rows[0], signed)
+    now += 50_000_000
+    base = dict(state.rows[0], availBal='999', availEq='999', frozenBal='1')
+    quote = dict(signed, availBal='9990', availEq='9990', frozenBal='9.5')
+    low = dict(base, availBal='.49', availEq='.49', frozenBal='999.51') if index else dict(
+        quote, availBal='50', availEq='50', frozenBal='9949.5')
+
+    async def update(tick, short=False):
+        rows = [low if short and index else base, low if short and not index else quote]
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + tick), details=rows))
+        state.sync()
+
+    await update(200, case == 'short')
+    if case == 'wrong_level':
+        order._local_quote_scope = (('session', 3), config.controller_id, config.id, 'other')
+    elif case == 'lost_task':
+        guard.owner.transport_tasks.clear()
+    elif case == 'late_fill':
+        order.executed_amount_base = Decimal('.01')
+    elif case == 'owner_lost':
+        guard.owner.lost = True
+    elif case == 'new_low':
+        await update(210, True)
+        await update(220)
+    actions = await state.run()
+    assert guard.projection.reserved() == reserved
+    assert not state.controller.create_actions_proposal()
+    assert state.controller.prepare_entry_order(config) is None
+    if case not in ('funded', 'only_buy', 'timeout', 'stop', 'confirmed'):
+        assert config.id in {a.executor_id for a in actions}
+        return
+    assert not actions
+    assert state.controller._quote_retention_deadline_ns == now + 300_000_000
+    if case == 'timeout':
+        now += 300_000_000
+        assert len(await state.run()) == 10
+        record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+        fields = json.loads(ServiceFormatter('json', {}).format(record))
+        assert fields['retention_detail'] == 'dispute_timeout'
+        assert fields['wallet_wait_ms'] == 300
+        assert fields['wallet_last_frame_age_ms'] == 300
+    elif case == 'stop':
+        assert len(state.controller.stop_quote_actions(reason='session_not_admitted')) == 10
+    elif case == 'confirmed':
+        now += 100_000_000
+        await read_wallet(state.wallet, state.stamp + 350, base, quote)
+        state.sync()
+        assert not state.wallet.balance_faults
+        assert not state.controller._stops_requested
+    assert guard.projection.reserved() == reserved

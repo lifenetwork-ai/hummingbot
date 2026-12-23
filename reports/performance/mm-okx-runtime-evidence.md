@@ -1128,3 +1128,202 @@ SELL proposal-to-write p95 were 154 and 232 ms respectively. The last
 OPEN at ten levels took 301 ms. The slowest full ladder handoff took
 656 ms. This is a single spaced run. The continuous-switch results above
 remain relevant. The complete regression matrix predates this last change.
+
+## Demo Random rotation on 00574-dvg
+
+On 2026-12-23 the Spot BTC-USDT coverage window ran from 12:38:09.784666
+to 13:08:09.784666 UTC, excluding the endpoint. Cloud Run routed 100% of
+Demo traffic to `hummingbot-demo-00574-dvg`. Its image digest
+`sha256:be392a902764773e44d294e38450b8841d834a89833aba46d1577a2c4160b364`
+matched Cloud Build `d6532bd1-9091-478e-a04e-e4db0a9971ee` at
+`a224ca07f`. The status snapshot and Cloud Run observations covered one
+Random session and owner generation 990. At the end the bot was running
+with recovery idle and three working orders per side.
+
+### Rotation and coverage
+
+The table splits API order creation and fill timestamps at `step_changed`
+events. A fill can belong to an earlier step's order. The first and last
+steps are partial. The last profile has only about ten seconds of exposure.
+
+| Step | Profile | Start within window (UTC) | Orders BUY / SELL | Fills BUY / SELL |
+| --- | --- | --- | ---: | ---: |
+| 761 | Sideways | Already running | 511 / 661 | 9 / 0 |
+| 762 | Sideways repeated | 12:47:59.636 | 617 / 822 | 23 / 4 |
+| 763 | Follow Token | 12:57:59.700 | 99 / 113 | 9 / 21 |
+| 764 | Follow Market | 13:07:59.689 | 3 / 3 | 0 / 0 |
+
+The API reported a complete, measurement-ready 1,800 s window. Two-sided
+quotes covered 1,245.53 of 1,274.93 eligible seconds (97.69%, target 99%).
+The eligible gap was 29.40 s. Eligibility was unknown for 525.07 s,
+including 5.60 s unobserved. Restricted time was zero. Across the whole
+window, two-sided coverage was 83.23% and conservative coverage was 69.20%.
+Keep these denominators separate. Different step durations and fill mixes
+preclude a matched comparison with earlier revisions.
+
+Of 2,829 orders, 2,324 were cancelled, 66 completed, six were created and
+433 had `OrderFailure` without an exchange ID, failure reason or exchange
+code. All 11 ERROR entries were `submission_safety_blocked` on six distinct
+SELL IDs during the second containing the step 763 switch. None of those
+six IDs appeared in the window's order history. These entries cannot
+establish an exchange rejection or explain all 433 failures.
+
+### Timing evidence and limits
+
+Cloud Logging returned 4,828 warnings and 11 errors. The active `_Default`
+sink exclusion filters Cloud Run logs below WARNING for this service.
+Diagnostics were enabled, but the export contained zero
+`order_submission_stages` INFO batches. The offline `quote_timing.summarize`
+reader matched 56 distinct OPEN samples to API orders. Only 22 replacements
+linked to fills. There were 15 unverified submit spans and 26 incomplete
+bursts. The following warning-selected samples cannot establish healthy
+dispatch percentiles or qualify every level.
+
+| Interval (ms) | n | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BUY proposal to write | 40 | 132 | 530 | 731 | 731 |
+| SELL proposal to write | 16 | 121 | 552 | 552 | 552 |
+| BUY proposal to durable OPEN | 40 | 315 | 746 | 937 | 937 |
+| SELL proposal to durable OPEN | 16 | 284 | 730 | 730 | 730 |
+| BUY fill receipt to durable OPEN | 20 | 2,044 | 6,341 | 6,568 | 6,568 |
+| SELL fill receipt to durable OPEN | 2 | 445 | 1,241 | 1,241 | 1,241 |
+| BUY release report to first write | 15 | 503 | 4,356 | 4,356 | 4,356 |
+| SELL release report to first write | 2 | 82 | 151 | 151 | 151 |
+| Complete burst to last write | 35 | 121 | 285 | 731 | 731 |
+| Complete burst to last durable OPEN | 35 | 284 | 614 | 937 | 937 |
+
+Two BUY replacements with orders created at 12:54:37 UTC took 6.34 and
+6.57 s from fill receipt to durable OPEN. Their first proposals appeared
+4.63 and 4.66 s after receipt. Each recorded two proposals and two submits.
+Across all linked replacements, 36.69 of 54.38 cumulative order-seconds
+remained unattributed. Concurrent waits can overlap. These totals cannot
+be subtracted from the coverage gap.
+
+The window contained 37 slow-stage reports and no reported loop stall.
+Of 3,256 wallet rechecks, 3,230 cited `wallet_signed_conflict`. Of 964
+Spot withdrawal requests, 957 cited `account_balance_unavailable`. These
+counts suggest checking balance evidence during the pre-proposal waits.
+They do not establish depletion or account for all unknown seconds.
+
+For the next comparison, retain the submission INFO event specifically
+for Demo, verify stream completeness and collect two matched windows
+with fills and switches. Cross-restart timing and probe acceptance still
+require separate evidence.
+
+### Why quotes were withdrawn on 00574-dvg
+
+For the same 30 minutes, join each withdrawal's order reference to the
+API client order ID using the diagnostic hash. The 2,829 API keys were
+unique. The 957 `account_balance_unavailable` withdrawal reports selected
+2,615 executors. Of these, 82 lacked an order ID and 89 referenced an
+order outside the returned set. The remaining 2,444 matched 2,209
+cancellations, 219 failures and 16 completions. A stop request can race
+a fill. Keep the reservation until terminal proof.
+
+Of 2,324 cancellations, 2,209 (95.05%) had a matching withdrawal during
+a balance wait. For 2,170 the API update followed the request by less
+than a second. This association includes other withdrawal policies.
+It does not mean all 2,209 could have been avoided.
+
+| Classification of matched cancellations, counted once | Orders |
+| --- | ---: |
+| Original 300 ms dispute deadline expired | 598 |
+| Still awaiting venue ACK when selected | 595 |
+| Pending creation without verified task stage | 398 |
+| Invalid evidence, underlying exception unavailable | 262 |
+| Order identity mismatch | 145 |
+| Other reasons including price policy and refresh | 211 |
+
+All 3,230 signed conflicts retained the currency timestamp. In 3,227 the
+private frame was newer than the signed account timestamp. In all 1,528
+USDT cases, available plus frozen cash was below total cash on both
+views. The difference changed in 1,451 cases. These observations do not
+prove insufficient funds. The 3,230 records also include 648 shared
+BTC/USDT frame times and coalesced requests. They are not a count of HTTP
+calls.
+
+The [wallet verifier](../../hummingbot/connector/okx_account_observations.py)
+requires an exact cash split for a matching in-flight read to clear the
+freeze dispute early. A residual prevents that shortcut. New private
+changes can advance the required read start without extending the original
+retention deadline. The [controller](../../controllers/market_making/life_mm.py)
+can also request a stop before that deadline for a BUY awaiting ACK during
+a quote-wallet dispute, or a SELL without independent base cover.
+
+At 12:54:31 UTC four BUY fills coincided with a market-price readiness
+withdrawal and pending terminal evidence. The two slow replacement orders
+above linked to different first-attempt denials. One lacked verified
+balances at intent, the other awaited Spot outflow reconciliation.
+Successful outflow previews had ample headroom. The HTTP response followed
+the successful write by about 108 and 101 ms respectively. For the first
+order the write was at 12:54:37.695, withdrawal at 37.793 while awaiting
+ACK, ACK at 37.865, durable OPEN at 38.025 and recorded cancellation at
+38.614. The engine's bounded history dropped 13 and nine pre-proposal
+transitions respectively, so the entire pre-proposal delay cannot be
+assigned to either cause.
+
+Local verification used the exact window's 3,230 clock patterns with
+synthetic amounts in the [wallet replay](../../test/hummingbot/connector/okx_lifecycle_replay.py).
+All passed, as did 3,133 account and retention tests. A separate local
+experiment used the [ten-order fixture](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py).
+It crossed three ACK states (all open, BUY pending, SELL pending), two
+dispute scopes (USDT alone or both), three read cases (residual with or
+without overlapping REST, exact split with overlapping REST), and two
+follow-up schedules (covering read after 200 ms or none before expiry).
+All 36 cases behaved as expected. For ten open orders with a residual,
+the covering read prevented all stops. Without it all ten were selected
+at expiry. During a USDT dispute a pending BUY could be selected before
+that read. A pending SELL with independently verified BTC stayed when
+only USDT was disputed. These controlled cases establish the mechanism.
+The warning stream lacks per-read start and completion times to count
+actual overlapping reads on Demo.
+
+### Local follow-up to the 00574-dvg withdrawals
+
+The 36-case experiment above was repeated against `8fb874fa8` and the
+working tree. Both used identical task bindings to the original executor,
+session, generation, controller and level. Each case started with five
+BUYs and five SELLs. Counts below are stop requests across independent
+cases. Early requests also count in the corresponding schedule total.
+
+| Requests | Before | After |
+| --- | ---: | ---: |
+| Before the deadline, across all 36 cases | 12 | 0 |
+| Total with a covering read at 200 ms | 6 | 0 |
+| Total without a follow-up read | 120 | 120 |
+
+In both versions, an unresolved dispute still withdrew all ten orders
+at or before 300 ms. No timer was extended. The [new retention tests](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py)
+check the fee-inclusive reservation, loss of authority, intervening cash
+shortfall, fill, wrong level and Stop. The [native PostgreSQL case](../../test/integration/postgres/test_submission_admission_fairness.py)
+verifies one submission and one reservation even before the first OPEN.
+
+The [account tests](../../test/hummingbot/connector/test_okx_account_observations.py)
+also exercise a second USDT frame with a later envelope but identical
+amounts. If the signed request began after the last amount change and
+its response proves the latest frame and all affected rows, the poll
+uses one read instead of two. A real intervening change, a tied account
+clock, a mismatching response or an independent fill still requires
+another read. The residual itself provides no spending power.
+
+The [diagnostic tests](../../test/hummingbot/core/test_submission_stage_evidence.py)
+retain up to 24 proposal and 24 retry transitions per replacement, preserve
+drop counts and split large reports at the 24,000-byte limit. Expired
+holds expose elapsed wait and last frame age in milliseconds. Use these
+fields to separate a continuing stream of changes from a stalled recheck.
+The local experiment cannot predict the proportion of Demo withdrawals
+that qualify or establish the 99% coverage target.
+
+Local runs passed 4,591 controller, wallet, guard and diagnostic tests,
+690 OKX connector and timing tests, and 143 PostgreSQL tests across
+submission admission, fill handoff, Spot outflow and quote runtime work.
+The 36-case comparison is now a parameterized regression test alongside
+the 22 scoped-transport cases. All 58 passed together. Timing replay
+passed 3,230 inputs per adapter and 2,048 generated lifecycle sequences.
+
+The subsequent local CI run passed 17,486 stable backend tests and
+2,818 PostgreSQL tests across four shards. The offline E2E merger verified
+all 44 scenarios across three shards on the same Linux amd64 image
+(`sha256:75d55a66938b7f9776b5a93f0fa3ba6e0bec8f767adf608533d2d383543c007b`
+manifest). No previous image was supplied for the optional upgrade check.
+These regressions do not measure post-deploy coverage on Cloud Run.
