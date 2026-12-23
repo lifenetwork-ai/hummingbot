@@ -99,6 +99,8 @@ ADMIN_ENDPOINTS += (("POST", "/reconciliation/check", "reconciliation_check"), (
 ADMIN_ENDPOINTS += (("GET", "/sessions/{session_id}/configuration", "session_configuration"),)
 ADMIN_ENDPOINTS += (("GET", "/recovery", "recovery"), ("POST", "/recovery/check", "recovery_check"),
                     ("POST", "/recovery/reset", "recovery_reset"), ("GET", "/recovery/operations/{operation_id}", "recovery_operation"))
+ADMIN_ENDPOINTS += (("GET", "/risk/spot-outflow", "spot_outflow_review"),
+                    ("POST", "/risk/spot-outflow/confirm", "spot_outflow_confirm"))
 ADMIN_ENDPOINTS += (("GET", "/risk/drawdown", "drawdown_rearm_status"),
                     ("POST", "/risk/drawdown/check", "drawdown_rearm_check"),
                     ("POST", "/risk/drawdown/rearm", "drawdown_rearm_confirm"))
@@ -123,6 +125,7 @@ READ_HANDLERS = frozenset({"profiles", "status", "command", "openapi", "docs", "
 WRITE_HANDLERS = frozenset({"commands", "reconciliation_check", "credentials_set", "credentials_disconnect", "credentials_cleanup_key", "credentials_retry"})
 ACCOUNT_HANDLERS = frozenset({"access_bootstrap", "access_accounts", "access_add_account", "access_change_account"})
 ACCOUNT_HANDLERS |= frozenset({'recovery', 'recovery_check', 'recovery_reset', 'recovery_operation'})
+ACCOUNT_HANDLERS |= frozenset({'spot_outflow_review', 'spot_outflow_confirm'})
 ACCOUNT_HANDLERS |= frozenset({'drawdown_rearm_status', 'drawdown_rearm_check', 'drawdown_rearm_confirm'})
 ADMIN_PERMISSIONS = {(method, ADMIN_PREFIX + path): "read" if name in READ_HANDLERS else "write" if name in WRITE_HANDLERS else "admin"
                      for method, path, name in ADMIN_ENDPOINTS if name in READ_HANDLERS | WRITE_HANDLERS | ACCOUNT_HANDLERS}
@@ -438,7 +441,8 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
         if outflow is not None and not owner_available:
             outflow = {**outflow, "ready": False, "buy_allowed": False, "stale": True,
                        "reason_code": "spot_outflow_owner_unavailable", "recorded_net_outflow_quote": None,
-                       "reserved_quote": None, "remaining_quote": None}
+                       "reserved_quote": None, "remaining_quote": None,
+                       "next_buy_at_ms": None, "next_buy_required_quote": None}
         model = StatusResponse(service=service, bot_id=row["bot_id"], desired_state=row["desired_state"], control_version=row["control_version"],
                                acknowledged_version=row["acknowledged_version"], owner_available=owner_available,
                                heartbeat_age_seconds=age,

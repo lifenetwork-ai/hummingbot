@@ -435,7 +435,7 @@ turn sells into taker orders, or clear recovery HALT.
 
 ### Outflow account binding
 
-The existing `bot_state.recovery_state.spot_outflow` holds one immutable policy,
+The existing `bot_state.recovery_state.spot_outflow` holds the approved policy,
 verified OKX account UID, demo/live environment, pair and coverage-start time.
 Verification uses identity already observed by the normal connector. Both adapters
 must identify the same account/environment when running together. Changed account,
@@ -469,6 +469,54 @@ This delivery assumes one bot/account history per DB. It does not add multi-acco
 attribution or an automatic policy/HALT reset. Reviewed maintenance must establish
 history/exposure provenance before changing that binding.
 
+### Review a deployed Spot limit change
+
+An admin can adopt a new `max_net_outflow_quote` for the same account,
+environment, pair, window and fee allowance in Demo or Live. The API cannot
+edit YAML, disable the guard, change the account or clear a HALT.
+
+1. Stop the session and wait for the owner to acknowledge the control version.
+   Resolve any pending order, fill, credential operation or recovery first.
+2. Change the limit in the deployed `life_mm_profiles.yaml` and wait for
+   the new revision to own the stopped service. Start and Switch still reject
+   the new policy until an admin confirms it.
+3. Call `GET /api/v1/admin/risk/spot-outflow`. Verify `environment`,
+   `trading_pair`, `window_seconds`, `previous_limit_quote`, `limit_quote`,
+   `expected_version` and `expected_catalogue_hash`. The `review_id` binds
+   the review to the admin, owner, session and saved account checkpoint.
+4. As the same admin, send the entire reviewed JSON object with the additional
+   field `"confirm": true` to `POST /api/v1/admin/risk/spot-outflow/confirm`.
+   Use a new `Idempotency-Key` for this decision. On a lost response, retry
+   the identical body and key. On a stale review, read and review again.
+5. A successful response returns the receipt ID and `effective_version`.
+   The service stays stopped. Wait for the owner to acknowledge that version
+   before explicitly starting a new session. The audit event
+   `spot_outflow_limit_changed` records the actor, pair, environment and both amounts.
+
+The change preserves the coverage start and all recorded fills. For example,
+raising a 500 USDT hourly limit to 1,000 with 400 USDT of net spend in the
+current window leaves at most 600 USDT for new BUYs. A lower limit below
+current spend leaves zero BUY capacity until the window permits it. With
+four pacing slices and a 1,000 USDT hourly limit, the additional rolling
+15-minute ceiling is 250 USDT, including spend already in that window.
+
+### Optional Spot BUY pacing
+
+`MM_SPOT_BUY_PACING_SLICES` accepts integers from 1 to 24. The default of 1
+preserves the existing rolling policy. When Spot outflow is enabled, setting
+4 on a deployment with a 500 USDT hourly cap adds a second rolling limit of
+125 USDT per 15 minutes. There is no reset at a quarter-hour boundary.
+The shorter window uses the configured duration divided by the slice count,
+rounded up to the next millisecond. Both windows rebuild from the same
+committed fills on restart. The bound policy and its history stay intact.
+
+Each window subtracts its own positive net spend and all outstanding BUY
+reservations including fee allowances. The smaller remaining amount applies.
+When older SELL credits expire first, net spend can rise even without a new BUY.
+A smaller pacing window can also delay BUYs when the proposed level or existing
+reservations exceed its budget. Size the slice for the intended ladder before
+enabling it. SELL orders still require independent funding and admission.
+
 ### Outflow observations and verification
 
 Authenticated `GET /api/v1/admin/profiles` includes the optional policy.
@@ -480,6 +528,16 @@ strings; observation time uses UTC `Z`; window fields are UTC epoch milliseconds
 the proposed amount and every ordinary trading gate must still pass. Owner loss
 marks the snapshot stale and hides current capacity. A cold stopped process shows
 the binding with unknown current amounts until reconstruction.
+
+When pacing is active, `pacing_window_ms` and `pacing_limit_quote` describe
+the additional constraint. `remaining_quote` reflects both limits. A positive
+balance can still be too small for a specific proposal. `next_buy_required_quote`
+reports the last unaffordable proposal including fees when no speculative holds
+are needed. `next_buy_at_ms` estimates the earliest UTC epoch millisecond when
+that amount would fit if no fills arrive and reservations stay unchanged.
+The estimate accounts for tied expiries, including SELL credits. It stays null
+when evidence is incomplete, the amount cannot fit, or more than 512 expiry
+events must be evaluated. It never grants order permission.
 
 Common reasons include `spot_outflow_legacy_window_uncovered`,
 `spot_outflow_identity_unavailable`, `spot_outflow_binding_mismatch`,

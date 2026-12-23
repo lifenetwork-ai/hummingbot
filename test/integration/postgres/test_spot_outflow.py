@@ -34,7 +34,7 @@ from hummingbot.model.trade_fill import TradeFill
 owned = _owned
 
 
-def setup(context, *, initialize=True, **changes):
+def setup(context, *, initialize=True, pacing_slices=1, **changes):
     data = asyncio.run(MMProfilesConfig.load(CATALOGUE)).model_dump(mode="json")
     data["spot_outflow"] = dict(window_seconds=10, max_net_outflow_quote="100", fee_allowance_rate=".01")
     data["spot_outflow"].update(changes)
@@ -52,7 +52,7 @@ def setup(context, *, initialize=True, **changes):
         context.market._order_tracker = ClientOrderTracker(context.market)
         context.market.current_timestamp = float('nan')
     context.market.get_fee.return_value = AddedToCostTradeFee(percent=Decimal(".001"))
-    context.owner.spot_outflow = SpotOutflowGuard(context.owner, catalogue.outflow_policy())
+    context.owner.spot_outflow = SpotOutflowGuard(context.owner, catalogue.outflow_policy(), pacing_slices=pacing_slices)
     if initialize:
         asyncio.run(context.owner.spot_outflow.initialize())
     return session, catalogue
@@ -239,8 +239,10 @@ def test_delayed_commit_partial_fill_and_duplicates_do_not_return_capacity_early
     buy(owned, session, "sell", TradeType.SELL)
 
 
-def test_final_send_rechecks_cashflow_after_a_late_commit_and_unsent_denial_preserves_sells(owned):
-    session, _ = setup(owned)
+@pytest.mark.parametrize('slices', [1, 4])
+def test_final_send_rechecks_cashflow_after_a_late_commit_and_unsent_denial_preserves_sells(owned, slices):
+    # With four slices only the pacing window is exhausted at the send boundary.
+    session, _ = setup(owned, window_seconds=3600, max_net_outflow_quote=str(slices * 100), pacing_slices=slices)
     buy(owned, session, "other", amount="4")
     queued = buy(owned, session)
     # Actual charges can exceed an earlier fee allowance. A queued proposal is
@@ -290,6 +292,8 @@ def test_only_a_clean_prepared_handoff_can_keep_the_live_outflow_window(owned, b
     assert owned.recorder.ensure_runtime_checkpoint()
     historical_fill(owned)
     assert owned.loop.run_until_complete(previous.initialize())
+    assert previous.preview(owned.market, Decimal('9'), Decimal('10')) is None
+    assert previous.status()['next_buy_at_ms'] is not None
     owned.market.ready = True
     owned.market._update_positions = AsyncMock()
     owned.market.account_positions = {}
@@ -318,6 +322,7 @@ def test_only_a_clean_prepared_handoff_can_keep_the_live_outflow_window(owned, b
     assert (owned.owner.spot_outflow is previous) is (boundary == 'clean-handoff')
     assert read.call_count == (0 if boundary == 'clean-handoff' else 1)
     assert owned.owner.spot_outflow.binding == previous.binding
+    assert owned.owner.spot_outflow.status()['next_buy_at_ms'] is None
     assert owned.owner.spot_outflow.status()['recorded_net_outflow_quote'] == Decimal('10.1')
 
 
@@ -513,6 +518,23 @@ def test_reconstruction_after_switch_preserves_committed_spending_and_policy(own
     asyncio.run(replacement.initialize())
     assert replacement.status()["recorded_net_outflow_quote"] == Decimal("10.1")
     assert replacement.status()["remaining_quote"] == Decimal("89.9")
+
+
+def test_optional_buy_pacing_rebuilds_from_postgres_without_rebinding_or_blocking_sells(owned):
+    session, catalogue = setup(owned, window_seconds=3600)
+    historical_fill(owned)
+    guard = SpotOutflowGuard(owned.owner, catalogue.outflow_policy(), pacing_slices=4)
+    owned.owner.spot_outflow = guard
+    asyncio.run(guard.initialize())
+    assert guard.status()['remaining_quote'] == Decimal('14.9')
+    assert guard.preview(owned.market, Decimal('2'), Decimal('10')) is None
+    assert guard.status()['next_buy_at_ms'] == next(iter(guard.projection.entries.values()))[0] + 900001
+    with pytest.raises(SubmissionBlocked, match='spot_outflow_limit'):
+        buy(owned, session, 'blocked', amount='2')
+    buy(owned, session, 'sell', side=TradeType.SELL)
+    buy(owned, session, 'fits', amount='1')
+    assert guard.status()['remaining_quote'] == Decimal('4.8')
+    assert guard.policy == catalogue.outflow_policy()
 
 
 def test_original_committed_fill_timestamp_wins_over_a_duplicate_event_timestamp(owned):

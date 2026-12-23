@@ -2486,3 +2486,98 @@ async def test_wallet_rebuild_restores_all_twenty_levels_without_duplicates(monk
         # An immediate executor publication must not start the next batch.
         assert not await state.run()
     assert len(placed) == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['mark', 'short', 'unknown_fee', 'mixed', 'cash_change', 'availability', 'old', 'pending'])
+async def test_only_settled_sells_with_independent_btc_can_bridge_usdt_mark_dispute(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=int(case == 'mixed'), skew=True)
+    base = state.rows[0]
+    if case == 'short':
+        base = dict(base, availBal='.99', availEq='.99', frozenBal='999.01')
+    if case == 'unknown_fee':
+        del state.levels[0].order._cash_sell_reserved_base
+    if case == 'pending':
+        state.levels[0].order.current_state = OrderState.PENDING_CREATE
+    signed = dict(state.rows[1], availBal='9999', availEq='9999')
+    await read_wallet(state.wallet, state.stamp + 125, base, signed)
+    now = state.wallet.balance_snapshot.read_started_ns + (1_300_000_000 if case == 'old' else 1_050_000_000)
+    use_wallet_clock(monkeypatch, lambda: now)
+    row = dict(signed, eq='10000.1', frozenBal='.1')
+    if case == 'cash_change':
+        row['cashBal'] = '9999.9'
+    if case == 'availability':
+        row['availBal'] = '9998'
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    actions = await state.run()
+    assert not state.controller.create_actions_proposal()
+    if case != 'mark':
+        assert len(actions) == 10
+        return
+    assert actions == []
+    now += 249_000_000
+    assert await state.run() == []
+    now += 1_000_000
+    assert len(await state.run()) == 10
+
+
+@pytest.mark.asyncio
+async def test_resting_order_fee_uses_actual_size_not_new_allocation(monkeypatch):
+    from hummingbot.core.data_type.trade_fee import TokenAmount
+
+    state = await ladder(monkeypatch, skew=True)
+    c = state.controller
+    c.config.total_amount_quote = Decimal('11')
+    c.config.spread_policy = SpreadPolicyConfig(fee_floor=True)
+    c._spread_policy = SpreadPolicy(c.config.spread_policy)
+    state.connector.get_fee.return_value = AddedToCostTradeFee(flat_fees=[TokenAmount('USDT', Decimal('.009'))])
+    await state.dispute(frame_offset=200)
+    actions = await state.run()
+    assert c._effective_spreads[1][0] > Decimal('.001')
+    assert not c.spread_quote_valid(TradeType.SELL, Decimal('100.1'), Decimal('.1'))
+    assert actions == []
+    # A new fee above the actual edge must still revoke the first SELL.
+    state.connector.get_fee.return_value = AddedToCostTradeFee(flat_fees=[TokenAmount('USDT', Decimal('.011'))])
+    assert [a.executor_id for a in await state.run()] == [state.levels[0].executor.config.id]
+
+
+@pytest.mark.asyncio
+async def test_wallet_quote_policy_reports_price_spread_and_fee_per_withdrawal(monkeypatch, caplog):
+    state = await ladder(monkeypatch, skew=True)
+    controller = state.controller
+    controller.config.spread_policy = SpreadPolicyConfig(fee_floor=True)
+    controller._spread_policy = SpreadPolicy(controller.config.spread_policy)
+    state.connector.get_fee.return_value = AddedToCostTradeFee(percent=Decimal('.0015'))
+    for index, price in ((1, '100.05'), (2, '201')):
+        level = state.levels[index]
+        level.executor.config.entry_price = level.order.price = Decimal(price)
+    await state.dispute(frame_offset=200)
+    assert len(await state.run()) == 3
+    record = next(row for row in caplog.records if getattr(row, 'event', None) == 'mm_spot_withdrawal')
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    assert payload['withdrawal_reasons'] == 'quote_policy,quote_policy,quote_policy'
+    assert payload['withdrawal_policy'] == 'fee_floor,spread_floor,price_bounds'
+
+
+@pytest.mark.asyncio
+async def test_independent_sells_keep_valid_peers_without_renewing_first_deadline(monkeypatch):
+    state = await ladder(monkeypatch, skew=True)
+    signed = dict(state.rows[1], availBal='9999', availEq='9999')
+    await read_wallet(state.wallet, state.stamp + 125, state.rows[0], signed)
+    now = state.wallet.balance_snapshot.read_started_ns + 950_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    level = state.levels[-1]
+    level.executor.config.entry_price = level.order.price = Decimal('201')
+
+    async def update(offset):
+        row = dict(signed, eq='10000.1', frozenBal='.1')
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[row]))
+        state.sync()
+        return await state.run()
+
+    assert [a.executor_id for a in await update(200)] == [level.executor.config.id]
+    now += 200_000_000
+    assert not await update(250)
+    now += 100_000_000
+    assert len(await state.run()) == 9

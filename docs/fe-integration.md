@@ -513,6 +513,12 @@ must not be presented as a way to reset HALT or bypass those bindings. Follow th
 [technical recovery runbook](postgres-runtime.md); the boss-facing action is
 “Contact support,” not a database-edit instruction.
 
+For a change to the deployed Spot spending ceiling alone, an admin can
+[review and confirm the new limit](life-mm-controls.md#review-a-deployed-spot-limit-change)
+while the bot is stopped. Use `GET /risk/spot-outflow` and
+`POST /risk/spot-outflow/confirm` under `/api/v1/admin`. A successful
+confirmation leaves Start as a separate operator action.
+
 **Read a legacy receipt.** Older stored requests may contain reference or random
 overrides. Read models retain them for history and restoration, with
 `legacy_overrides` on the session configuration response. Copying those fields

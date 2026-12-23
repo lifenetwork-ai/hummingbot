@@ -26,6 +26,7 @@ const base: Status = {
     non_usdt_fees: {}, observed_at: new Date(now).toISOString(), pending_terminal_orders: 1,
     policy: { window_seconds: 3600, max_net_outflow_quote: '100', trading_pair: 'BTC-USDT', fee_allowance_rate: '0.001' }, ready: true, reason_code: null,
     recorded_net_outflow_quote: '0', remaining_quote: '100', reserved_quote: '0', stale: false,
+    pacing_limit_quote: null, pacing_window_ms: null, next_buy_at_ms: null, next_buy_required_quote: null,
     window_end_ms: null, window_start_ms: null,
   },
   service: {

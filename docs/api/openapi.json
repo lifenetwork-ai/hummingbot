@@ -11555,6 +11555,69 @@
         "title": "SpotOutflowConfig",
         "type": "object"
       },
+      "SpotOutflowConfirmation": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "description": "Must be true to adopt the reviewed deployed limit.",
+            "title": "Confirm",
+            "type": "boolean"
+          },
+          "environment": {
+            "enum": [
+              "demo",
+              "live"
+            ],
+            "title": "Environment",
+            "type": "string"
+          },
+          "expected_catalogue_hash": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Expected Catalogue Hash",
+            "type": "string"
+          },
+          "expected_version": {
+            "minimum": 0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "limit_quote": {
+            "title": "Limit Quote",
+            "type": "string"
+          },
+          "previous_limit_quote": {
+            "title": "Previous Limit Quote",
+            "type": "string"
+          },
+          "review_id": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Review Id",
+            "type": "string"
+          },
+          "trading_pair": {
+            "title": "Trading Pair",
+            "type": "string"
+          },
+          "window_seconds": {
+            "exclusiveMinimum": 0,
+            "title": "Window Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_version",
+          "expected_catalogue_hash",
+          "review_id",
+          "environment",
+          "trading_pair",
+          "window_seconds",
+          "previous_limit_quote",
+          "limit_quote",
+          "confirm"
+        ],
+        "title": "SpotOutflowConfirmation",
+        "type": "object"
+      },
       "SpotOutflowPolicyOutput": {
         "additionalProperties": false,
         "properties": {
@@ -11585,6 +11648,130 @@
           "trading_pair"
         ],
         "title": "SpotOutflowPolicy",
+        "type": "object"
+      },
+      "SpotOutflowReceiptOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "effective_version": {
+            "title": "Effective Version",
+            "type": "integer"
+          },
+          "environment": {
+            "enum": [
+              "demo",
+              "live"
+            ],
+            "title": "Environment",
+            "type": "string"
+          },
+          "expected_catalogue_hash": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Expected Catalogue Hash",
+            "type": "string"
+          },
+          "expected_version": {
+            "minimum": 0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "limit_quote": {
+            "title": "Limit Quote",
+            "type": "string"
+          },
+          "previous_limit_quote": {
+            "title": "Previous Limit Quote",
+            "type": "string"
+          },
+          "review_id": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Review Id",
+            "type": "string"
+          },
+          "trading_pair": {
+            "title": "Trading Pair",
+            "type": "string"
+          },
+          "window_seconds": {
+            "exclusiveMinimum": 0,
+            "title": "Window Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_version",
+          "expected_catalogue_hash",
+          "review_id",
+          "environment",
+          "trading_pair",
+          "window_seconds",
+          "previous_limit_quote",
+          "limit_quote",
+          "id",
+          "effective_version"
+        ],
+        "title": "SpotOutflowReceipt",
+        "type": "object"
+      },
+      "SpotOutflowReviewOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "environment": {
+            "enum": [
+              "demo",
+              "live"
+            ],
+            "title": "Environment",
+            "type": "string"
+          },
+          "expected_catalogue_hash": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Expected Catalogue Hash",
+            "type": "string"
+          },
+          "expected_version": {
+            "minimum": 0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "limit_quote": {
+            "title": "Limit Quote",
+            "type": "string"
+          },
+          "previous_limit_quote": {
+            "title": "Previous Limit Quote",
+            "type": "string"
+          },
+          "review_id": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Review Id",
+            "type": "string"
+          },
+          "trading_pair": {
+            "title": "Trading Pair",
+            "type": "string"
+          },
+          "window_seconds": {
+            "exclusiveMinimum": 0,
+            "title": "Window Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_version",
+          "expected_catalogue_hash",
+          "review_id",
+          "environment",
+          "trading_pair",
+          "window_seconds",
+          "previous_limit_quote",
+          "limit_quote"
+        ],
+        "title": "SpotOutflowReview",
         "type": "object"
       },
       "SpotOutflowStatusOutput": {
@@ -11631,6 +11818,30 @@
             "default": null,
             "title": "Last Buy Denial"
           },
+          "next_buy_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Buy At Ms"
+          },
+          "next_buy_required_quote": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Buy Required Quote"
+          },
           "non_usdt_fees": {
             "additionalProperties": {
               "type": "string"
@@ -11649,6 +11860,30 @@
               }
             ],
             "title": "Observed At"
+          },
+          "pacing_limit_quote": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pacing Limit Quote"
+          },
+          "pacing_window_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pacing Window Ms"
           },
           "pending_terminal_orders": {
             "default": 0,
@@ -22895,6 +23130,488 @@
           }
         ],
         "summary": "Recheck drawdown, re-arm the existing limits and leave Demo stopped",
+        "tags": [
+          "Recovery"
+        ]
+      }
+    },
+    "/api/v1/admin/risk/spot-outflow": {
+      "get": {
+        "operationId": "reviewSpotOutflowLimit",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpotOutflowReviewOutput"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid JSON",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Basic authentication required",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Origin not permitted",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "code": "control_version_changed",
+                  "error": "control_or_idempotency_conflict",
+                  "fields": [],
+                  "request_id": "example-request",
+                  "retry": "refresh_state"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Control or retry identity conflict",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until a new check may be requested, when present",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported content type",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "code": "yaml_configuration_read_only",
+                  "error": "validation_failed",
+                  "fields": [
+                    {
+                      "code": "yaml_configuration_read_only",
+                      "path": "references"
+                    }
+                  ],
+                  "request_id": "example-request",
+                  "retry": "fix_request"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request validation failed",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected server error",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service/data unavailable",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "googleIdentity": []
+          },
+          {
+            "basicAuth": []
+          }
+        ],
+        "summary": "Review a deployed Spot limit change while stopped",
+        "tags": [
+          "Recovery"
+        ]
+      }
+    },
+    "/api/v1/admin/risk/spot-outflow/confirm": {
+      "post": {
+        "operationId": "confirmSpotOutflowLimit",
+        "parameters": [
+          {
+            "description": "Stable retry identity; reuse only for the identical request body",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[!-~]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpotOutflowConfirmation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpotOutflowReceiptOutput"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid JSON",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Basic authentication required",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Origin not permitted",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "code": "control_version_changed",
+                  "error": "control_or_idempotency_conflict",
+                  "fields": [],
+                  "request_id": "example-request",
+                  "retry": "refresh_state"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Control or retry identity conflict",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until a new check may be requested, when present",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported content type",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "code": "yaml_configuration_read_only",
+                  "error": "validation_failed",
+                  "fields": [
+                    {
+                      "code": "yaml_configuration_read_only",
+                      "path": "references"
+                    }
+                  ],
+                  "request_id": "example-request",
+                  "retry": "fix_request"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request validation failed",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected server error",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service/data unavailable",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated diagnostic identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "googleIdentity": []
+          },
+          {
+            "basicAuth": []
+          }
+        ],
+        "summary": "Adopt the reviewed Spot limit and remain stopped",
         "tags": [
           "Recovery"
         ]

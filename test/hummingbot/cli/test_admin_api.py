@@ -195,3 +195,50 @@ async def test_only_internal_stop_can_persist_a_private_supervisor_plan():
         assert response.status == 202
         assert storage.command.call_args.args[1]['_supervisor'] == plan
         assert (await response.json())['payload'] == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('age', [1, 6])
+async def test_status_only_reports_next_buy_estimate_for_current_owner(age):
+    from hummingbot.core.spot_outflow_guard import checkpoint_outflow_status
+
+    outflow = checkpoint_outflow_status(dict(
+        binding=dict(account_id='account', environment='demo', trading_pair='LIFE-USDT'),
+        policy=dict(window_seconds=3600, max_net_outflow_quote='500', fee_allowance_rate='.01', trading_pair='LIFE-USDT'),
+        coverage_start_ms=0))
+    outflow.update(ready=True, stale=False, observed_at=1000, reason_code=None, buy_allowed=True,
+                   recorded_net_outflow_quote='499.90234', reserved_quote='0', remaining_quote='.09766',
+                   last_buy_denial='spot_outflow_limit', next_buy_required_quote='63.66', next_buy_at_ms=1015000,
+                   pacing_limit_quote='125', pacing_window_ms=900000)
+    state = dict(bot_id='hummingbot', desired_state='running', control_version=1, acknowledged_version=1,
+                 heartbeat_age_s=age, owner_uuid='owner', status=dict(spot_outflow=outflow), mm_session=None)
+    async with client(state=state) as (http, _):
+        response = await http.get(ADMIN_PREFIX + '/status')
+        assert response.status == 200
+        result = (await response.json())['spot_outflow']
+        assert result['next_buy_required_quote'] == ('63.66' if age == 1 else None)
+        assert result['next_buy_at_ms'] == (1015000 if age == 1 else None)
+        assert result['pacing_limit_quote'] == '125'
+        assert result['stale'] is (age > 5)
+
+
+@pytest.mark.asyncio
+async def test_spot_outflow_review_requires_explicit_confirmation_and_retry_identity():
+    path = ADMIN_PREFIX + '/risk/spot-outflow'
+    review = dict(expected_version=12, expected_catalogue_hash='a' * 64, review_id='b' * 64, environment='demo',
+                  trading_pair='BTC-USDT', window_seconds=3600, previous_limit_quote='500', limit_quote='1000')
+    async with client() as (http, storage):
+        storage.review_outflow_limit.return_value = review
+        response = await http.get(path)
+        assert response.status == 200 and await response.json() == review
+        headers = {'Idempotency-Key': 'retry-1'}
+        payload = dict(review, confirm=True)
+        assert (await http.post(path + '/confirm', json=payload)).status == 422
+        for invalid in [review, dict(review, confirm=1), dict(review, confirm=False), dict(payload, account_id='untrusted')]:
+            assert (await http.post(path + '/confirm', json=invalid, headers=headers)).status == 422
+        storage.confirm_outflow_limit.assert_not_called()
+        receipt = dict(review, effective_version=13, id='operation')
+        storage.confirm_outflow_limit.return_value = receipt
+        response = await http.post(path + '/confirm', json=payload, headers=headers)
+        assert response.status == 200 and await response.json() == receipt
+        assert storage.confirm_outflow_limit.call_args.args[:2] == ('retry-1', payload)

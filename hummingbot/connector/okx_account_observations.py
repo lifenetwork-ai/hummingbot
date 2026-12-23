@@ -169,10 +169,15 @@ class _BalanceFault(NamedTuple):
 
     @property
     def retention_deadline_ns(self):
+        return self.retention_limit_ns()
+
+    def retention_limit_ns(self, *, independent_sells=False):
         if self.retention_read_ns is None or self.retention_started_ns is None:
             return None
-        return min(self.retention_read_ns + MAX_RETENTION_READ_AGE_NS,
-                   self.retention_started_ns + WALLET_RECHECK_WAIT_NS)
+        # A verified cash SELL may bridge one additional USDT recheck.
+        # Neither a repeated frame nor a lagging read can renew the first wait.
+        age = MAX_RETENTION_READ_AGE_NS + (WALLET_RECHECK_WAIT_NS if independent_sells else 0)
+        return min(self.retention_read_ns + age, self.retention_started_ns + WALLET_RECHECK_WAIT_NS)
 
     def private_supersedes(self, native_ms):
         return not self.needs_signed_read and (native_ms or 0) > max(self.currency_ms, self.account_ms)

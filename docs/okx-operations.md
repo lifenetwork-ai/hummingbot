@@ -362,6 +362,19 @@ and their freshness/reason fields. A command receipt alone does not imply admiss
 | Only one spot quote side | Inspect observed cash inventory and skew target; zero allocation may be an intentional policy result |
 | Drawdown or unresolved-effect HALT | Stop/review exposure, orders, fills and fees against exchange truth; follow the existing operator-reviewed recovery procedure |
 
+For a Spot BUY budget wait, compare the last proposed cost with the remaining
+allowance in Capital Protection. The [pacing and estimate rules](life-mm-controls.md#optional-spot-buy-pacing)
+apply to Demo and Live.
+
+For `mm_spot_withdrawal`, match `withdrawal_policy` to `withdrawal_reasons`
+in executor order. A `quote_policy` withdrawal distinguishes price bounds,
+the configured spread floor, volatility defense and the actual maker fee.
+Only fully acknowledged and independently funded Spot cash SELLs can bridge
+a USDT mark dispute with unchanged principal and availability. The recheck
+ends at the earlier of 300 ms from the first dispute and 1.3 s from the signed
+read. Other disputes retain the 1 s signed-read bound. No new quote can use
+the disputed balance.
+
 A complete native Spot BUY execution may finish its spending reservation without
 another REST lookup only when its exact order/trade identities, quantities,
 execution prices and original fees match the recorder's committed projection.

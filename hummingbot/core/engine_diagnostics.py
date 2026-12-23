@@ -407,7 +407,7 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
 
 
 def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, stages=None, retention_denial=None,
-                             retention_detail=None, wallet_fault_cause=None):
+                             retention_detail=None, wallet_fault_cause=None, policy_reasons=None):
     """Correlate a withdrawal decision with quote traces, never an exchange ACK."""
     if not actions or config.connector_name != 'okx' or not config.runtime_config_managed:
         return
@@ -447,6 +447,7 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
                        scope='selected_executors' if withdrawals is not None and not retention_denial else 'controller',
                        retention_denial=retention_denial, retention_detail=retention_detail, wallet_fault_cause=wallet_fault_cause,
                        withdrawal_reasons=','.join(causes) or None,
+                       withdrawal_policy=','.join(policy_reasons.get(key, 'other') for key in refs) if policy_reasons else None,
                        withdrawal_stages=','.join(stages.get(key, 'other') for key in refs) if stages else None))
     except Exception:
         pass  # Malformed diagnostic metadata must not prevent a withdrawal.

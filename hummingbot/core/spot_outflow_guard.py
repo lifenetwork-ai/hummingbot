@@ -56,7 +56,8 @@ def _observe_status(connector, order, row):
 
 
 class SpotOutflowGuard:
-    def __init__(self, owner, policy, *, on_terminal_pending=None):
+    def __init__(self, owner, policy, *, on_terminal_pending=None, pacing_slices=1):
+        self.pacing_slices = pacing_slices
         self.owner, self.policy = owner, policy
         self.config = SpotOutflowConfig.model_validate({key: value for key, value in policy.items() if key != "trading_pair"})
         self.binding = None
@@ -76,7 +77,7 @@ class SpotOutflowGuard:
         self._advance_lock = asyncio.Lock()
         self._clock_unverified = False
         self.reason_code = "spot_outflow_initializing"
-        self.last_buy_denial = None
+        self.reset_buy_preview()
 
     def identity(self):
         from hummingbot.connector.okx_account_observations import account_identity
@@ -100,10 +101,16 @@ class SpotOutflowGuard:
         except ValueError:
             return False
 
+    def reset_buy_preview(self):
+        """A replacement profile keeps the ledger but has different proposed sizes."""
+        self.last_buy_denial = None
+        self._denied_required = None
+
     async def initialize(self):
         if self.initializing:
             return False
         self.initializing = True
+        self.reset_buy_preview()
         try:
             version = self.owner.version
             row = await self.owner._read_owner_async()
@@ -163,7 +170,8 @@ class SpotOutflowGuard:
             self.initializing = False
 
     def _load(self, coverage, now_ms):
-        projection = SpotOutflowProjection(self.config, self.policy["trading_pair"], coverage_start_ms=coverage)
+        projection = SpotOutflowProjection(self.config, self.policy["trading_pair"], coverage_start_ms=coverage,
+                                           pacing_slices=self.pacing_slices)
         projection.advance(now_ms)
         columns = (TradeFill.market, TradeFill.symbol, TradeFill.order_id, TradeFill.exchange_trade_id,
                    TradeFill.timestamp, TradeFill.trade_type, TradeFill.price, TradeFill.amount, TradeFill.trade_fee)
@@ -357,12 +365,14 @@ class SpotOutflowGuard:
                 reason = self.projection.reason()
                 if reason:
                     raise ValueError(reason)
+                self._denied_required = (self.projection.required_quote(amount, price, flat)
+                                         if existing is None else None)
                 self.last_buy_denial = "spot_outflow_limit"
                 raise SpotOutflowBlocked(self.last_buy_denial)
         except (ValueError, TypeError, ArithmeticError) as error:
             self.last_buy_denial = str(error)
             raise SubmissionBlocked(self.last_buy_denial) from None
-        self.last_buy_denial = None
+        self.reset_buy_preview()
         if reserve:
             self.orders[order.client_order_id] = (connector, order)
 
@@ -384,6 +394,7 @@ class SpotOutflowGuard:
                 elif self.terminal_pending:
                     reason = 'spot_outflow_reconciling'
         if reason is not None:
+            self._denied_required = None
             if quote_scope is not None:
                 observe_spot_buy_outflow(*quote_scope, reason)
             return None, reason
@@ -391,8 +402,10 @@ class SpotOutflowGuard:
                                 order_type=OrderType.LIMIT_MAKER, trade_type=TradeType.BUY)
         try:
             required = self.projection.required_quote(amount, price, self._flat_fee(connector, order))
-            used = max(ZERO, self.projection.net) + self.projection.reserved() + planned_quote
-            allowed = used + required <= self.config.max_net_outflow_quote
+            available = self.projection.available_quote()
+            allowed = planned_quote + required <= available
+            # Do not forecast speculative levels which depend on another proposal.
+            self._denied_required = required if not allowed and not planned_quote else None
         except (ValueError, TypeError, ArithmeticError):
             self.last_buy_denial = "spot_outflow_fee_unavailable"
             if quote_scope is not None:
@@ -401,7 +414,8 @@ class SpotOutflowGuard:
         self.last_buy_denial = None if allowed else "spot_outflow_limit"
         if quote_scope is not None:
             observe_spot_buy_outflow(
-                *quote_scope, self.last_buy_denial, used=used, cap=self.config.max_net_outflow_quote, required=required,
+                *quote_scope, self.last_buy_denial, used=self.config.max_net_outflow_quote - available + planned_quote,
+                cap=self.config.max_net_outflow_quote, required=required,
             )
         return (required if allowed else None), self.last_buy_denial
 
@@ -861,12 +875,18 @@ class SpotOutflowGuard:
             value.update(ready=False, recorded_net_outflow_quote=None, remaining_quote=None, non_usdt_fees={})
             reason = reason or 'spot_outflow_projection_catching_up'
         reason = reason or ('spot_outflow_reconciling' if self.terminal_pending else None)
-        return {**value, "ready": value["ready"] and reason is None, "reason_code": reason,
+        ready = value["ready"] and reason is None and not self.initializing
+        required = self._denied_required if ready and self.last_buy_denial == "spot_outflow_limit" else None
+        if required is not None and required <= value["remaining_quote"]:
+            required = None
+        return {**value, "ready": ready, "reason_code": reason,
+                "next_buy_required_quote": required,
+                "next_buy_at_ms": self.projection.next_buy_at_ms(required) if required is not None else None,
                 "binding": self.binding, "policy": self.policy, "last_buy_denial": self.last_buy_denial,
                 "pending_terminal_orders": len(self.terminal_pending),
                 "stale": self.projection is None or self._catching_up(),
                 "observed_at": self.projection.now_ms / 1000 if self.projection is not None else None,
-                "buy_allowed": value["ready"] and reason is None and (value["remaining_quote"] or ZERO) > 0}
+                "buy_allowed": ready and (value["remaining_quote"] or ZERO) > 0}
 
 
 def checkpoint_outflow_status(checkpoint):

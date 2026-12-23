@@ -16,6 +16,15 @@ import { OperationalDiagnosticsCard } from './OperationalDiagnosticsCard'
 
 const NOW = Date.parse('2026-11-16T00:00:05Z')
 
+const spotOutflow: NonNullable<ReadResponse<'getRuntimeStatus'>['spot_outflow']> = {
+  ready: true, stale: false, observed_at: '2026-11-16T00:00:03Z', pending_terminal_orders: 0,
+  buy_allowed: true, reason_code: null, fill_count: 0, coverage_start_ms: null, window_start_ms: null,
+  window_end_ms: null, last_buy_denial: null, non_usdt_fees: {}, recorded_net_outflow_quote: null,
+  remaining_quote: null, reserved_quote: null, binding: null,
+  pacing_limit_quote: null, pacing_window_ms: null, next_buy_at_ms: null, next_buy_required_quote: null,
+  policy: { window_seconds: 3600, max_net_outflow_quote: '1000', fee_allowance_rate: '0.001', trading_pair: 'BTC-USDT' },
+}
+
 function withStatus(patch: Partial<ReadResponse<'getRuntimeStatus'>>): ReadResponse<'getRuntimeStatus'> {
   return { ...contextStatus, ...patch }
 }
@@ -91,7 +100,7 @@ describe('OperationalDiagnosticsCard', () => {
 
   it('reports the Spot BUY terminal verification wait without claiming the cap is exhausted', () => {
     const status = withStatus({
-      spot_outflow: { ready: true, stale: false, observed_at: '2026-11-16T00:00:03Z', pending_terminal_orders: 3, buy_allowed: false, reason_code: 'spot_outflow_blocked', fill_count: 0, coverage_start_ms: null, window_start_ms: null, window_end_ms: null, last_buy_denial: null, non_usdt_fees: {}, recorded_net_outflow_quote: null, remaining_quote: null, reserved_quote: null, binding: null, policy: { window_seconds: 3600, max_net_outflow_quote: '1000', fee_allowance_rate: '0.001', trading_pair: 'BTC-USDT' } },
+      spot_outflow: { ...spotOutflow, pending_terminal_orders: 3, buy_allowed: false, reason_code: 'spot_outflow_blocked' },
       service: null,
     })
     render(<OperationalDiagnosticsCard diagnostics={deriveOperationalDiagnostics(status, true, NOW)} />)
@@ -113,7 +122,7 @@ describe('OperationalDiagnosticsCard', () => {
   })
 
   it('distinguishes zero from unknown pending terminal orders', () => {
-    const zero = withStatus({ spot_outflow: { ready: true, stale: false, observed_at: '2026-11-16T00:00:03Z', pending_terminal_orders: 0, buy_allowed: true, reason_code: null, fill_count: 0, coverage_start_ms: null, window_start_ms: null, window_end_ms: null, last_buy_denial: null, non_usdt_fees: {}, recorded_net_outflow_quote: null, remaining_quote: null, reserved_quote: null, binding: null, policy: { window_seconds: 3600, max_net_outflow_quote: '1000', fee_allowance_rate: '0.001', trading_pair: 'BTC-USDT' } } })
+    const zero = withStatus({ spot_outflow: spotOutflow })
     const { rerender } = render(<OperationalDiagnosticsCard diagnostics={deriveOperationalDiagnostics(zero, true, NOW)} />)
     expect(screen.getByText(/No Spot BUY orders are waiting for completion verification/)).toBeInTheDocument()
 
@@ -137,7 +146,7 @@ describe('OperationalDiagnosticsCard', () => {
       observation: label === 'unknown'
         ? null
         : { ...contextStatus.observation!, stale: false, session_matches: true },
-      spot_outflow: { ...contextStatus.spot_outflow!, ...outflow },
+      spot_outflow: { ...spotOutflow, ...outflow },
     })
     render(<OperationalDiagnosticsCard diagnostics={deriveOperationalDiagnostics(status, label === 'stale', NOW)} />)
     expect(screen.getByText(/last recorded pending terminal orders: 0.*current count is unverified/i)).toBeInTheDocument()

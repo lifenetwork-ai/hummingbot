@@ -23,6 +23,10 @@ MARKETS = {"spot": "okx", "perpetual": "okx_perpetual"}
 TERMINAL_STATUSES = ("BuyOrderCompleted", "SellOrderCompleted", "OrderCancelled", "OrderFailure", "OrderExpired")
 
 
+def closed_order_predicate():
+    return Order.last_status.in_([literal(status, literal_execute=True) for status in TERMINAL_STATUSES])
+
+
 def _scope(kind, filters):
     return hashlib.sha256(json.dumps([kind, filters], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -123,6 +127,14 @@ class AdminStore:
     def _insert_command(connection, values):
         return dict(connection.execute(AdminCommand.__table__.insert().values(**values)
                                        .returning(*AdminCommand.__table__.c)).mappings().one())
+
+    def review_outflow_limit(self, catalogue, principal):
+        from hummingbot.model.admin_outflow import review
+        return review(self, catalogue, principal)
+
+    def confirm_outflow_limit(self, key, payload, catalogue, principal, request_id):
+        from hummingbot.model.admin_outflow import confirm
+        return confirm(self, key, payload, catalogue, principal, request_id)
 
     def command_by_id(self, command_id):
         with self.engine.connect() as connection:
@@ -318,7 +330,7 @@ class AdminStore:
             if state != "all":
                 # Keep the open-page predicate identical to the PostgreSQL partial index,
                 # even when the driver or server reuses a generic parameterized plan.
-                closed = Order.last_status.in_([literal(status, literal_execute=True) for status in TERMINAL_STATUSES])
+                closed = closed_order_predicate()
                 query = query.filter(closed if state == "closed" else ~closed)
             if point:
                 query = query.filter(tuple_(Order.creation_timestamp, Order.id) < tuple(point))

@@ -29,8 +29,8 @@ def install():
                    guard=controller.processed_data.get('quote_guard'), **details)
         logging.getLogger('handover_probe').info('HANDOVER_PROBE %s', json.dumps(row, default=str))
 
-    def valid(self, side, price, amount, *, level_id=None):
-        result = original_valid(self, side, price, amount, level_id=level_id)
+    def valid(self, side, price, amount, *, level_id=None, **kwargs):
+        result = original_valid(self, side, price, amount, level_id=level_id, **kwargs)
         if (not result and self.processed_data.get('ready') and self._spread_policy.defense is not None
                 and level_id in self.get_not_active_levels_ids([])):
             reference = self.processed_data['reference_price']
@@ -54,8 +54,8 @@ def install():
             self._handover_probe_observed = True
         return actions
 
-    def stop(self):
-        actions = original_stop(self)
+    def stop(self, **kwargs):
+        actions = original_stop(self, **kwargs)
         if actions:
             emit(self, 'guard_cancel', executor_ids=[a.executor_id for a in actions])
         return actions

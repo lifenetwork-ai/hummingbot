@@ -67,6 +67,32 @@ class RecoveryResetRequest(RecoveryCheckRequest):
                                         description='True after reviewing proposed_order_changes, proposed_uncertain_order, proposed_uncertain_orders or pending fill application.')
 
 
+class SpotOutflowReview(APIModel):
+    expected_version: int = Field(ge=0, strict=True)
+    expected_catalogue_hash: str = Field(pattern=r'^[a-f0-9]{64}$')
+    review_id: str = Field(pattern=r'^[a-f0-9]{64}$')
+    environment: Literal['demo', 'live']
+    trading_pair: str
+    window_seconds: int = Field(gt=0, strict=True)
+    previous_limit_quote: str
+    limit_quote: str
+
+
+class SpotOutflowConfirmation(SpotOutflowReview):
+    confirm: bool = Field(strict=True, description='Must be true to adopt the reviewed deployed limit.')
+
+    @model_validator(mode='after')
+    def require_confirmation(self):
+        if not self.confirm:
+            raise ValueError('Explicit confirmation required')
+        return self
+
+
+class SpotOutflowReceipt(SpotOutflowReview):
+    id: str
+    effective_version: int
+
+
 class DrawdownRearmCheckRequest(APIModel):
     expected_version: int = Field(ge=0, strict=True)
     expected_catalogue_hash: Optional[str] = Field(
@@ -225,6 +251,31 @@ class AdminRecoveryAPI:
     async def recovery(self, request):
         query = self.query(request, RecoveryQuery)
         return await self._recovery_overview(query.order_ids(), request['admin_principal'])
+
+    @api_operation(operation_id='reviewSpotOutflowLimit', summary='Review a deployed Spot limit change while stopped',
+                   tag='Recovery', response_model=SpotOutflowReview)
+    async def spot_outflow_review(self, request):
+        review = await self.run_database(self.storage().review_outflow_limit, await self.deployed_profiles(),
+                                         request['admin_principal'])
+        return web.json_response(SpotOutflowReview.model_validate(review).model_dump(mode='json'))
+
+    @api_operation(operation_id='confirmSpotOutflowLimit', summary='Adopt the reviewed Spot limit and remain stopped',
+                   tag='Recovery', request_model=SpotOutflowConfirmation, response_model=SpotOutflowReceipt,
+                   headers=('Idempotency-Key',))
+    async def spot_outflow_confirm(self, request):
+        payload = await self.access_body(request, SpotOutflowConfirmation)
+        key = request.headers.get('Idempotency-Key', '')
+        if not 1 <= len(key) <= 128 or any(not 33 <= ord(character) <= 126 for character in key):
+            raise ValueError('Idempotency-Key is required')
+
+        async def submit(catalogue):
+            return await self.run_control_database(self.storage().confirm_outflow_limit, key, payload.model_dump(),
+                                                   catalogue, request['admin_principal'], request_id(request))
+
+        result = await submit(self.catalogue)
+        if result is None:
+            result = await submit(await self.deployed_profiles())
+        return web.json_response(SpotOutflowReceipt.model_validate(result).model_dump(mode='json'))
 
     @api_operation(operation_id='getDrawdownRearm', summary='Read the Demo drawdown re-arm prerequisites and latest review',
                    tag='Recovery', response_model=RecoveryOverview)

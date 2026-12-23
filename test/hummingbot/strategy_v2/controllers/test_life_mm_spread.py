@@ -129,6 +129,11 @@ async def test_controller_fallback_fee_floor_and_dynamic_recovery_keep_anchor_an
     assert controller.processed_data['spread_policy']['state'] == 'static_fallback'
     assert controller.processed_data['reference_price'] == Decimal('.1')
     assert controller.get_price_and_amount('sell_0')[0] > Decimal('.1002')
+    # The conservative fee padding used to propose a SELL also applies to new
+    # BUYs, but a resting BUY at this price already covers its exact maker fee.
+    assert controller.spread_quote_valid(TradeType.BUY, Decimal('.0998'), Decimal(1), resting=True)
+    assert not controller.spread_quote_valid(TradeType.BUY, Decimal('.0998'), Decimal(1))
+    assert not controller.spread_quote_valid(TradeType.BUY, Decimal('.09981'), Decimal(1), resting=True)
     source._candles = feed(now=960)._candles
     await controller.update_processed_data()
     assert controller.processed_data['spread_policy']['state'] == 'dynamic'

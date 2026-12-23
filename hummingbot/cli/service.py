@@ -801,6 +801,7 @@ class ServiceHost:
         self.observations.reporting = ((initial_state or {}).get("status") or {}).get("reporting") or {}
         self.owner = BotOwnership(self.engine, self.settings.bot_id, stopping=self.stop.is_set,
                                   scoped_recovery=self.settings.scoped_recovery_enabled,
+                                  spot_buy_pacing_slices=self.settings.spot_buy_pacing_slices,
                                   on_outflow_terminal_pending=self.poll_outflow,
                                   on_halt_pending=partial(asyncio.get_running_loop().call_soon_threadsafe, self._wake_for_halt))
         self.catalogue = {kind: list_configs(kind) for kind in STRATEGY_TYPES}

@@ -38,7 +38,15 @@ class Reservation:
 
 
 class SpotOutflowProjection:
-    def __init__(self, config, pair, *, coverage_start_ms):
+    def __init__(self, config, pair, *, coverage_start_ms, pacing_slices=1):
+        if type(pacing_slices) is not int or not 1 <= pacing_slices <= 24:
+            raise ValueError("Invalid Spot BUY pacing slices")
+        self.pacing_window_ms = self.pacing_limit = None
+        self.pacing_expiry = []
+        self.pacing_net = ZERO
+        if pacing_slices > 1:
+            self.pacing_window_ms = (config.window_seconds * 1000 + pacing_slices - 1) // pacing_slices
+            self.pacing_limit = config.max_net_outflow_quote / pacing_slices
         self.config, self.pair = config, pair
         self.coverage_start_ms = coverage_start_ms
         self.now_ms = 0
@@ -61,6 +69,7 @@ class SpotOutflowProjection:
 
     def _due_work(self):
         return ((self.future and self.future[0][0] < self.now_ms)
+                or (self.pacing_expiry and self.pacing_expiry[0][0] < self.now_ms - self.pacing_window_ms)
                 or (self.expiry and self.expiry[0][0] < self.now_ms - self.config.window_seconds * 1000))
 
     def advance(self, now_ms, *, max_work=None):
@@ -89,15 +98,20 @@ class SpotOutflowProjection:
             if reservation is not None and key not in reservation.seen:
                 self._commit_quantity(reservation, key, Decimal(value[1]))
             if stamp >= start:
-                self._apply(value, 1)
-                heapq.heappush(self.expiry, (stamp, key))
-                self._latest_expiry_ms = max(self._latest_expiry_ms, stamp)
+                self._activate(key, value)
             else:
                 self.invalid.discard(key)
                 self.entries.pop(key, None)
         if not self.future:
             self.future_risk = ZERO
             self.future_costs.clear()
+        # Drain the short window first while its entries are still in the shared ledger.
+        while self.pacing_expiry and self.pacing_expiry[0][0] < now_ms - self.pacing_window_ms and work < limit:
+            _, key = heapq.heappop(self.pacing_expiry)
+            work += 1
+            self.pacing_net -= Decimal(self.entries[key][2] or '0')
+        if not self.pacing_expiry:
+            self.pacing_net = ZERO
         if max_work is None and len(self.expiry) >= 1024 and self._latest_expiry_ms < start:
             # All entries in this heap are due. Sorting once preserves exactly
             # the heappop order (including Decimal arithmetic) without repeated
@@ -134,6 +148,15 @@ class SpotOutflowProjection:
         for key, reservation in list(self.reservations.items()):
             if reservation.terminal_amount is not None and reservation.committed >= reservation.terminal_amount:
                 del self.reservations[key]
+
+    def _activate(self, key, value):
+        stamp = value[0]
+        self._apply(value, 1)
+        heapq.heappush(self.expiry, (stamp, key))
+        self._latest_expiry_ms = max(self._latest_expiry_ms, stamp)
+        if self.pacing_window_ms and stamp >= self.now_ms - self.pacing_window_ms:
+            self.pacing_net += Decimal(value[2] or '0')
+            heapq.heappush(self.pacing_expiry, (stamp, key))
 
     def _apply(self, value, direction):
         _, _, cash, fees, _ = value
@@ -218,9 +241,7 @@ class SpotOutflowProjection:
         if cash is None:
             self.invalid.add(key)
         if stamp < self.now_ms:
-            self._apply(value, 1)
-            heapq.heappush(self.expiry, (stamp, key))
-            self._latest_expiry_ms = max(self._latest_expiry_ms, stamp)
+            self._activate(key, value)
         else:
             cost = max(ZERO, cash or ZERO)
             if cost:
@@ -251,10 +272,58 @@ class SpotOutflowProjection:
                 - self.future_costs.get(identity, ZERO))
             for identity, item in self.reservations.items()), ZERO)
 
+    def _capacity(self, net, paced):
+        # SELL proceeds offset spend in their own window, never increase either cap.
+        room = self.config.max_net_outflow_quote - max(ZERO, net)
+        if self.pacing_limit is not None:
+            room = min(room, self.pacing_limit - max(ZERO, paced))
+        return room
+
+    def available_quote(self):
+        return self._capacity(self.net, self.pacing_net) - self.reserved()
+
+    def next_buy_at_ms(self, required):
+        """First expiry covering this example with unchanged reservations and no new fills.
+
+        Walk the two heaps without copying the ledger. A tie must be fully resolved,
+        including expiring SELL credits. Omit the estimate if the work budget runs out.
+        """
+        if self.reason() or self.future or required <= ZERO:
+            return None
+        target = self.reserved() + required
+        net, paced = self.net, self.pacing_net
+        if self._capacity(net, paced) >= target or self._capacity(ZERO, ZERO) < target:
+            return None
+        windows = ((self.expiry, self.config.window_seconds * 1000), (self.pacing_expiry, self.pacing_window_ms))
+        frontier = []
+
+        def visit(window, index):
+            heap, width = windows[window]
+            if index < len(heap):
+                stamp, key = heap[index]
+                heapq.heappush(frontier, (stamp + width + 1, window, key, index))
+
+        visit(0, 0)
+        visit(1, 0)
+        for _ in range(ADVANCE_BATCH):
+            if not frontier:
+                break
+            expires, window, key, index = heapq.heappop(frontier)
+            cash = Decimal(self.entries[key][2])
+            if window:
+                paced -= cash
+            else:
+                net -= cash
+            visit(window, 2 * index + 1)
+            visit(window, 2 * index + 2)
+            if (not frontier or frontier[0][0] != expires) and self._capacity(net, paced) >= target:
+                return expires
+        return None
+
     def covered_reservation(self, additional=ZERO):
         """Check the cap and return the cost from the same pass over the holds."""
         reserved = self.reserved()
-        if max(ZERO, self.net) + reserved + additional <= self.config.max_net_outflow_quote:
+        if reserved + additional <= self._capacity(self.net, self.pacing_net):
             return reserved + additional
         return None
 
@@ -294,7 +363,8 @@ class SpotOutflowProjection:
         return dict(ready=reason is None, reason_code=reason,
                     recorded_net_outflow_quote=None if reason else self.net,
                     reserved_quote=reserved,
-                    remaining_quote=None if reason else max(ZERO, self.config.max_net_outflow_quote - max(ZERO, self.net) - reserved),
+                    remaining_quote=None if reason else max(ZERO, self._capacity(self.net, self.pacing_net) - reserved),
+                    pacing_window_ms=self.pacing_window_ms, pacing_limit_quote=self.pacing_limit,
                     non_usdt_fees={token: value for token, value in self.fees.items() if value},
                     window_start_ms=max(0, self.now_ms - self.config.window_seconds * 1000), window_end_ms=self.now_ms,
                     coverage_start_ms=self.coverage_start_ms, fill_count=len(self.entries))

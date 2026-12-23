@@ -481,6 +481,10 @@ class SpotOutflowStatus(APIModel):
     window_end_ms: Optional[int]
     coverage_start_ms: Optional[int]
     fill_count: int
+    pacing_window_ms: Optional[int] = None
+    pacing_limit_quote: Optional[Decimal] = None
+    next_buy_required_quote: Optional[Decimal] = None
+    next_buy_at_ms: Optional[int] = None
     last_buy_denial: Optional[str] = None
     pending_terminal_orders: int = 0
 

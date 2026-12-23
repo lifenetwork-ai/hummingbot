@@ -214,7 +214,8 @@ class _WalletWait:
 
 class BotOwnership:
     def __init__(self, engine, bot_id, *, stopping=None, scoped_recovery=False, on_outflow_terminal_pending=None,
-                 on_halt_pending=None):
+                 on_halt_pending=None, spot_buy_pacing_slices=1):
+        self._spot_buy_pacing_slices = spot_buy_pacing_slices
         self.engine = engine
         self.store = BotStateStore(engine, bot_id)
         self.owner_uuid = str(uuid.uuid4())
@@ -2698,9 +2699,12 @@ class BotOwnership:
             self.reconciling = True
             try:
                 if reuse_outflow:
+                    self.spot_outflow.reset_buy_preview()
                     await self.spot_outflow.advance(int(final_row['database_now'] * 1000))
                 else:
-                    self.spot_outflow = SpotOutflowGuard(self, policy, on_terminal_pending=self._on_outflow_terminal_pending)
+                    self.spot_outflow = SpotOutflowGuard(
+                        self, policy, on_terminal_pending=self._on_outflow_terminal_pending,
+                        pacing_slices=self._spot_buy_pacing_slices)
                     await self.spot_outflow.initialize()
                 policies = getattr(core.strategy.config, "mm_bootstrap_policies", None)
                 if policies:

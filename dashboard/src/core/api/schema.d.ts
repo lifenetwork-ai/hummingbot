@@ -631,6 +631,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/risk/spot-outflow": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Review a deployed Spot limit change while stopped */
+        get: operations["reviewSpotOutflowLimit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/risk/spot-outflow/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Adopt the reviewed Spot limit and remain stopped */
+        post: operations["confirmSpotOutflowLimit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/sessions": {
         parameters: {
             query?: never;
@@ -5316,12 +5350,87 @@ export interface components {
             /** Window Seconds */
             window_seconds: number;
         };
+        /** SpotOutflowConfirmation */
+        SpotOutflowConfirmation: {
+            /**
+             * Confirm
+             * @description Must be true to adopt the reviewed deployed limit.
+             */
+            confirm: boolean;
+            /**
+             * Environment
+             * @enum {string}
+             */
+            environment: "demo" | "live";
+            /** Expected Catalogue Hash */
+            expected_catalogue_hash: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Limit Quote */
+            limit_quote: string;
+            /** Previous Limit Quote */
+            previous_limit_quote: string;
+            /** Review Id */
+            review_id: string;
+            /** Trading Pair */
+            trading_pair: string;
+            /** Window Seconds */
+            window_seconds: number;
+        };
         /** SpotOutflowPolicy */
         SpotOutflowPolicyOutput: {
             /** Fee Allowance Rate */
             fee_allowance_rate: string;
             /** Max Net Outflow Quote */
             max_net_outflow_quote: string;
+            /** Trading Pair */
+            trading_pair: string;
+            /** Window Seconds */
+            window_seconds: number;
+        };
+        /** SpotOutflowReceipt */
+        SpotOutflowReceiptOutput: {
+            /** Effective Version */
+            effective_version: number;
+            /**
+             * Environment
+             * @enum {string}
+             */
+            environment: "demo" | "live";
+            /** Expected Catalogue Hash */
+            expected_catalogue_hash: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Id */
+            id: string;
+            /** Limit Quote */
+            limit_quote: string;
+            /** Previous Limit Quote */
+            previous_limit_quote: string;
+            /** Review Id */
+            review_id: string;
+            /** Trading Pair */
+            trading_pair: string;
+            /** Window Seconds */
+            window_seconds: number;
+        };
+        /** SpotOutflowReview */
+        SpotOutflowReviewOutput: {
+            /**
+             * Environment
+             * @enum {string}
+             */
+            environment: "demo" | "live";
+            /** Expected Catalogue Hash */
+            expected_catalogue_hash: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Limit Quote */
+            limit_quote: string;
+            /** Previous Limit Quote */
+            previous_limit_quote: string;
+            /** Review Id */
+            review_id: string;
             /** Trading Pair */
             trading_pair: string;
             /** Window Seconds */
@@ -5341,12 +5450,32 @@ export interface components {
              * @default null
              */
             last_buy_denial: string | null;
+            /**
+             * Next Buy At Ms
+             * @default null
+             */
+            next_buy_at_ms: number | null;
+            /**
+             * Next Buy Required Quote
+             * @default null
+             */
+            next_buy_required_quote: string | null;
             /** Non Usdt Fees */
             non_usdt_fees: {
                 [key: string]: string;
             };
             /** Observed At */
             observed_at: string | null;
+            /**
+             * Pacing Limit Quote
+             * @default null
+             */
+            pacing_limit_quote: string | null;
+            /**
+             * Pacing Window Ms
+             * @default null
+             */
+            pacing_window_ms: number | null;
             /**
              * Pending Terminal Orders
              * @default 0
@@ -11514,6 +11643,307 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RecoveryOperationOutput"];
+                };
+            };
+            /** @description Invalid JSON */
+            400: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Basic authentication required */
+            401: {
+                headers: {
+                    "WWW-Authenticate"?: string;
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Origin not permitted */
+            403: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Control or retry identity conflict */
+            409: {
+                headers: {
+                    /** @description Seconds until a new check may be requested, when present */
+                    "Retry-After"?: number;
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "control_version_changed",
+                     *       "error": "control_or_idempotency_conflict",
+                     *       "fields": [],
+                     *       "request_id": "example-request",
+                     *       "retry": "refresh_state"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported content type */
+            415: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request validation failed */
+            422: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "yaml_configuration_read_only",
+                     *       "error": "validation_failed",
+                     *       "fields": [
+                     *         {
+                     *           "code": "yaml_configuration_read_only",
+                     *           "path": "references"
+                     *         }
+                     *       ],
+                     *       "request_id": "example-request",
+                     *       "retry": "fix_request"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected server error */
+            500: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service/data unavailable */
+            503: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    reviewSpotOutflowLimit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpotOutflowReviewOutput"];
+                };
+            };
+            /** @description Invalid JSON */
+            400: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Basic authentication required */
+            401: {
+                headers: {
+                    "WWW-Authenticate"?: string;
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Origin not permitted */
+            403: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Control or retry identity conflict */
+            409: {
+                headers: {
+                    /** @description Seconds until a new check may be requested, when present */
+                    "Retry-After"?: number;
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "control_version_changed",
+                     *       "error": "control_or_idempotency_conflict",
+                     *       "fields": [],
+                     *       "request_id": "example-request",
+                     *       "retry": "refresh_state"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported content type */
+            415: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request validation failed */
+            422: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "yaml_configuration_read_only",
+                     *       "error": "validation_failed",
+                     *       "fields": [
+                     *         {
+                     *           "code": "yaml_configuration_read_only",
+                     *           "path": "references"
+                     *         }
+                     *       ],
+                     *       "request_id": "example-request",
+                     *       "retry": "fix_request"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected server error */
+            500: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service/data unavailable */
+            503: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    confirmSpotOutflowLimit: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Stable retry identity; reuse only for the identical request body */
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpotOutflowConfirmation"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpotOutflowReceiptOutput"];
                 };
             };
             /** @description Invalid JSON */

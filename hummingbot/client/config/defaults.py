@@ -15,6 +15,7 @@ DEFAULT_ENV_CONFIG = MappingProxyType({
     "ENGINE_DIAGNOSTICS_ENABLED": "false",
     "MM_SCOPED_RECOVERY_ENABLED": "false",
     "MM_AUTO_RECOVERY_ENABLED": "true",
+    "MM_SPOT_BUY_PACING_SLICES": "1",
     "ADMIN_API_ENABLED": "false",
     "ADMIN_BASIC_AUTH_ENABLED": "false",
     "ADMIN_GOOGLE_AUTH_ENABLED": "false",

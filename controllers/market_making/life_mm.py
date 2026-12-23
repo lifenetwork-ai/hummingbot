@@ -74,6 +74,7 @@ class _SpotRetention:
     withdrawals: dict[str, str]
     executors: tuple[ExecutorInfo, ...]
     stages: dict[str, str]
+    policy_reasons: dict[str, str]
 
 
 class _ExecutorUpdateEvent(asyncio.Event):
@@ -371,27 +372,37 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self.config.spread_policy.volatility.enabled:
             self.market_data_provider.acquire_candle_feed(self._spread_candle_config(), self)
 
-    def spread_quote_valid(self, side, price, amount, *, level_id=None, retaining=False):
+    def spread_quote_valid(self, side, price, amount, *, level_id=None, retaining=False, resting=False):
+        return self._spread_denial(side, price, amount, level_id=level_id, retaining=retaining, resting=resting) is None
+
+    def _spread_denial(self, side, price, amount, *, level_id, retaining, resting):
         if not self.config.spread_policy.enabled:
-            return True
+            return None
         if not self.processed_data.get("ready") and not (retaining and self.processed_data.get("inventory_wait")):
-            return False
+            return 'not_ready'
         now = self.market_data_provider.time()
         if self._spread_policy.multiplier(now) is None and self.config.spread_policy.volatility.on_unavailable == "wait":
-            return False
+            return 'candles_unavailable'
         reference = self.processed_data["reference_price"]
         spreads = self._effective_spreads[0 if side == TradeType.BUY else 1]
         actual = (reference - price if side == TradeType.BUY else price - reference) / reference
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         if self._spread_policy.defense is not None:
             if level_id not in self.get_not_active_levels_ids([]) or self.get_trade_type_from_level_id(level_id) != side:
-                return False
+                return 'defense_level'
             index = int(self.get_level_from_level_id(level_id))
             target_price, target_amount = self.get_price_and_amount(level_id)
             if actual < spreads[index] or amount * price > target_price * target_amount:
-                return False
-        return actual >= min(spreads) and self._spread_policy.quote_valid(
-            connector, self.config.trading_pair, side, price, amount, reference)
+                return 'defense_limit'
+        floor = min(spreads)
+        if (resting and self._spread_policy.defense is None and self.config.spread_policy.fee_floor
+                and self._effective_spreads is self._spread_policy.effective):
+            floor = self._spread_policy.resting_floors[side]
+        if actual < floor:
+            return 'spread_floor'
+        if not self._spread_policy.quote_valid(connector, self.config.trading_pair, side, price, amount, reference):
+            return 'fee_floor'
+        return None
 
     def bind_volatility_defense(self, *, paused, checkpoint):
         self._volatility_saved_pause = paused
@@ -1116,6 +1127,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self.config, executors, actions, reason,
             withdrawals=retention.withdrawals if retention is not None else None,
             stages=retention.stages if retention is not None else None,
+            policy_reasons=retention.policy_reasons if retention is not None else None,
             retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
             retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None,
             wallet_fault_cause=self.processed_data.get('wallet_fault_cause') if reason == 'account_balance_unavailable' else None)
@@ -1412,11 +1424,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             base = admission_balance(connector, cfg.trading_pair.split('-')[0], connectors=markets)
             quote = admission_balance(connector, 'USDT', connectors=markets)
             levels = set(self.get_not_active_levels_ids([]))
-            resident, withdrawals = {}, {}
+            resident, withdrawals, policy_reasons = {}, {}, {}
             matched, venue_ids, filled_sides = set(), set(), set()
             stages = {}
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             sell_costs_known = True
+            all_open = True
 
             def reserve_sell(order, amount, *, local=False):
                 nonlocal reserved_sell, sell_costs_known
@@ -1491,8 +1504,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         or order.exchange_order_id and order.exchange_order_id in venue_ids
                         or connector.in_flight_orders.get(order.client_order_id) is not order):
                     return reject('order_identity')
-                if (not self.quote_price_valid(order.price)
-                        or not self.spread_quote_valid(entry.side, order.price, order.amount, level_id=entry.level_id, retaining=True)):
+                all_open &= order.current_state == OrderState.OPEN
+                policy = 'price_bounds'
+                if self.quote_price_valid(order.price):
+                    policy = self._spread_denial(
+                        entry.side, order.price, order.amount - order.executed_amount_base,
+                        level_id=entry.level_id, retaining=True, resting=order.current_state == OrderState.OPEN)
+                if policy:
+                    policy_reasons[entry.id] = policy
                     # Price eligibility is local. Still count this order's
                     # reservation and any partial fill until cancellation is proven.
                     withdrawals[entry.id] = 'quote_policy'
@@ -1535,6 +1554,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known,
                 buy_notional=buy_notional, committed_cost=committed_cost,
+                # A peer outside policy still has a full debit until cancellation.
+                # Never let it withdraw another valid level solely by being selected.
+                settled_sells_only=all_open and len(matched) == len(resident) and not (buy_notional or filled_sides),
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
             for identity, side in resident.items():
                 stage = stages.get(identity)
@@ -1565,7 +1587,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif causes == {'quote_refresh'}:
                     denial = 'quote_refresh'
                 self.processed_data['retention_denial'] = denial
-            return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors, stages)
+            return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors, stages, policy_reasons)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause
@@ -1910,7 +1932,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             order = self._acknowledged_entry(connector, executor.config, (executor.custom_info or {}).get('order_ids'))
             if order is not None and self.spread_quote_valid(
                     executor.config.side, quote_price(executor.config), order.amount - order.executed_amount_base,
-                    level_id=executor.config.level_id):
+                    level_id=executor.config.level_id, resting=True):
                 valid.add(executor.id)
         mandatory = {executor.id for executor in expired
                      if (len(self.config.buy_spreads if executor.config.side == TradeType.BUY else self.config.sell_spreads) < 2

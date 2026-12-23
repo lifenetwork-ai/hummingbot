@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { AlertCircle, AlertTriangle, ChevronDown, Info, ShieldCheck } from 'lucide-react'
 import type { components } from '../../core/api/schema'
 import { quoteSideActivity, type ObservationState, type OverviewModel } from './model'
@@ -8,7 +8,7 @@ import { Badge } from '../../shared/components/Badge'
 import { GlossaryTooltip } from '../../shared/components/GlossaryTooltip'
 import { cn } from '../../shared/utils/cn'
 import { formatUtcDateTime } from '../../shared/utils/dateTime'
-import { formatSpread, formatUsdt, formatWindowDuration, stripTrailingPeriod } from '../../shared/utils/formatters'
+import { formatDuration, formatSpread, formatUsdt, formatWindowDuration, stripTrailingPeriod } from '../../shared/utils/formatters'
 import { humanizeReasonCode } from '../../shared/utils/glossary'
 
 export interface RiskGuardsCardProps {
@@ -50,6 +50,25 @@ function statusBadgeTone(current: boolean, blocked: boolean, warn = false): 'neu
   if (blocked) return 'danger'
   if (warn) return 'warning'
   return 'success'
+}
+
+function SpotBuyWait({ until }: { until: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  const waiting = until > now
+  useEffect(() => {
+    if (!waiting) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [waiting])
+
+  if (!waiting) return <p>Awaiting a fresh allowance check.</p>
+  const seconds = Math.ceil((until - now) / 1000)
+  return (
+    <p>
+      Estimated wait for this amount <strong className="font-mono tabular-nums">{formatDuration(seconds)}</strong>
+      {' '}({seconds >= 3600 ? 'hh:mm:ss' : 'mm:ss'}), assuming no new fills and unchanged reservations.
+    </p>
+  )
 }
 
 /**
@@ -107,6 +126,16 @@ export function RiskGuardsCard({
   const outflowCurrent = outflowRule.state !== 'unverified'
   const drawdownBlocked = drawdownRule.state === 'blocked'
   const outflowBlocked = outflowRule.state === 'blocked'
+  const allowance = formatUsdt(outflow?.remaining_quote)
+  const requiredBuy = formatUsdt(outflow?.next_buy_required_quote)
+  // Check for a positive mantissa without converting the quote amount to a float.
+  const positiveBuy = requiredBuy !== '—' && /^\+?[0.]*[1-9]/.test(outflow?.next_buy_required_quote ?? '')
+  const hasDeniedBuy = outflowCurrent && outflow?.last_buy_denial === 'spot_outflow_limit' &&
+    outflow.pending_terminal_orders === 0 &&
+    (outflow.reason_code == null || outflow.reason_code === 'spot_outflow_limit') &&
+    Date.parse(outflow.observed_at ?? '') <= Date.now() && allowance !== '—' && positiveBuy
+  const buyEstimate = outflow?.next_buy_at_ms
+  const canEstimate = hasDeniedBuy && buyEstimate != null && Number.isSafeInteger(buyEstimate) && buyEstimate > 0
 
   const drawdownCurrentNum = drawdownCurrent ? parseOrNull(drawdown?.global_drawdown_quote) : null
   const drawdownMaxNum = parseOrNull(drawdown?.max_global_drawdown_quote)
@@ -418,20 +447,26 @@ export function RiskGuardsCard({
                   </Badge>
                 )}
               </div>
-              <Badge tone={statusBadgeTone(outflowCurrent, outflowBlocked, isOutflowWarn)} size="sm" className="gap-1.5">
+              <Badge tone={statusBadgeTone(outflowCurrent, outflowBlocked, isOutflowWarn || hasDeniedBuy)} size="sm" className="gap-1.5">
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
-                {riskStateLabel(outflowRule.state)}
+                {hasDeniedBuy && !outflowBlocked ? 'Waiting for allowance' : riskStateLabel(outflowRule.state)}
               </Badge>
             </div>
 
-            {outflowBlocked && (
-              <div className="mt-2.5 space-y-1.5 rounded-button border border-app-danger/30 bg-app-danger/10 px-3 py-2 text-xs">
-                <p className="break-words font-semibold text-app-danger">
-                  New Spot BUY orders blocked by policy ({outflow?.reason_code ?? 'outflow cap reached'}).
+            {(outflowBlocked || hasDeniedBuy) && (
+              <div className={cn(
+                'mt-2.5 space-y-1.5 rounded-button border px-3 py-2 text-xs',
+                outflowBlocked ? 'border-app-danger/30 bg-app-danger/10' : 'border-app-warning/30 bg-app-warning/10',
+              )}>
+                <p className="break-words font-semibold tabular-nums">
+                  {hasDeniedBuy
+                    ? `Last Spot BUY proposal needed ${requiredBuy} including fees, above the remaining allowance.`
+                    : `Spot BUY restricted by policy${outflow?.reason_code ? ` (${outflow.reason_code})` : ''}.`}
                 </p>
-                <p className="text-app-text">
-                  SELL admission remains subject to its own checks. Monitor remaining allowance as fills expire and reservations change. Review bound policy compatibility with Engineering when changing Managed YAML limits.
-                </p>
+                {canEstimate
+                  ? <SpotBuyWait key={buyEstimate} until={buyEstimate} />
+                  : <p>Estimated wait unavailable.</p>}
+                <p>SELL orders have separate checks.</p>
               </div>
             )}
 
@@ -452,9 +487,9 @@ export function RiskGuardsCard({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-app-muted">Remaining allowance</dt>
-                  <dd className="font-mono font-semibold tabular-nums text-app-text">
-                    {outflow?.remaining_quote ? formatUsdt(outflow.remaining_quote) : '—'}
+                  <dt className="text-app-muted">Remaining BUY allowance</dt>
+                  <dd className="break-words font-mono font-semibold tabular-nums text-app-text">
+                    {allowance}
                   </dd>
                 </div>
                 <div>
@@ -463,6 +498,14 @@ export function RiskGuardsCard({
                     {outflow?.reserved_quote ? formatUsdt(outflow.reserved_quote) : '—'}
                   </dd>
                 </div>
+                {outflow?.pacing_window_ms != null && outflow.pacing_window_ms > 0 && outflow.pacing_limit_quote != null && (
+                  <div className="col-span-full">
+                    <dt className="text-app-muted">Pacing limit</dt>
+                    <dd className="break-words font-mono font-semibold tabular-nums text-app-text">
+                      {formatUsdt(outflow.pacing_limit_quote)} / {formatWindowDuration(outflow.pacing_window_ms / 1000)}
+                    </dd>
+                  </div>
+                )}
                 {outflow?.window_start_ms != null && outflow?.window_end_ms != null && (
                   <div className="col-span-2 sm:col-span-3 border-t border-app-border/40 pt-1.5 font-mono text-[10px] text-app-muted">
                     Window: {formatUtcDateTime(new Date(outflow.window_start_ms).toISOString())} → {formatUtcDateTime(new Date(outflow.window_end_ms).toISOString())}
@@ -474,12 +517,12 @@ export function RiskGuardsCard({
 
             <p className="mt-3 flex items-start gap-2 text-xs leading-5 text-app-muted">
               <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
-              <span>Recorded net outflow within the rolling policy window; limit changes are managed in backend YAML.</span>
+              <span>The bar shows recorded net outflow. The BUY allowance accounts for reservations and any pacing limit. Engineering manages the limits.</span>
             </p>
 
-            {!outflowBlocked && (
+            {!outflowBlocked && !hasDeniedBuy && (
               <p className="mt-2 text-xs text-app-muted">
-                {outflowCurrent ? 'Buying permitted per policy.' : 'Current state unverified.'}
+                {outflowCurrent ? 'Each Spot BUY is checked when submitted.' : 'Current state unverified.'}
               </p>
             )}
           </section>

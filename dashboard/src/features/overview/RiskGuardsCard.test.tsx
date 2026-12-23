@@ -1,9 +1,71 @@
-import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { act, render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { contextStatus } from '../../test/mocks/contextFixtures'
 import { completionOverview } from '../../test/mocks/completionFixtures'
 import { RiskGuardsCard } from './RiskGuardsCard'
 import type { components } from '../../core/api/schema'
+
+describe('Spot Outflow allowance', () => {
+  const now = Date.parse('2026-11-10T00:00:00Z')
+  const outflow: components['schemas']['SpotOutflowStatusOutput'] = {
+    ready: true, stale: false, observed_at: new Date(now).toISOString(), buy_allowed: true,
+    binding: null, reason_code: null, last_buy_denial: 'spot_outflow_limit',
+    policy: { window_seconds: 3600, max_net_outflow_quote: '100', trading_pair: 'LIFE-USDT', fee_allowance_rate: '0.001' },
+    recorded_net_outflow_quote: '60', reserved_quote: '3', remaining_quote: '7.25',
+    pacing_window_ms: 900_000, pacing_limit_quote: '25',
+    next_buy_required_quote: '10.01', next_buy_at_ms: now + 61_001,
+    coverage_start_ms: null, window_start_ms: null, window_end_ms: null,
+    non_usdt_fees: {}, pending_terminal_orders: 0, fill_count: 2,
+  }
+
+  beforeEach(() => { vi.useFakeTimers({ now }) })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('shows the effective allowance and a conditional wait for the last BUY including fees', () => {
+    render(<RiskGuardsCard status={{ ...contextStatus, spot_outflow: outflow }} observation="fresh" />)
+
+    expect(screen.getByText('Remaining BUY allowance').nextElementSibling).toHaveTextContent('7.25 USDT')
+    expect(screen.getByText('Pacing limit').nextElementSibling).toHaveTextContent('25.00 USDT / 15 minutes')
+    expect(screen.getByText(/Last Spot BUY/)).toHaveTextContent('10.01 USDT including fees')
+    expect(screen.getByText(/Estimated wait/)).toHaveTextContent('01:02')
+    expect(screen.getByText(/no new fills and unchanged reservations/i)).toBeInTheDocument()
+    expect(screen.queryByText(/cap reached/i)).not.toBeInTheDocument()
+
+    act(() => vi.advanceTimersByTime(2000))
+    expect(screen.getByText(/Estimated wait/)).toHaveTextContent('01:00')
+    act(() => vi.advanceTimersByTime(60_000))
+    expect(screen.getByText(/Awaiting a fresh allowance/)).toBeInTheDocument()
+    expect(screen.queryByText(/Buying permitted|00:00$/)).not.toBeInTheDocument()
+  })
+
+  it('distinguishes zero allowance from missing data and leaves unknown waits open', () => {
+    const unpaced = { ...outflow, buy_allowed: false, pacing_window_ms: null, pacing_limit_quote: null, next_buy_at_ms: null, remaining_quote: '0' }
+    const { rerender } = render(<RiskGuardsCard status={{ ...contextStatus, spot_outflow: unpaced }} observation="fresh" />)
+    expect(screen.getByText('Remaining BUY allowance').nextElementSibling).toHaveTextContent('0.00 USDT')
+    expect(screen.queryByText('Pacing limit')).not.toBeInTheDocument()
+    expect(screen.getByText(/Estimated wait unavailable/)).toBeInTheDocument()
+
+    rerender(<RiskGuardsCard status={{ ...contextStatus, spot_outflow: { ...unpaced, next_buy_required_quote: null, remaining_quote: null } }} observation="fresh" />)
+    expect(screen.getByText('Remaining BUY allowance').nextElementSibling).toHaveTextContent('—')
+    expect(screen.queryByText(/Last Spot BUY/)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    { stale: true }, { ready: false }, { observed_at: null }, { observed_at: 'invalid' },
+    { observed_at: new Date(now + 1000).toISOString() }, { pending_terminal_orders: 1 },
+    { last_buy_denial: null }, { next_buy_required_quote: null }, { remaining_quote: null },
+    { next_buy_at_ms: Number.NaN }, { reason_code: 'spot_outflow_reconciling' },
+    { next_buy_required_quote: '0' }, { remaining_quote: 'invalid' },
+  ])('withholds an unsafe estimate for %o', (override) => {
+    render(<RiskGuardsCard status={{ ...contextStatus, spot_outflow: { ...outflow, ...override } }} observation="fresh" />)
+    expect(screen.queryByText(/01:02|Buying permitted|NaN/)).not.toBeInTheDocument()
+  })
+
+  it('hides the last allowance and estimate when status is stale', () => {
+    render(<RiskGuardsCard status={{ ...contextStatus, spot_outflow: outflow }} observation="stale" />)
+    expect(screen.queryByText(/7\.25 USDT|Estimated wait|Last Spot BUY/)).not.toBeInTheDocument()
+  })
+})
 
 describe('RiskGuardsCard evidence boundaries', () => {
   it('does not infer safety or fabricate utilization/thresholds when policy observations are absent', () => {

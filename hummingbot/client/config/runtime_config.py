@@ -48,6 +48,7 @@ class RuntimeSettings:
     database_pool_size: int = int(DEFAULT_ENV_CONFIG["DB_POOL_SIZE"])
     engine_diagnostics_enabled: bool = False
     scoped_recovery_enabled: bool = False
+    spot_buy_pacing_slices: int = int(DEFAULT_ENV_CONFIG["MM_SPOT_BUY_PACING_SLICES"])
     auto_recovery_enabled: bool = DEFAULT_ENV_CONFIG["MM_AUTO_RECOVERY_ENABLED"] == "true"
 
     @classmethod
@@ -76,6 +77,12 @@ class RuntimeSettings:
                 raise ValueError
         except (ValueError, TypeError):
             raise RuntimeConfigurationError("DB_POOL_SIZE must be an integer between 5 and 50.") from None
+        try:
+            slices = int(values.get("MM_SPOT_BUY_PACING_SLICES", DEFAULT_ENV_CONFIG["MM_SPOT_BUY_PACING_SLICES"]))
+            if not 1 <= slices <= 24:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise RuntimeConfigurationError("MM_SPOT_BUY_PACING_SLICES must be an integer between 1 and 24.") from None
         bot_id = values.get("BOT_ID", DEFAULT_ENV_CONFIG["BOT_ID"])
         if not bot_id.strip() or len(bot_id) > 128:
             raise RuntimeConfigurationError("BOT_ID must contain 1–128 characters.")
@@ -87,6 +94,7 @@ class RuntimeSettings:
                    bot_id=bot_id, port=port, database_pool_size=pool_size,
                    engine_diagnostics_enabled=flag("ENGINE_DIAGNOSTICS_ENABLED"),
                    scoped_recovery_enabled=flag("MM_SCOPED_RECOVERY_ENABLED"),
+                   spot_buy_pacing_slices=slices,
                    auto_recovery_enabled=flag("MM_AUTO_RECOVERY_ENABLED"))
 
 

@@ -183,6 +183,7 @@ class SpreadPolicy:
         self.completed_at = None
         self.state = 'disabled' if not config.enabled else 'static'
         self.effective = None
+        self.resting_floors = {}
         self.defense = VolatilityDefense(config.volatility.defense) if config.volatility.defense is not None else None
 
     def refresh(self, feed, now):
@@ -292,11 +293,14 @@ class SpreadPolicy:
             factor, self.state = ONE, 'static_fallback'
         else:
             self.state = 'dynamic' if cfg.enabled else 'static'
-        result = []
+        result, floors = [], {}
         for side, spreads, allocations in ((TradeType.BUY, buy, buy_quote), (TradeType.SELL, sell, sell_quote)):
             values, previous = [], Decimal('0')
             for spread, allocation in zip(spreads, allocations):
                 spread = max(previous, Decimal(str(spread)) * factor)
+                if not values:
+                    # Preserve the floor before padding the proposed size for fees.
+                    floors[side] = spread
                 if self.config.fee_floor:
                     for _ in range(8):
                         if not 0 < spread < 1:
@@ -318,6 +322,7 @@ class SpreadPolicy:
                 values.append(spread)
                 previous = spread
             result.append(values)
+        self.resting_floors = floors
         self.effective = tuple(result)
         return self.effective
 

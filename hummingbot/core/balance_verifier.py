@@ -7,7 +7,6 @@ from enum import Enum, auto
 from typing import NamedTuple
 
 from hummingbot.connector.okx_account_observations import (
-    MAX_RETENTION_READ_AGE_NS,
     OMITTED_BALANCE,
     WALLET_RECHECK_WAIT_NS,
     BalanceSnapshot,
@@ -393,7 +392,7 @@ class BalanceVerifier:
             raise ValueError('account_balance_unavailable')
         return max(inventory, _amount(self.shared().amounts[0]))
 
-    def _retention_deadline_ns(self, fault):
+    def _retention_deadline_ns(self, fault, *, independent_sells=False):
         """Limit an existing reservation to the first dispute and original REST read."""
         if self.trusted or fault.private_conflict.native_ms != self.venue_ms:
             raise SpotRetentionDenied('currency_evidence_changed')
@@ -402,10 +401,10 @@ class BalanceVerifier:
         now = time.monotonic_ns()
         if first is None or not 0 < start <= first <= fault.received_ns <= now:
             raise SpotRetentionDenied('wallet_clock_invalid')
-        if now >= start + MAX_RETENTION_READ_AGE_NS:
-            raise SpotRetentionDenied('signed_read_expired')
-        if now >= first + WALLET_RECHECK_WAIT_NS:
-            raise SpotRetentionDenied('dispute_timeout')
+        deadline = fault.retention_limit_ns(independent_sells=independent_sells)
+        if now >= deadline:
+            raise SpotRetentionDenied('dispute_timeout' if deadline == first + WALLET_RECHECK_WAIT_NS
+                                      else 'signed_read_expired')
         private = dict(fault.private_conflict.amounts)
         cash, equity = _amount(self.cash), _amount(self.equity)
         private_equity = _amount(private['equity'])
@@ -416,10 +415,10 @@ class BalanceVerifier:
                 or _amount(self.available_cash) > cash or _amount(self.available_equity) > equity
                 or _amount(private['available_cash']) > cash or _amount(private['available_equity']) > private_equity):
             raise SpotRetentionDenied('wallet_amount_conflict')
-        return fault.retention_deadline_ns
+        return deadline
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
-                             committed_cost, inventory_time=None):
+                             committed_cost, inventory_time=None, settled_sells_only=False):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -427,13 +426,9 @@ class BalanceVerifier:
         faults, failure = spot_retention_faults(connector, self.asset, self.snapshot)
         if faults is None:
             raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause=failure)
-        deadlines = []
         for balance in (self, quote):
-            fault = faults.get(balance.asset)
-            if fault is None:
+            if balance.asset not in faults:
                 balance.shared()
-                continue
-            deadlines.append(balance._retention_deadline_ns(fault))
         cash, equity = _amount(self.cash), _amount(self.equity)
         if equity != _amount(self.engine_total):
             raise SpotRetentionDenied('wallet_amount_conflict')
@@ -471,10 +466,21 @@ class BalanceVerifier:
         # the same signed base row and enough free base to cover every
         # outstanding debit again without counting frozen funds.
         independent_sell_cover = (
-            can_wait and not exact and self.trusted and hold is not None and sell_costs_known and reserved_base > 0
+            can_wait and self.trusted and hold is not None and sell_costs_known and reserved_base > 0
             and self.venue_ms is not None and self.snapshot.confirmed_times.get(self.asset) == self.venue_ms
             and self.snapshot.spot_cash_gaps.get(self.asset) == 0
             and reserved_base <= min(self.spendable(spot=True, require_cash=True), _amount(self.available_equity)))
+        independent_sells = False
+        if settled_sells_only and not buy_notional and independent_sell_cover:
+            dispute = faults['USDT']
+            private = dict(dispute.private_conflict.amounts)
+            independent_sells = (
+                dispute.retention_read_ns == self.snapshot.read_started_ns
+                and _amount(private['available_cash']) == _amount(quote.available_cash)
+                and _amount(private['available_equity']) == _amount(quote.available_equity)
+                and hold.free_floor == min(_amount(quote.available_cash), _amount(quote.available_equity)))
+        deadlines = [balance._retention_deadline_ns(faults[balance.asset], independent_sells=independent_sells)
+                     for balance in (self, quote) if balance.asset in faults]
         return SpotRetentionProof(min(deadlines), can_wait_before_send=can_wait, exact_cash_holds=exact,
                                   independent_sell_cover=independent_sell_cover,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded)
