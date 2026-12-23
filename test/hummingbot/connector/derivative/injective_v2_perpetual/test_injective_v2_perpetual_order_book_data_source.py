@@ -1,7 +1,10 @@
 import asyncio
 import re
 from decimal import Decimal
-from test.hummingbot.connector.exchange.injective_v2.programmable_query_executor import ProgrammableQueryExecutor
+from test.hummingbot.connector.exchange.injective_v2.programmable_query_executor import (
+    ProgrammableQueryExecutor,
+    disable_live_height_sync,
+)
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Awaitable, Optional, Union
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -45,6 +48,7 @@ class InjectiveV2APIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
 
     @patch("hummingbot.core.utils.trading_pair_fetcher.TradingPairFetcher.fetch_all")
     def setUp(self, _) -> None:
+        disable_live_height_sync(self)
         super().setUp()
         self.async_tasks = []
 
@@ -81,11 +85,6 @@ class InjectiveV2APIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
             ".InjectiveGranteeDataSource.initialize_trading_account"
         )
         self.initialize_trading_account_patch.start()
-        self._initialize_timeout_height_patch = patch(
-            "hummingbot.connector.exchange.injective_v2.data_sources.injective_grantee_data_source"
-            ".AsyncClient.sync_timeout_height"
-        )
-        self._initialize_timeout_height_patch.start()
 
         self.query_executor = ProgrammableQueryExecutor()
         self.connector._data_source._query_executor = self.query_executor
@@ -94,10 +93,8 @@ class InjectiveV2APIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
 
         self.log_records = []
         self._logs_event: Optional[asyncio.Event] = None
-        self.data_source.logger().setLevel(1)
-        self.data_source.logger().addHandler(self)
-        self.data_source._data_source.logger().setLevel(1)
-        self.data_source._data_source.logger().addHandler(self)
+        self.capture_test_logs(self.data_source.logger())
+        self.capture_test_logs(self.data_source._data_source.logger())
 
         self.connector._set_trading_pair_symbol_map(bidict({self.market_id: self.trading_pair}))
 
@@ -105,7 +102,6 @@ class InjectiveV2APIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         await self.data_source._data_source.stop()
 
     def tearDown(self) -> None:
-        self._initialize_timeout_height_patch.stop()
         self.initialize_trading_account_patch.stop()
         for task in self.async_tasks:
             task.cancel()

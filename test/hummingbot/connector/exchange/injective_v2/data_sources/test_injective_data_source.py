@@ -1,7 +1,10 @@
 import asyncio
 import re
 from decimal import Decimal
-from test.hummingbot.connector.exchange.injective_v2.programmable_query_executor import ProgrammableQueryExecutor
+from test.hummingbot.connector.exchange.injective_v2.programmable_query_executor import (
+    ProgrammableQueryExecutor,
+    disable_live_height_sync,
+)
 from typing import Awaitable, Optional, Union
 from unittest import TestCase
 from unittest.mock import patch
@@ -35,11 +38,7 @@ class InjectiveGranteeDataSourceTests(TestCase):
 
     @patch("hummingbot.core.utils.trading_pair_fetcher.TradingPairFetcher.fetch_all")
     def setUp(self, _) -> None:
-        self._initialize_timeout_height_sync_task = patch(
-            "hummingbot.connector.exchange.injective_v2.data_sources.injective_grantee_data_source"
-            ".AsyncClient._initialize_timeout_height_sync_task"
-        )
-        self._initialize_timeout_height_sync_task.start()
+        disable_live_height_sync(self)
         super().setUp()
         self._original_async_loop = asyncio.get_event_loop()
         self.async_loop = asyncio.new_event_loop()
@@ -69,8 +68,10 @@ class InjectiveGranteeDataSourceTests(TestCase):
 
         self.log_records = []
         self._logs_event: Optional[asyncio.Event] = None
+        self.addCleanup(self.data_source.logger().setLevel, self.data_source.logger().level)
         self.data_source.logger().setLevel(1)
         self.data_source.logger().addHandler(self)
+        self.addCleanup(self.data_source.logger().removeHandler, self)
 
     def tearDown(self) -> None:
         self.async_run_with_timeout(self.data_source.stop())
@@ -81,7 +82,6 @@ class InjectiveGranteeDataSourceTests(TestCase):
         # Since the event loop will change we need to remove the logs event created in the old event loop
         self._logs_event = None
         asyncio.set_event_loop(self._original_async_loop)
-        self._initialize_timeout_height_sync_task.stop()
         super().tearDown()
 
     def async_run_with_timeout(self, coroutine: Awaitable, timeout: float = 1):
@@ -351,6 +351,7 @@ class InjectiveReadOnlyDataSourceTests(TestCase):
 
     @patch("hummingbot.core.utils.trading_pair_fetcher.TradingPairFetcher.fetch_all")
     def setUp(self, _) -> None:
+        disable_live_height_sync(self)
         super().setUp()
         self._original_async_loop = asyncio.get_event_loop()
         self.async_loop = asyncio.new_event_loop()
@@ -370,8 +371,10 @@ class InjectiveReadOnlyDataSourceTests(TestCase):
 
         self.log_records = []
         self._logs_event: Optional[asyncio.Event] = None
+        self.addCleanup(self.data_source.logger().setLevel, self.data_source.logger().level)
         self.data_source.logger().setLevel(1)
         self.data_source.logger().addHandler(self)
+        self.addCleanup(self.data_source.logger().removeHandler, self)
 
     def tearDown(self) -> None:
         self.async_run_with_timeout(self.data_source.stop())

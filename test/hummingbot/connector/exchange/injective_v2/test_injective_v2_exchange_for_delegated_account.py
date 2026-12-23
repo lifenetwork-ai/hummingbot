@@ -6,6 +6,8 @@ from decimal import Decimal
 from functools import partial
 from test.hummingbot.connector.exchange.injective_v2.programmable_query_executor import (
     ProgrammableQueryExecutor,
+    disable_live_height_sync,
+    replay_full_fill,
     wait_for_order_creation,
     wait_for_order_failures,
 )
@@ -46,7 +48,6 @@ from hummingbot.core.event.events import (
     OrderFilledEvent,
 )
 from hummingbot.core.network_iterator import NetworkStatus
-from hummingbot.core.utils.async_utils import safe_gather
 
 
 class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests):
@@ -76,20 +77,10 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         cls.quote_decimals = 6
 
     def setUp(self) -> None:
-        self._initialize_timeout_height_sync_task = patch(
-            "hummingbot.connector.exchange.injective_v2.data_sources.injective_grantee_data_source"
-            ".AsyncClient._initialize_timeout_height_sync_task"
-        )
-        self._initialize_timeout_height_sync_task.start()
-        self._initialize_timeout_height_patch = patch(
-            "hummingbot.connector.exchange.injective_v2.data_sources.injective_grantee_data_source"
-            ".AsyncClient.sync_timeout_height"
-        )
-        self._initialize_timeout_height_patch.start()
+        disable_live_height_sync(self)
         super().setUp()
         self._logs_event: Optional[asyncio.Event] = None
-        self.exchange._data_source.logger().setLevel(1)
-        self.exchange._data_source.logger().addHandler(self)
+        self.capture_test_logs(self.exchange._data_source.logger())
 
         self.exchange._orders_processing_delta_time = 0.1
 
@@ -99,8 +90,6 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
 
     def tearDown(self) -> None:
         super().tearDown()
-        self._initialize_timeout_height_patch.stop()
-        self._initialize_timeout_height_sync_task.stop()
         self._logs_event = None
 
     def handle(self, record):
@@ -1588,45 +1577,11 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         order = self.exchange.in_flight_orders[self.client_order_id_prefix + "1"]
 
         self.configure_all_symbols_response(mock_api=None)
-        order_event = self.order_event_for_full_fill_websocket_update(order=order)
-        trade_event = self.trade_event_for_full_fill_websocket_update(order=order)
-
-        chain_stream_queue_mock = AsyncMock()
-        messages = []
-        if trade_event:
-            messages.append(trade_event)
-        if order_event:
-            messages.append(order_event)
-        messages.append(asyncio.CancelledError)
-
-        chain_stream_queue_mock.get.side_effect = messages
-        self.exchange._data_source._query_executor._chain_stream_events = chain_stream_queue_mock
-
-        self.async_tasks.append(
-            asyncio.get_event_loop().create_task(
-                self.exchange._user_stream_event_listener()
-            )
+        await replay_full_fill(
+            self.exchange, order, self.market_id,
+            trade_event=self.trade_event_for_full_fill_websocket_update(order=order),
+            order_event=self.order_event_for_full_fill_websocket_update(order=order),
         )
-
-        market = await asyncio.wait_for(
-            self.exchange._data_source.spot_market_info_for_id(market_id=self.market_id), timeout=1
-        )
-        tasks = [
-            asyncio.get_event_loop().create_task(
-                self.exchange._data_source._listen_to_chain_updates(
-                    spot_markets=[market],
-                    derivative_markets=[],
-                    subaccount_ids=[self.portfolio_account_subaccount_id],
-                    accounts=[self.portfolio_account_injective_address],
-                )
-            ),
-        ]
-        try:
-            await asyncio.wait_for(safe_gather(*tasks), timeout=1)
-        except asyncio.CancelledError:
-            pass
-        # Execute one more synchronization to ensure the async task that processes the update is finished
-        await asyncio.wait_for(order.wait_until_completely_filled(), timeout=1)
 
         fill_event: OrderFilledEvent = self.order_filled_logger.event_log[0]
         self.assertEqual(self.exchange.current_timestamp, fill_event.timestamp)
@@ -1800,45 +1755,11 @@ class InjectiveV2ExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorT
         self.assertNotIn(order.client_order_id, self.exchange.in_flight_orders)
 
         self.configure_all_symbols_response(mock_api=None)
-        order_event = self.order_event_for_full_fill_websocket_update(order=order)
-        trade_event = self.trade_event_for_full_fill_websocket_update(order=order)
-
-        chain_stream_queue_mock = AsyncMock()
-        messages = []
-        if trade_event:
-            messages.append(trade_event)
-        if order_event:
-            messages.append(order_event)
-        messages.append(asyncio.CancelledError)
-
-        chain_stream_queue_mock.get.side_effect = messages
-        self.exchange._data_source._query_executor._chain_stream_events = chain_stream_queue_mock
-
-        self.async_tasks.append(
-            asyncio.get_event_loop().create_task(
-                self.exchange._user_stream_event_listener()
-            )
+        await replay_full_fill(
+            self.exchange, order, self.market_id,
+            trade_event=self.trade_event_for_full_fill_websocket_update(order=order),
+            order_event=self.order_event_for_full_fill_websocket_update(order=order),
         )
-
-        market = await asyncio.wait_for(
-            self.exchange._data_source.spot_market_info_for_id(market_id=self.market_id), timeout=1
-        )
-        tasks = [
-            asyncio.get_event_loop().create_task(
-                self.exchange._data_source._listen_to_chain_updates(
-                    spot_markets=[market],
-                    derivative_markets=[],
-                    subaccount_ids=[self.portfolio_account_subaccount_id],
-                    accounts=[self.portfolio_account_injective_address],
-                )
-            ),
-        ]
-        try:
-            await asyncio.wait_for(safe_gather(*tasks), timeout=1)
-        except asyncio.CancelledError:
-            pass
-        # Execute one more synchronization to ensure the async task that processes the update is finished
-        await asyncio.wait_for(order.wait_until_completely_filled(), timeout=1)
 
         fill_event: OrderFilledEvent = self.order_filled_logger.event_log[0]
         self.assertEqual(self.exchange.current_timestamp, fill_event.timestamp)

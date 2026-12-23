@@ -1,12 +1,44 @@
 import asyncio
 from typing import Any, Callable, Dict, List, Optional
+from unittest.mock import patch
 
+from pyinjective.async_client_v2 import AsyncClient
 from pyinjective.core.market_v2 import DerivativeMarket, SpotMarket
 from pyinjective.core.token import Token
 from pyinjective.proto.injective.stream.v2 import query_pb2 as chain_stream_query
 
 from hummingbot.connector.exchange.injective_v2.injective_query_executor import BaseInjectiveQueryExecutor
 from hummingbot.core.event.events import MarketOrderFailureEvent
+
+
+def disable_live_height_sync(test_case):
+    """The SDK starts a separate gRPC poller before the programmable executor is installed."""
+    test_case.enterContext(patch.object(AsyncClient, "_initialize_timeout_height_sync_task"))
+    test_case.enterContext(patch.object(AsyncClient, "sync_timeout_height"))
+
+
+async def replay_full_fill(exchange, order, market_id, trade_event, order_event, *, perpetual=False):
+    """Wait for both the trade and the separately scheduled terminal tracker update."""
+    source = exchange._data_source
+    async with asyncio.timeout(5):
+        market_info = source.derivative_market_info_for_id if perpetual else source.spot_market_info_for_id
+        market = await market_info(market_id=market_id)
+        source.query_executor._chain_stream_events.put_nowait(trade_event)
+        source.query_executor._chain_stream_events.put_nowait(order_event)
+        async with asyncio.TaskGroup() as tasks:
+            user_stream = tasks.create_task(exchange._user_stream_event_listener())
+            chain_stream = tasks.create_task(source._listen_to_chain_updates(
+                spot_markets=[] if perpetual else [market],
+                derivative_markets=[market] if perpetual else [],
+                subaccount_ids=[source.portfolio_account_subaccount_id],
+                accounts=[source.portfolio_account_injective_address],
+            ))
+            await order.wait_until_completely_filled()
+            # A lost order is already marked FAILED before the late fill arrives.
+            while order.client_order_id in exchange._order_tracker.all_updatable_orders:
+                await asyncio.sleep(0.001)
+            chain_stream.cancel()
+            user_stream.cancel()
 
 
 async def wait_for_order_creation(exchange, request_sent, *order_ids):
