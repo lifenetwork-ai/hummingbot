@@ -40,6 +40,11 @@ complete submission stream, prerequisite and restart evidence, and
 attribution of each gap. The other two need full timing distributions
 and comparable windows. Local replay cannot certify the deployed SLO.
 
+**Follow-up on 00576-9l9.** The [retained submission data and wallet replay](../../reports/performance/mm-okx-runtime-evidence.md#demo-spot-window-on-00576-9l9)
+cover about 11 minutes of timings within a 30-minute coverage window.
+The next comparison needs continuous collection across the entire window.
+Keep the connected checks open.
+
 ## Evidence and scope
 
 - [x] Reproduce the position issue on the starting commit using the real

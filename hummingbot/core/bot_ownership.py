@@ -2050,16 +2050,21 @@ class BotOwnership:
                 try:
                     recorder = self._order_recorder()
                     writer = self.submission_admission if recorder is None else recorder.order_writes
-                    queued = writer.locked()
+                    # Give already runnable tracker updates a turn before
+                    # reserving an idle writer. A busy queue already yields.
+                    if not writer.locked():
+                        await asyncio.sleep(0)
+                        # A wallet update and an ACK can arrive on that turn.
+                        # Do not queue a known waiter ahead of ready work.
+                        if (writer.locked() and active_guard() is self and self._order_recorder() is recorder
+                                and wallet.should_yield_writer()):
+                            continue
                     if recorder is None:
                         slot = writer.final_send()
                     else:
                         slot = writer.write(
                             'final_authority', final=True, observe_wait=True, respect_queued_writes=True)
                     async with timed_submission_lock(slot, 'final_slot_wait_ms'):
-                        # Queuing already yielded to tracker and cancellation callbacks.
-                        if not queued:
-                            await asyncio.sleep(0)
                         if active_guard() is not self:
                             raise SubmissionBlocked('Trading owner changed before final send authorization.')
                         if self._order_recorder() is not recorder:

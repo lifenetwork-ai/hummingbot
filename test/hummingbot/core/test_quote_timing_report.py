@@ -169,11 +169,16 @@ def test_slow_write_joins_only_one_submit_for_the_same_order_and_clock():
                  sent_at_ns=257_000_001, headers_sent_at_ns=258_000_001, durable_open_at_ns=270_000_001,
                  at_ns=270_000_001)
     submit = dict(id=1, operation='order.submit', order=row['order'], at_ns=10, end_ns=280_000_000,
-                  throttle_wait_ms=190, final_authority_ms=10, error=False)
+                  throttle_wait_ms=190, final_authority_ms=10, final_slot_wait_ms=3, final_wallet_wait_ms=4,
+                  final_owner_read_ms=1, final_journal_ms=2, admission_wallet_wait_ms=20, recorder_lock_wait_ms=5,
+                  error=False)
     logs = [event(row), event(submit), event(submit), event(submit, process=9), event(dict(submit, order='other'))]
     report = summarize(logs)
     assert report['slow_submit_ms']['throttle_wait_ms']['total'] == 190
     assert report['slow_submit_ms']['final_authority_ms']['total'] == 10
+    for key in ('final_slot_wait_ms', 'final_wallet_wait_ms', 'final_owner_read_ms', 'final_journal_ms',
+                'admission_wallet_wait_ms', 'recorder_lock_wait_ms'):
+        assert report['slow_submit_ms'][key]['total'] == submit[key]
     for other in ([event(dict(submit, end_ns=200))], [event(submit, process=9)],
                   [event(submit), event(dict(submit, id=2))]):
         report = summarize([event(row), *other])

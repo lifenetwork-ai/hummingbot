@@ -600,6 +600,85 @@ async def test_deferred_authority_cannot_steal_turns_or_strand_writer(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('size', [1, 2, 3, 6, 10])
+async def test_idle_send_burst_leaves_writer_free_for_cancel_ack_before_final_proof(owner, size):
+    writer = SubmissionAdmission()
+    recorder = SimpleNamespace(order_writes=writer)
+    owner._order_recorder = lambda: recorder
+    turns = []
+
+    async def authorize(request):
+        assert writer.locked()
+        turns.append(request.index)
+
+    owner._authorize_rest = authorize
+    requests = [SimpleNamespace(url='https://offline.invalid/api/v5/trade/order', index=i) for i in range(size)]
+    tasks = [asyncio.create_task(owner.authorize_rest(request)) for request in requests]
+    await asyncio.sleep(0)
+    async with writer.write('cancel_ack'):
+        turns.append('ack')
+    await asyncio.gather(*tasks)
+    assert turns == ['ack', *range(size)]
+    assert not writer.locked()
+
+
+@pytest.mark.asyncio
+async def test_wallet_dispute_during_idle_yield_does_not_queue_behind_an_ack(owner):
+    writer = SubmissionAdmission()
+    recorder = SimpleNamespace(order_writes=writer)
+    owner._order_recorder = lambda: recorder
+    owner._authorize_rest = AsyncMock()
+    confirmed = asyncio.Event()
+    pending = ()
+    owner._send_wallet_rechecks = lambda request: pending
+    request = SimpleNamespace(url='https://offline.invalid/api/v5/trade/order')
+    task = asyncio.create_task(owner.authorize_rest(request))
+    try:
+        await asyncio.sleep(0)
+        async with writer.write('cancel_ack'):
+            pending = (confirmed,)
+            await asyncio.sleep(0)
+            assert not writer._sends and not writer._admissions
+            owner._authorize_rest.assert_not_awaited()
+            pending = ()
+            confirmed.set()
+        await asyncio.wait_for(task, 1)
+        owner._authorize_rest.assert_awaited_once_with(request, waited_for='wallet')
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['admission', 'place'])
+async def test_recorder_wait_evidence_covers_fifty_ms_of_the_dispatch_budget(monkeypatch, phase):
+    from hummingbot.core import engine_diagnostics
+
+    clock = SimpleNamespace(ms=0)
+    tracer = EngineDiagnostics(clock=lambda: clock.ms * 1_000_000)
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
+    recorder = SubmissionAdmission(track_writes=True)
+
+    async def wait():
+        with tracer.span('order.' + phase, order='queued'):
+            async with recorder.write('intent' if phase == 'admission' else 'final_authority', observe_wait=True):
+                pass
+
+    for duration in (49, 50, 249, 250):
+        async with recorder.write('cancel_ack'):
+            task = asyncio.create_task(wait())
+            await asyncio.sleep(0)
+            clock.ms += duration
+        await task
+    short, tracked, longer, warned = tracer.snapshot()['submission_recent']
+    key = 'recorder_lock_wait_evidence' if phase == 'admission' else 'final_slot_wait_evidence'
+    assert key not in short
+    assert tracked[key]['writers']['cancel_ack']['total_ms'] == 50
+    assert longer[key]['wait_ms'] == 249
+    assert [span['id'] for span in tracer._slow] == [warned['id']]
+
+
+@pytest.mark.asyncio
 async def test_already_queued_authority_does_not_sleep_holding_the_writer(owner, monkeypatch):
     recorder = SimpleNamespace(order_writes=SubmissionAdmission())
     owner._order_recorder = lambda: recorder

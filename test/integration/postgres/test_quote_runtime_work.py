@@ -19,6 +19,7 @@ from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.order_submission_guard import session_order_scope
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 from hummingbot.model.order import Order
+from hummingbot.model.runtime_journal import SubmissionAttempt
 from hummingbot.model.trade_fill import TradeFill
 
 owned = _owned
@@ -111,6 +112,80 @@ def test_closed_history_does_not_expand_native_order_work(native, monkeypatch, h
                for name, values in spans.items()}
     report(f'native-history-{history}', dict(spans=metrics, plans=plans))
     assert plans and max(p['visits'] for p in plans) < 1000
+
+
+@pytest.mark.parametrize('changed', [False, True], ids=['echo', 'new-freeze'])
+def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, monkeypatch, changed):
+    market, owner = native.market, native.owner
+    authorize, venue = owner.authorize_rest, native.transport.call.side_effect
+    ready, release = asyncio.Event(), asyncio.Event()
+    prepared, reads, dispatch_ms = [], [], []
+    base = dict(ccy='LIFE', uTime='1000', cashBal='100', eq='100', availBal='99', availEq='99', frozenBal='0')
+    quote = dict(ccy='USDT', uTime='1000', cashBal='1000', eq='1000', availBal='1000', availEq='1000', frozenBal='0')
+    frozen = dict(base, availBal='90', availEq='90', frozenBal='9')
+    latest = dict(frozen, availBal='89', availEq='89', frozenBal='10') if changed else frozen
+    started = None
+
+    async def barrier(request):
+        prepared.append(request)
+        if len(prepared) == 6:
+            ready.set()
+        await release.wait()
+        return await authorize(request)
+
+    async def balance(**kwargs):
+        if started is None:
+            return dict(code='0', data=[dict(uTime='1100', details=[base, quote])])
+        reads.append(time.perf_counter())
+        assert len(reads) <= 2
+        if len(reads) == 1:
+            apply_private_account_update(market, dict(uTime='1250', details=[latest]))
+        await asyncio.sleep(.075)  # Simulated signed REST latency, never a pass threshold.
+        return dict(code='0', data=[dict(uTime='1300', details=[latest, quote])])
+
+    async def dispatch(request):
+        dispatch_ms.append((time.perf_counter() - started) * 1000)
+        assert not market.balance_faults
+        return await venue(request)
+
+    async def submit(index):
+        side = TradeType.BUY if index % 2 == 0 else TradeType.SELL
+        identity = f'wallet-burst-{index}'
+        executor = dict(id=identity, connector_name='okx', trading_pair='LIFE-USDT', side=side.name, type='position_executor')
+        with session_order_scope(native.session.id, native.session.generation, executor=executor):
+            await market._create_order(side, identity, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10'))
+
+    async def exercise():
+        nonlocal started
+        await market._update_balances()
+        poll = market._poll_notifier
+        tasks = [asyncio.create_task(submit(i)) for i in range(6)]
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            market._active_poll_notifier = poll
+            apply_private_account_update(market, dict(uTime='1200', details=[frozen]))
+            started = time.perf_counter()
+            release.set()
+            await asyncio.sleep(0)
+            assert not native.recorder.order_writes.locked() and not owner.sent_intents
+            await poll.read(market._update_balances)
+            await asyncio.gather(*tasks)
+        finally:
+            market._active_poll_notifier = None
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    monkeypatch.setattr(owner, 'authorize_rest', barrier)
+    monkeypatch.setattr(market, '_api_get', balance)
+    native.transport.call.side_effect = dispatch
+    native.loop.run_until_complete(exercise())
+    report(f'wallet-burst-changed-{changed}', dict(reads=len(reads), dispatch_ms=dispatch_ms))
+    assert len(reads) == (2 if changed else 1)
+    assert len(prepared) == len(dispatch_ms) == 6
+    with native.manager.get_new_session() as db:
+        assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 6
+        assert db.query(Order).filter_by(creation_pending=True).count() == 0
 
 
 def test_wallet_burst_during_blocked_intent_preserves_heartbeat_and_stop(native):

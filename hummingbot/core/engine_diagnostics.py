@@ -79,7 +79,10 @@ _SUBMISSION_TIMING_OPERATIONS = {
     'tracker_recorder_wait_ms': 'order.place',
 }
 _LATENCY_SAMPLE_LIMIT = 1024
+# Attribute contention consuming a fifth of the 250 ms dispatch budget.
+# This only adds evidence to the existing submission record.
 _RECORDER_WAIT_SLOW_NS = 250_000_000
+_RECORDER_WAIT_EVIDENCE_NS = _RECORDER_WAIT_SLOW_NS // 5
 _RECORDER_WRITE_TYPES = frozenset({'intent', 'final_authority', 'transport_receipt', 'open_ack', 'cancel_ack',
                                    'tracker_update', 'outflow_terminal_proof', 'fill', 'position_checkpoint',
                                    'session_update', 'order_failure', 'other_write'})
@@ -780,11 +783,13 @@ class EngineDiagnostics:
                         row['dispatch_state'] = 'blocked'
                 # Short child spans can add up to a slow submit without ever
                 # crossing their own log threshold. Keep only fixed timing keys.
+                slow_writer_wait = False
                 if row['operation'] in ('order.admission', 'order.place'):
                     wait = self._recorder_waits.pop(row['id'], None)
                     evidence = 'final_slot_wait_evidence' if row['operation'] == 'order.place' else 'recorder_lock_wait_evidence'
-                    if wait and wait[0] >= _RECORDER_WAIT_SLOW_NS:
+                    if wait and wait[0] >= _RECORDER_WAIT_EVIDENCE_NS:
                         row[evidence] = _recorder_wait_evidence(*wait)
+                        slow_writer_wait = wait[0] >= _RECORDER_WAIT_SLOW_NS
                     parent = self.active.get(row['parent'])
                     if (parent and parent['operation'] == 'order.submit' and row['order']
                             and parent['order'] == row['order']):
@@ -805,9 +810,7 @@ class EngineDiagnostics:
                 stats['errors'] += bool(error)
                 stats['last_end_ns'] = now
                 stats['max_duration_ms'] = max(stats['max_duration_ms'], duration)
-                if duration >= SLOW_MS[row['operation']] or (
-                        row['operation'] != 'order.submit'
-                        and ('final_slot_wait_evidence' in row or 'recorder_lock_wait_evidence' in row)):
+                if duration >= SLOW_MS[row['operation']] or slow_writer_wait:
                     self._slow.append(dict(row, duration_ms=duration, end_ns=now, error=bool(error)))
                     self._unpublished_slow = min(self._unpublished_slow + 1, len(self._slow))
         except Exception:

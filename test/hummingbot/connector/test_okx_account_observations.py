@@ -3176,15 +3176,19 @@ async def test_wallet_poll_reuses_one_read_for_two_cash_movements(caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('asset,peer', [('USDT', 'BTC'), ('BTC', 'USDT')])
 @pytest.mark.parametrize('case', ['repeat', 'changed', 'rest_differs', 'tied', 'intervening', 'first_during_read',
-                                  'fill', 'sibling', 'base_during_read', 'perpetual'])
-async def test_signed_read_after_last_cash_change_can_cover_repeated_residual_frame(case):
+                                  'fill', 'sibling', 'sub_lot_excess', 'peer_during_read', 'perpetual'])
+async def test_signed_read_after_last_cash_change_can_cover_repeated_residual_frame(asset, peer, case):
     connector = (OkxPerpetualDerivative(trading_pairs=[], trading_required=False) if case == 'perpetual'
                  else OkxExchange('', '', '', trading_pairs=[], trading_required=False))
-    before = dict(cash('USDT', 10, 1000), availBal='9', availEq='9')
-    base = cash('BTC', 10, 1000)
-    await read_wallet(connector, 1100, before, base)
+    before = dict(cash(asset, 10, 1000), availBal='9', availEq='9')
+    sibling = cash(peer, 10, 1000)
+    await read_wallet(connector, 1100, before, sibling)
     changed = dict(before, availBal='7', availEq='7', frozenBal='2.5')
+    if case == 'sub_lot_excess':
+        connector.trading_rules['BTC-USDT'] = TradingRule('BTC-USDT', min_base_amount_increment=Decimal('1e-8'))
+        changed['frozenBal'] = '3.000000000001'
     other = dict(changed, availBal='6', availEq='6', frozenBal='3.5')
     notifier = connector._poll_notifier
     notifier.clear()
@@ -3198,24 +3202,24 @@ async def test_signed_read_after_last_cash_change_can_cover_repeated_residual_fr
         reads.append(1)
         assert len(reads) <= 2
         if len(reads) == 2:
-            assert admission_balance(connector, 'USDT').trusted is (case == 'fill')
-            return dict(code='0', data=[dict(uTime='1500', details=[cash('USDT', 8, 1400)])])
+            assert admission_balance(connector, asset).trusted is (case == 'fill')
+            return dict(code='0', data=[dict(uTime='1500', details=[cash(asset, 8, 1400)])])
         if case in ('intervening', 'first_during_read'):
             await frame(1220, other if case == 'intervening' else changed)
-        signed_base = base
-        if case == 'base_during_read':
-            # The USDT change predates the read. Only BTC changed during I/O.
-            signed_base = dict(base, availBal='9', availEq='9', frozenBal='1')
-            await frame(1250, signed_base)
+        signed_peer = sibling
+        if case == 'peer_during_read':
+            # Only the other currency changed during I/O.
+            signed_peer = dict(sibling, availBal='9', availEq='9', frozenBal='1')
+            await frame(1250, signed_peer)
         else:
             await frame(1250, other if case == 'changed' else changed)
         if case == 'sibling':
-            await frame(1260, dict(cash('BTC', 1, 1200), eq='bad'))
+            await frame(1260, dict(cash(peer, 1, 1200), eq='bad'))
         if case == 'fill':
             connector.request_fill_confirmation(1)
-        assert not admission_balance(connector, 'USDT').trusted
+        assert not admission_balance(connector, asset).trusted
         signed = other if case in ('changed', 'rest_differs') else changed
-        return dict(code='0', data=[dict(uTime='1250' if case == 'tied' else '1300', details=[signed, signed_base])])
+        return dict(code='0', data=[dict(uTime='1250' if case == 'tied' else '1300', details=[signed, signed_peer])])
 
     connector._api_get = connector._api_request = request
     try:
@@ -3224,6 +3228,9 @@ async def test_signed_read_after_last_cash_change_can_cover_repeated_residual_fr
         await notifier.read(connector._update_balances)
     finally:
         connector._active_poll_notifier = None
-    assert len(reads) == (1 if case in ('repeat', 'base_during_read') else 2)
-    assert admission_balance(connector, 'USDT').trusted
+    assert len(reads) == (1 if case in ('repeat', 'peer_during_read') else 2)
+    assert admission_balance(connector, asset).trusted
     assert not connector.balance_faults
+    if len(reads) == 1:
+        assert connector.get_available_balance(asset) == 7
+        assert not admission_balance(connector, asset).covers(1.2, 1)

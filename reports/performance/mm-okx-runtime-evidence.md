@@ -1409,3 +1409,51 @@ the API messages with the observed stdout prefix, the resulting timing report
 and all ten ladder steps. Each run covered one BUY and one SELL replacement.
 Both used a simulated venue and disposable PostgreSQL. These checks verify
 local delivery only. The connected 30-minute comparison remains open.
+
+## Demo Spot window on 00576-9l9
+
+On 2026-12-24 from 08:37:54 to 09:07:54 UTC, revision `00576-9l9`
+(`2ed61d519`, owner generation 992) recorded 1,590.11 two-sided seconds
+in 1,608.12 eligible seconds for BTC-USDT. Conditional coverage was 98.88%
+against a 99% target. Eligibility was unknown for 191.88 seconds. Counting
+only verified two-sided eligible time over all 1,800 seconds gives 88.34%.
+
+The admin buffer retained the last 128 of 377 batches, covering 08:57:16
+through 09:07:53 UTC. No sequence gaps or dropped rows appeared within
+that segment. Timings below use only matched samples in that segment.
+
+| Side | OPENs | Proposal to first write p95 | Verified replacements | Fill receipt to durable OPEN p95 |
+| --- | ---: | ---: | ---: | ---: |
+| BUY | 116 | 389.4 ms | 3 | 1,535.7 ms |
+| SELL | 147 | 323.6 ms | 42 | 1,355.5 ms |
+
+Of 43 writes taking over 250 ms from proposal, 30 waited at least 1 ms
+on the wallet and 13 waited at least 50 ms for the final writer. Among
+the other 220 writes those counts were 35 and 4. These groups overlap.
+The previous 250 ms writer evidence threshold missed waits inside slow
+submissions. The new 50 ms threshold records the contributing writers
+without changing the dispatch target. Wallet recheck events can share
+a signed read, so event counts cannot establish the number of redundant
+HTTP requests.
+
+### Local replay of six prepared Spot orders
+
+Run `python scripts/test_postgres.py test/integration/postgres/test_quote_runtime_work.py -k six_prepared -s`.
+The test uses disposable PostgreSQL, three BUYs and three SELLs, a simulated
+75 ms signed balance read and a simulated venue. The clock starts at release
+of the prepared orders and stops at transport entry. Values are medians of
+three paired runs, alternating which version runs first.
+
+| Private update during signed read | Version | Signed reads after release | First send | Sixth send |
+| --- | --- | ---: | ---: | ---: |
+| Repeated base amounts with a cash residual | `2ed61d519` | 2 | 169.8 ms | 223.2 ms |
+| Same repeat | Patched | 1 | 86.6 ms | 121.9 ms |
+| New freeze | `2ed61d519` | 2 | 173.6 ms | 227.5 ms |
+| New freeze | Patched | 2 | 165.1 ms | 193.0 ms |
+
+Only the repeated frame saved a read. Local scheduling and database time
+varied between runs. The regression checks read counts, six acknowledgements
+and no pending creations. A separate deterministic test schedules a cancel
+ACK during the idle writer yield and checks the order of execution. Neither
+test establishes the deployed latency improvement. Collect another full
+window after rollout and compare the same stages, volume and side mix.

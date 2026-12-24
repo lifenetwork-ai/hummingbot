@@ -202,7 +202,10 @@ def summarize(logs, *, orders=None, fills=None):
             # Subspans explain the write. Do not add them to the enclosing
             # stage totals or guess which attempt sent a retried order.
             if len(attempts) == 1:
-                for key in ('throttle_wait_ms', 'final_authority_ms'):
+                for key in ('admission_slot_wait_ms', 'recorder_lock_wait_ms', 'admission_wallet_wait_ms',
+                            'admission_fill_wait_ms', 'admission_outflow_wait_ms', 'throttle_wait_ms',
+                            'final_authority_ms', 'final_slot_wait_ms', 'final_wallet_wait_ms',
+                            'final_fill_wait_ms', 'final_outflow_wait_ms', 'final_owner_read_ms', 'final_journal_ms'):
                     value = attempts[0].get(key)
                     if type(value) in (int, float) and 0 <= value <= (write - proposal) / 1e6 + .001:
                         metric['slow_submit_ms'][key].append(value)

@@ -566,8 +566,9 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms, started
         # A residual never qualifies a read already in flight when cash
         # changed. A read started after that change can cover an echo or a
         # sibling freeze only if it proves the latest envelope and all amounts.
-        if (asset != 'USDT' or hold.max_excess or fault.amounts_since_ns is None
-                or started_ns <= fault.amounts_since_ns):
+        # Apply the same proof to either Spot currency. A base excess, even
+        # below one lot, can only support retention, never early admission.
+        if hold.max_excess or fault.amounts_since_ns is None or started_ns <= fault.amounts_since_ns:
             return False
     if (fault.retention_read_ns != connector.balance_snapshot.read_started_ns
             or conflict.signed_through != connector.balance_snapshot.venue_ms
