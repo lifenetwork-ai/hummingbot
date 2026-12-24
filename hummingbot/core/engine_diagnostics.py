@@ -682,6 +682,7 @@ class EngineDiagnostics:
         if not 1 <= capacity <= 128 or not 1 <= max_active <= 64:
             raise ValueError('Diagnostic retention exceeds its fixed bounds')
         self.emit = emit or self._log
+        self.submission_observer = None
         self.clock, self.max_active = clock, max_active
         self._recorder_waits = {}
         self.recent, self.active, self.operations = deque(maxlen=capacity), {}, {}
@@ -1196,6 +1197,12 @@ class EngineDiagnostics:
             payload.update(completed=[], from_sequence=first + 1, to_sequence=last,
                            dropped_since_previous=last - first, truncated=True)
         self.emit(payload)
+        if self.submission_observer is not None:
+            try:
+                self.submission_observer(payload)
+            except Exception:
+                # The primary sink already accepted this batch. Never replay it.
+                self.sink_errors += 1
         with self.lock:
             self._submission_published = last
             while self._submission_pending and self._submission_pending[0]['completion_sequence'] <= last:

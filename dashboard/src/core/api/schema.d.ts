@@ -291,6 +291,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/diagnostics/submissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin only. Read volatile Demo timing batches. Use cursor=tail to begin sampling. */
+        get: operations["getSubmissionTimings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/docs": {
         parameters: {
             query?: never;
@@ -5699,6 +5716,30 @@ export interface components {
             /** Session Id */
             session_id: string;
         };
+        /** SubmissionPage */
+        SubmissionPageOutput: {
+            /** Discontinuity */
+            discontinuity: boolean;
+            /** Has More */
+            has_more: boolean;
+            /** Items */
+            items: components["schemas"]["SubmissionRecordOutput"][];
+            /** Next Cursor */
+            next_cursor: string;
+        };
+        /** SubmissionRecord */
+        SubmissionRecordOutput: {
+            /** Message */
+            message: string;
+            /** Owner Generation */
+            owner_generation: number;
+            /** Owner Uuid */
+            owner_uuid: string;
+            /** Revision */
+            revision: string;
+            /** Session Id */
+            session_id: string | null;
+        };
         /** SwitchCommand */
         SwitchCommand: {
             /**
@@ -8629,6 +8670,155 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CredentialReceiptOutput"];
+                };
+            };
+            /** @description Invalid JSON */
+            400: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Basic authentication required */
+            401: {
+                headers: {
+                    "WWW-Authenticate"?: string;
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Origin not permitted */
+            403: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Control or retry identity conflict */
+            409: {
+                headers: {
+                    /** @description Seconds until a new check may be requested, when present */
+                    "Retry-After"?: number;
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "control_version_changed",
+                     *       "error": "control_or_idempotency_conflict",
+                     *       "fields": [],
+                     *       "request_id": "example-request",
+                     *       "retry": "refresh_state"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported content type */
+            415: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request validation failed */
+            422: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "yaml_configuration_read_only",
+                     *       "error": "validation_failed",
+                     *       "fields": [
+                     *         {
+                     *           "code": "yaml_configuration_read_only",
+                     *           "path": "references"
+                     *         }
+                     *       ],
+                     *       "request_id": "example-request",
+                     *       "retry": "fix_request"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected server error */
+            500: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service/data unavailable */
+            503: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getSubmissionTimings: {
+        parameters: {
+            query?: {
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    /** @description Server-generated diagnostic identifier */
+                    "X-Request-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionPageOutput"];
                 };
             };
             /** @description Invalid JSON */

@@ -74,12 +74,15 @@ def measure(harness, pause):
     poll(lambda: harness.sql('SELECT count(*) FROM trade_fills') == '2', description='two unique Spot fills')
     poll(lambda: working(10), description='full ladder after both fills')
 
+    observed = []
+
     def trace():
         logs = docker('logs', bot)
         entries = [json.loads(line) for line in (logs.stdout + logs.stderr).splitlines()
                    if line.startswith('{') and 'Engine diagnostic ' in line]
         stream = [entry for entry in entries if json.loads(
             entry['message'].removeprefix('Engine diagnostic ')).get('event') == 'order_submission_stages']
+        observed[:] = [entry['message'] for entry in stream]
         summary = summarize(stream, **venue_items(harness.ledger()))
         harness.metrics['spot_quote_timing'] = summary
         timing = {n: ladder_step(stream, orders) for n, orders in steps.items()}
@@ -91,6 +94,25 @@ def measure(harness, pause):
                 and all(summary[side].get('fill_receipt_to_open_ms', {}).get('count') == 1 for side in ('buy', 'sell')))
 
     poll(trace, timeout=10, description='both replacements linked to committed fills and durable OPENs')
+    if harness.env['OKX_TRADING_ENV'] == 'demo':
+        # Read through the separate API child. Require the same timing evidence
+        # even when the operator has no access to container logs.
+        cursor, exported = '', []
+        for _ in range(16):
+            code, page = harness.admin(port, '/diagnostics/submissions' + cursor)
+            assert code == 200 and not page['discontinuity'], code
+            exported.extend(page['items'])
+            if not page['has_more']:
+                break
+            cursor = '?cursor=' + page['next_cursor']
+        else:
+            raise AssertionError('Submission buffer did not drain')
+        # Later completions can arrive between the two reads.
+        exported = exported[:len(observed)]
+        assert [entry['message'] for entry in exported] == observed
+        assert summarize(exported, **venue_items(harness.ledger())) == harness.metrics['spot_quote_timing']
+        assert {n: ladder_step(exported, orders) for n, orders in steps.items()} == harness.metrics['ladder_ms']
+        harness.metrics['admin_submission_batches'] = len(exported)
     harness.mm_command(port, 'stop')
     ledger = harness.ledger()
     assert not ledger['unknown'] and all(r['state'] in ('filled', 'canceled') for r in ledger['orders'])

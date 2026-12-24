@@ -70,6 +70,7 @@ from hummingbot.cli.admin_overview_models import OverviewObservation, OverviewSe
 from hummingbot.cli.admin_recovery import AdminRecoveryAPI
 from hummingbot.cli.api_documentation import api_operation
 from hummingbot.cli.overview_fee_cache import OverviewFeeCache
+from hummingbot.cli.submission_stream import SubmissionPage, SubmissionQuery
 from hummingbot.client.config.mm_profiles import load_deployed_mm_profiles
 from hummingbot.connector.credential_adapters import CredentialAdapterError
 from hummingbot.core.admin_identity import AccessDenied, Principal
@@ -90,6 +91,7 @@ ADMIN_ENDPOINTS = (("GET", "/profiles", "profiles"), ("GET", "/status", "status"
                    ("GET", "/docs/assets/{asset}", "asset"))
 ADMIN_ENDPOINTS += (("GET", "/orders", "orders"), ("GET", "/orders/{order_id}", "order"), ("GET", "/fills", "fills"))
 ADMIN_ENDPOINTS += (("GET", "/reference-pairs", "reference_pairs"),)
+ADMIN_ENDPOINTS += (("GET", "/diagnostics/submissions", "submission_timings"),)
 ADMIN_ENDPOINTS += (("GET", "/balances", "balances"), ("GET", "/positions", "positions"), ("GET", "/performance", "performance"))
 ADMIN_ENDPOINTS += (("GET", "/balances/changes", "balance_changes"),)
 ADMIN_ENDPOINTS += (("GET", "/statistics/daily", "daily"),
@@ -123,7 +125,7 @@ READ_HANDLERS = frozenset({"profiles", "status", "command", "openapi", "docs", "
                            "reconciliation", "session_configuration", "commands_history", "sessions", "reconciliation_by_id",
                            "access_login", "access_me", "access_audit", "credentials_catalogue", "credentials_status", "credentials_operation"})
 WRITE_HANDLERS = frozenset({"commands", "reconciliation_check", "credentials_set", "credentials_disconnect", "credentials_cleanup_key", "credentials_retry"})
-ACCOUNT_HANDLERS = frozenset({"access_bootstrap", "access_accounts", "access_add_account", "access_change_account"})
+ACCOUNT_HANDLERS = frozenset({"submission_timings", "access_bootstrap", "access_accounts", "access_add_account", "access_change_account"})
 ACCOUNT_HANDLERS |= frozenset({'recovery', 'recovery_check', 'recovery_reset', 'recovery_operation'})
 ACCOUNT_HANDLERS |= frozenset({'spot_outflow_review', 'spot_outflow_confirm'})
 ACCOUNT_HANDLERS |= frozenset({'drawdown_rearm_status', 'drawdown_rearm_check', 'drawdown_rearm_confirm'})
@@ -337,6 +339,19 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
         if any(len(request.query.getall(key)) != 1 for key in request.query):
             raise ValueError("Query parameters cannot be repeated")
         return model.model_validate(dict(request.query))
+
+    @api_operation(operation_id="getSubmissionTimings", summary="Admin only. Read volatile Demo timing batches. Use cursor=tail to begin sampling.",
+                   tag="Runtime", response_model=SubmissionPage, query_model=SubmissionQuery)
+    async def submission_timings(self, request):
+        if (not self.host.settings.engine_diagnostics_enabled
+                or process_identity(self.host)["trading_environment"] != "demo"):
+            raise web.HTTPNotFound()
+        query = self.query(request, SubmissionQuery)
+        reader = getattr(self.host, "submission_page", None)
+        page = await reader(query) if reader else None
+        if page is None:
+            raise APIUnavailable()
+        return web.json_response(page.model_dump(mode="json"))
 
     @api_operation(operation_id="listProfiles", summary="Read deployed MM defaults and limits", tag="Runtime", response_model=ProfilesResponse)
     async def profiles(self, request):

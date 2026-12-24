@@ -23,6 +23,19 @@ class AdminService:
         self.revision = os.environ.get('K_REVISION') or os.environ.get('COMMIT_SHA') or 'local'
         self.active_order_recovery = None
 
+    async def submission_page(self, query):
+        from hummingbot.cli.submission_stream import INTERNAL_PATH, SubmissionPage
+
+        try:
+            async with self.client.get(f'http://127.0.0.1:{self.engine_port}{INTERNAL_PATH}',
+                                       params=query.model_dump(exclude_none=True), allow_redirects=False,
+                                       timeout=ClientTimeout(total=.5)) as response:
+                if response.status != 200 or not 0 < (response.content_length or 0) <= 256 * 1024:
+                    return None
+                return SubmissionPage.model_validate_json(await response.read())
+        except (OSError, TimeoutError, ClientError, ValueError):
+            return None
+
     async def engine_health(self, path):
         started = time.monotonic()
         error_type = None

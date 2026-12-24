@@ -120,6 +120,15 @@ def ladder_step(logs, orders):
     return result
 
 
+def valid_submission_batch(body):
+    begin, end = body.get('from_sequence'), body.get('to_sequence')
+    rows = body.get('completed', ())
+    dropped = body.get('dropped_since_previous', 0)
+    return (type(begin) is int and type(end) is int and 0 < begin <= end
+            and type(dropped) is int and dropped >= 0 and len(rows) + dropped == end - begin + 1
+            and all(row.get('completion_sequence') == i for i, row in enumerate(rows, begin + dropped)))
+
+
 def summarize(logs, *, orders=None, fills=None):
     orders, fills = _index(orders or (), 'id'), _index(fills or (), 'order_id')
     opened, pending, snapshots = {}, set(), {}
@@ -139,15 +148,10 @@ def summarize(logs, *, orders=None, fills=None):
         # These counters survive session switches on the same engine.
         engine = _engine(scope)
         if body['event'] == 'order_submission_stages' and ('from_sequence' in body or 'to_sequence' in body):
-            begin, end = body.get('from_sequence'), body.get('to_sequence')
-            rows = body.get('completed', ())
-            dropped = body.get('dropped_since_previous', 0)
-            if (type(begin) is not int or type(end) is not int or not 0 < begin <= end
-                    or type(dropped) is not int or dropped < 0 or len(rows) + dropped != end - begin + 1
-                    or any(row.get('completion_sequence') != i for i, row in enumerate(rows, begin + dropped))):
-                totals['invalid_batches'] += 1
+            if valid_submission_batch(body):
+                sequences[engine].append((body['from_sequence'], body['to_sequence']))
             else:
-                sequences[engine].append((begin, end))
+                totals['invalid_batches'] += 1
         if 'quote_replacement' in body and body['at_ns'] > snapshots.get(engine, (0,))[0]:
             snapshots[engine] = body['at_ns'], body['quote_replacement']
         for row in body.get('pending', ()):

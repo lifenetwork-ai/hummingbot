@@ -1327,3 +1327,85 @@ all 44 scenarios across three shards on the same Linux amd64 image
 (`sha256:75d55a66938b7f9776b5a93f0fa3ba6e0bec8f767adf608533d2d383543c007b`
 manifest). No previous image was supplied for the optional upgrade check.
 These regressions do not measure post-deploy coverage on Cloud Run.
+
+## Demo Spot window on 00575-qsh
+
+On 2026-12-24 Cloud Run routed 100% of Demo traffic to
+`hummingbot-demo-00575-qsh`. The deployed image digest
+`sha256:dbf0f9ec14583634f9dbf6b1ea94247db9373bc6815eadd13898fc6ed19a1b94`
+matched the deployment log for Cloud Build `ca79148a-a47f-43e5-8f62-dc666c806d19`
+at `b3be88fed`. The Spot BTC-USDT window spanned 01:50:44.121468 to
+02:20:44.121468 UTC, end exclusive. All 1,419 retained log entries
+matched one Random session, revision and owner generation 991.
+
+The status API reported a full, measurement-ready window. The 99% target
+was met for eligible seconds in this window only. The two revisions had
+different activity and restrictions, so the results cannot isolate the
+effect of the wallet change.
+
+| 30-minute measure | 00574-dvg | 00575-qsh |
+| --- | ---: | ---: |
+| Eligible seconds | 1,274.93 | 877.63 |
+| Two-sided eligible seconds | 1,245.53 | 873.17 |
+| Eligible gap in seconds | 29.40 | 4.46 |
+| Restricted seconds | 0 | 748.15 |
+| Eligibility unknown in seconds | 525.07 | 174.22 |
+| Conditional eligible coverage | 97.69% | 99.49% |
+| Conservative eligible coverage | 69.20% | 83.01% |
+| Two-sided across the whole window | 83.23% | 55.56% |
+
+API history contained 679 distinct orders and 36 fills. Rows below use
+order creation and fill timestamps split at `step_changed`. The first
+and last steps are partial. A fill can follow its order into a later step.
+
+| Step | Profile | Start within window (UTC) | Orders BUY / SELL | Fills BUY / SELL |
+| --- | --- | --- | ---: | ---: |
+| 840 | Sideways | Already running | 180 / 258 | 13 / 0 |
+| 841 | Follow Token | 01:57:59.645 | 66 / 76 | 17 / 4 |
+| 842 | Follow Token repeated | 02:07:59.640 | 0 / 43 | 2 / 0 |
+| 843 | Sideways | 02:17:59.872 | 0 / 56 | 0 / 0 |
+
+At the endpoint and again at 02:23:41 UTC the bot was running with
+recovery idle, zero BUYs and ten SELLs. The active 500 USDT hourly Spot
+limit had zero allowance left. The controller reported `spot_outflow_limit`.
+These snapshots do not explain every restricted second. The later
+`/ready` probe returned 200 with `X-Hbot-Health-Source: api`.
+
+The export included 1,384 warnings and 35 errors. All errors were
+`submission_safety_blocked` from 01:57:59.703 to 01:58:00.218 UTC during
+the first switch. None of the 59 `OrderFailure` rows supplied a failure
+reason or exchange code. These counts cannot prove venue rejection.
+
+The active `_Default` sink exclusion `drop-cloudrun-below-warning`
+still filtered Demo INFO. The export had zero `order_submission_stages`
+batches. The offline timing reader matched 18 BUY and 11 SELL proposal
+to write spans, 20 complete bursts and 13 BUY fill replacements. It
+reported 13 unverified submit spans and 10 incomplete bursts. The longest
+linked fill to durable OPEN took 6.61 s. Of 34.82 cumulative replacement
+seconds, 19.00 remained unattributed. These warning-selected samples do
+not qualify healthy percentiles, SELL replacements or cross-restart bounds.
+No recovery duration can be inferred from an idle endpoint.
+
+Before comparing again, verify retention of the Demo submission event,
+then collect matched profiles, fills, switches and restriction exposure.
+Keep risk limits unchanged. The [five outstanding checks](../../docs/plans/MM_OKX_RUNTIME_OPTIMIZATION_TDD_PLAN.md#five-phase-follow-up--2026-12-23)
+still require connected evidence.
+
+## Admin submission stream verification
+
+On 2026-12-24 the shared INFO exclusion remained in place. Revision
+`00575-qsh` had both Demo diagnostics and the admin API enabled, but it
+predates the [submission stream](../../docs/cloudrun.md#demo-submission-timing-retention).
+The following offline runs used the same local linux/amd64 image with manifest
+`sha256:b14411827477bf2e1fe9ecc8ee802d8615f14d1e39aeebeb28eccadd58c9906f`.
+
+| Simulator run | Admin batches matching stdout | Missing sequences | Dropped rows | Verified replacements |
+| --- | ---: | ---: | ---: | ---: |
+| `quote-timing` (094822-3b2ed3) | 23/23 | 0 | 0 | 2 |
+| `quote-timing-spaced` (094950-44a1c5) | 28/28 | 0 | 0 | 2 |
+
+The [scenario](../../test/e2e/offline/scenarios/mm_quote_timing.py) compared
+the API messages with the observed stdout prefix, the resulting timing report
+and all ten ladder steps. Each run covered one BUY and one SELL replacement.
+Both used a simulated venue and disposable PostgreSQL. These checks verify
+local delivery only. The connected 30-minute comparison remains open.

@@ -367,12 +367,9 @@ The watchdog keeps up to eight cases per batch and publishes at most once every
 
 Project sink exclusions can discard these INFO events and correlated successful
 `Admin status read` records after the service emits them. Check Log Router when
-headers carry timing but successful server logs are missing. Exempt only the
-bot's stdout/stderr from a below-WARNING exclusion, preserving request-log and
-other-service filters. Changing an exclusion needs
-[`logging.exclusions.update`](https://cloud.google.com/logging/docs/reference/v2/rest/v2/projects.exclusions/patch);
-updating it through `gcloud logging sinks update` instead needs `logging.sinks.update`.
-There is no service env setting that overrides a project sink exclusion.
+headers carry timing but successful server logs are missing. For Demo, use
+the [submission timing API](#demo-submission-timing-retention) below without
+changing the project filter, log severity or trading configuration.
 
 Shutdown additionally uses fixed stages `shutdown.total`, `shutdown.core`,
 `shutdown.strategy`, `shutdown.hold`, `shutdown.cancel`, `shutdown.proof_before`
@@ -397,6 +394,43 @@ For a new candidate, first inspect the bounded packets around the same probe
 timestamp, then reproduce a confirmed blocker with TDD. Retain stale/unknown
 quote observations and the original quote target. Enabling this diagnostic alone
 does not establish production readiness or remove the need for connected tests.
+
+### Demo submission timing retention
+
+The supervised Demo service exposes `GET /api/v1/admin/diagnostics/submissions`
+to admins when `ENGINE_DIAGNOSTICS_ENABLED=true`. The API child reads the
+local engine over loopback. Live and disabled diagnostics return 404 to an
+authenticated admin. An unavailable engine returns 503. There is no DB write
+or exchange request for the timing stream. Normal admin authentication applies.
+
+The watchdog retains at most 128 submission batches in memory. Each page
+returns at most eight records with the same hashed order IDs and timing
+message as the engine log. Omit `cursor` to read from the oldest retained
+batch, or start with `cursor=tail` for a new window. Keep polling with
+`next_cursor` even on empty pages. Drain immediately while `has_more` is true.
+A restart, instance change, evicted cursor or rejected record sets
+`discontinuity`. Stop the comparison and collect a new window in that case.
+
+In the local Python environment, supply the trusted Demo HTTPS origin in
+`DEMO_ORIGIN` and an admin `ADMIN_ID_TOKEN`, or use `ADMIN_API_USERNAME` and
+`ADMIN_API_PASSWORD` when Basic auth is enabled. Keep credentials out of
+command arguments. Use a fresh output path for each run.
+
+```sh
+mkdir -p build
+python -m deploy.cloudrun.collect_demo_submissions "$DEMO_ORIGIN" build/submissions.jsonl --seconds 1800
+python -m test.e2e.offline.quote_timing build/submissions.jsonl
+```
+
+The [collector](../deploy/cloudrun/collect_demo_submissions.py) starts at
+the tail, polls every five seconds and leaves interrupted captures in a
+private `.partial` file. Never use a partial file as acceptance evidence.
+A continuous sequence alone cannot prove complete order coverage. Capture
+before and after the target interval, check batch wall times and match
+`--orders` and `--fills` against the same time range. Check session changes
+and profile switches separately. Never combine monotonic times from different
+processes. The buffer cannot recover old batches removed by Cloud Logging.
+Keep raw exports out of Git.
 
 ## Image and offline verification
 

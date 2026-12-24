@@ -2120,6 +2120,8 @@ class ServiceHost:
         if getattr(self.settings, 'engine_diagnostics_enabled', False) is True:
             try:
                 self.runtime_diagnostics = EngineDiagnostics()
+                if getattr(self, 'submission_stream', None) is not None:
+                    self.runtime_diagnostics.submission_observer = self.submission_stream.append
                 if not await self.runtime_diagnostics.start():
                     raise RuntimeError('diagnostic_start_unavailable')
                 self.runtime_diagnostics.attach_engine(self.engine)
@@ -2310,7 +2312,9 @@ async def run_service(*, settings=None, bind_host='0.0.0.0', admin_settings=None
         host = ServiceHost(settings, stop, deadline)
         host.configure_logging()
         host.log.info("Service starting", extra={"event": "service_starting"})
+        from hummingbot.cli.submission_stream import install_submission_stream
         app = create_service_app(host, admin_settings)
+        install_submission_stream(app, host, bind_host)
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=0.1)
         await runner.setup()
         workers_ready = _prepare_engine_workers()

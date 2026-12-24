@@ -34,8 +34,11 @@ below retain their original scope. See the [local evidence](../../reports/perfor
   All 2,799 PostgreSQL cases passed across the initial runs and a separate
   completion run. The simultaneous local shards exceeded their time budget.
 
-The separate deployment checks below require a new revision and fresh
-30-minute observations. Local replay cannot certify the deployed SLO.
+**Demo review · 2026-12-24.** [Revision 00575-qsh](../../reports/performance/mm-okx-runtime-evidence.md#demo-spot-window-on-00575-qsh)
+served `b3be88fed`. Five connected checks remain open. Three need a
+complete submission stream, prerequisite and restart evidence, and
+attribution of each gap. The other two need full timing distributions
+and comparable windows. Local replay cannot certify the deployed SLO.
 
 ## Evidence and scope
 
@@ -75,10 +78,13 @@ orders during development. Connected verification is read-only on Demo.
 - [x] Qualify each simulated Spot step at 1–10 levels per side with a complete
   stream on the offline watchdog. Verify 112 OPENs per run, both replacement
   fills and all nine switches twice. See [ladder measurements](../../reports/performance/mm-okx-runtime-evidence.md#spot-ladder-and-replacement-verification).
+- [x] Read submission timings through the supervised Demo admin API in
+  both offline ladder scenarios. [All 51 batches matched stdout](../../reports/performance/mm-okx-runtime-evidence.md#admin-submission-stream-verification).
 - [ ] Qualify every deployed step with a complete submission stream and matching
-  market, pair, side and level. The [00574-dvg export](../../reports/performance/mm-okx-runtime-evidence.md#timing-evidence-and-limits)
-  contained zero submission batches. The default sink filters INFO for
-  Demo. Verify the stream before comparing steps.
+  market, pair, side and level. Both 00574-dvg and 00575-qsh returned
+  zero submission batches. The default sink filters INFO for Demo.
+  Use the [Demo admin stream](../cloudrun.md#demo-submission-timing-retention)
+  after deployment and verify continuity before comparing steps.
 - [x] Trace a full Spot fill from tracker receipt through persistence,
   proposal, intent commit, final permission, aiohttp header callback, ACK
   observation and durable OPEN. Keep the original slow-warning clock.
@@ -352,8 +358,10 @@ See [Phase 5 evidence](../../reports/performance/mm-okx-runtime-evidence.md#phas
   Require actual fills and switches to qualify their respective paths.
   The [earlier Demo windows](../../reports/performance/mm-okx-runtime-evidence.md#additional-demo-windows-on-00568-bbz)
   and [00574-dvg](../../reports/performance/mm-okx-runtime-evidence.md#demo-random-rotation-on-00574-dvg)
-  had different steps and fill mixes. The latest window had 66 fills,
-  two profile changes and 97.69% eligible coverage against a 99% target.
+  had different steps and fill mixes. [00575-qsh](../../reports/performance/mm-okx-runtime-evidence.md#demo-spot-window-on-00575-qsh)
+  reached 99.49% conditional coverage with 36 fills and two profile
+  changes. Restricted time rose from zero to 748.15 s and eligible time
+  fell from 1,274.93 to 877.63 s. The windows do not establish improvement.
   Demo results do not qualify Live.
 
 **Conditional rollback procedure**

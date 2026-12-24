@@ -23,6 +23,7 @@ export const adminOperations = {
   setExchangeCredentials: ['POST', '/credentials/{exchange}/{connector}'],
   repairCleanupCredentials: ['POST', '/credentials/{exchange}/{connector}/cleanup-credentials'],
   disconnectExchangeCredentials: ['POST', '/credentials/{exchange}/{connector}/revoke'],
+  getSubmissionTimings: ['GET', '/diagnostics/submissions'],
   listFills: ['GET', '/fills'],
   listOrders: ['GET', '/orders'],
   getOrder: ['GET', '/orders/{order_id}'],

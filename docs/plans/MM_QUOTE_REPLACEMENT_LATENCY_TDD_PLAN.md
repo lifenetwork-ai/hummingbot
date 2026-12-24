@@ -4,6 +4,12 @@ Scope: optimize the verified revision110 path without changing caps, fee-inclusi
 breakeven, terminal proof, native financial commits or quote qualification.
 Existing Demo runs and failed quote windows retain their original scope.
 
+**Evidence review · 2026-12-24.** Six deployment, observation and API
+tasks below have supporting records. A completed observation can still
+fail its target. The [latest Demo window](../../reports/performance/mm-okx-runtime-evidence.md#demo-spot-window-on-00575-qsh)
+measured 99.49% conditional eligible coverage and 83.01% conservative
+eligible coverage. Neither replaces the historical two-second classifier.
+
 ## Revision 292 latency plan for 2026-11-25
 
 The user-visible outcomes are time to replenish a filled level, time without a
@@ -157,9 +163,12 @@ levels. Count unfinished or ambiguously linked replacements explicitly.
 - [x] Run focused executor/health regressions, real PostgreSQL lifecycle tests
   and network-at-COMMIT fault tests. Counts and receipts are recorded in the
   [connected incident report](../../reports/demo/cloudrun-inventory-skew-percent-20261118.md).
-- [ ] Deploy the new cooldown/health-diagnostic implementation, verify immutable
-  image identity and capture source headers/body/heartbeat for any readiness
-  failure. Revision 173 measures the earlier rejection/backoff implementation.
+- [x] Deploy the cooldown and health diagnostics and verify the immutable image.
+  [Revision 174](../../reports/demo/cloudrun-inventory-skew-percent-20261118.md#revision-174-observation-and-later-status--19-november-follow-up)
+  served `5350c50fa` at 100% traffic. Every sampled readiness request
+  returned 200 during its 22m40s observation. [Revision 575](../../reports/performance/mm-okx-runtime-evidence.md#demo-spot-window-on-00575-qsh)
+  also returned the API source header. Capture source headers, body and
+  heartbeat on any subsequent failure. The earlier 503 remains unexplained.
 - [ ] Measure 30 minutes on one deployed image and run the release soak; keep
   two-sided quote qualification, breakeven fill handoff and latency follow-ups
   separate from absence of HALT. Do not change risk limits to manufacture a pass.
@@ -198,10 +207,12 @@ legacy executors retain their timing. Waking a loop grants no new order authorit
 - [x] Frozen Cloud Run regression passes3849 tests +16 subtests;101 related
   disposable PostgreSQL tests and hooks pass. The focused7 native cases overlap
   the target. Runtime/test source hashes match the validated snapshot.
-- [ ] Commit/deploy this report-readiness correction; no environment, migration
-  or API schema change is required.
-- [ ] Observe the subsequent image; do not claim this independently reproduced
-  failure-path bug caused154's healthy short waits or closes the99% quote gate.
+- [x] Commit and deploy the report-readiness correction. Git ancestry
+  confirms `e9549a6cd` is in [revision 169](../../reports/demo/cloudrun-recorder-ack-recovery-20261117.md#revision169-five-order-api-recovery-completed)
+  at `8036235c2`.
+- [x] Observe an image containing the correction. The [revision 169 observation](../../reports/demo/cloudrun-recorder-ack-recovery-20261117.md#authorized-continuous-start30-minute-runtime-observation)
+  recorded 39 Spot fills and a startup 503. It failed the strict health
+  check and cannot attribute revision 154's waits or qualify 99% coverage.
 
 Evidence: `build/quote-handoff-followup-20261116/`; see
 [native follow-up](../../reports/performance/mm-quote-replacement-latency.md#native-quote-pipeline-follow-up--local-2026-11-16).
@@ -385,17 +396,18 @@ Receipt: `build/local-quote-progress-20261115/native-junit.xml`; see
   zero drops and packets<=19,733 bytes; the outflow flow checks the disabled path.
   Final flows retain9 WARNING total/no ERROR/probe transition. Preserve the
   initial32-entry drops/probes and do not infer a connected probe speedup.
-- [ ] Restore Cloud INFO retention using an authorized GCP identity. Both the
-  sink update and exclusion-only PATCH return403 (`logging.sinks.update` /
-  `logging.exclusions.update`); readback proves the rule is unchanged. The
-  reviewed exception preserves HTTP/other-service filters; it does not require
-  another service revision or a financial/control change.
+- [ ] Verify a complete connected `order_submission_stages` window via the
+  [Demo admin stream](../cloudrun.md#demo-submission-timing-retention).
+  The shared exclusion remains unchanged. Both sink and exclusion updates
+  returned 403. On 2026-12-24 the Demo API and engine diagnostic flags
+  were enabled on revision 575, which predates the new endpoint. Confirm
+  stream continuity, window boundaries and matching order and fill history.
 - [x] Deploy147/`f3567186c`, verify immutable image/100% traffic and unchanged
   non-image settings. Inherited Spot drawdown stop is established on146 at
   09:12:45 ICT, before147 Ready09:19; DB hashes match with no unresolved work.
   Startup/live200, ready503, zero post-Ready orders/fills. No risk reset/change.
 - [ ] Repeat unchanged connected qualification after operator review of the
-  drawdown stop and INFO retention. No30-minute window is started while halted;
+  drawdown stop and timing availability. No 30-minute window is started while halted;
   no latency improvement, old timeout cause, perpetual or99% pass is established.
 - [x] Observe source revision150/`3d59c383f` for30 minutes after policy approval:
   901 samples pass collection quality on one revision/session/control90;
@@ -924,6 +936,8 @@ acceptance; see the [qualification record](../../reports/performance/mm-quote-re
 - [x] Deploy scoped absence proof as revision120/847f38e1e; startup check passes.
 - [ ] Repeat connected qualification after the independent startup-readiness
   HALT is resolved. Capture the exact failed predicate if position evidence fails.
+  The [revision 127 window](../../reports/demo/cloudrun-quote-replacement-acceptance.md#revision127-terminal-read-and-startup-deployment)
+  had zero eligible Perpetual samples. The latest window is Spot only.
 - [ ] Resolve ordinary replacement gaps, profile-handoff unknowns and narrow
   shutdown proof margin without changing the original99% qualification rules.
 
@@ -946,10 +960,14 @@ acceptance; see the [qualification record](../../reports/performance/mm-quote-re
   [recovery follow-up](ADMIN_RECOVERY_API_TDD_PLAN.md#verified-checkpoint-history-follow-up--2026-11-13-local).
 - [x] Verify revision122 deploys the recovery API follow-up, exact commit/digest
   and100% traffic. No new recovery request was issued to the running bot.
-- [ ] Exercise that API against a qualifying stopped technical incident; the
-  previous separate maintenance recovery remains the actual recovery evidence.
-- [ ] Repeat the unchanged30-minute quote gate on one revision/session. See the
-  [incident record](../../reports/demo/cloudrun-quote-replacement-acceptance.md#revision120-connector-readiness-outage).
+- [x] Exercise the API on a stopped technical incident. [Revision 169 Check and Reset](../../reports/demo/cloudrun-recorder-ack-recovery-20261117.md#revision169-five-order-api-recovery-completed)
+  verified two 81-fill scans, repaired five zero-fill terminal orders
+  and left the bot stopped with no HALT. The separate maintenance action
+  on revision 121 is excluded.
+- [x] Repeat the unchanged 30-minute quote gate after the [readiness outage](../../reports/demo/cloudrun-quote-replacement-acceptance.md#revision120-connector-readiness-outage).
+  [Revision 127](../../reports/demo/cloudrun-quote-replacement-acceptance.md#revision127-terminal-read-and-startup-deployment)
+  completed 901 samples on one revision and session. Spot failed at 90.12%
+  and Perpetual had no eligible samples.
 
 
 ## Revision122 Spot terminal proof during profile handoff
@@ -1231,9 +1249,11 @@ for artifact identities and qualification scope.
   disposable PostgreSQL tests and hooks pass. Fresh 18:22 ICT Cloud status has
   no HALT, no active incident and no pending terminal Spot orders; that check
   still observes the unpatched revision129, not a candidate acceptance run.
-- [ ] Deploy the qualified follow-up and repeat the full unchanged 30-minute
-  observation on one image; do not close the 99% quote or residual probe gates
-  from unit tests or the incomplete revision129 observation.
+- [x] Deploy the fill and backlog correction and repeat the unchanged
+  30-minute observation on one image. [Revision 130](../../reports/demo/cloudrun-50013-intent-recovery-20261113.md#applied-and-verified)
+  deployed `5bfd54cc0`. [Revision 142](../../reports/demo/cloudrun-quote-replacement-acceptance.md#revision142-session-fence-deployment-and-observation)
+  includes that commit and completed 901 paired samples. Spot reached
+  95.32% conservative coverage. The 99% and probe checks remain open.
 
 Evidence: `build/quote-gap-review-20261113/`; details and limits are in the
 [existing acceptance report](../../reports/demo/cloudrun-quote-replacement-acceptance.md#revision129-fill-gap-correlation-and-local-correction).
