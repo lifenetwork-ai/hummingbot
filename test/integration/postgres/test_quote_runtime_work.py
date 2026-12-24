@@ -1,5 +1,7 @@
 """Measure native admission, ACK and recovery with a fixed active set."""
 import asyncio
+import json
+import threading
 import time
 from collections import defaultdict
 from decimal import Decimal
@@ -12,9 +14,9 @@ import pytest
 from sqlalchemy import event, text
 
 from hummingbot.connector.okx_account_observations import apply_private_account_update
-from hummingbot.core import engine_diagnostics
+from hummingbot.core import bot_ownership, engine_diagnostics
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import TradeUpdate
+from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.order_submission_guard import session_order_scope
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
@@ -186,6 +188,190 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
     with native.manager.get_new_session() as db:
         assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 6
         assert db.query(Order).filter_by(creation_pending=True).count() == 0
+
+
+@pytest.mark.parametrize('wallet,schedule,sql_ms', [
+    ('stable', 'clear', 0), ('stable', 'queued', 0), ('changed', 'queued', 0),
+    ('stable', 'clear', 8), ('changed', 'clear', 8), ('stable', 'queued', 8), ('echo', 'queued', 8),
+    ('changed', 'queued', 8), ('changed', 'parallel', 8),
+    ('changed', 'wake', 8),
+])
+def test_sell_dispatch_during_wallet_refresh_intent_and_cancel_ack(native, monkeypatch, wallet, schedule, sql_ms):
+    """Replay a prepared SELL, a sibling intent and a confirmed zero-fill cancellation.
+
+    Clear runs both other writes after dispatch. Queued aligns their remaining
+    SQL with the target's writer request. Parallel lets it run during wallet I/O.
+    Wake has a new intent waiting for wallet proof before the prepared SELL.
+    """
+    market, recorder = native.market, native.recorder
+    writer = recorder.order_writes
+    authorize, transport = native.owner.authorize_rest, native.transport.call.side_effect
+    persist, acquire = recorder.persist_order_intent, writer.acquire
+    prepared, release, in_intent, queued_ack, queued_send = (asyncio.Event() for _ in range(5))
+    sibling_waiting, target_waiting = asyncio.Event(), asyncio.Event()
+    wait_for_wallet = bot_ownership.wait_wallet_confirmations
+    tracer = engine_diagnostics.EngineDiagnostics(emit=lambda _: None)
+    base = dict(ccy='LIFE', uTime='1000', cashBal='100', eq='100', availBal='99', availEq='99', frozenBal='0')
+    quote = dict(base, ccy='USDT', availBal='100', availEq='100')
+    freeze = dict(base, availBal='90', availEq='90', frozenBal='9')
+    latest = dict(freeze, availBal='89', availEq='89', frozenBal='10') if wallet == 'changed' else freeze
+    reads, sent = [], []
+    started = phase = target_task = None
+    queries = defaultdict(int)
+    loop_thread = threading.get_ident()
+
+    def roundtrip(*args):
+        # Delay each real worker statement, never the event loop or the lock itself.
+        if phase and threading.get_ident() != loop_thread:
+            queries[phase] += 1
+            if sql_ms:
+                time.sleep(sql_ms / 1000)
+
+    async def observe_wallet(confirmations):
+        # Establish waiter order explicitly before delivering the shared proof.
+        waiting = target_waiting if asyncio.current_task() is target_task else sibling_waiting
+        waiting.set()
+        await wait_for_wallet(confirmations)
+
+    async def balance(**kwargs):
+        if started is None:
+            return dict(code='0', data=[dict(uTime='1100', details=[base, quote])])
+        reads.append(time.perf_counter())
+        if len(reads) == 1:
+            apply_private_account_update(market, dict(uTime='1250', details=[latest]))
+        await asyncio.sleep(.050)
+        return dict(code='0', data=[dict(uTime='1300', details=[latest, quote])])
+
+    async def submit(identity):
+        executor = dict(id=identity, connector_name='okx', trading_pair='LIFE-USDT', side='SELL', type='position_executor')
+        with session_order_scope(native.session.id, native.session.generation, executor=executor):
+            await market._create_order(TradeType.SELL, identity, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10'))
+
+    async def final(request):
+        nonlocal target_task
+        if json.loads(request.data)['clOrdId'] == 'target':
+            target_task = asyncio.current_task()
+            prepared.set()
+            await release.wait()
+        return await authorize(request)
+
+    async def dispatch(request):
+        nonlocal phase
+        identity = json.loads(request.data)['clOrdId']
+        assert not market.balance_faults
+        if identity == 'target':
+            phase = None
+        sent.append((identity, time.perf_counter()))
+        return await transport(request)
+
+    async def intent(connector, order):
+        if order.client_order_id == 'sibling':
+            in_intent.set()
+            if schedule == 'queued':
+                await queued_send.wait()
+            elif schedule == 'parallel':
+                await release.wait()
+        return await persist(connector, order)
+
+    async def observe(**kwargs):
+        nonlocal phase
+        op = kwargs.get('operation')
+        if op == 'cancel_ack':
+            queued_ack.set()
+        if op == 'final_authority' and asyncio.current_task() is target_task:
+            assert not market.balance_faults
+            queued_send.set()
+        result = await acquire(**kwargs)
+        if phase and result is True:
+            phase = op
+        return result
+
+    async def cancel():
+        stamp = int(time.time() * 1000)
+        row = dict(instId='LIFE-USDT', ordId='venue-resting', clOrdId='resting', state='canceled',
+                   side='sell', ordType='post_only', tdMode='cash', sz='1', px='10', accFillSz='0', uTime=str(stamp))
+        await market._order_tracker._process_order_update(OrderUpdate(
+            'LIFE-USDT', stamp / 1000, OrderState.CANCELED, 'resting', row['ordId'], {'venue_order': row}))
+
+    async def exercise():
+        nonlocal started, phase
+        await market._update_balances()
+        await submit('resting')
+        poll = market._poll_notifier
+        tasks = [asyncio.create_task(submit('target'))]
+        try:
+            async with asyncio.timeout(6):
+                await prepared.wait()
+                if schedule in ('queued', 'parallel'):
+                    tasks.append(asyncio.create_task(submit('sibling')))
+                    await in_intent.wait()
+                    tasks.append(asyncio.create_task(cancel()))
+                    await queued_ack.wait()
+                    phase = 'intent'
+                else:
+                    phase = 'final_authority'
+                market._active_poll_notifier = poll
+                if wallet != 'stable':
+                    apply_private_account_update(market, dict(uTime='1200', details=[freeze]))
+                if schedule == 'wake':
+                    tasks.append(asyncio.create_task(submit('sibling')))
+                    await sibling_waiting.wait()
+                    assert not in_intent.is_set()
+                started = time.perf_counter()
+                release.set()
+                if wallet != 'stable':
+                    await target_waiting.wait()
+                    assert not queued_send.is_set()
+                    await poll.read(market._update_balances)
+                await asyncio.gather(*tasks)
+                if schedule == 'clear':
+                    await submit('sibling')
+                if schedule in ('clear', 'wake'):
+                    await cancel()
+        finally:
+            market._active_poll_notifier = None
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    monkeypatch.setattr(bot_ownership, 'wait_wallet_confirmations', observe_wallet)
+    monkeypatch.setattr(market, '_api_get', balance)
+    monkeypatch.setattr(native.owner, 'authorize_rest', final)
+    monkeypatch.setattr(recorder, 'persist_order_intent', intent)
+    monkeypatch.setattr(writer, 'acquire', observe)
+    native.transport.call.side_effect = dispatch
+    native.loop.run_until_complete(tracer.start())
+    event.listen(native.engine, 'after_cursor_execute', roundtrip)
+    try:
+        native.loop.run_until_complete(exercise())
+        span, = [r for r in tracer.snapshot()['submission_recent']
+                 if r['operation'] == 'order.place' and r['order'] == engine_diagnostics._identity('target')]
+    finally:
+        event.remove(native.engine, 'after_cursor_execute', roundtrip)
+        native.loop.run_until_complete(tracer.close())
+    evidence = span.get('final_slot_wait_evidence', {}).get('writers', {})
+    assert sorted(order for order, _ in sent) == ['resting', 'sibling', 'target']
+    report(f'sell-dispatch-{wallet}-{schedule}-{sql_ms}', dict(
+        queries=dict(queries),
+        reads=len(reads), dispatch_ms=round((dict(sent)['target'] - started) * 1000, 2),
+        wallet_ms=span.get('final_wallet_wait_ms', 0), slot_ms=span['final_slot_wait_ms'],
+        writers={key: value['total_ms'] for key, value in evidence.items()}))
+    assert len(reads) == {'stable': 0, 'echo': 1, 'changed': 2}[wallet]
+    assert ('final_wallet_wait_ms' in span) == (wallet != 'stable')
+    assert queued_send.is_set() and queued_ack.is_set()
+    if schedule == 'wake':
+        assert [order for order, _ in sent] == ['resting', 'target', 'sibling']
+        assert 'intent' not in queries
+    if schedule == 'queued' and sql_ms:
+        assert {'intent', 'cancel_ack'} <= evidence.keys()
+    if schedule == 'queued':
+        assert 0 < queries['intent'] <= 6
+        assert 0 < queries['cancel_ack'] <= 4
+    assert not writer.locked() and not native.owner.submission_tasks
+    with native.manager.get_new_session() as db:
+        assert db.get(Order, 'resting').last_status == 'OrderCancelled'
+        assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 2
+        assert not db.query(Order).filter_by(creation_pending=True).count()
 
 
 def test_wallet_burst_during_blocked_intent_preserves_heartbeat_and_stop(native):

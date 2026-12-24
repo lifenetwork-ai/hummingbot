@@ -1214,7 +1214,12 @@ class BotOwnership:
             if delay > 0:
                 with submission_timing('ownership_backoff_ms'):
                     await asyncio.sleep(delay)
-            await wallet.wait(wallet.pending())
+            if await wallet.wait(wallet.pending()):
+                # A single wallet update can wake both fresh intents and
+                # already prepared sends. Let the latter reach the writer
+                # first, regardless of who subscribed to the wallet first.
+                # No slot is held and the ordinary admission checks still run.
+                await asyncio.sleep(0)
             checkpoint_ready = self.position_checkpoint_ready
             try:
                 if not await self._admit_intent_turn(connector, order, wallet):

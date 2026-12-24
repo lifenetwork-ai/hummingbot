@@ -302,17 +302,42 @@ def capture_attempt_context(order, owner, connector):
     return context
 
 
-def prepare_attempt(session, order_id, context, *, current_bindings=None):
-    if current_bindings is None:
-        current_bindings = bindings(session, context['bot_id'])
+def _prepared_rows(order_id, context, current_bindings):
     context = {**context, 'bindings': current_bindings}
     # Financial history contains no keys, passphrases or authenticated HTTP headers.
     if len(json.dumps(context, allow_nan=False).encode()) > 65536:
         raise ValueError('Submission context exceeds the bounded record size')
-    session.add(SubmissionAttempt(order_id=order_id, state='prepared', context=context))
+    attempt = dict(order_id=order_id, state='prepared', context=context)
     config = context['executor']
-    session.add(RuntimeJournal(event_key='intent:' + order_id, kind='intent',
-                               order_id=order_id, applied=True, payload={'executor_id': config.get('id') if config else None}))
+    journal = dict(event_key='intent:' + order_id, kind='intent', order_id=order_id, applied=True,
+                   payload={'executor_id': config.get('id') if config else None})
+    return attempt, journal
+
+
+def prepare_attempt(session, order_id, context, *, current_bindings=None):
+    if current_bindings is None:
+        current_bindings = bindings(session, context['bot_id'])
+    attempt, journal = _prepared_rows(order_id, context, current_bindings)
+    session.add(SubmissionAttempt(**attempt))
+    session.add(RuntimeJournal(**journal))
+
+
+def write_prepared_attempts(session, records, current_bindings):
+    """Write the bounded PostgreSQL intent batch after its Order rows exist."""
+    from hummingbot.model.order_status import OrderStatus
+
+    attempts, journal, statuses = [], [], []
+    for record, context in records:
+        attempt, event = _prepared_rows(record.id, context, current_bindings)
+        attempts.append(attempt)
+        journal.append(event)
+        statuses.append(dict(order_id=record.id, timestamp=record.creation_timestamp, status=record.last_status))
+    # No conflict suppression. A duplicate event or attempt must roll back
+    # the entire transaction, including the checkpoint and all new orders.
+    session.flush()
+    session.execute(OrderStatus.__table__.insert().values(statuses).add_cte(
+        RuntimeJournal.__table__.insert().values(journal).cte('intent_events'),
+        SubmissionAttempt.__table__.insert().values(attempts).cte('prepared_attempts')))
 
 
 def mark_prepared_order(order, context):

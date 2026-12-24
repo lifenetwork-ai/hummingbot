@@ -399,12 +399,14 @@ class MarketsRecorder:
                         timestamp = int(plan.event.creation_timestamp * 1e3)
                     orders.append(order)
                     acknowledgements.append((order.id, timestamp, plan.tag.name))
-                self.save_market_states(self._config_file_path, market, session,
-                                        tracking_states=tracking, staged_orders=orders, tracking_basis=tracking_basis)
+                checkpoint = self._save_market_state_snapshot(
+                    session, self._config_file_path, market.display_name, dict(tracking), staged_orders=orders,
+                    tracking_basis=tracking_basis, defer_update=cancellation)
             # An OPEN can reconstruct a missing Order. Its row must exist
             # before the history insert checks the foreign key.
             session.flush()
-            self._write_acknowledgement_observations(session, acknowledgements, cancellation=cancellation)
+            self._write_acknowledgement_observations(session, acknowledgements, cancellation=cancellation,
+                                                     checkpoint=checkpoint)
 
         # A received terminal holds its FIFO position through confirmed
         # prewrite contention. Only OPENs release and retry on their own queue.
@@ -1212,7 +1214,7 @@ class MarketsRecorder:
                                          staged_orders=staged_orders, tracking_basis=tracking_basis)
 
     def _save_market_state_snapshot(self, session, config_file_path, market_name, saved_state, new_order_id=None,
-                                    *, staged_orders=(), tracking_basis=None):
+                                    *, staged_orders=(), tracking_basis=None, defer_update=False):
         # A native intent or create ACK already supplies an updated snapshot.
         # Decode the old JSON only when unresolved identities need merging.
         # Ordinary checkpoints retain full reads and unchanged-JSON dirty checking.
@@ -1250,6 +1252,12 @@ class MarketsRecorder:
                 if order_id not in saved_state and order_id in market_states.saved_state:
                     saved_state[order_id] = market_states.saved_state[order_id]
 
+        if market_states is not None and defer_update:
+            # The cancellation worker owns a short-lived session. Keep the
+            # merged snapshot for the history statement following Order flush.
+            states = MarketState.__table__
+            return states.update().where(states.c.id == market_states.id).values(
+                saved_state=saved_state, timestamp=timestamp).returning(states.c.id)
         if market_states is not None:
             market_states.saved_state = saved_state
             market_states.timestamp = timestamp
@@ -1347,7 +1355,7 @@ class MarketsRecorder:
         """Commit a bounded set of already-authorized native intents together."""
         from hummingbot.core.bot_ownership import OwnershipLost
         from hummingbot.core.order_submission_guard import IntentAdmissionBusy, active_guard
-        from hummingbot.model.runtime_journal import mark_prepared_order, prepare_attempt
+        from hummingbot.model.runtime_journal import mark_prepared_order, write_prepared_attempts
 
         owner = active_guard()
         owner.require_owner_connection()
@@ -1373,15 +1381,13 @@ class MarketsRecorder:
                     with session.no_autoflush:
                         first = records[0][1]
                         basis, current_bindings = self._read_intent_basis(session, owner.store.bot_id, first, tracking[first.market])
-                        for _, record, attempt in records:
+                        for _, record, _ in records:
                             session.add(record)
-                            prepare_attempt(session, record.id, attempt, current_bindings=current_bindings)
-                            session.add(OrderStatus(order=record, timestamp=record.creation_timestamp, status=record.last_status))
                         for market, orders in by_market.items():
                             self._save_market_state_snapshot(session, self._config_file_path, market, tracking[market],
                                                              orders[0].id, staged_orders=orders,
                                                              tracking_basis=basis if market == first.market else None)
-                    session.flush()
+                    write_prepared_attempts(session, ((record, attempt) for _, record, attempt in records), current_bindings)
                     self._sql_manager.assert_persistence_healthy()
                     owner.fence_recorder_session(session)
             except IntentAdmissionBusy as error:
@@ -1420,17 +1426,15 @@ class MarketsRecorder:
         return record, cleanup, attempt
 
     def _stage_order_intent(self, session, record, cleanup, attempt, tracking_states, *, coalesce_snapshot=False):
-        from hummingbot.model.runtime_journal import prepare_attempt
+        from hummingbot.model.runtime_journal import prepare_attempt, write_prepared_attempts
 
         session.add(record)
         if coalesce_snapshot and cleanup is None and attempt is not None:
             with session.no_autoflush:
                 basis, current_bindings = self._read_intent_basis(session, attempt['bot_id'], record, tracking_states)
-                prepare_attempt(session, record.id, attempt, current_bindings=current_bindings)
-                # An intent transaction already proved this identity is new.
-                session.add(OrderStatus(order=record, timestamp=record.creation_timestamp, status=record.last_status))
                 self._save_market_state_snapshot(session, record.config_file_path, record.market, tracking_states, record.id,
                                                  staged_orders=(record,), tracking_basis=basis)
+            write_prepared_attempts(session, [(record, attempt)], current_bindings)
             return
         if attempt is not None:
             # Binding metadata does not depend on the pending Order INSERT.
@@ -1787,7 +1791,7 @@ class MarketsRecorder:
         return {row[0].id: row[0] for row in rows if row[0] is not None}, tracking_basis
 
     @staticmethod
-    def _write_acknowledgement_observations(session, acknowledgements, *, cancellation):
+    def _write_acknowledgement_observations(session, acknowledgements, *, cancellation, checkpoint=None):
         """Append missing history and advance eligible attempts in the same PostgreSQL statement."""
         from hummingbot.model.runtime_journal import SubmissionAttempt
 
@@ -1805,9 +1809,14 @@ class MarketsRecorder:
         recorded = select(history.c.id).where(
             history.c.order_id == received.c.order_id, history.c.timestamp == received.c.timestamp,
             history.c.status == received.c.status).exists()
-        session.execute(history.insert().from_select(
+        append = history.insert().from_select(
             ['order_id', 'timestamp', 'status'], select(*received.c).where(~recorded)
-        ).add_cte(observed))
+        )
+        if checkpoint is None:
+            session.execute(append.add_cte(observed))
+        else:
+            # Require the same single-row update as an ORM checkpoint flush.
+            session.execute(checkpoint.add_cte(observed, append.cte('ack_history'))).scalar_one()
 
     def finish_recorded_order_creation(self, market, evt):
         if evt.exchange_order_id and self._uses_reconstruction_history(market):

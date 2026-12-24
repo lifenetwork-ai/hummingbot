@@ -1457,3 +1457,70 @@ and no pending creations. A separate deterministic test schedules a cancel
 ACK during the idle writer yield and checks the order of execution. Neither
 test establishes the deployed latency improvement. Collect another full
 window after rollout and compare the same stages, volume and side mix.
+
+## SELL contention replay on 00577-9vv
+
+The retained Demo submission batches for 2026-12-24 15:41:15–15:59:08 UTC
+contain 262 matched BTC-USDT SELLs. Of the 43 above 250 ms from proposal to
+first write, four waited for the wallet and for both an intent and a cancel
+ACK at final authorization. One took 523.1 ms from proposal to first write.
+Its final authorization took 333.1 ms, including 100.0 ms of wallet wait
+and 198.0 ms of writer wait (117.2 ms intent, 79.6 ms cancel ACK plus
+tracker updates and scheduling). The trace does not establish the order
+of those waits or the number of balance requests.
+
+Run `python scripts/test_postgres.py test/integration/postgres/test_quote_runtime_work.py -k sell_dispatch -s`.
+The local test on `9b2fe5ef5` uses disposable PostgreSQL and the native
+Spot connector with simulated LIFE-USDT orders. Time starts when the
+prepared SELL enters final authorization and ends at simulated transport
+entry. Each signed wallet read costs 50 ms. The SQL delay below is injected
+per worker statement, independent of the observed cloud timings. Values
+are medians of three runs for each schedule.
+
+| Wallet | Other writes | Added ms per SQL statement | Wallet wait ms | Writer wait ms | Dispatch ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Stable | After dispatch | 0 | 0 | 0.0 | 5.5 |
+| Stable | Queued | 0 | 0 | 22.3 | 27.2 |
+| Changed | Queued | 0 | 103.4 | 49.2 | 161.1 |
+| Stable | After dispatch | 8 | 0 | 0.0 | 28.4 |
+| Changed | After dispatch | 8 | 103.2 | 0.0 | 140.6 |
+| Stable | Queued | 8 | 0 | 175.8 | 208.7 |
+| Repeated | Queued | 8 | 51.6 | 188.2 | 275.6 |
+| Changed | Queued | 8 | 103.1 | 189.2 | 328.0 |
+| Changed | During wallet I/O | 8 | 103.7 | 66.4 | 204.7 |
+
+The queued schedule releases the sibling's remaining SQL when the target
+requests the writer. Starting that work during wallet I/O instead saved
+123.3 ms in this comparison. Both schedules executed eight statements
+during the sibling intent, five during cancellation and two at final
+authorization. Both changed-wallet cases required two reads. This isolates
+the cost of the schedule under load. It does not establish Cloud SQL latency
+or the benefit of a deployed change.
+
+### Shared wallet wake and PostgreSQL write comparison
+
+The same replay cases ran three times each against `9b2fe5ef5` and the
+patch in alternating order (old/new, new/old, old/new). All runs injected
+8 ms per worker statement and required two 50 ms signed reads after a
+balance change. The table shows medians from final authorization to
+simulated transport entry and the time spent waiting for the writer.
+
+| Other work | Dispatch before (ms) | Dispatch after (ms) | Writer wait before (ms) | Writer wait after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| New intent wakes on the same balance proof | 221.8 | 124.6 | 99.3 | <0.1 |
+| Intent in progress and cancel ACK queued | 309.7 | 246.9 | 180.4 | 113.9 |
+| Both writers progress during wallet I/O | 167.1 | 133.3 | 42.1 | 9.4 |
+
+In the first case the sibling registered first. On the baseline it started
+writing before the prepared SELL in all three runs. Giving fresh intents
+one event loop turn after wallet confirmation let the prepared SELL claim
+the writer first in all three patched runs. An active writer still runs
+to completion. Combining writes within the same transaction reduced the
+queued intent from eight statements to six and cancellation from five to
+four. Final authorization still used two statements.
+
+Tests check ordering, work counts, durable records and send safety. Wall
+times vary with host load (the first queued baseline took 1,304.8 ms).
+These three-run medians cannot predict a Cloud Run percentile. Compare
+proposal-to-first-write and final writer wait on matched Demo SELLs after
+deployment.

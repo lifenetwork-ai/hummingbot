@@ -32,6 +32,7 @@ from hummingbot.core.order_submission_guard import retained_spot_buy_cost, sessi
 from hummingbot.model.exchange_credential import ExchangeCredential
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
+from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.ownership_lock_observation import observe_ownership_locks
 from hummingbot.model.runtime_journal import RuntimeJournal, SubmissionAttempt
 
@@ -475,6 +476,7 @@ def test_native_eight_quote_burst_allows_health_callback_between_admissions(nati
 @pytest.mark.parametrize('size', [1, 4])
 def test_worker_intent_coalesces_metadata_reads_under_both_owner_fences(native, size):
     authority_reads, worker_fences, worker_reads = [], [], []
+    metadata_writes = []
     binding = dict(connector='okx', environment='demo', account_id='test-account', version=7)
     with native.engine.begin() as connection:
         connection.execute(ExchangeCredential.__table__.insert().values(
@@ -490,6 +492,8 @@ def test_worker_intent_coalesces_metadata_reads_under_both_owner_fences(native, 
             worker_fences.append(statement)
         elif statement.startswith('SELECT'):
             worker_reads.append(statement)
+        elif 'INSERT INTO submission_attempts' in statement:
+            metadata_writes.append(statement)
 
     async def admit():
         orders = [InFlightOrder(f'intent-round-trips-{i}', 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
@@ -516,17 +520,21 @@ def test_worker_intent_coalesces_metadata_reads_under_both_owner_fences(native, 
     assert all(table in read for table in ('exchange_credentials', 'market_states', 'orders'))
     assert 'exchange_credentials.envelope' not in read
     assert 'market_states.saved_state' not in read
+    write, = metadata_writes
+    assert 'INSERT INTO order_statuses' in write and 'INSERT INTO runtime_journal' in write
     with native.manager.get_new_session() as db:
         assert all(order.creation_pending for order in db.query(Order))
         attempts = db.query(SubmissionAttempt).all()
         assert len(attempts) == size and all(attempt.state == 'prepared' for attempt in attempts)
         assert all(attempt.context['bindings'] == [binding] for attempt in attempts)
+        events = db.query(RuntimeJournal).filter_by(kind='intent', applied=True).all()
+        assert {row.event_key for row in events} == {'intent:' + attempt.order_id for attempt in attempts}
         assert set(db.query(MarketState).one().saved_state) == {attempt.order_id for attempt in attempts}
     native.transport.call.assert_not_awaited()
 
 
 def test_native_intent_and_ack_flush_each_snapshot_with_its_order(native):
-    flushed, observation_transactions = [], []
+    flushed, intent_transactions, observation_transactions = [], [], []
     queued = InFlightOrder('queued-sibling', 'LIFE-USDT', OrderType.LIMIT_MAKER, TradeType.BUY,
                            Decimal('5'), time.time(), Decimal('10'))
     native.market._order_tracker.start_tracking_order(queued)
@@ -537,6 +545,9 @@ def test_native_intent_and_ack_flush_each_snapshot_with_its_order(native):
             flushed.append((rows, session.connection().get_transaction()))
 
     def observe_metadata(connection, cursor, statement, *_):
+        if 'INSERT INTO submission_attempts' in statement and 'INSERT INTO order_statuses' in statement:
+            assert 'INSERT INTO runtime_journal' in statement
+            intent_transactions.append(connection.get_transaction())
         if 'UPDATE submission_attempts' in statement and 'INSERT INTO order_statuses' in statement:
             observation_transactions.append(connection.get_transaction())
 
@@ -554,8 +565,9 @@ def test_native_intent_and_ack_flush_each_snapshot_with_its_order(native):
         event.remove(native.engine, 'after_cursor_execute', observe_metadata)
 
     assert len(flushed) == 2, flushed
-    (intent_rows, _), (ack_rows, ack_transaction) = flushed
-    assert {'Order', 'OrderStatus', 'SubmissionAttempt', 'MarketState'} <= intent_rows
+    (intent_rows, intent_transaction), (ack_rows, ack_transaction) = flushed
+    assert {'Order', 'MarketState'} <= intent_rows
+    assert intent_transaction is not None and intent_transactions == [intent_transaction]
     assert {'Order', 'MarketState'} <= ack_rows
     assert ack_transaction is not None and observation_transactions == [ack_transaction]
     native.transport.call.assert_awaited_once()
@@ -581,7 +593,7 @@ def test_native_burst_commits_bounded_intent_batches_before_sending(native, size
             time.sleep(.008)  # Measure with the extra owner round trips visible.
 
     def inspect_flush(session, *_):
-        orders = {row.order_id for row in session.new if isinstance(row, RuntimeJournal) and row.kind == 'intent'}
+        orders = {row.id for row in session.new if isinstance(row, Order) and row.creation_pending}
         if orders:
             batches.append(orders)
             assert sum(isinstance(row, MarketState) for row in set(session.new) | set(session.dirty)) == 1
@@ -594,6 +606,8 @@ def test_native_burst_commits_bounded_intent_batches_before_sending(native, size
             assert attempt.state == 'possibly_sent' and attempt.context['executor']['id'] == order_id
             batch, = [batch for batch in batches if order_id in batch]
             assert {identity for identity in batch if db.get(Order, identity) is not None} == batch
+            journal = db.query(RuntimeJournal).filter(RuntimeJournal.order_id.in_(batch), RuntimeJournal.kind == 'intent')
+            assert {row.order_id: row.payload['executor_id'] for row in journal} == {key: key for key in batch}
         return await reply(request)
 
     async def burst():
@@ -744,7 +758,7 @@ def test_intent_batch_commit_failure_keeps_every_order_behind_send_gate(native, 
     commit = driver_class.commit
 
     def inspect_flush(session, *_):
-        orders = [r for r in session.new if isinstance(r, RuntimeJournal) and r.kind == 'intent']
+        orders = [r for r in session.new if isinstance(r, Order) and r.creation_pending]
         if len(orders) == batch_size:
             failure_drivers.append(session.connection().connection.driver_connection)
 
@@ -778,7 +792,29 @@ def test_intent_batch_commit_failure_keeps_every_order_behind_send_gate(native, 
     with native.manager.get_new_session() as db:
         assert db.query(Order).count() == batch_size * committed
         assert db.query(SubmissionAttempt).count() == batch_size * committed
+        assert db.query(RuntimeJournal).filter_by(kind='intent').count() == batch_size * committed
+        assert db.query(OrderStatus).filter_by(status='PendingBuy').count() == batch_size * committed
         assert all(row.state == 'prepared' and row.payload_hash is None for row in db.query(SubmissionAttempt))
+
+
+def test_intent_journal_conflict_rolls_back_orders_and_checkpoint_before_transport(native):
+    with native.engine.begin() as db:
+        db.execute(RuntimeJournal.__table__.insert().values(
+            event_key='intent:collision', kind='intent', order_id='collision', applied=True, payload={'executor_id': 'old'}))
+
+    async def burst():
+        with session_order_scope(native.session.id, native.session.generation):
+            await asyncio.gather(*(native.market._create_order(
+                TradeType.SELL, identity, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10'))
+                for identity in ('peer', 'collision')))
+
+    native.loop.run_until_complete(burst())
+    native.transport.call.assert_not_awaited()
+    assert not native.manager.persistence_healthy and not native.owner.allow_new_orders
+    with native.manager.get_new_session() as db:
+        assert db.query(Order).count() == db.query(SubmissionAttempt).count() == 0
+        assert db.query(OrderStatus).count() == db.query(MarketState).count() == 0
+        assert db.query(RuntimeJournal).one().payload == {'executor_id': 'old'}
 
 
 def test_stop_between_native_admissions_prevents_the_rest_of_the_burst(native):
