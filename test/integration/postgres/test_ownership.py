@@ -149,6 +149,33 @@ def owned(pg_engine, monkeypatch):
                               manager=manager, recorder=recorder, loop=loop)
 
 
+def defer_owner_close(owned, monkeypatch):
+    """Keep the old backend alive for one loop turn after client invalidation."""
+    physical = owned.owner.connection.connection.dbapi_connection
+    close = physical.close
+    monkeypatch.setattr(physical, 'close', lambda: owned.loop.call_soon(close))
+
+
+async def disconnect_owner_session(owned):
+    owner = owned.owner
+    physical, owner.connection = owner.connection, None
+    physical.invalidate()
+    physical.close()
+
+    # Discarding the client session does not acknowledge PostgreSQL's advisory unlock.
+    still_holds_lock = text("""
+        SELECT EXISTS (
+            SELECT FROM pg_locks WHERE locktype = 'advisory' AND granted
+            AND pid = :pid AND classid = :namespace AND objid = :key AND objsubid = 2
+        )
+    """)
+    scope = {'pid': owner.backend_pid, 'namespace': OWNER_NAMESPACE, 'key': OWNER_KEY}
+    with owned.engine.connect() as observer:
+        async with asyncio.timeout(3):
+            while observer.scalar(still_holds_lock, scope):
+                await asyncio.sleep(.01)
+
+
 def test_slow_fixture_acquisition_commit_restores_runtime_deadline(pg_engine, monkeypatch):
     acquire = BotOwnership.try_acquire
 

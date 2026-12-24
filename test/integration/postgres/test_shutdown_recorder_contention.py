@@ -3,7 +3,14 @@ import asyncio
 import threading
 from contextlib import ExitStack
 from test.integration.postgres.test_order_recorder_liveness import tracked_fill as tracked_fill_fixture
-from test.integration.postgres.test_ownership import assistant, owned as owned_fixture, reconciliation_core, send
+from test.integration.postgres.test_ownership import (
+    assistant,
+    defer_owner_close,
+    disconnect_owner_session,
+    owned as owned_fixture,
+    reconciliation_core,
+    send,
+)
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,7 +24,6 @@ from hummingbot.cli.service_processes import probe_health
 from hummingbot.client.config.runtime_config import RuntimeSettings
 from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.order_submission_guard import SubmissionBlocked
-from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESPACE
 from hummingbot.model.trade_fill import TradeFill
 
 owned = owned_fixture
@@ -68,26 +74,6 @@ def test_stop_gives_an_in_flight_automatic_recovery_read_the_shared_deadline(own
         assert not host.owner.allow_new_orders
 
     owned.loop.run_until_complete(exercise())
-
-
-async def disconnect_owner_session(owned):
-    owner = owned.owner
-    physical, owner.connection = owner.connection, None
-    physical.invalidate()
-    physical.close()
-
-    # Discarding the client session does not acknowledge PostgreSQL's advisory unlock.
-    still_holds_lock = text("""
-        SELECT EXISTS (
-            SELECT FROM pg_locks WHERE locktype = 'advisory' AND granted
-            AND pid = :pid AND classid = :namespace AND objid = :key AND objsubid = 2
-        )
-    """)
-    scope = {'pid': owner.backend_pid, 'namespace': OWNER_NAMESPACE, 'key': OWNER_KEY}
-    with owned.engine.connect() as observer:
-        async with asyncio.timeout(3):
-            while observer.scalar(still_holds_lock, scope):
-                await asyncio.sleep(.01)
 
 
 @pytest.mark.parametrize('timing', ['before_stop', 'after_stop', 'running'])
@@ -214,14 +200,7 @@ def test_successor_keeps_halt_raised_while_shutdown_is_waiting(owned, monkeypatc
                 advance = 8.25
                 assert await asyncio.wait_for(stop, 1) is False
             else:
-                # The discarded client connection can precede backend lock release.
-                physical = owner.connection.connection.dbapi_connection
-                close = physical.close
-
-                def defer_close():
-                    owned.loop.call_soon(close)
-
-                monkeypatch.setattr(physical, 'close', defer_close)
+                defer_owner_close(owned, monkeypatch)
             # Lose the old session while cleanup is still incomplete, as on process exit.
             await disconnect_owner_session(owned)
             successor = BotOwnership(owned.engine, owned.store.bot_id)

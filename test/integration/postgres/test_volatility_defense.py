@@ -4,7 +4,7 @@ import threading
 from contextlib import ExitStack
 from test.hummingbot.strategy_v2.controllers.test_life_mm import configuration, make_controller
 from test.hummingbot.strategy_v2.controllers.test_volatility_defense import defense_policy
-from test.integration.postgres.test_ownership import owned as _owned, reconciliation_core
+from test.integration.postgres.test_ownership import disconnect_owner_session, owned as _owned, reconciliation_core
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -177,9 +177,7 @@ def test_runtime_pause_survives_abrupt_takeover_without_current_account_identity
                 assert await item.sync_volatility_checkpoint()
             finally:
                 # Abrupt owner loss cannot run stop_core or flush shutdown checkpoints.
-                physical, owned.owner.connection = owned.owner.connection, None
-                physical.invalidate()
-                physical.close()
+                await disconnect_owner_session(owned)
         successor = BotOwnership(owned.engine, owned.store.bot_id)
         assert successor.try_acquire()
         try:
@@ -324,9 +322,7 @@ def test_successor_restores_pause_when_identity_disappears_and_stop_times_out(ow
             assert not stopping.done()
             elapsed = SHUTDOWN_TIMEOUT_SECONDS + 1
             assert await asyncio.wait_for(stopping, 2) is False
-            physical, owned.owner.connection = owned.owner.connection, None
-            physical.invalidate()
-            physical.close()
+            await disconnect_owner_session(owned)
             successor = BotOwnership(owned.engine, owned.store.bot_id)
             try:
                 assert successor.try_acquire()

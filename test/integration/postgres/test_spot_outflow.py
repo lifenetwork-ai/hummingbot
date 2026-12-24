@@ -706,7 +706,11 @@ def test_drawdown_stop_preserves_halt_while_outflow_commit_drains(owned, monkeyp
 
 @pytest.mark.parametrize('arrival', ['before_checkpoint', 'while_waiting', 'while_postgres_locked'])
 def test_drawdown_stop_persists_halt_while_waiting_for_outflow_read(owned, monkeypatch, arrival):
-    from test.integration.postgres.test_ownership import reconciliation_core
+    from test.integration.postgres.test_ownership import (
+        defer_owner_close,
+        disconnect_owner_session,
+        reconciliation_core,
+    )
 
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings
@@ -797,9 +801,10 @@ def test_drawdown_stop_persists_halt_while_waiting_for_outflow_read(owned, monke
             assert not outflow.done()
             # Drop the old physical owner session as on process loss, before
             # the outstanding Spot Outflow read gets a chance to finish.
-            connection, owned.owner.connection = owned.owner.connection, None
-            connection.invalidate()
-            connection.close()
+            if arrival == 'while_postgres_locked':
+                defer_owner_close(owned, monkeypatch)
+            await disconnect_owner_session(owned)
+            assert not outflow.done()
             successor = BotOwnership(owned.engine, owned.store.bot_id)
             try:
                 assert successor.try_acquire()
