@@ -791,6 +791,8 @@ def test_active_order_survives_intermittent_status_read_failures(managed_native)
 
 @pytest.mark.parametrize('outcome', ['zero_cancel', 'partial_cancel', 'filled', 'missing_fill', 'not_found'])
 def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_order(managed_native, outcome):
+    from hummingbot.core.okx_fill_proof import settled_spot_fill
+
     context, exchange, recorder, transport = managed_native
     core = SimpleNamespace(markets_recorder=recorder, trade_fill_db=context.manager)
     status = dict(clOrdId='auto-order', ordId='venue-auto', instId='BTC-USDT', side='buy', ordType='post_only',
@@ -854,6 +856,7 @@ def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_ord
         context.owner.check_owner()
         assert identity == (context.owner.owner_uuid, context.owner.generation, context.owner.backend_pid)
         assert transport.call.await_count == 1  # Initial ambiguous submission; no replacement POST.
+        assert settled_spot_fill(exchange, order) is (outcome == 'filled')
         with context.manager.get_new_session() as db:
             saved = db.get(Order, 'auto-order')
             receipts = db.query(TradeFill).filter_by(order_id='auto-order').all()

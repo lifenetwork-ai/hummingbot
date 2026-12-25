@@ -20,6 +20,7 @@ from hummingbot.core.engine_diagnostics import observe_spot_buy_outflow
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent
 from hummingbot.core.okx_fill_proof import FillProofError, ProofRegressed, order_evidence
 from hummingbot.core.order_submission_guard import (
+    SPOT_ACK_STAGES,
     SpotOutflowBlocked,
     SpotOutflowPending,
     SubmissionBlocked,
@@ -521,7 +522,7 @@ class SpotOutflowGuard:
             entry = local_entries.get(key) if local_entries else None
             if entry is not None:
                 stage = spot_create_stage(connector, order, *scope, entry=entry)
-                if stage == 'awaiting_ack' and matches_quote_scope(order, entry, scope):
+                if stage in SPOT_ACK_STAGES and matches_quote_scope(order, entry, scope):
                     # The first order on a ladder need not have an OPEN peer.
                     # It must itself have a registered, fee-inclusive hold below.
                     has_live_exposure = True

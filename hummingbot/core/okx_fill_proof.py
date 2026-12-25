@@ -333,6 +333,26 @@ class OrderEvidence:
         return evidence
 
 
+def settled_spot_fill(connector, order):
+    """Read-only terminal proof while the executor report still owns the full reservation."""
+    evidence = getattr(order, '_recovery_evidence', None)
+    latest = evidence.latest if evidence is not None else None
+    if (connector.name != 'okx' or order.current_state != OrderState.FILLED
+            or latest is None or latest.state != OrderState.FILLED or evidence.conflicts
+            or not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
+            or latest.exchange_id != order.exchange_order_id
+            or not 0 < evidence.minimum == latest.filled == order.executed_amount_base == order.amount
+            or connector._settled_cache_entry(order) is not True):
+        return False
+    try:
+        evidence.require_coverage(order.order_fills)
+    except (ProofRegressed, FillProofError):
+        return False
+    return (all(key == fill.trade_id and matches_fill_order(order, fill) and fill.fill_base_amount > 0
+                for key, fill in order.order_fills.items())
+            and sum(fill.fill_base_amount for fill in order.order_fills.values()) == order.amount)
+
+
 def order_evidence(order):
     # A reused client ID on a new InFlightOrder must start with a clean history.
     evidence = getattr(order, '_recovery_evidence', None)

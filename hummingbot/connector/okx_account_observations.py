@@ -510,6 +510,7 @@ def _cash_change(previous, current, gap_match):
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
                                   reason='wallet_invalid_row', private_conflict=None, signed_dispute=False, changed_fields=None):
+    first_dispute = not connector.balance_faults
     _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms,
                 bounded_private=bounded_private, require_signed=require_signed, private_conflict=private_conflict,
                 signed_dispute=signed_dispute)
@@ -518,13 +519,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     # A dated local dispute can use the serial reader while order GETs drain,
     # or just after a full sweep if no urgent order status needs a new sweep.
     local_wallet = signed_dispute and reason in ('wallet_signed_conflict', 'wallet_signed_dispute')
-    if ((private_conflict or signed_dispute) and active
-            or local_wallet and connector.can_refresh_wallet_only()):
-        queued = notifier.request_refresh(active=active, wallet=True)
-        action = 'wallet' if queued else 'coalesced'
-    else:
-        action = 'coalesced' if notifier.full_poll else 'full'
-        notifier.set()
+    unchanged_available = False
     split = signed_split = gap_match = change = None
     routine = False
     if private_conflict and connector.name == 'okx':
@@ -537,12 +532,24 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
             # Severity describes the observation, never permission to spend.
             # Keep the warning if any intermediate allocation was unbalanced.
             fault = _disputed_spot_fault(connector.balance_faults[asset], asset, connector.balance_snapshot)
-            routine = (fault is not None and fault.cash_hold is not None and fault.cash_hold.exact
+            verified = fault is not None and _freeze_failure(connector, asset, private_conflict) is None
+            if first_dispute and verified and asset == 'USDT':
+                signed = connector.account_balance_observations[asset]
+                unchanged_available = (amounts['equity'] != signed.get('equity')
+                                       and amounts['available_cash'] == signed.get('available_cash')
+                                       and amounts['available_equity'] == signed.get('available_equity'))
+            routine = (verified and fault.cash_hold is not None and fault.cash_hold.exact
                        and fault.retention_deadline_ns is not None
                        and fault.retention_read_ns <= fault.received_ns < fault.retention_deadline_ns
                        and None not in connector.balance_faults and changed_fields != 'balance_projection'
-                       and (change in ('freeze', 'release') or (asset == 'USDT' and change == 'equity_only'))
-                       and _freeze_failure(connector, asset, private_conflict) is None)
+                       and (change in ('freeze', 'release') or (asset == 'USDT' and change == 'equity_only')))
+    if ((private_conflict or signed_dispute) and active
+            or local_wallet and connector.can_refresh_wallet_only(unchanged_available=unchanged_available)):
+        queued = notifier.request_refresh(active=active, wallet=True)
+        action = 'wallet' if queued else 'coalesced'
+    else:
+        action = 'coalesced' if notifier.full_poll else 'full'
+        notifier.set()
     extra = dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
                  currency_ms=currency_ms, account_ms=account_ms,
                  wallet_frame_ms=private_conflict.event_ms if private_conflict else None,

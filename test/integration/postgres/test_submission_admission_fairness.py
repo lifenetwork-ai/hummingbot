@@ -28,7 +28,12 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.halt_diagnostics import halt_cause
-from hummingbot.core.order_submission_guard import retained_spot_buy_cost, session_order_scope, spot_create_awaiting_ack
+from hummingbot.core.order_submission_guard import (
+    retained_spot_buy_cost,
+    session_order_scope,
+    spot_create_awaiting_ack,
+    spot_create_stage,
+)
 from hummingbot.model.exchange_credential import ExchangeCredential
 from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
@@ -215,23 +220,36 @@ def test_wallet_recheck_counts_native_buy_once_between_dispatch_and_ack(native):
     assert all(order.current_state == OrderState.OPEN for order in native.market.in_flight_orders.values())
 
 
-def test_first_native_buy_can_wait_only_with_its_own_transport_scope(native):
+def test_first_native_buy_can_wait_only_with_its_own_transport_scope(native, monkeypatch):
     scope = native.session.id, native.session.generation
     entry = SimpleNamespace(mm_session_id=scope[0], mm_generation=scope[1], controller_id='c', id='e', level_id='buy_1',
                             type='position_executor', connector_name='okx', trading_pair='LIFE-USDT', side='BUY')
     costs = []
+    stages = []
 
-    async def inspect_hold(request):
+    def inspect_hold():
         # Exercise the production submit task and the actual recorder reservation
         # before any peer has opened. A different level cannot borrow this hold.
         order = native.market.in_flight_orders['first']
+        stages.append(spot_create_stage(native.market, order, *scope, entry=entry))
+        assert order.is_pending_create and not order.exchange_order_id
         for level in ('buy_1', 'buy_2'):
             candidate = SimpleNamespace(**{**vars(entry), 'level_id': level})
             costs.append(retained_spot_buy_cost(native.market, [order], *scope, Decimal(50),
                                                 local_entries={'first': candidate}))
+
+    async def transport(request):
+        inspect_hold()
         return await accept_native_order(request)
 
-    native.transport.call.side_effect = inspect_hold
+    record = native.recorder.record_order_acknowledgement
+
+    async def acknowledge(*args, **kwargs):
+        inspect_hold()
+        await record(*args, **kwargs)
+
+    native.transport.call.side_effect = transport
+    monkeypatch.setattr(native.recorder, 'record_order_acknowledgement', acknowledge)
 
     async def submit():
         with session_order_scope(*scope, level_id=entry.level_id, executor=vars(entry)):
@@ -239,10 +257,12 @@ def test_first_native_buy_can_wait_only_with_its_own_transport_scope(native):
                                               OrderType.LIMIT_MAKER, Decimal('10'))
 
     native.loop.run_until_complete(submit())
-    assert costs == [Decimal('50.5'), None]
+    assert stages == ['awaiting_ack', 'recording_ack']
+    assert costs == [Decimal('50.5'), None] * 2
     native.transport.call.assert_awaited_once()
     assert native.owner.spot_outflow.projection.reserved() == Decimal('50.5')
     assert native.market.in_flight_orders['first'].current_state == OrderState.OPEN
+    assert not hasattr(native.market.in_flight_orders['first'], '_create_ack_task')
 
 
 def test_committed_spot_hold_keeps_original_scope_after_pending_intents_drain(native):

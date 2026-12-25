@@ -268,16 +268,23 @@ class OKXAccountPolling:
         poll.request_refresh(active=self._active_poll_notifier is poll, wallet=True)
         return interval / 1e9
 
-    def can_refresh_wallet_only(self):
+    def can_refresh_wallet_only(self, *, unchanged_available=False):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""
         notifier = self._poll_notifier
         started = notifier.last_full_started
-        if (self.name != 'okx' or notifier.full_poll or started is None
-                or monotonic() - started >= self.SHORT_POLL_INTERVAL or not self._time_synchronizer.has_time_offset):
+        if (self.name != 'okx' or notifier.full_poll or started is None or not self._time_synchronizer.has_time_offset):
             return False
-        return not any(order.is_pending_cancel_confirmation
-                       or (order.is_pending_create and self._can_poll_order_status(order))
-                       for order in self.in_flight_orders.values())
+        if any(order.is_pending_cancel_confirmation or (order.is_pending_create and self._can_poll_order_status(order))
+               for order in self.in_flight_orders.values()):
+            return False
+        elapsed = monotonic() - started
+        if elapsed < self.SHORT_POLL_INTERVAL:
+            return True
+        # A USDT valuation update still needs a signed read. Use the normal
+        # stream/urgent-order cadence for order history, without moving it.
+        return (unchanged_available and not self._fill_confirmation_pending and self._user_stream_tracker is not None
+                and self.current_timestamp > 0 and self._user_stream_tracker.last_recv_time > 0
+                and elapsed < super()._get_poll_interval(self.current_timestamp))
 
     async def _update_order_status(self):
         tracker = self._order_tracker

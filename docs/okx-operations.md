@@ -635,6 +635,14 @@ scheduled. A wallet-only poll yields one event-loop turn so buffered BTC
 and USDT updates can share a single request. An update arriving after the
 request begins still needs evidence covering that update.
 
+On Spot, a change in USDT equity or its frozen allocation can arrive
+without any change in total cash, available cash or available equity.
+For a first, dated equity change with those amounts unchanged and a
+valid cash split, the connector can keep the normal order polling
+schedule while it fetches the signed balance. This requires a healthy
+private stream and no urgent order or fill check. A scheduled full sweep
+still runs. Wallet-only reads never postpone the next sweep.
+
 When a managed Spot-only controller queues a create batch, it can request
 a signed wallet refresh before the first ACK if the previous read is at
 least 700 ms old. The serial reader deduplicates requests for that snapshot
@@ -712,6 +720,12 @@ requires free USDT to cover the full BUY ladder with its original fees.
 An outstanding fill, an unverified task or a send marker alone cannot
 use this exception. No reservation is released while waiting.
 
+The same checks continue while the tracker records the correlated create
+ACK (`recording_ack`). The original submit task must still own the sent
+intent. A private update requiring a status poll rules out this wait.
+Only the committed tracker update can publish an OPEN order. An error
+or cancellation clears the temporary marker.
+
 A cash SELL already in flight can wait for its ACK during a USDT gap
 when the signed base row remains verified, its cash split is exact, and
 free base alone covers all SELL debits including fees. The original
@@ -742,6 +756,16 @@ An executor may finish before its last running report is replaced. During
 that gap, an exact zero-fill cancellation or rejection for the reported order
 lets funded peers remain in place. The controller still reserves the retired
 order's full budget until the report catches up.
+
+A full fill can leave the tracker before the controller receives a new
+report. The controller checks the original session, executor, level and
+order against the cached terminal order and its complete execution
+evidence. It withdraws the affected side and can keep independently
+funded quotes on the opposite side until the original wallet deadline.
+The fill still consumes its budget through the normal handoff. A missing
+cache entry or conflicting fill fails verification. For `order_identity`,
+`retention_detail` distinguishes `terminal_fill_unverified`, an unmatched
+entry (`entry_unmatched`) and conflicting order references (`entry_conflict`).
 
 A local Spot create can wait for that same wallet proof before dispatch. It
 must still belong to the exact active task, session, executor and price level.

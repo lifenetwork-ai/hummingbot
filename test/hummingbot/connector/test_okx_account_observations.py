@@ -3333,3 +3333,58 @@ async def test_signed_read_after_last_cash_change_can_cover_repeated_residual_fr
     if len(reads) == 1:
         assert connector.get_available_balance(asset) == 7
         assert not admission_balance(connector, asset).covers(1.2, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['allocation', 'cash_changed', 'stale_stream', 'scheduled', 'fill', 'overdue',
+                                  'price_only', 'overstated', 'undated', 'urgent'])
+async def test_spot_mark_recheck_uses_signed_wallet_without_extra_order_sweep(monkeypatch, case):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    poll = connector._poll_notifier
+    now = 1000.
+    connector._set_current_timestamp(now)
+    connector._user_stream_tracker = SimpleNamespace(last_recv_time=now if case != 'stale_stream' else 1.)
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now)
+    row = dict(cash('USDT', 10, 1100), availBal='8', availEq='8', frozenBal='1')
+    await read_wallet(connector, 1200, row)
+    poll.last_full_started = now - (connector.LONG_POLL_INTERVAL if case == 'overdue' else 6.)
+    newer = dict(row, eq='9.9', frozenBal='1.1')
+    if case == 'cash_changed':
+        newer['cashBal'] = '11'
+    elif case == 'allocation':
+        newer.update(availBal='7', availEq='7')
+    elif case == 'overstated':
+        newer['frozenBal'] = '3'
+    elif case == 'scheduled':
+        poll.set()
+    elif case == 'fill':
+        connector.request_fill_confirmation(1)
+    elif case == 'urgent':
+        connector.in_flight_orders['urgent'] = SimpleNamespace(
+            is_open=True, is_pending_create=False, is_pending_cancel_confirmation=True, client_order_id='urgent')
+    await private_account_update(connector, dict(uTime='' if case == 'undated' else '1300', details=[newer]))
+    assert_quote_blocked(connector)
+    assert poll.is_set()
+    assert poll.full_poll is (case != 'price_only')
+    if case == 'price_only':
+        connector._update_order_status = AsyncMock()
+        connector._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uTime='1400', details=[newer])]))
+        await connector._run_status_poll(poll)
+        assert available_quote(connector) == 8
+        assert connector._api_get.await_count == 1
+        connector._update_order_status.assert_not_awaited()
+        assert poll.last_full_started == now - 6
+        # Further marks must neither force an early sweep nor starve the one due.
+        due = poll.last_full_started + connector.LONG_POLL_INTERVAL
+        for stamp, now, update in [(1500, due - 1, row), (1700, due, newer)]:
+            connector._set_current_timestamp(now)
+            connector._user_stream_tracker.last_recv_time = now
+            await private_account_update(connector, dict(uTime=str(stamp), details=[update]))
+            assert_quote_blocked(connector)
+            assert poll.full_poll is (now == due)
+            connector._api_get.return_value = dict(code='0', data=[dict(uTime=str(stamp + 100), details=[update])])
+            await connector._run_status_poll(poll)
+            assert available_quote(connector) == 8
+        assert connector._api_get.await_count == 3
+        connector._update_order_status.assert_awaited_once()

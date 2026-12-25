@@ -778,28 +778,39 @@ class PositionExecutor(ExecutorBase):
         return held
 
     def retired_spot_entry(self):
-        """Return only a confirmed cancellation or a proven rejection without exposure."""
+        """Resolve one terminal maker entry for retention only, never release its reservation."""
         from hummingbot.core.order_submission_guard import proved_zero_fill_rejection
 
         if (self.config.connector_name != 'okx' or not self._is_managed_maker_entry
-                or self.status not in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED)
-                or self.close_type not in (CloseType.POSITION_HOLD, CloseType.EARLY_STOP)
-                or self._open_order or self._close_order or self._take_profit_limit_order
-                or self._restored_pending_entry is not None or self._held_position_orders
-                or self._total_executed_amount_backup or len(self._failed_orders) != 1):
+                or self._close_order or self._take_profit_limit_order or self._restored_pending_entry is not None
+                or self._held_position_orders or self._total_executed_amount_backup):
             return None
-        tracked, = self._failed_orders
+        if self._open_order:
+            if (self.status not in (RunnableStatus.RUNNING, RunnableStatus.SHUTTING_DOWN)
+                    or self._failed_orders or self._current_retries or self._completed_entry_fill() is None):
+                return None
+            tracked = self._open_order
+        else:
+            if (self.status not in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED)
+                    or self.close_type not in (CloseType.POSITION_HOLD, CloseType.EARLY_STOP)
+                    or len(self._failed_orders) != 1):
+                return None
+            tracked, = self._failed_orders
         order = tracked.order
-        if (order is not None and isinstance(order.client_order_id, str) and order.client_order_id.strip() and order.client_order_id == tracked.order_id
-                and order.order_type == OrderType.LIMIT_MAKER and order.trading_pair == self.config.trading_pair
-                and order.trade_type == self.config.side and order.price == self.config.entry_price
-                and 0 < order.amount <= self.config.amount and not order.order_fills
-                and order.executed_amount_base == order.executed_amount_quote == 0):
-            if (order.current_state == OrderState.CANCELED and isinstance(order.exchange_order_id, str)
-                    and order.exchange_order_id.strip()):
-                return order
-            if order.is_failure and proved_zero_fill_rejection(order):
-                return order
+        if (order is None or not isinstance(order.client_order_id, str) or not order.client_order_id.strip()
+                or order.client_order_id != tracked.order_id or order.order_type != OrderType.LIMIT_MAKER
+                or order.trading_pair != self.config.trading_pair or order.trade_type != self.config.side
+                or order.price != self.config.entry_price or not 0 < order.amount <= self.config.amount):
+            return None
+        if self._open_order:
+            return order if order.current_state == OrderState.FILLED else None
+        if order.order_fills or order.executed_amount_base != 0 or order.executed_amount_quote != 0:
+            return None
+        if (order.current_state == OrderState.CANCELED and isinstance(order.exchange_order_id, str)
+                and order.exchange_order_id.strip()):
+            return order
+        if order.is_failure and proved_zero_fill_rejection(order):
+            return order
         return None
 
     def update_tracked_orders_with_order_id(self, order_id: str):

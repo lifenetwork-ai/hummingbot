@@ -26,7 +26,9 @@ from hummingbot.core.engine_diagnostics import (
 )
 from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait, refresh_entry_fills
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
+from hummingbot.core.okx_fill_proof import settled_spot_fill
 from hummingbot.core.order_submission_guard import (
+    SPOT_ACK_STAGES,
     MarketReadinessBlocked,
     admission_balance,
     admission_observations,
@@ -1166,6 +1168,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 and self.config.connector_name == 'okx'):
             stopped = {action.executor_id for action in actions}
             handoffs = self._wallet_fill_handoffs(executors, stopped | waiting)
+            if stages:
+                handoffs.update(key for key in stopped if stages.get(key) == 'fill_handoff')
             if stopped_handoffs := handoffs & stopped:
                 stopped.difference_update(stopped_handoffs)
                 stages = {**(stages or {}), **dict.fromkeys(stopped_handoffs, 'fill_handoff')}
@@ -1552,33 +1556,44 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         reserve_sell(None, entry.amount)
                     continue
                 order = self._acknowledged_entry(connector, entry, identities, include_pending=True)
-                if (order is None and self._retired_spot_entries
-                        and not executor.is_trading and executor.filled_amount_quote == 0):
-                    # The executor can stop independently of a controller stop.
-                    # Only its exact zero-fill terminal proof can bridge a stale
-                    # running report. Keep its full budget until the next report.
+                if order is None and self._retired_spot_entries:
+                    # The tracker can retire the order before the next report.
+                    # Keep its full budget even with exact terminal evidence.
                     if terminals is None:
                         terminals = self._retired_spot_entries({
                             row.id: row.config for row in executors
                             if row.is_active or row.status == RunnableStatus.SHUTTING_DOWN})
                     terminal = terminals.get(entry.id)
                     empty_stopping_report = identities == [] and (stopping or denial == 'executor_stopping')
-                    if (terminal is not None and (identities == [terminal.client_order_id] or empty_stopping_report)
+                    if (terminal is not None
                             and terminal.client_order_id not in connector.in_flight_orders
                             and terminal.client_order_id not in retired
                             and (not terminal.exchange_order_id or terminal.exchange_order_id not in venue_ids)):
+                        reported = identities == [terminal.client_order_id]
+                        if terminal.current_state == OrderState.FILLED:
+                            if (not reported or not matches_quote_scope(terminal, entry, (cfg.mm_session_id, cfg.mm_generation))
+                                    or not settled_spot_fill(connector, terminal)):
+                                self.processed_data['retention_detail'] = 'terminal_fill_unverified'
+                                return reject('order_identity')
+                            filled_sides.add(entry.side)
+                            withdrawals[entry.id] = 'fill_pending'
+                            stages[entry.id] = 'fill_handoff'
+                        elif (reported or empty_stopping_report) and not executor.is_trading and executor.filled_amount_quote == 0:
+                            withdrawals[entry.id] = 'executor_stopping'
+                            if entry.side == TradeType.BUY:
+                                retired_buys[terminal.client_order_id] = terminal
+                        else:
+                            return reject('order_identity')
                         retired.add(terminal.client_order_id)
                         if terminal.exchange_order_id:
                             venue_ids.add(terminal.exchange_order_id)
-                        withdrawals[entry.id] = 'executor_stopping'
                         if entry.side == TradeType.SELL:
                             reserve_sell(terminal, entry.amount)
-                        else:
-                            retired_buys[terminal.client_order_id] = terminal
                         continue
                 if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
                         or order.exchange_order_id and order.exchange_order_id in venue_ids
                         or connector.in_flight_orders.get(order.client_order_id) is not order):
+                    self.processed_data['retention_detail'] = 'entry_unmatched' if order is None else 'entry_conflict'
                     return reject('order_identity')
                 all_open &= order.current_state == OrderState.OPEN
                 policy = 'price_bounds'
@@ -1605,7 +1620,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif order.current_state != OrderState.OPEN:
                     stage = spot_create_stage(connector, order, entry.mm_session_id, entry.mm_generation, entry=entry)
                     stages[entry.id] = stage or 'unverified'
-                    if stage == 'awaiting_ack' and matches_quote_scope(order, entry, (cfg.mm_session_id, cfg.mm_generation)):
+                    if stage in SPOT_ACK_STAGES and matches_quote_scope(order, entry, (cfg.mm_session_id, cfg.mm_generation)):
                         scoped_transports.add(entry.id)
                     if stage is None:
                         withdrawals[entry.id] = order.current_state.name.lower()
@@ -1614,7 +1629,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 stage = stages.get(entry.id)
                 if entry.side == TradeType.SELL:
                     reserve_sell(order, order.amount, local=stage == 'before_send')
-                elif order.current_state == OrderState.OPEN or stage in ('before_send', 'recording_send', 'awaiting_ack'):
+                elif order.current_state == OrderState.OPEN or stage in ('before_send', 'recording_send') or stage in SPOT_ACK_STAGES:
                     # The intent can already hold funds before transport starts.
                     reserved_buys.append(order)
                     if stage in ('before_send', 'recording_send') or entry.id in scoped_transports:
@@ -1640,7 +1655,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             for identity, side in resident.items():
                 stage = stages.get(identity)
                 # Marker writes and unscoped requests still need exact holds.
-                pending = stage in ('recording_send', 'awaiting_ack')
+                pending = stage == 'recording_send' or stage in SPOT_ACK_STAGES
                 if side in filled_sides:
                     withdrawals.setdefault(identity, 'fill_pending')
                 elif identity in scoped_transports and not filled_sides and (

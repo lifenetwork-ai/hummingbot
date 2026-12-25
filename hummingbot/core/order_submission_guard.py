@@ -262,11 +262,14 @@ def matches_quote_scope(order, entry, scope):
             and getattr(order, '_local_quote_scope', None) == (scope, entry.controller_id, entry.id, entry.level_id))
 
 
+SPOT_ACK_STAGES = ('awaiting_ack', 'recording_ack')
+
+
 def spot_create_stage(connector, order, session_id, generation, *, entry=None):
     """Current task evidence for retention only. A durable marker alone proves no stage."""
     scope = (session_id, generation)
     owner, task = _spot_create_task(connector, order, *scope)
-    if owner is None:
+    if owner is None or getattr(order, '_okx_poll_after_submission', False):
         return None
     identity = order.client_order_id
     active = identity in owner.active_intents
@@ -281,6 +284,8 @@ def spot_create_stage(connector, order, session_id, generation, *, entry=None):
         return 'before_send' if not sent else None
     if active and sent and getattr(order, '_send_marker_task', None) is task:
         return 'recording_send'
+    if active and sent and getattr(order, '_create_ack_task', None) is task:
+        return 'recording_ack'
     return None
 
 

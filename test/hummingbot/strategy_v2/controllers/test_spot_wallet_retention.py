@@ -2842,7 +2842,7 @@ async def test_wallet_recheck_ladder_with_overlapping_signed_read(monkeypatch, i
 @pytest.mark.asyncio
 @pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
 @pytest.mark.parametrize('case', ['funded', 'only_buy', 'timeout', 'wrong_level', 'lost_task', 'late_fill',
-                                  'short', 'stop', 'confirmed', 'new_low', 'owner_lost'])
+                                  'short', 'stop', 'confirmed', 'new_low', 'owner_lost', 'private_fill'])
 async def test_scoped_transport_survives_joint_wallet_recheck_only_while_funded(monkeypatch, index, case, caplog):
     state = await ladder(monkeypatch, buys=1 if case == 'only_buy' else 5, skew=True)
     guard = committed_buy_guard(state, monkeypatch)
@@ -2873,6 +2873,8 @@ async def test_scoped_transport_survives_joint_wallet_recheck_only_while_funded(
         order.executed_amount_base = Decimal('.01')
     elif case == 'owner_lost':
         guard.owner.lost = True
+    elif case == 'private_fill':
+        order._okx_poll_after_submission = True
     elif case == 'new_low':
         await update(210, True)
         await update(220)
@@ -2902,3 +2904,154 @@ async def test_scoped_transport_survives_joint_wallet_recheck_only_while_funded(
         assert not state.wallet.balance_faults
         assert not state.controller._stops_requested
     assert guard.projection.reserved() == reserved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', ['published', 'stale', 'missing_cache', 'wrong_scope', 'wrong_fill', 'no_proof',
+                                  'pending', 'partial', 'short_cash', 'expired', 'duplicate', 'conflict', 'uncommitted',
+                                  'retry', 'wrong_report', 'pending_peer'])
+async def test_wallet_wait_isolates_proved_full_fill_without_releasing_exposure(monkeypatch, side, case):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    state = await ladder(monkeypatch, buys=5)
+    c = state.controller
+    level = state.levels[0 if side == TradeType.BUY else 5]
+    order, entry = level.order, level.executor.config
+    owner = level.orchestrator
+    owner.active_executors[c.config.id] = [x.executor for x in state.levels]
+    c.bind_spot_entries(lambda ids: owner.spot_entries(c.config.id, ids),
+                        lambda entries: owner.retired_spot_entries(c.config.id, entries))
+    order._local_quote_scope = (('session', 3), c.config.id, entry.id, entry.level_id)
+    assert fill(order, '1', order.amount / 2 if case == 'partial' else order.amount)
+    order.current_state = OrderState.FILLED
+    del state.connector.in_flight_orders[order.client_order_id]
+    order._managed_terminal_proved = case != 'uncommitted'
+    state.connector._order_tracker.fetch_cached_order.return_value = None if case == 'missing_cache' else order
+    state.connector._settled_cache_entry.side_effect = lambda item: okx_account_poll.OKXAccountPolling._settled_cache_entry(
+        state.connector, item)
+    if case == 'wrong_scope':
+        order._local_quote_scope = (('session', 2), c.config.id, entry.id, entry.level_id)
+    elif case == 'wrong_fill':
+        order.order_fills['1'] = order.order_fills['1']._replace(exchange_order_id='other')
+    elif case == 'pending':
+        order._terminal_proof_pending = True
+    elif case == 'duplicate':
+        state.levels[-1].order.exchange_order_id = order.exchange_order_id
+    elif case == 'retry':
+        level.executor._current_retries = 1
+    elif case == 'pending_peer':
+        peer = next(x for x in state.levels if x.order.trade_type != side)
+        peer.order.current_state = OrderState.PENDING_CREATE
+        peer.order.exchange_order_id = None
+    if case != 'no_proof':
+        evidence = order_evidence(order)
+        evidence.observe(dict(ordId=order.exchange_order_id, uTime='1001000'), OrderState.FILLED, order.amount)
+        if case == 'conflict':
+            evidence.unresolved_ids.add('2')
+    if case != 'stale':
+        c.executors_info = [x.executor.executor_info for x in state.levels]
+    if case == 'wrong_report':
+        next(x for x in c.executors_info if x.id == entry.id).custom_info['order_ids'] = ['wrong']
+    if case == 'short_cash':
+        if side == TradeType.BUY:
+            c.config.max_base_inventory = Decimal('1000.45')
+        else:
+            order._cash_sell_reserved_base = Decimal('1001')
+    await state.dispute(frame_offset=200, availBal='998', availEq='998', frozenBal='1.9')
+    if case == 'expired':
+        now = state.wallet.balance_faults['BTC'].received_ns + 301_000_000
+        use_wallet_clock(monkeypatch, lambda: now)
+    plan = c.spot_quote_retention()
+    if case in ('published', 'stale', 'pending_peer'):
+        assert plan is not None, c.processed_data.get('retention_denial')
+        assert plan.keep == {x.executor.config.id for x in state.levels
+                             if x.order.trade_type != side and x.order.current_state == OrderState.OPEN}
+        assert plan.withdrawals[entry.id] == 'fill_pending'
+        await c.control_task()
+        actions = c.actions_queue.get_nowait()
+        assert all(isinstance(action, StopExecutorAction) and action.keep_position for action in actions)
+        assert not plan.keep.intersection(action.executor_id for action in actions)
+        assert not c._stops_requested.intersection(plan.keep)
+        assert not c.create_actions_proposal()
+        assert order.client_order_id not in state.connector.in_flight_orders
+    else:
+        assert not plan or not plan.keep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['funded', 'low', 'wrong_scope', 'completion', 'sent_lost', 'stop', 'timeout', 'error', 'cancelled'])
+async def test_wallet_recheck_during_okx_create_ack_commit(monkeypatch, index, case):
+    from unittest.mock import AsyncMock
+
+    from hummingbot.connector.exchange_py_base import ExchangePyBase
+    from hummingbot.core.order_submission_guard import spot_create_stage
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c, connector = state.controller, state.connector
+    guard = committed_buy_guard(state, monkeypatch)
+    order = scoped_transport(state, guard, index)
+    entry = state.levels[index].executor.config
+    reserved = guard.projection.reserved()
+    now = state.wallet.balance_snapshot.read_started_ns + 50_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    monkeypatch.setattr('hummingbot.connector.exchange_py_base.service_recorder_for', lambda _: object())
+    connector._quote_refresh_warnings = None
+    connector._place_order = AsyncMock(return_value=('12345', 1001.))
+    guard.owner.transport_tasks.clear()
+
+    def stage():
+        return spot_create_stage(connector, order, 'session', 3, entry=entry)
+
+    async def persist(update):
+        nonlocal now
+        assert update.exchange_order_id == '12345'
+        assert not order.exchange_order_id and order.is_pending_create
+        if case == 'completion':
+            order._okx_poll_after_submission = True
+        elif case == 'sent_lost':
+            guard.owner.sent_intents.discard(order.client_order_id)
+        elif case == 'wrong_scope':
+            order._local_quote_scope = (('session', 2), entry.controller_id, entry.id, entry.level_id)
+        base = dict(state.rows[0], availBal='999', availEq='999', frozenBal='.95')
+        quote = dict(state.rows[1], availBal='9990', availEq='9990', frozenBal='9.5')
+        if case == 'low':
+            if index:
+                base.update(availBal='.4', availEq='.4', frozenBal='999.6')
+            else:
+                quote.update(availBal='40', availEq='40', frozenBal='9960')
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[base, quote]))
+        state.sync()
+        actions = await state.run()
+        if case in ('completion', 'sent_lost', 'wrong_scope', 'low'):
+            assert entry.id in {action.executor_id for action in actions}
+            return
+        assert not actions
+        assert not c.create_actions_proposal()
+        assert not order.exchange_order_id and order.is_pending_create
+        if case == 'timeout':
+            now += 300_000_000
+            assert len(await state.run()) == 10
+        if case == 'stop':
+            assert len(c.stop_quote_actions(reason='session_not_admitted')) == 10
+        if case == 'cancelled':
+            raise asyncio.CancelledError
+        if case == 'error':
+            raise IOError('ACK not durable')
+
+    connector._order_tracker._process_order_update = persist
+    assert stage() is None
+    if case == 'cancelled':
+        with pytest.raises(asyncio.CancelledError):
+            await ExchangePyBase._place_order_and_process_update(connector, order)
+    elif case == 'error':
+        with pytest.raises(IOError, match='ACK not durable'):
+            await ExchangePyBase._place_order_and_process_update(connector, order)
+    else:
+        await ExchangePyBase._place_order_and_process_update(connector, order)
+    assert stage() is None
+    assert guard.projection.reserved() == reserved
+    connector._place_order.assert_awaited_once()

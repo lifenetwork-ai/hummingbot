@@ -586,7 +586,16 @@ class ExchangePyBase(ExchangeBase, ABC):
         if service_recorder_for(self) is not None:
             # Keep the managed submission in the shutdown drain until its venue ACK is durable.
             with submission_timing('tracker_ack_ms'):
-                await self._order_tracker._process_order_update(order_update)
+                # OKX validated the client ID and native ID before returning.
+                # The tracker alone may publish the ACK after the commit.
+                scoped = self.name == 'okx' and getattr(order, '_local_quote_scope', None) is not None
+                if scoped:
+                    order._create_ack_task = asyncio.current_task()
+                try:
+                    await self._order_tracker._process_order_update(order_update)
+                finally:
+                    if scoped:
+                        del order._create_ack_task
         else:
             self._order_tracker.process_order_update(order_update)
 
