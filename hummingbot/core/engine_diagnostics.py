@@ -328,7 +328,7 @@ def _spot_quote_lane(config, *, controller_id=None):
     return None
 
 
-def _executor_identity(config):
+def diagnostic_executor_id(config):
     return _identity(config.get('id') if isinstance(config, dict) else getattr(config, 'id', None))
 
 
@@ -404,14 +404,14 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
         try:
             scope = _spot_quote_lane(config, controller_id=controller_id)
             if scope:
-                executor = _executor_identity(config) if field == 'first_proposal_at_ns' else None
+                executor = diagnostic_executor_id(config) if field == 'first_proposal_at_ns' else None
                 tracer.record_quote_handoff(scope[0], field, _identity(order_id), executor=executor, burst=burst)
         except Exception:
             pass
 
 
 def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, stages=None, retention_denial=None,
-                             retention_detail=None, wallet_fault_cause=None, policy_reasons=None,
+                             retention_detail=None, retention_executor=None, wallet_fault_cause=None, policy_reasons=None,
                              wallet_wait_ms=None, wallet_last_frame_age_ms=None):
     """Correlate a withdrawal decision with quote traces, never an exchange ACK."""
     if not actions or config.connector_name != 'okx' or not config.runtime_config_managed:
@@ -450,7 +450,8 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
             level, 'Spot withdrawal requested %s', json.dumps(list(refs.values()), separators=(',', ':')),
             extra=dict(event='mm_spot_withdrawal', reason_code=reason, order_count=len(selected),
                        scope='selected_executors' if withdrawals is not None and not retention_denial else 'controller',
-                       retention_denial=retention_denial, retention_detail=retention_detail, wallet_fault_cause=wallet_fault_cause,
+                       retention_denial=retention_denial, retention_detail=retention_detail, retention_executor=retention_executor,
+                       wallet_fault_cause=wallet_fault_cause,
                        wallet_wait_ms=wallet_wait_ms, wallet_last_frame_age_ms=wallet_last_frame_age_ms,
                        withdrawal_reasons=','.join(causes) or None,
                        withdrawal_policy=','.join(policy_reasons.get(key, 'other') for key in refs) if policy_reasons else None,
@@ -489,7 +490,7 @@ def observe_spot_quote_executor(config, stage, order_id=None, *, reason=None):
     tracer = _ACTIVE
     if tracer is not None:
         try:
-            executor = _executor_identity(config)
+            executor = diagnostic_executor_id(config)
             if executor:
                 tracer.record_quote_attempt(executor, stage, _identity(order_id), reason=reason)
         except Exception:
@@ -581,7 +582,7 @@ def observe_spot_quote_dispatch(request):
             data = json.loads(request.data)
             order = _identity(data.get('clOrdId'))
             if order and data.get('side') == side and data.get('ordType') == 'post_only':
-                marker = tracer.record_quote_marker(f'quote.{side}_send', order, lane=lane, executor=_executor_identity(config))
+                marker = tracer.record_quote_marker(f'quote.{side}_send', order, lane=lane, executor=diagnostic_executor_id(config))
                 if marker is not None:
                     return tracer, marker
     except Exception:

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import time
+from copy import copy
 from decimal import Decimal
 from test.hummingbot.cli.test_mm_service import setup_host
 from test.hummingbot.connector.test_okx_account_observations import cash, private_account_update, read_wallet
@@ -702,6 +703,39 @@ async def test_wallet_refresh_keeps_expired_level_reserved_until_ack(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('detail', ['entry_not_tracked', 'entry_scope_mismatch', 'entry_state_unverified',
+                                    'entry_price_mismatch', 'entry_size_unverified', 'entry_fully_executed'])
+async def test_wallet_entry_mismatch_logs_first_failed_check_without_authorizing_peers(monkeypatch, caplog, detail):
+    state = await ladder(monkeypatch, buys=5)
+    level = state.levels[3]
+    order = level.order
+    if detail == 'entry_not_tracked':
+        del state.connector.in_flight_orders[order.client_order_id]
+    elif detail == 'entry_scope_mismatch':
+        order.trading_pair = 'OTHER-USDT'
+    elif detail == 'entry_state_unverified':
+        order.exchange_order_id = None
+    elif detail == 'entry_price_mismatch':
+        order.price += 1
+    elif detail == 'entry_size_unverified':
+        order.amount += 1
+    else:
+        order.executed_amount_base = order.amount
+    await state.dispute(frame_offset=200)
+    assert len(await state.run()) == 10
+    record = next(r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal')
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    assert payload['retention_denial'] == 'order_identity'
+    assert payload['retention_detail'] == detail
+    refs = json.loads(payload['message'].removeprefix('Spot withdrawal requested '))
+    assert payload['retention_executor'] == refs[3][1]
+    assert level.executor.config.id not in json.dumps(payload)
+    state.controller.processed_data['quote_guard'] = {'ready': False}
+    assert state.controller.spot_quote_retention() is None
+    assert 'retention_executor' not in state.controller.processed_data
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['orphan', 'attempted', 'restored', 'cap', 'duplicate', 'late_fill'])
 async def test_empty_id_needs_positive_unsent_evidence_and_complete_reservations(monkeypatch, caplog, case):
     state = await ladder(monkeypatch, buys=5, skew=True)
@@ -729,6 +763,8 @@ async def test_empty_id_needs_positive_unsent_evidence_and_complete_reservations
     expected = {'orphan': 'unmatched_orders', 'cap': 'collateral_unverified', 'duplicate': 'duplicate_executor'}
     payload = json.loads(ServiceFormatter('json', {}).format(record))
     assert payload['retention_denial'] == expected.get(case, 'order_identity')
+    if case in ('attempted', 'restored', 'late_fill'):
+        assert payload['retention_detail'] == 'entry_ids_missing'
     assert payload['withdrawal_reasons'].split(',') == [payload['retention_denial']] * len(actions)
     refs = json.loads(payload['message'].removeprefix('Spot withdrawal requested '))
     assert len(refs) == len(actions)
@@ -1014,9 +1050,41 @@ async def test_initial_entry_can_reach_tracker_before_next_native_report(monkeyp
     assert c.executors_info is published and published[index].custom_info['order_ids'] == []
 
 
+def publish_completion(state, order, *, repeat=False, conflict=None):
+    # Use the native event bus: every executor hears the same completion.
+    state.connector.add_listener.side_effect = state.wallet.add_listener
+    state.connector.remove_listener.side_effect = state.wallet.remove_listener
+    state.connector._order_tracker.fetch_order.return_value = order
+    for level in state.levels:
+        level.executor.register_events()
+    try:
+        tag, event = state.wallet._order_tracker._completion_event(order)
+        state.wallet.trigger_event(tag, event)
+        if repeat or conflict:
+            if conflict == 'quantity':
+                event.base_asset_amount /= 2
+            if conflict == 'venue':
+                event.exchange_order_id = 'different'
+            state.wallet.trigger_event(tag, event)
+    finally:
+        for level in state.levels:
+            level.executor.unregister_events()
+
+
+def publish_peer_completion(state):
+    order = copy(state.levels[1].order)
+    order.client_order_id = 'another-level'
+    order.exchange_order_id = 'another-venue-id'
+    order.executed_amount_base = order.amount
+    order.executed_amount_quote = order.amount * order.price
+    order.current_state = OrderState.FILLED
+    publish_completion(state, order)
+    state.connector._order_tracker.fetch_order.return_value = None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
-@pytest.mark.parametrize('case', ['stopping', 'stopped', 'prepared', 'partial', 'other_generation', 'orphan', 'retry'])
+@pytest.mark.parametrize('case', ['stopping', 'stopped', 'prepared', 'partial', 'other_generation', 'orphan', 'retry', 'peer'])
 async def test_withdrawal_rechecks_executor_retired_before_preparing_its_first_order(monkeypatch, case, index):
     state = await ladder(monkeypatch, buys=5, skew=True)
     set_base_lot(state)
@@ -1031,13 +1099,20 @@ async def test_withdrawal_rechecks_executor_retired_before_preparing_its_first_o
     level.orchestrator.active_executors[c.config.id] = [item.executor for item in state.levels]
     c.bind_spot_entries(lambda ids: level.orchestrator.spot_entries(c.config.id, ids))
     assert published[index].custom_info['entry_not_submitted']
+    if case == 'peer':
+        publish_peer_completion(state)
     actor.early_stop(keep_position=True)
     if case == 'stopped':
         await actor.control_task()
     elif case == 'prepared':
         actor._entry_quote_prepared = True
     elif case == 'partial':
-        actor._total_executed_amount_backup = Decimal('.01')
+        # The published report predates the entry. Even if the tracked order
+        # disappears, a completion for our own ID rules out an unsent entry.
+        actor._open_order = TrackedOrder(level.order.client_order_id)
+        level.order.executed_amount_base = Decimal('.01')
+        publish_completion(state, level.order)
+        actor._open_order = None
     elif case == 'other_generation':
         actor.config = actor.config.model_copy(update=dict(mm_generation=2))
     elif case == 'retry':
@@ -1045,7 +1120,7 @@ async def test_withdrawal_rechecks_executor_retired_before_preparing_its_first_o
     await state.dispute(frame_offset=200, availBal='999.000000000001', availEq='999.000000000001', frozenBal='1')
     await c.control_task()
     actions = [] if c.actions_queue.empty() else c.actions_queue.get_nowait()
-    if case in ('stopping', 'stopped'):
+    if case in ('stopping', 'stopped', 'peer'):
         assert not actions
     else:
         assert len(actions) == 10
@@ -1255,6 +1330,39 @@ async def test_repeated_withdrawal_cannot_restore_native_send_while_stopping(mon
     await c.update_processed_data()
     assert c.session_admitted and denial() == 'executor_stopping'
     assert not c._can_prepare_quote(config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['peer', 'late_completion', 'stale_peer'])
+async def test_wallet_recheck_after_cancel_distinguishes_peer_from_late_completion(monkeypatch, index, case):
+    state = await ladder(monkeypatch, buys=5)
+    c = state.controller
+    level = state.levels[index]
+    order, owner = level.order, level.orchestrator
+    owner.active_executors[c.config.id] = [x.executor for x in state.levels]
+    c.bind_spot_entries(lambda ids: owner.spot_entries(c.config.id, ids),
+                        lambda entries: owner.retired_spot_entries(c.config.id, entries))
+    publish_peer_completion(state)
+    order.current_state = OrderState.CANCELED
+    del state.connector.in_flight_orders[order.client_order_id]
+    state.connector._order_tracker.fetch_order.return_value = order
+    level.executor.process_order_canceled_event(0, state.connector, SimpleNamespace(order_id=order.client_order_id))
+    if case == 'late_completion':
+        late = copy(order)
+        late.current_state = OrderState.FILLED
+        late.executed_amount_base = late.amount
+        late.executed_amount_quote = late.amount * late.price
+        publish_completion(state, late)
+    if case != 'stale_peer':
+        c.executors_info = [x.executor.executor_info for x in state.levels]
+    await state.dispute(frame_offset=200, availBal='998', availEq='998', frozenBal='1.9')
+    plan = c.spot_quote_retention()
+    if case == 'late_completion':
+        assert plan is None
+    else:
+        assert plan and plan.keep == {x.executor.config.id for x in state.levels if x is not level}
+    assert not c.create_actions_proposal()
 
 
 @pytest.mark.asyncio
@@ -2910,7 +3018,7 @@ async def test_scoped_transport_survives_joint_wallet_recheck_only_while_funded(
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('case', ['published', 'stale', 'missing_cache', 'wrong_scope', 'wrong_fill', 'no_proof',
                                   'pending', 'partial', 'short_cash', 'expired', 'duplicate', 'conflict', 'uncommitted',
-                                  'retry', 'wrong_report', 'pending_peer'])
+                                  'retry', 'wrong_report', 'pending_peer', 'duplicate_event', 'quantity', 'venue', 'no_event'])
 async def test_wallet_wait_isolates_proved_full_fill_without_releasing_exposure(monkeypatch, side, case):
     from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
 
@@ -2927,6 +3035,8 @@ async def test_wallet_wait_isolates_proved_full_fill_without_releasing_exposure(
     order._local_quote_scope = (('session', 3), c.config.id, entry.id, entry.level_id)
     assert fill(order, '1', order.amount / 2 if case == 'partial' else order.amount)
     order.current_state = OrderState.FILLED
+    if case != 'no_event':
+        publish_completion(state, order, repeat=case == 'duplicate_event', conflict=case if case in ('quantity', 'venue') else None)
     del state.connector.in_flight_orders[order.client_order_id]
     order._managed_terminal_proved = case != 'uncommitted'
     state.connector._order_tracker.fetch_cached_order.return_value = None if case == 'missing_cache' else order
@@ -2965,7 +3075,7 @@ async def test_wallet_wait_isolates_proved_full_fill_without_releasing_exposure(
         now = state.wallet.balance_faults['BTC'].received_ns + 301_000_000
         use_wallet_clock(monkeypatch, lambda: now)
     plan = c.spot_quote_retention()
-    if case in ('published', 'stale', 'pending_peer'):
+    if case in ('published', 'stale', 'pending_peer', 'duplicate_event', 'no_event'):
         assert plan is not None, c.processed_data.get('retention_denial')
         assert plan.keep == {x.executor.config.id for x in state.levels
                              if x.order.trade_type != side and x.order.current_state == OrderState.OPEN}

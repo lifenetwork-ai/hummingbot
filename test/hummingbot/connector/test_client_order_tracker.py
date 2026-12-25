@@ -51,8 +51,11 @@ class ClientOrderTrackerUnitTest(unittest.TestCase):
         self.connector._set_current_timestamp(1640000000.0)
         self.tracker = ClientOrderTracker(connector=self.connector)
 
-        self.tracker.logger().setLevel(1)
-        self.tracker.logger().addHandler(self)
+        logger = self.tracker.logger()
+        self.addCleanup(logger.setLevel, logger.level)
+        logger.setLevel(1)
+        logger.addHandler(self)
+        self.addCleanup(logger.removeHandler, self)
 
         self._initialize_event_loggers()
 

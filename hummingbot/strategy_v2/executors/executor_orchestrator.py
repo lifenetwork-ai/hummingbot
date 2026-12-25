@@ -1495,7 +1495,7 @@ class ExecutorOrchestrator:
                     and info.close_type in (CloseType.POSITION_HOLD, CloseType.EARLY_STOP)
                     and info.custom_info.get('entry_not_submitted') is True
                     and not info.is_trading and info.filled_amount_quote == 0
-                    and not executor._total_executed_amount_backup and not executor._held_position_orders
+                    and not executor._held_position_orders
                     and not executor._current_retries):
                 raise ValueError('Unverified retired Spot entry')
             entries[identity] = info

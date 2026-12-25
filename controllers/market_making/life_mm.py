@@ -18,6 +18,7 @@ from hummingbot.core.balance_verifier import SpotRetentionDenied, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import (
+    diagnostic_executor_id,
     observe_spot_quote_controller,
     observe_spot_quote_entry_stage,
     observe_spot_quote_proposals,
@@ -1193,6 +1194,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             policy_reasons=retention.policy_reasons if retention is not None else None,
             retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
             retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None,
+            retention_executor=self.processed_data.get('retention_executor') if reason == 'account_balance_unavailable' else None,
             wallet_wait_ms=self.processed_data.get('wallet_wait_ms') if reason == 'account_balance_unavailable' else None,
             wallet_last_frame_age_ms=self.processed_data.get('wallet_last_frame_age_ms') if reason == 'account_balance_unavailable' else None,
             wallet_fault_cause=self.processed_data.get('wallet_fault_cause') if reason == 'account_balance_unavailable' else None)
@@ -1473,6 +1475,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         """Return a complete plan (possibly keeping nothing), or None if proof failed."""
         self.processed_data.pop('retention_denial', None)
         self.processed_data.pop('retention_detail', None)
+        self.processed_data.pop('retention_executor', None)
         self.processed_data.pop('wallet_fault_cause', None)
         self.processed_data.pop('wallet_wait_ms', None)
         self.processed_data.pop('wallet_last_frame_age_ms', None)
@@ -1480,6 +1483,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         def reject(code):
             self.processed_data['retention_denial'] = code
             return None
+
+        def reject_entry(entry, detail):
+            self.processed_data['retention_detail'] = detail
+            self.processed_data['retention_executor'] = diagnostic_executor_id(entry)
+            return reject('order_identity')
 
         cfg = self.config
         reason = self._quote_readiness_reason()
@@ -1555,7 +1563,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     if entry.side == TradeType.SELL:
                         reserve_sell(None, entry.amount)
                     continue
-                order = self._acknowledged_entry(connector, entry, identities, include_pending=True)
+                order, mismatch = self._match_entry(connector, entry, identities, include_pending=True)
                 if order is None and self._retired_spot_entries:
                     # The tracker can retire the order before the next report.
                     # Keep its full budget even with exact terminal evidence.
@@ -1573,8 +1581,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         if terminal.current_state == OrderState.FILLED:
                             if (not reported or not matches_quote_scope(terminal, entry, (cfg.mm_session_id, cfg.mm_generation))
                                     or not settled_spot_fill(connector, terminal)):
-                                self.processed_data['retention_detail'] = 'terminal_fill_unverified'
-                                return reject('order_identity')
+                                return reject_entry(entry, 'terminal_fill_unverified')
                             filled_sides.add(entry.side)
                             withdrawals[entry.id] = 'fill_pending'
                             stages[entry.id] = 'fill_handoff'
@@ -1583,7 +1590,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                             if entry.side == TradeType.BUY:
                                 retired_buys[terminal.client_order_id] = terminal
                         else:
-                            return reject('order_identity')
+                            return reject_entry(entry, 'terminal_report_mismatch')
                         retired.add(terminal.client_order_id)
                         if terminal.exchange_order_id:
                             venue_ids.add(terminal.exchange_order_id)
@@ -1593,8 +1600,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
                         or order.exchange_order_id and order.exchange_order_id in venue_ids
                         or connector.in_flight_orders.get(order.client_order_id) is not order):
-                    self.processed_data['retention_detail'] = 'entry_unmatched' if order is None else 'entry_conflict'
-                    return reject('order_identity')
+                    return reject_entry(entry, mismatch or 'entry_conflict')
                 all_open &= order.current_state == OrderState.OPEN
                 policy = 'price_bounds'
                 if self.quote_price_valid(order.price):
@@ -2056,27 +2062,40 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         observe_spot_withdrawals(self.config, expired, selected, 'quote_refresh')
         return selected
 
+    @classmethod
+    def _acknowledged_entry(cls, connector, config, identities, *, include_pending=False):
+        return cls._match_entry(connector, config, identities, include_pending=include_pending)[0]
+
     @staticmethod
-    def _acknowledged_entry(connector, config, identities, *, include_pending=False):
-        """Match a single working native order to its resident level."""
+    def _match_entry(connector, config, identities, *, include_pending):
+        """Return the exact resident order or the first failed identity check."""
         try:
-            if not isinstance(identities, (list, tuple)) or not 1 <= len(identities) <= 3:
-                return None
+            if not identities:
+                return None, 'entry_ids_missing'
+            if not isinstance(identities, (list, tuple)) or len(identities) > 3:
+                return None, 'entry_ids_invalid'
             orders = [connector.in_flight_orders.get(identity) for identity in dict.fromkeys(identities)]
             matches = [order for order in orders if order is not None and order.trading_pair == config.trading_pair
                        and order.trade_type == config.side]
-            if len(matches) == 1:
-                order = matches[0]
-                acknowledged = order.exchange_order_id and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
-                pending = include_pending and order.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL)
-                if ((acknowledged or pending)
-                        and order.price == quote_price(config) and order.amount.is_finite()
-                        and order.executed_amount_base.is_finite()
-                        and 0 <= order.executed_amount_base < order.amount <= config.amount):
-                    return order
+            if not matches:
+                return None, 'entry_not_tracked' if all(order is None for order in orders) else 'entry_scope_mismatch'
+            if len(matches) != 1:
+                return None, 'entry_conflict'
+            order = matches[0]
+            acknowledged = order.exchange_order_id and order.current_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED)
+            pending = include_pending and order.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL)
+            if not (acknowledged or pending):
+                return None, 'entry_state_unverified'
+            if order.price != quote_price(config):
+                return None, 'entry_price_mismatch'
+            if (not order.amount.is_finite() or not order.executed_amount_base.is_finite()
+                    or not 0 <= order.executed_amount_base <= order.amount <= config.amount or order.amount <= 0):
+                return None, 'entry_size_unverified'
+            if order.executed_amount_base == order.amount:
+                return None, 'entry_fully_executed'
+            return order, None
         except (AttributeError, ArithmeticError, TypeError, ValueError):
-            pass
-        return None
+            return None, 'entry_data_invalid'
 
     def frozen_opening_collateral(self, reduction_state=None):
         """Return proven working-order collateral and its account-wide USDT ceiling."""

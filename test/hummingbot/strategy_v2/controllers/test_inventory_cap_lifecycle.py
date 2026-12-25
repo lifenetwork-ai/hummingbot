@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
+from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, PositionMode, PositionSide, TradeType
@@ -124,6 +126,34 @@ def seed_lifecycle(monkeypatch, controller, config, prices=None):
     orchestrator.active_executors[controller.config.id] = [executor]
     return SimpleNamespace(controller=controller, connector=connector, strategy=strategy, order=order,
                            executor=executor, orchestrator=orchestrator, prices=prices)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector_name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_only_owning_executor_reads_tracker_on_shared_completion(monkeypatch, connector_name, side):
+    state = await setup_lifecycle(monkeypatch, connector_name, side, mm_session_id='session', mm_generation=3)
+    bus = (OkxExchange('', '', '', trading_pairs=[], trading_required=False) if connector_name == 'okx'
+           else OkxPerpetualDerivative(trading_pairs=[], trading_required=False))
+    owner, connector, order = state.executor, state.connector, state.order
+    peer = seed_lifecycle(monkeypatch, state.controller, owner.config.model_copy(update={'id': 'peer'})).executor
+    peer._open_order = TrackedOrder('other')
+    connector.add_listener.side_effect = bus.add_listener
+    connector.remove_listener.side_effect = bus.remove_listener
+    connector._order_tracker.fetch_order.return_value = order
+    assert fill(order, 'full', order.amount)
+    order.current_state = OrderState.FILLED
+    owner.register_events()
+    peer.register_events()
+    try:
+        bus._order_tracker._trigger_completed_event(order)
+        assert owner._shutdown_orders_changed.is_set()
+        assert not peer._shutdown_orders_changed.is_set()
+        connector._order_tracker.fetch_order.assert_called_once_with(client_order_id=order.client_order_id)
+        peer._strategy.notify_executor_entry_filled.assert_not_called()
+    finally:
+        owner.unregister_events()
+        peer.unregister_events()
 
 
 @pytest.mark.asyncio

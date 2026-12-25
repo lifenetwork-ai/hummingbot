@@ -1,6 +1,6 @@
 """A live but incomplete stream uses native REST, committed fills and owner fences."""
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 from test.integration.postgres.test_automatic_recovery import managed_native as _managed_native, owned as _owned
 from test.integration.postgres.test_performance import queries
@@ -789,6 +789,37 @@ def test_active_order_survives_intermittent_status_read_failures(managed_native)
         assert transport.call.await_count == 1
 
 
+@contextmanager
+def expect_entry_completion(exchange, order):
+    """Exercise the executor callback before the recorder retires the native order."""
+    from hummingbot.strategy_v2.executors.position_executor.data_types import (
+        PositionExecutorConfig,
+        TripleBarrierConfig,
+    )
+    from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
+    from hummingbot.strategy_v2.models.base import RunnableStatus
+    from hummingbot.strategy_v2.models.executors import TrackedOrder
+
+    config = PositionExecutorConfig(
+        timestamp=order.creation_timestamp, connector_name=exchange.name, trading_pair=order.trading_pair,
+        mm_session_id='mm-auto', mm_generation=0, side=order.trade_type, amount=order.amount,
+        entry_price=order.price, use_configured_entry_price=True,
+        triple_barrier_config=TripleBarrierConfig(open_order_type=order.order_type))
+    notified = Mock()
+    executor = PositionExecutor(SimpleNamespace(connectors={exchange.name: exchange},
+                                                notify_executor_entry_filled=notified), config)
+    executor._status = RunnableStatus.RUNNING
+    executor._open_order = TrackedOrder(order.client_order_id)
+    executor._open_order.order = order
+    executor.register_events()
+    try:
+        yield
+        notified.assert_called_once_with(executor)
+        assert executor.retired_spot_entry() is order
+    finally:
+        executor.unregister_events()
+
+
 @pytest.mark.parametrize('outcome', ['zero_cancel', 'partial_cancel', 'filled', 'missing_fill', 'not_found'])
 def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_order(managed_native, outcome):
     from hummingbot.core.okx_fill_proof import settled_spot_fill
@@ -851,7 +882,8 @@ def test_missing_ws_terminal_is_polled_and_only_complete_receipts_retire_the_ord
                 assert exchange._get_poll_interval(125) == 120
 
         # Reuse the native tracker rather than replacing it with a test writer.
-        with patch.object(type(exchange._user_stream_tracker), 'last_recv_time', new_callable=PropertyMock, return_value=125):
+        completion = expect_entry_completion(exchange, order) if outcome == 'filled' else nullcontext()
+        with patch.object(type(exchange._user_stream_tracker), 'last_recv_time', new_callable=PropertyMock, return_value=125), completion:
             context.loop.run_until_complete(run())
         context.owner.check_owner()
         assert identity == (context.owner.owner_uuid, context.owner.generation, context.owner.backend_pid)

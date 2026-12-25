@@ -762,10 +762,25 @@ report. The controller checks the original session, executor, level and
 order against the cached terminal order and its complete execution
 evidence. It withdraws the affected side and can keep independently
 funded quotes on the opposite side until the original wallet deadline.
-The fill still consumes its budget through the normal handoff. A missing
-cache entry or conflicting fill fails verification. For `order_identity`,
-`retention_detail` distinguishes `terminal_fill_unverified`, an unmatched
-entry (`entry_unmatched`) and conflicting order references (`entry_conflict`).
+The fill still consumes its budget through the normal handoff. The
+connector broadcasts completions to all executors, but only the owner
+checks the completion against its entry. Identical callbacks count once.
+A conflicting completion or a late completion on a canceled attempt
+prevents the executor from claiming zero exposure. A callback alone
+cannot prove a full fill or release a reservation.
+
+For `order_identity`, `retention_detail` identifies the first failed
+check. Match `retention_executor` to the hashed executor ID in the
+withdrawal list or earlier quote logs. Missing or invalid report IDs
+(`entry_ids_missing`, `entry_ids_invalid`)
+differ from a reported ID absent from the tracker (`entry_not_tracked`).
+Check `entry_scope_mismatch`, `entry_conflict`, `entry_state_unverified`,
+`entry_price_mismatch`, `entry_size_unverified` or `entry_data_invalid`
+against the matching native order. `entry_fully_executed` indicates a
+tracked order with no remainder. `terminal_fill_unverified` or
+`terminal_report_mismatch` means that terminal evidence could not be
+reconciled with the report. A withdrawal log records a request. Confirm
+the final outcome in order history.
 
 A local Spot create can wait for that same wallet proof before dispatch. It
 must still belong to the exact active task, session, executor and price level.

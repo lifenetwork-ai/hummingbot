@@ -63,7 +63,11 @@ class PositionExecutor(ExecutorBase):
         self._entry_quote_prepared = False
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
-        self._total_executed_amount_backup: Decimal = Decimal("0")
+        # Completion callbacks are broadcast and can be replayed. Only the
+        # native order and its trades prove a fill. A callback can veto a
+        # contradictory or supposedly empty entry, never grant credit.
+        self._entry_completion = None
+        self._entry_completion_conflict = False
         self._shutdown_orders_changed = asyncio.Event()
         self._waiting_for_entry_balance = False
         self._restored_pending_entry = None
@@ -783,7 +787,7 @@ class PositionExecutor(ExecutorBase):
 
         if (self.config.connector_name != 'okx' or not self._is_managed_maker_entry
                 or self._close_order or self._take_profit_limit_order or self._restored_pending_entry is not None
-                or self._held_position_orders or self._total_executed_amount_backup):
+                or self._held_position_orders or self._entry_completion_conflict):
             return None
         if self._open_order:
             if (self.status not in (RunnableStatus.RUNNING, RunnableStatus.SHUTTING_DOWN)
@@ -793,7 +797,7 @@ class PositionExecutor(ExecutorBase):
         else:
             if (self.status not in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED)
                     or self.close_type not in (CloseType.POSITION_HOLD, CloseType.EARLY_STOP)
-                    or len(self._failed_orders) != 1):
+                    or self._entry_completion is not None or len(self._failed_orders) != 1):
                 return None
             tracked, = self._failed_orders
         order = tracked.order
@@ -803,6 +807,9 @@ class PositionExecutor(ExecutorBase):
                 or order.price != self.config.entry_price or not 0 < order.amount <= self.config.amount):
             return None
         if self._open_order:
+            if self._entry_completion is not None and self._entry_completion != (
+                    order.client_order_id, order.exchange_order_id, order.executed_amount_base):
+                return None
             return order if order.current_state == OrderState.FILLED else None
         if order.order_fills or order.executed_amount_base != 0 or order.executed_amount_quote != 0:
             return None
@@ -813,23 +820,21 @@ class PositionExecutor(ExecutorBase):
             return order
         return None
 
-    def update_tracked_orders_with_order_id(self, order_id: str):
-        """
-        This method is responsible for updating the tracked orders with the information from the InFlightOrder, using
-        the order_id as a reference.
+    def _tracked_order(self, order_id: str) -> Optional[TrackedOrder]:
+        if order_id:
+            for tracked in (self._open_order, self._close_order, self._take_profit_limit_order):
+                if tracked is not None and tracked.order_id == order_id:
+                    return tracked
+        return None
 
-        :param order_id: The order_id to be used as a reference.
-        :return: None
-        """
-        in_flight_order = self.get_in_flight_order(self.config.connector_name, order_id)
-        if self._open_order and self._open_order.order_id == order_id:
-            self._open_order.order = in_flight_order
-            if self.status == RunnableStatus.SHUTTING_DOWN and self._is_managed_maker_entry:
+    def update_tracked_orders_with_order_id(self, order_id: str):
+        """Resolve the owning leg before touching the shared connector tracker."""
+        tracked = self._tracked_order(order_id)
+        if tracked is not None:
+            tracked.order = self.get_in_flight_order(self.config.connector_name, order_id)
+            if tracked is self._open_order and self.status == RunnableStatus.SHUTTING_DOWN and self._is_managed_maker_entry:
                 self._shutdown_orders_changed.set()
-        elif self._close_order and self._close_order.order_id == order_id:
-            self._close_order.order = in_flight_order
-        elif self._take_profit_limit_order and self._take_profit_limit_order.order_id == order_id:
-            self._take_profit_limit_order.order = in_flight_order
+        return tracked
 
     def process_order_created_event(self, _, market, event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent]):
         """
@@ -839,14 +844,10 @@ class PositionExecutor(ExecutorBase):
         self.update_tracked_orders_with_order_id(event.order_id)
 
     def process_order_filled_event(self, _, market, event: OrderFilledEvent):
-        """
-        This method is responsible for processing the order filled event. Here we will update the value of
-        _total_executed_amount_backup, that can be used if the InFlightOrder
-        is not available.
-        """
-        self.update_tracked_orders_with_order_id(event.order_id)
+        """Retain fills from this executor's entry while it can still be live."""
+        tracked = self.update_tracked_orders_with_order_id(event.order_id)
         if (self.config.mm_session_id and self.config.connector_name in ('okx', 'okx_perpetual')
-                and self._open_order and self._open_order.order_id == event.order_id and self._open_order.order):
+                and tracked is not None and tracked is self._open_order and tracked.order):
             # The tracker has applied this trade before publishing the event.
             # Other levels can reach dispatch before this order becomes terminal.
             order = self._open_order.order
@@ -856,22 +857,26 @@ class PositionExecutor(ExecutorBase):
                                   EntryFillEvidence.from_trade(trade, order.last_fill_received_ns))
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
-        """
-        This method is responsible for processing the order completed event. Here we will check if the id is one of the
-        tracked orders and update the state
-        """
-        self._notify_shutdown_order_change(event.order_id)
-        self._total_executed_amount_backup += event.base_asset_amount
-        self.update_tracked_orders_with_order_id(event.order_id)
+        """Route a completion only to its owner, including a late retired attempt."""
+        tracked = self.update_tracked_orders_with_order_id(event.order_id)
+        if tracked is None:
+            if self._failed_orders and any(order.order_id == event.order_id for order in self._failed_orders):
+                self._entry_completion_conflict = True
+            return
+        self._shutdown_orders_changed.set()
 
-        if (self._is_managed_maker_entry and self._open_order
-                and self._open_order.order_id == event.order_id):
+        if self._is_managed_maker_entry and tracked is self._open_order:
+            completion = (event.order_id, getattr(event, 'exchange_order_id', None), event.base_asset_amount)
+            if self._entry_completion is None:
+                self._entry_completion = completion
+            elif self._entry_completion != completion:
+                self._entry_completion_conflict = True
             observe_spot_quote_fill(self, event.order_id)
             notify = getattr(self._strategy, 'notify_executor_entry_filled', None)
             if callable(notify):
                 notify(self)
 
-        if self._take_profit_limit_order and self._take_profit_limit_order.order_id == event.order_id:
+        if tracked is self._take_profit_limit_order:
             self.close_type = CloseType.TAKE_PROFIT
             self._close_order = self._take_profit_limit_order
             self._status = RunnableStatus.SHUTTING_DOWN
@@ -970,8 +975,7 @@ class PositionExecutor(ExecutorBase):
 
     def _notify_shutdown_order_change(self, order_id: str):
         # These synchronous callbacks finish bookkeeping before a waiter can run.
-        if any(order and order.order_id == order_id for order in
-               (self._open_order, self._close_order, self._take_profit_limit_order)):
+        if self._tracked_order(order_id) is not None:
             self._shutdown_orders_changed.set()
 
     def _log_order_failure(self, role: str, event: MarketOrderFailureEvent, *, reprice: bool = False,
@@ -1019,6 +1023,7 @@ class PositionExecutor(ExecutorBase):
         # the initial maker state precedes the prepare/send boundary.
         unsent = (self.config.connector_name == 'okx' and self._is_managed_maker_entry
                   and not self._entry_quote_prepared and not self._failed_orders
+                  and self._entry_completion is None and not self._entry_completion_conflict
                   and self._restored_pending_entry is None and self._open_order is None
                   and self._close_order is None and self._take_profit_limit_order is None)
         return {
