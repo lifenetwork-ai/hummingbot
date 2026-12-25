@@ -757,6 +757,14 @@ that gap, an exact zero-fill cancellation or rejection for the reported order
 lets funded peers remain in place. The controller still reserves the retired
 order's full budget until the report catches up.
 
+The recorder can commit the final Spot execution while the tracker still
+shows an open, partially filled or canceling order. During a wallet recheck,
+the controller can retain independently funded opposite quotes if the
+executor and tracker reference the same order and committed receipts cover
+its entire quantity. This window ends at the earlier of the wallet deadline
+and 300 ms after the last execution commits. Duplicate fills cannot extend
+it. The affected side stays reserved and terminal verification continues.
+
 A full fill can leave the tracker before the controller receives a new
 report. The controller checks the original session, executor, level and
 order against the cached terminal order and its complete execution
@@ -777,7 +785,8 @@ differ from a reported ID absent from the tracker (`entry_not_tracked`).
 Check `entry_scope_mismatch`, `entry_conflict`, `entry_state_unverified`,
 `entry_price_mismatch`, `entry_size_unverified` or `entry_data_invalid`
 against the matching native order. `entry_fully_executed` indicates a
-tracked order with no remainder. `terminal_fill_unverified` or
+tracked order with no remainder that failed the bounded handoff checks.
+`terminal_fill_unverified` or
 `terminal_report_mismatch` means that terminal evidence could not be
 reconciled with the report. A withdrawal log records a request. Confirm
 the final outcome in order history.
@@ -790,6 +799,12 @@ the current maker fee to reserve its full debit. Once the intent exists, a
 current fee cannot replace a missing original reservation.
 A stop or the start of the send journal write ends this exception. The final
 gate rechecks the wallet, limits and order terms before transport.
+
+An unsent OKX Spot maker BUY or SELL can wait up to one second per gate
+for a position checkpoint. It keeps the same client order ID and releases
+the writer while waiting. A prepared BUY retains its original outflow
+reservation. Each wakeup rechecks admission. A timeout retires the attempt
+without sending it or retrying the same quote under a new ID.
 
 Intent admission and final authorization each use a single 300 ms wallet
 wait budget. A second dispute while queued uses only the time remaining in

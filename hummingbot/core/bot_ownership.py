@@ -2363,8 +2363,10 @@ class BotOwnership:
             reason = getattr(self, 'mm_order_readiness_reason', None)
             if submission and reason == 'drawdown_checkpoint_pending':
                 raise PositionCheckpointOrderWait(reason)
+            # Keep the same unsent Spot identity across a position handoff.
+            # Both gates recheck authority, price and outflow after waking.
             if (unsent_maker and reason in ('position_checkpoint_pending', 'position_checkpoint_waiting')
-                    and getattr(connector, 'name', None) == 'okx' and order.trade_type == TradeType.SELL):
+                    and getattr(connector, 'name', None) == 'okx' and order.trade_type in (TradeType.BUY, TradeType.SELL)):
                 raise PositionCheckpointOrderWait(reason)
             detail = ' reason=' + reason if isinstance(reason, str) and re.fullmatch(r'[a-z0-9_]{1,80}', reason) else ''
             message = "MM markets/data/exposure are not jointly ready." + detail

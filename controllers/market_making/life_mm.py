@@ -27,7 +27,7 @@ from hummingbot.core.engine_diagnostics import (
 )
 from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait, refresh_entry_fills
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
-from hummingbot.core.okx_fill_proof import settled_spot_fill
+from hummingbot.core.okx_fill_proof import settled_spot_fill, spot_fill_handoff_deadline
 from hummingbot.core.order_submission_guard import (
     SPOT_ACK_STAGES,
     MarketReadinessBlocked,
@@ -296,7 +296,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._wallet_confirmations = ()
         self._requote: Optional[SpotRequotePacing] = None
         self._spot_entries = None
-        self._retired_spot_entries = None
+        self._spot_retention_entries = None
         self._quote_retention_deadline_ns = None
         if self._executor_progress is not None:
             self.executors_update_event = _ExecutorUpdateEvent(self._executor_progress)
@@ -1433,9 +1433,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def exposure_within_caps(self):
         return self._checked_exposure()[1] is None
 
-    def bind_spot_entries(self, source, retired_entries=None):
+    def bind_spot_entries(self, source, retention_entries=None):
         self._spot_entries = source
-        self._retired_spot_entries = retired_entries
+        self._spot_retention_entries = retention_entries
 
     def _spot_retention_executors(self):
         # The initial report can precede place_open_order. Resolve only
@@ -1530,7 +1530,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             except (ValueError, LookupError):
                 self.processed_data['retention_detail'] = 'entry_lookup_unverified'
                 return reject('invalid_evidence')
-            terminals = None
+            resolved = None
+            handoff_deadline = None
             retired = set()
             for executor in executors:
                 stopping = executor.status == RunnableStatus.SHUTTING_DOWN
@@ -1564,38 +1565,52 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         reserve_sell(None, entry.amount)
                     continue
                 order, mismatch = self._match_entry(connector, entry, identities, include_pending=True)
-                if order is None and self._retired_spot_entries:
-                    # The tracker can retire the order before the next report.
-                    # Keep its full budget even with exact terminal evidence.
-                    if terminals is None:
-                        terminals = self._retired_spot_entries({
+                if order is None and self._spot_retention_entries:
+                    # The last execution, terminal status and executor report can
+                    # arrive in different turns. Reserve the full entry throughout.
+                    if resolved is None:
+                        resolved = self._spot_retention_entries({
                             row.id: row.config for row in executors
                             if row.is_active or row.status == RunnableStatus.SHUTTING_DOWN})
-                    terminal = terminals.get(entry.id)
+                    candidate = resolved.get(entry.id)
                     empty_stopping_report = identities == [] and (stopping or denial == 'executor_stopping')
-                    if (terminal is not None
-                            and terminal.client_order_id not in connector.in_flight_orders
-                            and terminal.client_order_id not in retired
-                            and (not terminal.exchange_order_id or terminal.exchange_order_id not in venue_ids)):
-                        reported = identities == [terminal.client_order_id]
-                        if terminal.current_state == OrderState.FILLED:
-                            if (not reported or not matches_quote_scope(terminal, entry, (cfg.mm_session_id, cfg.mm_generation))
-                                    or not settled_spot_fill(connector, terminal)):
+                    if (candidate is not None and candidate.client_order_id not in retired
+                            and candidate.client_order_id not in matched
+                            and (not candidate.exchange_order_id or candidate.exchange_order_id not in venue_ids)):
+                        identity = candidate.client_order_id
+                        reported = identities == [identity]
+                        tracked = connector.in_flight_orders.get(identity)
+                        if candidate.executed_amount_base:
+                            if (not reported or not matches_quote_scope(
+                                    candidate, entry, (cfg.mm_session_id, cfg.mm_generation))):
+                                return reject_entry(entry, 'terminal_fill_unverified')
+                            if tracked is not None:
+                                if tracked is not candidate or mismatch != 'entry_fully_executed':
+                                    return reject_entry(entry, mismatch or 'entry_conflict')
+                                deadline = spot_fill_handoff_deadline(candidate)
+                                if deadline is None:
+                                    return reject_entry(entry, mismatch)
+                                handoff_deadline = min(handoff_deadline or deadline, deadline)
+                                matched.add(identity)
+                                all_open = False
+                            elif not settled_spot_fill(connector, candidate):
                                 return reject_entry(entry, 'terminal_fill_unverified')
                             filled_sides.add(entry.side)
                             withdrawals[entry.id] = 'fill_pending'
                             stages[entry.id] = 'fill_handoff'
-                        elif (reported or empty_stopping_report) and not executor.is_trading and executor.filled_amount_quote == 0:
+                        elif (tracked is None and (reported or empty_stopping_report)
+                              and not executor.is_trading and executor.filled_amount_quote == 0):
                             withdrawals[entry.id] = 'executor_stopping'
                             if entry.side == TradeType.BUY:
-                                retired_buys[terminal.client_order_id] = terminal
+                                retired_buys[identity] = candidate
                         else:
                             return reject_entry(entry, 'terminal_report_mismatch')
-                        retired.add(terminal.client_order_id)
-                        if terminal.exchange_order_id:
-                            venue_ids.add(terminal.exchange_order_id)
+                        if tracked is None:
+                            retired.add(identity)
+                        if candidate.exchange_order_id:
+                            venue_ids.add(candidate.exchange_order_id)
                         if entry.side == TradeType.SELL:
-                            reserve_sell(terminal, entry.amount)
+                            reserve_sell(candidate, entry.amount)
                         continue
                 if (order is None or order.order_type != OrderType.LIMIT_MAKER or order.client_order_id in matched
                         or order.exchange_order_id and order.exchange_order_id in venue_ids
@@ -1691,7 +1706,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif causes == {'quote_refresh'}:
                     denial = 'quote_refresh'
                 self.processed_data['retention_denial'] = denial
-            return _SpotRetention(proof.deadline_ns, frozenset(keep), withdrawals, executors, stages, policy_reasons)
+            deadline = min(proof.deadline_ns, handoff_deadline) if handoff_deadline else proof.deadline_ns
+            return _SpotRetention(deadline, frozenset(keep), withdrawals, executors, stages, policy_reasons)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause

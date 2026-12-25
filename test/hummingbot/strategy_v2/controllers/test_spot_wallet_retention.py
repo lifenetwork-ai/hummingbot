@@ -1084,6 +1084,95 @@ def publish_peer_completion(state):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['open', 'partial', 'canceling', 'fresh_report', 'before_commit', 'wrong_scope',
+                                  'foreign_fill', 'conflict', 'pending_proof', 'restored', 'unresolved', 'canceled',
+                                  'wrong_tracker', 'retry', 'expired', 'short_cash'])
+async def test_wallet_wait_during_committed_fill_before_terminal_status(monkeypatch, index, case):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+    from unittest.mock import AsyncMock, Mock
+
+    from hummingbot.core.okx_fill_proof import order_evidence, settled_spot_fill
+
+    state = await ladder(monkeypatch, buys=5)
+    c, connector = state.controller, state.connector
+    level = state.levels[index]
+    actor, order = level.executor, level.order
+    owner = level.orchestrator
+    owner.active_executors[c.config.id] = [item.executor for item in state.levels]
+    c.bind_spot_entries(lambda ids: owner.spot_entries(c.config.id, ids),
+                        lambda entries: owner.spot_retention_entries(c.config.id, entries))
+    order._local_quote_scope = (('session', 3), c.config.id, actor.config.id, actor.config.level_id)
+    evidence = order_evidence(order)
+    row = dict(ordId=order.exchange_order_id, uTime='1001000')
+    evidence.observe(row, OrderState.OPEN, Decimal(0))
+    staged = copy(order)
+    staged.order_fills = {}
+    staged.completely_filled_event = asyncio.Event()
+    for trade_id in ('1', '2'):
+        assert fill(staged, trade_id, order.amount / 2)
+    if case == 'before_commit':
+        for trade in staged.order_fills.values():
+            order.update_with_trade_update(trade)
+    else:
+        recorder = Mock(persist_fill=AsyncMock(return_value=(object(), None)))
+        for trade in staged.order_fills.values():
+            await state.wallet._order_tracker._persist_checked_trades(recorder, order, order, (trade,))
+            if case == 'partial' and trade.trade_id == '1':
+                order.current_state = OrderState.PARTIALLY_FILLED
+                evidence.observe(row, order.current_state, order.executed_amount_base)
+    if case == 'canceling':
+        order.current_state = OrderState.PENDING_CANCEL
+    elif case == 'fresh_report':
+        evidence.observe(row, OrderState.FILLED, order.amount)
+        c.executors_info = [item.executor.executor_info for item in state.levels]
+    elif case == 'wrong_scope':
+        order._local_quote_scope = (('session', 2), c.config.id, actor.config.id, actor.config.level_id)
+    elif case == 'foreign_fill':
+        order.order_fills['1'] = order.order_fills['1']._replace(exchange_order_id='other')
+    elif case == 'conflict':
+        evidence.conflicts += 1
+    elif case == 'pending_proof':
+        order._terminal_proof_pending = True
+    elif case == 'restored':
+        order._restored_fill_receipts_pending = True
+    elif case == 'unresolved':
+        evidence.unresolved_ids.add('3')
+    elif case == 'canceled':
+        evidence.observe(row, OrderState.CANCELED, Decimal(0))
+    elif case == 'wrong_tracker':
+        connector.in_flight_orders[order.client_order_id] = copy(order)
+    elif case == 'retry':
+        actor._current_retries = 1
+    elif case == 'short_cash':
+        if index == 0:
+            c.config.max_base_inventory = Decimal('1000.45')
+        else:
+            order._cash_sell_reserved_base = Decimal('1001')
+    await state.dispute(frame_offset=200, availBal='998', availEq='998', frozenBal='1.9')
+    if case == 'expired':
+        now = state.wallet.balance_faults['BTC'].received_ns + 301_000_000
+        use_wallet_clock(monkeypatch, lambda: now)
+    assert not settled_spot_fill(connector, order)
+    plan = c.spot_quote_retention()
+    if case in ('open', 'partial', 'canceling', 'fresh_report'):
+        assert plan is not None, c.processed_data.get('retention_detail')
+        assert plan.keep == {item.executor.config.id for item in state.levels if item.order.trade_type != order.trade_type}
+        assert plan.withdrawals[actor.config.id] == 'fill_pending'
+        assert plan.deadline_ns <= order._spot_fill_deadline_ns
+        await c.control_task()
+        actions = c.actions_queue.get_nowait()
+        assert all(isinstance(action, StopExecutorAction) and action.keep_position for action in actions)
+        assert {action.executor_id for action in actions} == {
+            item.executor.config.id for item in state.levels if item.order.trade_type == order.trade_type}
+        assert not plan.keep.intersection(c._stops_requested)
+        assert connector.in_flight_orders[order.client_order_id] is order
+        assert not c.create_actions_proposal()
+    else:
+        assert not plan or not plan.keep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
 @pytest.mark.parametrize('case', ['stopping', 'stopped', 'prepared', 'partial', 'other_generation', 'orphan', 'retry', 'peer'])
 async def test_withdrawal_rechecks_executor_retired_before_preparing_its_first_order(monkeypatch, case, index):
     state = await ladder(monkeypatch, buys=5, skew=True)
@@ -1342,7 +1431,7 @@ async def test_wallet_recheck_after_cancel_distinguishes_peer_from_late_completi
     order, owner = level.order, level.orchestrator
     owner.active_executors[c.config.id] = [x.executor for x in state.levels]
     c.bind_spot_entries(lambda ids: owner.spot_entries(c.config.id, ids),
-                        lambda entries: owner.retired_spot_entries(c.config.id, entries))
+                        lambda entries: owner.spot_retention_entries(c.config.id, entries))
     publish_peer_completion(state)
     order.current_state = OrderState.CANCELED
     del state.connector.in_flight_orders[order.client_order_id]
@@ -1542,7 +1631,7 @@ async def test_signed_zero_fill_cancel_keeps_funded_peers_only_until_wallet_dead
     if case == 'reported':
         # The stale executor already charges this BUY against both limits.
         state.controller.config.max_base_inventory = Decimal('1000.5')
-        state.controller._retired_spot_entries = lambda entries: {retired.executor.config.id: canceled}
+        state.controller._spot_retention_entries = lambda entries: {retired.executor.config.id: canceled}
     else:
         state.levels.pop(0)
     key = canceled.client_order_id
@@ -3031,7 +3120,7 @@ async def test_wallet_wait_isolates_proved_full_fill_without_releasing_exposure(
     owner = level.orchestrator
     owner.active_executors[c.config.id] = [x.executor for x in state.levels]
     c.bind_spot_entries(lambda ids: owner.spot_entries(c.config.id, ids),
-                        lambda entries: owner.retired_spot_entries(c.config.id, entries))
+                        lambda entries: owner.spot_retention_entries(c.config.id, entries))
     order._local_quote_scope = (('session', 3), c.config.id, entry.id, entry.level_id)
     assert fill(order, '1', order.amount / 2 if case == 'partial' else order.amount)
     order.current_state = OrderState.FILLED

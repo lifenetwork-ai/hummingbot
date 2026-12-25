@@ -1458,9 +1458,9 @@ class ExecutorOrchestrator:
         for position in positions:
             position.order_ids.intersection_update(retained_orders)
 
-    def retired_spot_entries(self, controller_id, entries):
-        """Resolve stale reports on the owner loop without inferring a terminal outcome from absence."""
-        retired = {}
+    def spot_retention_entries(self, controller_id, entries):
+        """Resolve fill handoffs and stale reports on the owner loop."""
+        resolved = {}
         seen = set()
         for executor in self.active_executors.get(controller_id, ()):
             identity = executor.config.id
@@ -1470,10 +1470,10 @@ class ExecutorOrchestrator:
                     or executor.config != entries[identity] or executor.config.controller_id != controller_id):
                 raise ValueError('Ambiguous Spot entry')
             seen.add(identity)
-            order = executor.retired_spot_entry()
+            order = executor.spot_retention_entry()
             if order is not None:
-                retired[identity] = order
-        return retired
+                resolved[identity] = order
+        return resolved
 
     def spot_entries(self, controller_id, ids):
         """Read first attempts on the owner loop without publishing a financial report."""

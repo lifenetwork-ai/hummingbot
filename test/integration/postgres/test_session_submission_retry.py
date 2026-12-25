@@ -133,13 +133,13 @@ def test_native_shutdown_fence_retires_one_queued_entry_without_send_or_retry(ow
     assert 'Retry count' not in caplog.text
 
 
-@pytest.mark.parametrize('managed_entry', [TradeType.SELL], indirect=True)
+@pytest.mark.parametrize('managed_entry', [TradeType.BUY, TradeType.SELL], indirect=True)
 @pytest.mark.parametrize(('stage', 'outcome'), [
     ('before_intent', 'ready'), ('after_throttle', 'ready'),
     ('before_intent', 'recorder_failed'), ('after_throttle', 'stopped'),
     ('after_throttle', 'timed_out'), ('after_throttle', 'expired_signature'), ('after_throttle', 'price_changed'),
 ])
-def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, monkeypatch, stage, outcome):
+def test_native_spot_entry_waits_for_checkpoint_before_sending(owned, managed_entry, monkeypatch, stage, outcome):
     exchange, _, executor, identities = managed_entry
     reason = 'position_checkpoint_waiting' if stage == 'before_intent' else None
     waiting, woke_on_checkpoint = asyncio.Event(), asyncio.Event()
@@ -199,6 +199,8 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
             assert not owned.owner.submission_admission.locked() and not owned.owner.order_write_scope().locked()
             assert exchange.in_flight_orders[identities[0]].is_pending_create
             assert executor._current_retries == 0
+            reserves_buy = executor.config.side == TradeType.BUY and stage == 'after_throttle'
+            assert owned.owner.spot_outflow.status()['reserved_quote'] == (Decimal('50.5') if reserves_buy else 0)
             with owned.manager.get_new_session() as db:
                 attempt = db.query(SubmissionAttempt).one_or_none()
                 if stage == 'after_throttle':
@@ -225,9 +227,11 @@ def test_native_sell_waits_for_checkpoint_before_sending(owned, managed_entry, m
         assert executor._current_retries == 0
     assert transport.call.await_count == int(outcome == 'ready')
     assert not owned.owner.submission_tasks and not owned.owner.submission_admission.locked()
+    working_buy = executor.config.side == TradeType.BUY and outcome == 'ready'
+    assert owned.owner.spot_outflow.status()['reserved_quote'] == (Decimal('50.5') if working_buy else 0)
     if outcome == 'ready':
         # A polling timeout cancels the event wait. Only a notification returns from it.
-        assert woke_on_checkpoint.is_set(), 'The SELL must wake on the published checkpoint.'
+        assert woke_on_checkpoint.is_set(), 'The entry must wake on the published checkpoint.'
         assert not owned.store.read()['recovery_state'].get('halt')
         assert exchange.in_flight_orders[identities[0]].exchange_order_id == 'venue-' + identities[0]
     elif stage == 'after_throttle':

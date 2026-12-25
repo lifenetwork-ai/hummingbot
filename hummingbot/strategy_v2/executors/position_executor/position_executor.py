@@ -781,8 +781,8 @@ class PositionExecutor(ExecutorBase):
                     held.append(tracked.order.to_json())
         return held
 
-    def retired_spot_entry(self):
-        """Resolve one terminal maker entry for retention only, never release its reservation."""
+    def spot_retention_entry(self):
+        """Identify the executor's filled or retired entry. Never release its reservation."""
         from hummingbot.core.order_submission_guard import proved_zero_fill_rejection
 
         if (self.config.connector_name != 'okx' or not self._is_managed_maker_entry
@@ -810,7 +810,7 @@ class PositionExecutor(ExecutorBase):
             if self._entry_completion is not None and self._entry_completion != (
                     order.client_order_id, order.exchange_order_id, order.executed_amount_base):
                 return None
-            return order if order.current_state == OrderState.FILLED else None
+            return order
         if order.order_fills or order.executed_amount_base != 0 or order.executed_amount_quote != 0:
             return None
         if (order.current_state == OrderState.CANCELED and isinstance(order.exchange_order_id, str)

@@ -32,7 +32,13 @@ from hummingbot.core.event.events import (
     SellOrderCompletedEvent,
     SellOrderCreatedEvent,
 )
-from hummingbot.core.okx_fill_proof import FillProofError, FillQuantityExceeded, check_fill_batch, matches_fill_order
+from hummingbot.core.okx_fill_proof import (
+    FillProofError,
+    FillQuantityExceeded,
+    check_fill_batch,
+    matches_fill_order,
+    record_spot_fill_receipt,
+)
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.logger.logger import HummingbotLogger
 
@@ -491,7 +497,9 @@ class ClientOrderTracker:
             observe_committed_spot_fill(order.client_order_id, observed)
         for update, evt, recorded, applied in zip(updates, events, committed, publish):
             if applied:
-                native.update_with_trade_update(update)
+                if (native.update_with_trade_update(update) and cancelled is None
+                        and getattr(self._connector, 'name', None) == 'okx'):
+                    record_spot_fill_receipt(native, update)
                 self._publish_recorded_trade(recorder, native, evt, recorded)
             else:
                 recorder.finish_recorded_fill(self._connector, evt, recorded)

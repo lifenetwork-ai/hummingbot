@@ -1,9 +1,10 @@
 """Shared execution checks for live OKX fills, signed proofs and restoration."""
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
-from hummingbot.connector.okx_account_observations import venue_update_ms
+from hummingbot.connector.okx_account_observations import WALLET_RECHECK_WAIT_NS, venue_update_ms
 from hummingbot.connector.okx_order_status import matches_order_market, matches_tracked_order, valid_fill_price
 from hummingbot.connector.okx_order_terms import BASE_CURRENCY, OrderTerms, base_quantity
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode
@@ -333,24 +334,60 @@ class OrderEvidence:
         return evidence
 
 
-def settled_spot_fill(connector, order):
-    """Read-only terminal proof while the executor report still owns the full reservation."""
-    evidence = getattr(order, '_recovery_evidence', None)
-    latest = evidence.latest if evidence is not None else None
-    if (connector.name != 'okx' or order.current_state != OrderState.FILLED
-            or latest is None or latest.state != OrderState.FILLED or evidence.conflicts
-            or not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
-            or latest.exchange_id != order.exchange_order_id
-            or not 0 < evidence.minimum == latest.filled == order.executed_amount_base == order.amount
-            or connector._settled_cache_entry(order) is not True):
+def _covered_spot_fill(order, evidence):
+    if (not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
+            or not 0 < order.executed_amount_base == order.amount
+            or evidence.conflicts or evidence.minimum > order.amount):
         return False
     try:
         evidence.require_coverage(order.order_fills)
     except (ProofRegressed, FillProofError):
         return False
-    return (all(key == fill.trade_id and matches_fill_order(order, fill) and fill.fill_base_amount > 0
+    return (all(key and key == fill.trade_id and matches_fill_order(order, fill) and fill.fill_base_amount > 0
                 for key, fill in order.order_fills.items())
             and sum(fill.fill_base_amount for fill in order.order_fills.values()) == order.amount)
+
+
+def settled_spot_fill(connector, order):
+    """Read-only terminal proof while the executor report still owns the full reservation."""
+    evidence = getattr(order, '_recovery_evidence', None)
+    latest = evidence.latest if evidence is not None else None
+    return (connector.name == 'okx' and order.current_state == OrderState.FILLED
+            and latest is not None and latest.state == OrderState.FILLED
+            and latest.exchange_id == order.exchange_order_id
+            and evidence.minimum == latest.filled == order.amount
+            and connector._settled_cache_entry(order) is True and _covered_spot_fill(order, evidence))
+
+
+def record_spot_fill_receipt(order, trade):
+    """Only live recorder commits count. Replays must not renew the handoff window."""
+    if not getattr(order, '_local_quote_scope', None):
+        return
+    if not hasattr(order, '_spot_fill_receipts'):
+        order._spot_fill_receipts = {}
+    order._spot_fill_receipts[trade.trade_id] = trade
+    if order.executed_amount_base == order.amount:
+        order._spot_fill_deadline_ns = time.monotonic_ns() + WALLET_RECHECK_WAIT_NS
+
+
+def spot_fill_handoff_deadline(order):
+    """Bound retention of funded peers only. Terminal status still needs its own proof."""
+    deadline = getattr(order, '_spot_fill_deadline_ns', 0)
+    if (deadline <= time.monotonic_ns()
+            or order.current_state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED, OrderState.PENDING_CANCEL)
+            or getattr(order, '_terminal_proof_pending', False)
+            or getattr(order, '_restored_fill_receipts_pending', False)):
+        return None
+    receipts = order._spot_fill_receipts
+    if len(receipts) != len(order.order_fills) or any(receipts.get(k) is not v for k, v in order.order_fills.items()):
+        return None
+    evidence = getattr(order, '_recovery_evidence', None) or OrderEvidence()
+    latest = evidence.latest
+    if latest and (latest.exchange_id != order.exchange_order_id
+                   or latest.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED, OrderState.FILLED)
+                   or latest.state == OrderState.FILLED and latest.filled != order.amount):
+        return None
+    return deadline if _covered_spot_fill(order, evidence) else None
 
 
 def order_evidence(order):

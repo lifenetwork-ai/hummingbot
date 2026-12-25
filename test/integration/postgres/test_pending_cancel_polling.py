@@ -299,6 +299,43 @@ def acknowledged_native(owned, perpetual, side):
             yield context, exchange, order, raw, fills
 
 
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('path', ['page', 'push'])
+def test_committed_spot_fills_only_bridge_the_original_handoff_window(owned, side, path, monkeypatch):
+    from hummingbot.core import okx_fill_proof
+
+    with acknowledged_native(owned, False, side) as (context, exchange, order, raw, fills):
+        order._local_quote_scope = (('session', 3), 'maker', 'entry', 'level')
+        bills = [dict(spot_bill(i, '.05'), ordId=raw['ordId'], side=raw['side']) for i in (1, 2)]
+        now = 1_000_000_000
+        monkeypatch.setattr(okx_fill_proof, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+
+        async def apply():
+            if path == 'page':
+                fills.return_value = dict(code='0', data=bills)
+                await exchange._update_orders_fills([order])
+            else:
+                for bill in bills:
+                    trade = exchange._trade_update_from_fill(order, bill)
+                    await exchange._order_tracker.apply_trade_update(trade)
+
+        run = context.loop.run_until_complete
+        assert okx_fill_proof.spot_fill_handoff_deadline(order) is None
+        run(apply())
+        deadline = okx_fill_proof.spot_fill_handoff_deadline(order)
+        assert deadline == now + okx_fill_proof.WALLET_RECHECK_WAIT_NS
+        assert not okx_fill_proof.settled_spot_fill(exchange, order)
+        assert order.current_state == OrderState.OPEN
+        now = deadline - 1
+        run(apply())
+        assert okx_fill_proof.spot_fill_handoff_deadline(order) == deadline
+        now = deadline
+        assert okx_fill_proof.spot_fill_handoff_deadline(order) is None
+        assert exchange.in_flight_orders[order.client_order_id] is order
+        with context.manager.get_new_session() as db:
+            assert db.query(TradeFill).filter_by(order_id=order.client_order_id).count() == 2
+
+
 @pytest.mark.parametrize('perpetual', [False, True], ids=['spot', 'swap'])
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 def test_active_page_preserves_side_and_contract_units_on_replay(owned, perpetual, side):
@@ -815,7 +852,7 @@ def expect_entry_completion(exchange, order):
     try:
         yield
         notified.assert_called_once_with(executor)
-        assert executor.retired_spot_entry() is order
+        assert executor.spot_retention_entry() is order
     finally:
         executor.unregister_events()
 
