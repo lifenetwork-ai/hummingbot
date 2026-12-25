@@ -1485,9 +1485,20 @@ class ExecutorOrchestrator:
             if (identity in entries or not isinstance(executor, PositionExecutor)
                     or not executor._is_managed_maker_entry or executor._failed_orders
                     or executor._restored_pending_entry is not None or executor._close_order is not None
-                    or executor._take_profit_limit_order is not None or not executor.is_active):
+                    or executor._take_profit_limit_order is not None):
                 raise ValueError('Ambiguous Spot entry')
-            entries[identity] = executor.executor_info
+            info = executor.executor_info
+            # A wallet wait can revoke preparation before an order exists.
+            # Distinguish this from a stopped executor with a prior attempt.
+            if not info.is_active and not (
+                    info.status in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED)
+                    and info.close_type in (CloseType.POSITION_HOLD, CloseType.EARLY_STOP)
+                    and info.custom_info.get('entry_not_submitted') is True
+                    and not info.is_trading and info.filled_amount_quote == 0
+                    and not executor._total_executed_amount_backup and not executor._held_position_orders
+                    and not executor._current_retries):
+                raise ValueError('Unverified retired Spot entry')
+            entries[identity] = info
         if entries.keys() != ids:
             raise ValueError('Missing Spot entry')
         return entries

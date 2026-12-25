@@ -237,7 +237,7 @@ class OKXAccountPolling:
         rows = await read_swap_position_rows(self, **request_options)
         return [(row['instId'], Decimal(str(row['pos'])), row) for row in rows]
 
-    def prefetch_quote_wallet(self, trading_pair: str) -> float | None:
+    def prefetch_quote_wallet(self, trading_pair: str, *, create_queued=False) -> float | None:
         """Leave one recheck window before expiry. Only the serial reader can renew proof."""
         if self.name != 'okx':
             return None
@@ -248,9 +248,11 @@ class OKXAccountPolling:
                 or self._balance_read_lock.locked() or poll.is_set() or poll.refresh.is_set()
                 or not self._time_synchronizer.has_time_offset or poll.prefetched_read_ns == start):
             return None
-        if not any(order.trading_pair == trading_pair and order.order_type == OrderType.LIMIT_MAKER
-                   and order.current_state == OrderState.OPEN and order.exchange_order_id
-                   for order in self.in_flight_orders.values()):
+        # On the first batch a freeze can arrive before the very first ACK.
+        if not create_queued and not any(
+                order.trading_pair == trading_pair and order.order_type == OrderType.LIMIT_MAKER
+                and order.current_state == OrderState.OPEN and order.exchange_order_id
+                for order in self.in_flight_orders.values()):
             return None
         age = monotonic_ns() - start
         if age < 0:

@@ -635,6 +635,12 @@ scheduled. A wallet-only poll yields one event-loop turn so buffered BTC
 and USDT updates can share a single request. An update arriving after the
 request begins still needs evidence covering that update.
 
+When a managed Spot-only controller queues a create batch, it can request
+a signed wallet refresh before the first ACK if the previous read is at
+least 700 ms old. The serial reader deduplicates requests for that snapshot
+and respects pending fills and rate limits. Scheduling a refresh never
+extends the validity of the preceding read.
+
 During a USDT recheck, a managed Spot-only session can keep existing BUYs
 for up to 300 ms from the first dispute, with a maximum signed read age of
 one second. Each must have an exact committed ACK and an unfilled reservation
@@ -653,7 +659,7 @@ and level. A proposal without an intent still consumes its full budget.
 This check cannot turn a pending BUY into a working order or release its
 reservation.
 
-After a wallet withdrawal, managed OKX Spot controllers restore at most one
+After a wallet withdrawal, managed OKX Spot controllers normally restore one
 level per side every 200 ms for two seconds from the first replacement batch.
 This gives both sides a chance to quote before rebuilding depth. Repeated
 withdrawals of the same level at the same price within five seconds delay
@@ -661,6 +667,13 @@ that price by 0.5 s, then 1 s, then at most 2 s. A new price can still use
 the next available turn. The dashboard reports `wallet_requote_wait` during
 these delays. Each turn recomputes the quote and runs the normal admission
 checks. Cancellations and fill processing continue throughout.
+
+A completed entry can be handed off in the same cycle as a wallet withdrawal.
+The first replacement batch on that side can include the proven filled levels
+together if no unfilled peer on that side was also stopped. A stale report
+requires a match against the current executor, order, session and level.
+Missing or ambiguous evidence keeps ordinary pacing. Wallet verification,
+position handoff, fee checks and same-price backoff still apply.
 
 Available plus frozen USDT may fall short of total cash by a varying amount.
 `wallet_cash_gap_match` reports whether this difference matches the signed row.
@@ -710,6 +723,13 @@ references in the message. A controller-wide withdrawal can include
 levels that already require refresh or violate the price policy. If
 verification fails before individual decisions are available, the log
 uses the controller's denial reason for every affected level.
+In `withdrawal_stages`, `fill_handoff` marks a completed entry included in
+the stop batch. Count actual cancellations using the final order statuses.
+`retention_detail=entry_lookup_unverified` indicates that a first-attempt
+report could not be matched safely. An executor that retired before any
+preparation can be excluded from this check only after the owner confirms
+its identity and absence of any order attempt or exposure. All native
+orders must still reconcile.
 
 During a wallet recheck, a Spot level that reaches `executor_refresh_time`
 is withdrawn with reason `quote_refresh`. The controller keeps its full

@@ -1057,34 +1057,41 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 for task in pending:
                     task.cancel()
             return
-        if (self.config.connector_name == 'okx' and self._session_admitted and not self._control_error
+        wake = self._prefetch_spot_wallet()
+        if wake is not None:
+            delay = min(delay, wake)
+        try:
+            await asyncio.wait_for(self._executor_progress.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass  # Periodic freshness and cancellation checks still run without publications.
+
+    def _prefetch_spot_wallet(self, *, create_queued=False):
+        if (self._executor_progress is not None and self.config.connector_name == 'okx'
+                and self._session_admitted and not self._control_error
                 and not self.config.manual_kill_switch and not self.reduction_enabled and self.processed_data.get('ready')):
             markets = getattr(self.market_data_provider, 'connectors', None)
             if isinstance(markets, dict) and 'okx_perpetual' not in markets:
                 connector = markets.get('okx')
                 prefetch = getattr(type(connector), 'prefetch_quote_wallet', None)
                 if prefetch is not None:
-                    wake = prefetch(connector, self.config.trading_pair)
-                    if wake is not None:
-                        delay = min(delay, wake)
-        try:
-            await asyncio.wait_for(self._executor_progress.wait(), timeout=delay)
-        except asyncio.TimeoutError:
-            pass  # Periodic freshness and cancellation checks still run without publications.
+                    return prefetch(connector, self.config.trading_pair, create_queued=create_queued)
 
     @trace_runtime('controller.actions')
     async def send_actions(self, executor_actions):
         event = self.executors_update_event
         revision = event.revision if isinstance(event, _ExecutorUpdateEvent) else None
         await super().send_actions(executor_actions)
-        if executor_actions and self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns()):
-            for action in executor_actions:
-                if isinstance(action, CreateExecutorAction):
-                    self._requote.queued(action.executor_config.side, now)
         # The generic sender consumes readiness after put(). A publication
         # arriving during a blocked handoff belongs to the next iteration.
         if revision is not None and event.revision != revision:
             event.set()
+        if executor_actions and self.config.connector_name == 'okx':
+            sides = {action.executor_config.side for action in executor_actions if isinstance(action, CreateExecutorAction)}
+            if sides:
+                if self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns()):
+                    for side in sides:
+                        self._requote.queued(side, now)
+                self._prefetch_spot_wallet(create_queued=True)
 
     def _prune_quote_stops(self, executors, extra=()):
         # A shutting-down executor is no longer actionable, but its native
@@ -1092,6 +1099,44 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         resident = {row.id for row in executors if row.is_active or row.status == RunnableStatus.SHUTTING_DOWN}
         resident.update(extra)
         self._stops_requested.intersection_update(resident)
+
+    def _wallet_fill_handoffs(self, executors, selected):
+        """Classify completed entries for pacing only. Never suppress a stop or release funds."""
+        completed = set()
+        try:
+            candidates = {}
+            resolve = self._spot_entries is not None and self.processed_data.get('retention_denial') == 'order_identity'
+            orders = self.market_data_provider.get_connector_with_fallback('okx').in_flight_orders if resolve else None
+            seen = set()
+            for row in executors:
+                if row.id not in selected:
+                    continue
+                entry = row.config
+                if (entry.controller_id != self.config.id or entry.mm_session_id != self.config.mm_session_id
+                        or entry.mm_generation != self.config.mm_generation or entry.trading_pair != self.config.trading_pair
+                        or entry.connector_name != 'okx' or entry.id != row.id or entry.id in seen
+                        or entry.side not in (TradeType.BUY, TradeType.SELL) or not isinstance(entry.level_id, str)):
+                    return set()
+                seen.add(row.id)
+                if _filled_entry(row):
+                    completed.add(row.id)
+                elif orders is not None:
+                    # The tracker can retire the filled order before the next
+                    # executor report. Absence alone is never proof of a fill.
+                    ids = row.custom_info.get('order_ids')
+                    if isinstance(ids, list) and len(ids) == 1 and ids[0] and ids[0] not in orders:
+                        candidates[row.id] = row
+            if candidates:
+                live = self._spot_entries(set(candidates))
+                for key, row in candidates.items():
+                    current = live[key]
+                    if (current.id == key and current.config == row.config and _filled_entry(current)
+                            and current.custom_info.get('order_ids') == row.custom_info['order_ids']):
+                        completed.add(key)
+        except Exception:
+            # This optional lookup must never interrupt a safety withdrawal.
+            return set()
+        return completed
 
     def stop_quote_actions(self, *, wait_for_account=False, retention=None, reason=None):
         executors = retention.executors if retention is not None else self.executors_info
@@ -1105,18 +1150,25 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._prune_quote_stops(executors, active)
         if retention is not None:
             active.difference_update(retention.keep)
+        waiting = set()
         if wait_for_account:
             # A completed entry has no resting quote to withdraw. Keep its
             # reservation until the normal account-confirmed handoff.
-            active.difference_update(e.id for e in executors if e.is_active and _filled_entry(e))
+            waiting = {e.id for e in executors if e.id in active and _filled_entry(e)}
+            active.difference_update(waiting)
         actions = [StopExecutorAction(controller_id=self.config.id, executor_id=executor_id, keep_position=True)
                    for executor_id in active - self._stops_requested]
         self._stops_requested.update(active)
         if not self._session_admitted:
             reason = self._session_admission_reason or 'session_not_admitted'
+        stages = retention.stages if retention is not None else None
         if (actions and reason == 'account_balance_unavailable' and self._executor_progress is not None
                 and self.config.connector_name == 'okx'):
             stopped = {action.executor_id for action in actions}
+            handoffs = self._wallet_fill_handoffs(executors, stopped | waiting)
+            if stopped_handoffs := handoffs & stopped:
+                stopped.difference_update(stopped_handoffs)
+                stages = {**(stages or {}), **dict.fromkeys(stopped_handoffs, 'fill_handoff')}
             now = time.monotonic_ns()
             for row in executors:
                 if row.id in stopped and (retention is None or retention.withdrawals.get(row.id) in (
@@ -1124,10 +1176,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     if self._requote is None:
                         self._requote = SpotRequotePacing()
                     self._requote.withdrawn(row.config, now)
+            if handoffs and self._requote is not None and self._requote.rebuilding(now):
+                # Keep the ordinary pacing whenever an unfilled peer on the
+                # same side is also being withdrawn. Never accelerate new depth.
+                paced = {getattr(row.config, 'side', None) for row in executors if row.id in stopped}
+                self._requote.filled_levels((row.config.side, row.config.level_id) for row in executors
+                                            if row.id in handoffs and row.config.side not in paced)
         observe_spot_withdrawals(
             self.config, executors, actions, reason,
             withdrawals=retention.withdrawals if retention is not None else None,
-            stages=retention.stages if retention is not None else None,
+            stages=stages,
             policy_reasons=retention.policy_reasons if retention is not None else None,
             retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
             retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None,
@@ -1383,6 +1441,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                   and e.custom_info.get('order_ids') == [] and not e.is_trading and e.filled_amount_quote == 0}
         if not unsent:
             return published
+        if sum(row.id in unsent for row in published) != len(unsent):
+            raise ValueError('Duplicate initial Spot entry')
         entries = self._spot_entries(unsent)
         result = []
         for row in published:
@@ -1396,6 +1456,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     or old.model_copy(update=dict(entry_price=new.entry_price, amount=new.amount)) != new
                     or new.amount > old.amount or new.amount * new.entry_price > old.amount * old.entry_price):
                 raise ValueError('Spot entry changed scope or budget')
+            if not current.is_active:
+                # Only a verified first attempt retired before preparation can
+                # disappear here. Still reconcile every native order below.
+                if current.custom_info.get('entry_not_submitted') is not True or old != new:
+                    raise ValueError('Unverified retired Spot entry')
+                continue
             result.append(current)
         return result
 
@@ -1447,7 +1513,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             reserved_buys = []
             local_buys = {}
             retired_buys = {}
-            executors = tuple(self._spot_retention_executors())
+            try:
+                executors = tuple(self._spot_retention_executors())
+            except (ValueError, LookupError):
+                self.processed_data['retention_detail'] = 'entry_lookup_unverified'
+                return reject('invalid_evidence')
             terminals = None
             retired = set()
             for executor in executors:
@@ -1857,7 +1927,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             accepted = []
             for index, action in enumerate(actions):
                 candidate = action.executor_config
-                if rebuilding and candidate.side in staged:
+                if rebuilding and candidate.side in staged and not self._requote.is_handoff(candidate):
                     self._quote_reason('wallet_requote_wait', candidate.side, level_id=candidate.level_id)
                     continue
                 config = self._admit_candidate(connector, budget, candidate,

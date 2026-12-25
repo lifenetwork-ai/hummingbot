@@ -20,6 +20,7 @@ class SpotRequotePacing:
         self._history = {}
         self._next_side = {}
         self._until = 0
+        self._handoffs = set()
         self.wake_ns = None
 
     def withdrawn(self, config, now):
@@ -38,9 +39,17 @@ class SpotRequotePacing:
         # A slow signed read or cancellation must not use up the pacing
         # window before the first replacement can even be queued.
         self._until = None
+        self._handoffs.clear()
 
     def rebuilding(self, now):
         return self._until is None or now < self._until
+
+    def filled_levels(self, levels):
+        # Only the first replacement batch can inherit completed levels.
+        self._handoffs = set(levels)
+
+    def is_handoff(self, config):
+        return (config.side, config.level_id) in self._handoffs
 
     def _wake_at(self, deadline):
         if self.wake_ns is None or deadline < self.wake_ns:
@@ -60,6 +69,8 @@ class SpotRequotePacing:
         # Only a successful queue handoff consumes a turn.
         if self._until is None:
             self._until = now + self.REBUILD_NS
+        if self._handoffs:
+            self._handoffs = {key for key in self._handoffs if key[0] != side}
         self._next_side[side] = now + self.INTERVAL_NS
         self._wake_at(self._next_side[side])
 

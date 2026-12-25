@@ -1015,6 +1015,47 @@ async def test_initial_entry_can_reach_tracker_before_next_native_report(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['stopping', 'stopped', 'prepared', 'partial', 'other_generation', 'orphan', 'retry'])
+async def test_withdrawal_rechecks_executor_retired_before_preparing_its_first_order(monkeypatch, case, index):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    set_base_lot(state)
+    c = state.controller
+    level = state.levels[index]
+    actor = level.executor
+    actor._open_order = None
+    if case != 'orphan':
+        del state.connector.in_flight_orders[level.order.client_order_id]
+    published = [item.executor.executor_info for item in state.levels]
+    c.executors_info = published
+    level.orchestrator.active_executors[c.config.id] = [item.executor for item in state.levels]
+    c.bind_spot_entries(lambda ids: level.orchestrator.spot_entries(c.config.id, ids))
+    assert published[index].custom_info['entry_not_submitted']
+    actor.early_stop(keep_position=True)
+    if case == 'stopped':
+        await actor.control_task()
+    elif case == 'prepared':
+        actor._entry_quote_prepared = True
+    elif case == 'partial':
+        actor._total_executed_amount_backup = Decimal('.01')
+    elif case == 'other_generation':
+        actor.config = actor.config.model_copy(update=dict(mm_generation=2))
+    elif case == 'retry':
+        actor._failed_orders.append(TrackedOrder('previous'))
+    await state.dispute(frame_offset=200, availBal='999.000000000001', availEq='999.000000000001', frozenBal='1')
+    await c.control_task()
+    actions = [] if c.actions_queue.empty() else c.actions_queue.get_nowait()
+    if case in ('stopping', 'stopped'):
+        assert not actions
+    else:
+        assert len(actions) == 10
+        if case in ('prepared', 'partial', 'retry'):
+            assert c.processed_data['retention_detail'] == 'entry_lookup_unverified'
+    assert c.executors_info is published
+    assert not c.create_actions_proposal()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('age_ms', [100, 850])
 @pytest.mark.parametrize('snapshot_offset', [215, 270])
 @pytest.mark.parametrize('timing', ['before', 'during', 'after'])
@@ -2348,6 +2389,102 @@ async def test_full_wallet_withdrawal_preserves_level_reasons(monkeypatch, caplo
     assert payload['retention_denial'] == 'no_verified_quotes'
     assert payload['withdrawal_reasons'].split(',') == ['quote_refresh'] + ['quote_balance_unverified'] * 9
     assert not c.create_actions_proposal()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('report', ['published', 'lagging', 'account_wait', 'partial', 'wrong_generation',
+                                    'wrong_order', 'missing', 'lookup_error'])
+async def test_wallet_rebuild_bypasses_only_proven_filled_levels(monkeypatch, caplog, side, report):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    now = state.wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    c.executors_info = [item.executor.executor_info for item in state.levels]
+    orchestrator = state.levels[0].orchestrator
+    active = [item.executor for item in state.levels]
+    orchestrator.active_executors[c.config.id] = active
+    c.bind_spot_entries(lambda ids: orchestrator.spot_entries(c.config.id, ids))
+    filled = [item for item in state.levels if item.order.trade_type == side]
+    for i, item in enumerate(filled):
+        order = item.order
+        partial = report == 'partial' and i == 0
+        assert fill(order, str(i + 1), order.amount / 2 if partial else order.amount)
+        order.current_state = OrderState.PARTIALLY_FILLED if partial else OrderState.FILLED
+        if not partial:
+            del state.connector.in_flight_orders[order.client_order_id]
+    if report in ('published', 'account_wait'):
+        c.executors_info = [item.executor.executor_info for item in state.levels]
+    elif report == 'wrong_generation':
+        actor = filled[0].executor
+        actor.config = actor.config.model_copy(update={'mm_generation': 2})
+    elif report == 'missing':
+        active.remove(filled[0].executor)
+    elif report == 'wrong_order':
+        filled[0].executor._open_order.order_id = 'other-order'
+    elif report == 'lookup_error':
+        def unavailable(ids):
+            raise RuntimeError('executor report unavailable')
+
+        c.bind_spot_entries(unavailable)
+
+    okx_account_observations.request_wallet_recheck(state.wallet, 'USDT', state.stamp + 200, local_dispute=True)
+    state.sync()
+    if report == 'account_wait':
+        stops = c.stop_quote_actions(wait_for_account=True, reason='account_balance_unavailable')
+        assert not {item.executor.config.id for item in filled}.intersection(a.executor_id for a in stops)
+    else:
+        await c.control_task()
+        stops = c.actions_queue.get_nowait()
+    if report in ('published', 'lagging'):
+        record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+        assert record.withdrawal_stages.split(',').count('fill_handoff') == len(filled)
+    assert all(isinstance(a, StopExecutorAction) and a.keep_position for a in stops)
+    assert {item.executor.config.id for item in state.levels if item.order.trade_type != side} <= {
+        a.executor_id for a in stops}
+    assert not c.create_actions_proposal()
+
+    # Simulate publication after the handoff, cancellation and signed read.
+    state.connector.in_flight_orders.clear()
+    state.levels.clear()
+    now += 100_000_000
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+    state.sync()
+    actions = await state.run()
+    assert sum(a.executor_config.side != side for a in actions) == 1
+    proposed = [a.executor_config.level_id for a in actions if a.executor_config.side == side]
+    if report in ('published', 'lagging', 'account_wait'):
+        levels = {item.executor.config.level_id for item in filled}
+        assert levels <= set(proposed)
+        assert set(proposed[1:]) <= levels
+        assert len(proposed) == len(set(proposed))
+        assert not any(c._requote.is_handoff(item.executor.config) for item in filled)
+        assert not await state.run()
+    else:
+        assert len(proposed) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('old', [True, False])
+async def test_first_spot_ladder_prefetches_aging_wallet_before_first_ack(monkeypatch, old):
+    state = await ladder(monkeypatch, buys=5)
+    c, wallet = state.controller, state.wallet
+    state.connector.in_flight_orders.clear()
+    state.levels.clear()
+    c.executors_info = []
+    c.market_data_provider.connectors = {'okx': wallet}
+    wallet._time_synchronizer.add_time_offset_ms_sample(100)
+    original = wallet.balance_snapshot
+    now = original.read_started_ns + (4_800_000_000 if old else 100_000_000)
+    use_wallet_clock(monkeypatch, lambda: now)
+    assert not wallet.in_flight_orders
+    actions = await state.run()
+    assert any(isinstance(a, CreateExecutorAction) for a in actions)
+    assert wallet._poll_notifier.wallet_refresh is old
+    assert not wallet._poll_notifier.full_poll
+    assert wallet.balance_snapshot is original
 
 
 @pytest.mark.asyncio
