@@ -16,6 +16,9 @@ from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESP
 
 LOGGER = logging.getLogger(__name__)
 SCRIPTS = Path(__file__).resolve().parent / "scripts"
+RANGE_TABLES = frozenset(('orders', 'order_statuses', 'trade_fills', 'runtime_journal', 'submission_attempts', 'market_states'))
+RANGE_TRIGGER = 'invalidate_recovery_range'
+RANGE_SCRIPT = '032_recovery_ledger_ranges.sql'
 MIGRATION_LOCK = 0x48424F544D494752  # HBOTMIGR; locks are scoped to the connected database
 HISTORY_TABLE = "hbot_schema_migrations"
 EXECUTOR_HISTORY_COLUMNS = {
@@ -157,7 +160,8 @@ def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoin
     triggers = connection.execute(text("""
         SELECT t.tgname, c.relname, t.tgtype, t.tgenabled,
                t.tgqual IS NULL AND t.tgnargs = 0 AND t.tgattr = ''::int2vector,
-               t.tgfoid = to_regprocedure('public.capture_executor_history()'), p.prosrc
+               t.tgfoid = to_regprocedure('public.capture_executor_history()'), p.prosrc,
+               t.tgfoid = to_regprocedure('public.invalidate_recovery_range()') AND p.provolatile='v'
         FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
         JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='public' AND NOT t.tgisinternal
@@ -184,13 +188,34 @@ def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoin
         body = (SCRIPTS / script).read_text(encoding='utf-8').split('$history$')[1]
         if columns != expected_columns:
             errors.append("incompatible executor history columns")
-    for name, table, kind, enabled, unconditional, correct_function, source in triggers:
-        if installed and table == 'executors' and name in expected:
+    ranges = 'recovery_ledger_ranges' in tables
+    missing = set(RANGE_TABLES) if ranges else set()
+    if ranges:
+        range_body = (SCRIPTS / RANGE_SCRIPT).read_text(encoding='utf-8').split('$ranges$')[1]
+        columns = {col['name']: (str(col['type']), col['nullable'])
+                   for col in inspector.get_columns('recovery_ledger_ranges', schema='public')}
+        key = inspector.get_pk_constraint('recovery_ledger_ranges', schema='public')
+        # Row policies could hide a proof from the editor invalidating it.
+        ordinary = connection.scalar(text("""
+            SELECT relkind='r' AND NOT relrowsecurity AND NOT relhassubclass
+            FROM pg_class WHERE oid='public.recovery_ledger_ranges'::regclass
+        """))
+        if (not ordinary or key['constrained_columns'] != ['ledger', 'range_no'] or columns != {
+                'ledger': ('TEXT', False), 'range_no': ('BIGINT', False), 'row_count': ('BIGINT', True),
+                'digest': ('BYTEA', True), 'seal': ('BYTEA', True)}):
+            errors.append('incompatible recovery range table')
+    for name, table, kind, enabled, unconditional, correct_function, source, range_function in triggers:
+        if table in missing and name == RANGE_TRIGGER:
+            if kind == 29 and enabled == 'A' and unconditional and range_function and source == range_body:
+                missing.remove(table)
+        elif installed and table == 'executors' and name in expected:
             if (kind == expected[name] and enabled in ('O', 'A') and unconditional and correct_function
                     and source == body):
                 del expected[name]
-        elif table in metadata.tables or table in EXECUTOR_HISTORY_TABLES:
+        elif table in metadata.tables or table in EXECUTOR_HISTORY_TABLES or table == 'recovery_ledger_ranges':
             errors.append(f"unexpected trigger {table}.{name}")
+    if missing:
+        errors.append("incomplete recovery range invalidation")
     if installed and (expected or not EXECUTOR_HISTORY_TABLES <= tables):
         errors.append("incomplete executor history change capture")
     if "bot_state" in tables:

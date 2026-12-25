@@ -30,7 +30,7 @@ from hummingbot.core.recovery import RECOVERY_TIMEOUT_SECONDS, RecoveryBlocked, 
 from hummingbot.core.recovery_exchange import verify_exchange
 from hummingbot.core.recovery_pending_fills import fill_ids, pending_fill_bootstrap_status, verify_pending_fills
 from hummingbot.core.recovery_terminal import verify_terminal_orders
-from hummingbot.core.segmented_recovery import PROOF_WRITE_PAGES, verify_segment
+from hummingbot.core.segmented_recovery import MAX_PROOF_AGE_MS, PROOF_WRITE_PAGES, verify_segment
 from hummingbot.core.utils.read_retry import http_status, retry_after, retryable_http_error, transient_read
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.checkpoint_recovery import CHECKPOINT_READ_SECONDS
@@ -344,6 +344,17 @@ class RecoveryCoordinator:
             snapshot = {**cached[1], 'state': {**cached[1]['state'], 'database_now': row['updated_at']}}
         else:
             self.checkpoint_resume = None
+            prepared = await self.call(self.store.prepare_ledger)
+            if prepared is None:
+                # A committed group resumes on the next observer tick. Use
+                # the claim's database clock to bound repeated invalidations.
+                if (row['updated_at'] - row['created_at']).total_seconds() * 1000 >= MAX_PROOF_AGE_MS:
+                    raise RecoveryBlocked('recovery_check_unavailable')
+                return
+            if not prepared:
+                await self._defer_retry(row, 'recovery_check_unavailable', 'waiting_for_storage', 0, readback=False)
+                return
+            deadline.reschedule(asyncio.get_running_loop().time() + RECOVERY_TIMEOUT_SECONDS)
             snapshot = await self._read_snapshot_with_retry(row, deadline)
         single = snapshot.get('uncertain_order')
         uncertain = snapshot.get('uncertain_orders') or ([single] if single else [])

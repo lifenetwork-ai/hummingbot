@@ -14,6 +14,7 @@ from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from hummingbot.model import recovery_ranges
 from hummingbot.model.admin_access import AdminAuditEvent
 from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.db_migration.postgres.errors import lost_database_reply, retryable_statement_timeout
@@ -35,6 +36,7 @@ from hummingbot.model.trade_fill import TradeFill
 # Each cursor FETCH has its own statement timeout. Wide ledger rows can
 # spend most of that time in PostgreSQL's JSON conversion and hashing.
 BATCH_SIZE = 4096
+REJECTION_PAGE_SIZE = 4096
 MODE = 'verified_checkpoint'
 LEDGER_MODELS = (Order, OrderStatus, TradeFill, RuntimeJournal, SubmissionAttempt, MarketState)
 CHECKPOINT_READ_SECONDS = 75
@@ -69,6 +71,7 @@ class _LedgerRead:
     relations: tuple
     counts: tuple
     digest: str
+    durable: dict
 
 
 def _ledger_snapshot(connection, *, locked=False):
@@ -119,7 +122,13 @@ def _check_versions(connection, previous):
     if (relations != previous.relations or xmin < previous.xmin or xmax >> 32 != previous.xmin >> 32):
         return False
     floor = previous.xmin & 0xffffffff
+    durable = recovery_ranges.complete(connection, MIN_CACHE_PAGES) if previous.durable else {}
     for model, count in zip(LEDGER_MODELS, previous.counts, strict=True):
+        name = model.__tablename__
+        if name in previous.durable:
+            if durable.get(name) != previous.durable[name]:
+                return False
+            continue
         table = connection.dialect.identifier_preparer.format_table(model.__table__)
         size, recent = connection.execute(text(
             f'SELECT count(*), bool_or(xmin::text::bigint >= :floor) FROM {table}'), {'floor': floor}).one()
@@ -131,7 +140,8 @@ def _check_versions(connection, previous):
 
 # Fixed heap ranges keep the cost of an old edit local. PostgreSQL 14 can
 # read a TID range directly, including rows whose client IDs are not monotonic.
-_RANGE_PAGES = 1024
+_RANGE_PAGES = recovery_ranges.PAGES
+MIN_CACHE_PAGES = _RANGE_PAGES
 
 
 @dataclass(frozen=True)
@@ -180,7 +190,7 @@ def _range_hash(connection, table, number, count):
     return rows_hashed, result.digest()
 
 
-def _stream_ledger_hash(connection, *, counts=None, witness=None, cache=None):
+def _stream_ledger_hash(connection, *, counts=None, witness=None, cache=None, durable=None):
     """Hash all visible ranges, reusing only complete, proven unchanged reads."""
     started = time.monotonic()
     hashed = reused = 0
@@ -195,6 +205,17 @@ def _stream_ledger_hash(connection, *, counts=None, witness=None, cache=None):
         table = model.__table__
         name = connection.dialect.identifier_preparer.format_table(table)
         result.update(table.name.encode() + b'\n')
+        if durable and table.name in durable:
+            size = 0
+            for number, (count, digest) in enumerate(durable[table.name]):
+                if count:
+                    result.update(number.to_bytes(8, 'big') + digest)
+                    size += count
+            if not size:
+                result.update(bytes(8) + hashlib.sha256().digest())
+            reused += size
+            counts.append(size)
+            continue
         # Probe heap headers only. Any newly visible tuple has an XID at
         # least as new as the original snapshot's oldest open transaction.
         # With no such tuple, equal cardinality also excludes deletion.
@@ -269,19 +290,28 @@ def reviewed_anchor(connection, state, checkpoint):
                 journal_watermark=0, prefix_unjournaled_fills=details['verified_fills'], venue_heads=None)
 
 
-def unresolved_attempts(connection, *, excluding=()):
-    # The recorder durably retires rejected creates as `rejected`, including
-    # positive venue-expiry rejections and locally unsent failures. They are
-    # resolved only with the corresponding failure row and no fill/venue ID.
-    # Unknown states or contradictory evidence still require reconciliation.
-    failed_order = exists(select(Order.id).where(
-        Order.id == SubmissionAttempt.order_id, Order.creation_pending.is_(False),
-        Order.last_status == 'OrderFailure', Order.exchange_order_id.is_(None))).correlate(SubmissionAttempt)
-    fills = exists(select(TradeFill.order_id).where(
-        TradeFill.order_id == SubmissionAttempt.order_id)).correlate(SubmissionAttempt)
-    return bool(connection.scalar(select(exists().where(SubmissionAttempt.order_id.notin_(excluding), or_(
-        unsettled_attempt_state(),
-        and_(SubmissionAttempt.state == 'rejected', or_(~failed_order, fills)))))))
+def _contradictory_rejection(connection):
+    """A rejection must have a failed local order, no exchange ID and no fills.
+
+    Page on the (state, order_id) index. Correlated scalar probes keep work
+    bounded per page even when a venue has rejected a large part of history.
+    """
+    after = None
+    while True:
+        ids = select(SubmissionAttempt.order_id).where(SubmissionAttempt.state == 'rejected')
+        if after is not None:
+            ids = ids.where(SubmissionAttempt.order_id > after)
+        page = ids.order_by(SubmissionAttempt.order_id).limit(REJECTION_PAGE_SIZE).cte('rejected_page')
+        failed = select(Order.id).where(
+            Order.id == page.c.order_id, Order.creation_pending.is_(False),
+            Order.last_status == 'OrderFailure', Order.exchange_order_id.is_(None)).correlate(page).scalar_subquery()
+        fill = select(TradeFill.order_id).where(
+            TradeFill.order_id == page.c.order_id).limit(1).correlate(page).scalar_subquery()
+        count, after, invalid = connection.execute(select(
+            func.count(), func.max(page.c.order_id), func.bool_or(or_(failed.is_(None), fill.is_not(None)))
+        ).select_from(page)).one()
+        if invalid or count < REJECTION_PAGE_SIZE:
+            return bool(invalid)
 
 
 def snapshot(connection, state, positions, bindings, *, uncertain_ids=(), checked_snapshot=None):
@@ -319,7 +349,8 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
             if connection.scalar(select(exists().where(Order.creation_pending.is_(True), Order.id.notin_(prepared_ids)))):
                 return None
             excluded = [row['id'] for row in terminal_orders]
-        if unresolved_attempts(connection, excluding=excluded):
+        if connection.scalar(select(exists().where(
+                SubmissionAttempt.order_id.notin_(excluded), unsettled_attempt_state()))):
             return None
         from hummingbot.model.recovery_pending_fills import candidates as pending_candidates
         pending = pending_candidates(connection, state, positions, bindings, checkpoint, anchor, defer_application=bool(uncertain))
@@ -332,6 +363,7 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
         witness = _ledger_snapshot(connection) if repeatable else None
         counts = []
         digest = None
+        durable = {}
         if checked_snapshot is not None and anchor == checked_snapshot['checkpoint']['anchor']:
             # The caller reads under REPEATABLE READ or keeps the ledger
             # tables locked until finalization. The same full digest and
@@ -341,11 +373,17 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
         else:
             checked_snapshot = None
         if digest is None:
-            digest = _stream_ledger_hash(connection, counts=counts, witness=witness, cache=options.get('recovery_ledger_cache'))
+            if witness and _RANGE_PAGES == recovery_ranges.PAGES:
+                durable = recovery_ranges.complete(connection, MIN_CACHE_PAGES)
+            digest = _stream_ledger_hash(connection, counts=counts, witness=witness,
+                                         cache=options.get('recovery_ledger_cache'), durable=durable)
         if checked_snapshot is not None and digest == checked_snapshot['ledger_hash']:
             unjournaled = checked_snapshot['checkpoint']['prefix_unjournaled_fills']
             expected = checked_snapshot['checkpoint']['expected_fills']
         else:
+            # Only an identical verified ledger also proves the rejection checks.
+            if _contradictory_rejection(connection):
+                return None
             # Count each native fill with no matching journal entry and each
             # unmatched journal entry using the complete trade identity.
             journaled = exists(select(1).select_from(RuntimeJournal).where(fill_identity()).correlate(TradeFill))
@@ -364,7 +402,7 @@ def _snapshot(connection, state, positions, bindings, uncertain_ids, checked_sna
     result = dict(mode=MODE, state=state, positions=positions, bindings=bindings, orders=[], fills=[], truncated=False,
                   checkpoint=value, ledger_hash=digest, terminal_orders=terminal_orders)
     if witness:
-        result['_ledger_read'] = _LedgerRead(witness[0], witness[2], tuple(counts), result['ledger_hash'])
+        result['_ledger_read'] = _LedgerRead(witness[0], witness[2], tuple(counts), result['ledger_hash'], durable)
     if len(uncertain) == 1:
         result['uncertain_order'] = uncertain[0]  # Preserve existing single-order receipts and fingerprints.
     elif uncertain:

@@ -75,6 +75,10 @@ class RecoveryStore:
         self._ledger_cache = {}
         self._ledger_lock = threading.Lock()
 
+    def prepare_ledger(self):
+        from hummingbot.model import checkpoint_recovery, recovery_ranges
+        return recovery_ranges.prepare(self.engine, checkpoint_recovery.LEDGER_MODELS, checkpoint_recovery.MIN_CACHE_PAGES)
+
     @contextmanager
     def _snapshot_connection(self):
         # xmin alone cannot order overlapping snapshots. Only lend the cache

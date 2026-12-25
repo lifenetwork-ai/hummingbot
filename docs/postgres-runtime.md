@@ -643,25 +643,42 @@ remaining cost basis. Reset advances the anchor atomically with its audit/receip
 additive migration023 supplies temporary per-operation fill identities for
 resumable verification. No deployment env change is required.
 
-Each Check and Reset reads a fresh REPEATABLE READ snapshot. The worker
-groups the six ledger tables into ranges of 1,024 PostgreSQL heap pages.
-The first read hashes every row in primary-key order within each range.
-Only completed range digests, row counts and snapshot metadata stay in
-worker memory. Subsequent reads still scan tuple headers across the ledger.
-They reuse a range only when the count matches and every visible row version
-predates the earlier snapshot's oldest open transaction. This detects old
-edits and deletions, including replacements that preserve the row count.
-An interrupted read retains complete proofs from both the current attempt
-and earlier attempts, including ranges the interrupted read did not reach.
-Each retry checks the same visibility and count conditions before reuse.
+Each Check and Reset reads a fresh REPEATABLE READ snapshot. Migration 032
+adds a disposable `recovery_ledger_ranges` table and an AFTER ROW trigger on
+each of the six ledger tables. Grant the runtime role SELECT, INSERT, UPDATE
+and DELETE on the new table if default privileges do not cover it. No backfill
+runs during migration. The previous schema remains readable with the new
+image. After migration use a rollback image that recognizes the new triggers.
+Do not restore derived proofs separately or disable change capture.
 
-Concurrent readers, a new worker, changed relations or columns, and
-transaction ID wrap force fresh hashing. A table rewrite can also change
-the physical grouping and require a new review. Finalization independently
-checks the snapshot under financial-table SHARE locks. The trading path
-requires no extra writes or triggers. The `recovery_ledger_read_completed`
-log reports `rows_hashed`, `rows_reused` and `elapsed_ms` for the local
-fingerprint calculation. These counts exclude exchange requests.
+Once trading has stopped, the recovery worker prepares missing proofs for
+relations of at least 1,024 heap pages. Each range covers 1,024 pages.
+PostgreSQL hashes the same binary rows in primary-key order inside each
+range. A group of up to four ranges commits under a short SHARE lock on
+one relation. The worker takes the lock with NOWAIT before reading rows.
+A timeout rolls back the current group. Completed groups survive restart.
+After 30 seconds the worker yields between groups and resumes on the next
+observer tick. A slice that commits progress does not spend a failed-read
+retry. Repeated partial slices are bounded by the 30-minute proof age.
+Ordinary inserts, edits and deletes invalidate affected proofs in the same
+transaction as the change, including both ranges of a moved row.
+
+The reader enumerates the physical ranges independently. It checks the
+publishing transaction, relation, column versions and trigger identity.
+Incomplete coverage falls back to the original reader for that table. On
+small tables and older schemas the reader checks tuple versions and counts
+before reusing in-memory digests. A rewrite can change the physical grouping
+and require a new review. Finalization checks the ledger again under
+financial-table SHARE locks. A matching ledger alone cannot authorize a
+reset. Account, owner, control and exchange evidence remain mandatory.
+
+Use `recovery_ranges_prepared` and `recovery_range_group_interrupted` to
+track preparation time and the first range in an interrupted group.
+The `recovery_ledger_read_completed` log reports `rows_hashed`, `rows_reused`
+and `elapsed_ms` for the snapshot fingerprint. These counts exclude the
+preparation pass and exchange requests. Rejected attempts are checked in
+pages of at most 4,096 IDs. The verified result can be reused only for the
+same anchor and ledger fingerprint.
 
 The worker rechecks the exchange account, open orders, exposure and latest
 fill IDs after validating the locked ledger. Each scan must start at the

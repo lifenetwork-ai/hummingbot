@@ -43,6 +43,39 @@ def coordinator(monkeypatch, *, action='recovery_check'):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('age', [60, 1801])
+async def test_committed_range_progress_resumes_without_spending_failure_retries(monkeypatch, age):
+    instance, store = coordinator(monkeypatch)
+    now = datetime.now(timezone.utc)
+    store.claim.return_value.update(created_at=now - timedelta(seconds=age), updated_at=now)
+    store.prepare_ledger.return_value = None
+    try:
+        await instance.run('op')
+        store.operation_snapshot.assert_not_called()
+        module.verify_exchange.assert_not_awaited()
+        store.defer_proof.assert_not_called()
+        assert store.fail.called is (age > 1800)
+        assert instance.host.owner.allow_new_orders is False
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_ledger_preparation_defers_without_exchange_reads(monkeypatch):
+    instance, store = coordinator(monkeypatch)
+    store.prepare_ledger.return_value = False
+    try:
+        await instance.run('op')
+        store.operation_snapshot.assert_not_called()
+        module.verify_exchange.assert_not_awaited()
+        store.defer_proof.assert_called_once_with(
+            ANY, store.claim.return_value, 'recovery_check_unavailable', stage='waiting_for_storage')
+        assert instance.host.owner.allow_new_orders is False
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_recovery_retries_unavailable_new_postgres_connection(monkeypatch):
     instance, store = coordinator(monkeypatch, action='recovery_reset')
     try:
