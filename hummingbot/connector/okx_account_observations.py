@@ -497,9 +497,13 @@ def _cash_change(previous, current, gap_match):
     if principal != current['cash_balance']:
         return 'principal_changed'
     before, after = previous.get('available_cash'), current['available_cash']
-    if not gap_match or before is None or after is None:
+    if gap_match is None or before is None or after is None:
         return 'unverified'
+    if not gap_match:
+        return 'residual_changed'
     if before == after:
+        if previous.get('equity') != current['equity'] or previous.get('available_equity') != current['available_equity']:
+            return 'equity_only'
         return 'unchanged'
     return 'freeze' if after < before else 'release'
 
@@ -522,6 +526,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
         action = 'coalesced' if notifier.full_poll else 'full'
         notifier.set()
     split = signed_split = gap_match = change = None
+    routine = False
     if private_conflict and connector.name == 'okx':
         amounts = dict(private_conflict.amounts)
         split, gap = _cash_split_and_gap(connector, asset, amounts)
@@ -529,14 +534,26 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
             signed_split = _retained_split(connector.balance_snapshot.spot_cash_gaps.get(asset))
             gap_match = _cash_gap_match(connector.balance_snapshot, asset, gap)
             change = _cash_change(connector.account_balance_observations.get(asset, {}), amounts, gap_match)
-    connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.",
-                               extra=dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
-                                          currency_ms=currency_ms, account_ms=account_ms,
-                                          wallet_frame_ms=private_conflict.event_ms if private_conflict else None,
-                                          wallet_row_ms=private_conflict.native_ms if private_conflict else None,
-                                          wallet_refresh_action=action, wallet_cash_change=change,
-                                          wallet_changed_fields=changed_fields, wallet_cash_split=split,
-                                          wallet_signed_cash_split=signed_split, wallet_cash_gap_match=gap_match))
+            # Severity describes the observation, never permission to spend.
+            # Keep the warning if any intermediate allocation was unbalanced.
+            fault = _disputed_spot_fault(connector.balance_faults[asset], asset, connector.balance_snapshot)
+            routine = (fault is not None and fault.cash_hold is not None and fault.cash_hold.exact
+                       and fault.retention_deadline_ns is not None
+                       and fault.retention_read_ns <= fault.received_ns < fault.retention_deadline_ns
+                       and None not in connector.balance_faults and changed_fields != 'balance_projection'
+                       and (change in ('freeze', 'release') or (asset == 'USDT' and change == 'equity_only'))
+                       and _freeze_failure(connector, asset, private_conflict) is None)
+    extra = dict(event='okx_wallet_recheck', reason_code=reason, asset=asset,
+                 currency_ms=currency_ms, account_ms=account_ms,
+                 wallet_frame_ms=private_conflict.event_ms if private_conflict else None,
+                 wallet_row_ms=private_conflict.native_ms if private_conflict else None,
+                 wallet_refresh_action=action, wallet_cash_change=change,
+                 wallet_changed_fields=changed_fields, wallet_cash_split=split,
+                 wallet_signed_cash_split=signed_split, wallet_cash_gap_match=gap_match)
+    if routine:
+        connector.logger().info("OKX Spot wallet allocation changed. Requesting a signed balance read.", extra=extra)
+    else:
+        connector.logger().warning("Invalid or conflicting OKX wallet row. Requesting a signed balance read.", extra=extra)
 
 
 def _conflict_amounts(connector, details):

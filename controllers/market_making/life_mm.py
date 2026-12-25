@@ -1562,14 +1562,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known,
                 buy_notional=buy_notional, committed_cost=committed_cost,
+                scoped_buy_ack=any(resident[key] == TradeType.BUY for key in scoped_transports),
                 # A peer outside policy still has a full debit until cancellation.
                 # Never let it withdraw another valid level solely by being selected.
                 settled_sells_only=all_open and len(matched) == len(resident) and not (buy_notional or filled_sides),
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
             for identity, side in resident.items():
                 stage = stages.get(identity)
-                # Once the journal write starts, apply the same strict
-                # collateral test as a request already on the wire.
+                # Marker writes and unscoped requests still need exact holds.
                 pending = stage in ('recording_send', 'awaiting_ack')
                 if side in filled_sides:
                     withdrawals.setdefault(identity, 'fill_pending')

@@ -135,6 +135,12 @@ class OKXAccountPoll(asyncio.Event):
     async def read(self, confirm, *other_reads):
         if not other_reads:
             while True:
+                if self._wallet_only_refresh and self.wallet_refresh and self.refresh.is_set():
+                    # Let already runnable private frames join the same account
+                    # read before its start fence. Never delay a queued fill.
+                    await asyncio.sleep(0)
+                    if not self.refresh.is_set():
+                        return  # An independent signed read settled this wakeup.
                 self.refresh.clear()
                 await confirm()
                 if not self.refresh.is_set():

@@ -3155,6 +3155,7 @@ async def test_wallet_poll_reuses_recent_sweep_only_for_local_dispute(local):
 async def test_wallet_poll_reuses_one_read_for_two_cash_movements(caplog):
     from hummingbot.logger.service_logging import ServiceFormatter
 
+    caplog.set_level('INFO')
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     base = cash('BTC', 10, 1000)
     quote = dict(cash('USDT', 10, 1000), availBal='6', availEq='6', frozenBal='4')
@@ -3173,6 +3174,104 @@ async def test_wallet_poll_reuses_one_read_for_two_cash_movements(caplog):
     await connector._run_status_poll(poll)
     connector._api_get.assert_awaited_once()
     assert not connector.balance_faults
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case,change,level', [
+    ('freeze', 'freeze', 'INFO'), ('release', 'release', 'INFO'),
+    ('principal', 'principal_changed', 'WARNING'), ('residual', 'residual_changed', 'WARNING'),
+    ('stale', 'freeze', 'WARNING'), ('expired_read', 'freeze', 'WARNING'), ('bad_equity', 'freeze', 'WARNING'),
+    ('sub_lot', 'unverified', 'WARNING'), ('mark', 'equity_only', 'INFO')])
+async def test_wallet_recheck_distinguishes_cash_movements_without_granting_credit(monkeypatch, caplog, case, change, level):
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    caplog.set_level('INFO')
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    asset = 'BTC' if case == 'sub_lot' else 'USDT'
+    connector.trading_rules['BTC-USDT'] = TradingRule('BTC-USDT', min_base_amount_increment=Decimal('1e-8'))
+    before = dict(cash(asset, 10, 1000), availBal='9', availEq='9', frozenBal='1')
+    row = dict(before, availBal='7', availEq='7', frozenBal='3')
+    if case == 'release':
+        before, row = row, before
+    elif case == 'residual':
+        before.update(frozenBal='0.6')
+        row.update(frozenBal='2.5')
+    elif case == 'principal':
+        row.update(cashBal='11')
+    elif case == 'bad_equity':
+        row.update(availEq='11')
+    elif case == 'sub_lot':
+        row.update(frozenBal='3.000000000001')
+    elif case == 'mark':
+        row = dict(before, eq='10.125')
+    await read_wallet(connector, 1100, before)
+    if case == 'expired_read':
+        expired = connector.balance_snapshot.read_started_ns + okx_account_observations.MAX_RETENTION_READ_AGE_NS
+        monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: expired)
+    await private_account_update(connector, dict(uTime='1090' if case == 'stale' else '1200', details=[row]))
+    entry, = [r for r in caplog.records if getattr(r, 'event', None) == 'okx_wallet_recheck']
+    assert entry.wallet_cash_change == change
+    assert entry.levelname == level
+    assert '10.125' not in ServiceFormatter('json', {}).format(entry)
+    assert not admission_balance(connector, asset).trusted
+    assert connector._poll_notifier.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fill', [False, True])
+async def test_buffered_wallet_wake_can_settle_without_swallowing_a_fill(fill):
+    poll = OkxExchange('', '', '', trading_pairs=[], trading_required=False)._poll_notifier
+    confirm = AsyncMock()
+
+    def settle():
+        poll.consume_wallet_refresh()
+        poll.settle_wallet_refresh(matched=True)
+        if fill:
+            poll.request_refresh(active=True)
+
+    poll.request_refresh(active=True, wallet=True)
+    asyncio.get_running_loop().call_soon(settle)
+    await poll.read(confirm)
+    assert confirm.await_count == int(fill)
+    assert not poll.refresh.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first', ['BTC', 'USDT'])
+@pytest.mark.parametrize('case', ['buffered', 'late', 'fill'])
+async def test_spot_recheck_batches_buffered_sibling_before_signed_read(first, case):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    poll = connector._active_poll_notifier = connector._poll_notifier
+    rows = {asset: cash(asset, 10, 1000) for asset in ('BTC', 'USDT')}
+    await read_wallet(connector, 1100, *rows.values())
+    sibling = 'BTC' if first == 'USDT' else 'USDT'
+    starts = []
+
+    def frame(asset):
+        rows[asset] = dict(rows[asset], availBal='8', availEq='8', frozenBal='1.9')
+        okx_account_observations.apply_private_account_update(connector, dict(uTime='1200', details=[rows[asset]]))
+        assert not admission_balance(connector, asset).trusted
+
+    async def request(**kwargs):
+        starts.append(set(connector.balance_faults))
+        assert len(starts) <= 2
+        if len(starts) == 1:
+            if case == 'late':
+                frame(sibling)
+            elif case == 'fill':
+                connector.request_fill_confirmation(1)
+            await asyncio.sleep(0)
+        return dict(code='0', data=[dict(uTime='1300', details=list(rows.values()))])
+
+    connector._api_get = request
+    frame(first)
+    if case != 'late':
+        asyncio.get_running_loop().call_soon(frame, sibling)
+    await poll.read(connector._update_balances)
+    assert len(starts) == (1 if case == 'buffered' else 2)
+    assert starts[0] == ({first} if case == 'late' else {'BTC', 'USDT'})
+    assert not connector.balance_faults
+    assert not poll.refresh.is_set()
 
 
 @pytest.mark.asyncio

@@ -422,7 +422,7 @@ class BalanceVerifier:
         return deadline
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
-                             committed_cost, inventory_time=None, settled_sells_only=False):
+                             committed_cost, scoped_buy_ack, inventory_time=None, settled_sells_only=False):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -440,27 +440,36 @@ class BalanceVerifier:
             raise SpotRetentionDenied('inventory_cap')
         if not 0 <= reserved_base <= min(cash, equity):
             raise SpotRetentionDenied('base_reservation')
-        funded = False
         base_hold = None if self.trusted else faults[self.asset].cash_hold
         base_exact = self.trusted or (base_hold is not None and base_hold.exact)
         # A residual cannot prove a freeze. Require the free balance alone
         # to cover every SELL again, including fees and pending cancellations.
-        sells_funded = base_exact or (sell_costs_known and base_hold is not None
-                                      and reserved_base <= _amount(self.engine_limit)
-                                      and base_hold.covers_sells(connector, self.asset, reserved_base))
+        free_base_covers_sells = (sell_costs_known and base_hold is not None
+                                  and reserved_base <= _amount(self.engine_limit)
+                                  and base_hold.covers_sells(connector, self.asset, reserved_base))
+        sells_funded = base_exact or free_base_covers_sells
         hold = None if quote.trusted else faults['USDT'].cash_hold
+        free = None
         if quote.trusted:
             if inventory_time is not None:
                 quote.shared(inventory_time, tolerance=1)
                 _amount(quote.engine_total)
-            if buy_notional > quote.spendable(spot=True):
+            available = quote.spendable(spot=True)
+            if buy_notional > available:
                 raise SpotRetentionDenied('quote_reservation')
-        elif failure is None and hold is not None and (cost := committed_cost(inventory_cap - max(cash, equity))) is not None:
+            if scoped_buy_ack and not base_exact and sells_funded:
+                # A BTC residual requires independent USDT cover for a scoped
+                # BUY. Other levels need no additional reservation lookup.
+                free = min(available, _amount(quote.available_equity))
+        elif failure is None and hold is not None:
             # Every signed and private view must independently cover the full
             # committed ladder again, including fees, even between controller ticks.
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
-            funded = 0 < buy_notional <= cost <= free
+        funded = False
+        if failure is None and free is not None and buy_notional:
+            cost = committed_cost(inventory_cap - max(cash, equity))
+            funded = cost is not None and 0 < buy_notional <= cost <= free
         # A local task cannot dispatch during the dispute. covers_sells has
         # already deducted any sub-lot excess from every free-balance floor.
         # A pending venue ACK still needs the stronger evidence below.
@@ -474,12 +483,10 @@ class BalanceVerifier:
             and self.venue_ms is not None and self.snapshot.confirmed_times.get(self.asset) == self.venue_ms
             and self.snapshot.spot_cash_gaps.get(self.asset) == 0
             and reserved_base <= min(self.spendable(spot=True, require_cash=True), _amount(self.available_equity)))
-        # An outstanding transport may bridge a simultaneous base freeze only
-        # if every BTC observation balanced exactly and the lowest free amount
-        # independently covers all SELLs with fees. Never use a sub-lot excess.
-        transport_sell_cover = (
-            can_wait and base_hold is not None and base_exact and hold is not None and sell_costs_known
-            and 0 < reserved_base <= min(_amount(self.engine_limit), base_hold.free_floor))
+        # Only the exact scoped transport may wait for its existing ACK.
+        # The free floor excludes frozen cash and discounts every sub-lot
+        # excess before comparing against the entire fee-inclusive ladder.
+        transport_sell_cover = can_wait and free_base_covers_sells and reserved_base > 0
         independent_sells = False
         if settled_sells_only and not buy_notional and independent_sell_cover:
             dispute = faults['USDT']
@@ -493,7 +500,7 @@ class BalanceVerifier:
                      for balance in (self, quote) if balance.asset in faults]
         return SpotRetentionProof(min(deadlines), can_wait_before_send=can_wait, exact_cash_holds=exact,
                                   independent_sell_cover=independent_sell_cover,
-                                  transport_buy_cover=can_wait and base_exact and funded,
+                                  transport_buy_cover=can_wait and funded,
                                   transport_sell_cover=transport_sell_cover,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded)
 

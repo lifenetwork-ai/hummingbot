@@ -621,11 +621,19 @@ recheck before new orders can use the wallet.
 For a Spot conflict, `wallet_cash_change` reports `freeze` or `release` only
 when the cash principal and the gap match the signed observation. It describes
 the direction of the change and cannot identify the order that caused it.
+`principal_changed` identifies a change to total cash. `residual_changed`
+means the gap changed with total cash unchanged. `equity_only` indicates
+that cash and its allocation stayed constant while equity changed.
+Routine Spot freezes, releases and USDT equity updates can log at INFO
+when the clocks and cash split agree with the signed evidence. Check both
+INFO and WARNING for recheck counts. Both still require signed verification.
 `wallet_refresh_action` distinguishes a wallet read (`wallet`), a full sweep
 (`full`) and a request sharing pending work (`coalesced`). Count actual REST
 requests separately. A signed read that confirms all disputed currencies can
 clear a pending wallet-only wakeup. Fill confirmations and full sweeps remain
-scheduled.
+scheduled. A wallet-only poll yields one event-loop turn so buffered BTC
+and USDT updates can share a single request. An update arriving after the
+request begins still needs evidence covering that update.
 
 During a USDT recheck, a managed Spot-only session can keep existing BUYs
 for up to 300 ms from the first dispute, with a maximum signed read age of
@@ -633,7 +641,7 @@ one second. Each must have an exact committed ACK and an unfilled reservation
 for the current account and session. The lowest available USDT cash or
 available equity across the original signed row, private updates and lagging
 signed reads must cover the entire BUY ladder again, including fees. A pending
-BUY cannot use this exception. A shortfall withdraws BUYs while independently
+BUY requires separate transport evidence below. A shortfall withdraws BUYs while independently
 funded Spot SELLs can remain within the original wait.
 
 The outflow projection includes a BUY reservation and fees as soon as
@@ -680,8 +688,16 @@ During this recheck, an acknowledged, unfilled SELL can stay only if the
 lowest free balance still covers all SELL debits and fees after subtracting
 the entire excess from each affected sample. A later balanced row cannot
 erase a shortfall. The original 300 ms deadline applies. A missing lot size
-or an excess of one lot or more blocks this exception. It cannot preserve
-a pending SELL, confirm a concurrent read, or authorize a new order.
+or an excess of one lot or more blocks this exception. This proof cannot
+confirm a concurrent read or authorize a new order.
+
+During a base cash discrepancy, a Spot request already in transport can
+wait for its ACK within the same deadline. The active task, native order,
+session, generation, executor and level must match. Free base after the
+deduction must independently cover the entire SELL ladder. A BUY also
+requires free USDT to cover the full BUY ladder with its original fees.
+An outstanding fill, an unverified task or a send marker alone cannot
+use this exception. No reservation is released while waiting.
 
 A cash SELL already in flight can wait for its ACK during a USDT gap
 when the signed base row remains verified, its cash split is exact, and

@@ -2168,15 +2168,17 @@ async def test_wallet_during_marker_requires_current_task_and_strict_pending_pro
     free = '999.000000000001' if case.endswith('_excess') else '999'
     await state.dispute(frame_offset=200, availBal=free, availEq=free, frozenBal='1')
     stops = [a.executor_id for a in await state.run()]
-    if case in ('covered', 'timeout'):
+    if case in ('covered', 'timeout', 'transport_excess'):
         assert not stops
-        if case == 'timeout':
+        if case in ('timeout', 'transport_excess'):
+            # A scoped transport has already crossed the marker. Independent
+            # free cash can preserve it only until the original deadline.
             now += 300_000_000
             assert len(await state.run()) == 10
     else:
         assert stops == [state.levels[index].executor.config.id]
         record = next(r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal')
-        stage = {'marker_excess': 'recording_send', 'transport_excess': 'awaiting_ack'}.get(case, 'unverified')
+        stage = 'recording_send' if case == 'marker_excess' else 'unverified'
         assert json.loads(ServiceFormatter('json', {}).format(record))['withdrawal_stages'] == stage
     assert not state.controller.create_actions_proposal()
     assert guard.projection.reserved() == before
@@ -2588,6 +2590,64 @@ def scoped_transport(state, guard, index):
     config = state.levels[index].executor.config
     order._local_quote_scope = (('session', 3), config.controller_id, config.id, config.level_id)
     return order
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['gap', 'dust', 'base_only', 'signed_dust', 'discount', 'missing_fee', 'fee_short',
+                                  'unscoped', 'fill', 'lost_task', 'short_quote', 'changed_cash', 'expired'])
+async def test_scoped_ack_with_residual_cash_needs_independent_cover(monkeypatch, index, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    set_base_lot(state)
+    guard = committed_buy_guard(state, monkeypatch)
+    order = scoped_transport(state, guard, index)
+    config = state.levels[index].executor.config
+    reserved = guard.projection.reserved()
+    now = state.wallet.balance_snapshot.read_started_ns + 20_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    base, quote = state.rows
+    if case == 'signed_dust':
+        base = dict(base, availBal='999', availEq='999', frozenBal='1.000000000001')
+    if case == 'fee_short':
+        quote = dict(quote, availBal='49.85', availEq='49.85', frozenBal='9950.15')
+    await read_wallet(state.wallet, state.stamp + 110, base, quote)
+    now += 20_000_000
+    # Unchanged currency clocks. BTC available changes while the signed
+    # USDT row and private frame also disagree on the residual.
+    free = '.5' if case == 'discount' else '998'
+    frozen = {'discount': '999.500000000001', 'gap': '1.9', 'signed_dust': '2'}.get(case, '2.000000000001')
+    base = dict(base, availBal=free, availEq=free, frozenBal=frozen)
+    quote = dict(quote, availBal='9990', availEq='9990', frozenBal='9.5')
+    if case == 'short_quote':
+        quote.update(availBal='49', availEq='49', frozenBal='9950')
+    elif case == 'changed_cash':
+        base['cashBal'] = '1001'
+    elif case == 'missing_fee':
+        del state.levels[6].order._cash_sell_reserved_base
+    elif case == 'lost_task':
+        guard.owner.transport_tasks.clear()
+    elif case == 'unscoped':
+        del order._local_quote_scope
+    elif case == 'fill':
+        order.executed_amount_base = Decimal('.01')
+    details = [base] if case in ('base_only', 'fee_short') else [base, quote]
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=details))
+    state.sync()
+    now += 300_000_000 if case == 'expired' else 299_000_000
+    actions = await state.run()
+    assert guard.projection.reserved() == reserved
+    assert not state.controller.create_actions_proposal()
+    assert state.controller.prepare_entry_order(config) is None
+    if case in ('gap', 'dust', 'base_only', 'signed_dust'):
+        assert not actions
+        now += 1_000_000
+        assert config.id in {a.executor_id for a in await state.run()}
+    elif case in ('short_quote', 'fee_short') and index:
+        assert config.id not in {a.executor_id for a in actions}
+        if case == 'short_quote':
+            assert {a.executor_id for a in actions} == {level.executor.config.id for level in state.levels[:5]}
+    else:
+        assert config.id in {a.executor_id for a in actions}
 
 
 @pytest.mark.asyncio
