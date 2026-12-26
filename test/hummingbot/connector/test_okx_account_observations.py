@@ -3556,6 +3556,82 @@ async def test_signed_recheck_after_cash_change_can_cover_usdt_marks_during_io(c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['USDT', 'BTC'])
+@pytest.mark.parametrize('case', ['echo', 'changed', 'roundtrip', 'tie', 'stale', 'different', 'prior_differs',
+                                  'prior_frozen', 'prior_clock', 'fill', 'sibling', 'excess'])
+async def test_wallet_recheck_after_second_debit_covers_only_a_verified_echo(monkeypatch, asset, case):
+    """00592 timing pattern with synthetic amounts and a 300 ms retention deadline."""
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    now = 1_000_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    original = cash(asset, 10, 1000)
+    await read_wallet(connector, 1100, original)
+    first = dict(original, availBal='9', availEq='9', frozenBal='0.5')
+    final = dict(original, availBal='7', availEq='7', frozenBal='2.5')
+    if case == 'excess':
+        connector.trading_rules['BTC-USDT'] = TradingRule('BTC-USDT', min_base_amount_increment=Decimal('1e-8'))
+        final['frozenBal'] = '3.000000000001'
+
+    async def frame(ms, row):
+        nonlocal now
+        now = ms * 1_000_000
+        await private_account_update(connector, dict(uTime=str(ms), details=[row]))
+
+    poll = connector._active_poll_notifier = connector._poll_notifier
+    await frame(1200, first)
+    waiter, = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+    deadline = connector.balance_faults[asset].retention_deadline_ns
+    reads = []
+
+    async def request(**kwargs):
+        nonlocal now
+        reads.append(now)
+        assert len(reads) <= 3 and not waiter.is_set()
+        assert not admission_balance(connector, asset).trusted
+        if len(reads) == 1:
+            await frame(1288, final)
+            prior = {'prior_differs': first, 'prior_frozen': dict(final, frozenBal='2'),
+                     'prior_clock': dict(final, uTime='1150')}.get(case, final)
+            now = 1_310_000_000
+            return dict(code='0', data=[dict(uTime='1300', details=[prior])])
+        if len(reads) == 2:
+            if case == 'roundtrip':
+                await frame(1350, first)
+            await frame(1397, first if case == 'changed' else final)
+            if case == 'fill':
+                connector.request_fill_confirmation(1)
+            elif case == 'sibling':
+                other = 'BTC' if asset == 'USDT' else 'USDT'
+                await frame(1400, dict(cash(other, 1, 1370), eq='bad'))
+            if case == 'echo':
+                assert connector.balance_faults[asset].retention_deadline_ns == deadline
+            now = 1_420_000_000
+            stamp = {'tie': '1397', 'stale': '1396'}.get(case, '1410')
+            row = first if case in ('different', 'changed') else final
+            return dict(code='0', data=[dict(uTime=stamp, details=[row])])
+        now = 1_530_000_000
+        return dict(code='0', data=[dict(uTime='1520', details=[cash(asset, 7, 1510)])])
+
+    connector._api_get = request
+    now += 1_000_000
+    try:
+        await poll.read(connector._update_balances)
+        if case == 'prior_clock':
+            # A regressed currency requires a full poll, not a wallet-only retry.
+            assert poll.full_poll and not waiter.is_set() and len(reads) == 2
+            now += 1_000_000
+            await connector._update_balances()
+    finally:
+        connector._active_poll_notifier = None
+    assert waiter.is_set() and not connector.balance_faults
+    assert len(reads) == (2 if case == 'echo' else 3)
+    assert connector._wallet_read_metrics.fields(now)['wallet_retry_matches_total'] == int(case == 'echo')
+    if case == 'echo':
+        assert now < deadline
+        assert not admission_balance(connector, asset).covers(1.2, 1)
+
+
+@pytest.mark.asyncio
 async def test_spot_wallet_counters_measure_overlapping_faults_once(monkeypatch, caplog):
     from hummingbot.logger.service_logging import ServiceFormatter
 
@@ -3594,6 +3670,7 @@ async def test_spot_wallet_counters_measure_overlapping_faults_once(monkeypatch,
     assert after['wallet_reads_total'] == 2
     assert after['wallet_fault_reads_total'] == 1
     assert after['wallet_inflight_matches_total'] == 1
+    assert after['wallet_retry_matches_total'] == 0
 
 
 @pytest.mark.asyncio

@@ -642,6 +642,15 @@ signed response must be strictly newer than the last frame and match all
 its amounts. A change and reversal of either availability limit still
 requires a fresh read. This optimization cannot confirm a fill.
 
+If a debit changes during a signed read, the reader still retries. An
+identical WebSocket update during that retry can settle with the retry
+when both signed responses agree with the repeated amounts, including
+frozen cash. The retry must start after the last change and cover the
+latest frame with a strictly newer account time. A pending fill, a cash
+excess or an unresolved sibling prevents this shortcut. The connector
+counts these matches in `wallet_retry_matches_total`, a subset of
+`wallet_inflight_matches_total`. Compare counter deltas within one process.
+
 When WebSocket reports a new USDT currency timestamp first and REST
 disagrees at that same timestamp, check `wallet_overlap_retention` on
 `wallet_signed_dispute`. A true value means the signed account time is
@@ -693,9 +702,13 @@ these delays. Each turn recomputes the quote and runs the normal admission
 checks. Cancellations and fill processing continue throughout.
 
 A completed entry can be handed off in the same cycle as a wallet withdrawal.
-The first replacement batch on that side can include the proven filled levels
-together if no unfilled peer on that side was also stopped. Only those levels
-can skip the remaining 200 ms interval from a previous batch. A stale report
+The first replacement batch on that side can include proven filled levels
+together, even when other levels on the same side were withdrawn. Each
+such peer must match a tracked, acknowledged OPEN maker order with no fills.
+Only completed levels can skip the remaining 200 ms interval from a previous
+batch. In `mm_spot_withdrawal`, `wallet_handoff_levels` counts the price
+levels eligible for this priority. Use order history to verify actual sends.
+A stale report
 requires a match against the current executor, order, session and level.
 Missing or ambiguous evidence keeps ordinary pacing. Wallet verification,
 position handoff, fee checks and same-price backoff still apply.

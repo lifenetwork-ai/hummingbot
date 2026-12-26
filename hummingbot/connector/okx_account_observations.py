@@ -27,6 +27,7 @@ class WalletReadMetrics:
     reads: int = 0
     fault_reads: int = 0
     inflight_matches: int = 0
+    retry_matches: int = 0
     cash_preserving_marks: int = 0
     fixed_hold_marks: int = 0
     fault_ns: int = 0
@@ -41,6 +42,7 @@ class WalletReadMetrics:
         pending_ns = max(0, now_ns - self.started_ns) if self.started_ns is not None else 0
         return dict(wallet_reads_total=self.reads, wallet_fault_reads_total=self.fault_reads,
                     wallet_inflight_matches_total=self.inflight_matches,
+                    wallet_retry_matches_total=self.retry_matches,
                     wallet_cash_preserving_marks_total=self.cash_preserving_marks,
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
                     wallet_fault_ms_total=(self.fault_ns + pending_ns) // 1_000_000)
@@ -753,6 +755,20 @@ def _conflict_amounts(connector, details):
     return amounts
 
 
+def _repeated_signed_allocation(connector, asset, fault, started_ns):
+    """A retry may cover an echo only if the preceding REST row also agrees."""
+    if (connector._fill_confirmation_pending or fault.cash_hold.max_excess
+            or fault.amounts_since_ns is None or started_ns <= fault.amounts_since_ns):
+        return False
+    # The published row omits frozenBal. With identical cash and availability,
+    # the exact signed cash gap also proves the same frozen amount.
+    amounts = dict(fault.private_conflict.amounts)
+    previous = connector.account_balance_observations.get(asset, {})
+    _, gap = _cash_split_and_gap(connector, asset, amounts)
+    return (_available_change(previous, amounts) == 'unchanged'
+            and _cash_gap_match(connector.balance_snapshot, asset, gap) is True)
+
+
 def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms, started_ns):
     """A newer signed envelope can corroborate a Spot freeze without dating a fill."""
     asset = detail['ccy']
@@ -763,15 +779,18 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms, started
     if fault is None:
         return False
     conflict = fault.private_conflict
-    # Carried holds are withdrawal evidence only. The shortcut for matching
-    # in-flight reads still requires the original disputed snapshot.
     hold = fault.cash_hold
     if hold is None:
         return False
     # A Spot USDT valuation can move equity and frozen funds together.
     # Both availability fields must have stayed unchanged throughout.
     mark_only = fault.usdt_mark_only and not connector._fill_confirmation_pending
-    if not hold.exact and not mark_only:
+    if fault.retention_read_ns != connector.balance_snapshot.read_started_ns:
+        # An intervening read invalidates the original shortcut. Require
+        # independent agreement on both signed reads and the latest frame.
+        if not _repeated_signed_allocation(connector, asset, fault, started_ns):
+            return False
+    elif not hold.exact and not mark_only:
         # A residual never qualifies a read already in flight when cash
         # changed. A later request can cover echoes, USDT marks or a sibling
         # freeze only if it proves the latest envelope and all amounts.
@@ -782,8 +801,7 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms, started
             since = fault.allocation_since_ns
         if hold.max_excess or since is None or started_ns <= since:
             return False
-    if (fault.retention_read_ns != connector.balance_snapshot.read_started_ns
-            or conflict.signed_through != connector.balance_snapshot.venue_ms
+    if (conflict.signed_through != connector.balance_snapshot.venue_ms
             or conflict.native_ms != native_ms
             or not snapshot_ms > conflict.event_ms > conflict.signed_through):
         return False
@@ -873,6 +891,8 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
         connector._wallet_read_metrics.settled()
         if matched:
             connector._wallet_read_metrics.inflight_matches += 1
+            if any(f.retention_read_ns != f.retention_snapshot.read_started_ns for f in matching_freezes.values()):
+                connector._wallet_read_metrics.retry_matches += 1
         connector._poll_notifier.settle_wallet_refresh(matched=matched)
     if retry:
         notifier = connector._poll_notifier

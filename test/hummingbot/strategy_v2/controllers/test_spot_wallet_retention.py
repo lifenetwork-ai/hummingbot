@@ -2737,6 +2737,87 @@ async def test_wallet_rebuild_bypasses_only_proven_filled_levels(monkeypatch, ca
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('peer', ['open', 'interval', 'missing', 'partial', 'wrong_price', 'pending_cancel', 'lookup_error'])
+async def test_mixed_wallet_withdrawal_replaces_two_fills_on_first_verified_turn(monkeypatch, caplog, side, peer):
+    """00592 withdrew two filled levels, one working peer and the opposite ladder together."""
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    from hummingbot.strategy_v2.utils.mm_admission import SpotRequotePacing
+
+    state = await ladder(monkeypatch, buys=3, skew=True)
+    c = state.controller
+    now = state.wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    for item in state.levels[6:]:
+        del state.connector.in_flight_orders[item.order.client_order_id]
+    del state.levels[6:]
+    sibling, *filled = [item for item in state.levels if item.order.trade_type == side]
+    for i, item in enumerate(filled):
+        assert fill(item.order, str(i + 1), item.order.amount)
+        item.order.current_state = OrderState.FILLED
+        del state.connector.in_flight_orders[item.order.client_order_id]
+    if peer == 'interval':
+        c._requote = SpotRequotePacing()
+        c._requote.queued(side, now)
+    elif peer == 'missing':
+        del state.connector.in_flight_orders[sibling.order.client_order_id]
+    elif peer == 'partial':
+        assert fill(sibling.order, '3', sibling.order.amount / 2)
+        sibling.order.current_state = OrderState.PARTIALLY_FILLED
+    elif peer == 'wrong_price':
+        sibling.order.price += Decimal('1')
+    elif peer == 'pending_cancel':
+        sibling.order.current_state = OrderState.PENDING_CANCEL
+
+    okx_account_observations.request_wallet_recheck(state.wallet, 'USDT', state.stamp + 200, local_dispute=True)
+    state.sync()
+    if peer == 'lookup_error':
+        c.executors_info = [item.executor.executor_info for item in state.levels]
+        with monkeypatch.context() as patch:
+            def unavailable(*args):
+                raise RuntimeError('order lookup unavailable')
+
+            patch.setattr(c.market_data_provider, 'get_connector_with_fallback', unavailable)
+            stops = c.stop_quote_actions(reason='account_balance_unavailable')
+    else:
+        stops = await state.run()
+    assert len(stops) == 6 and all(isinstance(a, StopExecutorAction) for a in stops)
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+    logged = json.loads(ServiceFormatter('json', {}).format(record))
+    assert logged['wallet_handoff_levels'] == (2 if peer in ('open', 'interval') else 0)
+    assert not c.create_actions_proposal()
+    # A wallet read alone cannot release occupied levels.
+    now += 60_000_000
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+    state.sync()
+    levels = {item.executor.config.level_id for item in filled}
+    assert not levels.intersection(a.executor_config.level_id for a in c.create_actions_proposal())
+    state.connector.in_flight_orders.clear()
+    state.levels.clear()
+    now += 40_000_000
+    actions = await state.run()
+    proposed = [a.executor_config.level_id for a in actions if a.executor_config.side == side]
+    if peer in ('open', 'interval'):
+        assert set(proposed) == levels and len(proposed) == 2
+    else:
+        assert len(proposed) == 1
+    assert sum(a.executor_config.side != side for a in actions) == 1
+    assert not await state.run()
+    assert c._requote.wake_ns == now + SpotRequotePacing.INTERVAL_NS
+    if peer in ('open', 'interval'):
+        # The pacing exception grants no right to send after a new dispute.
+        config = next(a.executor_config for a in actions if a.executor_config.side == side)
+        config.controller_id = c.config.id
+        scope = config.model_dump(mode='json')
+        order = SimpleNamespace(trading_pair=config.trading_pair, trade_type=side,
+                                price=config.entry_price, amount=config.amount)
+        assert c.native_entry_denial(state.connector, order, config.level_id, scope) is None
+        await state.dispute(frame_offset=400, frozenBal='50')
+        assert c.native_entry_denial(state.connector, order, config.level_id, scope) == 'account_balance_unavailable'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('old', [True, False])
 async def test_first_spot_ladder_prefetches_aging_wallet_before_first_ack(monkeypatch, old):
     state = await ladder(monkeypatch, buys=5)

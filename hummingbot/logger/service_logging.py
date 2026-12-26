@@ -59,7 +59,7 @@ class ServiceFormatter(logging.Formatter):
                      "wallet_available_change", "wallet_mark_recheck_reason", "wallet_read_in_flight", "wallet_overlap_retention",
                      "wallet_reads_total", "wallet_fault_reads_total", "wallet_inflight_matches_total", "wallet_fault_ms_total",
                      "wallet_cash_preserving_marks_total", "wallet_fixed_hold_marks_total",
-                     "wallet_wait_ms", "wallet_last_frame_age_ms",
+                     "wallet_wait_ms", "wallet_last_frame_age_ms", "wallet_retry_matches_total", "wallet_handoff_levels",
                      "retention_denial", "retention_detail", "retention_executor", "wallet_fault_cause",
                      "withdrawal_reasons", "withdrawal_stages", "withdrawal_policy",
                      "buy_wait_stage", "sell_wait_stage", "ownership_reason_code", "sqlstate", "connection_invalidated",

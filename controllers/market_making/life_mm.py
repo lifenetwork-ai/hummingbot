@@ -1154,6 +1154,35 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return set()
         return completed
 
+    def _wallet_replacement_levels(self, executors, handoffs, stopped):
+        """Pace a mixed side normally unless every withdrawn peer is provably unfilled."""
+        levels = {}
+        peers = []
+        for row in executors:
+            if row.id in handoffs:
+                levels.setdefault(row.config.side, set()).add(row.config.level_id)
+            elif row.id in stopped:
+                peers.append(row)
+        if peers:
+            connector = None
+            seen = set()
+            for row in peers:
+                side = row.config.side
+                if side not in levels:
+                    continue
+                if connector is None:
+                    connector = self.market_data_provider.get_connector_with_fallback('okx')
+                ids = row.custom_info.get('order_ids')
+                order, _ = self._match_entry(connector, row.config, ids, include_pending=False)
+                if (order is None or ids != [order.client_order_id] or order.client_order_id in seen
+                        or row.config.level_id in levels[side] or order.current_state != OrderState.OPEN
+                        or order.order_type != OrderType.LIMIT_MAKER or order.executed_amount_base
+                        or order.order_fills or row.is_trading or row.filled_amount_quote):
+                    del levels[side]
+                else:
+                    seen.add(order.client_order_id)
+        return {(side, level) for side, entries in levels.items() for level in entries}
+
     def stop_quote_actions(self, *, wait_for_account=False, retention=None, reason=None):
         executors = retention.executors if retention is not None else self.executors_info
         active = {executor.id for executor in executors if executor.is_active}
@@ -1178,6 +1207,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if not self._session_admitted:
             reason = self._session_admission_reason or 'session_not_admitted'
         stages = retention.stages if retention is not None else None
+        handoff_count = None
         if (actions and reason == 'account_balance_unavailable' and self._executor_progress is not None
                 and self.config.connector_name == 'okx'):
             stopped = {action.executor_id for action in actions}
@@ -1195,15 +1225,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         self._requote = SpotRequotePacing()
                     self._requote.withdrawn(row.config, now)
             if handoffs and self._requote is not None and self._requote.rebuilding(now):
-                # Keep the ordinary pacing whenever an unfilled peer on the
-                # same side is also being withdrawn. Never accelerate new depth.
-                paced = {getattr(row.config, 'side', None) for row in executors if row.id in stopped}
-                self._requote.filled_levels((row.config.side, row.config.level_id) for row in executors
-                                            if row.id in handoffs and row.config.side not in paced)
+                try:
+                    levels = self._wallet_replacement_levels(executors, handoffs, stopped)
+                except Exception:
+                    # Never interrupt a stop if optional pacing evidence is unavailable.
+                    levels = set()
+                self._requote.filled_levels(levels)
+                handoff_count = len(levels)
         observe_spot_withdrawals(
             self.config, executors, actions, reason,
             withdrawals=retention.withdrawals if retention is not None else None,
-            stages=stages,
+            stages=stages, wallet_handoff_levels=handoff_count,
             policy_reasons=retention.policy_reasons if retention is not None else None,
             retention_denial=self.processed_data.get('retention_denial') if reason == 'account_balance_unavailable' else None,
             retention_detail=self.processed_data.get('retention_detail') if reason == 'account_balance_unavailable' else None,
@@ -1981,6 +2013,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         self._quote_reason('wallet_requote_wait', config.side, level_id=config.level_id)
                     else:
                         ready.append(action)
+                # Give completed levels the first batch. An ordinary peer
+                # still consumes a paced turn, even if it is closer to mid.
+                if self._inventory_floor is None:
+                    ready.sort(key=lambda a: not self._requote.is_handoff(a.executor_config))
                 actions = ready
             first_limit = self._prioritize_missing_sides(connector, actions, budget.allocation) if budget.fit_spot else None
             accepted = []

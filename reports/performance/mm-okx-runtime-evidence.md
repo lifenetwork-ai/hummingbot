@@ -1814,3 +1814,35 @@ Two local checks isolate avoidable work.
 These tests measure local work and scheduling. Compare proposal counts,
 time to first proposal and time from first proposal to durable OPEN on a
 new revision before estimating the effect on Demo coverage.
+
+## Mixed Spot withdrawals and wallet retries on 00592-r6z
+
+In the 30 minutes ending at 17:03:58 UTC on 2026-12-26, the overview
+reported 1,662.9 s of two-sided eligible quotes, 1,667.6 s eligible and
+132.4 s unverified. Conservative coverage was 92.38% against a 99% goal.
+The warning log contained 742 wallet recheck events, 12 withdrawals at
+the dispute deadline and five at signed read expiry. Several events can
+share a read. The 742 events do not establish the number of REST calls.
+
+At 16:36:06.947 UTC the controller withdrew six entries together. Two
+BUYs were in fill handoff. The trace for one BUY reached checkpoint
+commit at 218 ms, first proposal at 493 ms, send at 868 ms and durable
+OPEN at 1,063 ms from the full-fill marker. Proposal checks recorded
+`wallet_requote_wait`, `account_balance_unavailable` and
+`spot_outflow_reconciling`. Those observations cannot assign the entire
+275 ms from checkpoint to proposal to any one cause.
+
+The regression cases use synthetic amounts and controlled clocks. The
+baseline is `89b368dc4`. Both sides use the same criteria.
+
+| Replay | Baseline | Required and observed locally |
+| --- | --- | --- |
+| Two completed levels and one open peer on a side, wallet and publication ready at 100 ms | Only an ordinary level proposed, or no proposal during an existing pacing interval | Both completed levels in the first eligible batch. A fresh dispute still blocks the native send check |
+| Two debits followed by a repeated allocation at offsets 0, 88 and 197 ms, with identical signed amounts | Third read ends at 330 ms | Second read ends at 220 ms, within the original 300 ms deadline |
+
+The second case follows the timing of the burst at 16:37:04.952 UTC.
+The log lacks exact private and signed amounts, so it cannot establish
+whether that particular retry qualified. For the next matched window,
+compare `wallet_retry_matches_total` deltas, deadline withdrawals and
+`wallet_handoff_levels` with linked replacement proposals and durable
+OPENs. Measure the full window again before attributing a coverage change.

@@ -413,7 +413,7 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
 
 def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, stages=None, retention_denial=None,
                              retention_detail=None, retention_executor=None, wallet_fault_cause=None, policy_reasons=None,
-                             wallet_wait_ms=None, wallet_last_frame_age_ms=None):
+                             wallet_wait_ms=None, wallet_last_frame_age_ms=None, wallet_handoff_levels=None):
     """Correlate a withdrawal decision with quote traces, never an exchange ACK."""
     if not actions or config.connector_name != 'okx' or not config.runtime_config_managed:
         return
@@ -452,7 +452,7 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
             extra=dict(event='mm_spot_withdrawal', reason_code=reason, order_count=len(selected),
                        scope='selected_executors' if withdrawals is not None and not retention_denial else 'controller',
                        retention_denial=retention_denial, retention_detail=retention_detail, retention_executor=retention_executor,
-                       wallet_fault_cause=wallet_fault_cause,
+                       wallet_fault_cause=wallet_fault_cause, wallet_handoff_levels=wallet_handoff_levels,
                        wallet_wait_ms=wallet_wait_ms, wallet_last_frame_age_ms=wallet_last_frame_age_ms,
                        withdrawal_reasons=','.join(causes) or None,
                        withdrawal_policy=','.join(policy_reasons.get(key, 'other') for key in refs) if policy_reasons else None,
