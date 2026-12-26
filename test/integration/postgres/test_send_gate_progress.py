@@ -13,7 +13,7 @@ from test.integration.postgres.test_ownership import (
     owned as owned_fixture,
     seed_sent_attempt,
 )
-from test.integration.postgres.test_performance import queries
+from test.integration.postgres.test_performance import queries, report
 from test.integration.postgres.test_submission_admission_fairness import native as native_fixture, wait_for_sql_barrier
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -115,6 +115,79 @@ def test_final_authority_reads_reduction_mode_without_market_templates(native):
             native.owner._check_mm_authority(row, (native.session.id, native.session.generation))
 
     native.loop.run_until_complete(exercise())
+
+
+@pytest.mark.parametrize('field,reads', [('recovery_state', 2), ('mm_session', 3)])
+def test_submission_authority_bounds_large_checkpoint_reads(native, field, reads):
+    """Compare buffer visits with one detoast of the same out-of-line JSONB value."""
+    state = dict(halt=False, halt_kind=None, reason='true', shutdown_incomplete=False,
+                 pending_mutations=[{'id': 'pending'}], listing_bootstrap={'phase': 'active'})
+    statement, params = native.owner._owner_read_statement(
+        include_pending=True, order_authority=True, send_order_id='prepared', pooled=True)
+
+    def buffers(db, sql, args):
+        plan = db.execute(text('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql), args).scalar_one()[0]['Plan']
+        return plan['Shared Hit Blocks'] + plan['Shared Read Blocks']
+
+    with native.engine.begin() as db:
+        db.execute(update(BotState).values(recovery_state=state))
+        small = buffers(db, statement.text, params)
+        before = db.execute(statement, params).mappings().one()
+        assert before['recovery_state'] == state
+        path = '{history}' if field == 'recovery_state' else '{catalogue,history}'
+        db.execute(text(f"""
+            UPDATE bot_state SET {field} = jsonb_set({field}, :path,
+                (SELECT to_jsonb(string_agg(md5(i::text), '')) FROM generate_series(1, 8192) i))
+        """), {'path': path})
+        after = db.execute(statement, params).mappings().one()
+        assert after[field] == before[field]
+        single = buffers(db, f'SELECT jsonb_typeof({field}) FROM bot_state', {})
+        large = buffers(db, statement.text, params)
+        report(f'authority-{field}', dict(small=small, large=large, single=single))
+        assert db.scalar(text(f'SELECT pg_column_size({field}) FROM bot_state')) > 256 * 1024
+        assert large - small <= reads * single, (small, large, single)
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_spot_marker_does_not_force_wallet_sweep_before_transport(native, monkeypatch, side):
+    market, owner = native.market, native.owner
+    market._time_synchronizer.add_time_offset_ms_sample(market._time_synchronizer.time_offset_ms)
+    marker, venue = owner._record_send_attempt, native.transport.call.side_effect
+    observations = []
+
+    def observe():
+        order = market.in_flight_orders['poll-boundary']
+        market._poll_notifier.last_full_started = time.monotonic()
+        observations.append((market._can_poll_order_status(order), market.can_refresh_wallet_only()))
+
+    async def record(*args):
+        await marker(*args)
+        # The marker is durable, but the final admission check can still block I/O.
+        observe()
+        order = market.in_flight_orders['poll-boundary']
+        with monkeypatch.context() as patcher:
+            patcher.setattr(order, '_okx_poll_after_submission', True, raising=False)
+            observe()
+        with monkeypatch.context() as patcher:
+            patcher.setattr(order, '_send_marker_task', None)
+            observe()
+
+    async def dispatch(request):
+        observe()
+        return await venue(request)
+
+    async def run():
+        with session_order_scope(native.session.id, native.session.generation):
+            await market._create_order(side, 'poll-boundary', 'LIFE-USDT', Decimal('1'),
+                                       OrderType.LIMIT_MAKER, Decimal('10'))
+
+    monkeypatch.setattr(owner, '_record_send_attempt', record)
+    native.transport.call.side_effect = dispatch
+    native.loop.run_until_complete(run())
+    # An explicit recovery poll, an unproven marker task and actual transport
+    # must all keep the ordinary urgent order check.
+    assert observations == [(False, True), (True, False), (True, False), (True, False)]
+    native.transport.call.assert_awaited_once()
 
 
 def test_duplicate_native_tracking_does_not_queue_a_recorder_write(native):

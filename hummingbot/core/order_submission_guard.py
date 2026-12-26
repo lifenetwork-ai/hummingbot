@@ -243,17 +243,26 @@ def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notion
         return None
 
 
-def _spot_create_task(connector, order, session_id, generation):
-    owner = _spot_retention_owner(connector, session_id, generation)
-    if owner is None:
-        return None, None
+def _spot_create_task(owner, connector, order):
     identity = order.client_order_id
     task = owner._submission_order_tasks.get(id(order))
     if (task is None or task.done() or task.cancelling() or identity in owner.cleanup_intents
             or getattr(order, '_local_submission_in_progress', False) is not True
+            or getattr(order, '_okx_poll_after_submission', False)
             or connector.in_flight_orders.get(identity) is not order or not order.is_pending_create or not no_ack_or_fill(order)):
-        return None, None
-    return owner, task
+        return None
+    return task
+
+
+def recording_spot_send(connector, order):
+    """Scheduling only. A live local marker write precedes the transport call."""
+    owner = _guard
+    if (owner is None or connector.name != 'okx' or owner.lost or owner.connectors.get('okx') is not connector
+            or order.client_order_id not in owner.active_intents):
+        return False
+    task = _spot_create_task(owner, connector, order)
+    return (task is not None and getattr(order, '_send_marker_task', None) is task
+            and task in owner.submission_tasks and task not in owner.transport_tasks)
 
 
 def matches_quote_scope(order, entry, scope):
@@ -268,8 +277,8 @@ SPOT_ACK_STAGES = ('awaiting_ack', 'recording_ack')
 def spot_create_stage(connector, order, session_id, generation, *, entry=None):
     """Current task evidence for retention only. A durable marker alone proves no stage."""
     scope = (session_id, generation)
-    owner, task = _spot_create_task(connector, order, *scope)
-    if owner is None or getattr(order, '_okx_poll_after_submission', False):
+    owner = _spot_retention_owner(connector, *scope)
+    if owner is None or (task := _spot_create_task(owner, connector, order)) is None:
         return None
     identity = order.client_order_id
     active = identity in owner.active_intents

@@ -1607,3 +1607,39 @@ This verifies stream continuity and the conditional coverage target for
 one Demo window. It leaves the healthy latency subset, cross-restart
 timings, recovery under uncertainty and matched before/after measurements
 open.
+
+## Local follow-up to 00584-kgs
+
+On PostgreSQL 14, compare the pooled final authority query at `5c0f4419c`
+with the grouped JSONB projection. Both versions returned the same fields
+and values apart from the database clock. Each pair used the same row and
+connection, alternating execution order. After two warm-up pairs, collect
+40 pairs with `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON)`.
+The extra history is a synthetic string in `recovery_state.history`.
+
+| Added history | Median server execution before / after (ms) | Median shared block visits before / after |
+| --- | ---: | ---: |
+| None | 0.370 / 0.341 | 15 / 11 |
+| 8 KiB | 0.375 / 0.317 | 36 / 17 |
+| 64 KiB | 0.627 / 0.405 | 92 / 33 |
+| 256 KiB | 1.016 / 0.477 | 253 / 79 |
+
+Other integration tests ran on the same host. These measurements exclude
+network, writer queue and commit time. The regression test in
+`test_send_gate_progress.py` bounds block visits for both checkpoint and
+session history relative to a single read of the same value.
+
+In the Spot wallet race test, a signed read that covered the queued
+refresh reduced balance calls from two to one. A concurrent fill still
+required a second call, down from three. Stale replies and newer disputes
+also required another read. Both BUY and SELL deferred the status poll
+during the local send-marker write and allowed it at transport entry.
+
+With six prepared Spot orders and a simulated 75 ms balance endpoint,
+the connector shared one signed read for a repeated wallet update (last
+dispatch at 105 ms). A new freeze required two reads (last dispatch at
+194 ms). All six orders received durable ACKs in each run. These are
+individual local runs with a simulated venue.
+
+The contribution of these races to Demo warnings and dispatch latency
+still needs a matched post-deploy window.

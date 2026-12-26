@@ -3083,6 +3083,66 @@ async def test_wallet_poll_reuses_signed_read_before_poll_loop_runs(case):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('history', [False, True])
+@pytest.mark.parametrize('case', ['covered', 'stale', 'fill', 'new_dispute'])
+async def test_spot_wallet_poll_queued_behind_signed_read_rechecks_wakeup(monkeypatch, case, history):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    row = cash('USDT', 10, 1000)
+    await read_wallet(connector, 1100, row)
+    notifier = connector._active_poll_notifier = connector._poll_notifier
+    sweep_done, history_done = asyncio.Event(), asyncio.Event()
+    if history:
+        async def full_read(**kwargs):
+            sweep_done.set()
+            return dict(code='0', data=[dict(uTime='1150', details=[row])])
+
+        connector._api_get = full_read
+        connector._update_time_synchronizer = AsyncMock()
+        connector._update_order_status = history_done.wait
+        poll = asyncio.create_task(connector._status_polling_loop_fetch_updates())
+        await asyncio.wait_for(sweep_done.wait(), 1)
+    await private_account_update(connector, dict(uTime='1200', details=[dict(row, availBal='7', availEq='7')]))
+    assert notifier.refresh.is_set() and notifier.wallet_refresh
+    entered, queued, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+    acquire = connector._balance_read_lock.acquire
+
+    async def observe_queue():
+        if connector._balance_read_lock.locked():
+            queued.set()
+        return await acquire()
+
+    async def request(**kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+        stamp = '1150' if case == 'stale' and len(calls) == 1 else '1400'
+        return dict(code='0', data=[dict(uTime=stamp, details=[row])])
+
+    connector._api_get = request
+    monkeypatch.setattr(connector._balance_read_lock, 'acquire', observe_queue)
+    independent = asyncio.create_task(connector._update_balances())
+    if not history:
+        poll = asyncio.create_task(connector._status_polling_loop_fetch_updates(confirmation_only=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(queued.wait(), 1)
+        assert not poll.done()
+        if case == 'fill':
+            connector.request_fill_confirmation(1)
+        elif case == 'new_dispute':
+            await private_account_update(connector, dict(uTime='1300', details=[dict(row, availBal='6', availEq='6')]))
+    finally:
+        release.set()
+        history_done.set()
+        await asyncio.wait_for(asyncio.gather(independent, poll), 2)
+    assert len(calls) == (1 if case == 'covered' else 2)
+    assert not connector.balance_faults and not notifier.refresh.is_set()
+    assert not connector._fill_confirmation_pending
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('followup', ['wallet', 'fill', 'none'])
 async def test_settled_wallet_wakeup_during_history_does_not_repeat_signed_read(monkeypatch, followup):
     poll = OkxExchange('', '', '', trading_pairs=[], trading_required=False)._poll_notifier

@@ -132,7 +132,23 @@ class OKXAccountPoll(asyncio.Event):
             super().set()
         return not pending
 
-    async def read(self, confirm, *other_reads):
+    async def _queued_wallet_read(self, confirm, wallet_lock):
+        # Keep the wakeup visible until a concurrent signed Spot read has
+        # settled. Only settle_wallet_refresh can clear a covered wallet
+        # request. New disputes, stale replies and fills still require I/O.
+        async with wallet_lock:
+            if not self.refresh.is_set():
+                return
+            self.refresh.clear()
+        await confirm()
+
+    def _confirmation(self, confirm, wallet_lock):
+        if wallet_lock is not None and self._wallet_only_refresh and self.refresh.is_set():
+            return self._queued_wallet_read(confirm, wallet_lock)
+        self.refresh.clear()
+        return confirm()
+
+    async def read(self, confirm, *other_reads, wallet_lock=None):
         if not other_reads:
             while True:
                 if self._wallet_only_refresh and self.wallet_refresh and self.refresh.is_set():
@@ -141,8 +157,7 @@ class OKXAccountPoll(asyncio.Event):
                     await asyncio.sleep(0)
                     if not self.refresh.is_set():
                         return  # An independent signed read settled this wakeup.
-                self.refresh.clear()
-                await confirm()
+                await self._confirmation(confirm, wallet_lock)
                 if not self.refresh.is_set():
                     return
 
@@ -153,8 +168,10 @@ class OKXAccountPoll(asyncio.Event):
         confirmation = requested = None
         try:
             while True:
-                self.refresh.clear()
-                confirmation = asyncio.create_task(confirm())
+                # The first full sweep is mandatory, even if a wallet read
+                # is already in flight. Only its wallet follow-ups can merge.
+                followup_lock = wallet_lock if confirmation is not None else None
+                confirmation = asyncio.create_task(self._confirmation(confirm, followup_lock))
                 await asyncio.wait((account, confirmation), return_when=asyncio.FIRST_COMPLETED)
                 if account.done():
                     await account
@@ -267,6 +284,18 @@ class OKXAccountPolling:
         poll.prefetched_read_ns = start
         poll.request_refresh(active=self._active_poll_notifier is poll, wallet=True)
         return interval / 1e9
+
+    def _can_poll_order_status(self, order):
+        if not super()._can_poll_order_status(order):
+            return False
+        if getattr(order, '_send_marker_task', None) is None:
+            return True
+        from hummingbot.core.order_submission_guard import recording_spot_send
+
+        # sent_intents also protects an in-flight journal write against a
+        # lost commit reply. Only defer the GET while that exact task still
+        # has to pass its final check. Both wallet and status polls use this.
+        return not recording_spot_send(self, order)
 
     def can_refresh_wallet_only(self, *, unchanged_available=False):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""
@@ -499,4 +528,4 @@ class OKXAccountPolling:
             else:
                 # The first authenticated reads need a synchronized clock.
                 await self._update_time_synchronizer()
-        await notifier.read(confirm, *other_reads)
+        await notifier.read(confirm, *other_reads, wallet_lock=self._balance_read_lock if self.name == 'okx' else None)

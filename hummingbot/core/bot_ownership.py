@@ -490,28 +490,29 @@ class BotOwnership:
             pg_backend_pid() AS backend_pid,
             EXTRACT(EPOCH FROM clock_timestamp()) AS database_now""".strip()
         if order_authority:
-            # Leave checkpoint history and profile definitions in PostgreSQL.
+            # Extract all risk fields together. Separate -> expressions each
+            # fetch and decompress the whole out-of-line checkpoint. Preserve
+            # JSON types and the original fallback for non-object state.
             columns += """,
-                CASE WHEN jsonb_typeof(b.recovery_state) = 'object' THEN jsonb_build_object(
-                    'halt', b.recovery_state->'halt', 'halt_kind', b.recovery_state->'halt_kind',
-                    'reason', b.recovery_state->'reason',
-                    'shutdown_incomplete', b.recovery_state->'shutdown_incomplete',
-                    'pending_mutations', b.recovery_state->'pending_mutations',
-                    'listing_bootstrap', b.recovery_state->'listing_bootstrap'
+                CASE WHEN jsonb_typeof(b.recovery_state) = 'object' THEN (
+                    SELECT to_jsonb(r) FROM jsonb_to_record(b.recovery_state) AS r(
+                        halt jsonb, halt_kind jsonb, reason jsonb, shutdown_incomplete jsonb,
+                        pending_mutations jsonb, listing_bootstrap jsonb)
                 ) ELSE b.recovery_state END AS recovery_state,
-                CASE WHEN jsonb_typeof(b.mm_session->'catalogue') = 'object' THEN
-                    jsonb_set(b.mm_session - ARRAY['anchors', 'config_hash'], '{catalogue}',
-                        jsonb_build_object('allow_until_stopped', b.mm_session->'catalogue'->'allow_until_stopped',
+                CASE WHEN jsonb_typeof(b.mm_session->'catalogue') = 'object' THEN (
+                    SELECT jsonb_set(b.mm_session - ARRAY['anchors', 'config_hash'], '{catalogue}',
+                        jsonb_build_object('allow_until_stopped', c.allow_until_stopped,
                                            'markets', CASE
-                              WHEN jsonb_typeof(b.mm_session->'catalogue'->'markets') = 'object' THEN (
+                              WHEN jsonb_typeof(c.markets) = 'object' THEN (
                                   SELECT COALESCE(jsonb_object_agg(m.key, jsonb_build_object(
                                       'inventory_reduction', CASE WHEN jsonb_typeof(m.value->'inventory_reduction') = 'object'
                                           THEN jsonb_build_object('mode', m.value->'inventory_reduction'->'mode')
                                           ELSE m.value->'inventory_reduction' END)), '{}'::jsonb)
-                                  FROM jsonb_each(b.mm_session->'catalogue'->'markets') m
+                                  FROM jsonb_each(c.markets) m
                                   WHERE jsonb_typeof(m.value) = 'object')
-                              ELSE b.mm_session->'catalogue'->'markets' END))
-                ELSE b.mm_session END AS mm_session"""
+                              ELSE c.markets END))
+                    FROM jsonb_to_record(b.mm_session->'catalogue') AS c(allow_until_stopped jsonb, markets jsonb)
+                ) ELSE b.mm_session END AS mm_session"""
         elif not identity_only:
             columns += ", b.recovery_state, b.mm_session"
         parameters = {"bot_id": self.store.bot_id, "owner": self.owner_uuid, "generation": self.generation,

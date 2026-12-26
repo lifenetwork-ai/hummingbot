@@ -170,7 +170,7 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
             release.set()
             await asyncio.sleep(0)
             assert not native.recorder.order_writes.locked() and not owner.sent_intents
-            await poll.read(market._update_balances)
+            await market._status_polling_loop_fetch_updates(confirmation_only=True)
             await asyncio.gather(*tasks)
         finally:
             market._active_poll_notifier = None
@@ -322,7 +322,7 @@ def test_sell_dispatch_during_wallet_refresh_intent_and_cancel_ack(native, monke
                 if wallet != 'stable':
                     await target_waiting.wait()
                     assert not queued_send.is_set()
-                    await poll.read(market._update_balances)
+                    await market._status_polling_loop_fetch_updates(confirmation_only=True)
                 await asyncio.gather(*tasks)
                 if schedule == 'clear':
                     await submit('sibling')
