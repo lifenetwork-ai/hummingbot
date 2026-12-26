@@ -39,6 +39,7 @@ from hummingbot.core.order_submission_guard import (
     spot_create_stage,
 )
 from hummingbot.core.position_scope import validate_initial_positions
+from hummingbot.core.submission_admission import MAX_READY_SENDS
 from hummingbot.core.uncertain_order_reservations import retained_sell_debit, spot_cash_debit
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
@@ -295,6 +296,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._executor_progress = asyncio.Event() if config.runtime_config_managed and config.mm_session_id else None
         self._wallet_confirmations = ()
         self._requote: Optional[SpotRequotePacing] = None
+        self._spot_depth_batch: Optional[set[str]] = None
         self._spot_entries = None
         self._spot_retention_entries = None
         self._quote_retention_deadline_ns = None
@@ -1104,6 +1106,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if executor_actions and self.config.connector_name == 'okx':
             sides = {action.executor_config.side for action in executor_actions if isinstance(action, CreateExecutorAction)}
             if sides:
+                if self.spot_depth_waiting:
+                    self._spot_depth_batch = {a.executor_config.id for a in executor_actions
+                                              if isinstance(a, CreateExecutorAction)}
                 if self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns()):
                     for side in sides:
                         self._requote.queued(side, now)
@@ -1217,6 +1222,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if stopped_handoffs := handoffs & stopped:
                 stopped.difference_update(stopped_handoffs)
                 stages = {**(stages or {}), **dict.fromkeys(stopped_handoffs, 'fill_handoff')}
+            # A wallet check can expire a whole side outside ordinary
+            # rolling refresh. Only pace the rebuild, never the withdrawal.
+            if retention is not None and sum(retention.withdrawals.get(key) == 'quote_refresh'
+                                             for key in stopped) >= MAX_READY_SENDS:
+                self._spot_depth_batch = set()
             now = time.monotonic_ns()
             for row in executors:
                 if row.id in stopped and (retention is None or retention.withdrawals.get(row.id) in (
@@ -2036,7 +2046,15 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if config is not action.executor_config:
                     action = action.model_copy(update={'executor_config': config})
                 accepted.append(action)
-                self._quote_diagnostics['proposed'][config.side.name] += 1
+            # Wallet recovery already stages one level per side and
+            # explicitly prioritizes the first verified fill handoff.
+            if self.spot_depth_waiting and accepted:
+                if rebuilding:
+                    self._spot_depth_batch = None
+                else:
+                    accepted = self._stage_spot_depth(connector, accepted)
+            for action in accepted:
+                self._quote_diagnostics['proposed'][action.executor_config.side.name] += 1
             if self.config.connector_name == "okx":
                 observe_spot_quote_proposals(accepted)
             return accepted
@@ -2046,6 +2064,50 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._quote_reason('account_balance_unavailable' if str(error) == 'account_balance_unavailable'
                                else 'proposal_evaluation_unavailable')
             return []
+
+    @property
+    def spot_depth_waiting(self):
+        return self._spot_depth_batch is not None
+
+    def _stage_spot_depth(self, connector, actions):
+        """Rebuild deferred levels from fresh inputs as the last batch opens."""
+        progressed = False
+        pending = {TradeType.BUY: 0, TradeType.SELL: 0}
+        for row in self.executors_info:
+            if not row.is_active or row.status == RunnableStatus.SHUTTING_DOWN:
+                continue
+            ids = (row.custom_info or {}).get('order_ids')
+            # The report immediately after executor creation can precede
+            # place_open_order. Count that turn too, before a tracker ID exists.
+            if self._acknowledged_entry(connector, row.config, ids) is None:
+                pending[row.config.side] += 1
+            elif row.id in self._spot_depth_batch:
+                progressed = True
+        room = max(0, MAX_READY_SENDS - sum(pending.values()))
+        # A stalled side cannot monopolize the writer. Allow the other
+        # side one entry even if the previous burst filled every slot.
+        if not room and any(not pending[a.executor_config.side] for a in actions):
+            room = 1
+
+        # With progress from this batch, a short tail fits in one writer
+        # plus a ready burst. Avoid another report just for the last level.
+        if len(actions) <= room or (progressed and not self._stops_requested and len(actions) <= MAX_READY_SENDS + 1):
+            # A partial cancellation report can precede the rest of the withdrawal.
+            if not self._stops_requested:
+                self._spot_depth_batch = None
+            return actions
+
+        def turn(action):
+            side = action.executor_config.side
+            pending[side] += 1
+            return pending[side]
+
+        # Stable round robin, keeping the controller's priority within each side.
+        actions.sort(key=turn)
+        for action in actions[room:]:
+            entry = action.executor_config
+            self._quote_reason('proposal_pending_confirmation', entry.side, level_id=entry.level_id)
+        return actions[:room]
 
     def _prioritize_missing_sides(self, connector, actions, remaining):
         """Keep retiring orders reserved and give each missing side a viable first level."""

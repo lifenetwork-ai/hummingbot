@@ -782,6 +782,19 @@ the same wallet deadline. A late fill still triggers a check of the entire
 affected side. Invalid timestamps or a session mismatch still invalidate the
 whole retention plan.
 
+When a wallet recheck withdraws at least four levels for `quote_refresh`
+together, the controller initially allows four outstanding entries across
+both sides. If all slots belong to one side, the other can submit one eligible
+entry. An entry without a tracker ID still occupies a slot. Acknowledgments
+request a coalesced executor report. Once all withdrawals retire and a
+current batch entry is confirmed open, the controller can submit the final
+five or fewer levels together. Each turn recomputes deferred levels and
+rechecks funds and prices. The dashboard reports
+`proposal_pending_confirmation` while levels wait. This can restore the first
+quote sooner at the cost of a longer full rebuild. Normal startup retains
+batch submission. The separate wallet withdrawal pacing and verified fill
+handoff rules above take precedence.
+
 An executor may finish before its last running report is replaced. During
 that gap, an exact zero-fill cancellation or rejection for the reported order
 lets funded peers remain in place. The controller still reserves the retired

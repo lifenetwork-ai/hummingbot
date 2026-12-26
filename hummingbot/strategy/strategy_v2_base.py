@@ -839,6 +839,12 @@ class StrategyV2Base(StrategyPyBase):
         if executor.is_closed:
             self._queue_managed_executor_report(executor, immediate=immediate)
 
+    def notify_executor_entry_created(self, executor):
+        """Coalesce ACKs only while the controller has outstanding depth to propose."""
+        controller = self.controllers.get(executor.config.controller_id)
+        if getattr(controller, 'spot_depth_waiting', False) is True:
+            self._queue_managed_executor_report(executor)
+
     def notify_executor_entry_filled(self, executor):
         """Expose a proven full entry promptly; the controller still owns handoff."""
         if (executor.is_active and getattr(executor, '_is_managed_maker_entry', False)

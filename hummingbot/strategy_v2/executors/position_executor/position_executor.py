@@ -848,7 +848,12 @@ class PositionExecutor(ExecutorBase):
         This method is responsible for processing the order created event. Here we will update the TrackedOrder with the
         order_id.
         """
-        self.update_tracked_orders_with_order_id(event.order_id)
+        tracked = self.update_tracked_orders_with_order_id(event.order_id)
+        if (tracked is not None and tracked is self._open_order and tracked.order is not None
+                and self.config.connector_name == 'okx' and self.config.mm_session_id):
+            notify = getattr(self._strategy, 'notify_executor_entry_created', None)
+            if callable(notify):
+                notify(self)
 
     def process_order_filled_event(self, _, market, event: OrderFilledEvent):
         """Retain fills from this executor's entry while it can still be live."""
