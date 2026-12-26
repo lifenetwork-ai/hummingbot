@@ -107,6 +107,7 @@ _QUOTE_REJECTION_CODES = {
 }
 _QUOTE_HANDOFF_TIMINGS = frozenset({
     'base_wait_at_ns', 'quote_wait_at_ns',
+    'shutdown_account_wait_at_ns', 'shutdown_account_ready_at_ns', 'session_deferred_at_ns', 'report_deferred_at_ns',
     'fill_report_at_ns', 'account_wait_at_ns', 'account_ready_at_ns', 'handoff_requested_at_ns',
     'checkpoint_started_at_ns', 'checkpoint_committed_at_ns', 'release_report_at_ns', 'first_proposal_at_ns',
 })
@@ -553,6 +554,19 @@ def observe_spot_quote_entry_stage(executor, field):
                 observe_spot_quote_handoff(executor.config, field, ids[0])
         except Exception:
             pass
+
+
+def observe_spot_account_deferral(executors, *, report_pending, session_blocked):
+    """Attribute a blocked notification only to the exact fills already waiting for cash."""
+    tracer = _ACTIVE
+    if tracer is None or not tracer._quote_fills:
+        return
+    for executor in executors:
+        if getattr(executor, '_waiting_for_entry_balance', False) is True:
+            if report_pending:
+                observe_spot_quote_entry_stage(executor, 'report_deferred_at_ns')
+            if session_blocked:
+                observe_spot_quote_entry_stage(executor, 'session_deferred_at_ns')
 
 
 def observe_spot_quote_report(executors, held_ids):

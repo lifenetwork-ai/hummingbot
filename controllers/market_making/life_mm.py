@@ -314,6 +314,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._account_ready = config.connector_name == "okx"
         self._session_admitted = config.mm_session_id is None
         self._session_admission_reason = None
+        self._deferred_account_event: Optional[asyncio.Event] = None
         self._startup_retry = None
         self._startup_stage = "not_started"
         self._startup_retry_sleep = asyncio.sleep
@@ -591,11 +592,23 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def admit_session(self, session_id, generation):
         if (session_id, generation) != (self.config.mm_session_id, self.config.mm_generation):
             raise ValueError("Session admission identity changed")
-        if (not self._session_admitted and self._executor_progress is not None
-                and self.executors_update_event.is_set()):
-            self._executor_progress.set()
+        resumed = not self._session_admitted
         self._session_admitted = True
         self._session_admission_reason = None
+        if resumed:
+            self.resume_entry_account_progress()
+            if self._executor_progress is not None and self.executors_update_event.is_set():
+                self._executor_progress.set()
+
+    def defer_entry_account_progress(self, event):
+        # Keep only the wakeup. Account values and fill evidence can change
+        # while a report is pending or the session has lost admission.
+        self._deferred_account_event = event
+
+    def resume_entry_account_progress(self):
+        if self._session_admitted and self._deferred_account_event is not None:
+            event, self._deferred_account_event = self._deferred_account_event, None
+            event.set()
 
     @property
     def session_admitted(self):

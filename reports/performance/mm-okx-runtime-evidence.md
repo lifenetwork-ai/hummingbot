@@ -1756,3 +1756,33 @@ After deployment, measure the increase in `wallet_fixed_hold_marks_total`
 within each connector lifetime. It is a subset of
 `wallet_cash_preserving_marks_total`. Group remaining mark rechecks by
 `wallet_mark_recheck_reason` before attributing any change in coverage.
+
+## Spot fills during withdrawal on 00589-746
+
+On 2026-12-26 around 13:55–13:56 UTC, four slow SELL replacements
+coincided with withdrawal of the filled order. Three took 960, 975
+and 1,999 ms from fill to the start of checkpointing. The last of
+these spent 37 ms in the checkpoint itself. The fourth reached the
+checkpoint in 22 ms and later encountered quote and retry waits.
+This sample alone cannot prove that an account notification was lost.
+
+The local replay at `7f8f7ee2c` filled an order during cancellation,
+waited for the executor to request account evidence, published the
+wallet update while blocked, then reopened the gate after 25 ms.
+The stream stayed quiet. The executor interval was one second.
+These single runs measure milliseconds from entering the account wait
+to executor closure. They exclude checkpoint commit and exchange ACK.
+
+| Scenario | SELL before | SELL after | BUY before | BUY after |
+| --- | ---: | ---: | ---: | ---: |
+| Report awaiting checkpoint | 1,001 | 30 | 1,006 | 30 |
+| Session temporarily revoked | 1,005 | 30 | 1,006 | 32 |
+| Wallet arrives after 1,080 ms during report wait | 2,007 | 1,116 | 2,008 | 1,113 |
+
+The regression test `test_fill_during_withdrawal_rechecks_wallet_when_gates_reopen`
+parks both clocks for 60 seconds and requires a fresh proposal after
+exactly one position checkpoint. It covers both Spot and Perpetual.
+On the next deployment compare `shutdown_account_recheck` with
+fill-to-checkpoint time for the same order. Separate fills with
+`report_deferred_at_ns` or `session_deferred_at_ns` from waits with
+no observed deferral. Keep post-checkpoint delays separate.

@@ -13,14 +13,16 @@ from test.hummingbot.strategy_v2.controllers.test_filled_entry_handoff import ac
 from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill, observe_account, setup_lifecycle
 from threading import Event
 from types import MethodType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.core import engine_diagnostics
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.engine_diagnostics import EngineDiagnostics
+from hummingbot.core.operational_warnings import PositionCheckpointPending
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -36,10 +38,10 @@ async def eventually(predicate, *, timeout=1):
 
 
 @asynccontextmanager
-async def replay(monkeypatch, side, *, state=None, peers=None):
+async def replay(monkeypatch, side, *, state=None, peers=None, connector_name='okx'):
     if state is None:
         state = await setup_lifecycle(
-            monkeypatch, 'okx', side, initial=(2000, 0), executor_refresh_time=60,
+            monkeypatch, connector_name, side, initial=(2000, 0), executor_refresh_time=60,
             runtime_config_managed=True, mm_session_id='offline-replay', mm_generation=1)
     controller, strategy, executor = state.controller, state.strategy, state.executor
     # Cloud's enabled spread policy seeds configured-price maker entries. The
@@ -114,7 +116,8 @@ async def replay(monkeypatch, side, *, state=None, peers=None):
     strategy.update_executors_info()
     tasks = [asyncio.create_task(controller.control_loop()), asyncio.create_task(executor.control_loop()),
              asyncio.create_task(strategy.listen_to_executor_actions()),
-             asyncio.create_task(strategy._watch_entry_account_progress('okx', state.connector, state.account_event))]
+             asyncio.create_task(strategy._watch_entry_account_progress(
+                 controller.config.connector_name, state.connector, state.account_event))]
     state.recorder = recorder
     try:
         await asyncio.wait_for(controller_waiting.wait(), timeout=5)
@@ -308,6 +311,79 @@ async def test_full_loop_reserves_canceling_quote_until_ack_including_late_fill(
         else:
             assert not holds
             state.recorder.checkpoint_held_positions.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('connector_name', ['okx', 'okx_perpetual'])
+@pytest.mark.parametrize('gate', ['checkpoint', 'revoked', 'report_first', 'admission_first', 'stale'])
+async def test_fill_during_withdrawal_rechecks_wallet_when_gates_reopen(monkeypatch, side, gate, connector_name):
+    async with replay(monkeypatch, side, connector_name=connector_name) as state:
+        tracer = EngineDiagnostics()
+        monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
+        controller, executor = state.controller, state.executor
+        cancel_started = asyncio.Event()
+        state.strategy.cancel.side_effect = lambda **kwargs: cancel_started.set()
+        await controller.actions_queue.put([StopExecutorAction(
+            controller_id=controller.config.id, executor_id=executor.config.id, keep_position=True)])
+        await asyncio.wait_for(cancel_started.wait(), 5)
+        complete(state)
+        await eventually(lambda: executor._waiting_for_entry_balance, timeout=5)
+
+        def readmit():
+            controller.admit_session(controller.config.mm_session_id, controller.config.mm_generation)
+
+        if gate != 'revoked':
+            with monkeypatch.context() as blocked:
+                reports = Mock(side_effect=PositionCheckpointPending())
+                blocked.setattr(state.orchestrator, 'get_all_reports', reports)
+                state.strategy.update_executors_info()
+            assert state.strategy.controller_reports_error == 'position_checkpoint_pending'
+            assert not controller.executors_update_event.is_set()
+        if gate in ('revoked', 'report_first', 'admission_first'):
+            controller.revoke_session('account_balance_unavailable')
+        account_observed(state, side, initial=(2000, 0))
+        for _ in range(3):
+            state.account_event.set()
+            await eventually(lambda: not state.account_event.is_set(), timeout=5)
+        assert not executor.is_closed and not state.creates
+        state.recorder.checkpoint_held_positions.assert_not_called()
+
+        if gate == 'stale':
+            # A deferred signal cannot stand in for checking the current wallet.
+            if connector_name == 'okx':
+                leg = state.connector.account_balance_observations['USDT']
+            else:
+                leg = state.connector.position_observations['long' if side == TradeType.BUY else 'short']
+            leg['observed_at'] = 1000
+            recheck = Mock(wraps=executor._entry_balance_ready_for_shutdown)
+            monkeypatch.setattr(executor, '_entry_balance_ready_for_shutdown', recheck)
+        if gate == 'admission_first':
+            readmit()
+            await eventually(lambda: not state.account_event.is_set(), timeout=5)
+            assert not executor.is_closed and not state.creates
+        if gate != 'revoked':
+            state.strategy.update_executors_info()
+        if gate in ('revoked', 'report_first'):
+            await eventually(lambda: not state.account_event.is_set(), timeout=5)
+            assert not executor.is_closed and not state.creates
+            readmit()
+        if gate == 'stale':
+            await eventually(lambda: recheck.called and executor._waiting_for_entry_balance, timeout=5)
+            assert not executor.is_closed and not state.creates
+            leg['observed_at'] = 1002
+            state.account_event.set()
+
+        # The normal executor and controller clocks are both parked for 60 s.
+        await asyncio.wait_for(state.created.wait(), 2)
+        assert_replaced(state, side)
+        if connector_name == 'okx_perpetual':
+            return
+        lane, direction = engine_diagnostics._spot_quote_lane(executor.config)
+        tracer.record_quote_marker(f'quote.{direction}_send', 'replacement', lane=lane)
+        timing = tracer.record_quote_marker(f'quote.{direction}_open', 'replacement')
+        blocked_at = 'session_deferred_at_ns' if gate == 'revoked' else 'report_deferred_at_ns'
+        assert timing['shutdown_account_wait_at_ns'] <= timing[blocked_at] <= timing['shutdown_account_ready_at_ns']
 
 
 @pytest.mark.asyncio

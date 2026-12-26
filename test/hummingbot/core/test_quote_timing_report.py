@@ -29,6 +29,13 @@ def test_distinct_attempts_in_one_process_required_to_confirm_burst():
     assert summarize([event(first, opened('b', headers_sent_at_ns=None))])['incomplete_bursts'] == 1
 
 
+def test_withdrawal_account_recheck_needs_two_observations_and_can_overlap_a_report():
+    row = dict(fill_at_ns=0, at_ns=100, shutdown_account_wait_at_ns=10, report_deferred_at_ns=20)
+    assert partition(row) == {'unknown': 100}
+    row.update(shutdown_account_ready_at_ns=60, checkpoint_started_at_ns=50, checkpoint_committed_at_ns=70)
+    assert partition(row) == {'unknown': 40, 'shutdown_account_recheck': 40, 'overlapping': 10, 'checkpoint': 10}
+
+
 def test_unknown_gaps_and_overlapping_waits_are_not_charged_twice():
     row = dict(fill_at_ns=0, at_ns=100, checkpoint_started_at_ns=10, checkpoint_committed_at_ns=30,
                proposal_waits=[dict(at_ns=20, last_observed_at_ns=50, reason_code='account_balance_unavailable'),

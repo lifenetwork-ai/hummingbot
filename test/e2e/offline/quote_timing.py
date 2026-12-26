@@ -26,6 +26,7 @@ def partition(row):
     for label, begin, finish in (
         ('fill_persistence', 'fill_received_at_ns', 'fill_committed_at_ns'),
         ('account_evidence', 'account_wait_at_ns', 'account_ready_at_ns'),
+        ('shutdown_account_recheck', 'shutdown_account_wait_at_ns', 'shutdown_account_ready_at_ns'),
         ('checkpoint', 'checkpoint_started_at_ns', 'checkpoint_committed_at_ns'),
         ('release_to_cycle', 'release_report_at_ns', 'first_controller_cycle_at_ns'),
         ('proposal_to_intent', 'proposal_at_ns', 'intent_committed_at_ns'),

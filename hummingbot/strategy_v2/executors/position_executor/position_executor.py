@@ -7,7 +7,11 @@ from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
-from hummingbot.core.engine_diagnostics import observe_spot_quote_executor, observe_spot_quote_fill
+from hummingbot.core.engine_diagnostics import (
+    observe_spot_quote_entry_stage,
+    observe_spot_quote_executor,
+    observe_spot_quote_fill,
+)
 from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -429,7 +433,10 @@ class PositionExecutor(ExecutorBase):
         if restored is None and getattr(controller, '_session_admitted', False) is not True:
             return True
         covers = getattr(controller, '_entry_account_covers_fill', None)
-        return callable(covers) and covers(self, *evidence) is True
+        ready = callable(covers) and covers(self, *evidence) is True
+        if self.config.connector_name == 'okx':
+            observe_spot_quote_entry_stage(self, 'shutdown_account_ready_at_ns' if ready else 'shutdown_account_wait_at_ns')
+        return ready
 
     async def _wait_for_shutdown_orders(self):
         """Keep the existing retry deadline; terminal callbacks can end idle waiting.

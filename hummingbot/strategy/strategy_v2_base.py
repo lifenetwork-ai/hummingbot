@@ -22,7 +22,12 @@ from hummingbot.core.admission_snapshot import admission_snapshot
 from hummingbot.core.clock import Clock
 from hummingbot.core.data_type.common import MarketDict, PositionMode
 from hummingbot.core.data_type.limit_order import LimitOrder
-from hummingbot.core.engine_diagnostics import observe_spot_quote_handoff, observe_spot_quote_report, trace_runtime
+from hummingbot.core.engine_diagnostics import (
+    observe_spot_account_deferral,
+    observe_spot_quote_handoff,
+    observe_spot_quote_report,
+    trace_runtime,
+)
 from hummingbot.core.event.events import OrderType, PositionAction
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
@@ -853,8 +858,6 @@ class StrategyV2Base(StrategyPyBase):
             event.clear()
             if self._is_stop_triggered or self.connectors.get(name) is not connector:
                 return
-            if self.controller_reports_error is not None:
-                continue  # A failed report retains its ordinary clock retry.
             covered_entries = {}
             # No await inside this observation. A later account publication
             # and each controller or dispatch decision take fresh samples.
@@ -863,8 +866,20 @@ class StrategyV2Base(StrategyPyBase):
                     config = controller.config
                     covers = getattr(controller, '_entry_account_covers_fill', None)
                     if (getattr(config, 'connector_name', None) != name or not callable(covers)
-                            or getattr(controller, '_session_admitted', False) is not True
                             or getattr(controller, '_control_error', None) is not None):
+                        continue
+                    report_pending = self.controller_reports_error is not None
+                    session_blocked = getattr(controller, '_session_admitted', False) is not True
+                    if report_pending or session_blocked:
+                        # Do not retry a failed report here. Revisit the latest
+                        # account state on recovery, even if the stream goes quiet.
+                        defer = getattr(controller, 'defer_entry_account_progress', None)
+                        if callable(defer):
+                            defer(event)
+                            if name == 'okx':
+                                observe_spot_account_deferral(
+                                    self.executor_orchestrator.active_executors.get(identity, ()),
+                                    report_pending=report_pending, session_blocked=session_blocked)
                         continue
                     progress = getattr(controller, 'notify_entry_account_progress', None)
                     if callable(progress):
@@ -958,6 +973,7 @@ class StrategyV2Base(StrategyPyBase):
             self._managed_report_handle.cancel()
             self._managed_report_handle = None
         self._managed_report_pending.clear()
+        recovering = getattr(self, 'controller_reports_error', None) is not None
         try:
             # Get all reports in a single call and store them
             self.controller_reports = self.executor_orchestrator.get_all_reports()
@@ -975,6 +991,10 @@ class StrategyV2Base(StrategyPyBase):
                     observe_spot_quote_report(controller.executors_info,
                                               getattr(self.executor_orchestrator, 'executors_ids_position_held', ()))
                 controller.executors_update_event.set()
+                if recovering:
+                    resume = getattr(controller, 'resume_entry_account_progress', None)
+                    if callable(resume):
+                        resume()
             warnings = getattr(self, '_valuation_warnings', None)
             if warnings is not None:
                 for key in list(warnings.states):

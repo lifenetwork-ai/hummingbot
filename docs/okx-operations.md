@@ -837,6 +837,14 @@ one-second delays while confirmation is still needed. In replacement traces,
 `base_wait_at_ns` and `quote_wait_at_ns` record when each currency was first
 observed blocking the handoff. Checks stop at the first unverified currency.
 Ordinary polling continues after that. Both currency clocks must cover the fill.
+
+If a fill races a quote withdrawal, `shutdown_account_wait_at_ns` and
+`shutdown_account_ready_at_ns` bound the executor's account recheck.
+`report_deferred_at_ns` and `session_deferred_at_ns` mark the first account
+notification held for report recovery or session admission, respectively.
+These timestamps do not prove when OKX first had usable balances. On recovery
+the executor checks current evidence again, even if the account stream is quiet.
+
 MM submissions need more than 250 ms remaining before the step and session
 deadlines, including after the send marker commits. The venue deadline is unchanged.
 
