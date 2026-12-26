@@ -103,6 +103,63 @@ def test_ambiguous_native_ack_keeps_sent_intent_pending(native, echo, venue_id):
         assert db.get(SubmissionAttempt, 'requested').state in ('possibly_sent', 'uncertain')
 
 
+@pytest.mark.parametrize('stage', ['intent', 'final'])
+@pytest.mark.parametrize('outcome', ['drained', 'revoked'])
+def test_known_terminal_backlog_keeps_buy_out_of_writer_until_proof(native, monkeypatch, stage, outcome):
+    monkeypatch.setattr(bot_ownership, 'WALLET_RECHECK_WAIT_SECONDS', 5)
+    owner, market = native.owner, native.market
+    guard = owner.spot_outflow
+    place = market._place_order_and_process_update
+    reads = []
+    read = owner._read_order_authority
+
+    async def counted(*args, **kwargs):
+        boundary = 'final' if kwargs.get('client_id') is not None else 'intent'
+        if asyncio.current_task() is buy and boundary == stage:
+            reads.append(bool(guard.terminal_pending))
+        return await read(*args, **kwargs)
+
+    async def prepare(order, **kwargs):
+        if stage == 'final' and order.trade_type == TradeType.BUY:
+            guard.mark_terminal_pending('previous')
+        return await place(order=order, **kwargs)
+
+    monkeypatch.setattr(owner, '_read_order_authority', counted)
+    monkeypatch.setattr(market, '_place_order_and_process_update', prepare)
+
+    async def submit(side):
+        with session_order_scope(native.session.id, native.session.generation):
+            await market._create_order(side, side.name, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10'))
+
+    async def exercise():
+        nonlocal buy
+        if stage == 'intent':
+            guard.mark_terminal_pending('previous')
+        buy = asyncio.create_task(submit(TradeType.BUY))
+        try:
+            async with asyncio.timeout(2):
+                while guard._terminal_recheck is None and not buy.done():
+                    await asyncio.sleep(.001)
+            assert not buy.done()
+            assert 'BUY' not in owner.sent_intents
+            assert guard.projection.reserved() == (Decimal('50.5') if stage == 'final' else 0)
+            assert not native.recorder.order_writes.locked()
+            await submit(TradeType.SELL)
+            assert market.in_flight_orders['SELL'].current_state == OrderState.OPEN
+            assert not buy.done()
+            if outcome == 'revoked':
+                owner.mm_ready_check = lambda: False
+        finally:
+            guard._forget_terminal_order('previous')
+            await buy
+
+    buy = None
+    native.loop.run_until_complete(exercise())
+    assert reads == [False]
+    assert native.transport.call.await_count == (2 if outcome == 'drained' else 1)
+    assert guard.projection.reserved() == (Decimal('50.5') if outcome == 'drained' else 0)
+
+
 @pytest.mark.parametrize('native', ['101'], indirect=True)
 @pytest.mark.parametrize('stage', ['intent', 'final', 'dispatch'])
 @pytest.mark.parametrize('outcome', ['drained', 'revoked', 'timeout'])

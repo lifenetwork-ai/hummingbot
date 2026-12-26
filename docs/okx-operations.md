@@ -678,7 +678,8 @@ checks. Cancellations and fill processing continue throughout.
 
 A completed entry can be handed off in the same cycle as a wallet withdrawal.
 The first replacement batch on that side can include the proven filled levels
-together if no unfilled peer on that side was also stopped. A stale report
+together if no unfilled peer on that side was also stopped. Only those levels
+can skip the remaining 200 ms interval from a previous batch. A stale report
 requires a match against the current executor, order, session and level.
 Missing or ambiguous evidence keeps ordinary pacing. Wallet verification,
 position handoff, fee checks and same-price backoff still apply.
@@ -806,9 +807,13 @@ the writer while waiting. A prepared BUY retains its original outflow
 reservation. Each wakeup rechecks admission. A timeout retires the attempt
 without sending it or retrying the same quote under a new ID.
 
-Intent admission and final authorization each use a single 300 ms wallet
-wait budget. A second dispute while queued uses only the time remaining in
-that stage. The waiter releases the writer before waiting for signed proof.
+Intent admission and final authorization each use a single 300 ms budget
+for wallet, fill and Spot BUY outflow checks. When the bot already knows
+that another BUY needs terminal confirmation, an unsent BUY waits before
+joining the database writer queue. A SELL can still proceed if funded.
+Every wakeup requires fresh admission, including a check for wallet changes
+during reconciliation. A second dispute uses only the time remaining in
+that stage. The send marker ends eligibility for this wait.
 A signed read that starts after a wallet-only wakeup can satisfy it directly.
 A concurrent fill still schedules a separate confirmation.
 

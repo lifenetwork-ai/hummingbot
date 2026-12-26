@@ -174,16 +174,29 @@ class _SendConnection:
 class _WalletWait:
     """Wallet, fill and terminal proofs share one deadline per stage, including requeueing."""
 
-    def __init__(self, timing, pending):
+    def __init__(self, timing, pending, *, outflow=None):
         self.timing = timing
         self.pending = pending
+        self.outflow = outflow
         self.deadline = None
 
     def available(self):
         return self.deadline is None or asyncio.get_running_loop().time() < self.deadline
 
     def should_yield_writer(self):
-        return self.available() and bool(self.pending())
+        return self.available() and (bool(self.pending()) or self.outflow is not None and self.outflow() is not None)
+
+    async def wait_before_writer(self):
+        # Both proofs progress independently. A wallet change during terminal
+        # reconciliation must be seen before joining the writer queue.
+        waited = await self.wait(self.pending())
+        while self.outflow is not None and self.available():
+            progress = self.outflow()
+            if progress is None or not await self.wait((), progress=progress, proof='outflow'):
+                break
+            waited = True
+            await self.wait(self.pending())
+        return waited
 
     async def wait_after_block(self, error):
         if isinstance(error, SpotOutflowPending) and error.terminal_recheck is not None:
@@ -1155,6 +1168,21 @@ class BotOwnership:
             return ()
         return pending_wallet_rechecks(connector, order.trading_pair)
 
+    def _pending_buy_proof(self, *, order=None, request=None):
+        guard = self.spot_outflow
+        if guard is None or not guard.terminal_pending or current_session_scope() is None:
+            return None
+        if request is not None:
+            # Only an existing reservation can wait at the final gate. The
+            # ordinary send checks still verify its payload and live identity.
+            _, _, client_id = self._order_payload(request)
+            if client_id not in self.active_intents or client_id in self.cleanup_intents:
+                return None
+            _, order = guard.orders.get(client_id, (None, None))
+        if order is None or order.client_order_id in self.sent_intents:
+            return None
+        return guard.terminal_recheck_for(order)
+
     def _send_wallet_rechecks(self, request):
         connector = self.connectors.get('okx')
         scope = current_executor_scope()
@@ -1206,7 +1234,8 @@ class BotOwnership:
                 await asyncio.sleep(entry_delay)
         # Don't queue a known disputed quote ahead of ready writes. Even on
         # timeout the real gate decides, with no second wallet wait budget.
-        wallet = _WalletWait('admission_wallet_wait_ms', partial(self._quote_wallet_rechecks, connector, order))
+        wallet = _WalletWait('admission_wallet_wait_ms', partial(self._quote_wallet_rechecks, connector, order),
+                             outflow=partial(self._pending_buy_proof, order=order))
         while True:
             # Wait on the existing native identity before any durable intent or
             # send exists. Release the shared slot: final-send fences and health/
@@ -1215,7 +1244,7 @@ class BotOwnership:
             if delay > 0:
                 with submission_timing('ownership_backoff_ms'):
                     await asyncio.sleep(delay)
-            if await wallet.wait(wallet.pending()):
+            if await wallet.wait_before_writer():
                 # A single wallet update can wake both fresh intents and
                 # already prepared sends. Let the latter reach the writer
                 # first, regardless of who subscribed to the wallet first.
@@ -2049,9 +2078,10 @@ class BotOwnership:
         try:
             if path != ORDER_PATH:
                 return await self._authorize_rest(request)
-            wallet = _WalletWait('final_wallet_wait_ms', partial(self._send_wallet_rechecks, request))
+            wallet = _WalletWait('final_wallet_wait_ms', partial(self._send_wallet_rechecks, request),
+                                 outflow=partial(self._pending_buy_proof, request=request))
             while True:
-                await wallet.wait(wallet.pending())
+                await wallet.wait_before_writer()
                 checkpoint_ready = self.position_checkpoint_ready
                 try:
                     recorder = self._order_recorder()

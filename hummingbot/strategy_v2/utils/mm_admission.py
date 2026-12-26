@@ -56,7 +56,9 @@ class SpotRequotePacing:
             self.wake_ns = deadline
 
     def waiting(self, config, now):
-        deadline = self._next_side.get(config.side, 0)
+        # Replacing a proven fill does not add a new depth level. Keep the
+        # same-price withdrawal backoff even for this first handoff batch.
+        deadline = 0 if self.is_handoff(config) else self._next_side.get(config.side, 0)
         last = self._history.get(config.level_id)
         if last and last[0] == config.entry_price:
             deadline = max(deadline, last[1] + last[2])

@@ -1786,3 +1786,31 @@ On the next deployment compare `shutdown_account_recheck` with
 fill-to-checkpoint time for the same order. Separate fills with
 `report_deferred_at_ns` or `session_deferred_at_ns` from waits with
 no observed deferral. Keep post-checkpoint delays separate.
+
+## Spot BUY retries on 00590-lk6
+
+At 14:45:22 UTC on 2026-12-26, two BTC-USDT BUY fills coincided with a
+wallet withdrawal. The first replacement proposals came 276 and 648 ms
+after the respective full-fill markers. The orders that reached OPEN took
+1,587 and 2,298 ms, including 183 and 145 ms from final send to durable
+OPEN. The second level had four proposals. The trace showed wallet pacing,
+unverified balances and outflow reconciliation. It does not establish that
+every rejected proposal would have remained valid.
+
+Two local checks isolate avoidable work.
+
+- In `test_known_terminal_backlog_keeps_buy_out_of_writer_until_proof`,
+  a known terminal backlog caused two PostgreSQL authority reads at the
+  affected boundary, one before and one after verification. Deferring the
+  first turn reduced this to one for both intent admission and final send.
+  A funded SELL proceeded during the wait. Revoking readiness during the
+  wait prevented the BUY from reaching transport.
+- In the `paced` cases of `test_wallet_rebuild_bypasses_only_proven_filled_levels`,
+  wallet confirmation arrived 100 ms into the peer's 200 ms interval.
+  The first eligible turn now proposes the proven filled levels on both
+  sides in their respective tests. Repeated same-price withdrawals retain
+  their backoff.
+
+These tests measure local work and scheduling. Compare proposal counts,
+time to first proposal and time from first proposal to durable OPEN on a
+new revision before estimating the effect on Demo coverage.

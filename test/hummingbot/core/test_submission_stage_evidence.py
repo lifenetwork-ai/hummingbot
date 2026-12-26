@@ -123,6 +123,40 @@ async def test_wallet_wait_follows_a_new_currency_dispute_until_confirmation_or_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('wallet_first', [True, False])
+async def test_pre_writer_wait_rechecks_both_proofs_without_extending_budget(monkeypatch, wallet_first):
+    cash, terminal = asyncio.Event(), asyncio.Event()
+    first, second = (cash, terminal) if wallet_first else (terminal, cash)
+    active = {first}
+    deadlines = []
+
+    def capture(deadline):
+        deadlines.append(deadline)
+        return asyncio.Timeout(None)
+
+    monkeypatch.setattr(asyncio, 'timeout_at', capture)
+    wait = _WalletWait('admission_wallet_wait_ms', lambda: (cash,) if cash in active else (),
+                       outflow=lambda: terminal if terminal in active else None)
+    assert wait.should_yield_writer()
+    task = asyncio.create_task(wait.wait_before_writer())
+    try:
+        await asyncio.sleep(0)
+        assert not task.done()
+        active = {second}
+        first.set()
+        await asyncio.sleep(0)
+        assert not task.done() and wait.should_yield_writer()
+        active.clear()
+        second.set()
+        assert await task
+        assert not wait.should_yield_writer()
+        assert deadlines == [wait.deadline, wait.deadline]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_wallet_disputes_share_one_wait_budget(monkeypatch):
     first, second = asyncio.Event(), asyncio.Event()
     first.set()

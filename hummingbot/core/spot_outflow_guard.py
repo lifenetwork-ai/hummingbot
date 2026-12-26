@@ -316,6 +316,18 @@ class SpotOutflowGuard:
     def before_order(self, connector, order, row):
         self._check_order(connector, order, row, reserve=True)
 
+    def terminal_recheck_for(self, order):
+        """A local BUY can wait for a peer's proof, never its own or a failed proof."""
+        if (not self.terminal_pending or self.terminal_failures or self.reason_code
+                or getattr(order, '_managed_before_transport', False) is not True
+                or order.trade_type != TradeType.BUY or order.trading_pair != self.policy['trading_pair']
+                or order.order_type != OrderType.LIMIT_MAKER or not order.is_pending_create
+                or order.exchange_order_id or order.client_order_id in self.terminal_pending):
+            return None
+        if self._terminal_recheck is None:
+            self._terminal_recheck = asyncio.Event()
+        return self._terminal_recheck
+
     def _check_order(self, connector, order, row, *, reserve=False, dispatch=False):
         self._require_bound_identity(spot_order=connector.name == 'okx')
         if connector.name != "okx" or order.trade_type != TradeType.BUY:
@@ -340,13 +352,8 @@ class SpotOutflowGuard:
             if self.terminal_pending:
                 self.last_buy_denial = 'spot_outflow_reconciling'
                 error = SpotOutflowPending(self.last_buy_denial)
-                # Never wait on our own proof, a failed reconciliation, or
-                # an identity that has reached the durable send boundary.
-                if (not dispatch and not self.terminal_failures and order.client_order_id not in self.terminal_pending
-                        and getattr(order, '_managed_before_transport', False) is True):
-                    if self._terminal_recheck is None:
-                        self._terminal_recheck = asyncio.Event()
-                    error.terminal_recheck = self._terminal_recheck
+                if not dispatch:
+                    error.terminal_recheck = self.terminal_recheck_for(order)
                 raise error
             flat = self._flat_fee(connector, order)
             amount, price = Decimal(order.amount), Decimal(order.price)

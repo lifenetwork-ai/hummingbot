@@ -2590,7 +2590,7 @@ async def test_full_wallet_withdrawal_preserves_level_reasons(monkeypatch, caplo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-@pytest.mark.parametrize('report', ['published', 'lagging', 'account_wait', 'partial', 'wrong_generation',
+@pytest.mark.parametrize('report', ['published', 'lagging', 'account_wait', 'paced', 'partial', 'wrong_generation',
                                     'wrong_order', 'missing', 'lookup_error'])
 async def test_wallet_rebuild_bypasses_only_proven_filled_levels(monkeypatch, caplog, side, report):
     from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
@@ -2612,7 +2612,13 @@ async def test_wallet_rebuild_bypasses_only_proven_filled_levels(monkeypatch, ca
         order.current_state = OrderState.PARTIALLY_FILLED if partial else OrderState.FILLED
         if not partial:
             del state.connector.in_flight_orders[order.client_order_id]
-    if report in ('published', 'account_wait'):
+    if report == 'paced':
+        from hummingbot.strategy_v2.utils.mm_admission import SpotRequotePacing
+
+        # A peer was just queued before the next fill and wallet dispute.
+        c._requote = SpotRequotePacing()
+        c._requote.queued(side, now)
+    if report in ('published', 'account_wait', 'paced'):
         c.executors_info = [item.executor.executor_info for item in state.levels]
     elif report == 'wrong_generation':
         actor = filled[0].executor
@@ -2652,7 +2658,7 @@ async def test_wallet_rebuild_bypasses_only_proven_filled_levels(monkeypatch, ca
     actions = await state.run()
     assert sum(a.executor_config.side != side for a in actions) == 1
     proposed = [a.executor_config.level_id for a in actions if a.executor_config.side == side]
-    if report in ('published', 'lagging', 'account_wait'):
+    if report in ('published', 'lagging', 'account_wait', 'paced'):
         levels = {item.executor.config.level_id for item in filled}
         assert levels <= set(proposed)
         assert set(proposed[1:]) <= levels
@@ -2751,6 +2757,24 @@ async def test_repeated_wallet_withdrawal_delays_identical_buy_but_still_checks_
     await read_wallet(state.wallet, state.stamp + 600, state.rows[0], cash('USDT', 10000, state.stamp + 600))
     state.sync()
     assert any(a.executor_config.side == TradeType.BUY for a in await state.run())
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_fill_handoff_skips_only_the_peer_interval_and_expires_after_queueing(side):
+    from hummingbot.strategy_v2.utils.mm_admission import SpotRequotePacing
+
+    pacing = SpotRequotePacing()
+    filled, peer, repeated = [SimpleNamespace(side=side, level_id=f'{side.name.lower()}_{i}', entry_price=Decimal('101'))
+                              for i in range(3)]
+    pacing.withdrawn(repeated, 0)
+    pacing.withdrawn(repeated, 1)
+    pacing.queued(side, 2)
+    pacing.filled_levels([(side, filled.level_id), (side, repeated.level_id)])
+    assert not pacing.waiting(filled, 3)
+    assert pacing.waiting(peer, 3)
+    assert pacing.waiting(repeated, 3)
+    pacing.queued(side, 4)
+    assert pacing.waiting(filled, 5)
 
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
