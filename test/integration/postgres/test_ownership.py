@@ -3139,12 +3139,16 @@ def test_late_cancel_fill_round_trips_through_real_position_checkpoint(owned, mo
         return True
 
     core.shutdown = AsyncMock(side_effect=shutdown)
-    assert owned.loop.run_until_complete(owned.owner.shutdown_core(core, timeout=2))
+    # Exercise both terminal reads and the real checkpoint under the runtime
+    # budget. The shutdown deadline tests separately cover a stalled proof.
+    assert owned.loop.run_until_complete(owned.owner.shutdown_core(core))
     saved = owned.recorder.get_positions_by_controller("maker")
     assert len(saved) == 1
     assert saved[0].amount == Decimal(initial) + Decimal("0.001")
     assert saved[0].cum_fees_quote == Decimal("0.000001") * (2 if Decimal(initial) else 1)
     if pruned == "expired":
+        # Both reads return the same late trade. Only one receipt may survive.
+        assert owned.market._all_trade_updates_for_order.await_count == 2
         with owned.manager.get_new_session() as session:
             assert session.query(TradeFill).count() == 1
     restored = ExecutorOrchestrator(strategy)
