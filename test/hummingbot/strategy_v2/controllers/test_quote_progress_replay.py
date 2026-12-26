@@ -221,7 +221,7 @@ async def test_outflow_terminal_proof_wakes_spot_replacement_before_the_next_rep
         finish_proof = asyncio.Event()
 
         def preview(*args, **kwargs):
-            result = guard.preview_with_reason(*args, **kwargs)
+            result = guard.preview_candidate(*args, **kwargs)
             if result[1] == 'spot_outflow_reconciling':
                 waiting_for_proof.set()
             return result

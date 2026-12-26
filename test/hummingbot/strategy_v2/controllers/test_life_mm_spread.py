@@ -344,9 +344,13 @@ async def test_spot_buy_proposal_budgets_all_levels_and_their_fees(monkeypatch):
 
     for _ in range(2):
         actions = controller.create_actions_proposal()
-        assert [action.executor_config.level_id for action in actions if action.executor_config.side == TradeType.BUY] == ['buy_0']
+        bids = [a.executor_config for a in actions if a.executor_config.side == TradeType.BUY]
+        assert [bid.level_id for bid in bids] == ['buy_0', 'buy_1']
+        assert bids[0].amount == terms[0][1] and bids[1].amount < terms[1][1]
+        required = sum(bid.amount * bid.entry_price * Decimal('1.01') + 1 for bid in bids)
+        assert 0 <= guard.projection.available_quote() - required < Decimal('1e-12')
         assert any(action.executor_config.side == TradeType.SELL for action in actions)
-        assert controller.quote_diagnostics['reasons']['BUY'] == ['spot_outflow_limit']
+        assert 'spot_outflow_limit' not in controller.quote_diagnostics['reasons']['BUY']
         assert not guard.projection.reservations
 
 
@@ -392,7 +396,7 @@ async def test_spot_outflow_trace_correlates_only_the_blocked_buy_level(monkeypa
     for at in (1_030_000_000, 1_040_000_000):
         clock[0] = at
         assert [action.executor_config.level_id for action in controller.create_actions_proposal()
-                if action.executor_config.side == TradeType.BUY] == ['buy_1']
+                if action.executor_config.side == TradeType.BUY] == ['buy_0']
     guard.projection.advance(1002000)
     clock[0] = 1_060_000_000
     for action in controller.create_actions_proposal():
@@ -412,11 +416,11 @@ async def test_spot_outflow_trace_correlates_only_the_blocked_buy_level(monkeypa
 
     opened = {row['replaces']: row for row in tracer.snapshot()['submission_recent'] if row['operation'] == 'quote.buy_open'}
     higher, lower = (opened[engine_diagnostics._identity(level)] for level in ('buy_0', 'buy_1'))
-    assert 'outflow_preview' not in lower
-    refused, eligible = higher['outflow_preview']
+    assert 'outflow_preview' not in higher
+    refused, eligible = lower['outflow_preview']
     assert refused['at_ns'] == 1_030_000_000 and refused['reason_code'] == 'spot_outflow_limit'
-    assert Decimal(refused['remaining_quote']) == budget
-    assert Decimal(refused['required_quote']) == amounts['buy_0']
+    assert 0 <= Decimal(refused['remaining_quote']) < Decimal('1e-12')
+    assert Decimal(refused['required_quote']) == amounts['buy_1']
     assert eligible['at_ns'] == 1_060_000_000 and eligible['reason_code'] is None
     assert Decimal(eligible['required_quote']) <= Decimal(eligible['remaining_quote'])
 

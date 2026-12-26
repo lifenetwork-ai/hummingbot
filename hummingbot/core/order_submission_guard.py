@@ -424,11 +424,15 @@ def spot_outflow_terminal_committed(connector, order):
         outflow.terminal_committed(connector, order)
 
 
-def spot_buy_preview(connector, amount, price, quote_scope=None, *, planned_quote=Decimal(0)):
-    """Return the proposed quote cost and any denial reason."""
-    if not postgres_requested() or _guard is None or _guard.spot_outflow is None:
-        return Decimal(0), None
-    return _guard.spot_outflow.preview_with_reason(connector, amount, price, quote_scope, planned_quote=planned_quote)
+def spot_outflow_enabled():
+    return postgres_requested() and _guard is not None and _guard.spot_outflow is not None
+
+
+def spot_buy_preview(connector, amount, price, quote_scope=None, *, planned_quote=Decimal(0), fit=None):
+    """Return the fee-inclusive cost, any denial and the proposed base amount."""
+    if not spot_outflow_enabled():
+        return Decimal(0), None, amount
+    return _guard.spot_outflow.preview_candidate(connector, amount, price, quote_scope, planned_quote=planned_quote, fit=fit)
 
 
 def fence_session(session) -> None:

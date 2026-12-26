@@ -385,6 +385,11 @@ class SpotOutflowGuard:
 
     def preview_with_reason(self, connector, amount, price, quote_scope=None, *, planned_quote=ZERO):
         """Return the cost or the exact denial from the same read-only preview."""
+        cost, reason, _ = self.preview_candidate(connector, amount, price, quote_scope, planned_quote=planned_quote)
+        return cost, reason
+
+    def preview_candidate(self, connector, amount, price, quote_scope=None, *, planned_quote=ZERO, fit=None):
+        """Size an unsent proposal once against a single view of the rolling and pacing windows."""
         self._mark_terminal_orders()
         if not self._identity_matches() or self.projection is None or self.reason_code:
             reason = self.reason_code or 'spot_outflow_initializing'
@@ -399,12 +404,19 @@ class SpotOutflowGuard:
             self._denied_required = None
             if quote_scope is not None:
                 observe_spot_buy_outflow(*quote_scope, reason)
-            return None, reason
+            return None, reason, amount
         order = SimpleNamespace(trading_pair=self.policy["trading_pair"], amount=amount, price=price,
                                 order_type=OrderType.LIMIT_MAKER, trade_type=TradeType.BUY)
         try:
-            required = self.projection.required_quote(amount, price, self._flat_fee(connector, order))
+            flat = self._flat_fee(connector, order)
+            required = self.projection.required_quote(amount, price, flat)
             available = self.projection.available_quote()
+            if fit is not None and planned_quote + required > available > planned_quote + flat:
+                smaller = fit(self.projection.funded_notional(available - planned_quote, flat))
+                if smaller is not None and ZERO < smaller < amount:
+                    order.amount = amount = smaller
+                    # Both the flat fee and the percentage estimate may depend on the new size.
+                    required = self.projection.required_quote(amount, price, self._flat_fee(connector, order))
             allowed = planned_quote + required <= available
             # Do not forecast speculative levels which depend on another proposal.
             self._denied_required = required if not allowed and not planned_quote else None
@@ -412,14 +424,14 @@ class SpotOutflowGuard:
             self.last_buy_denial = "spot_outflow_fee_unavailable"
             if quote_scope is not None:
                 observe_spot_buy_outflow(*quote_scope, self.last_buy_denial)
-            return None, self.last_buy_denial
+            return None, self.last_buy_denial, amount
         self.last_buy_denial = None if allowed else "spot_outflow_limit"
         if quote_scope is not None:
             observe_spot_buy_outflow(
                 *quote_scope, self.last_buy_denial, used=self.config.max_net_outflow_quote - available + planned_quote,
                 cap=self.config.max_net_outflow_quote, required=required,
             )
-        return (required if allowed else None), self.last_buy_denial
+        return (required if allowed else None), self.last_buy_denial, amount
 
     def authorize(self, data, row, *, dispatch=False):
         self._require_bound_identity(spot_order=data.get('instId') == self.policy['trading_pair'])

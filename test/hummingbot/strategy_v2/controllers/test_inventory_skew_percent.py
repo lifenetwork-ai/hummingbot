@@ -295,7 +295,7 @@ def test_percent_skew_keeps_outflow_fence_and_partial_active_budget(monkeypatch,
     item, _, _ = percent_controller(runtime_config_managed=True)
     import hummingbot.core.order_submission_guard as gates
     monkeypatch.setattr(gates, 'postgres_requested', lambda: True)
-    outflow = SimpleNamespace(preview_with_reason=lambda *args, **kwargs: (None, 'spot_outflow_limit'))
+    outflow = SimpleNamespace(preview_candidate=lambda *args, **kwargs: (None, 'spot_outflow_limit', None))
     monkeypatch.setattr(gates, '_guard', SimpleNamespace(spot_outflow=outflow))
     funded_sells = item.create_actions_proposal()
     assert funded_sells and all(a.executor_config.side == TradeType.SELL for a in funded_sells)
@@ -356,9 +356,9 @@ def test_managed_buy_fits_free_allocation_before_outflow_preview(reserved, denie
     seen = []
     remaining = Decimal(100) - Decimal(reserved)
 
-    def preview(connector, amount, price, scope, *, planned_quote):
+    def preview(connector, amount, price, scope, *, planned_quote, fit=None):
         seen.append(amount * price)
-        return (None, 'spot_outflow_limit') if denied else (amount * price, None)
+        return (None, 'spot_outflow_limit', amount) if denied else (amount * price, None, amount)
 
     monkeypatch.setattr(order_submission_guard, 'spot_buy_preview', preview)
     actions = [action.executor_config for action in item.create_actions_proposal()]
@@ -415,9 +415,9 @@ def test_consolidated_bid_still_obeys_outflow_limit_without_blocking_asks(monkey
     item.admit_session('mm', 1)
     seen = []
 
-    def deny(connector, amount, price, scope, *, planned_quote):
+    def deny(connector, amount, price, scope, *, planned_quote, fit=None):
         seen.append(amount)
-        return None, 'spot_outflow_limit'
+        return None, 'spot_outflow_limit', amount
 
     monkeypatch.setattr(order_submission_guard, 'spot_buy_preview', deny)
     assert {a.executor_config.side for a in item.create_actions_proposal()} == {TradeType.SELL}

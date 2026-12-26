@@ -4,7 +4,7 @@ import json
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Dict
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -265,6 +265,12 @@ class SpotOutflowProjection:
     def required_quote(self, amount, price, flat_fee):
         """Use the same allowance for proposed, local and committed BUYs."""
         return amount * price * (1 + self.config.fee_allowance_rate) + flat_fee
+
+    def funded_notional(self, remaining, flat_fee):
+        """Invert required_quote for sizing only. Reprice the rounded order before admission."""
+        with localcontext() as context:
+            context.rounding = ROUND_DOWN
+            return max(ZERO, remaining - flat_fee) / (1 + self.config.fee_allowance_rate)
 
     def reserved(self):
         return self.future_risk + sum((

@@ -103,6 +103,7 @@ class QuoteBudget:
     allocation: Optional[Decimal]
     fit_spot: bool = False
     planned_buy: Decimal = ZERO
+    fit_outflow: bool = False
 
     def reserve(self, side, amount, price, *, spot, leverage, within_caps, limits=None, closing_fee=None, spot_debit=None):
         """Consume only accepted quotes. A close reserves fees but never releases exposure."""

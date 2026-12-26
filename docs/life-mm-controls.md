@@ -410,6 +410,15 @@ does not revoke the shared MM readiness gate or prevent cancellation. The LIFE
 controller filters unavailable BUY proposals; the authoritative gates still run
 before durable intent and immediately before REST transport after throttling.
 
+For managed Spot quotes with a qualified market and no volatility defense,
+LIFE considers the highest bid first. If the rolling or pacing window cannot
+fund the full BUY, it deducts positive fixed USDT fees, allows for the configured
+percentage fee and rounds the affordable quantity down to the exchange lot.
+Earlier accepted bids in the same batch consume room too. The smaller order
+must still satisfy size, notional, spread, fee, balance and inventory checks.
+A queued proposal can shrink again before an order ID is assigned. Existing
+orders and their reservations keep their original terms.
+
 ### Outflow reservations and persistence
 
 Reservations use the existing client order ID and quantized limit price/amount.

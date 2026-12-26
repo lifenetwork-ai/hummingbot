@@ -1791,9 +1791,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         allocation = None
         if self.config.inventory_skew.enabled or defense:
             allocation = self._quote_budget() - self._reserved_quote(exclude_id=exclude_id)
-        fit_spot = (spot and self.config.inventory_skew.enabled and not defense and self.config.runtime_config_managed
-                    and bool(self.config.mm_session_id) and (self._bootstrap is None or self._bootstrap.market_qualified))
-        return QuoteBudget(*exposure, quote, base, allocation, fit_spot)
+        resizable = (spot and not defense and self.config.runtime_config_managed and bool(self.config.mm_session_id)
+                     and (self._bootstrap is None or self._bootstrap.market_qualified))
+        return QuoteBudget(*exposure, quote, base, allocation, fit_spot=resizable and self.config.inventory_skew.enabled,
+                           fit_outflow=resizable)
 
     def _spot_entry_debit(self, connector, side, level_id, price, amount, reject):
         try:
@@ -1839,28 +1840,33 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if buy and (headroom := (self.config.max_base_inventory - budget.long) * price) < available:
                 available = headroom
                 reason = 'inventory_limit'
+        original_amount = amount
         if available is not None and amount * price > available:
-            fitted = (self._fit_managed_spot_order(connector, candidate, available)
+            fitted = (self._fit_managed_spot_amount(connector, candidate, available)
                       if budget.fit_spot and candidate is not None else None)
             if fitted is None:
                 reject(reason, side, level_id=level_id,
                        trace_reason='allocation_budget_exhausted' if reason == 'allocation_limit' else None)
                 return None
-            amount = fitted.amount
-            candidate = fitted
-            # A size-dependent fee can change at a lot boundary. Never resize a native order.
-            debit = self._spot_entry_debit(connector, side, level_id, price, amount, reject)
-            if debit is None:
-                return None
+            amount = fitted
         cost = Decimal(0)
         # At transport the durable outflow guard already owns this reservation.
         if candidate is not None and self.config.runtime_config_managed and spot and buy:
-            cost, denial = spot_buy_preview(connector, amount, price, (candidate, self.config.id),
-                                            planned_quote=budget.planned_buy)
+            def fit_buy(notional):
+                return self._fit_managed_spot_amount(connector, candidate, notional)
+
+            cost, denial, amount = spot_buy_preview(connector, amount, price, (candidate, self.config.id),
+                                                    planned_quote=budget.planned_buy,
+                                                    fit=fit_buy if budget.fit_outflow else None)
             if cost is None:
                 reason = (denial if denial in ('spot_outflow_limit', 'spot_outflow_reconciling', 'spot_outflow_projection_catching_up')
                           else 'spot_outflow_unavailable')
                 reject(reason, side, level_id=level_id)
+                return None
+        if amount != original_amount:
+            # A size-dependent fee can change at a lot boundary.
+            debit = self._spot_entry_debit(connector, side, level_id, price, amount, reject)
+            if debit is None:
                 return None
         denial = budget.reserve(side, amount, price, spot=spot, leverage=self.config.leverage,
                                 within_caps=self._within_caps, spot_debit=debit.total if debit else None)
@@ -1929,7 +1935,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return 'entry_evidence_invalid'
 
     def _create_actions_proposal(self, exposure=None):
-        from hummingbot.core.order_submission_guard import scoped_sell_wait
+        from hummingbot.core.order_submission_guard import scoped_sell_wait, spot_outflow_enabled
 
         observe_spot_quote_controller(self.config, 'evaluate')
         self._reset_quote_diagnostics()
@@ -1947,6 +1953,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if budget is None:
                 return []
             actions = super().create_actions_proposal()
+            if budget.fit_outflow and spot_outflow_enabled():
+                # Consume limited BUY room nearest the market first, even for unsorted spreads.
+                actions.sort(key=lambda a: -a.executor_config.entry_price if a.executor_config.side == TradeType.BUY else 0)
             if self._inventory_floor is not None:
                 actions.sort(key=lambda action: action.executor_config.level_id != self._inventory_floor.level_id)
             rebuilding = self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns())
@@ -2013,7 +2022,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         return max(minimum, min(remaining - reserve, remaining * cost / combined))
 
-    def _fit_managed_spot_order(self, connector, config, remaining_quote):
+    def _fit_managed_spot_amount(self, connector, config, remaining_quote):
         """Use free allocation while retaining the full reservation of every working order."""
         if (config.side not in (TradeType.BUY, TradeType.SELL) or remaining_quote <= 0
                 or config.triple_barrier_config.open_order_type is not OrderType.LIMIT_MAKER):
@@ -2027,7 +2036,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 or not self._meets_order_minimum(connector.trading_rules[pair], price, amount)
                 or not self.spread_quote_valid(config.side, price, amount, level_id=config.level_id)):
             return None
-        return config.model_copy(update={'amount': amount})
+        return amount
 
     def stop_actions_proposal(self):
         # Revoke send authority as soon as a refresh requests a stop, before

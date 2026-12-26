@@ -1700,8 +1700,19 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         def flow():
             return self.admin(port, "/status")[1].get("spot_outflow") or {}
 
-        poll(lambda: len(live("LIFE-USDT", "buy")) == 1 and len(live("LIFE-USDT", "sell")) == 2,
-             description="only one spot BUY fits the outflow cap; both funded sells remain")
+        def fitted_bids(count, used):
+            bids = sorted(live("LIFE-USDT", "buy"), key=lambda row: Decimal(row["px"]), reverse=True)
+            if len(bids) != count:
+                return None
+            reserved = sum(Decimal(row["px"]) * Decimal(row["sz"]) * Decimal("1.01") for row in bids)
+            # The offline Spot instrument trades in lots of 1e-8 LIFE.
+            assert 0 <= 30 - used - reserved < Decimal("1e-8") * Decimal(bids[-1]["px"]) * Decimal("1.01"), bids
+            status = flow()
+            return bids if status.get("ready") and Decimal(status["reserved_quote"]) == reserved else None
+
+        bids = poll(lambda: fitted_bids(2, 0), description="both spot BUYs fit the fee-inclusive outflow cap")
+        assert Decimal(bids[0]["sz"]) > Decimal(bids[1]["sz"])
+        poll(lambda: len(live("LIFE-USDT", "sell")) == 2, description="both funded sells remain")
         poll(lambda: len(live("LIFE-USDT-SWAP", "buy")) == 2, description="spot cap leaves perpetual admission intact")
         assert flow()["ready"] and Decimal(flow()["reserved_quote"]) <= 30
         # Both proposals can be queued before the first native BUY reserves
@@ -1715,7 +1726,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         assert len(denied_ids) <= len(profiles['markets']['spot']['buy_spreads']), 'Outflow denial spun through local IDs'
         assert not any('Open order blocked by service checks' in line and 'reason=spot_outflow_limit' in line
                        and 'Retry count' in line for line in lines), 'Executor retried an unchanged outflow cap'
-        buy = live("LIFE-USDT", "buy")[0]
+        buy = bids[0]
         amount = Decimal(buy["sz"]) / 2
         self.control(fill={"clOrdId": buy["clOrdId"], "amount": str(amount), "fee": ".001"}, duplicate=True)
         expected = amount * Decimal(buy["px"]) + Decimal(".001")
@@ -1741,7 +1752,8 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         assert not any('Order submission blocked by service checks' in line and (
             'reason=spot_outflow_identity_unavailable' in line or 'reason=spot_outflow_initializing' in line)
             for line in (logs.stdout + logs.stderr).splitlines()), 'Quotes were submitted before the outflow account was bound.'
-        assert not live("LIFE-USDT", "buy")
+        restarted = poll(lambda: fitted_bids(1, expected), description="one smaller BUY fits after restart")
+        assert Decimal(restarted[0]["sz"]) < Decimal(buy["sz"])
         assert self.state()["status"]["phase"] == "running" and not self.state()["recovery_state"].get("halt")
         assert self.state()["recovery_state"]["spot_outflow"] == binding
         sell = sells[0]
@@ -1750,7 +1762,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         after_sell = expected - sell_amount * Decimal(sell["px"]) - Decimal(".001")
         poll(lambda: flow().get("recorded_net_outflow_quote") is not None
              and Decimal(flow()["recorded_net_outflow_quote"]) == after_sell, description="only committed SELL proceeds and actual rebate fund new capacity")
-        poll(lambda: len(live("LIFE-USDT", "buy")) == 1, timeout=45, description="BUY level resumes after committed SELL cashflow")
+        poll(lambda: fitted_bids(2, after_sell), timeout=45, description="second BUY fits only after committed SELL cashflow")
         assert Decimal(flow()["recorded_net_outflow_quote"]) + Decimal(flow()["reserved_quote"]) <= 30
         self.mm_command(port, "stop")
         assert Decimal(flow()["reserved_quote"]) == 0

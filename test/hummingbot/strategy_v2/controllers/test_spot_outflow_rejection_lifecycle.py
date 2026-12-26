@@ -44,7 +44,7 @@ async def test_outflow_denial_retires_one_unsent_entry_and_controller_waits_for_
     guard.projection.advance(1000000)
     # The quote was prepared earlier; another committed fill now exhausts its cap.
     guard.projection.add_fill(fill('other:fill', 999999, amount='10'))
-    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview_with_reason)
+    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview_candidate)
     caplog.set_level(logging.DEBUG)
     with pytest.raises(SubmissionBlocked, match='spot_outflow_limit') as denied:
         guard.before_order(state.connector, order, {'database_now': 1000})
@@ -92,7 +92,7 @@ async def test_queued_buy_waits_for_existing_terminal_proof_without_retries(monk
     assert guard.projection.reserve(prior)
     guard.orders[prior.client_order_id] = (state.connector, prior)
     guard._confirm = AsyncMock(return_value=False)
-    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview_with_reason)
+    monkeypatch.setattr('hummingbot.core.order_submission_guard.spot_buy_preview', guard.preview_candidate)
 
     queued = state.order
     queued.exchange_order_id, queued.current_state = None, OrderState.FAILED
