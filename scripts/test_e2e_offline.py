@@ -152,6 +152,22 @@ def verify_cold_guard_delay(events, orders, delay):
     assert min(int(order['cTime']) for order in orders) >= boundary, 'Order accepted before cold guard delay elapsed'
 
 
+def life_quotes_recorded(harness, count):
+    """Wait for the exact live batch and all outstanding creates before disturbing the market."""
+    working = [order for order in harness.ledger()['orders'] if order['state'] in ('live', 'partially_filled')]
+    if len(working) != count:
+        return False
+    statuses = {'buy': 'BuyOrderCreated', 'sell': 'SellOrderCreated'}
+    expected = {(row['clOrdId'], row['ordId'], row['instId'], statuses[row['side']], False)
+                for row in working}
+    rows = json.loads(harness.sql(
+        "SELECT COALESCE(json_agg(json_build_array(id, exchange_order_id, "
+        "CASE market WHEN 'okx' THEN symbol WHEN 'okx_perpetual' THEN symbol || '-SWAP' END, "
+        "last_status, creation_pending)), '[]') "
+        "FROM orders WHERE creation_pending OR last_status IN ('BuyOrderCreated', 'SellOrderCreated')"))
+    return len(expected) == count and expected == set(map(tuple, rows))
+
+
 def terminal_cancel_batch_recorded(harness, batch):
     """Prove only the admitted batch; replacement intents may still be pending."""
     if not batch or len(batch) > 200:
@@ -1181,7 +1197,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
                                for asset in ('LIFE', 'USDT')) else None
 
         poll(settled_cash, description='session cash reflects the simulated fills')
-        poll(lambda: sum(order['state'] in ('live', 'partially_filled') for order in self.ledger()['orders']) == 8
+        poll(lambda: life_quotes_recorded(self, 8)
              and self.sql("SELECT count(*) FROM orders WHERE id IN (SELECT order_id FROM trade_fills) "
                           "AND last_status IN ('BuyOrderCompleted','SellOrderCompleted')") == '2'
              and not (self.state().get('recovery_state') or {}).get('pending_mutations'),
@@ -1238,6 +1254,14 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
                     and all(row["state"] == "incomplete" and row["reasons"] == ["local_state_changed_during_check"]
                             and not row["differences"] for row in markets)):
                 break
+        if any("unresolved_local_order_identity" in row["reasons"] for row in markets):
+            # An older local-only intent also counts in the one-hour scope.
+            # A later order view can explain the failure, never clear it.
+            code, page = self.admin(port, "/orders?limit=500")
+            fields = ("id", "market", "status", "creation_pending", "side", "exchange_order_id", "failure_reason")
+            unresolved = [{key: row.get(key) for key in fields} for row in page["items"]
+                          if not row["side"] or not row["exchange_order_id"]] if code == 200 else None
+            raise AssertionError(f"MM unresolved_local_order_identity, follow-up orders={unresolved}, check={check}")
         assert report["state"] == "matched", check
         code, stored = self.admin(port, "/reconciliation/" + check["id"])
         assert code == 200 and stored["id"] == check["id"] and stored["report"] == report
@@ -1313,12 +1337,13 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
                 assert len(runtime["markets"]) == (2 if mode == "both" else 1)
                 assert all(Decimal(item["reference_price"]) == Decimal("0.1") for item in runtime["markets"])
                 cases.append(dict(mode=mode, profile=profile, count=count))
+                poll(lambda: life_quotes_recorded(self, count), description=f"durable {mode}/{profile} quotes before Stop")
                 self.mm_command(port, "stop")
                 assert all(order["state"] in ("filled", "canceled") for order in self.ledger()["orders"])
         # Generic CLI control and the admin MM API must share one stop handshake.
         # A legacy YAML selection then replaces, rather than strands, MM state.
         self.mm_command(port, "start", market_mode="both", selection="fixed", profile_id="sideways", duration_seconds=600)
-        poll(lambda: sum(order["state"] == "live" for order in self.ledger()["orders"]) == 8,
+        poll(lambda: life_quotes_recorded(self, 8),
              description="working MM quotes before generic CLI stop")
         self.cli("stop", "--expected-version", str(self.state()["control_version"]), "--timeout", "9", "--json")
         assert self.state()["mm_session"]["status"] == "stopped"
@@ -1326,15 +1351,20 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         self.cli("start", "pmm.yml", "--expected-version", str(self.state()["control_version"]), "--timeout", "0", "--json")
         self.wait_running(port)
         assert self.state()["mm_session"] is None
-        poll(lambda: sum(order["state"] == "live" for order in self.ledger()["orders"]) == 2,
+        poll(lambda: life_quotes_recorded(self, 2),
              description="working legacy quotes after replacing MM selection")
         self.cli("stop", "--expected-version", str(self.state()["control_version"]), "--timeout", "9", "--json")
         # Shared basket reference response, fixed anchors and clean process restart.
         self.mm_command(port, "start", market_mode="both", selection="fixed", profile_id="follow_market", duration_seconds=600)
         session = self.state()["mm_session"]
+        # /ready and the reference price can advance before order submission
+        # finishes. Interrupting it can leave a local-only intent in the
+        # hour of history covered by the later observational check.
+        poll(lambda: life_quotes_recorded(self, 8), description="durable LIFE quotes before the reference move")
         self.control(prices={"BTC-USDT": "110"})
         poll(lambda: all(Decimal(item["reference_price"]) == Decimal("0.106") for item in self.admin(port, "/status")[1]["markets"]),
              description="shared weighted basket follows +10 percent BTC with 0.6 weight")
+        poll(lambda: life_quotes_recorded(self, 8), description="durable LIFE quotes before handover")
         self.terminate(first)
         second, port = self.start("mm-restart", auto_migrate=False)
         self.wait_running(port)
@@ -1344,13 +1374,16 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         restored_config = self.admin(port, "/sessions/" + session["id"] + "/configuration")[1]
         assert restored_config["catalogue_hash"] == profiles["catalogue_hash"]
         # One stale reference blocks both markets without extending the session.
+        poll(lambda: self.state()["status"]["phase"] == "running" and life_quotes_recorded(self, 8),
+             description="durable LIFE quotes before reference outage")
         self.control(stale_pairs=["BTC-USDT"], rest_stale_instruments=["BTC-USDT"])
-        poll(lambda: not self.state()["status"]["running"] or self.state()["status"]["phase"] == "waiting_for_mm_readiness",
+        poll(lambda: self.state()["status"]["phase"] == "waiting_for_mm_readiness" and life_quotes_recorded(self, 0),
              timeout=25, description="joint stale-reference readiness closes quotes")
         self.control(stale_pairs=[], rest_stale_instruments=[])
         self.wait_running(port)
         assert self.state()["mm_session"]["expires_at"] == session["expires_at"]
         # Observe real recorder fees and shared wallet via FE, then both position holds.
+        poll(lambda: life_quotes_recorded(self, 8), description="durable LIFE quotes after reference recovery")
         self.fill_mm_buys()
         poll(lambda: self.sql("SELECT count(*) FROM trade_fills") == "2", description="MM separate market deduplicated fills")
         for market in ("spot", "perpetual"):
@@ -1366,7 +1399,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         # Filling the recorder rows is earlier than account-confirmed handoff
         # and replacement ACKs. A check spanning those changes correctly returns
         # incomplete; establish a stable fixture before asserting matched.
-        poll(lambda: sum(order['state'] in ('live', 'partially_filled') for order in self.ledger()['orders']) == 8
+        poll(lambda: life_quotes_recorded(self, 8)
              and self.sql("SELECT count(*) FROM orders WHERE id IN (SELECT order_id FROM trade_fills) "
                           "AND last_status IN ('BuyOrderCompleted','SellOrderCompleted')") == '2'
              and self.sql("SELECT count(DISTINCT connector_name) FROM positions WHERE trading_pair = 'LIFE-USDT' "

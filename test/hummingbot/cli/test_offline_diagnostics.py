@@ -111,6 +111,22 @@ def test_life_reconciliation_rechecks_only_a_pure_snapshot_race(monkeypatch, dif
         assert harness.metrics['reconciliation_attempts'] == 2
 
 
+def test_life_unresolved_identity_still_fails_and_reports_local_evidence(monkeypatch):
+    monkeypatch.setattr(test_e2e_offline, 'poll', lambda check, **kwargs: check())
+    markets = [dict(market='spot', state='incomplete', reasons=['unresolved_local_order_identity'], differences=[]),
+               dict(market='perpetual', state='matched', reasons=[], differences=[])]
+    check = dict(id='first', status='succeeded', report=dict(state='incomplete', markets=markets))
+    missing = dict(id='unresolved-spot', market='spot', side='BUY', exchange_order_id=None,
+                   status='OrderFailure', creation_pending=False, failure_reason='prepared_no_transport', extra='private')
+    known = dict(missing, id='known', exchange_order_id='123')
+    admin = MagicMock(side_effect=[(202, check), (200, {'check': check}), (200, {'items': [known, missing]})])
+    with pytest.raises(AssertionError, match='unresolved_local_order_identity') as failure:
+        test_e2e_offline.Harness.mm_reconciliation(SimpleNamespace(admin=admin, metrics={}), 'bot')
+    assert 'unresolved-spot' in str(failure.value) and 'prepared_no_transport' in str(failure.value)
+    assert 'private' not in str(failure.value) and 'known' not in str(failure.value)
+    assert [call.args[1] for call in admin.call_args_list] == ['/reconciliation/check', '/reconciliation', '/orders?limit=500']
+
+
 def test_completed_fault_is_saved_when_a_later_window_fails(monkeypatch, tmp_path):
     from scripts.test_mm_load import save_fault_progress
 
