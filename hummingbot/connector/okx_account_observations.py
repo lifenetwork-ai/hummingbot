@@ -28,6 +28,7 @@ class WalletReadMetrics:
     fault_reads: int = 0
     inflight_matches: int = 0
     cash_preserving_marks: int = 0
+    fixed_hold_marks: int = 0
     fault_ns: int = 0
     started_ns: int | None = None
 
@@ -41,6 +42,7 @@ class WalletReadMetrics:
         return dict(wallet_reads_total=self.reads, wallet_fault_reads_total=self.fault_reads,
                     wallet_inflight_matches_total=self.inflight_matches,
                     wallet_cash_preserving_marks_total=self.cash_preserving_marks,
+                    wallet_fixed_hold_marks_total=self.fixed_hold_marks,
                     wallet_fault_ms_total=(self.fault_ns + pending_ns) // 1_000_000)
 
 
@@ -446,39 +448,61 @@ def _remember_wallet_frame(connector, details, native_ms, event_ms, replay_bound
     frames[asset] = event_ms
 
 
-def _preserves_spot_cash(connector, observation, frozen, native_ms, event_ms):
-    """Prove that only the valuation of unavailable USDT moved, never the available limits."""
+def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_ms):
+    """Keep signed cash on a proven valuation change, otherwise return the recheck reason."""
     from hummingbot.core.order_submission_guard import admission_connectors
 
     snapshot = connector.balance_snapshot
-    if (connector.name != 'okx' or connector.balance_faults or connector._fill_confirmation_pending
-            or not native_ms or snapshot.confirmed_times.get('USDT') != native_ms
-            or not snapshot.observed_at or not snapshot.read_started_ns
-            or not 0 <= monotonic_ns() - snapshot.read_started_ns < MAX_RETENTION_READ_AGE_NS
-            or not event_ms or not 0 < event_ms - snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS
+    if connector.balance_faults:
+        return 'wallet_disputed'
+    if connector._fill_confirmation_pending:
+        return 'fill_pending'
+    if not native_ms or snapshot.confirmed_times.get('USDT') != native_ms:
+        return 'currency_time'
+    if (not snapshot.observed_at or not snapshot.read_started_ns
+            or not 0 <= monotonic_ns() - snapshot.read_started_ns < MAX_RETENTION_READ_AGE_NS):
+        return 'read_expired'
+    if (not event_ms or not 0 < event_ms - snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS
             or event_ms <= connector._wallet_frame_ms.get('USDT', 0)):
-        return False
+        return 'frame_time'
     markets = admission_connectors(connector, None)
-    if not markets or 'okx_perpetual' in markets:
-        return False
+    if connector.name != 'okx' or not markets or 'okx_perpetual' in markets:
+        return 'market_scope'
     signed = connector.account_balance_observations['USDT']
     if (_available_change(signed, observation) != 'equity'
             or connector._account_balances.get('USDT') != signed['equity']
             or connector._account_available_balances.get('USDT') != signed['available_equity']):
-        return False
-    # Only the equity and frozen columns may move, by exactly the same
-    # amount. Neither the signed nor the private allocation may exceed cash.
+        return 'balance_projection'
     gap = snapshot.spot_cash_gaps.get('USDT')
     if gap is None or gap < 0 or frozen is None or frozen < 0:
-        return False
+        return 'allocation_unverified'
     try:
         with localcontext() as context:
             context.traps[Inexact] = True
             locked = signed['cash_balance'] - signed['available_cash']
-            return (0 <= locked - gap == signed['equity'] - signed['available_equity']
-                    and frozen <= locked and frozen == observation['equity'] - observation['available_equity'])
+            # Reconstruct from the signed snapshot, never from a prior private
+            # mark. The residual stays unavailable, even if it is non-zero.
+            signed_frozen = locked - gap
+            if not 0 <= signed_frozen <= locked or frozen > locked:
+                return 'cash_exceeded'
+            signed_hold = signed['equity'] - signed['available_equity'] - signed_frozen
+            current_hold = observation['equity'] - observation['available_equity'] - frozen
+            if min(signed_hold, current_hold) < 0:
+                return 'hold_negative'
+            if signed_hold != current_hold:
+                return 'hold_changed'
+            if signed_hold > min(gap, locked - frozen):
+                return 'cash_exceeded'
     except ArithmeticError:
-        return False
+        return 'inexact'
+    # Preserve signed freshness. Discard the old collateral and fence lagging REST replies.
+    connector.frozen_quote_observation = None
+    _remember_wallet_frame(connector, details, native_ms, event_ms)
+    connector._wallet_read_metrics.cash_preserving_marks += 1
+    if signed_hold:
+        connector._wallet_read_metrics.fixed_hold_marks += 1
+    _notify_balance_update(connector)
+    return None
 
 
 def _available_change(signed, current):
@@ -587,7 +611,8 @@ def _cash_change(previous, current, gap_match):
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
-                                  reason='wallet_invalid_row', private_conflict=None, signed_dispute=False, changed_fields=None):
+                                  reason='wallet_invalid_row', private_conflict=None, signed_dispute=False,
+                                  changed_fields=None, mark_recheck_reason=None):
     first_dispute = not connector.balance_faults
     amounts = available_change = None
     if private_conflict and connector.name == 'okx':
@@ -637,7 +662,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                  wallet_frame_ms=private_conflict.event_ms if private_conflict else None,
                  wallet_row_ms=private_conflict.native_ms if private_conflict else None,
                  wallet_refresh_action=action, wallet_cash_change=change,
-                 wallet_available_change=available_change,
+                 wallet_available_change=available_change, wallet_mark_recheck_reason=mark_recheck_reason,
                  wallet_read_in_flight=connector._balance_read_lock.locked(),
                  **connector._wallet_read_metrics.fields(connector.balance_faults[asset].received_ns),
                  wallet_changed_fields=changed_fields, wallet_cash_split=split,
@@ -692,7 +717,7 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms, started
 
 
 def _request_private_recheck(connector, details, event_ms, native_ms, *, reason, signed_through=None, floor_ms=None,
-                             changed_fields=None):
+                             changed_fields=None, mark_recheck_reason=None):
     """Reuse a pending read only for the same dated balance conflict."""
     key = None
     if native_ms and event_ms and native_ms <= event_ms:
@@ -714,7 +739,7 @@ def _request_private_recheck(connector, details, event_ms, native_ms, *, reason,
     _request_balance_verification(connector, details['ccy'], floor_ms if signed else native_ms,
                                   signed_through if signed else event_ms, require_signed=signed,
                                   reason=reason, private_conflict=key, signed_dispute=signed and key is not None,
-                                  changed_fields=changed_fields)
+                                  changed_fields=changed_fields, mark_recheck_reason=mark_recheck_reason)
 
 
 def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None, local_dispute=False):
@@ -1304,20 +1329,17 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
             elif covered:
                 # Log only normalized field names, never account amounts or raw frames.
                 changed = [key for key, value in observation.items() if previous.get(key) != value]
+                mark_recheck_reason = None
                 if asset == 'USDT' and frozen_changed:
                     changed.append('frozen')
-                    if changed == ['equity', 'frozen'] and _preserves_spot_cash(
-                            connector, observation, frozen, native_ms, event_ms):
-                        # Keep the signed cash and its original freshness. The old
-                        # freeze is no longer collateral. Fence lagging REST replies.
-                        connector.frozen_quote_observation = None
-                        _remember_wallet_frame(connector, details, native_ms, event_ms)
-                        connector._wallet_read_metrics.cash_preserving_marks += 1
-                        _notify_balance_update(connector)
+                if changed == ['equity', 'frozen']:
+                    mark_recheck_reason = _apply_spot_mark(connector, details, observation, frozen, native_ms, event_ms)
+                    if mark_recheck_reason is None:
                         return False
                 _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_signed_conflict',
                                          signed_through=replay_bound, floor_ms=confirmed_ms,
-                                         changed_fields=','.join(changed) or 'balance_projection')
+                                         changed_fields=','.join(changed) or 'balance_projection',
+                                         mark_recheck_reason=mark_recheck_reason)
             else:
                 _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_private_tie')
         elif private:

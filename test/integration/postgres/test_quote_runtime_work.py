@@ -117,8 +117,9 @@ def test_closed_history_does_not_expand_native_order_work(native, monkeypatch, h
 
 
 @pytest.mark.parametrize('change', ['echo', 'new-freeze', 'usdt-mark', 'usdt-available',
-                                    'usdt-preserved', 'usdt-mismatch'])
+                                    'usdt-preserved', 'usdt-fixed-hold', 'usdt-mismatch'])
 def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, monkeypatch, change):
+    preserved = change in ('usdt-preserved', 'usdt-fixed-hold')
     market, owner = native.market, native.owner
     authorize, venue = owner.authorize_rest, native.transport.call.side_effect
     ready, release = asyncio.Event(), asyncio.Event()
@@ -132,6 +133,9 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
         latest_quote = dict(quote, eq='990', frozenBal='51')
         if change == 'usdt-available':
             latest_quote.update(availEq='899')
+        elif change == 'usdt-fixed-hold':
+            quote.update(eq='950.5')
+            latest_quote.update(eq='951.5')
         elif change in ('usdt-preserved', 'usdt-mismatch'):
             quote.update(eq='950')
             latest_quote.update(eq='951' if change == 'usdt-preserved' else '951.01')
@@ -173,7 +177,7 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
 
     async def exercise():
         nonlocal started
-        mark_before_dispatch = change in ('usdt-preserved', 'usdt-mismatch')
+        mark_before_dispatch = preserved or change == 'usdt-mismatch'
         if not mark_before_dispatch:
             await market._update_balances()
         poll = market._poll_notifier
@@ -190,7 +194,7 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
                 apply_private_account_update(market, dict(uTime='1200', details=[frozen]))
             started = time.perf_counter()
             release.set()
-            if change == 'usdt-preserved':
+            if preserved:
                 assert not poll.refresh.is_set() and not poll.full_poll
             else:
                 await asyncio.sleep(0)
@@ -208,8 +212,8 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
     native.transport.call.side_effect = dispatch
     native.loop.run_until_complete(exercise())
     report(f'wallet-burst-{change}', dict(reads=len(reads), dispatch_ms=dispatch_ms))
-    expected_reads = {'new-freeze': 2, 'usdt-available': 2, 'usdt-preserved': 0}
-    assert len(reads) == expected_reads.get(change, 1)
+    expected_reads = {'new-freeze': 2, 'usdt-available': 2}
+    assert len(reads) == (0 if preserved else expected_reads.get(change, 1))
     assert len(prepared) == len(dispatch_ms) == 6
     with native.manager.get_new_session() as db:
         assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 6

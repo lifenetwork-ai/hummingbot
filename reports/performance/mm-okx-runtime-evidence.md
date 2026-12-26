@@ -1724,3 +1724,35 @@ each connector lifetime to count frames handled by this proof. Compare
 with signed reads, dispute time, blocked admissions and eligibility
 unknown seconds over matching periods. A handled frame does not necessarily
 save a whole HTTP request because concurrent reads can already coalesce.
+
+## Spot USDT rechecks on 00588-9c8
+
+From 12:42:59 to 13:12:59 UTC on 2026-12-26, Demo emitted 586
+`okx_wallet_recheck` events. In 213 USDT frames only equity and frozen
+funds changed. The counter for the zero-residual proof increased by 19.
+Coverage recorded 123.04 seconds of unknown eligibility. The logs do
+not show how much of this time these frames caused.
+
+For a Spot-only account compare `eq - availEq - frozenBal` between
+the signed row and the private frame. A constant nonnegative remainder
+can be kept unavailable if both allocations fit within `cashBal - availBal`.
+Require exact decimal arithmetic, unchanged principal and available limits,
+and the same clock, freshness and pending-fill checks as for zero.
+Discard prior frozen collateral. Never advance the signed observation.
+
+Replay each of the 213 clock pairs separately with a fresh signed row,
+no other faults and synthetic amounts. With cash 100, available cash 80,
+available equity 79 and frozen funds moving from 10 to 11, an equity move
+from 89.5 to 90.5 preserved cash in 211 cases. Two frames exceeded the
+one-second clock bound. An equity move to 90.51 required rechecking
+all 213. The actual amounts were absent from the logs.
+
+In the six-order PostgreSQL test above, `usdt-fixed-hold` used one
+simulated 75 ms read at `2fdeebc2b` and zero after this change. The last
+dispatch took 127 ms and 28 ms respectively in single local runs.
+All six orders received durable ACKs in both runs.
+
+After deployment, measure the increase in `wallet_fixed_hold_marks_total`
+within each connector lifetime. It is a subset of
+`wallet_cash_preserving_marks_total`. Group remaining mark rechecks by
+`wallet_mark_recheck_reason` before attributing any change in coverage.

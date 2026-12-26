@@ -3550,11 +3550,13 @@ async def test_spot_wallet_counters_measure_overlapping_faults_once(monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', [
-    'up', 'down', 'cash', 'available', 'margin', 'frozen_only', 'rounding', 'signed_gap', 'over_cash',
+    'up', 'down', 'fixed_hold_up', 'fixed_hold_down', 'cash', 'available', 'margin', 'frozen_only',
+    'rounding', 'signed_gap', 'negative_hold', 'over_cash', 'hold_over_cash',
     'tied', 'older', 'fill', 'expired', 'shared', 'unbound', 'unverified_peer', 'future', 'missing',
 ])
-async def test_spot_valuation_requires_exact_evidence_before_reusing_signed_cash(monkeypatch, case):
+async def test_spot_valuation_requires_exact_evidence_before_reusing_signed_cash(monkeypatch, caplog, case):
     from hummingbot.core import order_submission_guard
+    from hummingbot.logger.service_logging import ServiceFormatter
 
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     markets = {'okx': connector}
@@ -3562,14 +3564,22 @@ async def test_spot_valuation_requires_exact_evidence_before_reusing_signed_cash
         markets['okx_perpetual'] = object()
     monkeypatch.setattr(order_submission_guard, '_guard', None if case == 'unbound' else SimpleNamespace(connectors=markets))
     original = dict(cash('USDT', 100, 1000), availBal='80', availEq='79', eq='89', frozenBal='10')
-    if case == 'signed_gap':
+    if case in ('signed_gap', 'fixed_hold_up', 'fixed_hold_down', 'hold_over_cash'):
         original.update(eq='89.5')
+    elif case == 'negative_hold':
+        original.update(eq='88.5')
     await read_wallet(connector, 1100, original)
     snapshot = connector.balance_snapshot
     signed = connector.account_balance_observations['USDT']
     changed = dict(original, eq='90', frozenBal='11')
     if case == 'down':
         changed.update(eq='88', frozenBal='9')
+    elif case == 'fixed_hold_up':
+        changed.update(eq='90.5')
+    elif case == 'fixed_hold_down':
+        changed.update(eq='88.5', frozenBal='9')
+    elif case == 'negative_hold':
+        changed.update(eq='89.5')
     elif case == 'cash':
         changed.update(cashBal='101')
     elif case == 'available':
@@ -3582,6 +3592,8 @@ async def test_spot_valuation_requires_exact_evidence_before_reusing_signed_cash
         changed.update(eq='90.00000000000000000000000000001')
     elif case == 'over_cash':
         changed.update(eq='100', frozenBal='21')
+    elif case == 'hold_over_cash':
+        changed.update(eq='99.5', frozenBal='20')
     elif case == 'missing':
         changed.pop('frozenBal')
     elif case == 'expired':
@@ -3596,9 +3608,18 @@ async def test_spot_valuation_requires_exact_evidence_before_reusing_signed_cash
     assert connector.balance_snapshot is snapshot
     assert connector.account_balance_observations['USDT'] is signed
     assert connector.frozen_quote_observation is None
-    if case not in ('up', 'down'):
+    if case not in ('up', 'down', 'fixed_hold_up', 'fixed_hold_down'):
         assert 'USDT' in connector.balance_faults
         assert connector._poll_notifier.is_set()
+        expected = {'signed_gap': 'hold_changed', 'negative_hold': 'hold_negative',
+                    'rounding': 'inexact', 'over_cash': 'cash_exceeded', 'hold_over_cash': 'cash_exceeded',
+                    'expired': 'read_expired',
+                    'shared': 'market_scope', 'fill': 'fill_pending', 'unverified_peer': 'wallet_disputed',
+                    'tied': 'frame_time', 'older': 'frame_time', 'future': 'frame_time'}
+        if case in expected:
+            record = next(r for r in caplog.records if getattr(r, 'asset', '') == 'USDT')
+            logged = json.loads(ServiceFormatter('json', {}).format(record))
+            assert logged['wallet_mark_recheck_reason'] == expected[case]
         return
     assert not connector.balance_faults and not connector._poll_notifier.is_set()
     assert available_quote(connector) == 79
@@ -3609,22 +3630,26 @@ async def test_spot_valuation_requires_exact_evidence_before_reusing_signed_cash
     debit = dict(changed, availBal='75')
     await private_account_update(connector, dict(uTime='1300', details=[debit]))
     assert_quote_blocked(connector)
+    record = next(r for r in caplog.records if getattr(r, 'asset', '') == 'USDT')
+    logged = json.loads(ServiceFormatter('json', {}).format(record))
+    assert logged['wallet_fixed_hold_marks_total'] == int(case.startswith('fixed_hold'))
     await read_wallet(connector, 1400, debit)
     assert available_quote(connector) == 75
 
 
 @pytest.mark.asyncio
-async def test_spot_valuation_does_not_authorize_a_lagging_signed_debit_or_clear_an_existing_fault(monkeypatch, caplog):
+@pytest.mark.parametrize('hold', [Decimal(0), Decimal('.5')])
+async def test_spot_valuation_does_not_authorize_a_lagging_signed_debit_or_clear_an_existing_fault(monkeypatch, caplog, hold):
     from hummingbot.core import order_submission_guard
     from hummingbot.logger.service_logging import ServiceFormatter
 
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     monkeypatch.setattr(order_submission_guard, '_guard', SimpleNamespace(connectors={'okx': connector}))
-    row = dict(cash('USDT', 100, 1000), availBal='80', availEq='79', eq='89', frozenBal='10')
+    row = dict(cash('USDT', 100, 1000), availBal='80', availEq='79', eq=str(89 + hold), frozenBal='10')
     await read_wallet(connector, 1100, row)
-    marked = dict(row, eq='88', frozenBal='9')
+    marked = dict(row, eq=str(88 + hold), frozenBal='9')
     await private_account_update(connector, dict(uTime='1200', details=[marked]))
-    await private_account_update(connector, dict(uTime='1250', details=[dict(row, eq='87', frozenBal='8')]))
+    await private_account_update(connector, dict(uTime='1250', details=[dict(row, eq=str(87 + hold), frozenBal='8')]))
     assert available_quote(connector) == 79 and connector._wallet_frame_ms['USDT'] == 1250
     # A reply predating the latest frame must not replace the signed cash.
     await read_wallet(connector, 1220, dict(row, availBal='75'))
