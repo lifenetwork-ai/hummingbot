@@ -11,6 +11,7 @@ from hummingbot.connector.okx_account_observations import (
     MAX_RETENTION_READ_AGE_NS,
     WALLET_RECHECK_WAIT_NS,
     BalanceSnapshot,
+    WalletReadMetrics,
 )
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
@@ -210,6 +211,7 @@ class OKXAccountPolling:
         self.balance_observation_times = {}
         self._wallet_frame_ms = {}
         self._balance_read_lock = asyncio.Lock()
+        self._wallet_read_metrics = WalletReadMetrics()
         self.balance_snapshot = BalanceSnapshot()
         self._account_update_ms = 0
         self._account_equity_version = (0, None)
@@ -297,7 +299,7 @@ class OKXAccountPolling:
         # has to pass its final check. Both wallet and status polls use this.
         return not recording_spot_send(self, order)
 
-    def can_refresh_wallet_only(self, *, unchanged_available=False):
+    def can_refresh_wallet_only(self, *, valuation_update=False):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""
         notifier = self._poll_notifier
         started = notifier.last_full_started
@@ -311,7 +313,7 @@ class OKXAccountPolling:
             return True
         # A USDT valuation update still needs a signed read. Use the normal
         # stream/urgent-order cadence for order history, without moving it.
-        return (unchanged_available and not self._fill_confirmation_pending and self._user_stream_tracker is not None
+        return (valuation_update and not self._fill_confirmation_pending and self._user_stream_tracker is not None
                 and self.current_timestamp > 0 and self._user_stream_tracker.last_recv_time > 0
                 and elapsed < super()._get_poll_interval(self.current_timestamp))
 

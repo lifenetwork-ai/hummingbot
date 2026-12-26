@@ -21,6 +21,27 @@ MAX_RETENTION_READ_AGE_NS = 1_000_000_000
 WALLET_RECHECK_WAIT_NS = int(WALLET_RECHECK_WAIT_SECONDS * 1e9)
 
 
+@dataclass(slots=True)
+class WalletReadMetrics:
+    """Connector lifetime counters. Overlapping currency disputes share one interval."""
+    reads: int = 0
+    fault_reads: int = 0
+    inflight_matches: int = 0
+    fault_ns: int = 0
+    started_ns: int | None = None
+
+    def settled(self):
+        if self.started_ns is not None:
+            self.fault_ns += max(0, monotonic_ns() - self.started_ns)
+            self.started_ns = None
+
+    def fields(self, now_ns):
+        pending_ns = max(0, now_ns - self.started_ns) if self.started_ns is not None else 0
+        return dict(wallet_reads_total=self.reads, wallet_fault_reads_total=self.fault_reads,
+                    wallet_inflight_matches_total=self.inflight_matches,
+                    wallet_fault_ms_total=(self.fault_ns + pending_ns) // 1_000_000)
+
+
 class PositionConfirmation(NamedTuple):
     venue_ms: int | None
     trade_id: int | None
@@ -167,6 +188,7 @@ class _BalanceFault(NamedTuple):
     retention_failure: str | None = None
     cash_hold: _SpotCashHold | None = None
     amounts_since_ns: int | None = None
+    usdt_mark_only: bool = False
 
     @property
     def retention_deadline_ns(self):
@@ -422,8 +444,19 @@ def _remember_wallet_frame(connector, details, native_ms, event_ms, replay_bound
     frames[asset] = event_ms
 
 
+def _available_change(signed, current):
+    """Compare the two independent limits on Spot cash without crediting a residual."""
+    for key in ('cash_balance', 'available_cash', 'available_equity', 'equity'):
+        before, after = signed.get(key), current.get(key)
+        if before is None or after is None or min(before, after) < 0:
+            return 'unverified'
+        if before != after:
+            return key
+    return 'unchanged'
+
+
 def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bounded_private=False, require_signed=False,
-                private_conflict=None, signed_dispute=False):
+                private_conflict=None, signed_dispute=False, available_change=None):
     faults = connector.balance_faults
     previous = faults.get(asset)
     if asset in (None, 'USDT'):
@@ -438,6 +471,8 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     # Only a strictly newer, valid wallet update can continue the original
     # hold. The latest receipt still fences any signed reads already in flight.
     received_ns = monotonic_ns()
+    if not faults:
+        connector._wallet_read_metrics.started_ns = received_ns
     retention_read_ns = retention_started_ns = None
     failure = None
     if (signed_dispute and private_conflict and connector.name == 'okx'
@@ -464,6 +499,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
         failure = 'frame_not_newer'
     cash_hold = None
     amounts_since_ns = None
+    usdt_mark_only = False
     if retention_read_ns:
         # New envelopes always advance the venue fence. Remember when these
         # exact amounts first appeared, without carrying across an A-B-A change.
@@ -480,13 +516,18 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
             row = dict(private_conflict.amounts)
             _, gap = _cash_split_and_gap(connector, asset, row)
             cash_hold = _SpotCashHold.from_row(row, gap, previous=cash_hold)
+            # A return to the original amounts cannot erase an intervening
+            # debit or release, even if REST exactly matches the final row.
+            usdt_mark_only = (asset == 'USDT' and available_change == 'equity'
+                              and (previous is None or previous.usdt_mark_only))
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0, frame_ms),
                                   received_ns, needs_signed_read,
                                   bounded_private and (previous is None or previous.bounded_private), private_conflict,
                                   confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns,
                                   retention_snapshot=connector.balance_snapshot if retention_read_ns else None,
-                                  retention_failure=failure, cash_hold=cash_hold, amounts_since_ns=amounts_since_ns)
+                                  retention_failure=failure, cash_hold=cash_hold, amounts_since_ns=amounts_since_ns,
+                                  usdt_mark_only=usdt_mark_only)
 
 
 def _cash_change(previous, current, gap_match):
@@ -511,19 +552,22 @@ def _cash_change(previous, current, gap_match):
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
                                   reason='wallet_invalid_row', private_conflict=None, signed_dispute=False, changed_fields=None):
     first_dispute = not connector.balance_faults
+    amounts = available_change = None
+    if private_conflict and connector.name == 'okx':
+        amounts = dict(private_conflict.amounts)
+        available_change = _available_change(connector.account_balance_observations.get(asset, {}), amounts)
     _invalidate(connector, asset, currency_ms=currency_ms, account_ms=account_ms,
                 bounded_private=bounded_private, require_signed=require_signed, private_conflict=private_conflict,
-                signed_dispute=signed_dispute)
+                signed_dispute=signed_dispute, available_change=available_change)
     notifier = connector._poll_notifier
     active = getattr(connector, '_active_poll_notifier', None) is notifier
     # A dated local dispute can use the serial reader while order GETs drain,
     # or just after a full sweep if no urgent order status needs a new sweep.
     local_wallet = signed_dispute and reason in ('wallet_signed_conflict', 'wallet_signed_dispute')
-    unchanged_available = False
+    valuation_update = False
     split = signed_split = gap_match = change = None
     routine = False
-    if private_conflict and connector.name == 'okx':
-        amounts = dict(private_conflict.amounts)
+    if amounts is not None:
         split, gap = _cash_split_and_gap(connector, asset, amounts)
         if signed_dispute:
             signed_split = _retained_split(connector.balance_snapshot.spot_cash_gaps.get(asset))
@@ -535,16 +579,17 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
             verified = fault is not None and _freeze_failure(connector, asset, private_conflict) is None
             if first_dispute and verified and asset == 'USDT':
                 signed = connector.account_balance_observations[asset]
-                unchanged_available = (amounts['equity'] != signed.get('equity')
-                                       and amounts['available_cash'] == signed.get('available_cash')
-                                       and amounts['available_equity'] == signed.get('available_equity'))
+                # A valuation can also move availEq. Refresh it before
+                # admission, but it does not itself require order history.
+                valuation_update = (amounts['equity'] != signed.get('equity')
+                                    and available_change in ('equity', 'available_equity'))
             routine = (verified and fault.cash_hold is not None and fault.cash_hold.exact
                        and fault.retention_deadline_ns is not None
                        and fault.retention_read_ns <= fault.received_ns < fault.retention_deadline_ns
                        and None not in connector.balance_faults and changed_fields != 'balance_projection'
                        and (change in ('freeze', 'release') or (asset == 'USDT' and change == 'equity_only')))
     if ((private_conflict or signed_dispute) and active
-            or local_wallet and connector.can_refresh_wallet_only(unchanged_available=unchanged_available)):
+            or local_wallet and connector.can_refresh_wallet_only(valuation_update=valuation_update)):
         queued = notifier.request_refresh(active=active, wallet=True)
         action = 'wallet' if queued else 'coalesced'
     else:
@@ -555,6 +600,9 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                  wallet_frame_ms=private_conflict.event_ms if private_conflict else None,
                  wallet_row_ms=private_conflict.native_ms if private_conflict else None,
                  wallet_refresh_action=action, wallet_cash_change=change,
+                 wallet_available_change=available_change,
+                 wallet_read_in_flight=connector._balance_read_lock.locked(),
+                 **connector._wallet_read_metrics.fields(connector.balance_faults[asset].received_ns),
                  wallet_changed_fields=changed_fields, wallet_cash_split=split,
                  wallet_signed_cash_split=signed_split, wallet_cash_gap_match=gap_match)
     if routine:
@@ -586,7 +634,10 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms, started
     hold = fault.cash_hold
     if hold is None:
         return False
-    if not hold.exact:
+    # A Spot USDT valuation can move equity and frozen funds together.
+    # Both availability fields must have stayed unchanged throughout.
+    mark_only = fault.usdt_mark_only and not connector._fill_confirmation_pending
+    if not hold.exact and not mark_only:
         # A residual never qualifies a read already in flight when cash
         # changed. A read started after that change can cover an echo or a
         # sibling freeze only if it proves the latest envelope and all amounts.
@@ -681,6 +732,9 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
         if fault.signed_confirmation is not None:
             fault.signed_confirmation.set()
     if snapshot is not None and not connector.balance_faults:
+        connector._wallet_read_metrics.settled()
+        if matched:
+            connector._wallet_read_metrics.inflight_matches += 1
         connector._poll_notifier.settle_wallet_refresh(matched=matched)
     if retry:
         notifier = connector._poll_notifier
@@ -822,6 +876,9 @@ async def refresh_account_balances(connector, request):
     before = {asset: observations.get(asset) for asset in observations.keys() | connector._account_balances.keys()
               | connector._account_available_balances.keys()}
     equity_version = connector._account_equity_version
+    connector._wallet_read_metrics.reads += 1
+    if connector.balance_faults:
+        connector._wallet_read_metrics.fault_reads += 1
     started_ns = monotonic_ns()
     response = await request
     if isinstance(response, dict) and 'code' in response and response['code'] != '0':
@@ -1054,6 +1111,8 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
     fault = connector.balance_faults.get(asset)
     if accepted and fault and fault.private_supersedes(native_ms):
         del connector.balance_faults[asset]
+        if not connector.balance_faults:
+            connector._wallet_read_metrics.settled()
     if accepted:
         _observe_wallet(connector, (asset,))
     return accepted

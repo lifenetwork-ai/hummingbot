@@ -1643,3 +1643,50 @@ individual local runs with a simulated venue.
 
 The contribution of these races to Demo warnings and dispatch latency
 still needs a matched post-deploy window.
+
+## Spot wallet rechecks on 00585-nhg
+
+From 06:14 to 06:44 UTC on 2026-12-26, 717 of 783 Demo wallet warnings
+reported a changed cash residual. All 717 private frames postdated the
+signed account time and retained the signed currency time. No frame
+timestamp repeated within a currency. In 196 USDT rows only equity and
+frozen balance changed. Another 119 also changed available equity. The
+remaining 402 changed available cash (253 USDT, 149 BTC).
+
+Replay each timestamp pair and field mask independently with synthetic
+amounts satisfying the logged cash split. The log lacks amounts, HTTP
+start times and subsequent REST replies. Each column below imposes a
+response order and content on the same 717 observations.
+
+| Replay condition | One balance read | Two balance reads |
+| --- | ---: | ---: |
+| Frame before request, later matching signed reply | 717 | 0 |
+| Frame during request, later matching signed reply | 196 | 521 |
+| Frame during request, matching reply tied at the frame time | 0 | 717 |
+| Frame during request, later reply with previous amounts | 0 | 717 |
+
+The 196 count describes an opportunity under forced overlap. Actual
+savings depend on how often these events overlap a read that confirms
+all disputed currencies. A change to available equity still requires
+a separate read in this replay. With unchanged cash and a healthy
+stream, a valuation update alone need not trigger an extra order sweep.
+Scheduled and urgent polls still run.
+
+Run `python scripts/test_postgres.py test/integration/postgres/test_quote_runtime_work.py -k six_prepared -s`.
+With a 75 ms simulated REST delay, the USDT valuation case at
+`d3e33cdc7` used two reads and dispatched the sixth order after 233 ms.
+Two local runs with the change used one read and dispatched the sixth
+order after 106 and 120 ms. A new base freeze or changed USDT available
+equity required two reads. All six orders received durable ACKs.
+These timings include local scheduling and PostgreSQL work.
+
+For a deployed comparison, difference the counters on successive
+`okx_wallet_recheck` records within one connector lifetime. Split at
+owner changes, restarts and counter resets. `wallet_reads_total` counts
+signed balance read attempts, including background reads.
+`wallet_fault_reads_total` counts the subset started during a dispute.
+`wallet_inflight_matches_total` counts responses that settled the whole
+wallet with matching concurrent evidence. `wallet_fault_ms_total` measures
+time with at least one unresolved currency, including the current interval,
+counting overlap once. Existing funded quotes may remain open throughout.
+Measure two-sided coverage separately.

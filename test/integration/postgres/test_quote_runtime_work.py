@@ -116,8 +116,8 @@ def test_closed_history_does_not_expand_native_order_work(native, monkeypatch, h
     assert plans and max(p['visits'] for p in plans) < 1000
 
 
-@pytest.mark.parametrize('changed', [False, True], ids=['echo', 'new-freeze'])
-def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, monkeypatch, changed):
+@pytest.mark.parametrize('change', ['echo', 'new-freeze', 'usdt-mark', 'usdt-available'])
+def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, monkeypatch, change):
     market, owner = native.market, native.owner
     authorize, venue = owner.authorize_rest, native.transport.call.side_effect
     ready, release = asyncio.Event(), asyncio.Event()
@@ -125,7 +125,14 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
     base = dict(ccy='LIFE', uTime='1000', cashBal='100', eq='100', availBal='99', availEq='99', frozenBal='0')
     quote = dict(ccy='USDT', uTime='1000', cashBal='1000', eq='1000', availBal='1000', availEq='1000', frozenBal='0')
     frozen = dict(base, availBal='90', availEq='90', frozenBal='9')
-    latest = dict(frozen, availBal='89', availEq='89', frozenBal='10') if changed else frozen
+    latest = dict(frozen, availBal='89', availEq='89', frozenBal='10') if change == 'new-freeze' else frozen
+    if change.startswith('usdt'):
+        quote.update(availBal='900', availEq='900', frozenBal='50')
+        latest_quote = dict(quote, eq='990', frozenBal='51')
+        if change == 'usdt-available':
+            latest_quote.update(availEq='899')
+    else:
+        latest_quote = quote
     started = None
 
     async def barrier(request):
@@ -141,9 +148,9 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
         reads.append(time.perf_counter())
         assert len(reads) <= 2
         if len(reads) == 1:
-            apply_private_account_update(market, dict(uTime='1250', details=[latest]))
+            apply_private_account_update(market, dict(uTime='1250', details=[latest, latest_quote]))
         await asyncio.sleep(.075)  # Simulated signed REST latency, never a pass threshold.
-        return dict(code='0', data=[dict(uTime='1300', details=[latest, quote])])
+        return dict(code='0', data=[dict(uTime='1300', details=[latest, latest_quote])])
 
     async def dispatch(request):
         dispatch_ms.append((time.perf_counter() - started) * 1000)
@@ -182,8 +189,8 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
     monkeypatch.setattr(market, '_api_get', balance)
     native.transport.call.side_effect = dispatch
     native.loop.run_until_complete(exercise())
-    report(f'wallet-burst-changed-{changed}', dict(reads=len(reads), dispatch_ms=dispatch_ms))
-    assert len(reads) == (2 if changed else 1)
+    report(f'wallet-burst-{change}', dict(reads=len(reads), dispatch_ms=dispatch_ms))
+    assert len(reads) == (2 if change in ('new-freeze', 'usdt-available') else 1)
     assert len(prepared) == len(dispatch_ms) == 6
     with native.manager.get_new_session() as db:
         assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 6

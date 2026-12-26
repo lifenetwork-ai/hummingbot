@@ -3397,7 +3397,7 @@ async def test_signed_read_after_last_cash_change_can_cover_repeated_residual_fr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['allocation', 'cash_changed', 'stale_stream', 'scheduled', 'fill', 'overdue',
-                                  'price_only', 'overstated', 'undated', 'urgent'])
+                                  'price_only', 'mark_with_available_equity', 'overstated', 'undated', 'urgent'])
 async def test_spot_mark_recheck_uses_signed_wallet_without_extra_order_sweep(monkeypatch, case):
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     poll = connector._poll_notifier
@@ -3412,6 +3412,8 @@ async def test_spot_mark_recheck_uses_signed_wallet_without_extra_order_sweep(mo
     newer = dict(row, eq='9.9', frozenBal='1.1')
     if case == 'cash_changed':
         newer['cashBal'] = '11'
+    elif case == 'mark_with_available_equity':
+        newer.update(availEq='8.1')
     elif case == 'allocation':
         newer.update(availBal='7', availEq='7')
     elif case == 'overstated':
@@ -3426,8 +3428,9 @@ async def test_spot_mark_recheck_uses_signed_wallet_without_extra_order_sweep(mo
     await private_account_update(connector, dict(uTime='' if case == 'undated' else '1300', details=[newer]))
     assert_quote_blocked(connector)
     assert poll.is_set()
-    assert poll.full_poll is (case != 'price_only')
-    if case == 'price_only':
+    wallet_only = case in ('price_only', 'mark_with_available_equity')
+    assert poll.full_poll is not wallet_only
+    if wallet_only:
         connector._update_order_status = AsyncMock()
         connector._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uTime='1400', details=[newer])]))
         await connector._run_status_poll(poll)
@@ -3448,3 +3451,98 @@ async def test_spot_mark_recheck_uses_signed_wallet_without_extra_order_sweep(mo
             assert available_quote(connector) == 8
         assert connector._api_get.await_count == 3
         connector._update_order_status.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'mark', 'second_mark', 'intervening_cash', 'intervening_equity', 'available_equity',
+    'principal', 'frozen_only', 'tie', 'stale', 'different_signed', 'fill', 'peer_fault', 'perpetual'])
+async def test_inflight_signed_read_corroborates_only_unchanged_spot_usdt_availability(case):
+    connector = (OkxPerpetualDerivative(trading_pairs=[], trading_required=False) if case == 'perpetual'
+                 else OkxExchange('', '', '', trading_pairs=[], trading_required=False))
+    original = dict(cash('USDT', 100, 1000), availBal='80', availEq='79', frozenBal='10')
+    await read_wallet(connector, 1100, original)
+    update = dict(original, eq='99', frozenBal='11')
+    if case == 'available_equity':
+        update['availEq'] = '78'
+    elif case == 'principal':
+        update['cashBal'] = '101'
+    elif case == 'frozen_only':
+        update['eq'] = '100'
+    poll = connector._active_poll_notifier = connector._poll_notifier
+    reads = []
+    confirmations = []
+
+    async def request(**kwargs):
+        reads.append(1)
+        assert len(reads) <= 2
+        if len(reads) == 2:
+            assert not confirmations[0].is_set()
+            return dict(code='0', data=[dict(uTime='1400', details=[update])])
+        if case in ('intervening_cash', 'intervening_equity', 'second_mark'):
+            prior = dict(original, eq='98', frozenBal='12')
+            if case == 'intervening_cash':
+                prior['availBal'] = '78'
+            elif case == 'intervening_equity':
+                prior['availEq'] = '80'
+            await private_account_update(connector, dict(uTime='1150', details=[prior]))
+        await private_account_update(connector, dict(uTime='1200', details=[update]))
+        confirmations.extend(okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT'))
+        if case == 'fill':
+            connector.request_fill_confirmation(1)
+        if case == 'peer_fault':
+            await private_account_update(connector, dict(uTime='1250', details=[dict(cash('BTC', 1, 1100), eq='bad')]))
+        assert not admission_balance(connector, 'USDT').trusted
+        stamp = {'tie': '1200', 'stale': '1199'}.get(case, '1300')
+        signed = dict(update, frozenBal='12') if case == 'different_signed' else update
+        return dict(code='0', data=[dict(uTime=stamp, details=[signed])])
+
+    connector._api_get = connector._api_request = request
+    try:
+        await poll.read(connector._update_balances)
+    finally:
+        connector._active_poll_notifier = None
+    assert len(reads) == (1 if case in ('mark', 'second_mark') else 2)
+    assert confirmations[0].is_set() and not connector.balance_faults
+    assert not admission_balance(connector, 'USDT').covers(1.2, 1)
+
+
+@pytest.mark.asyncio
+async def test_spot_wallet_counters_measure_overlapping_faults_once(monkeypatch, caplog):
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    base = cash('BTC', 10, 1000)
+    quote = dict(cash('USDT', 100, 1000), availBal='80', availEq='79', frozenBal='10')
+    changed = dict(base, availEq='8', availBal='8', frozenBal='1')
+    marked = dict(quote, eq='98.73149', frozenBal='11')
+    now = 1_000_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    await read_wallet(connector, 1100, base, quote)
+    now += 10_000_000
+    await private_account_update(connector, dict(uTime='1200', details=[changed]))
+    now += 10_000_000
+
+    async def signed(**kwargs):
+        nonlocal now
+        now += 10_000_000
+        await private_account_update(connector, dict(uTime='1250', details=[marked]))
+        now += 50_000_000
+        return dict(code='0', data=[dict(uTime='1300', details=[changed, marked])])
+
+    connector._api_get = signed
+    await connector._update_balances()
+    assert not connector.balance_faults
+    now += 1_000_000_000
+    await private_account_update(connector, dict(uTime='1500', details=[quote]))
+    lines = [ServiceFormatter('json', {}).format(r) for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck']
+    assert '98.73149' not in ''.join(lines)
+    first, during, after = map(json.loads, lines)
+    assert first['wallet_available_change'] == 'available_cash'
+    assert during['wallet_available_change'] == 'equity'
+    assert during['wallet_read_in_flight'] and not after['wallet_read_in_flight']
+    assert during['wallet_fault_ms_total'] == 20
+    assert after['wallet_fault_ms_total'] == 70
+    assert after['wallet_reads_total'] == 2
+    assert after['wallet_fault_reads_total'] == 1
+    assert after['wallet_inflight_matches_total'] == 1
