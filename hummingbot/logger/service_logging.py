@@ -58,6 +58,7 @@ class ServiceFormatter(logging.Formatter):
                      "wallet_signed_cash_split", "wallet_cash_gap_match", "wallet_refresh_action", "wallet_cash_change",
                      "wallet_available_change", "wallet_read_in_flight",
                      "wallet_reads_total", "wallet_fault_reads_total", "wallet_inflight_matches_total", "wallet_fault_ms_total",
+                     "wallet_cash_preserving_marks_total",
                      "wallet_wait_ms", "wallet_last_frame_age_ms",
                      "retention_denial", "retention_detail", "retention_executor", "wallet_fault_cause",
                      "withdrawal_reasons", "withdrawal_stages", "withdrawal_policy",

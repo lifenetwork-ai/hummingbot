@@ -116,7 +116,8 @@ def test_closed_history_does_not_expand_native_order_work(native, monkeypatch, h
     assert plans and max(p['visits'] for p in plans) < 1000
 
 
-@pytest.mark.parametrize('change', ['echo', 'new-freeze', 'usdt-mark', 'usdt-available'])
+@pytest.mark.parametrize('change', ['echo', 'new-freeze', 'usdt-mark', 'usdt-available',
+                                    'usdt-preserved', 'usdt-mismatch'])
 def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, monkeypatch, change):
     market, owner = native.market, native.owner
     authorize, venue = owner.authorize_rest, native.transport.call.side_effect
@@ -131,6 +132,9 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
         latest_quote = dict(quote, eq='990', frozenBal='51')
         if change == 'usdt-available':
             latest_quote.update(availEq='899')
+        elif change in ('usdt-preserved', 'usdt-mismatch'):
+            quote.update(eq='950')
+            latest_quote.update(eq='951' if change == 'usdt-preserved' else '951.01')
     else:
         latest_quote = quote
     started = None
@@ -147,6 +151,9 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
             return dict(code='0', data=[dict(uTime='1100', details=[base, quote])])
         reads.append(time.perf_counter())
         assert len(reads) <= 2
+        if change == 'usdt-mismatch':
+            await asyncio.sleep(.075)
+            return dict(code='0', data=[dict(uTime='1300', details=[base, latest_quote])])
         if len(reads) == 1:
             apply_private_account_update(market, dict(uTime='1250', details=[latest, latest_quote]))
         await asyncio.sleep(.075)  # Simulated signed REST latency, never a pass threshold.
@@ -166,18 +173,29 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
 
     async def exercise():
         nonlocal started
-        await market._update_balances()
+        mark_before_dispatch = change in ('usdt-preserved', 'usdt-mismatch')
+        if not mark_before_dispatch:
+            await market._update_balances()
         poll = market._poll_notifier
         tasks = [asyncio.create_task(submit(i)) for i in range(6)]
         try:
             await asyncio.wait_for(ready.wait(), 5)
             market._active_poll_notifier = poll
-            apply_private_account_update(market, dict(uTime='1200', details=[frozen]))
+            if mark_before_dispatch:
+                # Start from a fresh signed snapshot even on a busy CI worker.
+                await market._update_balances()
+                apply_private_account_update(market, dict(uTime='1200', details=[latest_quote]))
+                assert bool(market.balance_faults) == (change == 'usdt-mismatch')
+            else:
+                apply_private_account_update(market, dict(uTime='1200', details=[frozen]))
             started = time.perf_counter()
             release.set()
-            await asyncio.sleep(0)
-            assert not native.recorder.order_writes.locked() and not owner.sent_intents
-            await market._status_polling_loop_fetch_updates(confirmation_only=True)
+            if change == 'usdt-preserved':
+                assert not poll.refresh.is_set() and not poll.full_poll
+            else:
+                await asyncio.sleep(0)
+                assert not native.recorder.order_writes.locked() and not owner.sent_intents
+                await market._status_polling_loop_fetch_updates(confirmation_only=True)
             await asyncio.gather(*tasks)
         finally:
             market._active_poll_notifier = None
@@ -190,7 +208,8 @@ def test_six_prepared_quotes_share_one_wallet_reader_before_final_send(native, m
     native.transport.call.side_effect = dispatch
     native.loop.run_until_complete(exercise())
     report(f'wallet-burst-{change}', dict(reads=len(reads), dispatch_ms=dispatch_ms))
-    assert len(reads) == (2 if change in ('new-freeze', 'usdt-available') else 1)
+    expected_reads = {'new-freeze': 2, 'usdt-available': 2, 'usdt-preserved': 0}
+    assert len(reads) == expected_reads.get(change, 1)
     assert len(prepared) == len(dispatch_ms) == 6
     with native.manager.get_new_session() as db:
         assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 6

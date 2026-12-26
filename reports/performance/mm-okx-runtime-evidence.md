@@ -1690,3 +1690,37 @@ wallet with matching concurrent evidence. `wallet_fault_ms_total` measures
 time with at least one unresolved currency, including the current interval,
 counting overlap once. Existing funded quotes may remain open throughout.
 Measure two-sided coverage separately.
+
+## Spot USDT valuation and available cash on 00587-g49
+
+Cloud Run emitted 702 `okx_wallet_recheck` records between 10:55:11 and
+11:21:25 UTC on 2026-12-26. Of the 272 USDT records where only equity
+and frozen funds changed, 226 arrived without a signed read in flight.
+Reusing a matching in-flight response could not remove the first read
+for those 226 events. Splitting at the counter reset at 11:00:42 UTC,
+the two intervals recorded 44 in-flight matches and 79.846 seconds
+with a wallet dispute. That duration counts overlapping currencies once.
+It does not measure lost two-sided coverage.
+
+The existing logs contain field names but no private amounts. They cannot
+establish how often the following narrower proof holds. In a managed
+Spot-only wallet, both rows must have identical principal, available cash,
+available equity and currency time. Each row must also satisfy exactly
+`equity - available_equity == frozen` and `available_cash + frozen <= cash`.
+Keep the original signed cash observation and its freshness, invalidate
+the old frozen collateral and retain the newer private frame time as a
+fence against lagging reads. A pending fill or wallet dispute still requires
+verification.
+
+Run `python scripts/test_postgres.py test/integration/postgres/test_quote_runtime_work.py -k six_prepared -s`.
+In a local run, six prepared orders reached dispatch in 30 ms with matching
+amounts and zero extra balance requests. A 0.01 USDT mismatch required one
+75 ms simulated REST read and reached the sixth dispatch at 106 ms.
+Both cases persisted six acknowledgements. These are two synthetic inputs
+on the same code version.
+
+After deployment, difference `wallet_cash_preserving_marks_total` within
+each connector lifetime to count frames handled by this proof. Compare
+with signed reads, dispute time, blocked admissions and eligibility
+unknown seconds over matching periods. A handled frame does not necessarily
+save a whole HTTP request because concurrent reads can already coalesce.

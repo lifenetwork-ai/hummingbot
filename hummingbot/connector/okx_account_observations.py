@@ -27,6 +27,7 @@ class WalletReadMetrics:
     reads: int = 0
     fault_reads: int = 0
     inflight_matches: int = 0
+    cash_preserving_marks: int = 0
     fault_ns: int = 0
     started_ns: int | None = None
 
@@ -39,6 +40,7 @@ class WalletReadMetrics:
         pending_ns = max(0, now_ns - self.started_ns) if self.started_ns is not None else 0
         return dict(wallet_reads_total=self.reads, wallet_fault_reads_total=self.fault_reads,
                     wallet_inflight_matches_total=self.inflight_matches,
+                    wallet_cash_preserving_marks_total=self.cash_preserving_marks,
                     wallet_fault_ms_total=(self.fault_ns + pending_ns) // 1_000_000)
 
 
@@ -442,6 +444,41 @@ def _remember_wallet_frame(connector, details, native_ms, event_ms, replay_bound
         else:
             connector.balance_faults[asset] = fault._replace(account_ms=event_ms, retention_read_ns=None)
     frames[asset] = event_ms
+
+
+def _preserves_spot_cash(connector, observation, frozen, native_ms, event_ms):
+    """Prove that only the valuation of unavailable USDT moved, never the available limits."""
+    from hummingbot.core.order_submission_guard import admission_connectors
+
+    snapshot = connector.balance_snapshot
+    if (connector.name != 'okx' or connector.balance_faults or connector._fill_confirmation_pending
+            or not native_ms or snapshot.confirmed_times.get('USDT') != native_ms
+            or not snapshot.observed_at or not snapshot.read_started_ns
+            or not 0 <= monotonic_ns() - snapshot.read_started_ns < MAX_RETENTION_READ_AGE_NS
+            or not event_ms or not 0 < event_ms - snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS
+            or event_ms <= connector._wallet_frame_ms.get('USDT', 0)):
+        return False
+    markets = admission_connectors(connector, None)
+    if not markets or 'okx_perpetual' in markets:
+        return False
+    signed = connector.account_balance_observations['USDT']
+    if (_available_change(signed, observation) != 'equity'
+            or connector._account_balances.get('USDT') != signed['equity']
+            or connector._account_available_balances.get('USDT') != signed['available_equity']):
+        return False
+    # Only the equity and frozen columns may move, by exactly the same
+    # amount. Neither the signed nor the private allocation may exceed cash.
+    gap = snapshot.spot_cash_gaps.get('USDT')
+    if gap is None or gap < 0 or frozen is None or frozen < 0:
+        return False
+    try:
+        with localcontext() as context:
+            context.traps[Inexact] = True
+            locked = signed['cash_balance'] - signed['available_cash']
+            return (0 <= locked - gap == signed['equity'] - signed['available_equity']
+                    and frozen <= locked and frozen == observation['equity'] - observation['available_equity'])
+    except ArithmeticError:
+        return False
 
 
 def _available_change(signed, current):
@@ -1269,6 +1306,15 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
                 changed = [key for key, value in observation.items() if previous.get(key) != value]
                 if asset == 'USDT' and frozen_changed:
                     changed.append('frozen')
+                    if changed == ['equity', 'frozen'] and _preserves_spot_cash(
+                            connector, observation, frozen, native_ms, event_ms):
+                        # Keep the signed cash and its original freshness. The old
+                        # freeze is no longer collateral. Fence lagging REST replies.
+                        connector.frozen_quote_observation = None
+                        _remember_wallet_frame(connector, details, native_ms, event_ms)
+                        connector._wallet_read_metrics.cash_preserving_marks += 1
+                        _notify_balance_update(connector)
+                        return False
                 _request_private_recheck(connector, details, event_ms, native_ms, reason='wallet_signed_conflict',
                                          signed_through=replay_bound, floor_ms=confirmed_ms,
                                          changed_fields=','.join(changed) or 'balance_projection')
