@@ -246,7 +246,8 @@ def test_sustained_unknown_eligibility_visible_at_warning_with_bounded_transitio
         for i in range(121):
             reason = 'account_balance_unavailable' if i % 2 and i < 60 or i == 91 else None
             frame = sample(observer, 1000 + i, restriction=reason)
-    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_eligibility_unknown']
+    record, brief = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_eligibility_unknown']
+    assert brief.elapsed_ms == 2000 and brief.reason_code == 'transition_account_balance_unavailable'
     assert record.elapsed_ms == 60000
     assert 'transition_account_balance_unavailable' in record.message
     assert rolling_coverage(frame, 'spot', now=1120)['eligibility_unknown_seconds'] == 62
@@ -284,3 +285,28 @@ def test_invalid_funding_evidence_cannot_prove_eligibility(ids, proposed, pendin
                   bid_ids=ids, ask_ids=['ask'], pending_orders={'BUY': pending},
                   proposal=dict(observed_at=1000, reasons={'BUY': [], 'SELL': []}, proposed={'BUY': proposed}))
     assert eligibility(market, now=1000, running=True) == 'unknown'
+
+
+def test_brief_unknown_and_sampling_gap_are_visible_without_changing_coverage(caplog):
+    observer = LiquidityObserver()
+    for tick in range(61):
+        if 10 < tick < 17:
+            continue
+        frame = sample(observer, 1000 + tick, restriction='spot_outflow_reconciling' if tick == 30 else None)
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_eligibility_unknown']
+    assert "'transition_spot_outflow_reconciling': 2.0" in record.getMessage()
+    assert "'sampling_gap': 7.0" in record.getMessage()
+    assert record.elapsed_ms == 9000
+    assert rolling_coverage(frame, 'spot', now=1060)['eligibility_unknown_seconds'] == 9
+
+
+def test_brief_unknown_flushes_once_when_session_stops(caplog):
+    observer = LiquidityObserver()
+    sample(observer, 1000)
+    sample(observer, 1000.25, restriction='account_balance_unavailable')
+    sample(observer, 1000.5)
+    for now in (1001, 1002):
+        observer.observe(dict(session_id='session', generation=0, profile_id='profile', started_at=1000, status='stopped'),
+                         observer.previous, now=now, monotonic_now=now, owner_generation=1)
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_eligibility_unknown']
+    assert record.elapsed_ms == 500 and record.reason_code == 'transition_account_balance_unavailable'

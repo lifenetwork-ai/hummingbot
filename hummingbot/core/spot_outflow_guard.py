@@ -1,9 +1,11 @@
 """Owner adapter for spot cashflow; recorder rows remain the only fill ledger."""
 import asyncio
 import logging
+from contextlib import contextmanager
 from decimal import Decimal
 from functools import partial
 from itertools import islice
+from time import perf_counter_ns
 from types import SimpleNamespace
 
 from aiohttp import ClientError
@@ -47,6 +49,15 @@ TERMINAL_BATCH_SIZE = 4
 _COMMITTED_FULL_FILL = object()
 
 
+@contextmanager
+def _proof_stage(timing, field):
+    started = perf_counter_ns()
+    try:
+        yield
+    finally:
+        timing[field] = timing.get(field, 0) + (perf_counter_ns() - started) // 1000
+
+
 def _observe_status(connector, order, row):
     from hummingbot.core.automatic_recovery import decode_order_evidence
 
@@ -72,6 +83,7 @@ class SpotOutflowGuard:
         # that have not had a turn; repeated observations do not reset it.
         self.terminal_pending = {}
         self._terminal_recheck: asyncio.Event | None = None
+        self._terminal_arrival: asyncio.Event | None = None
         self.terminal_stages = {}
         self.terminal_failures = {}
         self._on_terminal_pending = on_terminal_pending
@@ -576,7 +588,11 @@ class SpotOutflowGuard:
 
     def mark_terminal_pending(self, client_id):
         first = not self.terminal_pending
-        self.terminal_pending.setdefault(client_id, None)
+        if client_id in self.terminal_pending:
+            return
+        self.terminal_pending[client_id] = None
+        if self._terminal_arrival is not None:
+            self._terminal_arrival.set()
         if first and self._on_terminal_pending is not None:
             self._on_terminal_pending(terminal_guard=self)
 
@@ -591,9 +607,43 @@ class SpotOutflowGuard:
             if order.is_done:
                 self.mark_terminal_pending(client_id)
 
-    async def reconcile_terminal(self, *, all_orders=False, deferred=(), retry_deadline=None):
+    async def _live_proofs(self, candidates, verify, can_join):
+        """Fill idle slots during the initial live reads. Each slot takes at most one order."""
+        from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS, run_recovery_workers
+
+        remaining = len(candidates)
+        claimed = set(candidates)
+        arrival = self._terminal_arrival = asyncio.Event()
+
+        async def worker(slot):
+            nonlocal remaining
+            if slot < len(candidates):
+                try:
+                    await verify(candidates[slot])
+                finally:
+                    remaining -= 1
+                    if not remaining:
+                        arrival.set()
+                return
+            while remaining and can_join():
+                # Claim without yielding. A duplicate notification cannot start
+                # a second proof, even if a sibling is still recording.
+                for identity in self.terminal_pending:
+                    if identity not in claimed:
+                        claimed.add(identity)
+                        await verify(identity)
+                        return
+                arrival.clear()
+                await arrival.wait()
+
+        try:
+            await run_recovery_workers(range(min(MAX_RECOVERY_WORKERS, TERMINAL_BATCH_SIZE)), worker)
+        finally:
+            self._terminal_arrival = None
+
+    async def reconcile_terminal(self, *, all_orders=False, deferred=(), retry_deadline=None, can_join=None):
         """Reconcile a bounded batch and report when it drains terminal work."""
-        from hummingbot.core.automatic_recovery import run_recovery_workers
+        from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS, run_recovery_workers
 
         for client_id, (_, order) in self.orders.items():
             if order.is_done or all_orders:
@@ -610,9 +660,12 @@ class SpotOutflowGuard:
             self.terminal_pending.pop(client_id)
             self.terminal_pending[client_id] = None
             try:
-                if not await self._confirm_committed_fill(client_id) and not await asyncio.wait_for(confirm(client_id), timeout=10):
-                    self._terminal_failure(client_id, 'not_terminal')
-                    return
+                if not await self._confirm_committed_fill(client_id):
+                    async with asyncio.timeout(10):
+                        confirmed = await confirm(client_id)
+                    if not confirmed:
+                        self._terminal_failure(client_id, 'not_terminal')
+                        return
             except (ValueError, OSError, KeyError, ArithmeticError, ClientError) as error:
                 if isinstance(error, ClientError) and not transient_read(error):
                     raise
@@ -620,7 +673,10 @@ class SpotOutflowGuard:
                 return  # Retain the reservation and explicit BUY-only wait.
             self._forget_terminal_order(client_id)
 
-        if candidates:
+        if (can_join is not None and not all_orders and not deferred and retry_deadline is None
+                and 0 < len(candidates) < min(MAX_RECOVERY_WORKERS, TERMINAL_BATCH_SIZE)):
+            await self._live_proofs(candidates, verify, can_join)
+        elif candidates:
             await run_recovery_workers(candidates, verify)
         if all_orders and set(self.terminal_pending) - set(deferred):
             raise SubmissionBlocked("spot_outflow terminal fill reconciliation is incomplete")
@@ -725,7 +781,7 @@ class SpotOutflowGuard:
                 return 'spot_outflow_terminal_' + failure[0]
         return None
 
-    async def _read_terminal_proof(self, connector, order, *, apply_terminal, retry_deadline, limiter):
+    async def _read_terminal_proof(self, connector, order, *, apply_terminal, retry_deadline, limiter, timing):
         from hummingbot.core.automatic_recovery import order_fill_request
 
         client_id = order.client_order_id
@@ -736,13 +792,18 @@ class SpotOutflowGuard:
         evidence = order_evidence(order)
         conflicts = evidence.conflicts
         status_ready = asyncio.Event()
-        scan = partial(self._terminal_fills, connector, order, partial(read, request_page), evidence, status_ready)
+
+        async def scan():
+            with _proof_stage(timing, 'proof_fills_us'):
+                return await self._terminal_fills(connector, order, partial(read, request_page), evidence, status_ready)
+
         self.terminal_stages[client_id] = 'order_read'
         # Validate the first page as it arrives, even if the concurrent status
         # fails. Only a verified terminal status permits reading further pages.
         fetch = asyncio.create_task(scan()) if apply_terminal or order.is_done else None
         try:
-            first = order_status_data(await read(connector._request_order_update, order))
+            with _proof_stage(timing, 'proof_status_us'):
+                first = order_status_data(await read(connector._request_order_update, order))
             # A signed partial fill is a lower bound even if the history endpoint still lags.
             self.terminal_stages[client_id] = 'order_identity'
             progress = _observe_status(connector, order, first)
@@ -796,7 +857,8 @@ class SpotOutflowGuard:
         if total != expected_amount or not evidence.covered_by(fills):
             raise ValueError("Terminal cumulative fills are incomplete")
         self.terminal_stages[client_id] = 'order_recheck'
-        final = order_status_data(await read(connector._request_order_update, order))
+        with _proof_stage(timing, 'proof_recheck_us'):
+            final = order_status_data(await read(connector._request_order_update, order))
         _observe_status(connector, order, final)
         keys = ("ordId", "clOrdId", "instId", "side", "tdMode", "ordType", "sz", "px", "state", "accFillSz", "uTime")
         if any(final.get(key) != first.get(key) for key in keys):
@@ -810,52 +872,69 @@ class SpotOutflowGuard:
         from hummingbot.connector.markets_recorder import MarketsRecorder
 
         connector, order = self.orders[client_id]
-        async with asyncio.timeout(10 if limiter is not None else None) as budget:
-            if retry_deadline is not None and budget.when() is not None:
-                retry_deadline = min(retry_deadline, budget.when())
-            proof = await self._read_terminal_proof(connector, order, apply_terminal=apply_terminal,
-                                                    retry_deadline=retry_deadline, limiter=limiter)
-            if proof is None or client_id not in self.orders:
-                return False
-            if proof is _COMMITTED_FULL_FILL:
-                return True
-            return await self._record_terminal_proof(MarketsRecorder._shared_instance, connector, order, proof, apply_terminal)
+        timing = {}
+        started = perf_counter_ns()
+        verified = False
+        try:
+            async with asyncio.timeout(10 if limiter is not None else None) as budget:
+                if retry_deadline is not None and budget.when() is not None:
+                    retry_deadline = min(retry_deadline, budget.when())
+                proof = await self._read_terminal_proof(connector, order, apply_terminal=apply_terminal,
+                                                        retry_deadline=retry_deadline, limiter=limiter, timing=timing)
+                if proof is None or client_id not in self.orders:
+                    return False
+                if proof is _COMMITTED_FULL_FILL:
+                    verified = True
+                else:
+                    verified = await self._record_terminal_proof(
+                        MarketsRecorder._shared_instance, connector, order, proof, apply_terminal, timing)
+                return verified
+        finally:
+            # Status and fill reads overlap. Only total is wall time.
+            elapsed = (perf_counter_ns() - started) // 1000
+            logging.getLogger(__name__).log(
+                logging.WARNING if elapsed >= 300_000 else logging.INFO,
+                'Spot BUY terminal proof elapsed_us=%d stages=%s', elapsed, timing,
+                extra=dict(event='spot_terminal_proof_timing', proof_total_us=elapsed,
+                           reason_code='verified' if verified else 'unverified',
+                           scope='cutover' if apply_terminal else 'outflow', **timing))
 
-    async def _record_terminal_proof(self, recorder, connector, order, proof, apply_terminal):
+    async def _record_terminal_proof(self, recorder, connector, order, proof, apply_terminal, timing):
         from hummingbot.core.automatic_recovery import require_applied_order_proof
 
         client_id = order.client_order_id
         first, final, proved_fills, total, snapshot = proof
         self.terminal_stages[client_id] = 'recording'
-        async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
-            await self._check_terminal_identity(connector, order)
-            if order_evidence(order).snapshot != snapshot:
-                return False
-            if not self._creation_matches(order):
-                created = BuyOrderCreatedEvent(
-                    timestamp=int(first["uTime"]) / 1000, type=order.order_type, trading_pair=order.trading_pair,
-                    amount=order.amount, price=order.price, order_id=client_id, creation_timestamp=order.creation_timestamp,
-                    exchange_order_id=order.exchange_order_id,
-                )
-                cancelled = await recorder.persist_order_update(
-                    connector, [(MarketEvent.BuyOrderCreated, created)], dict(connector.tracking_states),
-                )
-                recorder.finish_recorded_order_creation(connector, created)
-                if cancelled is not None:
-                    raise cancelled
-            pending_fills = []
-            for fill in proved_fills:
-                native = order.order_fills.get(fill.trade_id)
-                # Websocket order updates may carry a different timestamp
-                # from REST fills. The recorder deduplicates the execution
-                # identity and economics while preserving the committed time.
-                if not (native is not None
-                        and native._replace(fill_timestamp=fill.fill_timestamp, is_taker=fill.is_taker) == fill
-                        and committed_fill_receipt(self.projection, connector, order, fill.trade_id, fill) is not None):
-                    pending_fills.append(fill)
-            if pending_fills:
-                await connector._order_tracker.persist_proved_trades(recorder, order, pending_fills)
-            recorder.sql_manager.assert_persistence_healthy()
+        with _proof_stage(timing, 'proof_record_us'):
+            async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
+                await self._check_terminal_identity(connector, order)
+                if order_evidence(order).snapshot != snapshot:
+                    return False
+                if not self._creation_matches(order):
+                    created = BuyOrderCreatedEvent(
+                        timestamp=int(first["uTime"]) / 1000, type=order.order_type, trading_pair=order.trading_pair,
+                        amount=order.amount, price=order.price, order_id=client_id, creation_timestamp=order.creation_timestamp,
+                        exchange_order_id=order.exchange_order_id,
+                    )
+                    cancelled = await recorder.persist_order_update(
+                        connector, [(MarketEvent.BuyOrderCreated, created)], dict(connector.tracking_states),
+                    )
+                    recorder.finish_recorded_order_creation(connector, created)
+                    if cancelled is not None:
+                        raise cancelled
+                pending_fills = []
+                for fill in proved_fills:
+                    native = order.order_fills.get(fill.trade_id)
+                    # Websocket order updates may carry a different timestamp
+                    # from REST fills. The recorder deduplicates the execution
+                    # identity and economics while preserving the committed time.
+                    if not (native is not None
+                            and native._replace(fill_timestamp=fill.fill_timestamp, is_taker=fill.is_taker) == fill
+                            and committed_fill_receipt(self.projection, connector, order, fill.trade_id, fill) is not None):
+                        pending_fills.append(fill)
+                if pending_fills:
+                    await connector._order_tracker.persist_proved_trades(recorder, order, pending_fills)
+                recorder.sql_manager.assert_persistence_healthy()
         if apply_terminal or getattr(order, '_managed_recovery_order', False):
             # Keep native fill-before-terminal ordering. The converter is the
             # connector's normal polling converter; it performs no second GET.
@@ -871,7 +950,8 @@ class SpotOutflowGuard:
                 raise ValueError('Native terminal fill quantity does not match the proof')
         if order_evidence(order).snapshot != snapshot:
             return False
-        self.projection.confirm_terminal(client_id, total)
+        with _proof_stage(timing, 'proof_release_us'):
+            self.projection.confirm_terminal(client_id, total)
         return True
 
     async def _terminal_fills(self, connector, order, request_page, evidence, status_ready):

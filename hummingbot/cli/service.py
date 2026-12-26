@@ -1741,14 +1741,18 @@ class ServiceHost:
             try:
                 if guard.projection is None:
                     await guard.initialize()
-                drained = await guard.reconcile_terminal()
-                # Cancellations cannot wake a busy worker. Budget for one ladder
-                # queued during the first proof. Later arrivals cannot extend it.
+
+                def can_join():
+                    return (not guard.terminal_reason_code() and not guard.reason_code and self.owner is owner
+                            and owner.spot_outflow is guard and self.running and owner.allow_new_orders
+                            and not self.stop.is_set())
+
+                drained = await guard.reconcile_terminal(can_join=can_join)
+                # Only the first batch may take arrivals into idle slots.
+                # Snapshot the remaining backlog once; later batches stay fixed.
                 backlog = min(len(guard.terminal_pending), MAX_MM_QUOTE_LEVELS_PER_SIDE)
                 for _ in range(0, backlog, TERMINAL_BATCH_SIZE):
-                    if (not guard.terminal_pending or guard.terminal_reason_code() or guard.reason_code
-                            or self.owner is not owner or owner.spot_outflow is not guard or not self.running
-                            or not owner.allow_new_orders or self.stop.is_set()):
+                    if not guard.terminal_pending or not can_join():
                         break
                     drained = await guard.reconcile_terminal()
                 if guard.reason_code == "spot_outflow_observation_unavailable":

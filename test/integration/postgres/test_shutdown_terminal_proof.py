@@ -1041,3 +1041,22 @@ def test_outflow_retry_honors_signed_fill_seen_by_interrupted_recovery(owned, mo
     assert not guard.projection.reserved()
     with owned.manager.get_new_session() as db:
         assert db.query(TradeFill).count() == 1
+
+
+def test_live_buy_proof_reports_separate_read_record_and_release_timings(owned, monkeypatch, caplog):
+    import json
+    import logging
+
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    _, order, _, _, requests = canceled_buy(owned, monkeypatch)
+    guard = owned.owner.spot_outflow
+    with caplog.at_level(logging.INFO, logger='hummingbot.core.spot_outflow_guard'):
+        assert owned.loop.run_until_complete(guard.reconcile_terminal())
+    assert requests.count('status') == 2 and requests.count('fills') == 1
+    assert order.client_order_id not in guard.terminal_pending
+    record, = [row for row in caplog.records if getattr(row, 'event', None) == 'spot_terminal_proof_timing']
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    for key in ('proof_status_us', 'proof_fills_us', 'proof_recheck_us', 'proof_record_us', 'proof_release_us'):
+        assert 0 <= payload[key] <= payload['proof_total_us']
+    assert payload['reason_code'] == 'verified'

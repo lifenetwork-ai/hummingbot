@@ -680,3 +680,47 @@ async def test_live_outflow_drains_a_ladder_without_waiting_for_poll(case):
     else:
         assert guard.preview_with_reason(None, 1, 1) == (None, 'spot_outflow_reconciling')
         controller.notify_spot_outflow_ready.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_live_outflow_new_cancel_uses_idle_worker_during_first_proof():
+    from test.hummingbot.core.test_spot_outflow_fairness import guard_with_pending
+
+    item = host()
+    guard = guard_with_pending(1)
+    guard._on_terminal_pending = item.poll_outflow
+    guard.projection = SimpleNamespace(reason=lambda: None)
+    guard.reason_code = None
+    item.owner = SimpleNamespace(spot_outflow=guard, allow_new_orders=True)
+    item.running = True
+    controller = MagicMock()
+    item._mm_controllers = lambda: [controller]
+    first, peers, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started = []
+
+    async def confirm(identity):
+        started.append(identity)
+        first.set()
+        if len(started) == 3:
+            peers.set()
+        await release.wait()
+        return True
+
+    guard._confirm = confirm
+    item.poll_outflow()
+    try:
+        await asyncio.wait_for(first.wait(), 2)
+        for key in ('second', 'third', 'fourth'):
+            guard.orders[key] = guard.orders['order-0']
+            guard.mark_terminal_pending(key)
+            guard.mark_terminal_pending(key)
+        await asyncio.wait_for(peers.wait(), 1)
+        assert started == ['order-0', 'second', 'third']
+        controller.notify_spot_outflow_ready.assert_not_called()
+        assert len(guard.terminal_pending) == 4
+    finally:
+        release.set()
+        await item.outflow_task
+    assert started == ['order-0', 'second', 'third', 'fourth']
+    assert not guard.terminal_pending
+    controller.notify_spot_outflow_ready.assert_called_once()

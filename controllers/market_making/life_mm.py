@@ -1558,7 +1558,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             scoped_transports = set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             sell_costs_known = True
-            all_open = True
+            settled_ladder = True
 
             def reserve_sell(order, amount, *, local=False):
                 nonlocal reserved_sell, sell_costs_known
@@ -1637,7 +1637,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                     return reject_entry(entry, mismatch)
                                 handoff_deadline = min(handoff_deadline or deadline, deadline)
                                 matched.add(identity)
-                                all_open = False
+                                settled_ladder = False
                             elif not settled_spot_fill(connector, candidate):
                                 return reject_entry(entry, 'terminal_fill_unverified')
                             filled_sides.add(entry.side)
@@ -1661,7 +1661,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         or order.exchange_order_id and order.exchange_order_id in venue_ids
                         or connector.in_flight_orders.get(order.client_order_id) is not order):
                     return reject_entry(entry, mismatch or 'entry_conflict')
-                all_open &= order.current_state == OrderState.OPEN
+                settled_ladder &= (order.current_state == OrderState.OPEN or (
+                    entry.side == TradeType.BUY and order.current_state == OrderState.PENDING_CANCEL
+                    and bool(order.exchange_order_id)))
                 policy = 'price_bounds'
                 if self.quote_price_valid(order.price):
                     policy = self._spread_denial(
@@ -1716,7 +1718,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 scoped_buy_ack=any(resident[key] == TradeType.BUY for key in scoped_transports),
                 # A peer outside policy still has a full debit until cancellation.
                 # Never let it withdraw another valid level solely by being selected.
-                settled_sells_only=all_open and len(matched) == len(resident) and not (buy_notional or filled_sides),
+                settled_sells=settled_ladder and len(matched) == len(resident) and not filled_sides,
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
             for identity, side in resident.items():
                 stage = stages.get(identity)

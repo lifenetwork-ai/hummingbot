@@ -396,13 +396,12 @@ class BalanceVerifier:
             raise ValueError('account_balance_unavailable')
         return max(inventory, _amount(self.shared().amounts[0]))
 
-    def _retention_deadline_ns(self, fault, *, independent_sells=False):
+    def _retention_deadline_ns(self, fault, *, now, independent_sells=False):
         """Limit an existing reservation to the first dispute and original REST read."""
         if self.trusted or fault.retention_row.native_ms != self.venue_ms:
             raise SpotRetentionDenied('currency_evidence_changed')
         start = fault.retention_read_ns
         first = fault.retention_started_ns
-        now = time.monotonic_ns()
         if first is None or not 0 < start <= first <= fault.received_ns <= now:
             raise SpotRetentionDenied('wallet_clock_invalid')
         deadline = fault.retention_limit_ns(independent_sells=independent_sells)
@@ -422,7 +421,7 @@ class BalanceVerifier:
         return deadline
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
-                             committed_cost, scoped_buy_ack, inventory_time=None, settled_sells_only=False):
+                             committed_cost, scoped_buy_ack, inventory_time=None, settled_sells=False):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -487,16 +486,25 @@ class BalanceVerifier:
         # The free floor excludes frozen cash and discounts every sub-lot
         # excess before comparing against the entire fee-inclusive ladder.
         transport_sell_cover = can_wait and free_base_covers_sells and reserved_base > 0
+        now_ns = time.monotonic_ns()
         independent_sells = False
-        if settled_sells_only and not buy_notional and independent_sell_cover:
+        if settled_sells and independent_sell_cover:
             dispute = faults['USDT']
             other = dict(dispute.retention_row.amounts)
             independent_sells = (
-                dispute.retention_read_ns == self.snapshot.read_started_ns
+                dispute.usdt_mark_only and dispute.retention_read_ns == self.snapshot.read_started_ns
                 and _amount(other['available_cash']) == _amount(quote.available_cash)
                 and _amount(other['available_equity']) == _amount(quote.available_equity)
                 and hold.free_floor == min(_amount(quote.available_cash), _amount(quote.available_equity)))
-        deadlines = [balance._retention_deadline_ns(faults[balance.asset], independent_sells=independent_sells)
+        # On a mixed ladder keep the shorter wakeup until the BUY fence
+        # expires. Only the already acknowledged cash SELLs may bridge it.
+        # Every BUY stays fully reserved until its terminal proof arrives.
+        if independent_sells and buy_notional:
+            if now_ns < dispute.retention_deadline_ns:
+                independent_sells = False
+            else:
+                funded = False
+        deadlines = [balance._retention_deadline_ns(faults[balance.asset], now=now_ns, independent_sells=independent_sells)
                      for balance in (self, quote) if balance.asset in faults]
         return SpotRetentionProof(min(deadlines), can_wait_before_send=can_wait, exact_cash_holds=exact,
                                   independent_sell_cover=independent_sell_cover,

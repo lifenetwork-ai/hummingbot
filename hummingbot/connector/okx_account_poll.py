@@ -70,6 +70,7 @@ class OKXAccountPoll(asyncio.Event):
         self.wallet_refresh = False
         self._wallet_retry = None
         self.prefetched_read_ns = None
+        self.prefetch_logged_ns = {}
         self.cancel_ready = asyncio.Event()
         self.pending_cancels = {}
 
@@ -263,26 +264,51 @@ class OKXAccountPolling:
         poll = self._poll_notifier
         snapshot = self.balance_snapshot
         start = snapshot.read_started_ns
-        if (not start or not snapshot.observed_at or self.balance_faults or self._fill_confirmation_pending
-                or self._balance_read_lock.locked() or poll.is_set() or poll.refresh.is_set()
-                or not self._time_synchronizer.has_time_offset or poll.prefetched_read_ns == start):
+        if not start or not snapshot.observed_at:
             return None
-        # On the first batch a freeze can arrive before the very first ACK.
+        now = monotonic_ns()
+        age = now - start
+        if age < 0:
+            return None
+        interval = MAX_RETENTION_READ_AGE_NS - WALLET_RECHECK_WAIT_NS
+        # A poll in progress is not proof of renewal. Always arm the original
+        # deadline even when another read is currently holding the reader.
         if not create_queued and not any(
                 order.trading_pair == trading_pair and order.order_type == OrderType.LIMIT_MAKER
                 and order.current_state == OrderState.OPEN and order.exchange_order_id
                 for order in self.in_flight_orders.values()):
             return None
-        age = monotonic_ns() - start
-        if age < 0:
-            return None
-        interval = MAX_RETENTION_READ_AGE_NS - WALLET_RECHECK_WAIT_NS
         if age < interval:
             return (interval - age) / 1e9
+
+        def deferred(reason, *, retry=False):
+            # Bound both the logs and the wakeups. Once expired, ordinary
+            # polling and mandatory signed reads handle the stale snapshot.
+            last = poll.prefetch_logged_ns.get(reason)
+            if last is None or now - last >= 60_000_000_000:
+                poll.prefetch_logged_ns[reason] = now
+                self.logger().warning(
+                    'Spot wallet prefetch deferred (%s)', reason,
+                    extra=dict(event='okx_wallet_prefetch_deferred', reason_code=reason,
+                               wallet_read_age_ms=age // 1_000_000))
+            if retry and age < MAX_RETENTION_READ_AGE_NS:
+                return .05
+            return None
+
+        if self.balance_faults or self._fill_confirmation_pending:
+            return deferred('dispute' if self.balance_faults else 'fill_pending')
+        if not self._time_synchronizer.has_time_offset:
+            return deferred('clock_unavailable')
+        if self._balance_read_lock.locked():
+            return deferred('in_flight', retry=True)
+        if poll.is_set() or poll.refresh.is_set():
+            return deferred('poll_queued', retry=True)
+        if poll.prefetched_read_ns == start:
+            return deferred('already_requested')
         # At most one speculative request per snapshot, even after a stale
         # response. Urgent wallet/fill polls never consult this marker.
         if not self.throttler.execute_task(OKX_BALANCE_PATH).within_capacity():
-            return None
+            return deferred('throttled', retry=True)
         poll.prefetched_read_ns = start
         poll.request_refresh(active=self._active_poll_notifier is poll, wallet=True)
         return interval / 1e9

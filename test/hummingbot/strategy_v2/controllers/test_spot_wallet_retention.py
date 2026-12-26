@@ -3020,6 +3020,12 @@ async def test_only_settled_sells_with_independent_btc_can_bridge_usdt_mark_disp
     state.sync()
     actions = await state.run()
     assert not state.controller.create_actions_proposal()
+    if case == 'mixed':
+        assert [a.executor_id for a in actions] == [state.levels[0].executor.config.id]
+        assert state.levels[0].order.client_order_id in state.connector.in_flight_orders
+        now += 250_000_000
+        assert len(await state.run()) == 9
+        return
     if case != 'mark':
         assert len(actions) == 10
         return
@@ -3426,3 +3432,85 @@ async def test_wallet_recheck_during_okx_create_ack_commit(monkeypatch, index, c
     assert stage() is None
     assert guard.projection.reserved() == reserved
     connector._place_order.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['mark', 'fee_unknown', 'short', 'fill', 'available_changed', 'reverted', 'pending_sell'])
+async def test_mixed_ladder_expiry_requires_independent_settled_sells(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=3, skew=True)
+    base, quote = state.rows
+    if case == 'short':
+        base = dict(base, availBal='.69', availEq='.69', frozenBal='999.31')
+    if case == 'fee_unknown':
+        del state.levels[3].order._cash_sell_reserved_base
+    if case == 'fill':
+        state.levels[0].order.executed_amount_base = Decimal('.01')
+        state.levels[0].order.current_state = OrderState.PARTIALLY_FILLED
+    if case == 'pending_sell':
+        state.levels[3].order.current_state = OrderState.PENDING_CREATE
+    signed = dict(quote, availBal='9999', availEq='9999')
+    await read_wallet(state.wallet, state.stamp + 125, base, signed)
+    start = state.wallet.balance_snapshot.read_started_ns
+    now = start + 980_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    row = dict(signed, eq='10000.1', frozenBal='.2')
+    if case == 'available_changed':
+        row['availBal'] = '9998'
+    if case == 'reverted':
+        # A transient release may leave the minimum available amount unchanged.
+        release = dict(row, availBal='9999.2', availEq='9999.2')
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + 160), details=[release]))
+        now += 1_000_000
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    guard = committed_buy_guard(state, monkeypatch)
+    if case == 'mark':
+        assert not await state.run()
+        assert state.controller._quote_retention_deadline_ns == start + 1_000_000_000
+    now = start + 1_000_000_000
+    actions = await state.run()
+    assert not state.controller.create_actions_proposal()
+    expected = state.levels[:3] if case == 'mark' else state.levels
+    assert {a.executor_id for a in actions} == {level.executor.config.id for level in expected}
+    if case == 'mark':
+        # Pending BUY cancellations never release exposure or extend the original wait.
+        for level in state.levels[:3]:
+            level.order.current_state = OrderState.PENDING_CANCEL
+        now += 279_000_000
+        assert not await state.run()
+        now += 1_000_000
+        assert len(await state.run()) == 7
+    assert set(guard.projection.reservations) == {level.order.client_order_id for level in state.levels[:3]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['throttled', 'in_flight', 'poll_queued'])
+async def test_aging_wallet_prefetch_rearms_after_temporary_blocker(monkeypatch, case, caplog):
+    state = await ladder(monkeypatch, buys=3)
+    wallet = state.wallet
+    wallet.in_flight_orders.update(state.connector.in_flight_orders)
+    wallet._time_synchronizer.add_time_offset_ms_sample(100)
+    now = wallet.balance_snapshot.read_started_ns + 710_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    poll = wallet._poll_notifier
+    if case == 'throttled':
+        capacity = False
+        monkeypatch.setattr(wallet.throttler, 'execute_task', lambda *args: SimpleNamespace(within_capacity=lambda: capacity))
+    elif case == 'in_flight':
+        await wallet._balance_read_lock.acquire()
+    else:
+        poll.set()
+    delay = wallet.prefetch_quote_wallet('BTC-USDT')
+    assert delay is not None and 0 < delay <= .1
+    assert not poll.wallet_refresh
+    assert wallet.prefetch_quote_wallet('BTC-USDT') == delay
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'okx_wallet_prefetch_deferred']
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    assert payload['reason_code'] == case and payload['wallet_read_age_ms'] == 710
+    capacity = True
+    if case == 'in_flight':
+        wallet._balance_read_lock.release()
+    poll.clear()
+    now += int(delay * 1e9)
+    wallet.prefetch_quote_wallet('BTC-USDT')
+    assert poll.wallet_refresh and not poll.full_poll

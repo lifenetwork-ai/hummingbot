@@ -218,19 +218,18 @@ class LiquidityObserver:
         self._unknown_intervals = {}
         self._validated_bucket_markets = set()
 
-    def _log_eligibility(self, market, now, reason, seconds):
+    def _log_eligibility(self, market, now, reason, seconds, *, flush=False):
         # Diagnostics only. Never persist counters or attribute gaps between
         # disconnected samples to either endpoint.
         start, totals = self._unknown_intervals.setdefault(market, (now, {}))
         if reason:
             totals[reason] = totals.get(reason, 0.) + seconds
-        if now - start >= 60:
+        if flush or now - start >= 60:
             if totals:
-                # Keep brief transitions at INFO. Surface sustained gaps even
-                # on deployments collecting only warnings and errors.
+                # One aggregate per market per minute, including brief gaps
+                # on deployments that discard INFO.
                 elapsed = sum(totals.values())
-                logging.getLogger(__name__).log(
-                    logging.WARNING if elapsed >= 5 else logging.INFO,
+                logging.getLogger(__name__).warning(
                     'Unverified MM eligibility market=%s sampled_seconds=%s', market,
                     {code: round(value, 3) for code, value in totals.items()},
                     extra=dict(event='mm_eligibility_unknown', scope=market, session_id=self.frame['session_id'],
@@ -341,7 +340,11 @@ class LiquidityObserver:
                     add_interval(buckets, start=interval_start, end=covered_since, state=state, two_sided=False)
                     add_interval(buckets, start=covered_since, end=now, state=state, two_sided=True)
             totals = {key: min(value, elapsed) for key, value in totals.items()}
-            self._log_eligibility(market, monotonic_now, unknown_reason, credited)
+            if not credited and before is not None and ended is None and wall_delta > 0:
+                # Attribute a discontinuity to sampling, never to either endpoint.
+                unknown_reason = 'sampling_gap'
+                credited = min(wall_delta, COVERAGE_WINDOW_SECONDS)
+            self._log_eligibility(market, monotonic_now, unknown_reason, credited, flush=ended is not None)
             histories[market] = history
             all_buckets[market] = buckets
             activity = quote_activity(observation, now=now, previous=prior, delta=delta,

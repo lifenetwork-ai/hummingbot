@@ -128,3 +128,43 @@ def test_all_orders_checks_entire_batch_but_still_rejects_incomplete_recovery():
     guard._confirm = AsyncMock(return_value=True)
     asyncio.run(guard.reconcile_terminal(all_orders=True))
     assert not guard.orders and not guard.terminal_pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['cancel', 'owner_changed', 'failure'])
+async def test_live_batch_never_forgets_unverified_or_late_orders(case):
+    guard = guard_with_pending(1)
+    started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def confirm(identity):
+        attempts.append(identity)
+        (started if identity == 'order-0' else joined).set()
+        await release.wait()
+        return identity != 'late'
+
+    guard._confirm = confirm
+    live = True
+    task = asyncio.create_task(guard.reconcile_terminal(can_join=lambda: live))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        live = case != 'owner_changed'
+        guard.orders['late'] = (None, SimpleNamespace(is_done=True, current_state=OrderState.CANCELED))
+        guard.mark_terminal_pending('late')
+        if live:
+            await asyncio.wait_for(joined.wait(), 2)
+        if case == 'cancel':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert set(guard.terminal_pending) == set(guard.orders) == {'order-0', 'late'}
+        else:
+            release.set()
+            assert not await task
+            assert set(guard.terminal_pending) == set(guard.orders) == {'late'}
+            assert bool(guard.terminal_failures) is live
+        assert attempts == (['order-0', 'late'] if live else ['order-0'])
+        assert guard._terminal_arrival is None
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
