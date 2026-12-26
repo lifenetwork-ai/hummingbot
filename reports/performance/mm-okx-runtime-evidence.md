@@ -1524,3 +1524,86 @@ times vary with host load (the first queued baseline took 1,304.8 ms).
 These three-run medians cannot predict a Cloud Run percentile. Compare
 proposal-to-first-write and final writer wait on matched Demo SELLs after
 deployment.
+
+## Connected Spot window on 00584-kgs
+
+On 2026-12-26 the Demo BTC-USDT coverage window ran from 02:12:14.424930
+to 02:42:14.424930 UTC. Cloud Build linked `9b5aceebb` to the serving
+image `sha256:6ed01d267f90dbac42583a0ccc3490390f17a38397a09230d151566e772398c5`.
+The revision had 100% traffic, 2 vCPUs and 1 GiB memory. The observation
+used read-only admin requests and Cloud Logging.
+
+### Submission and history checks
+
+Three overlapping reads of the [admin buffer](../../docs/cloudrun.md#demo-submission-timing-retention)
+gave 253 unique batches from 02:11:31.499 through 02:42:25.097 UTC after
+removing 132 duplicate copies. All shared one revision, owner generation
+1001, session and engine process. Each batch passed `valid_submission_batch`.
+Sequences 66,258–72,025 were contiguous with zero drops. The 245 batches
+inside the coverage window contained 5,636 completions (66,346–71,981).
+Selecting by completion time gave the same batches. All history pages
+were drained with time on either side of the window.
+
+- All 772 order IDs in history matched a submit. The 712 dispatched orders
+  each had one send, response and durable OPEN with a consistent lane.
+  The other 60 had blocked submissions and `OrderFailure` in history.
+  Ten additional blocked attempts had only admission and submit evidence.
+  The corresponding warnings cited market readiness five times and
+  outflow reconciliation five times. None had a placement span.
+- The 26 fills belonged to 24 orders. Summed amounts and sides matched
+  all 24 history records. Each of the 23 fully filled orders had a
+  replacement OPEN on the same lane. One partially filled SELL was
+  cancelled with a remainder and was excluded from full-fill latency.
+- Recomputing the lane from session, controller, pair, side, level and
+  generation matched all 712 OPENs. Steps 135–137 used `sideways` (657 OPENs
+  across ten levels per side). Step 138 used `follow_token` (55 OPENs across
+  three levels per side). Only the last of three step changes switched
+  profile. The first and last steps were partial. Level counts are the
+  distinct levels observed over time, not simultaneous depth.
+
+### Coverage and latency
+
+The full 1,800 s window had `measurement_ready=true`. Two-sided quotes
+covered 1,623.54 of 1,626.87 eligible seconds (99.80%, target 99%).
+The eligible gap was 3.32 s. Restricted time was zero and eligibility
+was unknown for 173.13 s. Conservative coverage was 90.20%. The separate
+rolling two-sided counter measured 1,743.54 s (96.86%). At the final
+snapshot the bot was running with three orders on each side, idle
+recovery and zero quarantined orders.
+
+[Timing report](../../test/e2e/offline/quote_timing.py) results in ms
+for the 245 batches, with nearest-rank percentiles. BUY and SELL rows
+include every matched observation. Fill samples are sparse.
+
+| Interval | Count | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BUY proposal to first write | 363 | 200.6 | 579.5 | 733.9 | 997.9 |
+| SELL proposal to first write | 349 | 112.8 | 338.6 | 570.5 | 779.0 |
+| BUY proposal to durable OPEN | 363 | 377.7 | 793.6 | 1,067.7 | 1,194.0 |
+| SELL proposal to durable OPEN | 349 | 275.3 | 524.9 | 768.3 | 1,038.5 |
+| BUY fill receipt to durable OPEN | 11 | 470.5 | 1,113.1 | 1,113.1 | 1,113.1 |
+| SELL fill receipt to durable OPEN | 12 | 521.8 | 1,374.9 | 1,374.9 | 1,374.9 |
+| Burst to last write | 460 | 112.5 | 389.9 | 617.0 | 712.1 |
+| Burst to last durable OPEN | 460 | 274.2 | 583.6 | 799.2 | 1,038.5 |
+
+The report excluded 22 incomplete bursts from burst percentiles. A complete
+stream can contain bursts where some proposed orders never reach OPEN.
+Of 171 dispatches over 250 ms, 119 waited at least 50 ms for the final
+writer, 80 waited at least 1 ms for the final wallet check and 60 did both.
+Maximum recorded throttle wait was 0.689 ms across all 712 dispatches.
+The two replacements over 1 s still had 641 ms (BUY) and 998 ms (SELL)
+unattributed by the interval partition.
+
+Cloud Logging recorded 20 slow-stage warnings spanning 38 operations,
+two slow replacements, no loop stall and no ERROR during the window.
+Of 17 unknown-eligibility events, 16 cited account balance availability
+and one cited outflow reconciliation. These counts cannot assign seconds
+to each cause. All 21 OKX 51603 status warnings matched recorded orders.
+Seventeen subsequently reached durable OPEN and four were blocked before
+dispatch. No `order_identity` withdrawal denial or
+`position_checkpoint_pending` warning appeared in this interval.
+
+This verifies stream continuity and the conditional coverage target for
+one Demo window. It leaves the healthy latency subset, cross-restart
+timings, recovery under uncertainty and matched before/after measurements
+open.

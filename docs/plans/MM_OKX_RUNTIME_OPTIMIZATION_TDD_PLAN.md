@@ -42,8 +42,13 @@ and comparable windows. Local replay cannot certify the deployed SLO.
 
 **Follow-up on 00576-9l9.** The [retained submission data and wallet replay](../../reports/performance/mm-okx-runtime-evidence.md#demo-spot-window-on-00576-9l9)
 cover about 11 minutes of timings within a 30-minute coverage window.
-The next comparison needs continuous collection across the entire window.
-Keep the connected checks open.
+
+**Demo review · 2026-12-26.** [00584-kgs](../../reports/performance/mm-okx-runtime-evidence.md#connected-spot-window-on-00584-kgs)
+closed the [30-minute stream check](MM_QUOTE_REPLACEMENT_LATENCY_TDD_PLAN.md#revision146-submissionprobe-evidence-follow-up).
+All 712 dispatched orders matched their Spot pair, side and level.
+Conditional coverage reached 99.80% with 173.13 s of unknown eligibility.
+The five broader checks below remain open. Only two profiles ran, the
+owner did not restart and the window provided no matched recovery comparison.
 
 ## Evidence and scope
 
@@ -86,10 +91,10 @@ orders during development. Connected verification is read-only on Demo.
 - [x] Read submission timings through the supervised Demo admin API in
   both offline ladder scenarios. [All 51 batches matched stdout](../../reports/performance/mm-okx-runtime-evidence.md#admin-submission-stream-verification).
 - [ ] Qualify every deployed step with a complete submission stream and matching
-  market, pair, side and level. Both 00574-dvg and 00575-qsh returned
-  zero submission batches. The default sink filters INFO for Demo.
-  Use the [Demo admin stream](../cloudrun.md#demo-submission-timing-retention)
-  after deployment and verify continuity before comparing steps.
+  market, pair, side and level. The [Demo admin stream](../cloudrun.md#demo-submission-timing-retention)
+  covered steps 135–138 on 00584-kgs, including two complete `sideways`
+  steps. The window starts and ends mid-step. It omits `follow_market`
+  and does not establish the full 1–10 level comparison.
 - [x] Trace a full Spot fill from tracker receipt through persistence,
   proposal, intent commit, final permission, aiohttp header callback, ACK
   observation and durable OPEN. Keep the original slow-warning clock.

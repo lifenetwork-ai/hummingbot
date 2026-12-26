@@ -396,12 +396,12 @@ Receipt: `build/local-quote-progress-20261115/native-junit.xml`; see
   zero drops and packets<=19,733 bytes; the outflow flow checks the disabled path.
   Final flows retain9 WARNING total/no ERROR/probe transition. Preserve the
   initial32-entry drops/probes and do not infer a connected probe speedup.
-- [ ] Verify a complete connected `order_submission_stages` window via the
+- [x] Verify a complete connected `order_submission_stages` window via the
   [Demo admin stream](../cloudrun.md#demo-submission-timing-retention).
-  The shared exclusion remains unchanged. Both sink and exclusion updates
-  returned 403. On 2026-12-24 the Demo API and engine diagnostic flags
-  were enabled on revision 575, which predates the new endpoint. Confirm
-  stream continuity, window boundaries and matching order and fill history.
+  [Demo 00584-kgs](../../reports/performance/mm-okx-runtime-evidence.md#connected-spot-window-on-00584-kgs)
+  covered both boundaries of a 30-minute window on 2026-12-26. All 245
+  in-window batches were continuous with zero drops. Matched 772 orders
+  and 26 fills across 24 orders. The shared INFO exclusion remains in place.
 - [x] Deploy147/`f3567186c`, verify immutable image/100% traffic and unchanged
   non-image settings. Inherited Spot drawdown stop is established on146 at
   09:12:45 ICT, before147 Ready09:19; DB hashes match with no unresolved work.
