@@ -3508,6 +3508,54 @@ async def test_inflight_signed_read_corroborates_only_unchanged_spot_usdt_availa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'mark', 'series', 'cash_roundtrip', 'equity_roundtrip', 'frozen_only', 'fill', 'different', 'tie', 'stale',
+])
+async def test_signed_recheck_after_cash_change_can_cover_usdt_marks_during_io(case):
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    original = dict(cash('USDT', 100, 1000), availBal='80', availEq='79', frozenBal='10')
+    await read_wallet(connector, 1100, original)
+    debit = dict(original, availBal='70', availEq='69', frozenBal='20')
+    await private_account_update(connector, dict(uTime='1200', details=[debit]))
+    confirmation, = okx_account_observations.pending_wallet_rechecks(connector, 'BTC-USDT')
+    poll = connector._active_poll_notifier = connector._poll_notifier
+    reads = []
+    final = dict(debit, eq='99', frozenBal='21')
+
+    async def request(**kwargs):
+        reads.append(1)
+        assert len(reads) <= 2
+        assert not confirmation.is_set()
+        if len(reads) == 2:
+            return dict(code='0', data=[dict(uTime='1400', details=[final])])
+        if case in ('series', 'cash_roundtrip', 'equity_roundtrip', 'frozen_only'):
+            prior = dict(debit, eq='98', frozenBal='22')
+            if case == 'cash_roundtrip':
+                prior['availBal'] = '68'
+            elif case == 'equity_roundtrip':
+                prior['availEq'] = '68'
+            elif case == 'frozen_only':
+                prior['eq'] = debit['eq']
+            await private_account_update(connector, dict(uTime='1220', details=[prior]))
+        await private_account_update(connector, dict(uTime='1250', details=[final]))
+        if case == 'fill':
+            connector.request_fill_confirmation(1)
+        assert not admission_balance(connector, 'USDT').trusted
+        stamp = {'tie': '1250', 'stale': '1249'}.get(case, '1300')
+        return dict(code='0', data=[dict(uTime=stamp, details=[debit if case == 'different' else final])])
+
+    connector._api_get = connector._api_request = request
+    try:
+        await poll.read(connector._update_balances)
+    finally:
+        connector._active_poll_notifier = None
+    assert len(reads) == (1 if case in ('mark', 'series') else 2)
+    assert confirmation.is_set() and not connector.balance_faults
+    assert available_quote(connector) == 69
+    assert not admission_balance(connector, 'USDT').covers(1.2, 1)
+
+
+@pytest.mark.asyncio
 async def test_spot_wallet_counters_measure_overlapping_faults_once(monkeypatch, caplog):
     from hummingbot.logger.service_logging import ServiceFormatter
 

@@ -415,6 +415,73 @@ async def test_wallet_recheck_separates_resident_sides_from_new_admission(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'funded', 'ws_short', 'rest_short', 'principal', 'excess', 'missing', 'older_row',
+    'tied_frame', 'older_frame', 'fill', 'later_fill', 'expired', 'next_frame', 'sibling', 'lagging_read',
+])
+async def test_private_first_usdt_dispute_retains_only_independently_funded_quotes(monkeypatch, caplog, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    committed_buy_guard(state, monkeypatch)
+    wallet = state.wallet
+    native = state.stamp + 200
+    private = dict(state.rows[1], uTime=str(native), availBal='9900', availEq='9900', frozenBal='99')
+    signed = dict(private, availBal='9890', availEq='9890', frozenBal='108', eq='9999')
+    if case == 'ws_short':
+        private['availEq'] = '20'
+    elif case == 'rest_short':
+        signed['availBal'] = '20'
+    elif case == 'principal':
+        signed['cashBal'] = '9999'
+    elif case == 'excess':
+        signed['frozenBal'] = '111'
+    elif case == 'missing':
+        private.pop('frozenBal')
+    elif case == 'older_row':
+        signed['uTime'] = str(native - 1)
+    await private_account_update(wallet, dict(uTime=str(native + 50), details=[private]))
+    offset = {'tied_frame': 50, 'older_frame': 40}.get(case, 100)
+
+    async def request(**kwargs):
+        if case == 'fill':
+            wallet.request_fill_confirmation(1)
+        return dict(code='0', data=[dict(uTime=str(native + offset), details=[state.rows[0], signed])])
+
+    wallet._api_get = request
+    await wallet._update_balances()
+    assert not okx_account_observations.balance_trusted(wallet, 'USDT')
+    assert 'USDT' not in wallet.balance_snapshot.confirmed_times
+    record, = [r for r in caplog.records if getattr(r, 'reason_code', None) == 'wallet_signed_dispute']
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    assert payload['wallet_overlap_retention'] is (case in {
+        'funded', 'ws_short', 'rest_short', 'later_fill', 'expired', 'next_frame', 'sibling', 'lagging_read'})
+    assert '9890' not in record.getMessage()
+    if case == 'expired':
+        now = wallet.balance_faults['USDT'].received_ns + 300_000_000
+        use_wallet_clock(monkeypatch, lambda: now)
+    elif case == 'next_frame':
+        await private_account_update(wallet, dict(uTime=str(native + 120), details=[dict(private, cashBal='1')]))
+    elif case == 'sibling':
+        await state.dispute(frame_offset=320, frozenBal='50')
+    elif case == 'lagging_read':
+        await read_wallet(wallet, native + 120, state.rows[0], dict(signed, uTime=str(native - 1)))
+    elif case == 'later_fill':
+        wallet.request_fill_confirmation(1)
+    state.sync()
+    state.connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+    stops = await state.run()
+    assert not state.controller.create_actions_proposal()
+    if case == 'funded':
+        assert stops == []
+        assert state.controller._quote_retention_deadline_ns is not None
+        await read_wallet(wallet, native + 150, state.rows[0], signed)
+        assert okx_account_observations.balance_trusted(wallet, 'USDT')
+    elif case in ('ws_short', 'rest_short'):
+        assert {stop.executor_id for stop in stops} == {level.executor.config.id for level in state.levels[:5]}
+    else:
+        assert len(stops) == 10
+
+
+@pytest.mark.asyncio
 async def test_quote_only_dispute_does_not_stop_a_funded_sell_ladder(monkeypatch):
     state = await ladder(monkeypatch, skew=True)
     await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[

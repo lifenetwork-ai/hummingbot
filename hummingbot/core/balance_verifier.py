@@ -398,7 +398,7 @@ class BalanceVerifier:
 
     def _retention_deadline_ns(self, fault, *, independent_sells=False):
         """Limit an existing reservation to the first dispute and original REST read."""
-        if self.trusted or fault.private_conflict.native_ms != self.venue_ms:
+        if self.trusted or fault.retention_row.native_ms != self.venue_ms:
             raise SpotRetentionDenied('currency_evidence_changed')
         start = fault.retention_read_ns
         first = fault.retention_started_ns
@@ -409,15 +409,15 @@ class BalanceVerifier:
         if now >= deadline:
             reason = 'dispute_timeout' if deadline == first + WALLET_RECHECK_WAIT_NS else 'signed_read_expired'
             raise SpotRetentionDenied(reason, fault=fault, now_ns=now)
-        private = dict(fault.private_conflict.amounts)
+        other = dict(fault.retention_row.amounts)
         cash, equity = _amount(self.cash), _amount(self.equity)
-        private_equity = _amount(private['equity'])
+        other_equity = _amount(other['equity'])
         # A USDT mark can move independently of BTC. It cannot fund a BUY.
-        if (cash != _amount(private['cash_balance']) or equity != _amount(self.engine_total)
-                or (self.asset != 'USDT' and equity != private_equity)
-                or (self.asset == 'USDT' and _amount(private['frozenBal']) > cash)
+        if (cash != _amount(other['cash_balance']) or equity != _amount(self.engine_total)
+                or (self.asset != 'USDT' and equity != other_equity)
+                or (self.asset == 'USDT' and _amount(other['frozenBal']) > cash)
                 or _amount(self.available_cash) > cash or _amount(self.available_equity) > equity
-                or _amount(private['available_cash']) > cash or _amount(private['available_equity']) > private_equity):
+                or _amount(other['available_cash']) > cash or _amount(other['available_equity']) > other_equity):
             raise SpotRetentionDenied('wallet_amount_conflict')
         return deadline
 
@@ -490,11 +490,11 @@ class BalanceVerifier:
         independent_sells = False
         if settled_sells_only and not buy_notional and independent_sell_cover:
             dispute = faults['USDT']
-            private = dict(dispute.private_conflict.amounts)
+            other = dict(dispute.retention_row.amounts)
             independent_sells = (
                 dispute.retention_read_ns == self.snapshot.read_started_ns
-                and _amount(private['available_cash']) == _amount(quote.available_cash)
-                and _amount(private['available_equity']) == _amount(quote.available_equity)
+                and _amount(other['available_cash']) == _amount(quote.available_cash)
+                and _amount(other['available_equity']) == _amount(quote.available_equity)
                 and hold.free_floor == min(_amount(quote.available_cash), _amount(quote.available_equity)))
         deadlines = [balance._retention_deadline_ns(faults[balance.asset], independent_sells=independent_sells)
                      for balance in (self, quote) if balance.asset in faults]

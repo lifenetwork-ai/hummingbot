@@ -56,7 +56,7 @@ class ServiceFormatter(logging.Formatter):
                      "engine_phase", "engine_reason_code", "connection_reused", "headers_sent",
                      "asset", "currency_ms", "account_ms", "wallet_frame_ms", "wallet_row_ms", "wallet_changed_fields", "wallet_cash_split",
                      "wallet_signed_cash_split", "wallet_cash_gap_match", "wallet_refresh_action", "wallet_cash_change",
-                     "wallet_available_change", "wallet_mark_recheck_reason", "wallet_read_in_flight",
+                     "wallet_available_change", "wallet_mark_recheck_reason", "wallet_read_in_flight", "wallet_overlap_retention",
                      "wallet_reads_total", "wallet_fault_reads_total", "wallet_inflight_matches_total", "wallet_fault_ms_total",
                      "wallet_cash_preserving_marks_total", "wallet_fixed_hold_marks_total",
                      "wallet_wait_ms", "wallet_last_frame_age_ms",

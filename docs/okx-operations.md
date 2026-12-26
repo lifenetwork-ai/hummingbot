@@ -635,6 +635,22 @@ scheduled. A wallet-only poll yields one event-loop turn so buffered BTC
 and USDT updates can share a single request. An update arriving after the
 request begins still needs evidence covering that update.
 
+If a signed Spot read starts after a USDT allocation change, later updates
+to equity and frozen funds together can share that read. Total cash, both
+availability limits and the currency timestamp must stay unchanged. The
+signed response must be strictly newer than the last frame and match all
+its amounts. A change and reversal of either availability limit still
+requires a fresh read. This optimization cannot confirm a fill.
+
+When WebSocket reports a new USDT currency timestamp first and REST
+disagrees at that same timestamp, check `wallet_overlap_retention` on
+`wallet_signed_dispute`. A true value means the signed account time is
+later than the private update and both cash allocations can be checked.
+The controller uses the lower free balance across both rows for the
+existing 300 ms hold. Insufficient USDT withdraws BUYs while independently
+funded SELLs may remain. Another disputed currency or a pending fill
+rules out this hold. New orders still wait for a separate signed read.
+
 On Spot, a change in USDT equity or its frozen allocation can arrive
 without any change in total cash, available cash or available equity.
 For a first, dated equity change with those amounts unchanged and a
