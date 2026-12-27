@@ -483,15 +483,18 @@ scoped/smoke run cannot approve deployment. Regression runs isolate legacy event
 configuration/performance tests from CLI tests that use `asyncio.run()`.
 
 Backend CI runs unit tests and PostgreSQL integration alongside the Cloud Run
-image build. Three offline E2E jobs load the same built image from an Actions
-cache scoped to the workflow run and commit. Each job runs its own scenario
-list and records the duration of each case. The
+image build. The build job pulls `postgres:14-alpine` and `registry:2` once
+for the three offline E2E jobs and includes them with the application image in
+a single Actions artifact. Each shard verifies all three image IDs after loading.
+The optional previous image is pulled separately to preserve its manifest digest.
+Each pull has up to three attempts with delays of 5 and 15 seconds.
+Each job runs its own scenario list and records the duration of each case. The
 required `Hummingbot build + stable tests` check verifies all jobs and combines
 the E2E reports only if their image digests, fixture hashes, and scenario results
 agree. The `postgres-cloudrun-offline-evidence` artifact contains the combined
 `e2e-offline/result.json` and per-shard logs. To reproduce a shard locally, run
 `make test-e2e-offline OFFLINE_E2E_SHARD=1/3` after building the image.
-If the image cache has expired before retrying a failed shard, rerun all jobs
+If the image artifact has expired before retrying a failed shard, rerun all jobs
 to rebuild the shared image.
 
 Before isolation, the harness briefly publishes the image to a disposable

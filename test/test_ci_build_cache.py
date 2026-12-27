@@ -142,3 +142,58 @@ def test_e2e_shards_download_the_same_run_artifact_across_attempts():
     assert upload["path"] == download["path"]
     assert upload["overwrite"] and upload["if-no-files-found"] == "error"
     assert "run-id" not in download
+
+
+@pytest.mark.parametrize('case', ['502', 'outage', 'wrong-id', 'upgrade'])
+def test_e2e_image_bundle_survives_transient_pull_and_verifies_each_shard(tmp_path, case):
+    jobs = yaml.safe_load((GITHUB / 'workflows/workflow.yml').read_text())['jobs']
+    archive, = [s['run'] for s in jobs['cloudrun_image']['steps'] if 'LAYER_BUILD_OUTCOME' in s.get('env', {})]
+    restore, = [s['run'] for s in jobs['offline_e2e']['steps'] if 'CLOUDRUN_PREVIOUS_IMAGE' in s.get('env', {}) and
+                'SHARD_INDEX' not in s['env']]
+    (tmp_path / '.github').symlink_to(GITHUB, target_is_directory=True)
+    docker = tmp_path / 'docker'
+    docker.write_text("""#!/bin/bash
+set -eu
+case "$1" in
+  pull)
+    echo "$2" >> pulls
+    if [[ "$2" == registry:2 && ( "$CASE" == outage || ! -e retried ) ]]; then
+      touch retried
+      echo '502 Bad Gateway' >&2
+      exit 1
+    fi ;;
+  image)
+    shift 4
+    for ref in "$@"; do
+      if [[ -f loaded && "$CASE" == wrong-id && "$ref" == registry:2 ]]; then echo wrong; else echo "id-$ref"; fi
+    done ;;
+  save) shift; printf '%s\\n' "$@" ;;
+  load) gzip -dc "$3" > loaded ;;
+  *) exit 2 ;;
+esac
+""")
+    # Run the actual bash steps on hosts without GNU timeout, without waiting through retry delays.
+    (tmp_path / 'timeout').write_text('#!/bin/bash\nwhile [[ "$1" != docker ]]; do shift; done\nexec "$@"\n')
+    (tmp_path / 'sleep').write_text('#!/bin/bash\necho "$1" >> delays\n')
+    for command in (docker, tmp_path / 'timeout', tmp_path / 'sleep'):
+        command.chmod(0o755)
+    previous = 'example.org/previous@sha256:' + 'a' * 64
+    env = dict(os.environ, PATH=f'{tmp_path}:{os.environ["PATH"]}', CASE=case, RUNNER_TEMP=str(tmp_path),
+               LAYER_BUILD_OUTCOME='success', LAYER_BUILD_METADATA='{}',
+               CLOUDRUN_PREVIOUS_IMAGE=previous if case == 'upgrade' else '')
+
+    def run(step):
+        return subprocess.run(['bash', '-eo', 'pipefail', '-c', step], cwd=tmp_path, env=env, timeout=10).returncode
+
+    assert run(archive) == (1 if case == 'outage' else 0)
+    pulls = (tmp_path / 'pulls').read_text().splitlines()
+    assert pulls.count('registry:2') == (3 if case == 'outage' else 2)
+    assert pulls.count('postgres:14-alpine') == 1
+    assert (tmp_path / 'delays').read_text().splitlines() == (['5', '15'] if case == 'outage' else ['5'])
+    if case == 'outage':
+        assert not (tmp_path / 'cloudrun-image/image.tar.gz').exists()
+        return
+    for _ in jobs['offline_e2e']['strategy']['matrix']['shard']:
+        assert run(restore) == (1 if case == 'wrong-id' else 0)
+        assert (tmp_path / 'loaded').read_text().splitlines() == ['hummingbot-cloudrun:local', 'postgres:14-alpine', 'registry:2']
+    assert (tmp_path / 'pulls').read_text().splitlines() == pulls + ([previous] * 3 if case == 'upgrade' else [])
