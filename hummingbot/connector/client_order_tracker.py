@@ -98,12 +98,15 @@ class ClientOrderTracker:
         """
         return self._in_flight_orders
 
+    def order_needs_short_status_poll(self, order) -> bool:
+        return order.is_open and (
+            getattr(order, '_terminal_proof_pending', False) is True
+            or (getattr(self._connector, 'name', None) in OKX_CONNECTORS
+                or getattr(order, '_managed_recovery_order', False) is True)
+            and (order.is_pending_cancel_confirmation or order.client_order_id in self._order_not_found_records))
+
     def needs_short_status_poll(self) -> bool:
-        okx = getattr(self._connector, 'name', None) in OKX_CONNECTORS
-        return any(order.is_open and (getattr(order, '_terminal_proof_pending', False) is True
-                   or (okx or getattr(order, '_managed_recovery_order', False) is True)
-                   and (order.is_pending_cancel_confirmation or order.client_order_id in self._order_not_found_records))
-                   for order in self._in_flight_orders.values())
+        return any(self.order_needs_short_status_poll(order) for order in self._in_flight_orders.values())
 
     @property
     def cached_orders(self) -> Dict[str, InFlightOrder]:
@@ -493,13 +496,18 @@ class ClientOrderTracker:
             committed = (receipt,)
         else:
             committed, cancelled = await recorder.persist_fill_batch(self._connector, events, tracking)
-        if observed is not None and staged is not None and any(publish) and staged.executed_amount_base >= staged.amount:
+        complete = observed is not None and staged is not None and any(publish) and staged.executed_amount_base == staged.amount
+        if complete:
             observe_committed_spot_fill(order.client_order_id, observed)
         for update, evt, recorded, applied in zip(updates, events, committed, publish):
             if applied:
-                if (native.update_with_trade_update(update) and cancelled is None
-                        and getattr(self._connector, 'name', None) == 'okx'):
-                    record_spot_fill_receipt(native, update)
+                if native.update_with_trade_update(update) and getattr(self._connector, 'name', None) == 'okx':
+                    if cancelled is None:
+                        record_spot_fill_receipt(native, update)
+                    # An executor may hand off the level before the terminal
+                    # status arrives. Time the committed fill before callbacks.
+                    if complete and native.executed_amount_base == native.amount:
+                        observe_spot_terminal_fill(native)
                 self._publish_recorded_trade(recorder, native, evt, recorded)
             else:
                 recorder.finish_recorded_fill(self._connector, evt, recorded)

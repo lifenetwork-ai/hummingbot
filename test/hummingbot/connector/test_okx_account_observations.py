@@ -3785,3 +3785,66 @@ async def test_spot_valuation_does_not_authorize_a_lagging_signed_debit_or_clear
     assert available_quote(connector) == 79
     records = [r for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck']
     assert json.loads(ServiceFormatter('json', {}).format(records[-1]))['wallet_cash_preserving_marks_total'] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['recent', 'scheduled_first', 'scheduled_after', 'overdue', 'clock_reset', 'fill', 'stale_ws'])
+async def test_spot_wallet_recheck_polls_urgent_orders_without_repeating_healthy_peers(monkeypatch, case):
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
+    connector = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    notifier = connector._poll_notifier
+    now = 1000.
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now)
+    connector._set_current_timestamp(now)
+    connector._user_stream_tracker = SimpleNamespace(last_recv_time=now)
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    await read_wallet(connector, 1200, cash('USDT', 10, 1100))
+    notifier.last_full_started = now - .5
+    states = dict(peer=OrderState.OPEN, cancel=OrderState.PENDING_CANCEL, create=OrderState.PENDING_CREATE,
+                  missing=OrderState.OPEN, terminal=OrderState.OPEN, partial=OrderState.PARTIALLY_FILLED,
+                  execution=OrderState.OPEN, restored=OrderState.OPEN, recovery=OrderState.OPEN)
+    for key, state in states.items():
+        order = InFlightOrder(key, 'BTC-USDT', OrderType.LIMIT, TradeType.BUY, Decimal(1), now - 10, Decimal(2),
+                              exchange_order_id=None if key == 'create' else 'venue-' + key, initial_state=state)
+        connector._order_tracker.start_tracking_order(order)
+    connector.in_flight_orders['terminal']._terminal_proof_pending = True
+    connector.in_flight_orders['execution'].executed_amount_base = Decimal('0.5')  # trade before status
+    connector.in_flight_orders['restored']._restored_fill_receipts_pending = True
+    connector.in_flight_orders['recovery']._managed_recovery_order = True
+    connector._order_tracker._order_not_found_records['missing'] = 1
+    if case == 'scheduled_first':
+        notifier.set()
+    row = dict(cash('USDT', 10, 1100), availBal='8', availEq='8', frozenBal='2')
+    await private_account_update(connector, dict(uTime='1300', details=[row]))
+    assert_quote_blocked(connector)
+    if case == 'scheduled_after':
+        notifier.set()
+    elif case == 'overdue':
+        now += connector.SHORT_POLL_INTERVAL
+    elif case == 'clock_reset':
+        connector._time_synchronizer.clear_time_offset_ms_samples()
+    elif case == 'fill':
+        connector.request_fill_confirmation(1)
+    elif case == 'stale_ws':
+        connector._user_stream_tracker.last_recv_time = 1.
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uTime='1400', details=[cash('USDT', 8, 1400)])]))
+    connector._poll_order_fills = AsyncMock()
+    connector._request_order_status = AsyncMock()
+    connector._order_tracker.process_order_update = Mock()
+    assert notifier.is_set()
+    await connector._run_status_poll(notifier)
+    assert available_quote(connector) == 8
+    connector._api_get.assert_awaited_once()
+    expected = sorted(set(states) - ({'peer'} if case == 'recent' else set()))
+    assert sorted(call.args[0].client_order_id for call in connector._poll_order_fills.await_args_list) == expected
+    assert sorted(call.kwargs['tracked_order'].client_order_id for call in connector._request_order_status.await_args_list) == expected
+    assert notifier.last_full_started == (now - .5 if case == 'recent' else now)
+    counters = connector._wallet_read_metrics.fields(time.monotonic_ns())
+    assert counters['wallet_urgent_polls_total'] == counters['wallet_open_peers_skipped_total'] == int(case == 'recent')
+    # A partial refresh must not suppress the next normal sweep.
+    notifier.set()
+    connector._poll_order_fills.reset_mock()
+    await connector._run_status_poll(notifier)
+    assert connector._poll_order_fills.await_count == len(states)
+    assert notifier.last_full_started == now

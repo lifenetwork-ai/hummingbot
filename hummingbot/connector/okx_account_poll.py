@@ -66,6 +66,7 @@ class OKXAccountPoll(asyncio.Event):
     def __init__(self):
         super().__init__()
         self.full_poll = False
+        self.wallet_triggered = False
         self.last_full_started = None
         self.refresh = asyncio.Event()
         self._wallet_only_refresh = False
@@ -119,11 +120,14 @@ class OKXAccountPoll(asyncio.Event):
         self.pending_cancels[order.client_order_id] = order
         self.cancel_ready.set()
 
-    def set(self):
+    def set(self, *, wallet_triggered=False):
+        # A scheduled sweep always wins, in either arrival order.
+        self.wallet_triggered = wallet_triggered and (not self.full_poll or self.wallet_triggered)
         self.full_poll = True
         super().set()
 
     def clear(self):
+        self.wallet_triggered = False
         self.full_poll = False
         super().clear()
 
@@ -335,16 +339,22 @@ class OKXAccountPolling:
         # has to pass its final check. Both wallet and status polls use this.
         return not recording_spot_send(self, order)
 
+    def _spot_sweep_age(self, notifier):
+        started = notifier.last_full_started
+        if self.name != 'okx' or started is None or not self._time_synchronizer.has_time_offset:
+            return None
+        elapsed = monotonic() - started
+        return elapsed if elapsed >= 0 else None
+
     def can_refresh_wallet_only(self, *, valuation_update=False):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""
         notifier = self._poll_notifier
-        started = notifier.last_full_started
-        if (self.name != 'okx' or notifier.full_poll or started is None or not self._time_synchronizer.has_time_offset):
+        elapsed = self._spot_sweep_age(notifier)
+        if notifier.full_poll or elapsed is None:
             return False
         if any(order.is_pending_cancel_confirmation or (order.is_pending_create and self._can_poll_order_status(order))
                for order in self.in_flight_orders.values()):
             return False
-        elapsed = monotonic() - started
         if elapsed < self.SHORT_POLL_INTERVAL:
             return True
         # A USDT valuation update still needs a signed read. Use the normal
@@ -353,20 +363,43 @@ class OKXAccountPolling:
                 and self.current_timestamp > 0 and self._user_stream_tracker.last_recv_time > 0
                 and elapsed < super()._get_poll_interval(self.current_timestamp))
 
-    async def _update_order_status(self):
+    def _can_limit_wallet_poll(self, notifier):
+        # Recheck at dispatch. A queued request may have aged out, lost its
+        # clock or acquired an independent fill confirmation in the meantime.
+        if not notifier.wallet_triggered or self._fill_confirmation_pending:
+            return False
+        elapsed = self._spot_sweep_age(notifier)
+        stream = self._user_stream_tracker
+        received = stream.last_recv_time if stream is not None else 0
+        return (elapsed is not None and elapsed < self.SHORT_POLL_INTERVAL and received > 0
+                and 0 <= self.current_timestamp - received <= self.TICK_INTERVAL_LIMIT)
+
+    async def _update_order_status(self, *, urgent_only=False):
         tracker = self._order_tracker
         active = tracker.active_orders.copy()
         now = monotonic()
         late = [order for key, order in tracker.all_fillable_orders.items()
                 if key not in active and (not self._settled_cache_entry(order)
                                           or now >= getattr(order, '_next_cached_fill_read', 0))]
-        canceling = {key: order for key, order in active.items()
+        # A local wallet dispute can coincide with one pending ACK or
+        # cancel. Keep late fills and all unresolved orders on the same path.
+        selected = active
+        if urgent_only:
+            selected = {key: order for key, order in active.items()
+                        if order.current_state != OrderState.OPEN or not order.exchange_order_id
+                        or order.executed_amount_base != 0
+                        or getattr(order, '_restored_fill_receipts_pending', False)
+                        or getattr(order, '_managed_recovery_order', False)
+                        or tracker.order_needs_short_status_poll(order)}
+            self._wallet_read_metrics.urgent_polls += 1
+            self._wallet_read_metrics.open_peers_skipped += len(active) - len(selected)
+        canceling = {key: order for key, order in selected.items()
                      if order.exchange_order_id and order.is_pending_cancel_confirmation}
-        awaiting_ack = {key: order for key, order in active.items()
+        awaiting_ack = {key: order for key, order in selected.items()
                         if order.is_pending_create and self._can_poll_order_status(order)}
         error_handler = self._handle_update_error_for_active_order
         urgent = canceling.keys() | awaiting_ack.keys()
-        workers = min(self._open_status_workers, len(active))
+        workers = min(self._open_status_workers, len(selected))
         ready = asyncio.Queue()
 
         async def read_open():
@@ -386,7 +419,7 @@ class OKXAccountPolling:
             # Use separate workers so slow status GETs never occupy fill slots.
             for _ in range(workers):
                 reads.create_task(read_open())
-            await self._update_orders_fills(list(active.values()), on_complete=ready.put_nowait)
+            await self._update_orders_fills(list(selected.values()), on_complete=ready.put_nowait)
             for key, order in tracker.active_orders.items():
                 if active.get(key) is not order:
                     ready.put_nowait(order)
@@ -559,8 +592,12 @@ class OKXAccountPolling:
 
     async def _run_status_poll(self, notifier):
         full = notifier.full_poll
+        urgent_only = self._can_limit_wallet_poll(notifier)
         notifier.clear()
-        if full:
+        if urgent_only:
+            # Do not move the regular sweep clock for a partial refresh.
+            await self._read_account_updates(self._update_all_balances, partial(self._update_order_status, urgent_only=True))
+        elif full:
             # Measure from the start. A slow or failed sweep must not buy
             # another interval without order reads.
             started = monotonic()

@@ -711,6 +711,7 @@ class EngineDiagnostics:
         self._order_dispatch_samples = deque(maxlen=_LATENCY_SAMPLE_LIMIT)
         self._quote_fills, self._quote_sends = {}, {}
         self._committed_fills = {}
+        self._recent_quote_fills = {}
         self._quote_attempts = {}
         self._quote_samples = {side: deque(maxlen=_LATENCY_SAMPLE_LIMIT) for side in _QUOTE_SIDES}
         self._quote_counts = {side: dict(completed=0, expired=0, superseded=0, evicted=0, unlinked_open=0)
@@ -1006,9 +1007,16 @@ class EngineDiagnostics:
             side, _, stage = operation.removeprefix('quote.').partition('_')
             evidence = dict(lane=lane, side=side, replaces=None)
             if stage == 'fill':
+                # The first OPEN consumes the lane, not the identity. A late
+                # completion must not start a new clock or replace a newer fill.
                 previous = self._quote_fills.get(lane)
-                if previous and previous[0] == order:
+                seen = self._recent_quote_fills.get(order)
+                if (previous and previous[0] == order) or (seen is not None and now - seen <= _QUOTE_LINK_TTL_NS):
                     return None
+                self._recent_quote_fills.pop(order, None)
+                if len(self._recent_quote_fills) >= _QUOTE_LIMIT:
+                    del self._recent_quote_fills[next(iter(self._recent_quote_fills))]
+                self._recent_quote_fills[order] = now
                 if previous:
                     count = 'expired' if now - previous[1] > _QUOTE_LINK_TTL_NS else 'superseded'
                     self._quote_counts[side][count] += 1

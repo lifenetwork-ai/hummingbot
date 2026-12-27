@@ -273,7 +273,7 @@ def test_quote_milestones_bound_pending_state_and_do_not_link_stale_fills():
         tracer.record_quote_handoff(lane, 'first_proposal_at_ns', None, executor=f'executor-{index}')
         tracer.record_quote_marker('quote.sell_send', f'order-{index}', lane=lane)
     assert len(tracer._quote_fills) == len(tracer._quote_sends) == len(tracer.snapshot()['submission_recent']) == 64
-    assert len(tracer._quote_attempts) == 64
+    assert len(tracer._quote_attempts) == len(tracer._recent_quote_fills) == 64
     assert tracer.record_quote_marker('quote.sell_open', 'order-0') is None
     assert tracer.record_quote_marker('quote.sell_open', 'order-79')['replaces'] == 'fill-79'
 
@@ -1023,3 +1023,61 @@ def test_long_requote_wait_history_survives_warning_chunking():
     assert len(timings['proposal_waits']) + timings['proposal_waits_dropped'] == 98
     assert timings['proposal_waits'][0]['at_ns'] == 10**15
     assert timings['proposal_waits'][-1]['reason_code'] == 'wait_79'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('batch', [False, True])
+async def test_durable_fill_links_first_open_before_late_terminal_callback(monkeypatch, side, batch):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+    from test.hummingbot.strategy_v2.controllers.test_quote_guard import order
+    from unittest.mock import AsyncMock
+
+    now = [1_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    connector = Mock(tracking_states={}, current_timestamp=1001.)
+    connector.name = 'okx'
+    tracker = ClientOrderTracker(connector)
+    filled = order('filled', side)
+    level = side.name.lower() + '_0'
+    filled._local_quote_scope = (('session', 3), 'ctrl', 'executor', level)
+    config = dict(type='position_executor', connector_name='okx', use_configured_entry_price=True,
+                  mm_session_id='session', mm_generation=3, controller_id='ctrl', trading_pair='LIFE-USDT', level_id=level)
+    executor = SimpleNamespace(config=config, _completed_entry_fill_timestamp=lambda: 1)
+    staged = order('filled', side)
+    for key in ('1', '2'):
+        assert fill(staged, key, staged.amount / 2)
+    recorder = Mock(persist_fill=AsyncMock(return_value=(object(), None)),
+                    persist_fill_batch=AsyncMock(return_value=([object(), object()], None)))
+    trades = tuple(staged.order_fills.values())
+    if not batch:
+        await tracker._persist_checked_trades(recorder, filled, filled, trades[:1], observed=diagnostic.spot_observation_start())
+        assert not tracer._quote_fills
+        trades = trades[1:]
+    receipt = diagnostic.spot_observation_start()
+    now[0] += 64_000_000
+    await tracker._persist_checked_trades(recorder, filled, filled, trades, observed=receipt)
+    lane, _ = diagnostic._spot_quote_lane(config)
+    now[0] += 220_000_000
+    tracer.record_quote_marker(f'quote.{side.name.lower()}_send', 'first', lane=lane)
+    now[0] += 134_000_000
+    opened = tracer.record_quote_marker('quote.open', 'first')
+    assert opened['replaces'] == diagnostic._identity('filled')
+    assert opened['fill_to_open_ms'] == 354
+    assert opened['fill_received_at_ns'] == receipt[1]
+    now[0] += 307_000_000
+    diagnostic.observe_spot_terminal_fill(filled)
+    diagnostic.observe_spot_quote_fill(executor, 'filled')
+    assert not tracer._quote_fills
+    now[0] += 29_000_000_000
+    tracer.record_quote_marker(f'quote.{side.name.lower()}_send', 'later', lane=lane)
+    assert tracer.record_quote_marker('quote.open', 'later')['replaces'] is None
+
+
+def test_delayed_terminal_callback_preserves_newer_fill_on_same_level():
+    tracer = EngineDiagnostics()
+    tracer.record_quote_marker('quote.buy_fill', 'old', lane='level')
+    tracer.record_quote_marker('quote.buy_fill', 'new', lane='level')
+    assert tracer.record_quote_marker('quote.buy_fill', 'old', lane='level') is None
+    assert tracer.record_quote_marker('quote.buy_send', 'replacement', lane='level')['replaces'] == 'new'
