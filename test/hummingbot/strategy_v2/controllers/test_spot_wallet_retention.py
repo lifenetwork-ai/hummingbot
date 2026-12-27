@@ -2026,9 +2026,10 @@ def committed_buy_guard(state, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('delayed_mark', [False, True])
 @pytest.mark.parametrize('case', ['covered', 'reported', 'inventory', 'cash', 'positive', 'conflict', 'missing', 'failed',
                                   'wrong_scope', 'wrong_order', 'unconfirmed', 'still_tracked', 'partial'])
-async def test_signed_zero_fill_cancel_keeps_funded_peers_only_until_wallet_deadline(monkeypatch, case):
+async def test_signed_zero_fill_cancel_keeps_funded_peers_only_until_wallet_deadline(monkeypatch, case, delayed_mark):
     from hummingbot.core.okx_fill_proof import order_evidence
 
     state = await ladder(monkeypatch, buys=5, skew=True)
@@ -2070,6 +2071,12 @@ async def test_signed_zero_fill_cancel_keeps_funded_peers_only_until_wallet_dead
         canceled.executed_amount_base = Decimal('.01')
     free = {'cash': 45, 'reported': 51}.get(case, 9950)
     locked = dict(state.rows[1], availBal=str(free), availEq=str(free), frozenBal=str(10000 - free))
+    if delayed_mark:
+        signed = dict(locked, frozenBal=str(10000 - free - 1))
+        await read_wallet(state.wallet, state.stamp + 206, state.rows[0], signed)
+        now += 10_000_000
+        locked.update(eq='10000.1', frozenBal=str(Decimal(10000 - free) - Decimal('.9')))
+        state.connector._fill_confirmation_pending = False
     await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[locked]))
     state.sync()
     actions = await state.run()
@@ -2155,8 +2162,8 @@ async def test_spot_cash_debit_agrees_at_proposal_dispatch_and_recovery(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('buys,gap', [(5, '0'), (10, '1234.56789012345')])
-async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirmation(monkeypatch, buys, gap):
+@pytest.mark.parametrize('buys,gap,delayed', [(5, '0', False), (10, '1234.56789012345', False), (9, '100', True)])
+async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirmation(monkeypatch, buys, gap, delayed):
     host, _, _ = await setup_host()
     state = await ladder(monkeypatch, buys=buys, skew=True)
     free = Decimal(10000) - Decimal(gap)
@@ -2169,9 +2176,14 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
                                       catalogue=SimpleNamespace(drawdown_policy=lambda: None))
     guard = committed_buy_guard(state, monkeypatch)
     assert host.mm_runtime_ready(controllers=[c])
-    available = str(free - 10 * buys)
-    locked = dict(state.rows[1], availBal=available, availEq=available, frozenBal=str(10 * buys))
-    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[locked]))
+    if delayed:
+        locked = dict(signed, eq='10000.1', frozenBal='.2')
+        state.connector._fill_confirmation_pending = False
+    else:
+        available = str(free - 10 * buys)
+        locked = dict(state.rows[1], availBal=available, availEq=available, frozenBal=str(10 * buys))
+    offset = 119 if delayed else 200
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[locked]))
     state.sync()
     c.executors_info = [item.executor.executor_info for item in state.levels]
     assert not host.mm_runtime_ready(controllers=[c])
@@ -2184,6 +2196,93 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
     await read_wallet(state.wallet, state.stamp + 300, state.rows[0], locked)
     state.sync()
     assert host.mm_runtime_ready(controllers=[c])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'confirmed', 'replay', 'tie', 'too_old', 'native_tie', 'cash', 'available', 'equity_limit', 'excess',
+    'fee_short', 'missing_ack', 'pending_ack', 'fill', 'reading_fill', 'changed_frame', 'expired_read',
+    'lagging_rest', 'base_dispute', 'same_frozen', 'late_fill',
+])
+async def test_delayed_usdt_mark_can_only_keep_funded_resting_buys(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    reserved = guard.projection.reserved()
+    if case == 'missing_ack':
+        guard._recorded_creations.clear()
+    elif case == 'pending_ack':
+        scoped_transport(state, guard, 0)
+
+    # Same currency clock, but the private envelope trails REST by 6 ms.
+    # Both cash splits have different residuals. Neither residual is free.
+    wallet = state.wallet
+    notional = sum(level.order.amount * level.order.price for level in state.levels[:5])
+    free = str(notional) if case == 'fee_short' else '9900'
+    signed = dict(state.rows[1], availBal=free, availEq=free, frozenBal='98')
+    await read_wallet(wallet, state.stamp + 168, state.rows[0], signed)
+    now = wallet.balance_snapshot.read_started_ns + 40_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    private = dict(signed, eq='10000.1', frozenBal='98.2')
+    if case == 'cash':
+        private['cashBal'] = '10001'
+    elif case == 'available':
+        private['availBal'] = '9899'
+    elif case == 'equity_limit':
+        private['availEq'] = '9899'
+    elif case == 'excess':
+        private['frozenBal'] = '100.01'
+    elif case == 'same_frozen':
+        private['frozenBal'] = signed['frozenBal']
+    elif case == 'too_old':
+        # Keep the currency older than both envelopes.
+        await read_wallet(wallet, state.stamp + 1200, state.rows[0], signed)
+        now += 10_000_000
+    offset = {'tie': 168, 'native_tie': 0}.get(case, 162)
+    frame = dict(uTime=str(state.stamp + offset), details=[private])
+    await private_account_update(wallet, frame)
+    if case == 'base_dispute':
+        await state.dispute(frame_offset=210)
+    state.sync()
+    state.connector._fill_confirmation_pending = case == 'fill'
+    state.connector._reading_fill_checks = frozenset({('other', None)}) if case == 'reading_fill' else frozenset()
+    if case == 'expired_read':
+        now += 990_000_000
+    assert not okx_account_observations.balance_trusted(wallet, 'USDT')
+    assert wallet.frozen_quote_observation is None
+    actions = await state.run()
+    assert not state.controller.create_actions_proposal()
+    assert state.controller.prepare_entry_order(state.levels[0].executor.config) is None
+    assert guard.projection.reserved() == reserved
+    buys = {level.executor.config.id for level in state.levels[:5]}
+    if case not in ('confirmed', 'replay', 'changed_frame', 'lagging_rest', 'late_fill'):
+        assert buys <= {a.executor_id for a in actions}
+        return
+    assert actions == []
+    fault = wallet.balance_faults['USDT']
+    now += 100_000_000
+    if case == 'confirmed':
+        await read_wallet(wallet, state.stamp + 260, state.rows[0], signed)
+        state.sync()
+        assert fault.signed_confirmation.is_set()
+        assert okx_account_observations.balance_trusted(wallet, 'USDT')
+        assert not await state.run()
+    elif case in ('replay', 'lagging_rest'):
+        if case == 'replay':
+            await private_account_update(wallet, frame)
+        else:
+            await read_wallet(wallet, state.stamp + 167, state.rows[0], signed)
+        state.sync()
+        assert not fault.signed_confirmation.is_set()
+        assert not await state.run()
+        now += 200_000_000
+        assert buys <= {a.executor_id for a in await state.run()}
+    else:
+        if case == 'late_fill':
+            state.connector._fill_confirmation_pending = True
+        else:
+            await private_account_update(wallet, dict(frame, details=[dict(private, availBal='10')]))
+        state.sync()
+        assert buys <= {a.executor_id for a in await state.run()}
 
 
 @pytest.mark.asyncio

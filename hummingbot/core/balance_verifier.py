@@ -15,6 +15,7 @@ from hummingbot.connector.okx_account_observations import (
     bounded_private_ms,
     confirmed_currency_ms,
     currency_after_snapshot,
+    delayed_usdt_mark,
     live_account_identity,
     request_wallet_recheck,
     shared_account_identity,
@@ -421,7 +422,8 @@ class BalanceVerifier:
         return deadline
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
-                             committed_cost, scoped_buy_ack, inventory_time=None, settled_sells=False, handoff=None):
+                             committed_cost, scoped_buy_ack, inventory_time=None, settled_buys=False, settled_sells=False,
+                             handoff=None):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -448,6 +450,11 @@ class BalanceVerifier:
                                   and base_hold.covers_sells(connector, self.asset, reserved_base))
         sells_funded = base_exact or free_base_covers_sells
         hold = None if quote.trusted else faults['USDT'].cash_hold
+        # Do not clear the clock failure. Pending requests and transports
+        # still require a newer frame, even with independent cash cover.
+        check_buy_cover = failure is None or (
+            failure == 'frame_not_newer' and settled_buys and buy_notional > 0
+            and delayed_usdt_mark(connector, faults))
         free = None
         if quote.trusted:
             if inventory_time is not None:
@@ -460,7 +467,7 @@ class BalanceVerifier:
                 # A BTC residual requires independent USDT cover for a scoped
                 # BUY. Other levels need no additional reservation lookup.
                 free = min(available, _amount(quote.available_equity))
-        elif failure is None and hold is not None:
+        elif check_buy_cover and hold is not None:
             # Every signed and private view must independently cover the full
             # committed ladder again, including fees, even between controller ticks.
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
@@ -479,7 +486,7 @@ class BalanceVerifier:
                 sells_funded = reserved_base <= base_free - handoff.base_credit
                 free -= handoff.quote_credit
         funded = False
-        if failure is None and free is not None and buy_notional:
+        if check_buy_cover and free is not None and buy_notional:
             cost = committed_cost(inventory_cap - max(cash, equity))
             funded = cost is not None and 0 < buy_notional <= cost <= free
         # A local task cannot dispatch during the dispute. covers_sells has

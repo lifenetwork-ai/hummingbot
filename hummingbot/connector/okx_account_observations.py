@@ -496,6 +496,26 @@ def _signed_usdt_overlap(live, detail, native_ms, snapshot_ms):
     return _OverlapReview(proof, None, diagnostics)
 
 
+def delayed_usdt_mark(connector, faults):
+    """A delayed valuation can constrain resting BUYs, never confirm a freeze or authorize a send."""
+    if faults.keys() != {'USDT'} or not _spot_only_wallet(connector):
+        return False
+    fault = faults['USDT']
+    frame = fault.private_conflict
+    snapshot = connector.balance_snapshot
+    if (not fault.usdt_mark_only or frame is None or frame.signed_through != snapshot.venue_ms
+            or not frame.native_ms < frame.event_ms < snapshot.venue_ms
+            or snapshot.venue_ms - frame.event_ms > WALLET_CLOCK_TOLERANCE_MS
+            or _spot_fill_checks(connector) != frozenset()):
+        return False
+    # The signed and private views must agree on principal and both free
+    # limits. A different residual is unavailable in either view.
+    row = dict(frame.amounts)
+    split = _cash_split_and_gap(connector, 'USDT', row)
+    return (_cash_hold_failure(connector, 'USDT', row, split=split) is None
+            and _cash_gap_match(snapshot, 'USDT', split[1]) is False)
+
+
 def spot_retention_faults(connector, base, snapshot, *, handoff=None):
     """Return eligible disputes and the first reason exact holds cannot be proved."""
     faults = getattr(connector, 'balance_faults', None)
